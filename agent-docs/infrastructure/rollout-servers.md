@@ -540,7 +540,8 @@ engine answers `200` for a tensor its loader does not map and keeps the launch v
 wrongly serves another model. After a trainer's first push (online GRPO's, the environmental trainer's forced start
 push) every rank scores one fixed 1,100-token counting row with the trainer's own log-prob path
 (`_get_per_token_logps_and_entropies`), and rank 0 scores it through the client's `score_completion_logprobs` (a pool
-scores on its first server; the row is cut to the served window). A mean gap above 1 nat per position (1.5 under `rollout_weight_precision: fp8_block`;
+scores on its first server; the row is cut to the served window). The trainer scores the row at temperature 1.0, as the
+engine's prefill does. A mean gap above 1 nat per position (1.5 under `rollout_weight_precision: fp8_block`;
 `PARITY_MAX_MEAN_GAP_NATS`) is logged as a warning. The bound sits above the 0.65 floor measured on Laguna; no other
 family, QLoRA trainer or composite has been measured, so the default warns instead of stopping a run that may work.
 `HALO_WEIGHT_SYNC_PARITY_PROBE=raise` stops every rank on a gap, `off` skips the probe; context parallelism skips it,
