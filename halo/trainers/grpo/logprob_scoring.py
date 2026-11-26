@@ -213,6 +213,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
         )
 
+    def _scoring_batch_size(self) -> int:
+        """Batch-size bound for scoring forwards in the trainer's current mode. Follows ``self.model.training`` so a
+        frozen reference or eval-mode teacher takes the same path as the student."""
+        return self.args.per_device_train_batch_size if self.model.training else self.args.per_device_eval_batch_size
+
     def _reject_unreproducible_chunked_head(self) -> None:
         """Refuse a family, or a PEFT layer on the output embedding, the chunked sweep cannot reproduce before the first
         rollout. Pure local computation, so every rank reaches the same verdict."""
@@ -464,6 +469,12 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         ]
         return torch.cat(rows), widths
 
+    def _dense_completion_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
+        """``[B, logits_to_keep, H]``: each row trimmed and forwarded alone, then right-padded into the completion
+        window."""
+        hidden, widths = self._dense_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
+        return _completion_window(hidden.split(widths), logits_to_keep)
+
     def _cp_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, labels):
         if labels.shape != input_ids.shape:
             raise ValueError("CP GRPO scoring needs labels aligned with the full input row")
@@ -548,9 +559,7 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
         # bound follows the TRAINER's mode: a frozen reference model is always in eval, and a different bound there can
         # route the KL's two sides through different paths.
         if batch_size is None:
-            batch_size = (
-                self.args.per_device_train_batch_size if self.model.training else self.args.per_device_eval_batch_size
-            )
+            batch_size = self._scoring_batch_size()
         chunked = self._use_chunked_grpo_logprobs
         is_multimodal = any(kwargs.get(k) is not None for k in self._MODALITY_KEYS)
         # Mixed full (image) / chunked (text) paths across ranks diverge FSDP2's collectives and deadlock
