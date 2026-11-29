@@ -259,8 +259,8 @@ def test_a_random_init_policy_load_is_refused_before_the_build(checkpoint, monke
 
     builds = []
 
-    def build(*args, **kwargs):
-        builds.append(kwargs["init_from_scratch"])
+    def build(source, *args, **kwargs):
+        builds.append(source.random_init_seed)
         raise _Built
 
     monkeypatch.setattr(model_loading, "configure_float32_matmul_precision", lambda: None)
@@ -288,7 +288,7 @@ def test_a_random_init_policy_load_is_refused_before_the_build(checkpoint, monke
     assert builds == [], "the refusal came after the build"
     with pytest.raises(_Built):
         load(init_from_scratch=False)
-    assert builds == [False]
+    assert builds == [None]
 
 
 def test_a_lookup_without_a_table_or_past_its_rows_is_refused(checkpoint):

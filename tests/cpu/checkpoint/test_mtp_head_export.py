@@ -198,7 +198,6 @@ def test_a_gathered_ep_save_writes_the_releases_keys_at_the_export_dtype(name, t
         source=ModelSource(f"{tmp_path}/tail", None, f"{tmp_path}/tail"),
         dtype=torch.float32,
         wraps_experts=True,
-        init_from_scratch=False,
         preserve_checkpoint_precision=False,
     )
     save_ep_gathered_checkpoint(save_context(model, has_ep_layers=True, is_save_rank=True), str(tmp_path / "out"))
@@ -238,7 +237,6 @@ def _save_shards_and_gathered(rank: int, name: str, root: str) -> None:
         source=ModelSource(f"{root}/tail", None, f"{root}/tail"),
         dtype=torch.bfloat16,
         wraps_experts=True,
-        init_from_scratch=False,
         preserve_checkpoint_precision=False,
     )
     pc = make_parallelism_config(world_size=_WORLD, gpus_per_node=_WORLD, rank=rank, ep_size=_WORLD)
@@ -285,7 +283,6 @@ def _save_on_each_node(rank: int, name: str, root: str) -> None:
         source=ModelSource(out, None, out),
         dtype=torch.float32,
         wraps_experts=False,
-        init_from_scratch=False,
         preserve_checkpoint_precision=True,
     )
     torch.save(head.state_dict(), Path(root) / f"read_back_{rank}.pt")

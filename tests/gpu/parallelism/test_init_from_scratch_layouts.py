@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``init_from_scratch`` through the real loaders and SFT trainer, one parallel layout per row (issue #146).
+"""``init_from_scratch`` through the real loaders and SFT trainer, one parallel layout per row.
 
 The gate: a row trains two steps at learning rate 0 and saves through the gathered save, and the checkpoint must hold,
 bit for bit, the weights :func:`build_keyed_model` draws on CPU for the same config and seed. Every row is held to the

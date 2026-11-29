@@ -194,7 +194,7 @@ def test_the_cp_flex_fallback_labels_the_kernel_ulysses_runs(hopper, fa4_trains,
             "flex_attention",
             torch.bfloat16,
             sinks_policy=SinksPolicy.NEUTRALIZED,
-            init_from_scratch=False,
+            sinks_drawn=False,
         )
     assert resolved == label
 
@@ -212,7 +212,7 @@ def _resolve_on_blackwell(config, requested, dtype=torch.bfloat16, **pc_fields) 
             requested,
             dtype,
             sinks_policy=SinksPolicy.NEUTRALIZED,
-            init_from_scratch=False,
+            sinks_drawn=False,
         )
 
 

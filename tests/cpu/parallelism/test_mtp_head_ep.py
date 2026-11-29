@@ -52,7 +52,6 @@ def _attach(model, path, *, objective: MtpObjective, ep_config) -> None:
         source=source,
         dtype=torch.float32,
         wraps_experts=ep_config is not None,
-        init_from_scratch=False,
         preserve_checkpoint_precision=False,
     )
 

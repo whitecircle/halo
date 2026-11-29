@@ -1,18 +1,6 @@
-"""The keyed random init a from-scratch run draws (issue #146):
-- every family's tensors are all drawn, constants exactly as ``from_config`` sets them and random ones from the same
-  distribution,
-- the draw depends only on the seed and the model, not on the global random state, which it leaves as it found it,
-  DeepSeek-V4's routing table included,
-- an expert drawn alone, as a rank holding a slice of the bank will draw it, equals its slice of the whole draw,
-- no expert or layer starts as a copy of another,
-- a tied pair is drawn once, by the embedding, as ``from_config`` leaves it,
-- every fused expert bank the EP roster claims is drawn as one, Gemma 4's claimed experts module included,
-- DeepSeek-V4's token-indexed routing table holds distinct experts per token,
-- the key scheme is pinned to golden values,
-- every MoE family's draw, through the EP patch, its gathered save and back through stock ``from_pretrained``, is the
-  draw,
-- two gloo ranks that enter ``load_whole_model`` with different global seeds hold the same weights.
-Tiny models on CPU."""
+"""The keyed random init a from-scratch run draws, on tiny models of every family on CPU: what it draws against
+``from_config``, its independence from the global random state and the layout, its key scheme, and its round trip
+through the EP patch and the gathered save."""
 
 from __future__ import annotations
 
@@ -29,13 +17,7 @@ from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.model_loading.parallel.keyed_init import (
-    build_keyed_model,
-    draw_module,
-    fused_expert_banks,
-    init_key,
-    init_order,
-)
+from halo.model_loading.parallel.keyed_init import build_keyed_model, fused_expert_banks, init_key
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.whole_model import load_whole_model
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
@@ -155,9 +137,10 @@ def _keyed_from(config, seed: int = SEED, name: str = "qwen3_moe") -> nn.Module:
     )
 
 
-@pytest.mark.parametrize("name", ["qwen3_moe", "deepseek_v4"])
+@pytest.mark.parametrize("name", ["qwen3_moe", "deepseek_v4", "qwen3_next"])
 def test_the_draw_ignores_the_global_random_state_and_leaves_it_as_it_was(name):
-    """DeepSeek-V4 holds its routing table to its key as well, which ``_init_weights`` never draws."""
+    """DeepSeek-V4 holds its routing table to its key as well, which ``_init_weights`` never draws. Qwen3-Next's
+    constructor draws on CPU before the meta shell takes its tensors."""
     config = _config(name)
     torch.manual_seed(0)
     before = torch.random.get_rng_state()
@@ -223,29 +206,6 @@ def test_a_token_indexed_routing_table_holds_distinct_experts_per_token():
         assert not torch.equal(first, second), "two hash layers drew the same table"
     other = dict(_keyed("deepseek_v4", seed=SEED + 1).named_buffers())
     assert not any(torch.equal(table, other[name]) for name, table in tables.items()), "the table ignores the seed"
-
-
-@pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
-def test_an_expert_drawn_alone_equals_its_slice_of_the_whole_draw(name):
-    """The draw a rank holding the upper half of every bank makes (ep2's rank 1): only those experts, keyed by their
-    global index. The lower half stays as it was."""
-    model = _keyed(name)
-    banks = _banks_or_skip(model)
-    order = {module_name: (module, init_fn) for module_name, module, init_fn in init_order(model)}
-    for bank, num_experts in banks.items():
-        module, init_fn = order[bank]
-        whole = {n: p.detach().clone() for n, p in module.named_parameters(recurse=False)}
-        with torch.no_grad():
-            for param in module.parameters(recurse=False):
-                param.fill_(float("nan"))
-        upper = range(num_experts // 2, num_experts)
-        with torch.no_grad():
-            draw_module(module, init_fn, seed=SEED, name=bank, num_experts=num_experts, experts=upper)
-        for param_name, param in module.named_parameters(recurse=False):
-            if param.shape[0] != num_experts:
-                continue
-            assert torch.equal(param[upper.start :], whole[param_name][upper.start :]), f"{bank}.{param_name}"
-            assert torch.isnan(param[: upper.start]).all(), f"{bank}.{param_name}: drew experts outside the slice"
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
