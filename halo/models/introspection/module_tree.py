@@ -56,6 +56,19 @@ def decoder_layer_index(name: str, backbone_prefix: str | None = None) -> int | 
     return int(match.group(1)) if match else None
 
 
+def layer_module_index(layer: torch.nn.Module, position: int) -> int:
+    """A decoder layer's index: its own ``layer_idx``, else its first child's (a layer that keeps it on its attention),
+    else its ``position`` in the list."""
+    own = getattr(layer, "layer_idx", None)
+    if isinstance(own, int):
+        return own
+    for child in layer.children():
+        child_idx = getattr(child, "layer_idx", None)
+        if isinstance(child_idx, int):
+            return child_idx
+    return position
+
+
 def decoder_layer_stack_prefix(name: str) -> str | None:
     """Everything before ``layers.<N>``. Numbering a name is unambiguous only while one stack is in play, so a caller
     with no live module to resolve a backbone prefix from checks that its names share one stack prefix."""

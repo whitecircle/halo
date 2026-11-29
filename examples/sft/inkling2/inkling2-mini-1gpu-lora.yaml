@@ -1,0 +1,55 @@
+# Inkling-2-Mini (24 layers, layers 6-17 looped three times) — LoRA SFT on one GPU, EP1, sized for a 96 GB card
+# (RTX 6000 Pro) and measured on an H200 capped at that card's budget.
+# The release loads through from_pretrained, which dequantizes its NVFP4/MXFP8 experts to bf16 (a 52.8 GB model), and
+# LoRA r16 trains the text tower's attention (7,716,864 parameters) with every expert frozen.
+# Measured on one H200 with the CUDA caching allocator capped at 94 GiB (the 96 GB card's budget), this config's model,
+# LoRA and checkpointing over packed rows, 4 steps each:
+#   rows of 6,382 tokens: peak 76.76 GiB allocated
+#   rows of 7,326 tokens: peak 81.48 GiB allocated
+#   rows of 9,843 tokens: peak 91.53 GiB allocated
+#   rows of ~12.8k tokens: out of memory (in the expert GLU)
+# This config as shipped, 4 steps of 16 packed rows of ultrachat under the same cap: peak 84.23 GiB allocated (87.80
+# reserved), about 50 s per step, loss 0.97 -> 1.03 at warm-up learning rates. Not run on an RTX 6000 Pro itself.
+# Launch:
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py <this config>
+# agent-docs/models/inkling2.md#inkling-2-mini
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"  # the release's tokenizer names no pad (nor eos) token, and packed rows still pad the tail
+moe_balancing: none  # the experts are frozen, so there is no routing to balance
+
+# --- LoRA (the default r=16, alpha 32, on the text tower's attention, the vision tower's also names q/k/v_proj) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+assistant_message_template: "<|message_model|>"  # the release's chat template opens each assistant turn with it
+test_size: 0.01
+dataset_num_proc: 16
+
+# --- Sequence (packed rows, each document kept apart by inkling2_relative_flex and the convolution patches) ---
+packing: true
+max_length: 8192
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 16
+num_train_epochs: 1.0
+
+# --- Checkpointing & eval ---
+output_dir: checkpoints/inkling2-mini-1gpu-lora
+save_total_limit: 2
+eval_strategy: steps
+eval_steps: 500
+logging_steps: 1

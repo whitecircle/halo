@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -22,7 +23,13 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 
-_ATTENTION_CLASSES = (inkling2_modeling.Inkling2SlidingAttention, inkling2_modeling.Inkling2FullAttention)
+# Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
+_ATTENTION_CLASSES = (
+    inkling2_modeling.Inkling2SlidingAttention,
+    inkling2_modeling.Inkling2FullAttention,
+    inkling2_loop_modeling.Inkling2LoopSlidingAttention,
+    inkling2_loop_modeling.Inkling2LoopFullAttention,
+)
 
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.

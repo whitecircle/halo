@@ -1,6 +1,6 @@
-"""Inkling 2's patched forwards: the router at the run dtype, the compact relative logits
-``inkling2_relative_flex`` reads (with no dense relative distances behind them), short convolutions whose taps stop at
-the start of each packed document, and the block attention residual as plain matmuls."""
+"""Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
+gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
+stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ import functools
 import math
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -20,12 +23,9 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
-UPSTREAM_RELATIVE_POSITION_BIAS_FORWARD = inkling2_modeling.Inkling2RelativePositionBias.forward
-UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
-UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2DynamicShortConvolution.forward
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
-
-_DECODER_LAYER_CLASSES = (inkling2_modeling.Inkling2SlidingDecoderLayer, inkling2_modeling.Inkling2FullDecoderLayer)
+UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
+UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -59,37 +59,77 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
 
 
-def _get_relative_distance(inputs_embeds, cache, is_sliding):
+def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
+    """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
+    dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
+    input would not meet."""
+    return linear(inputs.to(linear.weight.dtype)).float()
+
+
+def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
+    inputs against the weights it pins to fp32, which the run dtype casts."""
+    hidden_states, message = hidden_states.float(), message.float()
+    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
+    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
+    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    return (1 - forget_gate) * hidden_states + message_gate * message
+
+
+def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
+    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
+    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    stacked_states = self.norm(stacked_states)
+    hidden_size = stacked_states.shape[-1]
+    queries = self.query[loop_layer_idx].float()
+    # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
+    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ stacked_states
+
+
+def _relative_distance_forward(upstream):
     """Without a cache, every layer's distance is ``arange(q)[:, None] - arange(q)[None, :]``, which the model builds
     as two dense int64 ``[q_len, q_len]`` matrices held through the decoder loop (16 GiB at 32,768 tokens) while
     ``inkling2_relative_flex`` reads only their shape. Here it is a zero-stride view of that shape, and the eager bias
     rebuilds the values for its own layer."""
-    if cache is not None:
-        return UPSTREAM_GET_RELATIVE_DISTANCE(inputs_embeds, cache, is_sliding)
-    q_len = inputs_embeds.shape[1]
-    return torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, q_len)
+
+    @functools.wraps(upstream)
+    def get_relative_distance(inputs_embeds, cache, is_sliding):
+        if cache is not None:
+            return upstream(inputs_embeds, cache, is_sliding)
+        q_len = inputs_embeds.shape[1]
+        return torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, q_len)
+
+    return get_relative_distance
 
 
-def _relative_position_bias_forward(self, hidden_states, relative_distance, position_ids):
+def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
-    # A KV-cache decode step has fewer queries than keys and runs the eager attention.
-    q_len, kv_len = relative_distance.shape[-2:]
-    if not getattr(self, "emits_compact_logits", False) or q_len != kv_len:
-        if relative_distance.stride() == (0, 0):  # _get_relative_distance's stand-in for an uncached forward
-            positions = torch.arange(q_len, device=relative_distance.device)
-            relative_distance = positions[:, None] - positions[None, :]
-        return UPSTREAM_RELATIVE_POSITION_BIAS_FORWARD(self, hidden_states, relative_distance, position_ids)
-    relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-    relative_states = self.norm(relative_states, position_ids)
-    # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-    return (relative_states @ self.proj).transpose(1, 2)
+
+    def forward(self, hidden_states, relative_distance, position_ids):
+        # A KV-cache decode step has fewer queries than keys and runs the eager attention.
+        q_len, kv_len = relative_distance.shape[-2:]
+        if not getattr(self, "emits_compact_logits", False) or q_len != kv_len:
+            if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
+                positions = torch.arange(q_len, device=relative_distance.device)
+                relative_distance = positions[:, None] - positions[None, :]
+            return upstream(self, hidden_states, relative_distance, position_ids)
+        relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        relative_states = self.norm(relative_states, position_ids)
+        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
+        return (relative_states @ self.proj).transpose(1, 2)
+
+    return forward
 
 
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -163,91 +203,149 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
-@takes_legacy_cache_names
-def _short_convolution_forward(
-    self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs
-):
+def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
     one document runs the upstream forward."""
-    taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-    if not taps:
-        return UPSTREAM_SHORT_CONVOLUTION_FORWARD(
-            self, hidden_states, dynamic_input, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-        )
-    input_dtype = hidden_states.dtype
-    residual = hidden_states.float()
-    context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
-    weight = self.conv1d.weight.squeeze(1)
-    out = inkling2_modeling.causal_conv1d_fn(context, weight, self.conv1d.bias)
-    # Output t sums weight[:, K - 1 - lag] * x[t - lag]; remove the terms whose source token is another document's.
-    for lag, tokens in taps:
-        leaked = weight[:, self.conv_kernel_size - 1 - lag, None] * context[0][:, tokens - lag]
-        out = out.index_add(-1, tokens, -leaked.to(out.dtype).unsqueeze(0))
-    out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
-    return out.to(input_dtype)
+
+    @takes_legacy_cache_names
+    def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if not taps:
+            return upstream(
+                self,
+                hidden_states,
+                dynamic_input,
+                cache=cache,
+                conv_mask=conv_mask,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        input_dtype = hidden_states.dtype
+        residual = hidden_states.float()
+        context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
+        weight = self.conv1d.weight.squeeze(1)
+        out = inkling2_modeling.causal_conv1d_fn(context, weight, self.conv1d.bias)
+        # Output t sums weight[:, K - 1 - lag] * x[t - lag]; remove the terms whose source token is another document's.
+        for lag, tokens in taps:
+            leaked = weight[:, self.conv_kernel_size - 1 - lag, None] * context[0][:, tokens - lag]
+            out = out.index_add(-1, tokens, -leaked.to(out.dtype).unsqueeze(0))
+        out = (out.transpose(1, 2) + residual) / math.sqrt(self.conv_kernel_size + 1)
+        return out.to(input_dtype)
+
+    return forward
 
 
-@takes_legacy_cache_names
-def _dynamic_short_convolution_forward(
-    self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs
-):
+def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
     document; a row holding one document runs the upstream forward."""
-    taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-    if not taps:
-        return UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD(
-            self, hidden_states, dynamic_input, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-        )
-    kernel_size = self.conv_kernel_size
-    input_dtype = hidden_states.dtype
-    batch_size, seq_len, hidden_size = hidden_states.shape
-    dynamic_weights = self.weight_proj(dynamic_input).float()
-    dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
-    weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
-    # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
-    positions = self.document_positions[0]
-    reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
-    weights = weights * reach[None, :, None, None, :]
 
-    residual = hidden_states.float()
-    context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
-    context = F.pad(context, (kernel_size - 1, 0))
-    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
-    windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
-    out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
-    return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
+    @takes_legacy_cache_names
+    def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if not taps:
+            return upstream(
+                self,
+                hidden_states,
+                dynamic_input,
+                cache=cache,
+                conv_mask=conv_mask,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        kernel_size = self.conv_kernel_size
+        input_dtype = hidden_states.dtype
+        batch_size, seq_len, hidden_size = hidden_states.shape
+        dynamic_weights = self.weight_proj(dynamic_input).float()
+        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
+        weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
+        # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
+        positions = self.document_positions[0]
+        reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
+        weights = weights * reach[None, :, None, None, :]
+
+        residual = hidden_states.float()
+        context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
+        context = F.pad(context, (kernel_size - 1, 0))
+        windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
+        out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
+
+    return forward
 
 
-def apply_inkling2_patches() -> None:
-    router = inkling2_modeling.Inkling2TopKRouter
+_CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+
+
+def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
+    """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
+
+    def cls(name: str):
+        return getattr(modeling, f"{prefix}{name}")
+
+    router = cls("TopKRouter")
     if router.forward is _router_forward:
         return
+    upstream = {
+        "relative_distance": modeling.get_relative_distance,
+        "relative_position_bias": cls("RelativePositionBias").forward,
+        "short_convolution": cls("ShortConvolution").forward,
+        "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+    }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
-        UPSTREAM_GET_RELATIVE_DISTANCE, ("inputs_embeds", "cache", "is_sliding"), "_get_relative_distance"
+        upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
     verify_upstream_parameters(
-        UPSTREAM_RELATIVE_POSITION_BIAS_FORWARD,
+        upstream["relative_position_bias"],
         ("self", "hidden_states", "relative_distance", "position_ids"),
         "_relative_position_bias_forward",
     )
-    convolution_parameters = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
+    verify_upstream_parameters(upstream["short_convolution"], _CONVOLUTION_PARAMETERS, "_short_convolution_forward")
     verify_upstream_parameters(
-        UPSTREAM_SHORT_CONVOLUTION_FORWARD, convolution_parameters, "_short_convolution_forward"
+        upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
-        UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD, convolution_parameters, "_dynamic_short_convolution_forward"
-    )
-    verify_upstream_parameters(
-        UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
+        cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
     patch_layer_forward(router, _router_forward)
-    inkling2_modeling.get_relative_distance = _get_relative_distance
-    patch_layer_forward(inkling2_modeling.Inkling2BlockAttentionResidual, _block_attention_residual_forward)
-    patch_layer_forward(inkling2_modeling.Inkling2RelativePositionBias, _relative_position_bias_forward)
-    patch_layer_forward(inkling2_modeling.Inkling2ShortConvolution, _short_convolution_forward)
-    patch_layer_forward(inkling2_modeling.Inkling2DynamicShortConvolution, _dynamic_short_convolution_forward)
-    for cls in _DECODER_LAYER_CLASSES:
-        patch_layer_forward(cls, _decoder_layer_forward(cls.forward))
+    modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
+    patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(
+        cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
+    )
+    patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
+    patch_layer_forward(
+        cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+    )
+    for name in decoder_layers:
+        layer = cls(name)
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+
+
+def apply_inkling2_patches() -> None:
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
+    message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
+    message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
+    if message_residual.forward is not _message_attention_residual_forward:
+        verify_upstream_parameters(
+            message_residual.forward,
+            ("self", "block_states", "partial_block_states", "loop_layer_idx"),
+            "_message_attention_residual_forward",
+        )
+        verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
+    _patch_module(
+        inkling2_loop_modeling,
+        "Inkling2Loop",
+        ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
+    )
+    if message_residual.forward is not _message_attention_residual_forward:
+        patch_layer_forward(message_residual, _message_attention_residual_forward)
+        patch_layer_forward(message_gate, _message_gate_forward)
+    # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
+    # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
+    for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
+        setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
