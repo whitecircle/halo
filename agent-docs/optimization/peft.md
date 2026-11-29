@@ -390,10 +390,11 @@ any adapter. The shared tensor matters where the trained policy is written out a
   the config untied ([Checkpoints](../reference/checkpoints.md#exported-configjson)).
 - The [streaming merge](#streaming-merge) refuses an adapter on either half, since it keeps the base's key set and
   config. It reads the tie as `from_pretrained` does: the config ties the pair, and the base does not store both
-  halves under keys of their own with different values. A config that says tied over two different stored tensors
-  loads untied, and an adapter on either half merges there. Where the meta device cannot build the base's class, no
-  shell shows which tensors the tie joins, so over a config that ties the pair the merge refuses any adapter that
-  rewrites a dense tensor. A dense adapter merges in memory instead.
+  halves under keys of their own with different values. On a composite the flag counts at the root, which transformers
+  reads, and at the text level, which vLLM reads, not on a vision tower. A config that says tied over two different
+  stored tensors loads untied, and an adapter on either half merges there. Where the meta device cannot build the
+  base's class, no shell shows which tensors the tie joins, so over a config that ties the pair the merge refuses any
+  adapter that rewrites a dense tensor. A dense adapter merges in memory instead.
 - A run with native expert LoRA and a LoRA on either half has no export at all: the in-memory merge refuses expert
   LoRA, and the streaming merge and the merged save refuse the LoRA on the tied half. Construction refuses it,
   whatever `merge_expert_lora_on_save` says (`reject_unexportable_tied_embedding_lora`). Such a run takes the half as

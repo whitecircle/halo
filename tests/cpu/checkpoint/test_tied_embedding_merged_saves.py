@@ -12,7 +12,7 @@ import torch
 from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
 from halo.checkpoint.format import SAFETENSORS_INDEX_FILE
 from halo.checkpoint.parallel.ep import save_ep_gathered_checkpoint
@@ -22,6 +22,7 @@ from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from tests.common.adapters import randomize_adapters
 from tests.common.checkpoint_io import save_context
 from tests.common.grown_vocab import GROWING_TOKENS, build_word_level_checkpoint, grow_vocabulary
+from tests.common.tiny_models import TINY_QWEN3_VL_FAMILY, build_tiny_family_checkpoint
 
 HEAD_KEY = "lm_head.weight"
 EMBEDDING_KEY = "model.embed_tokens.weight"
@@ -263,6 +264,90 @@ def test_the_streaming_merge_refuses_a_tied_pair_stored_twice_with_equal_values(
     with pytest.raises(ValueError, match="ties to another tensor"):
         merge_peft_adapter(adapter_dir, merged_dir, streaming=True, verbose=False)
     assert not os.path.exists(merged_dir), "a refusal must leave no output"
+
+
+def _composite_base_stored_twice(directory: str, flags: dict[str, bool]) -> None:
+    """A tiny Qwen3-VL storing its head beside its input embedding with equal values, the tie flag set on ``flags``'
+    config levels (``""`` the root) and on no other."""
+
+    def copy_embedding_into_head(model) -> None:
+        model.lm_head.weight.data.copy_(model.get_input_embeddings().weight.data)
+
+    build_tiny_family_checkpoint(TINY_QWEN3_VL_FAMILY, directory, edit=copy_embedding_into_head)
+
+    def set_flags(config: dict) -> None:
+        for path, level in (
+            ("", config),
+            ("text_config", config["text_config"]),
+            ("vision_config", config["vision_config"]),
+        ):
+            level.pop("tie_word_embeddings", None)
+            if path in flags:
+                level["tie_word_embeddings"] = flags[path]
+
+    _edit_json(os.path.join(directory, "config.json"), set_flags)
+
+
+def _composite_head_adapter(tmp_path, flags: dict[str, bool], *, load_ties: bool) -> tuple[PeftModel, str, str]:
+    """A head adapter over :func:`_composite_base_stored_twice`, saved; ``load_ties`` is the premise checked."""
+    base_dir, adapter_dir, merged_dir = (str(tmp_path / name) for name in ("base", "adapter", "merged"))
+    _composite_base_stored_twice(base_dir, flags)
+    base = AutoModelForImageTextToText.from_pretrained(base_dir, dtype=torch.float32)
+    assert (base.get_input_embeddings().weight is base.get_output_embeddings().weight) is load_ties, "premise"
+    trained = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["lm_head"]))
+    randomize_adapters(trained, std=0.5)
+    trained.save_pretrained(adapter_dir, save_embedding_layers=False)
+    return trained, adapter_dir, merged_dir
+
+
+@pytest.mark.parametrize(
+    ("flags", "load_ties"),
+    [({"": True, "text_config": False}, True), ({"": False, "text_config": True}, False)],
+    ids=["root", "text"],
+)
+def test_the_streaming_merge_reads_a_composites_tie_off_its_root_and_text_levels(tmp_path, flags, load_ties):
+    """transformers' composite class ties by the root's flag and vLLM's language model by the text level's."""
+    _, adapter_dir, merged_dir = _composite_head_adapter(tmp_path, flags, load_ties=load_ties)
+
+    with pytest.raises(ValueError, match="ties to another tensor"):
+        merge_peft_adapter(adapter_dir, merged_dir, streaming=True, verbose=False)
+    assert not os.path.exists(merged_dir), "a refusal must leave no output"
+
+
+def test_the_streaming_merge_folds_a_head_a_vision_towers_flag_alone_declares_tied(tmp_path):
+    """That flag describes the tower, which holds no word embedding: neither engine ties the language pair by it."""
+    trained, adapter_dir, merged_dir = _composite_head_adapter(
+        tmp_path, {"": False, "vision_config": True}, load_ties=False
+    )
+
+    merge_peft_adapter(adapter_dir, merged_dir, streaming=True, verbose=False)
+
+    reloaded = AutoModelForImageTextToText.from_pretrained(merged_dir, dtype=torch.float32)
+    assert reloaded.get_input_embeddings().weight is not reloaded.get_output_embeddings().weight
+    torch.testing.assert_close(_logits(reloaded), _logits(trained), rtol=0, atol=0.1)
+
+
+@pytest.mark.parametrize("base", ["twice_stored_tied_base_dir", "flag_only_tied_base_dir"])
+def test_the_streaming_merge_reads_neither_stored_half_for_an_adapter_off_the_pair(
+    request, tmp_path, monkeypatch, base
+):
+    """Only a rewrite of a half needs the stored values compared, and each half is a whole vocabulary matrix."""
+    base_dir = request.getfixturevalue(base)
+    adapter_dir, merged_dir = str(tmp_path / "adapter"), str(tmp_path / "merged")
+    _saved_adapter(base_dir, ATTENTION_ONLY, adapter_dir)
+    read = []
+
+    class RecordingReader(adapter_stream_merge.StreamingCheckpointReader):
+        def get(self, key: str) -> torch.Tensor:
+            read.append(key)
+            return super().get(key)
+
+    monkeypatch.setattr(adapter_stream_merge, "StreamingCheckpointReader", RecordingReader)
+
+    merge_peft_adapter(adapter_dir, merged_dir, streaming=True, verbose=False)
+
+    assert not read, f"the merge read {read} for an adapter on neither half"
+    assert _embedding_keys(merged_dir) == {HEAD_KEY, EMBEDDING_KEY}
 
 
 def _refuse_meta_shell(*args, **kwargs):

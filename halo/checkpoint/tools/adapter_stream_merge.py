@@ -60,7 +60,7 @@ from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, 
 from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
 from halo.model_loading.tokenizer_setup import load_processing_class
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, is_sink_key, neutralized_sink_value
-from halo.models.introspection.config_access import ties_word_embeddings
+from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX, plain_module_name
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -386,7 +386,8 @@ def _release_slot_dtypes(layers: dict[str, _ExpertLayer], base: dict[str, _Store
 
 
 class _LiveNames(NamedTuple):
-    """The base's module-tree tensor names: the key each is stored under, and those sharing one tensor (a tied pair)."""
+    """The base's module-tree tensor names: the key each is stored under, and those sharing one tensor (a tied pair)
+    where the adapter rewrites a half of it."""
 
     stored: dict[str, str]
     tied: frozenset[str]
@@ -398,18 +399,20 @@ def _stored_tensors_equal(base_dir: str, first: str, second: str) -> bool:
     return a.shape == b.shape and torch.equal(a, b)
 
 
-def _tied_names(shell: torch.nn.Module, config, stored: dict[str, str], base_dir: str) -> frozenset[str]:
-    """The weight names of ``shell``'s input embedding and output head where the load ties the pair, as
-    ``from_pretrained`` decides: ``config`` ties it, and the base does not store each half under a key of its own with
-    different values. Read off the config and the stored values, as a shell built on the meta device holds the pair as
-    two tensors."""
+def _tied_names(
+    shell: torch.nn.Module, stored: dict[str, str], base_dir: str, rewritten: Collection[str]
+) -> frozenset[str]:
+    """The weight names of ``shell``'s input embedding and output head, for a config that ties the pair, where
+    ``rewritten`` holds either and the load ties them as ``from_pretrained`` decides: the base does not store each half
+    under a key of its own with different values. Read off the stored values, as a shell built on the meta device holds
+    the pair as two tensors."""
     head = embedding_module(shell, "output")
-    if head is None or not ties_word_embeddings(config):
-        return frozenset()
     embedding = embedding_module(shell, "input")
-    if embedding is None:
+    if head is None or embedding is None:
         return frozenset()
     names = frozenset(f"{find_module_path(shell, module)}.weight" for module in (embedding, head))
+    if names.isdisjoint(rewritten):
+        return frozenset()
     keys = sorted({stored[name] for name in names if name in stored})
     if len(keys) == 2 and not _stored_tensors_equal(base_dir, *keys):
         return frozenset()
@@ -420,7 +423,8 @@ def _live_names(
     base_dir: str, base_keys: Collection[str], required: Collection[str], trust_remote_code: bool, remedy: str
 ) -> _LiveNames:
     """Each tensor name of the base's module tree → the key ``base_dir`` stores it under, planned as ``from_pretrained``
-    renames the checkpoint onto the config's widest class, built without weights, and the names its tied tensors take.
+    renames the checkpoint onto the config's widest class, built without weights, and the tied pair's names where
+    ``required`` holds a half of it.
     A name the load fuses or splits out of other keys, or that no stored key supplies, has no entry. Raises for a
     remote-code config (an ``auto_map``) under ``trust_remote_code=False``. A class the meta device cannot build maps
     every stored key to itself when the base stores each ``required`` name verbatim; it raises naming ``remedy`` where
@@ -437,12 +441,15 @@ def _live_names(
             f"{e} The streaming merge reads the base's config to build its class without weights and find the key "
             f"each adapter target is stored under: pass --trust_remote_code for a remote-code base you trust."
         ) from e
+    # transformers' composite class ties by the root's flag, its text class and vLLM by the text level's; a sibling
+    # tower's flag describes that tower.
+    declares_tie = any(getattr(level, TIE_WORD_EMBEDDINGS_FLAG, False) for level in config_sources(config))
     try:
         shell = instantiate_on_meta(
             base_dir, resolve_auto_model_class(config), config, trust_remote_code=trust_remote_code, config_only=True
         )
     except MetaShellBuildError as e:
-        if required and ties_word_embeddings(config):
+        if required and declares_tie:
             raise ValueError(
                 f"{e} The base's config ties its input embedding to its output head (tie_word_embeddings), and without "
                 f"the shell the streaming merge cannot tell whether the {len(required)} tensor(s) the adapter rewrites "
@@ -458,7 +465,7 @@ def _live_names(
     namespace = CheckpointNamespace.of(shell)
     plan = build_key_plan(base_keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix)
     stored = plan.live_renames()
-    return _LiveNames(stored, _tied_names(shell, config, stored, base_dir))
+    return _LiveNames(stored, _tied_names(shell, stored, base_dir, required) if declares_tie else frozenset())
 
 
 def _read_balancing_sidecar(adapter_dir: str) -> dict[str, torch.Tensor]:
