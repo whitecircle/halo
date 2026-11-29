@@ -106,11 +106,61 @@ def test_an_sglang_image_with_the_mix_up_patch_passes_for_a_family_that_needs_it
         server.close()
 
 
-def test_flash_next_needs_exactly_the_patch_the_image_names():
-    """The client's requirement must be a name the image's patch table reports."""
+def test_each_family_needs_exactly_the_patch_the_image_names():
+    """The client's requirement must be a name the image's patch table reports: Flash-Next's mix-up loader, and the
+    Llava processor every ``mistral3`` update clears."""
     patch_names = load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES
-    assert set(SGLangWeightSyncClient.REQUIRED_PATCHES) == set(QWEN4_EXP.model_types)
+    assert {
+        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
+        "mistral3": "llava_selected_processor",
+    } == SGLangWeightSyncClient.REQUIRED_PATCHES
     assert set(SGLangWeightSyncClient.REQUIRED_PATCHES.values()) <= set(patch_names)
+
+
+# Ministral 3's llama-4 query scale start (``original_max_position_embeddings``).
+_SCALE_START = 16384
+
+
+@pytest.mark.parametrize(
+    ("config_format", "window", "refused"),
+    [("auto", 262144, True), ("hf", 262144, True), ("auto", None, True), ("hf", _SCALE_START, False)]
+    + [("mistral", 262144, False)],
+    ids=["auto", "hf", "auto-no-window", "hf-capped", "mistral"],
+)
+def test_a_vllm_server_not_known_to_scale_queries_is_held_to_the_scale_start(config_format, window, refused):
+    """vLLM applies the llama-4 query scale only off a params.json config, and names its launch flag, not what ``auto``
+    resolved to: only ``--config-format mistral`` is known scaled."""
+    server = FakeVLLMServer()
+    try:
+        server.config_format, server.max_model_len = config_format, window
+        _verify(server, VLLMWeightSyncClient, is_moe=False)
+        if refused:
+            with pytest.raises(ValueError, match=f"--max-model-len {_SCALE_START}, or with --config-format mistral"):
+                _verify(server, VLLMWeightSyncClient, is_moe=False, llama_4_scale_start=_SCALE_START)
+        else:
+            _verify(server, VLLMWeightSyncClient, is_moe=False, llama_4_scale_start=_SCALE_START)
+    finally:
+        server.close()
+
+
+def test_sglang_is_never_held_to_the_scale_start():
+    """SGLang reads ``llama_4_scaling_beta`` off the rope parameters, as the trainer does."""
+    server = FakeSGLangServer()
+    try:
+        _verify(server, SGLangWeightSyncClient, is_moe=False, llama_4_scale_start=_SCALE_START)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("script", [_ENV_SCRIPT, _ONLINE_SCRIPT], ids=["environmental", "online"])
+def test_each_script_hands_the_preflight_the_scale_start(script):
+    """A script that drops the keyword leaves a vLLM server that skips the scale unrefused."""
+    requirements = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
+        for node in ast.walk(ast.parse(script.read_text()))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
+    ]
+    assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
 
 
 def test_a_report_that_cannot_be_read_does_not_stop_a_vllm_group_forming(caplog):

@@ -96,7 +96,11 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             "fused pair, and no end-to-end sync has been validated for the family"
         ),
     }
-    REQUIRED_PATCHES = dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up")
+    REQUIRED_PATCHES = {
+        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
+        # Every update of a ``mistral3`` composite answers 500 without it (docker/sglang/patches/patch_sglang.py).
+        "mistral3": "llava_selected_processor",
+    }
     # The MLA loaders fuse this pair from a cache local to one ``load_weights`` call and silently drop a lone half.
     CO_LOADED_PARAM_GROUPS = (("self_attn.q_a_proj.weight", "self_attn.kv_a_proj_with_mqa.weight"),)
     ADAPTER_SYNC_REFUSAL = None

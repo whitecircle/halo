@@ -94,6 +94,9 @@ class ServerFlags(NamedTuple):
     queued_request_cap: int | None = None
     # The engine's prefill/decode disaggregation role; "null" where it serves both.
     disaggregation_mode: str | None = None
+    # Whether the engine applies a text tower's llama-4 query scale (``llama_4_scaling_beta``), as the trainer does.
+    scales_llama_4_queries: bool | None = None
+    max_model_len: int | None = None
     # The engine's own launch facts (parallel sizes, batch caps, attention and graph modes), logged and never compared.
     extras: Mapping[str, object] = MappingProxyType({})
 

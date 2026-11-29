@@ -15,7 +15,7 @@ from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
 from halo.diagnostics.profiling import log_cuda_memory
-from halo.distributed.expert_parallel.families.roster import ep_layer_classes_for_config
+from halo.distributed.expert_parallel.families.roster import ep_layer_classes, ep_layer_classes_for_config
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.lora_fold import lora_folded_data
@@ -37,6 +37,7 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
+from halo.models.moe.family_specs import moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -139,37 +140,56 @@ _TRAIN_OFFLINE = (
     "Online and environmental GRPO cannot train it. Train it offline: offline GRPO needs no server "
     "(agent-docs/training-methods/grpo/offline.md)."
 )
+_PUSH_THE_BASE = "Set rollout_adapter_sync: false: a full-weight sync into it is validated on both engines."
+# Composite spelling → the dense text towers under it whose full-weight sync both engines took in a GPU row
+# (tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3, Ministral 3 3B). No adapter sync into one ran.
+_SYNCED_DENSE_TOWERS: dict[str, frozenset[str]] = {"mistral3": frozenset({"ministral3"})}
 
 
-def _dense_tower_reason(config, family_layers: list[str]) -> str:
+def _synced_dense_tower(config) -> bool:
+    tower = text_config(config)
+    return tower is not config and getattr(tower, "model_type", None) in _SYNCED_DENSE_TOWERS.get(
+        getattr(config, "model_type", None), frozenset()
+    )
+
+
+def dense_tower_refusal(config, *, adapter_sync: bool = False) -> str | None:
+    """Why no weight sync takes ``config``, read off the config alone: a dense model under a spelling a MoE family
+    claims, other than a composite whose full-weight sync was validated (``mistral3`` over ``ministral3``: Ministral 3,
+    Devstral Small 2), which ``adapter_sync`` still refuses. ``None`` for any other config. The caller adds the
+    remedy that fits it (:func:`dense_tower_remedy` for a GRPO run)."""
+    spellings = moe_family_spellings(config)
+    if not spellings or has_routed_experts(config):
+        return None
+    synced = _synced_dense_tower(config)
+    if synced and not adapter_sync:
+        return None
+    family_layers = sorted(cls.__name__ for cls in ep_layer_classes() if vars(cls).get("FAMILY") in spellings)
     tower = text_config(config)
     dense = f"its {getattr(tower, 'model_type', None)} text tower is dense" if tower is not config else "it is dense"
+    route = "no rollout_adapter_sync" if synced else "no weight sync"
     return (
         f"model_type {sorted(config_model_types(config))} is a spelling of the MoE family {', '.join(family_layers)}, "
-        f"but this checkpoint has no routed experts: {dense}, and no weight sync into a dense model under that "
+        f"but this checkpoint has no routed experts: {dense}, and {route} into a dense model under that "
         f"spelling has been validated (agent-docs/infrastructure/rollout-servers.md#construction-gates)."
     )
 
 
-def dense_tower_refusal(config) -> str | None:
-    """Why no weight sync takes ``config``, read off the config alone: a dense model under a spelling a MoE family
-    claims (Ministral 3 and Devstral Small 2, ``mistral3`` over ``ministral3``). ``None`` for any other config. The
-    caller adds the remedy that fits it."""
-    family_layers = sorted({cls.__name__ for cls in ep_layer_classes_for_config(config)})
-    if not family_layers or has_routed_experts(config):
-        return None
-    return _dense_tower_reason(config, family_layers)
+def dense_tower_remedy(config) -> str:
+    """What a GRPO run :func:`dense_tower_refusal` refuses can do instead."""
+    return _PUSH_THE_BASE if _synced_dense_tower(config) else _TRAIN_OFFLINE
 
 
-def _reject_dense_tower_of_a_family_spelling(config) -> None:
+def _reject_dense_tower_of_a_family_spelling(config, *, adapter_sync: bool) -> None:
     """Ahead of the load :func:`_reject_stock_tree` would refuse after."""
-    if (reason := dense_tower_refusal(config)) is not None:
-        raise ValueError(f"{reason} {_TRAIN_OFFLINE}")
+    if (reason := dense_tower_refusal(config, adapter_sync=adapter_sync)) is not None:
+        raise ValueError(f"{reason} {dense_tower_remedy(config)}")
 
 
-def _reject_stock_tree(config, family_layers: list[str], client_cls) -> None:
+def _reject_stock_tree(config, family_layers: list[str], client_cls, *, adapter_sync: bool) -> None:
     """A model with no live EP layer forwards its stock module tree, whose expert names no validated sync reads. Only a
-    dense model with no MoE family's spelling passes."""
+    dense model passes, under no MoE family's spelling or a composite one validated for it
+    (:func:`dense_tower_refusal`)."""
     model_types = sorted(config_model_types(config))
     routed = has_routed_experts(config)
     if family_layers and routed:
@@ -182,8 +202,8 @@ def _reject_stock_tree(config, family_layers: list[str], client_cls) -> None:
             f"weights. Set use_grouped_gemm: true (the torchrun default), which installs the EP layers at "
             f"expert_parallel_size 1 too."
         )
-    if family_layers:
-        raise ValueError(f"{_dense_tower_reason(config, family_layers)} {_TRAIN_OFFLINE}")
+    if (reason := dense_tower_refusal(config, adapter_sync=adapter_sync)) is not None:
+        raise ValueError(f"{reason} {dense_tower_remedy(config)}")
     if routed:
         raise ValueError(
             f"model_type {model_types} is a MoE with no Halo EP family, so no expert layout has been validated against "
@@ -285,7 +305,7 @@ def reject_unsyncable_config(
     _reject_refused_families(
         [(registry, cls) for cls in ep_layer_classes_for_config(config)], client_cls, adapter_sync=adapter_sync
     )
-    _reject_dense_tower_of_a_family_spelling(config)
+    _reject_dense_tower_of_a_family_spelling(config, adapter_sync=adapter_sync)
     _reject_unquantizable_rollout(config, backend, precision)
 
 
@@ -300,7 +320,9 @@ def _reject_engine_fit(
     families = _named_families(model, ep_layers)
     _reject_refused_families(families, client_cls, adapter_sync=adapter_sync)
     if not ep_layers:
-        _reject_stock_tree(config, sorted({cls.__name__ for _where, cls in families}), client_cls)
+        _reject_stock_tree(
+            config, sorted({cls.__name__ for _where, cls in families}), client_cls, adapter_sync=adapter_sync
+        )
     for where, layer in ep_layers.items():
         for attr in _engine_loaded_buffer_attrs(layer, config):
             try:

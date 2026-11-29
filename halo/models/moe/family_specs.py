@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.introspection.config_access import config_sources, text_config
+from halo.models.introspection.config_access import config_model_types, text_config
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_layout import (
     GLU_PROJECTIONS,
@@ -341,7 +341,7 @@ LFM2 = MoEFamilySpec(
 MISTRAL4 = MoEFamilySpec(
     # The published Mistral-Small-4 checkpoints are composite: ``mistral3`` wrapping a ``mistral4`` text tower. The
     # root spelling stays for the lookups that read the root type alone; a dense ``ministral3`` or ``mistral`` tower
-    # under it is no Mistral 4.
+    # under it resolves to no family (:func:`find_moe_family_spec_for_config`).
     model_types=("mistral4", "mistral3"),
     shared_expert_attrs=("shared_experts",),
 )
@@ -459,17 +459,22 @@ def moe_model_types() -> frozenset[str]:
 
 
 def find_moe_family_spec_for_config(config) -> MoEFamilySpec | None:
-    """The wrapper's ``model_type`` first, then its text sub-config's, where a multimodal checkpoint declares it."""
-    for source in config_sources(config):
-        if spec := find_moe_family_spec(getattr(source, "model_type", None)):
-            return spec
-    return None
+    """The family of ``config``'s text tower, the root's own type where it has none. A composite spelling
+    (``mistral3``, ``lfm2_vl``, ``cohere2_vision``) names a family only through a tower of that family, as the same
+    spelling also wraps dense towers (``ministral3``, ``mistral``, ``lfm2``, ``cohere2``). The lookups that read a
+    checkpoint's root type alone (the sharded EP save and its merge, the expert-adapter merge) take
+    :func:`find_moe_family_spec`."""
+    if config is None:
+        return None
+    return find_moe_family_spec(
+        getattr(text_config(config), "model_type", None) or getattr(config, "model_type", None)
+    )
 
 
-def find_moe_family_spec_for_tower(config) -> MoEFamilySpec | None:
-    """The family of ``config``'s text tower alone. A composite spelling (``mistral3``, ``lfm2_vl``,
-    ``cohere2_vision``) also wraps dense towers, which no MoE family's facts describe."""
-    return find_moe_family_spec(getattr(text_config(config), "model_type", None)) if config is not None else None
+def moe_family_spellings(config) -> frozenset[MoEFamilySpec]:
+    """Every family a ``model_type`` of ``config`` spells, the composite's root included: what a dense tower under a
+    family's composite spelling (:func:`find_moe_family_spec_for_config` names none) is refused by."""
+    return frozenset(spec for model_type in config_model_types(config) if (spec := find_moe_family_spec(model_type)))
 
 
 def llama_4_scaling_beta(config) -> float:
@@ -478,6 +483,16 @@ def llama_4_scaling_beta(config) -> float:
     tower = text_config(config) if config is not None else None
     rope = getattr(tower, "rope_parameters", None) or {}
     return float(rope.get("llama_4_scaling_beta") or 0.0)
+
+
+def llama_4_query_scale_start(config) -> int | None:
+    """The first position the text tower's llama-4 query scale moves (its ``original_max_position_embeddings``), ``None``
+    for a tower that scales no query (:func:`llama_4_scaling_beta` of 0)."""
+    if llama_4_scaling_beta(config) <= 0:
+        return None
+    tower = text_config(config)
+    start = (getattr(tower, "rope_parameters", None) or {}).get("original_max_position_embeddings")
+    return int(start or tower.original_max_position_embeddings)
 
 
 def composite_text_layout(spec: MoEFamilySpec | None) -> CompositeTextLayout:
@@ -489,7 +504,7 @@ def composite_text_layout(spec: MoEFamilySpec | None) -> CompositeTextLayout:
 def attention_reads_row_positions(config) -> bool:
     """Whether the text tower's attention reads a token's row index: its family says so, or it scales queries by
     position (a nonzero llama-4 beta). Read off the tower, since a composite also wraps dense towers."""
-    spec = find_moe_family_spec_for_tower(config)
+    spec = find_moe_family_spec_for_config(config)
     return (spec is not None and spec.attention_reads_row_positions) or llama_4_scaling_beta(config) > 0
 
 

@@ -100,6 +100,9 @@ class ServerRequirements(NamedTuple):
     """The trained model's ``model_type`` spellings, which pick the toolkit image its family is served from."""
     patches: frozenset[str] = frozenset()
     """Image patches the served model's updates need (``WeightSyncClientBase.REQUIRED_PATCHES``)."""
+    llama_4_scale_start: int | None = None
+    """The first position the trained tower's llama-4 query scale moves
+    (:func:`~halo.models.moe.family_specs.llama_4_query_scale_start`); ``None`` for a tower with none."""
 
 
 def _no_tool_parser(client_cls: type[WeightSyncClientBase]) -> str:
@@ -138,6 +141,26 @@ def _quantization_refusals(flags: ServerFlags, needs: ServerRequirements) -> lis
     return []
 
 
+def _unscaled_queries_refusal(
+    client_cls: type[WeightSyncClientBase], flags: ServerFlags, needs: ServerRequirements
+) -> str | None:
+    """A server that may skip the tower's llama-4 query scale (vLLM on a Ministral 3 ``config.json``) scores every
+    token from the scale's start on differently from the trainer, so its window must end there."""
+    start = needs.llama_4_scale_start
+    if start is None or flags.scales_llama_4_queries is not False:
+        return None
+    if flags.max_model_len is not None and flags.max_model_len <= start:
+        return None
+    window = f"its window of {flags.max_model_len} reaches" if flags.max_model_len else "it reports no window short of"
+    return (
+        f"it was launched without --config-format mistral, and on a config.json "
+        f"{client_cls.ENGINE_RELEASE} applies no llama-4 query scale, while the trainer scales every query from "
+        f"position {start} on, so every token past it is scored off-policy with no error, and {window} past it. Serve "
+        f"with --max-model-len {start}, or with --config-format mistral on a checkpoint that ships the release's "
+        f"params.json, which applies the scale."
+    )
+
+
 def _server_flag_refusals(
     client_cls: type[WeightSyncClientBase], flags: ServerFlags, needs: ServerRequirements
 ) -> list[str]:
@@ -168,6 +191,8 @@ def _server_flag_refusals(
         )
     if needs.sends_tools and flags.tool_call_parser == "":
         refusals.append(_no_tool_parser(client_cls))
+    if (refusal := _unscaled_queries_refusal(client_cls, flags, needs)) is not None:
+        refusals.append(refusal)
     if needs.sends_tools and flags.strict_tool_calling:
         refusals.append(
             "VLLM_ENFORCE_STRICT_TOOL_CALLING is on, so a parser with a default strict level samples tool-bearing "
