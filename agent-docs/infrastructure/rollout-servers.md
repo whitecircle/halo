@@ -566,13 +566,19 @@ model load and the server preflights:
   one (`use_grouped_gemm: false` at `ep_size: 1`): the experts ship in the layout the EP layer's gather
   emits, and the stock tree's fused tensors under module names are dropped by the engine's loader with no
   error; `use_grouped_gemm: true` (the torchrun default) installs the EP layers. A dense checkpoint under a
-  spelling a MoE family claims (`lfm2_vl` over `lfm2`, `mistral3` over `mistral`, `gemma4` with
-  `enable_moe_block: false`): no `use_grouped_gemm` remedy applies, so train it offline. Any MoE with no
+  spelling a MoE family claims (`lfm2_vl` over `lfm2`, `mistral3` over `ministral3` for Ministral 3 and Devstral
+  Small 2 or over `mistral` for Mistral Small 3.x, `gemma4` with `enable_moe_block: false`):
+  `reject_unsyncable_config` refuses it off the config, before the load, as no weight sync into its composite
+  class has been validated and no `use_grouped_gemm` remedy applies, so train it offline. Any MoE with no
   family spec, read off the config's routed-expert count: SGLang's loaders drop its fused experts with a
   `200`, vLLM's take them only where the checkpoint spells `gate_proj`/`up_proj` and drop `w1`/`w3` names,
   and no sync into one has run. Train it offline, or [add the family](../models/adding-a-model.md).
 - **A bnb-quantized (QLoRA) base**, and PEFT LoRA on a weight the dense push does not send (EP expert
   weights take native expert LoRA instead).
+- **An adapter on one half of a tied embedding pair**: a LoRA or a `modules_to_save` copy on `embed_tokens` or
+  `lm_head` of a model with `tie_word_embeddings: true`. Training computes the two halves with different weights,
+  while a server launched from the checkpoint holds them as one tensor: vLLM ties the head's parameter to the
+  embedding's and SGLang shares the module ([PEFT → Tied embedding pairs](../optimization/peft.md#tied-embedding-pairs)).
 - **GptOss without live sinks.** `reset_sinks: true` under `flash_attention_2` removes the sinks, and
   the sync forwards `named_parameters()` only, so the server keeps the pretrained sinks against a
   sink-free trainer, permanently off-policy. On-policy GptOss needs `reset_sinks: false` with FA4 or

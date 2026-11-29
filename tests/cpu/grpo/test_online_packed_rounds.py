@@ -140,7 +140,7 @@ def test_the_loss_forward_runs_the_slots_the_old_pass_binned(monkeypatch):
     (plan,) = plans
     old_pass, loss_forward = calls[: plan.num_bins], calls[plan.num_bins :]
     assert sorted(old_pass) == sorted(plan.bin_sizes)
-    assert loss_forward == [plan.rows_per_bin] * plan.num_bins, "one packed call per real slot, no-op slots run none"
+    assert loss_forward == plan.bin_sizes, "one packed call per real slot on its bin's rows, no-op slots run none"
     assert plan.num_bins < _SLOTS
 
 

@@ -242,16 +242,17 @@ class PackedRoundMixin:
         return self._build_slot_view(inputs)
 
     def _build_slot_view(self, slot: dict) -> dict:
-        """The micro-step's ``[rows_per_bin, width]`` view of the round: real rows by index, filler rows inert. A no-op
-        slot carries only its flag."""
-        rows = slot[SLOT_ROWS_KEY].tolist()
+        """The micro-step's view of the round: its bin's rows and no filler, so the loss forward carries the tokens
+        the plan capped, or one inert row where this rank holds none for the bin. A no-op slot carries only its
+        flag."""
         if not slot[SLOT_ACTIVE_KEY][0]:
             return {SLOT_IS_ACTIVE_KEY: False}
         store = self._round_store
-        positions = [i for i, row in enumerate(rows) if row >= 0]
         device = store["advantages"].device
-        sources = torch.tensor([rows[i] for i in positions], dtype=torch.long, device=device)
-        targets = torch.tensor(positions, dtype=torch.long, device=device)
+        sources = torch.tensor(
+            [row for row in slot[SLOT_ROWS_KEY].tolist() if row >= 0], dtype=torch.long, device=device
+        )
+        rows = max(sources.numel(), 1)
         round_rows = store["advantages"].size(0)
         view: dict = {"num_items_in_batch": slot["num_items_in_batch"], SLOT_IS_ACTIVE_KEY: True}
         for key, value in store.items():
@@ -266,13 +267,13 @@ class PackedRoundMixin:
             filler = (
                 self.pad_token_id if key in ("prompt_ids", "completion_ids") else self.PACKED_FILLER_VALUES.get(key, 0)
             )
-            gathered = value.new_full((len(rows), *value.shape[1:]), filler)
-            gathered[targets] = value[sources]
+            gathered = value.new_full((rows, *value.shape[1:]), filler)
+            gathered[: sources.numel()] = value[sources]
             view[key] = gathered
-        fillers = torch.tensor([i for i, row in enumerate(rows) if row < 0], dtype=torch.long, device=device)
-        view["prompt_mask"][fillers, -1] = True
+        if not sources.numel():
+            view["prompt_mask"][0, -1] = True
         steps = self.args.steps_per_generation
-        view[LOSS_SCALE_KEY] = len(rows) * steps / round_rows if self.loss_type in ROW_MEAN_LOSS_TYPES else 1.0
+        view[LOSS_SCALE_KEY] = rows * steps / round_rows if self.loss_type in ROW_MEAN_LOSS_TYPES else 1.0
         return view
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):

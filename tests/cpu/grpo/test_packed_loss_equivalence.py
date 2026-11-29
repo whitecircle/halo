@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""TRL's real loss over packed micro-batches (filler rows, leading no-op slots) sums to the legacy one-row-per-chunk
-window for every admitted loss type, because row-mean losses are rescaled by ``rows_per_bin * steps_per_generation /
-round_rows`` and token-global ones are not."""
+"""TRL's real loss over packed micro-batches (bins of unequal row counts, leading no-op slots) sums to the legacy
+one-row-per-chunk window for every admitted loss type, because row-mean losses are rescaled by a slot's ``rows *
+steps_per_generation / round_rows`` and token-global ones are not."""
 
 import dataclasses
 import re
@@ -55,7 +55,8 @@ def _legacy(batch: dict, loss_type: str, iterations: int) -> tuple[float, list[t
     return train_window(host, batch)
 
 
-def _packed(batch: dict, loss_type: str, iterations: int, *, scaled: bool = True):
+def _packed(batch: dict, loss_type: str, iterations: int, *, rescale: float | None = 1.0):
+    """``rescale`` multiplies the trainer's own loss scale; ``None`` drops the scale."""
     host = packed_host(
         tiny_llama(_VOCAB, 0),
         slots=_SLOTS,
@@ -63,8 +64,10 @@ def _packed(batch: dict, loss_type: str, iterations: int, *, scaled: bool = True
         loss_type=loss_type,
         accelerator=single_process_accelerator(),
     )
-    if not scaled:
-        host._scale_packed_loss = lambda loss, inputs: loss
+    scale_packed_loss = host._scale_packed_loss
+    host._scale_packed_loss = (
+        lambda loss, inputs: loss if rescale is None else scale_packed_loss(loss, inputs) * rescale
+    )
     return train_window(host, batch, _plan(batch))
 
 
@@ -87,23 +90,20 @@ def test_without_the_rescale_only_the_token_global_losses_survive_packing(loss_t
     iterations = 2
     batch = _round()
     legacy = _legacy(batch, loss_type, iterations)
-    raw = _packed(batch, loss_type, iterations, scaled=False)
-    rows, ga = _plan(batch).rows_per_bin, _SLOTS * iterations
+    raw = _packed(batch, loss_type, iterations, rescale=None)
     if loss_type in TOKEN_GLOBAL_LOSS_TYPES:
         assert _close(raw, legacy)
         return
     assert not _close(raw, legacy)
-    exact = rows * _SLOTS / _ROWS
-    assert _close((raw[0] * exact, [g * exact for g in raw[1]]), legacy)
-    off = rows * ga / _ROWS
-    assert not _close((raw[0] * off, [g * off for g in raw[1]]), legacy), "num_iterations would multiply the gradient"
+    off = _packed(batch, loss_type, iterations, rescale=iterations)
+    assert not _close(off, legacy), "num_iterations would multiply the gradient"
 
 
 def test_bnpos_loss_reads_which_rows_share_a_bin():
     """Why bnpo is refused: its legacy window changes with the rows' grouping, packed or not."""
     batch = _round()
     legacy = _legacy(batch, "bnpo", 1)
-    packed = _packed(batch, "bnpo", 1, scaled=False)
+    packed = _packed(batch, "bnpo", 1, rescale=None)
     assert abs(packed[0] - legacy[0]) > 1e-3 * abs(legacy[0])
 
 
@@ -118,10 +118,11 @@ def test_the_loss_type_sets_partition_what_the_trainer_admits():
     assert set(ROW_MEAN_LOSS_TYPES) | set(TOKEN_GLOBAL_LOSS_TYPES) == set(_ADMITTED)
 
 
-def test_the_view_a_micro_step_trains_on_holds_each_row_once_and_inert_filler():
-    batch = _round() | {"row_id": torch.arange(1, _ROWS + 1)}
+def test_the_view_a_micro_step_trains_on_holds_its_bins_rows_and_no_filler():
+    batch = _round() | {"row_id": torch.arange(_ROWS)}
     host = packed_host(tiny_llama(_VOCAB, 0), slots=_SLOTS, loss_type="grpo", accelerator=single_process_accelerator())
     plan = _plan(batch)
+    assert len(set(plan.bin_sizes)) > 1, "bins of one size never show a slot padded to the widest"
     host._generate_and_score_completions = lambda _inputs: host._lay_out_packed_round(dict(batch), plan)
     host._step, host._buffered_inputs = 0, None
     seen, idle = [], 0
@@ -132,18 +133,12 @@ def test_the_view_a_micro_step_trains_on_holds_each_row_once_and_inert_filler():
             idle += 1
             assert set(view) == {SLOT_IS_ACTIVE_KEY}
             continue
-        assert view["advantages"].shape == (plan.rows_per_bin,)
-        assert view[LOSS_SCALE_KEY] == pytest.approx(plan.rows_per_bin * _SLOTS / _ROWS)
-        filler = view["row_id"] == 0
-        seen += view["row_id"][~filler].tolist()
-        assert not view["completion_mask"][filler].any() and not view["tool_mask"][filler].any()
-        assert (view["prompt_mask"][filler].sum(1) == 1).all() and view["prompt_mask"][filler][:, -1].all()
-        assert (view["importance_sampling_ratio"][filler] == 1).all() and not view["advantages"][filler].any()
-        assert (view["completion_ids"][filler] == host.pad_token_id).all()
-        for key in ("advantages", "completion_ids", "importance_sampling_ratio"):
-            rows = view["row_id"][~filler] - 1
-            assert torch.equal(view[key][~filler], batch[key][rows]), f"{key} left its row"
-    assert idle == _SLOTS - plan.num_bins and sorted(seen) == list(range(1, _ROWS + 1))
+        rows = view["row_id"]
+        seen.append(tuple(rows.tolist()))
+        assert view[LOSS_SCALE_KEY] == pytest.approx(len(rows) * _SLOTS / _ROWS)
+        for key in ("advantages", "completion_ids", "completion_mask", "prompt_mask", "importance_sampling_ratio"):
+            assert torch.equal(view[key], batch[key][rows]), f"{key} left its row"
+    assert idle == _SLOTS - plan.num_bins and tuple(seen) == plan.bins
 
 
 if __name__ == "__main__":
