@@ -166,7 +166,22 @@ def test_native_on_an_older_deep_gemm_is_refused_at_load(version, monkeypatch):
     its output unwritten and another MXFP4 rounding."""
     monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: (SimpleNamespace(__version__=version), object()))
     model = _Model(_layer("qwen3_moe", ALIGNED_M, grouped=True))
-    with pytest.raises(RuntimeError, match=rf"needs deep_gemm 2\.8\.2 or newer.*has {re.escape(version)}.*rebuild"):
+    with pytest.raises(
+        RuntimeError, match=rf"needs deep_gemm 2\.8\.2 or newer.*has {re.escape(version)}.*build-blackwell"
+    ):
+        apply_lowp_compute(
+            model, LowpSpec(precision="fp8", backend="native", apply_dense_mlp=False), expert_weight_cacheable=False
+        )
+    assert model.layers[0].mlp._lowp is None
+
+
+@pytest.mark.parametrize("version", ["2.9.0rc1", "2.8.2.post1"])
+def test_native_on_a_deep_gemm_version_it_cannot_read_is_refused_by_name(version, monkeypatch):
+    monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: (SimpleNamespace(__version__=version), object()))
+    model = _Model(_layer("qwen3_moe", ALIGNED_M, grouped=True))
+    with pytest.raises(
+        RuntimeError, match=rf"needs deep_gemm 2\.8\.2 or newer.*{re.escape(repr(version))}.*build-blackwell"
+    ):
         apply_lowp_compute(
             model, LowpSpec(precision="fp8", backend="native", apply_dense_mlp=False), expert_weight_cacheable=False
         )
