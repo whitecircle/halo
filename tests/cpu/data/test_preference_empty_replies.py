@@ -12,7 +12,7 @@ import pytest
 from datasets import Dataset, DatasetDict, Image, Sequence
 from jinja2 import TemplateError
 
-from halo.data.pipeline.preferences import drop_empty_reply_pairs, has_a_reply_on_both_sides, is_empty_reply
+from halo.data.pipeline.preferences import drop_empty_reply_pairs, is_empty_reply
 from halo.entrypoints import data_setup
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import MISTRAL3_119B_MOE
@@ -22,6 +22,7 @@ from tests.common.tokenizers import load_cached_tokenizer
 PROMPT = [{"role": "user", "content": "Capital of France?"}]
 REAL = "Paris."
 CALL = {"type": "function", "function": {"name": "lookup", "arguments": {"city": "Paris"}}}
+THINK = {"type": "thinking", "thinking": "The capital is Paris."}
 WORLD_SIZE = 2
 # Far below a real barrier wait, so a hung rank fails the test instead of stalling the suite.
 PG_TIMEOUT_SEC = 15
@@ -44,6 +45,10 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         ({"role": "assistant", "content": []}, True),
         ({"role": "assistant", "content": [{"type": "text", "text": "  "}]}, True),
         ({"role": "assistant", "content": "", "reasoning_content": "The capital is Paris."}, True),
+        ({"role": "assistant", "content": [THINK]}, True),
+        ({"role": "assistant", "content": [THINK, {"type": "text", "text": " "}]}, True),
+        ({"role": "assistant", "content": [THINK, {"type": "text", "text": REAL}]}, False),
+        ({"role": "assistant", "content": [THINK], "tool_calls": [CALL]}, False),
         ({"role": "assistant", "content": REAL}, False),
         ({"role": "assistant", "content": [{"type": "text", "text": REAL}]}, False),
         ({"role": "assistant", "content": [{"type": "image"}]}, False),
@@ -58,6 +63,10 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         "no_chunks",
         "blank_chunk",
         "reasoning_only",
+        "thinking_chunk_only",
+        "thinking_and_blank_text_chunks",
+        "thinking_and_text_chunks",
+        "thinking_chunk_and_tool_call",
         "text",
         "text_chunk",
         "image_chunk",
@@ -77,9 +86,9 @@ def test_a_full_conversation_side_is_judged_by_its_last_assistant_turn(side):
         "chosen": [*PROMPT, {"role": "assistant", "content": REAL}],
         "rejected": [*PROMPT, {"role": "assistant", "content": "Lyon."}],
     }
-    assert has_a_reply_on_both_sides(row)
-    row[side][-1]["content"] = " "
-    assert not has_a_reply_on_both_sides(row)
+    assert len(drop_empty_reply_pairs(Dataset.from_list([row, row]), "train", num_proc=None)) == 2
+    emptied = {**row, side: [*PROMPT, {"role": "assistant", "content": " "}]}
+    assert len(drop_empty_reply_pairs(Dataset.from_list([row, emptied]), "train", num_proc=None)) == 1
 
 
 @pytest.mark.parametrize("shape", ["user_last", "missing"])
@@ -88,7 +97,7 @@ def test_a_side_that_does_not_end_on_an_assistant_turn_is_left_to_normalization(
     row = {"prompt": PROMPT, "rejected": [{"role": "assistant", "content": REAL}]}
     if shape == "user_last":
         row["chosen"] = [{"role": "user", "content": ""}]
-    assert has_a_reply_on_both_sides(row)
+    assert len(drop_empty_reply_pairs(Dataset.from_list([row]), "train", num_proc=None)) == 1
 
 
 def _prepare(tokenizer, rows, tmp_path, monkeypatch, *, is_vlm_data=False, splits=None):
@@ -149,6 +158,23 @@ def test_image_rows_lose_the_empty_reply_pair_without_an_image_decoded(tmp_path,
     for split_name in ("train", "test"):
         assert len(prepared[split_name]) == 1, f"the {split_name} split kept the empty-reply pair"
         assert prepared[split_name]["rejected"][0][-1]["content"] != ""
+
+
+def test_a_thinking_only_reply_is_dropped_as_arrow_stores_it():
+    """Arrow gives every chunk of the column the union of the chunks' keys, ``None`` where a chunk has none."""
+    answer = {"role": "assistant", "content": [THINK, {"type": "text", "text": REAL}]}
+    other = {"role": "assistant", "content": [{"type": "text", "text": "Lyon."}]}
+    thinking_only = {"role": "assistant", "content": [THINK]}
+    rows = Dataset.from_list(
+        [
+            {"prompt": PROMPT, "chosen": [answer], "rejected": [other]},
+            {"prompt": PROMPT, "chosen": [answer], "rejected": [thinking_only]},
+        ]
+    )
+    assert rows[0]["chosen"][0]["content"][1] == {"type": "text", "text": REAL, "thinking": None}
+    kept = drop_empty_reply_pairs(rows, "train", num_proc=None)
+    assert len(kept) == 1
+    assert kept[0]["chosen"][0]["content"][1]["text"] == REAL
 
 
 def test_a_reply_holding_tool_calls_and_no_content_is_kept():

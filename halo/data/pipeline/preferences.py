@@ -32,6 +32,13 @@ MARGIN_COLUMN = "margin"
 # How many of a VLM SMPO row's last prompt tokens its completions start with; the collator drops them from the prompt.
 PROMPT_OVERLAP_COLUMN = "prompt_overlap"
 
+# The two columns a pair's replies sit in, the only ones the empty-reply filter reads.
+_REPLY_SIDES = ("chosen", "rejected")
+
+# A content chunk holding a reply's reasoning (Mistral renders it as ``[THINK]``). Like ``reasoning_content``, it is no
+# answer.
+_THINKING_CHUNK_TYPE = "thinking"
+
 # Pinned: a writer batch or map shard of text-only rows would infer ``images`` as ``List(null)``, refusing image rows.
 VLM_SMPO_FEATURES = Features(
     {
@@ -53,13 +60,18 @@ def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]])
     return n
 
 
-_REPLY_SIDES = ("chosen", "rejected")
-
-
 def is_empty_reply(message: Mapping[str, Any]) -> bool:
     """An assistant turn with no tool call and no content (:func:`is_content_bearing`): ``None``, empty or blank, as a
-    string or as text chunks. A turn holding only ``reasoning_content`` is empty too, since its answer is."""
-    return not message.get("tool_calls") and not is_content_bearing(message.get("content"))
+    string or as text chunks. A turn holding only reasoning, as ``reasoning_content`` or as ``thinking`` chunks, is
+    empty too, since its answer is."""
+    content = message.get("content")
+    if isinstance(content, list):
+        content = [
+            chunk
+            for chunk in content
+            if not (isinstance(chunk, Mapping) and chunk.get("type") == _THINKING_CHUNK_TYPE)
+        ]
+    return not message.get("tool_calls") and not is_content_bearing(content)
 
 
 def _ends_on_an_empty_reply(side: Any) -> bool:
@@ -68,21 +80,17 @@ def _ends_on_an_empty_reply(side: Any) -> bool:
 
 
 def _has_a_reply_on_each(*sides: Any) -> bool:
+    """False when a side's reply, its last assistant turn, is empty (:func:`is_empty_reply`). Against a real reply an
+    empty one teaches when to end the turn, not which reply is better, and a template that checks content (Mistral's)
+    refuses to render it. A side that does not end on an assistant turn passes, for
+    :func:`normalize_preference_row` to refuse by name."""
     return not any(_ends_on_an_empty_reply(side) for side in sides)
 
 
-def has_a_reply_on_both_sides(row: Mapping[str, Any]) -> bool:
-    """False for a pair whose chosen or rejected reply, the side's last assistant turn, is empty
-    (:func:`is_empty_reply`). Against a real reply an empty one teaches when to end the turn, not which reply is
-    better, and a template that checks content (Mistral's) refuses to render it. A side that is missing or does not
-    end on an assistant turn passes, for :func:`normalize_preference_row` to refuse by name."""
-    return _has_a_reply_on_each(*(row.get(field) for field in _REPLY_SIDES))
-
-
 def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int | None = DATASET_NUM_PROC) -> Dataset:
-    """COLLECTIVE: the pairs :func:`has_a_reply_on_both_sides` keeps, with the count line, before any template sees
-    them. It reads the two reply columns alone, so no image is decoded. A split the filter empties raises on every
-    rank."""
+    """COLLECTIVE: the pairs whose chosen and rejected replies are not empty (:func:`is_empty_reply`), with the count
+    line, before any template sees them. It reads the two reply columns alone, so no image is decoded. A split the
+    filter empties raises on every rank."""
     columns = [field for field in _REPLY_SIDES if field in (dataset.column_names or ())]
     if not columns:
         return dataset
