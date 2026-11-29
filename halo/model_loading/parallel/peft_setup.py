@@ -9,12 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from peft import PeftModel, get_peft_model, prepare_model_for_kbit_training
-from peft.tuners.tuners_utils import (
-    BaseTunerLayer,
-    _maybe_include_all_linear_layers,
-    check_target_module_exists,
-    set_requires_grad,
-)
+from peft.tuners.tuners_utils import BaseTunerLayer, set_requires_grad
 from peft.utils.constants import INCLUDE_LINEAR_LAYERS_SHORTHAND
 from peft.utils.transformers_weight_conversion import convert_peft_config_for_transformers
 from torch.distributed.tensor import DTensor
@@ -33,6 +28,7 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_polic
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
+from halo.models.peft_targets import lora_target_paths
 from halo.runtime.consensus import reject_across_ranks, reject_divergent_settings
 
 if TYPE_CHECKING:
@@ -188,13 +184,6 @@ def _excluded_detail(model: torch.nn.Module, excluded: dict[str, list[str]]) -> 
     return "; ".join(clauses)
 
 
-def _matched_module_names(model: torch.nn.Module, peft_config) -> set[str]:
-    """The module paths PEFT's matcher takes ``peft_config``'s targets to, preset exclusions left out. PEFT resolves
-    ``all-linear`` at injection, so a copy is resolved and the caller's config keeps the sentinel."""
-    scan_config = _maybe_include_all_linear_layers(copy.deepcopy(peft_config), model)
-    return {name for name, _ in model.named_modules() if name and check_target_module_exists(scan_config, name)}
-
-
 def _exclude_unadaptable_lora_targets(model: torch.nn.Module, peft_config, matched: set[str]) -> None:
     """COLLECTIVE: exclude, by full path, the target matches (``matched``) PEFT cannot adapt. Rejection and exclusions
     are agreed across ranks, as a rank adapting a different parameter set would surface only as a hang."""
@@ -257,7 +246,7 @@ def _peft_rewrite_additions(model: torch.nn.Module, peft_config, matched: set[st
     added = sorted(set(rewritten.target_parameters or ()) - set(peft_config.target_parameters or ()))
     if rewritten.target_modules == peft_config.target_modules:
         return added, []
-    return added, sorted(_matched_module_names(model, rewritten) - matched)
+    return added, sorted(lora_target_paths(model, rewritten) - matched)
 
 
 def resolve_lora_target_modules(model: torch.nn.Module, peft_config, matched: set[str]) -> str | set[str]:
@@ -310,7 +299,7 @@ def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> o
         model_config.lora_target_modules = INCLUDE_LINEAR_LAYERS_SHORTHAND
     peft_config = get_peft_config(model_config)
     if peft_config is not None and getattr(peft_config, "target_modules", None):
-        matched = _matched_module_names(model, peft_config)
+        matched = lora_target_paths(model, peft_config)
         _exclude_unadaptable_lora_targets(model, peft_config, matched)
         peft_config.target_modules = resolve_lora_target_modules(model, peft_config, matched)
     return peft_config

@@ -186,17 +186,20 @@ Qwen3-Next, GLM-4 MoE Lite and Cohere2 MoE in the roster), its wrap turns a rege
 `target_parameters` on the fused experts and the router, and resolves a regex to bare leaf names, which reach every
 layer. `build_peft_config` runs that rewrite on a copy, and where it would change what the target adapts, hands PEFT
 the module paths the target matches as written (`resolve_lora_target_modules`): the wrap adapts the modules it
-adapted before the rewrite existed and no parameter. PEFT condenses a list of 20 or more targets to the shortest
-suffixes no other module shares, so on a full-size model the saved `adapter_config.json` holds leaf names again, and a
-reload through PEFT rewrites them: where a shared expert's `gate_proj`, `up_proj` or `down_proj` is among them
-(Qwen3-Next, GLM-4 MoE Lite, Cohere2 MoE) it also wraps the fused experts, warns that the file holds no tensors for
-them and leaves those adapters at zero, so a merge equals the trained model
-([peft#4253](https://github.com/huggingface/peft/issues/4253)). A list naming one projection of a
-fused pair (`gate_proj` without `up_proj`), which PEFT refuses, adapts the modules it names the same way, and one
-naming no module at all, the fused experts alone, is refused with the routes that train them. A target
-that names the router or a fused-expert module itself, which PEFT turns into a parameter even as a path, is refused:
-train the router through `lora_modules_to_save` and the experts through their projection names. Under EP,
-`reject_peft_lora_in_ep_layers` also refuses a tuner layer wrapped around an EP layer.
+adapted before the rewrite existed and no parameter. A list naming one projection of a fused pair (`gate_proj` without
+`up_proj`), which PEFT refuses, adapts the modules it names the same way, and one naming no module at all, the fused
+experts alone, is refused with the routes that train them. A target that names the router or a fused-expert module
+itself, which PEFT turns into a parameter even as a path, is refused: train the router through `lora_modules_to_save`
+and the experts through their projection names. Under EP, `reject_peft_lora_in_ep_layers` also refuses a tuner layer
+wrapped around an EP layer.
+
+PEFT condenses a list of 20 or more targets to the shortest suffixes no other module shares, so on a full-size model
+the saved `adapter_config.json` holds leaf names again. PEFT's own load (`PeftModel.from_pretrained`) rewrites those,
+and a pattern an earlier release saved: where a shared expert's or dense layer's `gate_proj`, `up_proj` or `down_proj`
+is among them (Qwen3-Next, GLM-4 MoE Lite, Cohere2 MoE), it raises for `gate_proj` or `up_proj` named alone, else
+also wraps the fused experts at zero ([peft#4253](https://github.com/huggingface/peft/issues/4253)), and it widens a
+pattern to its leaf names. Halo's merges and a resume load only the adapters the run trained
+([Merging adapters](#merging-adapters)).
 
 Weights PEFT can't LoRA are **full-trained** (a trainable copy, not a low-rank adapter) via
 `lora_modules_to_save`: `embed_tokens` (an `nn.Embedding`), `lm_head` (excluded by `all-linear`), and the
@@ -528,10 +531,12 @@ the tool would write the bare base as a finished model.
 
 The family patches run before PEFT loads the adapter (Nemotron-H's `out_proj` passes PEFT's target check only under
 them), and the merged `config.json` is written inside `config_export_ready`, so the run-scoped stamps they put on the
-config stay out of it. After `PeftModel.from_pretrained`, every tensor of the adapter file whose live value differs is
-copied onto the tensor a PEFT save writes under its key, with a log line: PEFT's load respells adapter keys through
-the base's checkpoint renames and drops the ones it turns into paths no module has (Laguna's `shared_experts`,
-Inkling 2's `*_sconv.weight_proj`). A tensor of a module the map placed on `cpu` beside a GPU is a `meta` placeholder
+config stay out of it. PEFT's load takes the saved targets as the module paths they match on the base
+(`lora_target_paths`, `halo/models/peft_targets.py`), which its transformers v5 rewrite of a fused-expert MoE leaves
+as they are ([MoE models](#moe-models--expert-targets-and-full-trained-modules)). After `PeftModel.from_pretrained`,
+every tensor of the adapter file whose live value differs is copied onto the tensor a PEFT save writes under its key,
+with a log line: PEFT's load respells adapter keys through the base's checkpoint renames and drops the ones it turns
+into paths no module has (Laguna's `shared_experts`, Inkling 2's `*_sconv.weight_proj`). A tensor of a module the map placed on `cpu` beside a GPU is a `meta` placeholder
 whose value accelerate's offload hook holds: it is read and repaired there, which is what PEFT's merge onloads. A
 tensor the wrap builds nothing for, or builds at another shape, raises before
 anything is written, since the merged model would go without it: `adapter_config.json` resolves to other modules on

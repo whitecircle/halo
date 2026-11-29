@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import torch
 from accelerate.utils import has_offloaded_params, named_module_tensors
-from peft import PeftConfig, PeftModel
+from peft import LoraConfig, PeftConfig, PeftModel
 from peft.utils import get_peft_model_state_dict
 from transformers import PreTrainedModel
 
@@ -57,6 +57,7 @@ from halo.models.introspection.config_access import config_export_ready
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.introspection.unwrapping import PEFT_BASE_MODEL_PREFIX
 from halo.models.moe.family_specs import inkling2_pre_524_adapter_reason
+from halo.models.peft_targets import lora_target_paths
 
 logger = logging.getLogger(__name__)
 
@@ -197,12 +198,14 @@ def _held_value(tensor: torch.Tensor, holders: dict[int, tuple[torch.nn.Module, 
 
 
 def _load_adapter(model: PreTrainedModel, adapter_dir: str, log) -> PeftModel:
-    """``PeftModel.from_pretrained``, then every tensor of the adapter file copied onto the live tensor a PEFT save
-    writes under its key where the load left another value. PEFT's load respells adapter keys through the base's
-    checkpoint renames (transformers' conversion mapping), and a rename that does not hold on a live name (Laguna's
-    ``shared_experts``, Inkling 2's ``*_sconv.weight_proj``) leaves a key no module has, whose tensor it drops with a
-    warning. An offloaded tensor is read from, and written to, the offload hook that holds it. Raises for a base
-    placed partly on disk, and for a tensor the wrap builds nothing for, or at another shape."""
+    """``PeftModel.from_pretrained`` with a LoRA adapter's saved targets spelled as the module paths they match on
+    ``model`` (PEFT's transformers v5 rewrite would read a projection name or pattern as the fused experts too), then
+    every tensor of the adapter file copied onto the live tensor a PEFT save writes under its key where the load left
+    another value. PEFT's load respells adapter keys through the base's checkpoint renames (transformers' conversion
+    mapping), and a rename that does not hold on a live name (Laguna's ``shared_experts``, Inkling 2's
+    ``*_sconv.weight_proj``) leaves a key no module has, whose tensor it drops with a warning. An offloaded tensor is
+    read from, and written to, the offload hook that holds it. Raises for a base placed partly on disk, and for a tensor
+    the wrap builds nothing for, or at another shape."""
     on_disk = sorted(name for name, device in getattr(model, "hf_device_map", {}).items() if device == "disk")
     if on_disk:
         raise ValueError(
@@ -211,7 +214,10 @@ def _load_adapter(model: PreTrainedModel, adapter_dir: str, log) -> PeftModel:
             f"to the working directory, from / the base's own file. Merge with merge_peft_adapters.py --streaming, "
             f"which loads no model, or on a host whose GPU and CPU memory hold the base."
         )
-    peft_model = PeftModel.from_pretrained(model, adapter_dir)
+    config = PeftConfig.from_pretrained(adapter_dir)
+    if isinstance(config, LoraConfig) and config.target_modules and (paths := lora_target_paths(model, config)):
+        config.target_modules = paths
+    peft_model = PeftModel.from_pretrained(model, adapter_dir, config=config)
     saved = read_adapter_file(find_adapter_weight_file(adapter_dir))
     live = dict(itertools.chain(peft_model.named_parameters(remove_duplicate=False), persistent_buffers(peft_model)))
     # One process holds the whole model, so PEFT's selection hands back the live tensors themselves.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """The in-memory merge folds every tensor of the adapter file under its saved name, where PEFT's own load respells the
-key through the base's checkpoint renames and drops the tensor with a warning, also where accelerate offloads it, and
-refuses a tensor the wrap builds nothing for, which would leave the merged model without it, and a base on disk."""
+key through the base's checkpoint renames and drops the tensor with a warning, also where accelerate offloads it, loads
+the modules the run adapted where PEFT's load rewrites the saved targets of a fused-expert MoE, and refuses a tensor the
+wrap builds nothing for, which would leave the merged model without it, and a base on disk."""
 
 import json
 import os
@@ -14,19 +15,37 @@ import transformers.integrations.accelerate
 from accelerate import cpu_offload
 from accelerate.utils import align_module_device
 from peft import LoraConfig, PeftModel, get_peft_model
+from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import get_peft_model_state_dict
+from peft.utils.constants import MIN_TARGET_MODULES_FOR_OPTIMIZATION
 from safetensors.torch import load_file
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE, ADAPTER_SAFETENSORS_FILE
+from halo.checkpoint.parallel.adapters import save_peft_adapters
 from halo.checkpoint.tools.adapter_merge import apply_adapter, merge_peft_adapter
+from halo.configs.script_arguments import ModelArguments
 from halo.model_loading.model_preparation import auto_load_model
+from halo.model_loading.parallel.peft_setup import build_peft_config
 from tests.common.adapters import randomize_adapters
+from tests.common.checkpoint_io import save_context
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
     build_tiny_family_checkpoint,
     word_level_tokenizer,
 )
+
+# Layer counts at which a target's paths reach PEFT's condensing, in each fused-expert family with a shared expert.
+_DEEP = MIN_TARGET_MODULES_FOR_OPTIMIZATION
+_DEEP_OVERRIDES = {
+    "cohere2_moe": {
+        "num_hidden_layers": _DEEP,
+        "layer_types": ["sliding_attention", "full_attention"] * (_DEEP // 2),
+        "mlp_layer_types": ["sparse"] * _DEEP,
+    },
+    "glm4_moe_lite": {"num_hidden_layers": _DEEP},
+    "qwen3_next": {"num_hidden_layers": _DEEP},
+}
 
 
 def _save_adapter(base_dir: str, adapter_dir: str, config: LoraConfig) -> PeftModel:
@@ -91,6 +110,70 @@ def test_the_merge_folds_the_tensors_peft_renames_away(tmp_path, family, targets
     merged = auto_load_model(merged_dir, dtype=torch.float32).state_dict()
     for key in sorted({key.split(".lora_")[0].removeprefix("base_model.model.") + ".weight" for key in left}):
         assert not torch.equal(merged[key], base[key]), f"{key} merged without its adapter delta"
+    assert merged.keys() == expected.keys()
+    wrong = [key for key in sorted(expected) if not torch.allclose(merged[key], expected[key])]
+    assert not wrong, f"merged weights differ from PEFT's merge of the trained model: {wrong[:5]}"
+
+
+def _tuner_layers(peft_model: PeftModel) -> set[str]:
+    return {
+        name.removeprefix("base_model.model.")
+        for name, module in peft_model.named_modules()
+        if isinstance(module, BaseTunerLayer)
+    }
+
+
+@pytest.mark.parametrize("saved", ["by_the_run", "as_written"])
+@pytest.mark.parametrize("target", [r".*\.(q_proj|gate_proj)", r".*\.(q_proj|down_proj)"], ids=["half_pair", "down"])
+@pytest.mark.parametrize("family", sorted(_DEEP_OVERRIDES))
+def test_the_merge_loads_what_the_run_adapted_where_peft_rewrites_the_saved_targets(tmp_path, family, target, saved):
+    """PEFT's load reads a shared expert's or dense layer's projection name as the fused experts too: it refuses
+    ``gate_proj`` named without ``up_proj`` and adds zero adapters on the experts beside ``down_proj``. A run saves the
+    leaf names PEFT condenses 20 or more paths to; an earlier release, on PEFT 0.18.1, saved the pattern as written."""
+    base_dir, adapter_dir, merged_dir = (str(tmp_path / name) for name in ("base", "adapter", "merged"))
+    build_tiny_family_checkpoint(
+        TINY_MOE_FAMILIES[family], base_dir, word_level_tokenizer(), seed=0, overrides=_DEEP_OVERRIDES[family]
+    )
+    torch.manual_seed(1)
+    model = auto_load_model(base_dir, dtype=torch.float32)
+    run = ModelArguments(use_peft=True, lora_r=4, lora_alpha=8, lora_dropout=0.0, lora_target_modules=target)
+    trained = get_peft_model(model, build_peft_config(model, run))
+    randomize_adapters(trained, std=0.1)
+    save_peft_adapters(save_context(trained), adapter_dir)
+    word_level_tokenizer().save_pretrained(adapter_dir)
+    path = os.path.join(adapter_dir, ADAPTER_CONFIG_FILE)
+    with open(path) as fh:
+        recorded = json.load(fh)
+    if saved == "as_written":
+        recorded["target_modules"] = target
+        with open(path, "w") as fh:
+            json.dump(recorded, fh)
+    else:
+        assert all("." not in name for name in recorded["target_modules"]), "premise: PEFT saved condensed leaf names"
+    adapted = _tuner_layers(trained)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            stock = _tuner_layers(
+                PeftModel.from_pretrained(auto_load_model(base_dir, dtype=torch.float32), adapter_dir)
+            )
+    except ValueError as error:
+        stock = str(error)
+    assert stock != adapted, "premise: PEFT's own load reads the saved targets as other modules"
+
+    loaded = apply_adapter(
+        adapter_dir,
+        auto_load_model(base_dir, dtype=torch.float32),
+        adapter_processor=None,
+        base_processor=None,
+        log=lambda message: None,
+    )
+    assert _tuner_layers(loaded) == adapted
+    assert not loaded.peft_config["default"].target_parameters
+
+    expected = trained.merge_and_unload().state_dict()
+    merge_peft_adapter(adapter_dir, merged_dir, dtype=torch.float32, verbose=False)
+    merged = auto_load_model(merged_dir, dtype=torch.float32).state_dict()
     assert merged.keys() == expected.keys()
     wrong = [key for key in sorted(expected) if not torch.allclose(merged[key], expected[key])]
     assert not wrong, f"merged weights differ from PEFT's merge of the trained model: {wrong[:5]}"

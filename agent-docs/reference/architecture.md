@@ -43,6 +43,7 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/models/introspection/module_tree.py` | module-tree lookups: the decoder-layer list and the layer index in a dotted name, the backbone owning the list, the module consuming the input embedding, the embedding modules, module paths by identity, the attribute probe |
 | `halo/models/introspection/param_roles.py` | parameter roles: embedding/head markers, normalization modules, persistent buffers, fp32 pins |
 | `halo/models/peft_adapters.py` | PEFT adapter parameters and the out-of-place LoRA fold, the value PEFT's merge would write |
+| `halo/models/peft_targets.py` | the module paths a LoRA config's targets name, read by PEFT's matcher before its transformers v5 rewrite: what a run's config build hands PEFT and what the merge loads a saved adapter onto |
 | `halo/models/gradient_checkpointing.py` | the recompute scope both passes of one checkpoint invocation share, expert-load counting off it, the scoped gradient-checkpointing enable, and the input a reentrant checkpoint needs for a layer's trainable parameters to take a gradient (patched onto `GradientCheckpointingLayer.__call__` at import) |
 | `halo/models/introspection/modality.py` | the multimodal verdict off a config in hand or a name; no hub read, no collective (the collective probe is `probe_checkpoint` in `halo/model_loading/parallel/model_source.py`) |
 | `halo/models/upstream/conversion_overrides.py` | family corrections to transformers' conversion mapping, registered at import behind one guard |
