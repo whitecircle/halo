@@ -15,6 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -22,13 +23,9 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
-UPSTREAM_RELATIVE_POSITION_BIAS_FORWARD = inkling2_modeling.Inkling2RelativePositionBias.forward
-UPSTREAM_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2ShortConvolution.forward
-UPSTREAM_DYNAMIC_SHORT_CONVOLUTION_FORWARD = inkling2_modeling.Inkling2DynamicShortConvolution.forward
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
-UPSTREAM_MESSAGE_GATE_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageGate.forward
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -348,3 +345,7 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
+    # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
+    for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
+        setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)

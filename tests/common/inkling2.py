@@ -69,6 +69,17 @@ NVFP4_OUTER_SCALE_DENOMINATOR = 448.0 * 6.0
 _EXPERT_KEY = "model.llm.layers.{layer}.mlp.experts.{proj}"
 
 
+def excite_messages(model) -> None:
+    """Inkling-2-Mini's message queries start at zero, which makes every message a plain mean over the blocks, and its
+    message-gate projections at zero, which keeps every message out of the later passes: give both values."""
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("message_input.query"):
+                param.normal_()
+            elif "_message_gate." in name and "_gate_proj." in name:
+                param.normal_(std=0.2)
+
+
 def tiny_inkling2_config() -> Inkling2Config:
     return Inkling2Config(text_config=dict(TINY_INKLING2_TEXT), vision_config=dict(TINY_INKLING2_VISION))
 

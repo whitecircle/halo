@@ -8,13 +8,14 @@ import copy
 
 import torch.nn as nn
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
-from transformers.core_model_loading import Inkling2LoopDequantizeExperts, PrefixChange, WeightConverter
+from transformers.core_model_loading import PrefixChange, WeightConverter
 from transformers.integrations.bitsandbytes import Bnb4bitDeserialize
 
 from halo.model_loading.checkpoint_keys import build_key_plan, resolve_model_conversions
 from halo.model_loading.dtype import is_packed_4bit_parameter
 from halo.model_loading.lazy_safetensors.conversion import (
     ConvertTargets,
+    dequantizes_loop_experts,
     lazy_key_mapping,
     mxfp4_dequantize_conversions,
 )
@@ -22,18 +23,12 @@ from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import find_moe_family_spec
 
 
-def _dequantizes_loop_experts(entry) -> bool:
-    return isinstance(entry, WeightConverter) and any(
-        isinstance(op, Inkling2LoopDequantizeExperts) for op in entry.operations
-    )
-
-
 def _keep_packed_loop_experts(conversions: list) -> list:
     """transformers dequantizes Inkling-2-Mini's NVFP4/MXFP8 experts to bf16 inside ``from_pretrained``
     (``Inkling2LoopDequantizeExperts``, four sources into one weight). The lazy loaders read them under Inkling 2's own
     entries instead, which keep the packed weight and its block scales apart for ``frozen_quantized_experts`` and read
     a bf16 checkpoint's experts, stored under the same keys, as Inkling 2's."""
-    if not any(_dequantizes_loop_experts(entry) for entry in conversions):
+    if not any(dequantizes_loop_experts(entry) for entry in conversions):
         return conversions
     packed = [
         copy.deepcopy(entry)
@@ -45,8 +40,8 @@ def _keep_packed_loop_experts(conversions: list) -> list:
             "transformers' inkling2_text mapping names no expert entry, which Inkling-2-Mini's lazy load reads its "
             "packed experts with."
         )
-    first = next(i for i, entry in enumerate(conversions) if _dequantizes_loop_experts(entry))
-    kept = [entry for entry in conversions if not _dequantizes_loop_experts(entry)]
+    first = next(i for i, entry in enumerate(conversions) if dequantizes_loop_experts(entry))
+    kept = [entry for entry in conversions if not dequantizes_loop_experts(entry)]
     return [*kept[:first], *packed, *kept[first:]]
 
 

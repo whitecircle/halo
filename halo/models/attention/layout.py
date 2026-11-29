@@ -13,7 +13,7 @@ import torch
 
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.introspection.loops import layer_passes
-from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
 from halo.models.introspection.unwrapping import unwrap_toolkit_wrappers
 
 # The key/value head split a GatedDeltaNet mixer is built from. Kimi Delta Attention also spells its layers
@@ -285,17 +285,6 @@ def _declared_layer_types(decoder) -> list[str]:
     return [_uniform_layer_type(decoder)] * int(depth)
 
 
-def _layer_index(layer: torch.nn.Module, position: int) -> int:
-    own = getattr(layer, "layer_idx", None)
-    if isinstance(own, int):
-        return own
-    for child in layer.children():
-        child_idx = getattr(child, "layer_idx", None)
-        if isinstance(child_idx, int):
-            return child_idx
-    return position
-
-
 def _layer_type_of(layer: torch.nn.Module, index: int, declared: list[str]) -> str:
     for attr in _LAYER_TYPE_ATTRS:
         value = getattr(layer, attr, None)
@@ -434,7 +423,7 @@ def attention_layout(model: torch.nn.Module) -> AttentionLayout:
     return AttentionLayout(
         tuple(
             attention
-            for index, layer in ((_layer_index(layer, position), layer) for position, layer in enumerate(layers))
+            for index, layer in ((layer_module_index(layer, position), layer) for position, layer in enumerate(layers))
             for attention in (_layer_attention(decoder, _layer_type_of(layer, index, declared), index),)
             * _calls(passes, index)
         )

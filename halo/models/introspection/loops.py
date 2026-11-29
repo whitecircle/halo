@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch.nn as nn
 
 from halo.models.introspection.config_access import text_config
-from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
 
 # The submodules of a looped layer that only the passes after the first run: they mix in the previous pass.
 _MESSAGE_GATE_SUFFIX = "_message_gate"
@@ -33,15 +33,11 @@ def is_looped(config) -> bool:
     return any(passes > 1 for passes in layer_passes(config))
 
 
-def _layer_index(layer: nn.Module, position: int) -> int:
-    index = getattr(layer, "layer_idx", None)
-    return index if isinstance(index, int) else position
-
-
 def module_calls(model: nn.Module) -> dict[int, int]:
-    """``id(module)`` → its calls per forward, for every module a looped model calls other than once: each looped
-    layer's own modules once per pass, its message gates and the backbone's message read once per later pass. Empty
-    for a model that loops nothing."""
+    """``id(module)`` → how many times one forward uses each parameter the module holds, for every module of a looped
+    model where that is not once: a looped layer's modules once per pass and its message gates once per later pass,
+    which is each one's calls, and the backbone's message read once per later pass, though it runs once per looped
+    layer in each, as each run reads that layer's slice of its queries alone. Empty for a model that loops nothing."""
     config = getattr(model, "config", None)
     passes = layer_passes(config) if config is not None else ()
     if not any(count > 1 for count in passes):
@@ -50,7 +46,7 @@ def module_calls(model: nn.Module) -> dict[int, int]:
     layers = decoder_layers(backbone) if backbone is not None else None
     calls: dict[int, int] = {}
     for position, layer in enumerate(layers or ()):
-        index = _layer_index(layer, position)
+        index = layer_module_index(layer, position)
         count = passes[index] if index < len(passes) else 1
         if count == 1:
             continue
@@ -65,7 +61,7 @@ def module_calls(model: nn.Module) -> dict[int, int]:
 
 
 def parameter_calls(model: nn.Module) -> dict[int, int]:
-    """``id(parameter)`` → its calls per forward where that is not one: each parameter is called as often as the
+    """``id(parameter)`` → its uses per forward where that is not one, as :func:`module_calls` counts them for the
     module directly holding it."""
     by_module = module_calls(model)
     if not by_module:

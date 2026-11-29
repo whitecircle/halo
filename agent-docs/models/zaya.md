@@ -8,7 +8,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). Every 
 
 `num_experts_per_tok` must be `1` — the config raises otherwise, as it does for a `hybrid_sliding` entry with no `sliding_window`. Config defaults: hidden 2048, `moe_intermediate_size` 2048, `router_hidden_size` 256, vocab 262272, 8 attention heads / 2 KV heads, head_dim 128, `cca_time0` = `cca_time1` = 2, `tie_word_embeddings: true`.
 
-FSDP2 needs `cast_forward_inputs=False` in its mixed-precision policy — Zaya carries an fp32 inter-layer residual, and the default bf16 cast at the layer boundary mismatches the recompute dtype. `_should_cast_forward_inputs` (`halo/distributed/fsdp.py`) reads the `_fp32_interlayer_residual` class attribute the load patch stamps on the Zaya modeling class — no model-type list.
+FSDP2 needs `cast_forward_inputs=False` in its mixed-precision policy — Zaya carries an fp32 inter-layer residual, and the default bf16 cast at the layer boundary mismatches the recompute dtype. `_should_cast_forward_inputs` (`halo/distributed/fsdp.py`) reads the `_fp32_interlayer_residual` class attribute the load patch stamps on the Zaya modeling class — no model-type list. Inkling-2-Mini's looped layers declare it too, for the fp32 messages a later pass hands them.
 
 ## Checkpoint format
 

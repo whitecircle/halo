@@ -6,19 +6,23 @@ axes Inkling 2 refuses are refused for it by name."""
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 import pytest
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
+from peft import LoraConfig, get_peft_model
 from transformers.core_model_loading import Inkling2LoopMergeMessageQueries
 
+from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.model_flops import estimate_rank_flops
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP, frozen_bank_families
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
@@ -34,8 +38,9 @@ from halo.models.families.inkling2 import (
 from halo.models.introspection.loops import layer_passes, parameter_calls
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
-from tests.common.parallelism import make_parallelism_config
+from tests.common.ep_reference import ep_layers
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 START = TINY_INKLING2_LOOP_TEXT["loop_layer_index_start"]
@@ -56,14 +61,7 @@ def _tiny(passes: int = PASSES, *, composite: bool = False):
     torch.manual_seed(0)
     family = TINY_MOE_VLM_FAMILIES["inkling2_loop"] if composite else TINY_MOE_FAMILIES["inkling2_loop_text"]
     model = tiny_family_model(family, overrides={"loop_num_passes": passes})
-    # The message queries start at zero, which would make every message a plain mean over the blocks, and the gate
-    # projections at zero, which would keep every message out of the later passes.
-    with torch.no_grad():
-        backbone = model.model.language_model if composite else model.model
-        backbone.message_input.query.normal_()
-        for name, param in model.named_parameters():
-            if "_gate_proj." in name and "_message_gate." in name:
-                param.normal_(std=0.2)
+    excite_messages(model)
     return model.train()
 
 
@@ -164,17 +162,52 @@ def test_the_attention_layout_counts_every_pass():
     assert looped.flops_per_token(SEQ) > once.flops_per_token(SEQ)
 
 
-def test_the_flops_count_a_parameter_once_per_call():
-    """The 6N term over the parameters each times they run: the looped layers' three times, their message gates
-    twice."""
+def _calls_by_name(name: str) -> int:
+    """A parameter's calls per forward, read off its name and the tiny config alone: a looped layer's run once per
+    pass, its message gates and the backbone's message read once per later pass."""
+    if "message_input." in name:
+        return PASSES - 1
+    match = re.search(r"\.layers\.(\d+)\.", name)
+    if match is None or not START <= int(match.group(1)) < END:
+        return 1
+    return PASSES - 1 if "_message_gate." in name else PASSES
+
+
+# The attention projections everywhere and the message gates' projections in the looped layers.
+_LORA_TARGETS = r".*(self_attn\.(q_proj|o_proj)\.linear|_message_gate\.(forget_gate_proj|message_gate_proj))"
+
+
+@pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
+def test_the_flops_count_a_parameter_once_per_call(lora):
+    """The 6N term over the trainable parameters and the 4N term over the frozen ones, each as many times as it runs:
+    the looped layers' three times, their message gates twice, a looped adapter as often as its base."""
     model = _tiny()
+    if lora:
+        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=_LORA_TARGETS))
     parallelism = make_parallelism_config(world_size=1, gpus_per_node=1)
     flops = estimate_rank_flops(model, seq_len=SEQ, parallelism_config=parallelism, full_model_params=None)
-    calls = parameter_calls(model)
-    called = sum(param.numel() * calls.get(id(param), 1) for param in model.parameters())
-    assert flops.model_flops_per_token - flops.attention_flops_per_token == pytest.approx(6.0 * called, rel=1e-12)
+    named = dict(model.named_parameters())
+    expected = sum(
+        param.numel() * _calls_by_name(name) * (6.0 if param.requires_grad else 4.0) for name, param in named.items()
+    )
+    if lora:
+        looped_adapters = [name for name in named if "lora_" in name and _calls_by_name(name) > 1]
+        assert any("_message_gate." in name for name in looped_adapters), "premise: an adapter runs twice"
+        assert any("self_attn." in name for name in looped_adapters), "premise: an adapter runs three times"
+    assert flops.model_flops_per_token - flops.attention_flops_per_token == pytest.approx(expected, rel=1e-12)
     # The parameter counts stay counts: each parameter once.
-    assert flops.local_params == sum(param.numel() for param in model.parameters())
+    assert flops.local_params == sum(param.numel() for param in named.values())
+
+
+def test_the_balancer_records_each_layers_passes():
+    """``BalancingBiasCallback`` reads the passes off the EP layers it balances, so its counts record names them as
+    the metrics callback's does."""
+    model = apply_ep_layers(_tiny(), single_process_ep_config())
+    for layer in ep_layers(model):
+        assert layer.enable_bias_balancing()
+    callback = BalancingBiasCallback()
+    callback.on_train_begin(args=None, state=None, control=None, model=model)
+    assert callback._layer_passes == list(EXPECTED_PASSES)
 
 
 @pytest.mark.parametrize("reentrant", [None, True])
