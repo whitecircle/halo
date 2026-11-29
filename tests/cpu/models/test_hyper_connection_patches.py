@@ -3,6 +3,7 @@
 upstream's classes alone, a model off CUDA runs upstream's own forward, and each replacement forward, over eager forms of
 the kernels, is upstream's bit for bit. The kernels' numerics are the GPU suite's."""
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -220,6 +221,42 @@ def test_the_line_for_line_check_sees_a_wrong_mix(monkeypatch, model_type):
     stock = _trace(model_type, torch.float32, False)
     _forwards_on_eager_kernels(monkeypatch, model_type, mix=untransposed)
     assert not _identical(_trace(model_type, torch.float32, False), stock)
+
+
+@pytest.mark.parametrize("old_name", ["past_key_values", "cache_params"])
+def test_the_glm5_next_layer_continues_a_legacy_cache_as_it_does_cache(monkeypatch, old_name):
+    """The layer call a cached continuation makes, replayed through each name on the replacement. It hands its
+    ``**kwargs`` to the attention beside its own ``cache``, so a legacy name left there would reach it with ``None``."""
+    _forwards_on_eager_kernels(monkeypatch, "glm5_next")
+    torch.manual_seed(7)
+    model = tiny_family_model(TINY_MOE_FAMILIES["glm5_next"]).eval()
+    ids = torch.randint(
+        0, model.config.get_text_config().vocab_size, (1, 12), generator=torch.Generator().manual_seed(5)
+    )
+    layers = [module for module in model.modules() if isinstance(module, glm5_next_modeling.Glm5NextTextDecoderLayer)]
+    first_of_each = {layer.block_type: layer for layer in reversed(layers)}
+    calls = {}
+
+    def capture(module, args, kwargs):
+        calls.setdefault(module.block_type, (args, {**kwargs, "cache": copy.deepcopy(kwargs["cache"])}))
+
+    with torch.no_grad():
+        cache = model(input_ids=ids[:, :8], use_cache=True).cache
+        handles = [layer.register_forward_pre_hook(capture, with_kwargs=True) for layer in first_of_each.values()]
+        try:
+            model(input_ids=ids[:, 8:], cache=cache, use_cache=True)
+        finally:
+            for handle in handles:
+                handle.remove()
+        assert calls.keys() == first_of_each.keys() and len(calls) > 1, f"premise: every block type replayed: {calls}"
+        for block_type, (args, kwargs) in calls.items():
+            saved = kwargs.pop("cache")
+            layer = first_of_each[block_type]
+            new = layer(*args, **kwargs, cache=copy.deepcopy(saved))
+            legacy = layer(*args, **kwargs, **{old_name: copy.deepcopy(saved)})
+            uncached = layer(*args, **kwargs, cache=None)
+            assert not torch.equal(new[0], uncached[0]), f"premise: the cache moves the {block_type} layer"
+            torch.testing.assert_close(legacy[0], new[0], rtol=0, atol=0)
 
 
 if __name__ == "__main__":

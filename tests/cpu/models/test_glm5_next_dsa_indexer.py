@@ -123,6 +123,16 @@ def test_the_patch_keeps_upstreams_forward_for_a_cached_call(attention, monkeypa
     assert indexer(hidden, q_resid, mask, None) == "chunked"
 
 
+def test_a_moved_upstream_indexer_fails_at_the_patch(monkeypatch):
+    def moved(self, hidden_states, q_resid, attention_mask, past_key_values):
+        raise AssertionError("never called")
+
+    monkeypatch.setattr(Glm5NextTextIndexer, "forward", Glm5NextTextIndexer.forward)
+    monkeypatch.setattr(dsa_indexer, "_stock_forward", moved)
+    with pytest.raises(RuntimeError, match="re-derive it"):
+        patch_glm5_next_indexer()
+
+
 @pytest.mark.parametrize("config", [Glm5NextConfig(), Glm5NextTextConfig()], ids=["composite", "text"])
 def test_the_family_patches_install_the_chunked_selection(monkeypatch, config):
     monkeypatch.setattr(Glm5NextTextIndexer, "forward", dsa_indexer._stock_forward)
