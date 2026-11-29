@@ -138,7 +138,8 @@ the images are architecture-specific. The RL inference images are published alon
 Inkling 2 is served from its own vLLM image. [Registry](agent-docs/infrastructure/docker.md#registry) lists its
 tag and pin, and [Inkling 2](agent-docs/models/inkling2.md#rollouts) has the commands that serve and train with it.
 
-To build locally instead:
+A published image holds its release's dependencies, so run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases. To run `main`, build the image from your checkout:
 ```bash
 # B200/B300: FA4 + FA2 + DeepEP
 make build-blackwell
@@ -381,7 +382,7 @@ for the per-model matrix, and [Clusters & Multi-Node](human-docs/clusters.md) fo
 
 Built in. Most apply by default where supported; QAT, the Muon and FlashAdamW optimizers, LoRA and QLoRA, and the packing modes are set per run in the config:
 
-- **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 elsewhere, Liger fused
+- **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 on Ampere and Ada, Liger fused
   CE/SwiGLU/RMSNorm (Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Gemma 4, Nemotron-H and Inkling 2 take torch's fused RMSNorm instead),
   fused GLU kernels, and Grouped GEMM for MoE expert compute.
 
