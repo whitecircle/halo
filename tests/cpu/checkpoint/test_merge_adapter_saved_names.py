@@ -72,7 +72,7 @@ def _left_by_peft(base_dir: str, adapter_dir: str) -> list[str]:
     ("family", "targets", "renamed"),
     [
         ("laguna", ["gate_proj", "q_proj"], ".mlp.shared_experts.gate_proj."),
-        ("inkling2_text", ["weight_proj", "q_proj"], ".weight_proj."),
+        ("inkling2_text", ["weight_proj", "q_proj.linear"], ".weight_proj."),
     ],
 )
 def test_the_merge_folds_the_tensors_peft_renames_away(tmp_path, family, targets, renamed):
