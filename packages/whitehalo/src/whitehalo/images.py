@@ -125,6 +125,22 @@ def require_engine_cli(engine: ResolvedContainerEngine = ResolvedContainerEngine
     return found
 
 
+def pull_explicit_image(ref: ImageRef, *, docker_client: DockerEngineClient) -> None:
+    """Pull an explicit :class:`ImageRef` using the same daemon endpoint as ``docker_client``."""
+    engine_bin = require_engine_cli(docker_client.engine_kind)
+    completed = subprocess.run(
+        [engine_bin, "pull", ref.full_name],
+        stdout=sys.stderr,
+        stderr=sys.stderr,
+        env=docker_client.cli_env(),
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise ImagePullError(
+            f"`{docker_client.engine_kind.value} pull {ref.full_name}` exited with status {completed.returncode}"
+        )
+
+
 def pull_and_retag_image(
     pair: ImagePair,
     *,
@@ -132,8 +148,9 @@ def pull_and_retag_image(
     retag: bool,
     force_pull: bool,
 ) -> PulledImage:
-    """Pull ``pair.remote`` if missing (or forced) and optionally tag local aliases."""
+    """Pull ``pair.remote`` if missing (or forced) and optionally tag local aliases on the selected daemon."""
     engine_bin = require_engine_cli(docker_client.engine_kind)
+    cli_env = docker_client.cli_env()
     existing_remote = docker_client.inspect_image(pair.remote)
     already_present = existing_remote is not None
     pulled = False
@@ -143,6 +160,7 @@ def pull_and_retag_image(
             [engine_bin, "pull", pair.remote.full_name],
             stdout=sys.stderr,
             stderr=sys.stderr,
+            env=cli_env,
             check=False,
         )
         if completed.returncode != 0:
@@ -161,6 +179,7 @@ def pull_and_retag_image(
                 [engine_bin, "tag", pair.remote.full_name, target.full_name],
                 stdout=sys.stderr,
                 stderr=sys.stderr,
+                env=cli_env,
                 check=False,
             )
             if completed.returncode != 0:
@@ -182,13 +201,16 @@ def pull_and_retag_image(
 def verify_container_gpu(
     image: ImageRef,
     *,
+    docker_client: DockerEngineClient | None = None,
     engine: ResolvedContainerEngine = ResolvedContainerEngine.DOCKER,
     docker_runtime: str | None = None,
 ) -> bool:
     """Run a quick GPU smoke probe inside ``image`` to confirm CUDA visibility."""
-    engine_bin = require_engine_cli(engine)
+    resolved_engine = docker_client.engine_kind if docker_client is not None else engine
+    engine_bin = require_engine_cli(resolved_engine)
+    cli_env = docker_client.cli_env() if docker_client is not None else None
     argv = [engine_bin, "run", "--rm"]
-    if engine is ResolvedContainerEngine.PODMAN:
+    if resolved_engine is ResolvedContainerEngine.PODMAN:
         argv.extend(["--device", "nvidia.com/gpu=all", "--security-opt=label=disable"])
     else:
         if docker_runtime:
@@ -202,5 +224,5 @@ def verify_container_gpu(
             "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'",
         ]
     )
-    completed = subprocess.run(argv, stdout=sys.stderr, stderr=sys.stderr, check=False)
+    completed = subprocess.run(argv, stdout=sys.stderr, stderr=sys.stderr, env=cli_env, check=False)
     return completed.returncode == 0

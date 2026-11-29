@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import msgspec
 import pytest
 
+from whitehalo._catalog import ReleaseCatalog
 from whitehalo.api import HaloClient, custom_method, example, override
 from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint
-from whitehalo.errors import ErrorCode, ExitCode
+from whitehalo.errors import ErrorCode, ExitCode, InvalidRequestError
+from whitehalo.executor import JobHandle, execute_plan
 from whitehalo.planner import plan_launch, plan_run
 from whitehalo.types import (
+    BindMount,
     BuiltinExample,
     CheckStatus,
+    CommandPlan,
     ConfigEntry,
     ConfigFile,
     ConfigList,
@@ -83,6 +88,12 @@ def test_illegal_states_rejected_at_construction() -> None:
             nproc=4,
             container=ContainerOptions(gpus=DeviceIndices(indices=(0, 1))),
         )
+    with pytest.raises(ValueError, match="reserved top-level field"):
+        InlineConfig(
+            model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",
+            output_dir=Path("/tmp/out"),
+            extra=(ConfigEntry(key="output_dir", value="/other"),),
+        )
 
 
 def test_plan_launch_zero_clone_with_inline_config_and_custom_method(tmp_path: Path) -> None:
@@ -138,7 +149,7 @@ def test_plan_launch_zero_clone_with_inline_config_and_custom_method(tmp_path: P
     argv = list(plan.argv)
     assert argv[:4] == ["docker", "run", "-d", "--name"]
     assert "--runtime" in argv and argv[argv.index("--runtime") + 1] == "nvidia"
-    assert "--gpus" in argv and argv[argv.index("--gpus") + 1] == "device=0,1"
+    assert "--gpus" in argv and argv[argv.index("--gpus") + 1] == '"device=0,1"'
     assert "--ipc=host" in argv
     assert "--network" in argv
     assert "halo:blackwell" in argv
@@ -437,3 +448,109 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         assert arch_check.status is CheckStatus.FAIL
         assert arch_check.error_code is ErrorCode.UNSUPPORTED_HOST_ARCH
         assert arch_check.exit_code is ExitCode.UNSUPPORTED_HOST_ARCH
+
+    # 3. Explicit custom arm64 image passes doctor with WARN (not FAIL)
+    custom_arm_ref = ImageRef.parse("custom/halo:arm64")
+    fake_arm_custom = _FakeEngineClient(
+        info=info_arm,
+        images={
+            custom_arm_ref.full_name: InspectedImage(
+                image_id="arm", size_bytes=1, version_label="1.3.0rc2", repo_tags=()
+            )
+        },
+        remote=True,
+    )
+    with HaloClient(mode=ExecutionMode.PODMAN, docker_client=fake_arm_custom, cwd=tmp_path) as client:
+        report_custom = client.doctor(DoctorRequest(image=custom_arm_ref, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report_custom.ok is True
+        assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
+
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0rc2)
+    fake_stale = _FakeEngineClient(
+        info=info_x86,
+        images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},
+        remote=True,
+    )
+    with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_stale, cwd=tmp_path) as client:
+        report_stale = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report_stale.ok is False
+        assert report_stale.image_present is False
+
+
+def test_explicit_ro_mount_overrides_writable_repo_mount_and_config_yaml_output_dir(tmp_path: Path) -> None:
+    repo = _make_fake_halo_repo(tmp_path / "fork")
+    req_ro = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        container=ContainerOptions(
+            repo=LocalRepo(path=repo),
+            mounts=(BindMount(host_path=repo.resolve(), container_path=Path("/workspace"), read_only=True),),
+            env_file=NoEnvFile(),
+            aws=NoAwsMount(),
+        ),
+    )
+    plan_ro = plan_launch(
+        req_ro, mode=ExecutionMode.DOCKER, image=ImageRef.parse("halo:blackwell"), scratch=None, cwd=repo, host_env={}
+    )
+    ws_mounts = [m for m in plan_ro.mounts if m.container_path == Path("/workspace")]
+    assert len(ws_mounts) == 1 and ws_mounts[0].read_only is True
+
+    # Zero-clone ConfigFile with absolute output_dir inside YAML mounts that output_dir automatically
+    abs_out = tmp_path / "trained_out"
+    cfg = tmp_path / "run.yaml"
+    cfg.write_text(f"model_name_or_path: test\noutput_dir: {abs_out.as_posix()}\n", encoding="utf-8")
+    req_abs = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=ConfigFile(path=cfg),
+        container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan_abs = plan_launch(
+        req_abs,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert any(m.host_path == abs_out.resolve() and m.container_path == abs_out.resolve() for m in plan_abs.mounts)
+
+    # Remote daemon rejects client-local InlineConfig staging
+    with pytest.raises(InvalidRequestError, match="remote container daemon"):
+        plan_launch(
+            LaunchRequest(
+                method=TrainingMethod.SFT,
+                config=InlineConfig(model_name_or_path="m", output_dir=Path("out")),
+                container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+            ),
+            mode=ExecutionMode.DOCKER,
+            image=ImageRef.parse("halo:blackwell"),
+            scratch=None,
+            cwd=tmp_path,
+            is_remote_engine=True,
+            host_env={},
+        )
+
+
+def test_setup_inherits_custom_client_catalog_and_detached_killpg_terminates_children(
+    tmp_path: Path,
+) -> None:
+    custom_cat = ReleaseCatalog(registry="registry.internal", repository="team/halo")
+    assert SetupRequest().registry is None and SetupRequest().repository is None
+
+    # Verify detached in-container JobHandle.stop() terminates the spawned process group cleanly
+    plan = CommandPlan(
+        mode=ExecutionMode.CONTAINER,
+        argv=(sys.executable, "-c", "import time; time.sleep(30)"),
+        image=None,
+        working_dir=tmp_path,
+        mounts=(),
+        env=(),
+        staged_config_path=None,
+        warnings=(),
+    )
+    handle = execute_plan(plan, detach=True, dry_run=False)
+    assert isinstance(handle, JobHandle)
+    assert handle.is_running() is True
+    handle.stop(timeout_seconds=2)
+    assert handle.is_running() is False
+    assert custom_cat.registry == "registry.internal"

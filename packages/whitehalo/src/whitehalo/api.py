@@ -32,6 +32,7 @@ from whitehalo.images import (
     ImagePair,
     probe_remote_oci_digest,
     pull_and_retag_image,
+    pull_explicit_image,
     resolve_image_pair,
     verify_container_gpu,
 )
@@ -274,14 +275,20 @@ class HaloClient:
             return explicit_image, engine_client.inspect_image(explicit_image)
 
         if isinstance(version, PinnedRelease):
-            candidates: list[ImageRef] = [pair.remote]
+            pinned_candidates: list[ImageRef] = [pair.remote]
             if pair.local_pinned is not None:
-                candidates.append(pair.local_pinned)
-            candidates.append(pair.local_alias)
-        else:
-            candidates = [pair.local_alias, pair.remote]
+                pinned_candidates.append(pair.local_pinned)
+            for ref in pinned_candidates:
+                hit = engine_client.inspect_image(ref)
+                if hit is not None:
+                    return ref, hit
+            # Only accept the moving alias for a release pin if its OCI version label matches the pin.
+            alias_hit = engine_client.inspect_image(pair.local_alias)
+            if alias_hit is not None and alias_hit.version_label == version.version:
+                return pair.local_alias, alias_hit
+            return pair.remote, None
 
-        for ref in candidates:
+        for ref in (pair.local_alias, pair.remote):
             hit = engine_client.inspect_image(ref)
             if hit is not None:
                 return ref, hit
@@ -577,19 +584,31 @@ class HaloClient:
             )
 
         if not is_supported_host_arch(engine_info.architecture):
-            checks.append(
-                PreflightCheck(
-                    name="host_architecture",
-                    status=CheckStatus.FAIL,
-                    summary=(
-                        f"Container host architecture is {engine_info.architecture!r}; "
-                        "published Halo images are x86_64 only."
-                    ),
-                    hint="Use an x86_64 host, or build a custom arm64 image from source for Grace Blackwell.",
-                    error_code=ErrorCode.UNSUPPORTED_HOST_ARCH,
-                    exit_code=ExitCode.UNSUPPORTED_HOST_ARCH,
+            if request.image is not None:
+                checks.append(
+                    PreflightCheck(
+                        name="host_architecture",
+                        status=CheckStatus.WARN,
+                        summary=(
+                            f"Container host architecture is {engine_info.architecture!r}; "
+                            f"using explicit custom image {request.image.full_name}."
+                        ),
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    PreflightCheck(
+                        name="host_architecture",
+                        status=CheckStatus.FAIL,
+                        summary=(
+                            f"Container host architecture is {engine_info.architecture!r}; "
+                            "published Halo images are x86_64 only."
+                        ),
+                        hint="Use an x86_64 host, or pass an explicit custom arm64 `--image` built from source.",
+                        error_code=ErrorCode.UNSUPPORTED_HOST_ARCH,
+                        exit_code=ExitCode.UNSUPPORTED_HOST_ARCH,
+                    )
+                )
         elif engine_info.architecture:
             checks.append(
                 PreflightCheck(
@@ -773,8 +792,8 @@ class HaloClient:
                 arch=resolved_arch,
                 version=request.version,
                 catalog=self._catalog,
-                registry=request.registry,
-                repository=request.repository,
+                registry=self._catalog.registry if request.registry is None else request.registry,
+                repository=self._catalog.repository if request.repository is None else request.repository,
             )
             outcome = pull_and_retag_image(
                 pair,
@@ -791,7 +810,7 @@ class HaloClient:
             runtime = "nvidia" if engine_info.needs_nvidia_runtime_flag else None
             verified = verify_container_gpu(
                 trainer_ref,
-                engine=engine_client.engine_kind,
+                docker_client=engine_client,
                 docker_runtime=runtime,
             )
 
@@ -891,7 +910,8 @@ class HaloClient:
             if not engine_client.ping():
                 raise DockerNotRunningError(f"{engine_name} is not running.")
             info = engine_client.daemon_info()
-            if not is_supported_host_arch(info.architecture):
+            # Only block non-x86_64 hosts when pulling/using published Halo catalog images; explicit custom images are allowed.
+            if options.image is None and not is_supported_host_arch(info.architecture):
                 raise UnsupportedHostArchError(info.architecture)
             needs_nvidia = info.needs_nvidia_runtime_flag
             rootless = info.rootless
@@ -899,7 +919,9 @@ class HaloClient:
         if options.image is not None:
             chosen = options.image
             if not dry_run and not skip_preflight and engine_client.inspect_image(chosen) is None:
-                raise ImageNotFoundError(chosen.full_name)
+                if not auto_pull:
+                    raise ImageNotFoundError(chosen.full_name, explicit=True)
+                pull_explicit_image(chosen, docker_client=engine_client)
             return engine_client, chosen, needs_nvidia, rootless
 
         gpus = () if engine_client.is_remote else detect_gpus()
@@ -935,7 +957,7 @@ class HaloClient:
                 cwd=self._cwd,
                 write_staged_file=write_staged_file,
             )
-        _, image, needs_nvidia, rootless = self._prepare_engine_context(
+        engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
             request.container,
             auto_pull=False,
             skip_preflight=True,
@@ -949,6 +971,7 @@ class HaloClient:
             cwd=self._cwd,
             needs_nvidia_runtime_flag=needs_nvidia,
             rootless=rootless,
+            is_remote_engine=engine_client.is_remote,
             write_staged_file=write_staged_file,
         )
 
@@ -959,6 +982,7 @@ class HaloClient:
         image: ImageRef | None = None
         needs_nvidia = False
         rootless = False
+        is_remote = False
         engine_client: DockerEngineClient | None = None
         if active_mode is not ExecutionMode.CONTAINER:
             engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
@@ -967,7 +991,8 @@ class HaloClient:
                 skip_preflight=request.skip_preflight,
                 dry_run=request.dry_run,
             )
-            if not request.dry_run and scratch is not None and not engine_client.is_remote:
+            is_remote = engine_client.is_remote
+            if not request.dry_run and scratch is not None and not is_remote:
                 ensure_scratch_subdirs(scratch)
         plan = plan_launch(
             request,
@@ -977,6 +1002,7 @@ class HaloClient:
             cwd=self._cwd,
             needs_nvidia_runtime_flag=needs_nvidia,
             rootless=rootless,
+            is_remote_engine=is_remote,
             write_staged_file=not request.dry_run,
         )
         return execute_plan(
@@ -1068,7 +1094,13 @@ class HaloClient:
             interactive_tty=interactive_tty,
         )
 
-    def shell(self, request: ShellRequest = _DEFAULT_SHELL, *, interactive_tty: bool = True) -> RunResult | JobHandle:
+    def shell(
+        self,
+        request: ShellRequest = _DEFAULT_SHELL,
+        *,
+        interactive_tty: bool = True,
+        stream_to_stderr: bool = False,
+    ) -> RunResult | JobHandle:
         """Open an interactive shell inside the configured Halo container."""
         active_mode = self._effective_mode(request.container.engine)
         scratch = discover_scratch_volume(request.container.scratch)
@@ -1093,7 +1125,7 @@ class HaloClient:
             cwd=self._cwd,
             needs_nvidia_runtime_flag=needs_nvidia,
             rootless=rootless,
-            interactive_tty=interactive_tty,
+            interactive_tty=interactive_tty and not stream_to_stderr,
         )
         return execute_plan(
             plan,
@@ -1101,6 +1133,7 @@ class HaloClient:
             dry_run=request.dry_run,
             docker_client=engine_client,
             name=request.container.name,
+            stream_to_stderr=stream_to_stderr,
         )
 
     # --- Ergonomic Method Shortcuts ---

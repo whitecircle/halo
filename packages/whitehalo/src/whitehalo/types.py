@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import re
 from enum import StrEnum
 from pathlib import Path
 
 import msgspec
 
-from whitehalo._catalog import DEFAULT_CATALOG, HALO_VERSION
+from whitehalo._catalog import HALO_VERSION
 from whitehalo.errors import ErrorCode, ErrorDetail, ExitCode, PreflightFailedError
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _OVERRIDE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _SLUG_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_/-]*$")
+_INLINE_RESERVED_KEYS = frozenset({"model_name_or_path", "output_dir", "dataset"})
 
 
 class ExecutionMode(StrEnum):
@@ -134,7 +136,7 @@ class CustomMethod(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fie
     name: str
 
     def __post_init__(self) -> None:
-        if not _SLUG_PATH_RE.match(self.name) or ".." in Path(self.name).parts:
+        if not _SLUG_PATH_RE.fullmatch(self.name) or ".." in Path(self.name).parts:
             raise ValueError(f"Invalid custom training method name: {self.name!r}")
 
 
@@ -150,10 +152,11 @@ def method_cli_name(method: MethodSpec) -> str:
 
 def parse_method_spec(raw: str) -> MethodSpec:
     """Resolve a method string to a built-in :class:`TrainingMethod` or :class:`CustomMethod`."""
-    normalized = raw.strip().replace("_", "-").lower()
+    cleaned = raw.strip()
+    normalized = cleaned.replace("_", "-").lower()
     if normalized in _METHOD_ALIASES:
         return _METHOD_ALIASES[normalized]
-    return CustomMethod(name=normalized)
+    return CustomMethod(name=cleaned)
 
 
 class GrpoMode(StrEnum):
@@ -285,7 +288,7 @@ class EnvEntry(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     value: str
 
     def __post_init__(self) -> None:
-        if not _ENV_NAME_RE.match(self.name):
+        if not _ENV_NAME_RE.fullmatch(self.name):
             raise ValueError(f"Invalid environment variable name: {self.name!r}")
 
 
@@ -312,7 +315,7 @@ class ConfigOverride(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_f
     value: OverrideScalar
 
     def __post_init__(self) -> None:
-        if not _OVERRIDE_KEY_RE.match(self.key):
+        if not _OVERRIDE_KEY_RE.fullmatch(self.key):
             raise ValueError(f"Invalid config override key: {self.key!r}")
 
     def to_cli_arg(self) -> str:
@@ -356,7 +359,7 @@ class ToolName(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     value: str
 
     def __post_init__(self) -> None:
-        if not _SLUG_PATH_RE.match(self.value) or ".." in Path(self.value).parts:
+        if not _SLUG_PATH_RE.fullmatch(self.value) or ".." in Path(self.value).parts:
             raise ValueError(f"Invalid Halo tool name: {self.value!r}")
 
 
@@ -465,6 +468,13 @@ class InlineConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fie
     def __post_init__(self) -> None:
         if not self.model_name_or_path.strip():
             raise ValueError("InlineConfig.model_name_or_path must be non-empty")
+        conflicts = sorted({entry.key for entry in self.extra if entry.key in _INLINE_RESERVED_KEYS})
+        if conflicts:
+            joined = ", ".join(conflicts)
+            raise ValueError(
+                f"InlineConfig.extra must not override reserved top-level field(s): {joined}; "
+                "set the typed InlineConfig field directly instead."
+            )
 
 
 type ConfigSource = ConfigFile | BuiltinExample | InlineConfig
@@ -574,8 +584,8 @@ class SetupRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fie
     retag: bool = True
     force_pull: bool = False
     verify_gpu: bool = False
-    registry: str = DEFAULT_CATALOG.registry
-    repository: str = DEFAULT_CATALOG.repository
+    registry: str | None = None
+    repository: str | None = None
 
     def __post_init__(self) -> None:
         if not self.roles:
@@ -616,8 +626,8 @@ class ProbeServerRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unkno
     timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
-        if self.timeout_seconds <= 0:
-            raise ValueError(f"timeout_seconds must be positive, got {self.timeout_seconds}")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be a positive finite number, got {self.timeout_seconds}")
 
 
 class LaunchRequest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

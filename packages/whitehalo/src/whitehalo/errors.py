@@ -115,7 +115,7 @@ class DockerPermissionDeniedError(WhitehaloError):
             ErrorCode.DOCKER_PERMISSION_DENIED,
             ExitCode.DOCKER_PERMISSION_DENIED,
             message,
-            hint="Add your user to the `docker` group (`sudo usermod -aG docker $USER`) or run with elevated privileges.",
+            hint="Add your user to the `docker` group (`sudo usermod -aG docker $USER`, note this grants root-equivalent access) or switch to rootless Podman (`--engine podman`).",
         )
 
 
@@ -158,12 +158,17 @@ class GpuUnavailableError(WhitehaloError):
 class ImageNotFoundError(WhitehaloError):
     """Raised when the required Halo Docker image is not pulled locally."""
 
-    def __init__(self, image_name: str) -> None:
+    def __init__(self, image_name: str, *, explicit: bool = False) -> None:
+        hint = (
+            f"Pull or build `{image_name}` locally, or pass `auto_pull=True`."
+            if explicit
+            else "Run `whitehalo setup` (or `whitehalo.setup()`) to pull the prebuilt image, or pass `auto_pull=True`."
+        )
         super().__init__(
             ErrorCode.IMAGE_MISSING,
             ExitCode.IMAGE_MISSING,
-            f"Halo Docker image not found locally: {image_name}",
-            hint="Run `whitehalo setup` (or `whitehalo.setup()`) to pull the prebuilt image, or pass `auto_pull=True`.",
+            f"Halo container image not found locally: {image_name}",
+            hint=hint,
         )
 
 

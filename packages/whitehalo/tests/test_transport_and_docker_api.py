@@ -14,9 +14,11 @@ import msgspec
 import pytest
 
 from whitehalo.docker_api import (
+    DaemonlessPodmanEndpoint,
     DockerEngineClient,
     TcpHttpEndpoint,
     UnixSocketEndpoint,
+    _WirePodmanInfo,  # pyright: ignore[reportPrivateUsage]
     demux_docker_logs,
     resolve_docker_endpoint,
 )
@@ -219,30 +221,65 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         base_url=EndpointUrl(value="https://10.0.0.5:2376")
     )
 
-    podman_sock = tmp_path / "run" / "podman" / "podman.sock"
-    podman_sock.parent.mkdir(parents=True)
-    podman_sock.touch()
-    resolved_podman = resolve_docker_endpoint(
-        engine=ContainerEngine.PODMAN,
-        env={"XDG_RUNTIME_DIR": str(tmp_path / "run")},
-    )
-    assert resolved_podman == UnixSocketEndpoint(socket_path=podman_sock, engine=ResolvedContainerEngine.PODMAN)
+    # Stale non-listening podman.sock falls back to DaemonlessPodmanEndpoint instead of failing
+    stale_sock = tmp_path / "run" / "podman" / "podman.sock"
+    stale_sock.parent.mkdir(parents=True)
+    stale_sock.touch()
+    # Live AF_UNIX podman socket is selected cleanly
+    live_dir = tmp_path / "live_run" / "podman"
+    live_dir.mkdir(parents=True)
+    live_sock = live_dir / "podman.sock"
+    live_srv = _MockDockerServer(live_sock)
+    try:
+        resolved_podman = resolve_docker_endpoint(
+            engine=ContainerEngine.PODMAN,
+            env={"XDG_RUNTIME_DIR": str(tmp_path / "live_run")},
+        )
+        assert resolved_podman == UnixSocketEndpoint(socket_path=live_sock, engine=ResolvedContainerEngine.PODMAN)
+    finally:
+        live_srv.close()
 
+    # DOCKER_CONTEXT overrides saved currentContext in ~/.docker/config.json
     fake_home = tmp_path / "home"
-    ctx_name = "gpu-box"
-    ctx_hash = hashlib.sha256(ctx_name.encode("utf-8")).hexdigest()
-    meta_dir = fake_home / ".docker" / "contexts" / "meta" / ctx_hash
-    meta_dir.mkdir(parents=True)
-    (fake_home / ".docker" / "config.json").write_bytes(msgspec.json.encode({"currentContext": ctx_name}))
-    (meta_dir / "meta.json").write_bytes(
-        msgspec.json.encode({"Endpoints": {"docker": {"Host": "tcp://10.20.30.40:2376"}}})
-    )
+    for name, host in (("saved-box", "tcp://10.0.0.1:2376"), ("env-box", "tcp://10.20.30.40:2376")):
+        ctx_hash = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        meta_dir = fake_home / ".docker" / "contexts" / "meta" / ctx_hash
+        meta_dir.mkdir(parents=True)
+        (meta_dir / "meta.json").write_bytes(msgspec.json.encode({"Endpoints": {"docker": {"Host": host}}}))
+    (fake_home / ".docker" / "config.json").write_bytes(msgspec.json.encode({"currentContext": "saved-box"}))
     resolved_ctx = resolve_docker_endpoint(
         engine=ContainerEngine.DOCKER,
-        env={"DOCKER_TLS_VERIFY": "1"},
+        env={"DOCKER_CONTEXT": "env-box", "DOCKER_TLS_VERIFY": "1"},
         home=fake_home,
     )
     assert resolved_ctx == TcpHttpEndpoint(base_url=EndpointUrl(value="https://10.20.30.40:2376"))
+
+    # cli_env binds CLI subprocesses to the exact endpoint and clears conflicting DOCKER_CONTEXT
+    with DockerEngineClient(resolved_ctx) as remote_client:
+        env = remote_client.cli_env({"DOCKER_CONTEXT": "other"})
+        assert env["DOCKER_HOST"] == "tcp://10.20.30.40:2376"
+        assert env["DOCKER_TLS_VERIFY"] == "1"
+        assert "DOCKER_CONTEXT" not in env
+
+
+def test_podman_info_decodes_oci_runtime_object() -> None:
+    payload = msgspec.json.encode(
+        {
+            "version": {"Version": "5.4.2"},
+            "host": {
+                "arch": "amd64",
+                "cpus": 16,
+                "memTotal": 64 * 1024**3,
+                "ociRuntime": {"name": "crun", "path": "/usr/bin/crun"},
+                "security": {"rootless": True},
+            },
+            "store": {"graphRoot": "/home/user/.local/share/containers/storage"},
+        }
+    )
+    parsed = msgspec.json.decode(payload, type=_WirePodmanInfo)
+    assert parsed.host.oci_runtime_name == "crun"
+    assert parsed.host.security.rootless is True
+    assert isinstance(DaemonlessPodmanEndpoint(binary=Path("/usr/bin/podman")), DaemonlessPodmanEndpoint)
 
 
 def test_demux_docker_logs_passes_raw_tty_bytes_through() -> None:

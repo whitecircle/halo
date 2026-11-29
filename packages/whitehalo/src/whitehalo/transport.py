@@ -163,16 +163,23 @@ class UnixHttpTransport:
         body: bytes = b"",
         timeout_seconds: float | None = None,
     ) -> HttpResponse:
-        """Send one HTTP/1.1 request over the pooled Unix socket, retrying once on a stale idle connection."""
+        """Send one HTTP/1.1 request over the pooled Unix socket, retrying idempotent reads once on stale sockets."""
         effective_timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
         reused = self._sock is not None
+        idempotent = method.upper() in ("GET", "HEAD")
         try:
             return self._exchange(method, target, headers=headers, body=body, timeout_seconds=effective_timeout)
-        except (h11.RemoteProtocolError, BrokenPipeError, ConnectionResetError):
+        except (h11.RemoteProtocolError, BrokenPipeError, ConnectionResetError) as exc:
             self.close()
-            if not reused:
-                raise DockerNotRunningError(f"Docker daemon closed connection on {self._socket_path}") from None
-            return self._exchange(method, target, headers=headers, body=body, timeout_seconds=effective_timeout)
+            if not reused or not idempotent:
+                raise DockerNotRunningError(f"Docker daemon closed connection on {self._socket_path}: {exc}") from exc
+            try:
+                return self._exchange(method, target, headers=headers, body=body, timeout_seconds=effective_timeout)
+            except (h11.RemoteProtocolError, BrokenPipeError, ConnectionResetError) as retry_exc:
+                self.close()
+                raise DockerNotRunningError(
+                    f"Docker daemon closed connection on {self._socket_path}: {retry_exc}"
+                ) from retry_exc
 
     def _exchange(
         self,
@@ -227,6 +234,9 @@ class UnixHttpTransport:
                     continue
                 if isinstance(event, h11.EndOfMessage):
                     break
+        except (h11.RemoteProtocolError, BrokenPipeError, ConnectionResetError):
+            self.close()
+            raise
         except TimeoutError as exc:
             self.close()
             raise DockerNotRunningError(

@@ -136,7 +136,10 @@ def _load_request_json[T](raw: str, target: type[T]) -> T:
         path = Path(raw[1:]).expanduser()
         if not path.is_file():
             raise InvalidRequestError(f"Request JSON file not found: {path}")
-        payload = path.read_bytes()
+        try:
+            payload = path.read_bytes()
+        except OSError as exc:
+            raise InvalidRequestError(f"Cannot read request JSON file {path}: {exc}") from exc
     else:
         payload = raw.encode("utf-8")
     try:
@@ -248,6 +251,16 @@ def _parse_override_scalar(raw: str) -> OverrideScalar:
     return raw
 
 
+def _is_negative_number(token: str) -> bool:
+    if not token.startswith("-") or len(token) < 2:
+        return False
+    try:
+        float(token)
+        return True
+    except ValueError:
+        return False
+
+
 def _parse_overrides(tokens: Sequence[str]) -> tuple[ConfigOverride, ...]:
     overrides: list[ConfigOverride] = []
     idx = 0
@@ -270,7 +283,7 @@ def _parse_overrides(tokens: Sequence[str]) -> tuple[ConfigOverride, ...]:
             overrides.append(ConfigOverride(key=key, value=_parse_override_scalar(val_raw)))
             idx += 1
             continue
-        if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+        if idx + 1 < len(tokens) and (not tokens[idx + 1].startswith("-") or _is_negative_number(tokens[idx + 1])):
             overrides.append(ConfigOverride(key=body, value=_parse_override_scalar(tokens[idx + 1])))
             idx += 2
             continue
@@ -562,24 +575,24 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
         return int(exc.code) if isinstance(exc.code, int) else int(ExitCode.USAGE)
 
     command = str(ns.command)
+    fmt = _resolve_output_format(OutputFormat(str(getattr(ns, "format", OutputFormat.AUTO.value))))
+
+    combined_extra = [*extra_unknown, *passthrough]
+    if combined_extra and command not in ("launch", "run", "shell"):
+        detail = ErrorDetail(
+            code=ErrorCode.INVALID_REQUEST,
+            exit_code=ExitCode.USAGE,
+            message=f"Unrecognized arguments for `{command}`: {' '.join(combined_extra)}",
+        )
+        return _emit_error(command, detail, fmt)
+
     if command == "schema":
         _write_stdout_bytes(export_schemas(SchemaTarget(str(ns.target))))
         return int(ExitCode.OK)
 
-    fmt = _resolve_output_format(OutputFormat(str(getattr(ns, "format", OutputFormat.AUTO.value))))
-
     if command == "version":
         _emit_success(command, version_info(), fmt)
         return int(ExitCode.OK)
-
-    combined_extra = [*extra_unknown, *passthrough]
-    if extra_unknown and command not in ("launch", "run", "shell"):
-        detail = ErrorDetail(
-            code=ErrorCode.INVALID_REQUEST,
-            exit_code=ExitCode.USAGE,
-            message=f"Unrecognized arguments for `{command}`: {' '.join(extra_unknown)}",
-        )
-        return _emit_error(command, detail, fmt)
 
     owns_client = client is None
     active_client = client if client is not None else HaloClient()
@@ -736,7 +749,11 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
                     dry_run=bool(ns.dry_run),
                     skip_preflight=bool(ns.skip_preflight),
                 )
-            outcome_shell = active_client.shell(req_shell, interactive_tty=sys.stdin.isatty() and sys.stdout.isatty())
+            outcome_shell = active_client.shell(
+                req_shell,
+                interactive_tty=sys.stdin.isatty() and sys.stdout.isatty() and fmt is not OutputFormat.JSON,
+                stream_to_stderr=fmt is OutputFormat.JSON,
+            )
             if isinstance(outcome_shell, JobHandle):
                 _emit_success(command, outcome_shell.snapshot(), fmt)
                 return int(ExitCode.OK)

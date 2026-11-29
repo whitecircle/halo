@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import msgspec
@@ -16,14 +17,17 @@ from whitehalo.types import (
     CliResponse,
     ContainerOptions,
     CustomMethod,
+    EndpointUrl,
     ExecutionMode,
     LaunchRequest,
     NoAwsMount,
     NoEnvFile,
     NoScratch,
+    ProbeServerRequest,
     RunResult,
     SchemaTarget,
     VersionInfo,
+    parse_method_spec,
 )
 
 
@@ -133,3 +137,47 @@ def test_cli_schema_outputs_pure_json_schema(capsys: pytest.CaptureFixture[str])
     doc = msgspec.json.decode(capsys.readouterr().out)
     assert "LaunchRequest" in doc["schemas"]
     assert "CommandPlan" in doc["schemas"]
+
+
+def test_cli_shell_json_routes_command_stdout_to_stderr_and_negative_overrides_work(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
+        rc = run_cli(
+            ["shell", "--format", "json", "--", sys.executable, "-c", "print('HELLO' + '-FROM-SHELL')"],
+            client=client,
+        )
+        assert rc == int(ExitCode.OK)
+        captured = capsys.readouterr()
+        resp = decode_json(captured.out, CliResponse[RunResult])
+        assert resp.ok is True
+        assert "HELLO-FROM-SHELL" not in captured.out
+        assert "HELLO-FROM-SHELL" in captured.err
+
+        rc_neg = run_cli(
+            [
+                "launch",
+                "Custom/MyTrainer",
+                "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
+                "--scratch",
+                "none",
+                "--dry-run",
+                "--format",
+                "json",
+                "--",
+                "--bias",
+                "-0.5",
+            ],
+            client=client,
+        )
+        assert rc_neg == int(ExitCode.OK)
+        resp_neg = decode_json(capsys.readouterr().out, CliResponse[RunResult])
+        assert resp_neg.data is not None
+        assert "Custom/MyTrainer" in resp_neg.data.plan.argv
+        assert "--bias=-0.5" in resp_neg.data.plan.argv
+
+    assert parse_method_spec("Custom/MyTrainer") == CustomMethod(name="Custom/MyTrainer")
+    assert run_cli(["version", "--format", "json", "--", "--stray"]) == int(ExitCode.USAGE)
+    with pytest.raises(ValueError, match="finite"):
+        ProbeServerRequest(endpoint=EndpointUrl(value="http://127.0.0.1:8000"), timeout_seconds=float("nan"))

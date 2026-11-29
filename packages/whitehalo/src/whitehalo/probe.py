@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import os
-import resource
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
 
 import msgspec
 
@@ -99,11 +105,13 @@ def is_supported_host_arch(architecture: str) -> bool:
 
 def can_set_unlimited_memlock() -> bool:
     """Return ``True`` if the current process hard limit allows ``--ulimit memlock=-1``."""
+    if _resource is None:
+        return True
     try:
-        _, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        _, hard = _resource.getrlimit(_resource.RLIMIT_MEMLOCK)
     except (OSError, ValueError):
         return True
-    return hard == resource.RLIM_INFINITY
+    return hard == _resource.RLIM_INFINITY
 
 
 def recommend_arch_for_compute_cap(major: int, minor: int) -> tuple[ResolvedGpuArch | None, GpuCompatibility]:
@@ -222,6 +230,13 @@ def resolve_gpu_arch(requested: GpuArch, gpus: tuple[GpuDevice, ...]) -> Resolve
     raise ArchDetectionError(f"Mixed GPU architectures detected ({ordered}); cannot choose automatically.")
 
 
+_FINDMNT_HEX_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _decode_findmnt_target(raw_target: str) -> str:
+    return _FINDMNT_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), raw_target)
+
+
 def parse_findmnt_output(raw: str, *, require_existing_dir: bool = False) -> ScratchVolume | None:
     """Select the largest non-root local mount with >20 GB free, matching Halo's ``Makefile`` filter."""
     best: ScratchVolume | None = None
@@ -229,7 +244,7 @@ def parse_findmnt_output(raw: str, *, require_existing_dir: bool = False) -> Scr
         parts = line.split()
         if len(parts) < 3:
             continue
-        target, avail_raw, fstype = parts[0], parts[1], parts[2]
+        target, avail_raw, fstype = _decode_findmnt_target(parts[0]), parts[1], parts[2]
         if target == "/" or target.startswith(_EXCLUDED_MOUNT_PREFIXES):
             continue
         if any(excluded in fstype for excluded in _EXCLUDED_FSTYPES):
@@ -259,8 +274,8 @@ def discover_scratch_volume(
         return None
     if isinstance(policy, ExplicitScratch):
         resolved = policy.path.expanduser().resolve()
-        if not resolved.exists():
-            raise ScratchUnavailableError(f"Explicit scratch path does not exist: {resolved}")
+        if not resolved.is_dir():
+            raise ScratchUnavailableError(f"Explicit scratch path is not an existing directory: {resolved}")
         free_bytes = shutil.disk_usage(resolved).free
         return ScratchVolume(mount_point=resolved, available_bytes=free_bytes, filesystem_type="explicit")
 
@@ -269,8 +284,8 @@ def discover_scratch_volume(
     env_scratch = source.get("HALO_SCRATCH", "").strip()
     if env_scratch:
         path = Path(env_scratch).expanduser().resolve()
-        if not path.exists():
-            raise ScratchUnavailableError(f"HALO_SCRATCH points to a non-existent directory: {path}")
+        if not path.is_dir():
+            raise ScratchUnavailableError(f"HALO_SCRATCH does not point to an existing directory: {path}")
         return ScratchVolume(
             mount_point=path,
             available_bytes=shutil.disk_usage(path).free,
@@ -316,12 +331,12 @@ def ensure_scratch_subdirs(scratch: ScratchVolume) -> None:
 def check_env_file_hygiene(path: Path) -> tuple[str, ...]:
     """Non-secret lint for ``--env-file`` traps documented in Halo (never inspects or returns secret values)."""
     if not path.is_file():
-        return ()
+        return (f"Environment file not found or not a regular file: {path}",)
     warnings: list[str] = []
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ()
+    except OSError as exc:
+        return (f"Cannot read environment file {path}: {exc}",)
 
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.strip()
@@ -356,6 +371,12 @@ def detect_rdma_devices(mode: RdmaMode, *, dev_root: Path = Path("/dev/infiniban
     return ()
 
 
+def _endpoint_subpath(base_url: str, subpath: str) -> str:
+    parsed = urlsplit(base_url)
+    prefix = parsed.path.rstrip("/")
+    return urlunsplit((parsed.scheme, parsed.netloc, f"{prefix}{subpath}", "", ""))
+
+
 def probe_rollout_server(
     request: ProbeServerRequest,
     *,
@@ -363,12 +384,16 @@ def probe_rollout_server(
 ) -> RolloutServerProbe:
     """Probe a vLLM or SGLang rollout server over HTTP/3, HTTP/2, or HTTP/1.1 via ``niquests``."""
     base = request.endpoint.value.rstrip("/")
-    health_resp = http.request("GET", f"{base}/health", timeout_seconds=request.timeout_seconds)
+    health_resp = http.request("GET", _endpoint_subpath(base, "/health"), timeout_seconds=request.timeout_seconds)
     healthy = 200 <= health_resp.status_code < 300
     models: tuple[str, ...] = ()
     if healthy:
         try:
-            models_resp = http.request("GET", f"{base}/v1/models", timeout_seconds=request.timeout_seconds)
+            models_resp = http.request(
+                "GET",
+                _endpoint_subpath(base, "/v1/models"),
+                timeout_seconds=request.timeout_seconds,
+            )
             if models_resp.status_code == 200 and models_resp.body:
                 parsed = msgspec.json.decode(models_resp.body, type=_WireModelList)
                 models = tuple(item.model_id for item in parsed.data if item.model_id)

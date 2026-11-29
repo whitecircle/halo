@@ -116,14 +116,18 @@ Custom training scripts in a fork work via `wh.custom_method(...)` and
 `wh.LocalRepo(path=...)`:
 
 ```python
-client.launch(
-    wh.LaunchRequest(
-        method=wh.custom_method("grpo/my-custom-online"),
-        config=wh.config_file(Path("configs/my_run.yaml")),
-        nproc=4,
-        container=wh.ContainerOptions(repo=wh.LocalRepo(path=Path("/path/to/halo"))),
+from pathlib import Path
+import whitehalo as wh
+
+with wh.HaloClient() as client:
+    client.launch(
+        wh.LaunchRequest(
+            method=wh.custom_method("grpo/my-custom-online"),
+            config=wh.config_file(Path("configs/my_run.yaml")),
+            nproc=4,
+            container=wh.ContainerOptions(repo=wh.LocalRepo(path=Path("/path/to/halo"))),
+        )
     )
-)
 ```
 
 ## Agent-native CLI interface

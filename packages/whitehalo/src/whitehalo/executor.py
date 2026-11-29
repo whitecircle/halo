@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 
 from whitehalo.docker_api import DockerEngineClient
-from whitehalo.errors import DockerApiError, ErrorCode, ExitCode, WhitehaloError
+from whitehalo.errors import DockerApiError, DockerNotInstalledError, ErrorCode, ExitCode, WhitehaloError
 from whitehalo.types import (
     CommandPlan,
     ContainerId,
@@ -18,8 +19,25 @@ from whitehalo.types import (
 )
 
 
+def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Signal the detached process group on POSIX (killing torchrun and its worker ranks), else the process."""
+    killpg = getattr(os, "killpg", None)
+    if callable(killpg) and os.name == "posix":
+        try:
+            killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    if sig == getattr(signal, "SIGKILL", -1):
+        proc.kill()
+    else:
+        proc.terminate()
+
+
 class JobHandle:
-    """Live handle for a detached Docker container or in-container background process."""
+    """Live handle for a detached Docker/Podman container or in-container background process group."""
 
     def __init__(
         self,
@@ -48,7 +66,7 @@ class JobHandle:
 
     @property
     def container_id(self) -> ContainerId | None:
-        """Docker container ID when running in :attr:`ExecutionMode.DOCKER`."""
+        """Container ID when running in :attr:`ExecutionMode.DOCKER` or :attr:`ExecutionMode.PODMAN`."""
         return self._container_id
 
     @property
@@ -96,7 +114,7 @@ class JobHandle:
         return self.status() is ContainerStatus.RUNNING
 
     def logs(self, *, tail: int | None = None) -> str:
-        """Retrieve logs from a Docker container via the Engine API."""
+        """Retrieve logs from a container via the Engine API."""
         if self._container_id is not None and self._docker_client is not None:
             return self._docker_client.container_logs(self._container_id, tail=tail)
         return ""
@@ -110,16 +128,16 @@ class JobHandle:
         return 0
 
     def stop(self, *, timeout_seconds: int = 10) -> None:
-        """Gracefully stop the running container or background process."""
+        """Gracefully stop the running container or in-container process group (including torchrun workers)."""
         if self._container_id is not None and self._docker_client is not None:
             self._docker_client.stop_container(self._container_id, timeout_seconds=timeout_seconds)
             return
         if self._process is not None and self._process.poll() is None:
-            self._process.terminate()
+            _signal_process_group(self._process, signal.SIGTERM)
             try:
                 self._process.wait(timeout=timeout_seconds)
             except subprocess.TimeoutExpired:
-                self._process.kill()
+                _signal_process_group(self._process, getattr(signal, "SIGKILL", signal.SIGTERM))
                 self._process.wait()
 
     def __repr__(self) -> str:
@@ -134,6 +152,31 @@ def _merged_local_env(plan: CommandPlan) -> dict[str, str]:
     return merged
 
 
+def _stderr_has_fd() -> bool:
+    try:
+        sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    return True
+
+
+def _run_foreground(
+    argv: list[str],
+    *,
+    cwd: str | None,
+    env: dict[str, str] | None,
+    stream_to_stderr: bool,
+) -> int:
+    if not stream_to_stderr:
+        return subprocess.run(argv, cwd=cwd, env=env, check=False).returncode
+    if _stderr_has_fd():
+        return subprocess.run(argv, cwd=cwd, env=env, stdout=sys.stderr, check=False).returncode
+    completed = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, check=False)
+    if completed.stdout:
+        sys.stderr.write(completed.stdout)
+    return completed.returncode
+
+
 def execute_plan(
     plan: CommandPlan,
     *,
@@ -143,39 +186,55 @@ def execute_plan(
     name: str | None = None,
     stream_to_stderr: bool = False,
 ) -> RunResult | JobHandle:
-    """Execute a :class:`CommandPlan` in Docker or in-container mode."""
+    """Execute a :class:`CommandPlan` in Docker, Podman, or in-container mode."""
     if dry_run:
         return RunResult(mode=plan.mode, returncode=0, plan=plan, dry_run=True)
 
     if plan.mode in (ExecutionMode.DOCKER, ExecutionMode.PODMAN):
+        cli_env = docker_client.cli_env() if docker_client is not None else None
         if detach:
-            completed = subprocess.run(
-                list(plan.argv),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    list(plan.argv),
+                    capture_output=True,
+                    text=True,
+                    env=cli_env,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
+            except OSError as exc:
+                raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
             if completed.returncode != 0:
                 detail = completed.stderr.strip() or completed.stdout.strip() or f"{plan.mode.value} run -d failed"
                 raise DockerApiError(f"Failed to start detached Halo container: {detail}")
-            raw_id = completed.stdout.strip().splitlines()[-1].strip()
-            if not raw_id:
+            lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+            if not lines:
                 raise DockerApiError(f"`{plan.mode.value} run -d` returned an empty container ID.")
             return JobHandle(
                 plan=plan,
-                container_id=ContainerId(value=raw_id[:12]),
+                container_id=ContainerId(value=lines[-1][:12]),
                 name=name,
                 docker_client=docker_client,
             )
 
-        out_stream = sys.stderr if stream_to_stderr else None
-        completed_fg = subprocess.run(list(plan.argv), stdout=out_stream, check=False)
-        return RunResult(mode=plan.mode, returncode=completed_fg.returncode, plan=plan, dry_run=False)
+        try:
+            rc = _run_foreground(list(plan.argv), cwd=None, env=cli_env, stream_to_stderr=stream_to_stderr)
+        except FileNotFoundError as exc:
+            raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
+        except OSError as exc:
+            raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
+        return RunResult(mode=plan.mode, returncode=rc, plan=plan, dry_run=False)
 
     env = _merged_local_env(plan)
     if detach:
         try:
-            proc = subprocess.Popen(list(plan.argv), cwd=str(plan.working_dir), env=env)
+            proc = subprocess.Popen(
+                list(plan.argv),
+                cwd=str(plan.working_dir),
+                env=env,
+                start_new_session=os.name == "posix",
+            )
         except OSError as exc:
             raise WhitehaloError(
                 ErrorCode.COMMAND_FAILED,
@@ -184,14 +243,12 @@ def execute_plan(
             ) from exc
         return JobHandle(plan=plan, name=name, process=proc)
 
-    out_stream = sys.stderr if stream_to_stderr else None
     try:
-        completed_local = subprocess.run(
+        rc_local = _run_foreground(
             list(plan.argv),
             cwd=str(plan.working_dir),
             env=env,
-            stdout=out_stream,
-            check=False,
+            stream_to_stderr=stream_to_stderr,
         )
     except OSError as exc:
         raise WhitehaloError(
@@ -199,4 +256,4 @@ def execute_plan(
             ExitCode.RUNTIME_FAILED,
             f"Failed to execute in-container command: {exc}",
         ) from exc
-    return RunResult(mode=plan.mode, returncode=completed_local.returncode, plan=plan, dry_run=False)
+    return RunResult(mode=plan.mode, returncode=rc_local, plan=plan, dry_run=False)

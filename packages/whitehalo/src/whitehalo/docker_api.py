@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import socket
 import struct
 import subprocess
 from collections.abc import Mapping
@@ -70,12 +71,26 @@ class _WirePodmanSecurity(msgspec.Struct, frozen=True, kw_only=True):
     rootless: bool = False
 
 
+class _WirePodmanOciRuntime(msgspec.Struct, frozen=True, kw_only=True):
+    name: str = ""
+    path: str = ""
+
+
 class _WirePodmanHost(msgspec.Struct, frozen=True, kw_only=True):
     arch: str = ""
     cpus: int = 0
     mem_total: int = msgspec.field(name="memTotal", default=0)
-    oci_runtime_name: str = msgspec.field(name="ociRuntime", default="")
+    oci_runtime: _WirePodmanOciRuntime | str | None = msgspec.field(name="ociRuntime", default=None)
     security: _WirePodmanSecurity = msgspec.field(default_factory=_WirePodmanSecurity)
+
+    @property
+    def oci_runtime_name(self) -> str:
+        """Extract OCI runtime name whether Podman emits an object (5.x) or bare string."""
+        if isinstance(self.oci_runtime, _WirePodmanOciRuntime):
+            return self.oci_runtime.name
+        if isinstance(self.oci_runtime, str):
+            return self.oci_runtime
+        return ""
 
 
 class _WirePodmanStore(msgspec.Struct, frozen=True, kw_only=True):
@@ -221,17 +236,39 @@ def _parse_host_uri(
     return None
 
 
-def _docker_context_host(*, home: Path | None = None) -> str | None:
-    """Read ``currentContext`` from ``~/.docker/config.json`` and resolve its ``Endpoints.docker.Host``."""
-    docker_dir = (Path.home() if home is None else home) / ".docker"
-    config_path = docker_dir / "config.json"
-    if not config_path.is_file():
-        return None
+def _is_live_unix_socket(path: Path) -> bool:
+    """Return ``True`` if ``path`` accepts a quick AF_UNIX connect (filtering out stale socket files)."""
+    if not path.exists():
+        return False
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if not isinstance(af_unix, int):
+        return False
+    sock = socket.socket(af_unix, socket.SOCK_STREAM)
+    sock.settimeout(0.25)
     try:
-        cfg = msgspec.json.decode(config_path.read_bytes(), type=_WireDockerConfig)
-    except (OSError, msgspec.DecodeError):
-        return None
-    ctx = cfg.current_context.strip()
+        sock.connect(str(path))
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _docker_context_host(*, context_name: str | None = None, home: Path | None = None) -> str | None:
+    """Resolve a named Docker context (or ``currentContext`` from ``~/.docker/config.json``) to its Host URI."""
+    docker_dir = (Path.home() if home is None else home) / ".docker"
+    ctx = context_name.strip() if context_name is not None else ""
+    if not ctx:
+        config_path = docker_dir / "config.json"
+        if not config_path.is_file():
+            return None
+        try:
+            cfg = msgspec.json.decode(config_path.read_bytes(), type=_WireDockerConfig)
+        except (OSError, msgspec.DecodeError):
+            return None
+        ctx = cfg.current_context.strip()
     if not ctx or ctx == "default":
         return None
     ctx_hash = hashlib.sha256(ctx.encode("utf-8")).hexdigest()
@@ -301,7 +338,7 @@ def resolve_docker_endpoint(
         if parsed is not None:
             return parsed
         for sock in _candidate_podman_sockets(source):
-            if sock.exists():
+            if _is_live_unix_socket(sock):
                 return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.PODMAN)
         podman_bin = shutil.which("podman")
         if podman_bin is not None:
@@ -317,7 +354,8 @@ def resolve_docker_endpoint(
         return parsed_docker
 
     if docker_host is None:
-        ctx_host = _docker_context_host(home=home)
+        env_ctx = source.get("DOCKER_CONTEXT", "").strip() or None
+        ctx_host = _docker_context_host(context_name=env_ctx, home=home)
         if ctx_host is not None:
             parsed_ctx = _parse_host_uri(ctx_host, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify)
             if parsed_ctx is not None:
@@ -333,7 +371,7 @@ def resolve_docker_endpoint(
         if parsed_podman is not None:
             return parsed_podman
         for sock in _candidate_podman_sockets(source):
-            if sock.exists():
+            if _is_live_unix_socket(sock):
                 return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.PODMAN)
         if shutil.which("docker") is None:
             podman_bin = shutil.which("podman")
@@ -426,6 +464,34 @@ class DockerEngineClient:
         """Return ``True`` when talking to a remote TCP/HTTPS Docker or Podman node."""
         return isinstance(self._endpoint, TcpHttpEndpoint)
 
+    def cli_host_uri(self) -> str | None:
+        """Return the ``DOCKER_HOST`` / ``CONTAINER_HOST`` URI matching this client's endpoint."""
+        if isinstance(self._endpoint, UnixSocketEndpoint):
+            return f"unix://{self._endpoint.socket_path.as_posix()}"
+        if isinstance(self._endpoint, TcpHttpEndpoint):
+            base = self._endpoint.base_url.value.rstrip("/")
+            if base.startswith("http://"):
+                return "tcp://" + base.removeprefix("http://")
+            if base.startswith("https://"):
+                return "tcp://" + base.removeprefix("https://")
+            return base
+        return None
+
+    def cli_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Build a subprocess environment that binds the CLI to the exact same daemon as this client."""
+        merged = dict(os.environ if base_env is None else base_env)
+        uri = self.cli_host_uri()
+        if uri is None:
+            return merged
+        if self.engine_kind is ResolvedContainerEngine.DOCKER:
+            merged["DOCKER_HOST"] = uri
+            merged.pop("DOCKER_CONTEXT", None)
+            if isinstance(self._endpoint, TcpHttpEndpoint) and self._endpoint.base_url.value.startswith("https://"):
+                merged.setdefault("DOCKER_TLS_VERIFY", "1")
+        else:
+            merged["CONTAINER_HOST"] = uri
+        return merged
+
     def close(self) -> None:
         """Release pooled Unix or TCP connections owned by this client."""
         if self._unix is not None:
@@ -461,7 +527,8 @@ class DockerEngineClient:
             return self._unix.request(method, path, timeout_seconds=timeout_seconds)
         assert isinstance(self._endpoint, TcpHttpEndpoint)
         assert self._http is not None
-        url = f"{self._endpoint.base_url.value}{path}"
+        base = self._endpoint.base_url.value.rstrip("/")
+        url = f"{base}{path}"
         try:
             return self._http.request(method, url, timeout_seconds=timeout_seconds)
         except ServerUnreachableError as exc:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import msgspec
 
-from whitehalo.config_stage import resolve_config_source
+from whitehalo.config_stage import read_config_output_dir, resolve_config_source
 from whitehalo.docker_api import HALO_CONTAINER_LABEL
 from whitehalo.errors import InvalidConfigError, InvalidRequestError
 from whitehalo.probe import (
@@ -70,14 +70,14 @@ class _ContainerLabel(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_
 
 
 def _dedupe_mounts(mounts: list[BindMount]) -> tuple[BindMount, ...]:
-    seen: set[tuple[Path, Path]] = set()
-    ordered: list[BindMount] = []
+    """Deduplicate mounts by ``(host, container)``, letting later explicit entries override earlier ones."""
+    latest: dict[tuple[Path, Path], BindMount] = {}
     for mount in mounts:
         key = (mount.host_path, mount.container_path)
-        if key not in seen:
-            seen.add(key)
-            ordered.append(mount)
-    return tuple(ordered)
+        if key in latest:
+            del latest[key]
+        latest[key] = mount
+    return tuple(latest.values())
 
 
 def _dedupe_env(entries: list[EnvEntry]) -> tuple[EnvEntry, ...]:
@@ -130,8 +130,8 @@ def _resolve_aws_dir(options: ContainerOptions) -> Path | None:
         return None
     if isinstance(options.aws, ExplicitAwsMount):
         resolved = options.aws.path.expanduser().resolve()
-        if not resolved.exists():
-            raise InvalidConfigError(f"AWS directory not found: {resolved}")
+        if not resolved.is_dir():
+            raise InvalidConfigError(f"AWS directory not found or not a directory: {resolved}")
         return resolved
     assert isinstance(options.aws, AutoAwsMount)
     default = Path.home() / ".aws"
@@ -180,6 +180,8 @@ def _resolve_accelerate_arg(
         return None, ()
     candidate = accelerate_config.expanduser()
     if mode is ExecutionMode.CONTAINER:
+        if not candidate.is_absolute() and (cwd / candidate).is_file():
+            return (cwd / candidate).resolve().as_posix(), ()
         return candidate.as_posix(), ()
     if candidate.is_absolute():
         resolved = candidate.resolve()
@@ -207,6 +209,7 @@ def _rewrite_zero_clone_output_overrides(
     cwd: Path,
     scratch: ScratchVolume | None,
     is_inline_config: bool,
+    config_file_path: Path | None,
     create_dirs: bool,
 ) -> tuple[tuple[ConfigOverride, ...], tuple[BindMount, ...]]:
     """Ensure zero-clone launches persist checkpoints on the host instead of losing them inside ``--rm``."""
@@ -228,10 +231,25 @@ def _rewrite_zero_clone_output_overrides(
             rewritten.append(item)
 
     if not saw_output_dir and not is_inline_config:
-        host_checkpoints = (cwd / "checkpoints").resolve()
-        if create_dirs:
-            host_checkpoints.mkdir(parents=True, exist_ok=True)
-        mounts.append(BindMount(host_path=host_checkpoints, container_path=_CONTAINER_CHECKPOINTS))
+        yaml_out = read_config_output_dir(config_file_path) if config_file_path is not None else None
+        if yaml_out is not None and yaml_out.is_absolute():
+            resolved_yaml_out = yaml_out.resolve()
+            if create_dirs:
+                resolved_yaml_out.mkdir(parents=True, exist_ok=True)
+            if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
+                mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
+        elif yaml_out is not None and (not yaml_out.parts or yaml_out.parts[0] != "checkpoints"):
+            resolved_yaml_out = (cwd / yaml_out).resolve()
+            if create_dirs:
+                resolved_yaml_out.mkdir(parents=True, exist_ok=True)
+            if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
+                mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
+            rewritten.append(ConfigOverride(key="output_dir", value=resolved_yaml_out.as_posix()))
+        else:
+            host_checkpoints = (cwd / "checkpoints").resolve()
+            if create_dirs:
+                host_checkpoints.mkdir(parents=True, exist_ok=True)
+            mounts.append(BindMount(host_path=host_checkpoints, container_path=_CONTAINER_CHECKPOINTS))
 
     return tuple(rewritten), tuple(mounts)
 
@@ -287,7 +305,8 @@ def _build_container_run_argv(
         else:
             assert isinstance(options.gpus, DeviceIndices)
             device_csv = ",".join(str(idx) for idx in options.gpus.indices)
-            argv.extend(["--gpus", f"device={device_csv}"])
+            # Docker parses --gpus as CSV; literal double quotes keep multiple device IDs in one field.
+            argv.extend(["--gpus", f'"device={device_csv}"'])
 
         argv.extend(["--ipc=host", f"--shm-size={options.shm_size}"])
         if rootless and not can_set_unlimited_memlock():
@@ -407,11 +426,17 @@ def plan_launch(
     cwd: Path,
     needs_nvidia_runtime_flag: bool = False,
     rootless: bool = False,
+    is_remote_engine: bool = False,
     write_staged_file: bool = False,
     host_env: Mapping[str, str] | None = None,
 ) -> CommandPlan:
     """Build a deterministic, side-effect-free :class:`CommandPlan` for a training launch."""
     env_source = os.environ if host_env is None else host_env
+    if is_remote_engine and mode is not ExecutionMode.CONTAINER and isinstance(request.config, InlineConfig):
+        raise InvalidRequestError(
+            "InlineConfig cannot be staged locally when targeting a remote container daemon.",
+            hint="Use BuiltinExample(...) or a config file path on the remote host instead.",
+        )
     repo_root = _resolve_repo_root(request.container, cwd)
     resolved_cfg = resolve_config_source(
         request.config,
@@ -430,12 +455,13 @@ def plan_launch(
 
     overrides = request.overrides
     extra_mounts: list[BindMount] = [*resolved_cfg.extra_mounts, *accel_mounts]
-    if mode is not ExecutionMode.CONTAINER and repo_root is None:
+    if mode is not ExecutionMode.CONTAINER and repo_root is None and not is_remote_engine:
         overrides, ckpt_mounts = _rewrite_zero_clone_output_overrides(
             overrides,
             cwd=cwd,
             scratch=scratch,
             is_inline_config=isinstance(request.config, InlineConfig),
+            config_file_path=resolved_cfg.host_file_path,
             create_dirs=write_staged_file,
         )
         extra_mounts.extend(ckpt_mounts)
