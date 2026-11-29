@@ -7,7 +7,11 @@
   Frontier-Lab Training for Everyone
 </p>
 
-<!-- Temporary, with the "Halo Competition" section: remove both when the competition ends on Dec 10. -->
+<!-- Temporary, for the Halo Competition. On Dec 1, drop "apply by Nov 30" from this banner and the section.
+     After the winners are announced on Dec 18, remove this banner, the "Halo Competition" sections here and
+     in CONTRIBUTING.md, and each line that grep -rn "Halo Competition" .github finds, with the lines its
+     comment names. Keep the Latest updates entry but drop its #halo-competition link, or the docs link
+     check fails. -->
 <p align="center">
   <a href="https://whitecircle.com/halo/competition"><strong>Halo Competition, Dec 1–10 · $200k in cash prizes · apply by Nov 30</strong></a>
 </p>
@@ -41,6 +45,9 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 The Halo Competition runs Dec 1–10. There are tracks for making Halo faster on a model family and for post-training one on a task you pick, and best-use tracks from the partners and White Circle. The prizes are $200k in cash and $1.5M in compute and API credits from OpenAI, Mistral, Nebius, Modal, Lovable and others.
 
 Apply by Nov 30: [details](https://whitecircle.com/halo/competition) · [apply](https://luma.com/ykoj0t48).
+
+[CONTRIBUTING.md](CONTRIBUTING.md#halo-competition) says where Halo bugs and competition questions go
+during the competition.
 
 </br>
 
@@ -81,7 +88,7 @@ Only the highlights are here. Each release's full notes, with its breaking chang
     faster LoRA steps at EP8 on 8× B300), and its weights sync to vLLM and SGLang for RL.
   - **Also:** rollouts without reasoning, MaxRL advantages, chunked distillation losses, fused MXFP4 and NVFP4
     fake-quantization kernels, native MXFP4 gpt-oss loading, pre-training on datatrove token folders and
-    Transformers 5.23.
+    support added for Transformers 5.23.
 - **2026-11-24 — Halo Competition.** Dec 1–10, with $200k in cash prizes and $1.5M in compute and API credits.
   Apply by Nov 30 ([Halo Competition](#halo-competition)).
 - **2026-11-07 — Halo 1.3.0rc1.** Faster RL at scale: a synchronous GRPO step on Qwen3.5-35B-A3B over two 8× B300
@@ -104,7 +111,18 @@ Only the highlights are here. Each release's full notes, with its breaking chang
 
 ### Installation
 Halo ships as separate Docker images for Blackwell and Hopper, with PyTorch, Flash Attention, and
-DeepEP V2 built in. Pull them anonymously, with no account:
+DeepEP V2 built in. The fastest way to pull the matching image and launch from your host (Docker
+or rootless Podman, zero `torch` or kernel builds on the host) is the lightweight
+[`whitehalo`](human-docs/whitehalo.md) PyPI launcher and Python SDK:
+
+```bash
+pip install whitehalo
+whitehalo doctor    # checks Docker/Podman, NVIDIA driver, GPU arch, toolkit/CDI, disk
+whitehalo setup     # pulls and retags the matching Blackwell or Hopper image
+whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+```
+
+Or pull the images directly from Amazon ECR Public anonymously, with no account:
 
 ```bash
 # B200/B300: FA4 + FA2 + DeepEP
@@ -120,7 +138,8 @@ the images are architecture-specific. The RL inference images are published alon
 Inkling 2 is served from its own vLLM image. [Registry](agent-docs/infrastructure/docker.md#registry) lists its
 tag and pin, and [Inkling 2](agent-docs/models/inkling2.md#rollouts) has the commands that serve and train with it.
 
-To build locally instead:
+A published image holds its release's dependencies, so run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases. To run `main`, build the image from your checkout:
 ```bash
 # B200/B300: FA4 + FA2 + DeepEP
 make build-blackwell
@@ -211,6 +230,7 @@ The full reference is also perfectly readable if you're human and want the detai
 [Quickstart](human-docs/quickstart.md) ·
 [Choosing a Method](human-docs/choosing-a-method.md) ·
 [The halo CLI](human-docs/cli.md) ·
+[whitehalo PyPI Launcher & SDK](human-docs/whitehalo.md) ·
 [Writing a Config](human-docs/configuration.md) ·
 [Datasets](human-docs/data.md) ·
 [Training Methods](human-docs/training-methods/README.md) ·
@@ -362,7 +382,7 @@ for the per-model matrix, and [Clusters & Multi-Node](human-docs/clusters.md) fo
 
 Built in. Most apply by default where supported; QAT, the Muon and FlashAdamW optimizers, LoRA and QLoRA, and the packing modes are set per run in the config:
 
-- **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 elsewhere, Liger fused
+- **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 on Ampere and Ada, Liger fused
   CE/SwiGLU/RMSNorm (Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Gemma 4, Nemotron-H and Inkling 2 take torch's fused RMSNorm instead),
   fused GLU kernels, and Grouped GEMM for MoE expert compute.
 

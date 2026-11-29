@@ -68,6 +68,11 @@ class LowpSpec:
         ):
             if value not in get_args(choices):
                 raise ValueError(f"{name} must be one of {', '.join(map(repr, get_args(choices)))}, got {value!r}")
+        if self.backend == "native" and not self.enabled:
+            raise ValueError(
+                "lowp_backend='native' with lowp_precision='bf16' would run nothing in low precision: set "
+                "lowp_precision to 'fp8' or 'mxfp4', or leave lowp_backend at 'simulated'."
+            )
         if self.native:
             native = [p for p, r in LOWP_RECIPES.items() if r.native]
             if not LOWP_RECIPES[self.precision].native:

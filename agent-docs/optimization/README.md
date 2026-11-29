@@ -23,7 +23,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 - [Padding-free collator](padding-free-collator.md): concatenates sequences into Flash-Attention blocks instead of padding, with boundary masking against cross-sample leakage.
 - [MTP heads](mtp-heads.md): train the multi-token-prediction head a family's release ships, jointly, detached or over a frozen trunk, with a hard or a soft target. Set `mtp_loss_weight`, `mtp_train_scope` and `mtp_loss_type`.
 - [Tree packing](tree-packing.md): rows that share a prefix store it once and branch after it; each example trains as it does packed flat, at fewer tokens.
-- [Flash attention](flash-attention.md): auto-detected per architecture, with FA4 on Blackwell (B200/B300), FA3 on Hopper (H100/H200) and FA2 where neither imports.
+- [Flash attention](flash-attention.md): auto-detected per architecture, with FA4 on Blackwell (B200/B300), FA3 on Hopper (H100/H200), FA2 on Ampere and Ada, and SDPA on an older GPU.
 - [Masked matmul attention](flash-attention.md#masked-matmul-attention): GLM-5 Next's sparse-attention layers on a tiled matmul with a closed-form backward, about 5× over a forward, its recompute and a backward, on by default on Blackwell. Set `HALO_DSA_MATMUL=0` to leave them on stock SDPA.
 - [Block-sparse QSA attention](flash-attention.md#block-sparse-attention-qwen38-flash-next): Qwen3.8-Flash-Next's sparse-attention layers on a runtime-length Triton kernel over the selected blocks, one compile for every pack length. `HALO_QSA_KERNEL=auto` by default; `off` keeps the tiled path.
 - [Inkling 2 relative-logits attention](../models/inkling2.md#architecture): Inkling 2's attention on a compiled FlexAttention kernel that applies the learned relative logits and the sinks. A full-attention layer's forward and backward at 8,192 tokens take 41 ms against 166 ms eager on one B300. On by default on CUDA; `attn_implementation: eager` keeps the eager path.
@@ -37,7 +37,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 
 ## Levers that do not help at these shapes
 
-Each of these ran on B300 and has not paid off on a whole step; its page holds the shapes.
+None of these has shown a whole-step gain on B300; each page holds the shapes.
 
 - Halo's simulated fp8/fp4 path serves quantization-aware training and its export, and bf16 stays the default. Its whole steps at ep8 ran at 0.10–0.45× bf16 on B300 with the eager activation round trip, and simulated mxfp4 with the fused one runs at 0.93–0.99× on H200 ([Why bf16 is the default](low-precision-moe-kernels.md#why-bf16-is-the-default)).
 - The DeepGEMM adapter runs one MoE layer at 0.70–1.24× DeepEP bf16 at EP 4, ahead only on wide experts from 8k tokens per GPU, and its whole step is unmeasured ([DeepGEMM](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path)).

@@ -22,6 +22,7 @@ from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironment
 from halo.trainers.grpo.on_policy import GenerationRoundMixin
 from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
 from halo.trainers.grpo.rounds.packed_rounds import (
+    LOSS_SCALE_KEY,
     SLOT_ACTIVE_KEY,
     SLOT_IS_ACTIVE_KEY,
     SLOT_ROWS_KEY,
@@ -340,7 +341,7 @@ def test_evaluation_rounds_never_take_the_packed_path():
     assert host._prepare_inputs({})["advantages"].shape == (2,)
 
 
-def test_a_slots_filler_rows_are_inert_and_carry_no_routing_row():
+def test_a_slot_carries_its_bins_rows_only_and_an_empty_bin_one_inert_row_with_no_routing_row():
     host = object.__new__(PackedMicrobatchMixin)
     host.pad_token_id = 9
     host.args = types.SimpleNamespace(steps_per_generation=2)
@@ -359,10 +360,13 @@ def test_a_slots_filler_rows_are_inert_and_carry_no_routing_row():
         "num_items_in_batch": torch.tensor(2),
     }
     view = host._build_slot_view(slot)
-    assert view[ROUTING_ROWS_KEY].tolist() == [1, -1]
-    assert view["prompt_ids"].tolist() == [[3, 4], [9, 9]]
-    assert view["prompt_mask"].tolist() == [[False, False], [False, True]]
-    assert view["importance_sampling_ratio"].tolist() == [1.0, 1.0]
+    assert view[ROUTING_ROWS_KEY].tolist() == [1] and view["prompt_ids"].tolist() == [[3, 4]]
+    assert view["prompt_mask"].tolist() == [[False, False]] and view["advantages"].tolist() == [-0.5]
+    assert view[LOSS_SCALE_KEY] == 1.0
+    inert = host._build_slot_view(slot | {SLOT_ROWS_KEY: torch.tensor([-1, -1])})
+    assert inert[ROUTING_ROWS_KEY].tolist() == [-1] and inert["prompt_ids"].tolist() == [[9, 9]]
+    assert inert["prompt_mask"].tolist() == [[False, True]] and inert["advantages"].tolist() == [0.0]
+    assert inert["importance_sampling_ratio"].tolist() == [1.0]
 
 
 def test_the_mixin_sits_ahead_of_the_deal_and_the_tp_resync_and_is_configured_at_construction():

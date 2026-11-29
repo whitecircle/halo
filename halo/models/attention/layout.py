@@ -69,6 +69,10 @@ _INDEXER_FIELDS = (
 # Read before ``config.layer_types``, as a sliced pipeline stage re-bases list positions.
 _LAYER_TYPE_ATTRS = ("layer_type", "attention_type", "block_type")
 
+# Stamped by install_local_forward on ungathered colwise TP projections.
+TP_OUTPUT_SHARD_SIZE_ATTR = "_halo_tp_output_shard_size"
+_QUERY_PROJECTION_ATTRS = ("q_proj", "q_b_proj")
+
 
 @dataclass(frozen=True)
 class LayerAttention:
@@ -371,10 +375,18 @@ def _module_window(module: torch.nn.Module) -> int | None:
     return get_config_field(module.config, "sliding_window") or None
 
 
+def _query_tp_shard_size(module: torch.nn.Module) -> int:
+    for name in _QUERY_PROJECTION_ATTRS:
+        proj = getattr(module, name, None)
+        if proj is not None:
+            return getattr(proj, TP_OUTPUT_SHARD_SIZE_ATTR, 1)
+    return 1
+
+
 def attention_call(module: torch.nn.Module) -> AttentionCall | None:
     if not getattr(module, "is_causal", False) or not hasattr(module, "num_key_value_groups"):
         return None
-    heads = _module_heads(module)
+    heads = _module_heads(module) // _query_tp_shard_size(module)
     head_dim = getattr(module, "qk_head_dim", None) or module.head_dim
     return AttentionCall(
         heads=heads,
@@ -394,7 +406,9 @@ def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 
 def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int]]:
     """``(heads, head_dim)`` of each module running ``attn_implementation`` with no causal mask, a vision tower's, which
-    :func:`attention_calls` leaves out as no decoder layer makes that call."""
+    :func:`attention_calls` leaves out as no decoder layer makes that call. A non-causal module with no ``head_dim`` is
+    no head-split call: Inkling 2's block residual (transformers 5.24) mixes block states under one query, and the
+    toolkit runs it as two matmuls."""
     return {
         (
             getattr(module, "num_heads", None)
@@ -404,6 +418,7 @@ def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str)
         )
         for module in model.modules()
         if getattr(module, "is_causal", None) is False
+        and hasattr(module, "head_dim")
         and getattr(getattr(module, "config", None), "_attn_implementation", None) == attn_implementation
     }
 

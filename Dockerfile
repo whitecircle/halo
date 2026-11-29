@@ -276,6 +276,10 @@ RUN if [ "$TARGET_GPU" = "blackwell" ]; then \
       && apt-get update && apt-get install -y --no-install-recommends \
            cuda-nvcc-13-0=13.0.88-1 cuda-cudart-dev-13-0=13.0.96-1 cuda-cccl-13-0=13.0.85-1 \
            libcusparse-dev-13-0=12.6.3.3-1 libcublas-dev-13-0=13.1.1.3-1 libcusolver-dev-13-0=12.0.4.66-1 \
+           cuda-crt-13-0=13.0.88-1 cuda-cudart-13-0=13.0.96-1 cuda-culibos-dev-13-0=13.0.85-1 \
+           cuda-driver-dev-13-0=13.0.96-1 cuda-toolkit-13-0-config-common=13.0.96-1 libcublas-13-0=13.1.1.3-1 \
+           libcusolver-13-0=12.0.4.66-1 libcusparse-13-0=12.6.3.3-1 libnvptxcompiler-13-0=13.0.88-1 \
+           libnvvm-13-0=13.0.88-1 \
       && git clone --recursive https://github.com/cursor/mixture-of-kittens.git /tmp/mok \
       && cd /tmp/mok \
       && git checkout ${MOK_COMMIT} \
@@ -316,10 +320,11 @@ RUN export TORCH_CUDA_ARCH_LIST=$(cat /etc/cuda_arch) \
     && pip install --no-build-isolation --no-deps "causal-conv1d==1.6.2.post1" "flash-linear-attention==0.6.0"
 
 # Remaining locked deps (flat export; compiled deps already satisfy their pins and are skipped).
-# The export carries the dev group — this image is also the test/docs/lint runtime — and all three optional
-# extras, so FlashAdamW, Gigatoken, the Modal client and their dependencies install at their locked versions.
+# The export carries the dev group — this image is also the test/docs/lint runtime — and all four optional
+# extras, so FlashAdamW, Gigatoken, the Modal client, the White Circle SDK and their dependencies install at
+# their locked versions.
 COPY pyproject.toml uv.lock* ./
-RUN uv export --locked --no-emit-project --no-hashes --extra gigatoken --extra flash-optimizers --extra modal \
+RUN uv export --locked --no-emit-project --no-hashes --extra gigatoken --extra flash-optimizers --extra modal --extra whitecircle \
       --format requirements-txt -o /tmp/requirements.txt \
     && uv pip install --system --no-deps -r /tmp/requirements.txt \
     && rm -rf ${UV_CACHE_DIR} /tmp/requirements.txt

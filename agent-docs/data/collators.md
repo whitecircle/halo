@@ -249,7 +249,7 @@ linear-attention layers of every family it admits ([Tree Packing](../optimizatio
 Distillation takes no packed rows: the teacher script passes `packing=False` and self-distillation refuses
 `packing` and `padding_free`.
 
-A family outside the table above and the family specs gets a warning on every backend (`packing_isolation_is_measured`, `halo/models/segment_markers.py`): BERT- and BART-family decoders, OPT and BioGPT leak on dense backends, and GPT-Neo and Moshi on flash too.
+A model whose text tower is outside the table above and the family specs gets a warning on every backend (`packing_isolation_is_measured`, `halo/models/segment_markers.py`): BERT- and BART-family decoders, OPT and BioGPT leak on dense backends, and GPT-Neo and Moshi on flash too.
 
 ## Constraints
 

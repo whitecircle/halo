@@ -121,7 +121,7 @@ def _check_window(model, reference_model, batch: dict, budget: int, checks: dict
 def _check_row_mean_rescale(model, reference_model, batch: dict, plan, checks: dict, metrics: dict) -> None:
     """The default dapo normalizer is one round-global token count, so the per-bin rescale is 1 there and dropping it
     changes nothing. A row-mean loss divides each slot by its own row count: there the rescale carries the gradient and
-    dropping it (the negative control) moves it by rows_per_bin * slots / round_rows."""
+    dropping it (the negative control) moves a slot's share by its rows * slots / round_rows."""
     grads_s = _window(model, batch, loss_type=ROW_MEAN_LOSS)[1]
     grads_f = _window(model, batch, seed=FLOOR_SEED, loss_type=ROW_MEAN_LOSS)[1]
     grads_p = _window(model, batch, plan=plan, loss_type=ROW_MEAN_LOSS)[1]

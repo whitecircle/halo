@@ -68,11 +68,20 @@ def verify_deepgemm() -> None:
             "SM100 block-scaled). Run on that image, or set lowp_backend='simulated'."
         )
     version = modules[0].__version__
-    if tuple(int(part) for part in version.split("+")[0].split(".")) < _MIN_VERSION:
+    minimum = ".".join(map(str, _MIN_VERSION))
+    try:
+        installed = tuple(int(part) for part in version.split("+")[0].split("."))
+    except ValueError:
         raise RuntimeError(
-            f"lowp_backend='native' needs deep_gemm {'.'.join(map(str, _MIN_VERSION))} or newer, and this image has "
-            f"{version}: an older build leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast "
-            "differently. Pull or rebuild the Blackwell image, or set lowp_backend='simulated'."
+            f"lowp_backend='native' needs deep_gemm {minimum} or newer, and this image's version {version!r} does not "
+            "read as dotted integers. Rebuild the Blackwell image (make build-blackwell), or set "
+            "lowp_backend='simulated'."
+        ) from None
+    if installed < _MIN_VERSION:
+        raise RuntimeError(
+            f"lowp_backend='native' needs deep_gemm {minimum} or newer, and this image has {version}: an older build "
+            "leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast differently. Rebuild the "
+            "Blackwell image (make build-blackwell), or set lowp_backend='simulated'."
         )
 
 

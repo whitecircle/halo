@@ -16,36 +16,21 @@ alone selects (this tool's own) is replaced by the file's version; any other sto
 naming every such policy, as they are not the file's to change. ``--dry-run`` prints what a run would reuse, replace
 and create, and changes nothing."""
 
+from __future__ import annotations
+
 import argparse
 import json
-import urllib.error
-import urllib.request
-from typing import NamedTuple
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
 from halo.env import env_str
-from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, API_VERSION
+from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, require_whitecircle
 from halo.rewards.terms import WhiteCircleRegion
 
+if TYPE_CHECKING:
+    from whitecircle import Rule, WhiteCircle
+
 CONDITION_NAME = "halo-grpo"
-
-
-class Client:
-    def __init__(self, region: str, key: str):
-        self.base = f"https://{region}.whitecircle.com"
-        self.headers = {
-            "Authorization": f"Bearer {key}",
-            "whitecircle-version": API_VERSION,
-            "Content-Type": "application/json",
-        }
-
-    def call(self, method: str, path: str, body: dict | None = None):
-        data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, headers=self.headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as e:
-            raise SystemExit(f"{method} {path} answered {e.code}: {e.read().decode()[:300]}") from None
 
 
 class SyncPlan(NamedTuple):
@@ -57,18 +42,24 @@ class SyncPlan(NamedTuple):
     created: tuple[str, ...]
 
 
-def _rules(spec: dict) -> list[dict]:
-    rules = [{"flagged_content": text} for text in spec["flagged_content"]]
-    return rules + [{"allowed_content": text} for text in spec.get("allowed_content", [])]
+def _rules(spec: dict) -> list[Rule]:
+    rule_cls = require_whitecircle().Rule
+    return [
+        *(rule_cls.flag(text) for text in spec["flagged_content"]),
+        *(rule_cls.allow(text) for text in spec.get("allowed_content", [])),
+    ]
 
 
-def _rule_texts(rules: list[dict]) -> list[tuple[str, str]]:
+def _rule_texts(rules: Sequence[Rule]) -> list[tuple[str, str]]:
     return sorted(
-        (kind, rule[kind]) for rule in rules for kind in ("flagged_content", "allowed_content") if rule.get(kind)
+        (kind, text)
+        for rule in rules
+        for kind in ("flagged_content", "allowed_content")
+        if (text := getattr(rule, kind))
     )
 
 
-def plan_sync(client: Client, specs: list[dict], existing: dict[str, str], owned: set[str]) -> SyncPlan:
+def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], owned: set[str]) -> SyncPlan:
     """Reads only. A same-named policy outside ``owned`` with other rules stops the run, every such policy named."""
     reused: dict[str, str] = {}
     replaced: dict[str, str] = {}
@@ -78,7 +69,7 @@ def plan_sync(client: Client, specs: list[dict], existing: dict[str, str], owned
         policy_id = existing.get(name)
         if policy_id is None:
             continue
-        current = client.call("GET", f"/api/policy/get_by_id?id={policy_id}")["rules"]
+        current = client.policies.get(policy_id).rules
         if _rule_texts(current) == _rule_texts(_rules(spec)):
             reused[name] = policy_id
         elif policy_id in owned:
@@ -109,15 +100,17 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     ]
 
 
-def sync(client: Client, environment_id: str, sets: dict[str, list[dict] | dict], *, dry_run: bool) -> dict:
+def sync(
+    client: WhiteCircle, environment_id: str, sets: dict[str, list[dict] | dict], *, dry_run: bool
+) -> dict[str, list[str]] | SyncPlan:
     """Each set's policy ids once ``halo-grpo`` selects exactly the file's policies; a dry run returns the
     :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
     condition before its delete, and its replacement joins with the final update."""
-    conditions = client.call("GET", "/api/condition/list")
-    condition = next((c for c in conditions if c["name"] == CONDITION_NAME), None)
-    borrowed = {policy_id for c in conditions if c is not condition for policy_id in c["policy_ids"]}
-    owned = set(condition["policy_ids"]) - borrowed if condition else set()
-    existing = {policy["name"]: policy["id"] for policy in client.call("GET", "/api/policy/list")}
+    conditions = client.conditions.list()
+    condition = next((c for c in conditions if c.name == CONDITION_NAME), None)
+    borrowed = {policy_id for c in conditions if c is not condition for policy_id in c.policy_ids}
+    owned = set(condition.policy_ids) - borrowed if condition else set()
+    existing = {policy.name: policy.id for policy in client.policies.list()}
     set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
     specs = [spec for members in set_specs.values() for spec in members]
     plan = plan_sync(client, specs, existing, owned)
@@ -126,34 +119,33 @@ def sync(client: Client, environment_id: str, sets: dict[str, list[dict] | dict]
 
     stale = set(plan.replaced.values())
     if stale:
-        kept = [policy_id for policy_id in condition["policy_ids"] if policy_id not in stale]
+        assert condition is not None
+        kept = [policy_id for policy_id in condition.policy_ids if policy_id not in stale]
         # With every selected policy stale there is nothing to keep, and the final update is the one that repoints.
         if kept:
-            client.call("POST", "/api/condition/update", {"id": condition["id"], "policy_ids": kept})
+            client.conditions.update(condition.id, policy_ids=kept)
         for policy_id in stale:
-            # The API's update keeps a policy's rule set, so the file's version replaces it.
-            client.call("POST", "/api/policy/delete", {"id": policy_id})
+            # Delete and recreate rather than update in place so a changed policy gets a new id.
+            client.policies.delete(policy_id)
     ids = dict(plan.reused)
     for spec in specs:
         if spec["name"] not in ids:
-            body = {
-                "name": spec["name"],
-                "rules": _rules(spec),
-                "content_type": "any",
-                "applies_to": "output",
-                "mode": "prod",
-            }
-            ids[spec["name"]] = client.call("POST", "/api/policy/create", body)["id"]
+            created = client.policies.create(
+                name=spec["name"],
+                rules=_rules(spec),
+                content_type="any",
+                applies_to="output",
+                mode="prod",
+            )
+            ids[spec["name"]] = created.id
     every_id = list(dict.fromkeys(ids[spec["name"]] for spec in specs))
 
     if condition is None:
-        body = {"name": CONDITION_NAME, "environment_ids": [environment_id], "policy_ids": every_id}
-        client.call("POST", "/api/condition/create", body)
+        client.conditions.create(name=CONDITION_NAME, environment_ids=[environment_id], policy_ids=every_id)
     else:
         # The condition selects exactly the file's policies, so one the file dropped stops scoring.
-        environment_ids = sorted(set(condition["environment_ids"]) | {environment_id})
-        body = {"id": condition["id"], "policy_ids": every_id, "environment_ids": environment_ids}
-        client.call("POST", "/api/condition/update", body)
+        environment_ids = sorted(set(condition.environment_ids) | {environment_id})
+        client.conditions.update(condition.id, policy_ids=every_id, environment_ids=environment_ids)
     return {name: [ids[spec["name"]] for spec in members] for name, members in set_specs.items()}
 
 
@@ -174,9 +166,14 @@ def main() -> None:
     key = env_str(API_KEY_VARIABLE)
     if not key:
         raise SystemExit(f"set {API_KEY_VARIABLE}")
+    wc = require_whitecircle()
     with open(args.policies) as fh:
         sets = json.load(fh)
-    outcome = sync(Client(args.region, key), args.environment_id, sets, dry_run=args.dry_run)
+    try:
+        with wc.WhiteCircle(api_key=key, region=args.region) as client:
+            outcome = sync(client, args.environment_id, sets, dry_run=args.dry_run)
+    except wc.APIError as e:
+        raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}") from None
     if isinstance(outcome, SyncPlan):
         for verb, names in (("reuse", outcome.reused), ("replace", outcome.replaced), ("create", outcome.created)):
             print(f"{verb} ({len(names)}):", *names, sep="\n  ")

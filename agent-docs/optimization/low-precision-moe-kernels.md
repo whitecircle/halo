@@ -12,7 +12,7 @@ Mixed precision here means **bf16/fp32 master weights with low-precision (fp8/fp
 |------|-----------|-------|-----------|
 | **bf16** | `F.grouped_mm` (MoE) / `F.linear` (dense) | Baseline | Default; all production training |
 | **Simulated** (fake-quant) | block-scale quantize→dequantize→bf16 matmul, straight-through gradient | Whole step 0.10–0.45× bf16 with the eager activation round trip (fp8, mxfp4, 8× B300); mxfp4 with the fused round trip 0.93–0.99× (8× H200) | QAT numerics oracle: `lowp_precision: fp8\|fp4\|mxfp4`. Any GPU. |
-| **DeepGEMM adapter** (fp8, mxfp4) | DeepSeek's on-device-`m_indices` grouped kernel, real fp8/fp4 tensor cores | One MoE layer 0.70–1.24× DeepEP bf16 (EP 4, B300); whole step unmeasured | `lowp_backend: native`; never auto-selected |
+| **DeepGEMM adapter** (fp8, mxfp4) | DeepSeek's on-device-`m_indices` grouped kernel, real fp8/fp4 tensor cores | One MoE layer with the fp8 backward at 0.78–1.24× DeepEP bf16 on fp8 and 0.70–1.15× on mxfp4 (EP 4, B300); whole step unmeasured | `lowp_backend: native`; never auto-selected |
 
 The `lowp_*` keys build one `LowpSpec` (`halo/kernels/lowp/spec.py`), carried as `ParallelismConfig.lowp` and validated there (`LowpSpec.validate`). `LOWP_RECIPES` maps each `lowp_precision` mode to its block-scaled `QuantFormat` and the peak-FLOPS key the MFU callback scores its native path against; the EP layers, the dense linear and the export tool all read it.
 
@@ -117,7 +117,7 @@ It is never auto-selected. With `lowp_backend: native` (under `moe_backend: mok`
 
     Gradients are the precision-sensitive path in the low-bit training literature (NVFP4 applies stochastic rounding to gradients only, [arXiv 2509.25149](https://arxiv.org/abs/2509.25149)), so the fp8 backward is opt-in. Both kernels take e4m3 only; DeepGEMM has no e5m2 operand.
 
-The native path requires the `deep_gemm` wheel, built into the **Blackwell** image only (its kernels are the SM100 block-scaled grouped ones). The load refuses `lowp_backend: native` wherever `deep_gemm` is not installed, the Hopper image included; the check is on the package, not the GPU. It also refuses a `deep_gemm` older than 2.8.2, which a repository mounted into an earlier Blackwell image finds: that build leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast differently, so pull or rebuild the image. Expert TP is refused with it at config time, and FSDP2-managed experts (`ep_size: 1`) are cast every call, as on the simulated path. DeepGEMM officially targets SM90 (Hopper) and SM100 (B200/GB200); on **B300 (sm_103a)** it runs through JIT sm_100f forward-compat (no sm_103-specific path).
+The native path requires the `deep_gemm` wheel, built into the **Blackwell** image only (its kernels are the SM100 block-scaled grouped ones). The load refuses `lowp_backend: native` wherever `deep_gemm` is not installed, the Hopper image included; the check is on the package, not the GPU. It also refuses a `deep_gemm` older than 2.8.2, which a repository mounted into an earlier Blackwell image finds: that build leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast differently, so rebuild the image with `make build-blackwell`. Expert TP is refused with it at config time, and FSDP2-managed experts (`ep_size: 1`) are cast every call, as on the simulated path. DeepGEMM officially targets SM90 (Hopper) and SM100 (B200/GB200); on **B300 (sm_103a)** it runs through JIT sm_100f forward-compat (no sm_103-specific path).
 
 ## Frozen expert banks
 
@@ -191,7 +191,7 @@ A MoE checkpoint whose experts match none of the roster's spellings (Inkling's h
 
 A VLM's **vision tower and projector are excluded** on top of that: the dense conversion runs inside the text backbone only, so a quantized tower would compute in a format training never saw.
 
-Fused 3-D expert banks take their contraction axis from the resolved layer class, so a multimodal wrapper or remote-code checkpoint quantizes on the correct axis; 2-D `*.weight` matrices block along the last axis, the `in_features` of an `[out, in]` Linear, as the QAT forward does.
+Fused 3-D expert banks take their contraction axis from the family spec of the text tower's type, so a multimodal wrapper or remote-code checkpoint quantizes on the correct axis and a dense tower under a MoE family's spelling exports as dense; 2-D `*.weight` matrices block along the last axis, the `in_features` of an `[out, in]` Linear, as the QAT forward does.
 
 A weight whose contraction axis is not block-divisible is copied through in high precision rather than silently mis-blocked. `--verify` reports the max round-trip dequant relerr, which is how a wrong axis shows up: past the format's own error (mxfp8 0.08, nvfp4 0.25, mxfp4 0.35) it raises naming the worst tensor, before the index and `config.json` are written, so the rejected export does not load.
 
