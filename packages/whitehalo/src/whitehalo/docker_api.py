@@ -245,7 +245,8 @@ def _parse_host_uri(
     *,
     engine: ResolvedContainerEngine,
     tls_verify: bool,
-    cert_dir: Path | None = None,
+    env: Mapping[str, str],
+    home: Path | None = None,
 ) -> UnixSocketEndpoint | TcpHttpEndpoint | None:
     cleaned = raw.strip()
     if not cleaned:
@@ -253,15 +254,35 @@ def _parse_host_uri(
     if cleaned.startswith("unix://"):
         return UnixSocketEndpoint(socket_path=Path(cleaned.removeprefix("unix://")), engine=engine)
     if cleaned.startswith("tcp://"):
-        use_tls = tls_verify or cert_dir is not None
-        scheme = "https://" if use_tls else "http://"
+        if engine is ResolvedContainerEngine.PODMAN:
+            # Podman's CONTAINER_HOST does not use Docker's DOCKER_TLS_VERIFY / DOCKER_CERT_PATH.
+            return TcpHttpEndpoint(
+                base_url=EndpointUrl(value="http://" + cleaned.removeprefix("tcp://").rstrip("/")),
+                engine=engine,
+                tls_verify=False,
+                cert_dir=None,
+            )
+        if tls_verify:
+            cert_dir = _resolve_tls_cert_dir(env, tls_verify=True, home=home)
+            return TcpHttpEndpoint(
+                base_url=EndpointUrl(value="https://" + cleaned.removeprefix("tcp://").rstrip("/")),
+                engine=engine,
+                tls_verify=True,
+                cert_dir=cert_dir,
+            )
         return TcpHttpEndpoint(
-            base_url=EndpointUrl(value=scheme + cleaned.removeprefix("tcp://").rstrip("/")),
+            base_url=EndpointUrl(value="http://" + cleaned.removeprefix("tcp://").rstrip("/")),
             engine=engine,
-            tls_verify=tls_verify,
-            cert_dir=cert_dir,
+            tls_verify=False,
+            cert_dir=None,
         )
     if cleaned.startswith("https://"):
+        if engine is ResolvedContainerEngine.PODMAN:
+            raise InvalidRequestError(
+                f"Unsupported Podman remote TLS URI {cleaned!r}: Podman CLI does not use Docker TLS environment variables.",
+                hint="Tunnel the remote Podman Unix socket locally or connect over a local podman.sock.",
+            )
+        cert_dir = _resolve_tls_cert_dir(env, tls_verify=True, home=home)
         return TcpHttpEndpoint(
             base_url=EndpointUrl(value=cleaned.rstrip("/")),
             engine=engine,
@@ -368,7 +389,6 @@ def resolve_docker_endpoint(
     """Resolve the active Docker or Podman endpoint (socket, remote TCP/HTTPS, or daemonless Podman CLI)."""
     source = os.environ if env is None else env
     tls_verify = source.get("DOCKER_TLS_VERIFY", "").strip().lower() in ("1", "true", "yes")
-    cert_dir = _resolve_tls_cert_dir(source, tls_verify=tls_verify, home=home)
 
     requested = engine
     if requested is ContainerEngine.AUTO:
@@ -381,7 +401,7 @@ def resolve_docker_endpoint(
     if requested is ContainerEngine.PODMAN:
         raw_podman = docker_host if docker_host is not None else source.get("CONTAINER_HOST", "")
         parsed = _parse_host_uri(
-            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=tls_verify, cert_dir=cert_dir
+            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=False, env=source, home=home
         )
         if parsed is not None:
             return parsed
@@ -398,7 +418,7 @@ def resolve_docker_endpoint(
 
     raw_docker = docker_host if docker_host is not None else source.get("DOCKER_HOST", "")
     parsed_docker = _parse_host_uri(
-        raw_docker, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, cert_dir=cert_dir
+        raw_docker, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, env=source, home=home
     )
     if parsed_docker is not None:
         return parsed_docker
@@ -408,7 +428,7 @@ def resolve_docker_endpoint(
         ctx_host = _docker_context_host(context_name=env_ctx, home=home)
         if ctx_host is not None:
             parsed_ctx = _parse_host_uri(
-                ctx_host, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, cert_dir=cert_dir
+                ctx_host, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, env=source, home=home
             )
             if parsed_ctx is not None:
                 return parsed_ctx
@@ -420,7 +440,7 @@ def resolve_docker_endpoint(
     if requested is ContainerEngine.AUTO:
         raw_podman = source.get("CONTAINER_HOST", "")
         parsed_podman = _parse_host_uri(
-            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=tls_verify, cert_dir=cert_dir
+            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=False, env=source, home=home
         )
         if parsed_podman is not None:
             return parsed_podman

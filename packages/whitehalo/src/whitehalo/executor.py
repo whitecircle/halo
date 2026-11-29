@@ -6,6 +6,8 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from whitehalo.docker_api import DockerEngineClient
 from whitehalo.errors import DockerApiError, DockerNotInstalledError, ErrorCode, ExitCode, WhitehaloError
@@ -177,16 +179,73 @@ def _run_foreground(
     return completed.returncode
 
 
-def _container_cli_env(plan: CommandPlan, docker_client: DockerEngineClient | None) -> dict[str, str] | None:
-    base = docker_client.cli_env() if docker_client is not None else None
+_CLI_CONTROL_ENV_VARS = frozenset(
+    {
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "CONTAINER_HOST",
+        "PATH",
+    }
+)
+
+
+def _prepare_container_exec(
+    plan: CommandPlan,
+    docker_client: DockerEngineClient | None,
+) -> tuple[list[str], dict[str, str] | None, Path | None]:
+    """Pass user ``--env`` secrets via a temporary ``0600`` ``--env-file`` so they neither appear in argv nor clobber CLI control env."""
+    cli_env = docker_client.cli_env() if docker_client is not None else None
     if not plan.redacted_env_names:
-        return base
-    merged = dict(os.environ) if base is None else dict(base)
+        return list(plan.argv), cli_env, None
+
     secret_names = frozenset(plan.redacted_env_names)
-    for entry in plan.env:
-        if entry.name in secret_names:
-            merged[entry.name] = entry.value
-    return merged
+    secret_entries = [entry for entry in plan.env if entry.name in secret_names]
+    file_entries = [entry for entry in secret_entries if "\n" not in entry.value and "\r" not in entry.value]
+    multiline_entries = {entry.name: entry.value for entry in secret_entries if entry not in file_entries}
+
+    tmp_env_path: Path | None = None
+    file_names = frozenset(entry.name for entry in file_entries)
+    if file_entries:
+        fd, tmp_name = tempfile.mkstemp(prefix="whitehalo-env-", suffix=".env")
+        tmp_env_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for entry in file_entries:
+                    handle.write(f"{entry.name}={entry.value}\n")
+        except BaseException:
+            tmp_env_path.unlink(missing_ok=True)
+            raise
+
+    exec_argv: list[str] = []
+    inserted_env_file = False
+    idx = 0
+    raw_argv = plan.argv
+    while idx < len(raw_argv):
+        if raw_argv[idx] == "-e" and idx + 1 < len(raw_argv):
+            var_name = raw_argv[idx + 1]
+            if var_name in file_names:
+                if tmp_env_path is not None and not inserted_env_file:
+                    exec_argv.extend(["--env-file", str(tmp_env_path)])
+                    inserted_env_file = True
+                idx += 2
+                continue
+            if var_name in multiline_entries:
+                val = multiline_entries[var_name]
+                if var_name in _CLI_CONTROL_ENV_VARS:
+                    exec_argv.extend(["-e", f"{var_name}={val}"])
+                else:
+                    if cli_env is None:
+                        cli_env = dict(os.environ)
+                    cli_env[var_name] = val
+                    exec_argv.extend(["-e", var_name])
+                idx += 2
+                continue
+        exec_argv.append(raw_argv[idx])
+        idx += 1
+
+    return exec_argv, cli_env, tmp_env_path
 
 
 def execute_plan(
@@ -204,40 +263,44 @@ def execute_plan(
         return RunResult(mode=plan.mode, returncode=0, plan=safe_plan, dry_run=True)
 
     if plan.mode in (ExecutionMode.DOCKER, ExecutionMode.PODMAN):
-        cli_env = _container_cli_env(plan, docker_client)
-        if detach:
-            try:
-                completed = subprocess.run(
-                    list(plan.argv),
-                    capture_output=True,
-                    text=True,
-                    env=cli_env,
-                    check=False,
+        exec_argv, cli_env, tmp_env_path = _prepare_container_exec(plan, docker_client)
+        try:
+            if detach:
+                try:
+                    completed = subprocess.run(
+                        exec_argv,
+                        capture_output=True,
+                        text=True,
+                        env=cli_env,
+                        check=False,
+                    )
+                except FileNotFoundError as exc:
+                    raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
+                except OSError as exc:
+                    raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
+                if completed.returncode != 0:
+                    detail = completed.stderr.strip() or completed.stdout.strip() or f"{plan.mode.value} run -d failed"
+                    raise DockerApiError(f"Failed to start detached Halo container: {detail}")
+                lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+                if not lines:
+                    raise DockerApiError(f"`{plan.mode.value} run -d` returned an empty container ID.")
+                return JobHandle(
+                    plan=safe_plan,
+                    container_id=ContainerId(value=lines[-1][:12]),
+                    name=name,
+                    docker_client=docker_client,
                 )
+
+            try:
+                rc = _run_foreground(exec_argv, cwd=None, env=cli_env, stream_to_stderr=stream_to_stderr)
             except FileNotFoundError as exc:
                 raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
             except OSError as exc:
                 raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
-            if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip() or f"{plan.mode.value} run -d failed"
-                raise DockerApiError(f"Failed to start detached Halo container: {detail}")
-            lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-            if not lines:
-                raise DockerApiError(f"`{plan.mode.value} run -d` returned an empty container ID.")
-            return JobHandle(
-                plan=safe_plan,
-                container_id=ContainerId(value=lines[-1][:12]),
-                name=name,
-                docker_client=docker_client,
-            )
-
-        try:
-            rc = _run_foreground(list(plan.argv), cwd=None, env=cli_env, stream_to_stderr=stream_to_stderr)
-        except FileNotFoundError as exc:
-            raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
-        except OSError as exc:
-            raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
-        return RunResult(mode=plan.mode, returncode=rc, plan=safe_plan, dry_run=False)
+            return RunResult(mode=plan.mode, returncode=rc, plan=safe_plan, dry_run=False)
+        finally:
+            if tmp_env_path is not None:
+                tmp_env_path.unlink(missing_ok=True)
 
     env = _merged_local_env(plan)
     if detach:

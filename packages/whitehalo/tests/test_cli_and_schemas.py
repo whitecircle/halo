@@ -188,15 +188,27 @@ def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_war
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
-        # Defect 1: --request-json + --dry-run must NOT silently drop --dry-run and execute
+        # Defect 1 & secret hygiene: --request-json + --env must reject without executing or leaking the value
         rc = run_cli(
-            ["shell", "--request-json", '{"command":["echo","EXECUTED"]}', "--dry-run", "--format", "json"],
+            [
+                "shell",
+                "--request-json",
+                '{"command":["echo","EXECUTED"]}',
+                "--dry-run",
+                "--env",
+                "API_KEY=never-leak-this",
+                "--format",
+                "json",
+            ],
             client=client,
         )
         assert rc == int(ExitCode.USAGE)
         captured = capsys.readouterr()
         assert "EXECUTED" not in captured.out
         assert "EXECUTED" not in captured.err
+        assert "never-leak-this" not in captured.out
+        assert "--dry-run" in captured.out
+        assert "--env" in captured.out
 
         # Defect 10: --run_name=007 stays "007", not 7; --version=1.20 stays "1.20"
         rc_ov = run_cli(

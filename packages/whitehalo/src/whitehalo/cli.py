@@ -234,8 +234,9 @@ def _parse_bind_mounts(items: Sequence[str]) -> tuple[BindMount, ...]:
 
 
 def _validate_request_json_exclusivity(known_part: Sequence[str], combined_extra: Sequence[str]) -> None:
-    """Reject extra CLI flags or positionals alongside ``--request-json`` so flags like ``--dry-run`` are never silently dropped."""
+    """Reject extra CLI flags or positionals alongside ``--request-json`` without leaking flag values."""
     conflicts: list[str] = []
+    has_positional = False
     idx = 1  # skip subcommand name
     while idx < len(known_part):
         tok = known_part[idx]
@@ -245,11 +246,23 @@ def _validate_request_json_exclusivity(known_part: Sequence[str], combined_extra
         if tok.startswith(("--request-json=", "--format=")):
             idx += 1
             continue
-        conflicts.append(tok)
+        if tok.startswith("-"):
+            conflicts.append(tok.split("=", 1)[0])
+        else:
+            has_positional = True
         idx += 1
-    conflicts.extend(combined_extra)
-    if conflicts:
-        joined = " ".join(conflicts)
+    for extra in combined_extra:
+        if extra == "--":
+            continue
+        if extra.startswith("-"):
+            conflicts.append(extra.split("=", 1)[0])
+        else:
+            has_positional = True
+    if conflicts or has_positional:
+        labels = list(dict.fromkeys(conflicts))
+        if has_positional:
+            labels.append("<positional>")
+        joined = ", ".join(labels)
         raise InvalidRequestError(
             f"--request-json cannot be combined with CLI arguments ({joined}); set those fields inside the JSON payload instead.",
             hint="Only --format may be combined with --request-json.",

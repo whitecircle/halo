@@ -13,7 +13,11 @@ from whitehalo._catalog import ReleaseCatalog
 from whitehalo.api import HaloClient, custom_method, example, override
 from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint
 from whitehalo.errors import ErrorCode, ExitCode, GpuUnavailableError, InsufficientDiskError, InvalidRequestError
-from whitehalo.executor import JobHandle, execute_plan
+from whitehalo.executor import (
+    JobHandle,
+    _prepare_container_exec,  # pyright: ignore[reportPrivateUsage]
+    execute_plan,
+)
 from whitehalo.planner import plan_launch, plan_run
 from whitehalo.probe import GpuProbeResult
 from whitehalo.types import (
@@ -750,3 +754,54 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
             with pytest.raises(GpuUnavailableError) as exc_gpu:
                 ok_disk_client.setup(SetupRequest(arch=GpuArch.BLACKWELL, retag=False, verify_gpu=True))
             assert exc_gpu.value.detail.exit_code is ExitCode.GPU_UNAVAILABLE
+
+        # Explicit --image on a mixed-architecture GPU host warns instead of failing doctor
+        h200 = GpuDevice(
+            index=1,
+            name="NVIDIA H200",
+            compute_major=9,
+            compute_minor=0,
+            memory_mib=143771,
+            recommended_arch=ResolvedGpuArch.HOPPER,
+            driver_version="580.159.03",
+            driver_major=580,
+        )
+        monkeypatch.setattr(api_mod, "probe_gpus", lambda: GpuProbeResult(devices=(b300, h200), nvidia_smi_found=True))
+        custom_img = ImageRef.parse("public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2")
+        with HaloClient(
+            mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_SysboxFakeClient(free_bytes=200 * 1024**3)
+        ) as mixed_client:
+            rep_mixed = mixed_client.doctor(DoctorRequest(image=custom_img, scratch=NoScratch(), env_file=NoEnvFile()))
+            assert rep_mixed.ok is True
+            mixed_gpu_chk = next(c for c in rep_mixed.checks if c.name == "gpu_hardware")
+            assert mixed_gpu_chk.status is CheckStatus.WARN
+            assert mixed_gpu_chk.hint is None
+
+    # Container --env DOCKER_HOST=... uses temp --env-file and never overwrites docker_client.cli_env()
+    ctrl_plan = plan_run(
+        RunRequest(
+            tool=ToolName(value="prepare-dataset"),
+            container=ContainerOptions(
+                gpus=CpuOnly(),
+                repo=ImageWorkspace(),
+                env_file=NoEnvFile(),
+                env=(EnvEntry(name="DOCKER_HOST", value="tcp://container-sidecar:2375"),),
+            ),
+        ),
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    with DockerEngineClient(TcpHttpEndpoint(base_url=EndpointUrl(value="http://127.0.0.1:2375"))) as real_daemon:
+        exec_argv, exec_env, tmp_env_file = _prepare_container_exec(ctrl_plan, real_daemon)
+        try:
+            assert exec_env is not None and exec_env["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
+            assert tmp_env_file is not None and tmp_env_file.is_file()
+            assert "DOCKER_HOST=tcp://container-sidecar:2375" in tmp_env_file.read_text(encoding="utf-8")
+            assert "--env-file" in exec_argv and str(tmp_env_file) in exec_argv
+            assert not any("container-sidecar" in tok for tok in exec_argv)
+        finally:
+            if tmp_env_file is not None:
+                tmp_env_file.unlink(missing_ok=True)

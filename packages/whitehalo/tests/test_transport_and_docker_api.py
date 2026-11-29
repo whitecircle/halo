@@ -217,7 +217,11 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
     assert resolve_docker_endpoint("tcp://10.0.0.5:2375", env={}) == TcpHttpEndpoint(
         base_url=EndpointUrl(value="http://10.0.0.5:2375")
     )
-    assert resolve_docker_endpoint("tcp://10.0.0.5:2376", env={"DOCKER_TLS_VERIFY": "1"}) == TcpHttpEndpoint(
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    assert resolve_docker_endpoint(
+        "tcp://10.0.0.5:2376", env={"DOCKER_TLS_VERIFY": "1"}, home=empty_home
+    ) == TcpHttpEndpoint(
         base_url=EndpointUrl(value="https://10.0.0.5:2376"),
         tls_verify=True,
     )
@@ -226,15 +230,32 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
     with pytest.raises(InvalidRequestError, match="Unsupported container host URI"):
         resolve_docker_endpoint("ssh://gpu-node-1", env={})
 
-    # DOCKER_CERT_PATH is loaded into TcpHttpEndpoint and propagated via cli_env()
+    # DOCKER_CERT_PATH alone does NOT flip plaintext tcp:// into HTTPS, and Unix sockets ignore missing DOCKER_CERT_PATH
     certs = tmp_path / "docker_certs"
     certs.mkdir()
     (certs / "ca.pem").write_text("ca", encoding="utf-8")
     (certs / "cert.pem").write_text("cert", encoding="utf-8")
     (certs / "key.pem").write_text("key", encoding="utf-8")
+    assert resolve_docker_endpoint(
+        "tcp://10.0.0.5:2375",
+        env={"DOCKER_CERT_PATH": str(certs)},
+        home=empty_home,
+    ) == TcpHttpEndpoint(
+        base_url=EndpointUrl(value="http://10.0.0.5:2375"),
+        tls_verify=False,
+        cert_dir=None,
+    )
+    assert resolve_docker_endpoint(
+        "unix:///tmp/custom.sock",
+        env={"DOCKER_CERT_PATH": str(tmp_path / "missing_certs")},
+        home=empty_home,
+    ) == UnixSocketEndpoint(socket_path=Path("/tmp/custom.sock"))
+
+    # DOCKER_TLS_VERIFY=1 + DOCKER_CERT_PATH loads cert_dir and propagates via cli_env()
     tls_ep = resolve_docker_endpoint(
         "tcp://10.0.0.5:2376",
         env={"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": str(certs)},
+        home=empty_home,
     )
     assert tls_ep == TcpHttpEndpoint(
         base_url=EndpointUrl(value="https://10.0.0.5:2376"),
@@ -247,7 +268,26 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         assert cenv["DOCKER_CERT_PATH"] == str(certs.resolve())
 
     with pytest.raises(InvalidConfigError, match="DOCKER_CERT_PATH"):
-        resolve_docker_endpoint("tcp://10.0.0.5:2376", env={"DOCKER_CERT_PATH": str(tmp_path / "missing_certs")})
+        resolve_docker_endpoint(
+            "tcp://10.0.0.5:2376",
+            env={"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": str(tmp_path / "missing_certs")},
+            home=empty_home,
+        )
+
+    # Podman remote TCP stays plaintext even when DOCKER_TLS_VERIFY=1; Podman https:// is rejected cleanly
+    assert resolve_docker_endpoint(
+        "tcp://10.0.0.5:8080",
+        engine=ContainerEngine.PODMAN,
+        env={"DOCKER_TLS_VERIFY": "1"},
+        home=empty_home,
+    ) == TcpHttpEndpoint(
+        base_url=EndpointUrl(value="http://10.0.0.5:8080"),
+        engine=ResolvedContainerEngine.PODMAN,
+        tls_verify=False,
+        cert_dir=None,
+    )
+    with pytest.raises(InvalidRequestError, match="Unsupported Podman remote TLS URI"):
+        resolve_docker_endpoint("https://10.0.0.5:8080", engine=ContainerEngine.PODMAN, env={}, home=empty_home)
 
     # Stale non-listening podman.sock falls back to DaemonlessPodmanEndpoint instead of failing
     stale_sock = tmp_path / "run" / "podman" / "podman.sock"

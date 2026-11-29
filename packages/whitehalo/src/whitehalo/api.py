@@ -310,6 +310,7 @@ class HaloClient:
         requested_arch: ResolvedGpuArch | None,
         arch_error: ArchDetectionError | None,
         is_remote_host: bool,
+        explicit_image: bool = False,
     ) -> None:
         if is_remote_host:
             checks.append(
@@ -345,16 +346,25 @@ class HaloClient:
                 )
             )
         elif arch_error is not None:
-            checks.append(
-                PreflightCheck(
-                    name="gpu_hardware",
-                    status=CheckStatus.FAIL,
-                    summary=arch_error.detail.message,
-                    hint=arch_error.detail.hint,
-                    error_code=arch_error.detail.code,
-                    exit_code=arch_error.detail.exit_code,
+            if explicit_image:
+                checks.append(
+                    PreflightCheck(
+                        name="gpu_hardware",
+                        status=CheckStatus.WARN,
+                        summary=f"{arch_error.detail.message} Using explicit image instead.",
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    PreflightCheck(
+                        name="gpu_hardware",
+                        status=CheckStatus.FAIL,
+                        summary=arch_error.detail.message,
+                        hint=arch_error.detail.hint,
+                        error_code=arch_error.detail.code,
+                        exit_code=arch_error.detail.exit_code,
+                    )
+                )
         elif requested_arch is not None:
             if any(gpu.compatibility is GpuCompatibility.UNVALIDATED_WORKSTATION_BLACKWELL for gpu in gpus):
                 checks.append(
@@ -438,6 +448,7 @@ class HaloClient:
             requested_arch=recommended_arch,
             arch_error=arch_error,
             is_remote_host=is_remote,
+            explicit_image=request.image is not None,
         )
 
         scratch = None if is_remote else discover_scratch_volume(request.scratch)
@@ -826,9 +837,7 @@ class HaloClient:
             for role in request.roles
         ]
         needs_pull = request.force_pull or any(
-            engine_client.inspect_image(pair.remote) is None
-            and (pair.local_pinned is None or engine_client.inspect_image(pair.local_pinned) is None)
-            for _, pair in resolved_pairs
+            engine_client.inspect_image(pair.remote) is None for _, pair in resolved_pairs
         )
         if (
             needs_pull
