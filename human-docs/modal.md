@@ -179,23 +179,28 @@ def train_custom() -> int:
     return result.returncode
 ```
 
+Invoke this function directly by name:
+
+```bash
+modal run train_halo_modal.py::train_custom
+```
+
 You can also invoke the CLI directly inside a Modal function via `subprocess`
 using `whitehalo launch ...` (or `halo launch ...`).
 
 ## Recipe 3: Multi-GPU single node (`B200:8` or `H200:8`)
 
 Request 8 GPUs on Modal and pass `nproc=8` — `whitehalo` / `halo launch` runs
-`torchrun --nproc_per_node=8` automatically over NVLink:
+`torchrun --nproc_per_node=8` automatically over NVLink. To enable Weights &
+Biases logging, also attach `modal.Secret.from_name("wandb-secret")` and drop
+the `report_to` override:
 
 ```python
 @app.function(
     image=image,
     gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2
     volumes={"/mnt/halo": volume},
-    secrets=[
-        modal.Secret.from_name("huggingface-secret"),
-        modal.Secret.from_name("wandb-secret"),
-    ],
+    secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=12 * 3600,
 )
 def train_8gpu() -> int:
@@ -209,17 +214,33 @@ def train_8gpu() -> int:
     result = wh.sft(
         wh.example("examples/sft/qwen3/qwen3-4b-ultrachat.yaml"),
         nproc=8,
-        overrides=[wh.override("output_dir", "/mnt/halo/checkpoints/qwen3-4b-8gpu")],
+        overrides=[
+            wh.override("output_dir", "/mnt/halo/checkpoints/qwen3-4b-8gpu"),
+            wh.override("report_to", "none"),
+        ],
     )
     volume.commit()
     return result.returncode
 ```
 
+Run it with:
+
+```bash
+modal run train_halo_modal.py::train_8gpu
+```
+
 ## Recipe 4: Multi-node training with `@modal.experimental.clustered`
 
 For 2+ nodes (e.g. 2× 8× H100/H200/B200 over RDMA), use Modal Clustered
-Functions and launch one `torchrun` per node. Commit the Volume from rank 0
-only so nodes never race on `volume.commit()`:
+Functions and launch one `torchrun` per node (`halo launch` / `whitehalo launch`
+is single-node only and rejects `--nnodes` / `--master_addr`).
+
+Halo defaults to `DIST_SHARED_FILESYSTEM=1` and verifies that all nodes see a
+live shared filesystem via a rank-0 sentinel file. Because each Modal container
+has an independent view of a Modal Volume until reload/commit, set
+`DIST_SHARED_FILESYSTEM=0`, keep `HF_HOME`/`TMPDIR` on node-local ephemeral
+disk, and isolate each node's checkpoint output path on the shared Volume (see
+[Clusters and Multi-Node](clusters.md#storage)):
 
 ```python
 import subprocess
@@ -230,10 +251,14 @@ import modal.experimental
     image=image,
     gpu="B200:8",
     volumes={"/mnt/halo": volume},
-    secrets=[
-        modal.Secret.from_name("huggingface-secret"),
-        modal.Secret.from_name("wandb-secret"),
-    ],
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    env={
+        "DIST_SHARED_FILESYSTEM": "0",
+        "HF_HOME": "/tmp/halo/hf",
+        "HF_DATASETS_CACHE": "/tmp/halo/hf/datasets",
+        "TMPDIR": "/tmp/halo/tmp",
+        "HALO_DATA_ROOT": "/tmp/halo",
+    },
     timeout=24 * 3600,
 )
 @modal.experimental.clustered(size=2, rdma=True)
@@ -242,6 +267,9 @@ def train_multinode() -> None:
 
     cluster = modal.experimental.get_cluster_info()
     master_addr = cluster.container_ips[0]
+    node_out = Path(f"/mnt/halo/checkpoints/gptoss-20b-ep/node-{cluster.rank}")
+    for directory in (Path("/tmp/halo/hf/datasets"), Path("/tmp/halo/tmp"), node_out):
+        directory.mkdir(parents=True, exist_ok=True)
 
     os.chdir("/workspace")
     subprocess.run(
@@ -254,18 +282,20 @@ def train_multinode() -> None:
             "--master_port=29500",
             "scripts/training/sft.py",
             "examples/sft/gptoss/gptoss-20b-multinode-ep.yaml",
-            "--output_dir=/mnt/halo/checkpoints/gptoss-20b-ep",
+            f"--output_dir={node_out}",
+            "--report_to=none",
         ],
         check=True,
     )
-    if cluster.rank == 0:
-        volume.commit()
+    volume.commit()
 ```
 
-> **Note:** On Modal multi-node clusters where each container has its own view
-> of a Volume until `volume.commit()`, set `DIST_SHARED_FILESYSTEM=0` if you
-> write sharded optimizer checkpoints per node (see
-> [Clusters and Multi-Node](clusters.md#storage)).
+Run it with (add `modal.Secret.from_name("wandb-secret")` and drop
+`--report_to=none` to log to W&B):
+
+```bash
+modal run train_halo_modal.py::train_multinode
+```
 
 ## Inspecting and downloading checkpoints from Modal Volumes
 
