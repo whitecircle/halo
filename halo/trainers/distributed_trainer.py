@@ -90,6 +90,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_lora_under_tp,
     reject_peft_lora_in_ep_layers,
     reject_peft_model_below_fsdp2_root,
+    reject_unexportable_tied_embedding_lora,
     reject_unmergeable_expert_lora_save,
     reject_unrealized_expert_lora,
     reject_unsaved_grown_vocabulary,
@@ -539,6 +540,8 @@ class DistributedTrainerMixin(
         peft_model = find_peft_model(self.model)
         if peft_model is not None and model_has_expert_lora(self.model):
             install_ep_aware_disable_adapter(peft_model)
+        # Ahead of the merged-save gate, whose fold refusal names no export path for this mix.
+        reject_unexportable_tied_embedding_lora(self.model)
         reject_unmergeable_expert_lora_save(
             self.model,
             merge_expert_lora_on_save=config.merge_expert_lora_on_save,

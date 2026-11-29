@@ -3,7 +3,8 @@
 the EP-patched model. EP patching hooks the model it patched and trainer construction the top-level model; a hooked
 forward inside another opens no scope, so a wrapper reaching the patched model through ``.forward()``, which runs none
 of its hooks, still advances it once, and one calling it as a module does not advance it twice. Frozen, the generation
-keeps the first forward's capacity until a longer batch fails in the dedup guard."""
+keeps the first forward's capacity until a longer batch fails in the dedup guard. Construction refuses native expert
+LoRA beside a LoRA on a tied half."""
 
 from __future__ import annotations
 
@@ -22,14 +23,19 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
 from trl import SFTConfig
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, register_forward_generation_hook
+from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.cp_model import unpatched_cp_wrapper
 from tests.common.models import TINY_GEMMA4_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 
 _INPUT_IDS = [3, 4, 5, 6]
+# The attention adapters' rank and alpha, which the native expert adapters must share.
+_EXPERT_LORA_SCALE = {"r": EXPERT_LORA_RANK_MULTIPLE, "lora_alpha": 2 * EXPERT_LORA_RANK_MULTIPLE}
+_EXPERT_LORA = ExpertLoraSpec(r=_EXPERT_LORA_SCALE["r"], alpha=_EXPERT_LORA_SCALE["lora_alpha"])
 
 
 def _tokenizer() -> PreTrainedTokenizerFast:
@@ -40,10 +46,10 @@ def _tokenizer() -> PreTrainedTokenizerFast:
     return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="t0", pad_token="t1", eos_token="t2")
 
 
-def _ep_patched_model() -> Gemma4ForCausalLM:
+def _ep_patched_model(expert_lora: ExpertLoraSpec | None = None) -> Gemma4ForCausalLM:
     torch.manual_seed(0)
     model = Gemma4ForCausalLM(Gemma4TextConfig(**TINY_GEMMA4_MOE_CONFIG))
-    apply_ep_layers(model, single_process_ep_config(TINY_GEMMA4_MOE_CONFIG["num_experts"]))
+    apply_ep_layers(model, single_process_ep_config(TINY_GEMMA4_MOE_CONFIG["num_experts"], expert_lora=expert_lora))
     # A zero-patch is only a warning at ep_group_size 1, and nothing below would notice.
     assert [name for name, module in model.named_modules() if isinstance(module, EPMoELayerBase)]
     return model
@@ -93,7 +99,9 @@ _LAYOUTS = {
 }
 
 
-def _trainer(tmp_path, model: nn.Module, peft_config: LoraConfig | None = None, **args) -> DistributedSFTTrainer:
+def _trainer(
+    tmp_path, model: nn.Module, peft_config: LoraConfig | None = None, *, parallelism: dict | None = None, **args
+) -> DistributedSFTTrainer:
     args = SFTConfig(
         output_dir=str(tmp_path),
         use_cpu=True,
@@ -114,7 +122,7 @@ def _trainer(tmp_path, model: nn.Module, peft_config: LoraConfig | None = None, 
         args=args,
         train_dataset=Dataset.from_dict({"input_ids": [_INPUT_IDS] * 2, "labels": [_INPUT_IDS] * 2}),
         processing_class=_tokenizer(),
-        parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1),
+        parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1, **(parallelism or {})),
         peft_config=peft_config,
         moe_balancing="none",
     )
@@ -168,6 +176,29 @@ def test_a_recomputed_layer_opens_no_scope(tmp_path):
 
     assert len(runs) == 2, "premise: the backward recomputed the layer"
     assert capacity_scope.generation - before == 1
+
+
+@pytest.mark.parametrize("merge_expert_lora_on_save", [False, True], ids=["adapter-save", "merged-save"])
+def test_construction_refuses_a_head_lora_on_a_tied_pair_beside_expert_lora(tmp_path, merge_expert_lora_on_save):
+    """With merge_expert_lora_on_save the merged-save gate would refuse it too, naming no export path."""
+    model = _ep_patched_model(_EXPERT_LORA)
+    assert model.get_input_embeddings().weight is model.get_output_embeddings().weight, "premise: the pair is tied"
+    head_lora = LoraConfig(**_EXPERT_LORA_SCALE, target_modules=["q_proj", "lm_head"], task_type="CAUSAL_LM")
+    parallelism = {"expert_lora": _EXPERT_LORA, "merge_expert_lora_on_save": merge_expert_lora_on_save}
+
+    with pytest.raises(ValueError, match="no tool can export"):
+        _trainer(tmp_path, model, head_lora, parallelism=parallelism)
+
+
+def test_construction_takes_the_head_as_a_full_copy_under_the_merged_save(tmp_path):
+    full_copy = LoraConfig(
+        **_EXPERT_LORA_SCALE, target_modules=["q_proj"], modules_to_save=["lm_head"], task_type="CAUSAL_LM"
+    )
+    parallelism = {"expert_lora": _EXPERT_LORA, "merge_expert_lora_on_save": True}
+
+    trainer = _trainer(tmp_path, _ep_patched_model(_EXPERT_LORA), full_copy, parallelism=parallelism)
+
+    assert isinstance(trainer.model, PeftModel)
 
 
 if __name__ == "__main__":

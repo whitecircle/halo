@@ -58,6 +58,16 @@ On 8× H200 (the 1.3.0rc2 Hopper image), the LoRA, SMPO, DPO and offline GRPO re
 
 Every grad norm was finite. As a reload check, the LoRA run's folded save (6,243 tensors, 58.8 GiB) loads in stock transformers as `NemotronHForCausalLM` with no missing or unexpected keys and generates, at an NLL of 1.205 on 32 UltraChat test rows where the release reads 1.521. That shows the training reached the export. The fold itself has not been compared against the live adapter model on Lightning. The release answers most GSM8K prompts the same way four times, so 1,201 of the 1,400 groups tie and carry no advantage.
 
+On 8× B300 (the 1.3.0rc2 Blackwell image with transformers 5.24.1), the LoRA, SMPO and DPO recipes each ran 20 steps at `ep8` on the same rows, and all three resolve to FA4.
+
+| Recipe | Attention | Loss, first → last | tok/s per rank | Peak allocated | Reserved | In use |
+|---|---|---|---|---|---|---|
+| LoRA SFT, 16,384 tokens packed | FA4 | 1.323 → 0.956 | 10,100 | 35.3 GiB | 55.2 GiB | 52–62 GiB |
+| SMPO | FA4 | 3.788 → 1.737 | 2,234 | 47.3 GiB | 58.3 GiB | 54–63 GiB |
+| DPO, precomputed reference | FA4 | 0.693 → 0.585 | 3,004 | 49.8 GiB | 64.3 GiB | 60–89 GiB |
+
+Every grad norm was finite. The folded save of a 20-step LoRA run equals a fold of that run's saved adapter onto the release: the 5,888 expert tensors, the 23 router biases and the 262 untouched tensors bit for bit, and the 70 PEFT-folded projections within 4.9e-4.
+
 ## Methods
 
 - **SFT:** full fine-tuning or LoRA, on text (`text_only_model: true` on Super VL, the recipes) or images (the composite).

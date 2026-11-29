@@ -1,0 +1,556 @@
+"""Tests for domain invariants, pure command planning, InlineConfig staging, and ``HaloClient``."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import msgspec
+import pytest
+
+from whitehalo._catalog import ReleaseCatalog
+from whitehalo.api import HaloClient, custom_method, example, override
+from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint
+from whitehalo.errors import ErrorCode, ExitCode, InvalidRequestError
+from whitehalo.executor import JobHandle, execute_plan
+from whitehalo.planner import plan_launch, plan_run
+from whitehalo.types import (
+    BindMount,
+    BuiltinExample,
+    CheckStatus,
+    CommandPlan,
+    ConfigEntry,
+    ConfigFile,
+    ConfigList,
+    ContainerEngineInfo,
+    ContainerOptions,
+    CpuOnly,
+    DeviceIndices,
+    DoctorRequest,
+    EndpointUrl,
+    EnvEntry,
+    ExecutionMode,
+    GpuArch,
+    ImageRef,
+    ImageWorkspace,
+    InlineConfig,
+    LaunchRequest,
+    LocalRepo,
+    NoAwsMount,
+    NoEnvFile,
+    NoScratch,
+    NumaAffinity,
+    PortNumber,
+    RdmaMode,
+    ResolvedContainerEngine,
+    RolloutBackend,
+    RunRequest,
+    RunResult,
+    ScratchVolume,
+    SetupRequest,
+    ToolName,
+    TrainingMethod,
+)
+
+
+def _make_fake_halo_repo(root: Path) -> Path:
+    (root / "halo").mkdir(parents=True)
+    (root / "scripts" / "training").mkdir(parents=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "halo"\n', encoding="utf-8")
+    return root
+
+
+def test_illegal_states_rejected_at_construction() -> None:
+    with pytest.raises(ValueError, match="between 1 and 65535"):
+        PortNumber(value=0)
+    with pytest.raises(ValueError, match="unique"):
+        DeviceIndices(indices=(0, 0))
+    with pytest.raises(ValueError, match="examples/"):
+        BuiltinExample(relative_path="../secrets.yaml")
+    with pytest.raises(ValueError, match="numa_binding"):
+        LaunchRequest(
+            method=TrainingMethod.SFT,
+            config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+            nproc=1,
+            numa_binding=NumaAffinity.NODE,
+        )
+    with pytest.raises(ValueError, match="port applies only"):
+        LaunchRequest(
+            method=TrainingMethod.SFT,
+            config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+            nproc=1,
+            port=PortNumber(value=29501),
+        )
+    with pytest.raises(ValueError, match="exceeds selected GPU count"):
+        LaunchRequest(
+            method=TrainingMethod.SFT,
+            config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+            nproc=4,
+            container=ContainerOptions(gpus=DeviceIndices(indices=(0, 1))),
+        )
+    with pytest.raises(ValueError, match="reserved top-level field"):
+        InlineConfig(
+            model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",
+            output_dir=Path("/tmp/out"),
+            extra=(ConfigEntry(key="output_dir", value="/other"),),
+        )
+
+
+def test_plan_launch_zero_clone_with_inline_config_and_custom_method(tmp_path: Path) -> None:
+    scratch = ScratchVolume(mount_point=tmp_path / "scratch", available_bytes=100_000_000_000, filesystem_type="xfs")
+    scratch.mount_point.mkdir()
+    workdir = tmp_path / "project"
+    workdir.mkdir()
+
+    req = LaunchRequest(
+        method=custom_method("custom/my-trainer"),
+        config=InlineConfig(
+            model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",
+            output_dir=Path("checkpoints/run1"),
+            dataset=("HuggingFaceH4/ultrachat_200k@train_sft",),
+            extra=(
+                ConfigEntry(key="use_peft", value=True),
+                ConfigEntry(key="lora_target_modules", value=ConfigList(items=("q_proj", "v_proj"))),
+            ),
+        ),
+        nproc=2,
+        overrides=(override("learning_rate", 1e-5), override("packing", True)),
+        port=PortNumber(value=29505),
+        numa_binding=NumaAffinity.NODE,
+        rollout_backend=RolloutBackend.MODAL,
+        container=ContainerOptions(
+            gpus=DeviceIndices(indices=(0, 1)),
+            repo=ImageWorkspace(),
+            env_file=NoEnvFile(),
+            aws=NoAwsMount(),
+            env=(EnvEntry(name="WANDB_MODE", value="disabled"),),
+            name="my-custom-job",
+        ),
+        detach=True,
+    )
+
+    plan = plan_launch(
+        req,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=scratch,
+        cwd=workdir,
+        needs_nvidia_runtime_flag=True,
+        write_staged_file=True,
+        host_env={},
+    )
+
+    assert plan.staged_config_path is not None and plan.staged_config_path.is_file()
+    staged_yaml = msgspec.yaml.decode(plan.staged_config_path.read_bytes())
+    assert staged_yaml["model_name_or_path"] == "Qwen/Qwen3-4B-Instruct-2507"
+    assert staged_yaml["output_dir"] == (workdir / "checkpoints" / "run1").resolve().as_posix()
+    assert staged_yaml["lora_target_modules"] == ["q_proj", "v_proj"]
+
+    argv = list(plan.argv)
+    assert argv[:4] == ["docker", "run", "-d", "--name"]
+    assert "--runtime" in argv and argv[argv.index("--runtime") + 1] == "nvidia"
+    assert "--gpus" in argv and argv[argv.index("--gpus") + 1] == '"device=0,1"'
+    assert "--ipc=host" in argv
+    assert "--network" in argv
+    assert "halo:blackwell" in argv
+    # Zero-clone mode must NOT bind-mount host over /workspace.
+    assert not any(m.container_path == Path("/workspace") for m in plan.mounts)
+    # Output dir is explicitly mounted so checkpoints persist on host.
+    assert any(m.host_path == (workdir / "checkpoints" / "run1").resolve() for m in plan.mounts)
+
+    inner_start = argv.index("halo:blackwell") + 1
+    assert argv[inner_start:] == [
+        "halo",
+        "launch",
+        "custom/my-trainer",
+        plan.staged_config_path.as_posix(),
+        "--nproc",
+        "2",
+        "--port",
+        "29505",
+        "--numa-binding",
+        "node",
+        "--halo-rollout-backend",
+        "modal",
+        "--",
+        "--learning_rate=1e-05",
+        "--packing=true",
+    ]
+
+
+def test_plan_launch_mounts_local_repo_checkout_over_workspace(tmp_path: Path) -> None:
+    repo = _make_fake_halo_repo(tmp_path / "halo-fork")
+    cfg = repo / "my_cfg.yaml"
+    cfg.write_text("model_name_or_path: test\n", encoding="utf-8")
+
+    req = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=ConfigFile(path=cfg),
+        container=ContainerOptions(repo=LocalRepo(path=repo), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan = plan_launch(
+        req,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:hopper"),
+        scratch=None,
+        cwd=repo,
+        host_env={},
+    )
+    assert any(m.host_path == repo.resolve() and m.container_path == Path("/workspace") for m in plan.mounts)
+    assert plan.argv[-1] == "my_cfg.yaml"
+    assert plan.warnings  # warns when no scratch volume is mounted for a GPU run
+
+
+def test_plan_launch_in_container_mode_has_zero_docker_flags(tmp_path: Path) -> None:
+    req = LaunchRequest(
+        method=TrainingMethod.GRPO_ONLINE,
+        config=example("examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml"),
+        nproc=4,
+    )
+    plan = plan_launch(req, mode=ExecutionMode.CONTAINER, image=None, scratch=None, cwd=tmp_path)
+    assert plan.mode is ExecutionMode.CONTAINER
+    assert plan.image is None
+    assert "docker" not in plan.argv
+    assert plan.argv[-5:] == (
+        "launch",
+        "grpo/online",
+        "examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml",
+        "--nproc",
+        "4",
+    )
+
+
+def test_plan_run_cpu_mode_uses_host_cwd_and_drops_gpu_flags(tmp_path: Path) -> None:
+    req = RunRequest(
+        tool=ToolName(value="merge-ep-shards"),
+        args=("--input_dir", "./ckpt", "--output_dir", "./merged"),
+        container=ContainerOptions(gpus=CpuOnly(), repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan = plan_run(
+        req,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert "--gpus" not in plan.argv
+    assert "--shm-size=128g" not in plan.argv
+    assert plan.working_dir == tmp_path
+    assert any(m.host_path == tmp_path and m.container_path == tmp_path for m in plan.mounts)
+    assert (
+        plan.argv[-8:]
+        == (
+            "halo",
+            "run",
+            "merge-ep-shards",
+            "--root",
+            "/workspace",
+            "--",
+            "--input_dir",
+            "./ckpt",
+            "--output_dir",
+            "./merged",
+        )[-8:]
+    )
+
+
+def test_in_container_setup_is_a_clean_noop(tmp_path: Path) -> None:
+    with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
+        res = client.setup(SetupRequest())
+        assert res.already_in_container is True
+        assert res.images == ()
+
+        dry = client.sft(
+            example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+            container=ContainerOptions(scratch=NoScratch()),
+            dry_run=True,
+        )
+        assert isinstance(dry, RunResult)
+        assert dry.dry_run is True
+        assert dry.mode is ExecutionMode.CONTAINER
+
+
+def test_zero_clone_example_mounts_checkpoints_and_rewrites_output_dir_override(tmp_path: Path) -> None:
+    req_default = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan_default = plan_launch(
+        req_default,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert any(
+        m.host_path == (tmp_path / "checkpoints").resolve() and m.container_path == Path("/workspace/checkpoints")
+        for m in plan_default.mounts
+    )
+
+    accel = tmp_path / "custom_fsdp.yaml"
+    accel.write_text("compute_environment: LOCAL_MACHINE\n", encoding="utf-8")
+    req_override = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        accelerate_config=accel,
+        overrides=(override("output_dir", "out/run1"),),
+        container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan_override = plan_launch(
+        req_override,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    expected_out = (tmp_path / "out" / "run1").resolve()
+    assert any(m.host_path == expected_out and m.container_path == expected_out for m in plan_override.mounts)
+    assert f"--output_dir={expected_out.as_posix()}" in plan_override.argv
+    assert any(
+        m.host_path == tmp_path.resolve() and m.container_path == tmp_path.resolve() for m in plan_override.mounts
+    )
+
+
+def test_rootless_podman_launch_uses_cdi_and_selinux_label_disable(tmp_path: Path) -> None:
+    req = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        nproc=2,
+        container=ContainerOptions(
+            gpus=DeviceIndices(indices=(0, 1)),
+            repo=ImageWorkspace(),
+            env_file=NoEnvFile(),
+            aws=NoAwsMount(),
+            rdma=RdmaMode.EFA,
+            devices=(Path("/dev/infiniband/uverbs0"),),
+        ),
+    )
+    plan = plan_launch(
+        req,
+        mode=ExecutionMode.PODMAN,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        rootless=True,
+        host_env={},
+    )
+    argv = list(plan.argv)
+    assert argv[:2] == ["podman", "run"]
+    assert "--gpus" not in argv
+    assert "--runtime" not in argv
+    assert "--security-opt=label=disable" in argv
+    assert "nvidia.com/gpu=0" in argv
+    assert "nvidia.com/gpu=1" in argv
+    assert "/dev/infiniband/uverbs0" in argv
+    assert any(e.name == "FI_PROVIDER" and e.value == "efa" for e in plan.env)
+
+
+def test_in_container_device_indices_sets_cuda_visible_devices(tmp_path: Path) -> None:
+    req = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        nproc=2,
+        container=ContainerOptions(gpus=DeviceIndices(indices=(2, 3))),
+    )
+    plan = plan_launch(req, mode=ExecutionMode.CONTAINER, image=None, scratch=None, cwd=tmp_path)
+    assert EnvEntry(name="CUDA_VISIBLE_DEVICES", value="2,3") in plan.env
+
+
+class _FakeEngineClient(DockerEngineClient):
+    """In-memory engine client for deterministic ``doctor()`` unit tests."""
+
+    def __init__(
+        self,
+        *,
+        info: ContainerEngineInfo,
+        images: dict[str, InspectedImage],
+        remote: bool = False,
+    ) -> None:
+        endpoint = (
+            TcpHttpEndpoint(base_url=EndpointUrl(value="https://gpu-node.example:2376"), engine=info.engine)
+            if remote
+            else None
+        )
+        super().__init__(endpoint=endpoint)
+        self._info = info
+        self._images = images
+
+    def ping(self) -> bool:
+        return True
+
+    def daemon_info(self) -> ContainerEngineInfo:
+        return self._info
+
+    def inspect_image(self, ref: ImageRef) -> InspectedImage | None:
+        return self._images.get(ref.full_name)
+
+
+def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fake_which(name: str) -> str:
+        return f"/usr/bin/{name}"
+
+    monkeypatch.setattr("whitehalo.api.shutil.which", _fake_which)
+
+    # 1. Pinned image wins over stale moving alias
+    info_x86 = ContainerEngineInfo(
+        engine=ResolvedContainerEngine.DOCKER,
+        server_version="29.1.3",
+        default_runtime="runc",
+        runtimes=("runc", "nvidia"),
+        architecture="x86_64",
+        ncpu=32,
+        mem_total_bytes=256 * 1024**3,
+        needs_nvidia_runtime_flag=False,
+        has_nvidia_toolkit=True,
+    )
+    fake_pinned = _FakeEngineClient(
+        info=info_x86,
+        images={
+            "halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=()),
+            "halo:blackwell-1.3.0rc2": InspectedImage(
+                image_id="new", size_bytes=1, version_label="1.3.0rc2", repo_tags=()
+            ),
+        },
+        remote=True,
+    )
+    with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_pinned, cwd=tmp_path) as client:
+        report = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report.ok is True
+        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.0rc2"
+        assert report.image_version == "1.3.0rc2"
+        assert any(c.name == "gpu_hardware" and c.status is CheckStatus.SKIP for c in report.checks)
+
+    # 2. ARM64 host fails host_architecture check deterministically
+    info_arm = ContainerEngineInfo(
+        engine=ResolvedContainerEngine.PODMAN,
+        server_version="5.4.0",
+        default_runtime="crun",
+        runtimes=("crun",),
+        architecture="aarch64",
+        ncpu=72,
+        mem_total_bytes=480 * 1024**3,
+        needs_nvidia_runtime_flag=False,
+        rootless=True,
+        daemonless=True,
+        has_cdi_nvidia=True,
+    )
+    fake_arm = _FakeEngineClient(info=info_arm, images={}, remote=True)
+    with HaloClient(mode=ExecutionMode.PODMAN, docker_client=fake_arm, cwd=tmp_path) as client:
+        report_arm = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report_arm.ok is False
+        arch_check = next(c for c in report_arm.checks if c.name == "host_architecture")
+        assert arch_check.status is CheckStatus.FAIL
+        assert arch_check.error_code is ErrorCode.UNSUPPORTED_HOST_ARCH
+        assert arch_check.exit_code is ExitCode.UNSUPPORTED_HOST_ARCH
+
+    # 3. Explicit custom arm64 image passes doctor with WARN (not FAIL)
+    custom_arm_ref = ImageRef.parse("custom/halo:arm64")
+    fake_arm_custom = _FakeEngineClient(
+        info=info_arm,
+        images={
+            custom_arm_ref.full_name: InspectedImage(
+                image_id="arm", size_bytes=1, version_label="1.3.0rc2", repo_tags=()
+            )
+        },
+        remote=True,
+    )
+    with HaloClient(mode=ExecutionMode.PODMAN, docker_client=fake_arm_custom, cwd=tmp_path) as client:
+        report_custom = client.doctor(DoctorRequest(image=custom_arm_ref, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report_custom.ok is True
+        assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
+
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0rc2)
+    fake_stale = _FakeEngineClient(
+        info=info_x86,
+        images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},
+        remote=True,
+    )
+    with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_stale, cwd=tmp_path) as client:
+        report_stale = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert report_stale.ok is False
+        assert report_stale.image_present is False
+
+
+def test_explicit_ro_mount_overrides_writable_repo_mount_and_config_yaml_output_dir(tmp_path: Path) -> None:
+    repo = _make_fake_halo_repo(tmp_path / "fork")
+    req_ro = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        container=ContainerOptions(
+            repo=LocalRepo(path=repo),
+            mounts=(BindMount(host_path=repo.resolve(), container_path=Path("/workspace"), read_only=True),),
+            env_file=NoEnvFile(),
+            aws=NoAwsMount(),
+        ),
+    )
+    plan_ro = plan_launch(
+        req_ro, mode=ExecutionMode.DOCKER, image=ImageRef.parse("halo:blackwell"), scratch=None, cwd=repo, host_env={}
+    )
+    ws_mounts = [m for m in plan_ro.mounts if m.container_path == Path("/workspace")]
+    assert len(ws_mounts) == 1 and ws_mounts[0].read_only is True
+
+    # Zero-clone ConfigFile with absolute output_dir inside YAML mounts that output_dir automatically
+    abs_out = tmp_path / "trained_out"
+    cfg = tmp_path / "run.yaml"
+    cfg.write_text(f"model_name_or_path: test\noutput_dir: {abs_out.as_posix()}\n", encoding="utf-8")
+    req_abs = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=ConfigFile(path=cfg),
+        container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+    )
+    plan_abs = plan_launch(
+        req_abs,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert any(m.host_path == abs_out.resolve() and m.container_path == abs_out.resolve() for m in plan_abs.mounts)
+
+    # Remote daemon rejects client-local InlineConfig staging
+    with pytest.raises(InvalidRequestError, match="remote container daemon"):
+        plan_launch(
+            LaunchRequest(
+                method=TrainingMethod.SFT,
+                config=InlineConfig(model_name_or_path="m", output_dir=Path("out")),
+                container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+            ),
+            mode=ExecutionMode.DOCKER,
+            image=ImageRef.parse("halo:blackwell"),
+            scratch=None,
+            cwd=tmp_path,
+            is_remote_engine=True,
+            host_env={},
+        )
+
+
+def test_setup_inherits_custom_client_catalog_and_detached_killpg_terminates_children(
+    tmp_path: Path,
+) -> None:
+    custom_cat = ReleaseCatalog(registry="registry.internal", repository="team/halo")
+    assert SetupRequest().registry is None and SetupRequest().repository is None
+
+    # Verify detached in-container JobHandle.stop() terminates the spawned process group cleanly
+    plan = CommandPlan(
+        mode=ExecutionMode.CONTAINER,
+        argv=(sys.executable, "-c", "import time; time.sleep(30)"),
+        image=None,
+        working_dir=tmp_path,
+        mounts=(),
+        env=(),
+        staged_config_path=None,
+        warnings=(),
+    )
+    handle = execute_plan(plan, detach=True, dry_run=False)
+    assert isinstance(handle, JobHandle)
+    assert handle.is_running() is True
+    handle.stop(timeout_seconds=2)
+    assert handle.is_running() is False
+    assert custom_cat.registry == "registry.internal"

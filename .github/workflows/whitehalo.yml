@@ -1,0 +1,63 @@
+name: whitehalo
+
+# Hosted CI for the lightweight `whitehalo` PyPI package (Python 3.12+, zero torch/CUDA deps, 60-day quarantine).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/whitehalo/**"
+      - ".github/workflows/whitehalo.yml"
+      - ".github/workflows/publish-whitehalo.yml"
+      - "LICENSE"
+      - "APACHE-2.0.txt"
+  pull_request:
+    paths:
+      - "packages/whitehalo/**"
+      - ".github/workflows/whitehalo.yml"
+      - ".github/workflows/publish-whitehalo.yml"
+      - "LICENSE"
+      - "APACHE-2.0.txt"
+
+concurrency:
+  group: whitehalo-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Sync locked environment (60-day quarantine)
+        working-directory: packages/whitehalo
+        run: uv sync --locked --python "${{ matrix.python-version }}"
+      - name: Lint and format check
+        working-directory: packages/whitehalo
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+      - name: Strict pyright check
+        working-directory: packages/whitehalo
+        run: uv run pyright
+      - name: Unit and AF_UNIX transport tests
+        working-directory: packages/whitehalo
+        run: uv run pytest
+      - name: Build wheel & smoke-test in clean venv
+        working-directory: packages/whitehalo
+        run: |
+          uv build --no-sources --out-dir dist-ci
+          uv venv --python "${{ matrix.python-version }}" /tmp/whitehalo-smoke
+          uv pip install --python /tmp/whitehalo-smoke/bin/python dist-ci/whitehalo-*.whl
+          /tmp/whitehalo-smoke/bin/whitehalo version --format json
+          /tmp/whitehalo-smoke/bin/whitehalo schema all >/dev/null
+          /tmp/whitehalo-smoke/bin/python -c "import whitehalo; print(whitehalo.__version__)"

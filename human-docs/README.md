@@ -17,6 +17,9 @@ mechanism.
 
 - [Installation](installation.md): pull or build the image, start a container,
   set up `.env` and the caches.
+- [The `whitehalo` launcher & SDK](whitehalo.md): `pip install whitehalo` for
+  zero-torch host launches (Docker & rootless Podman), preflight checks, image
+  setup, and Python/agent control.
 - [Quickstart](quickstart.md): launch an example config and watch it train.
 - [Choosing a method](choosing-a-method.md): match the data you have to a
   trainer.

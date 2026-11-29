@@ -1,0 +1,76 @@
+# Push a release tag like v1.3.0 to build `whitehalo` and publish it to PyPI.
+#
+# Publishing to PyPI stays off until enabled:
+#   1. Register this repository as a trusted publisher for `whitehalo` on pypi.org
+#      (workflow: publish-whitehalo.yml, environment: pypi).
+#   2. Set the repository variable PUBLISH_TO_PYPI to "true".
+name: Publish whitehalo
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      verify_only:
+        description: "Build and validate distributions without uploading to PyPI"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - working-directory: packages/whitehalo
+        run: |
+          uv sync --locked
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run pyright
+          uv run pytest
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches package version
+        if: github.event_name == 'push'
+        working-directory: packages/whitehalo
+        run: |
+          version="$(uv version --short)"
+          test "v$version" = "${GITHUB_REF_NAME}" || { echo "Tag ${GITHUB_REF_NAME} != version v$version"; exit 1; }
+      - name: Build wheel and sdist (no sources)
+        working-directory: packages/whitehalo
+        run: uv build --no-sources --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: whitehalo-dist
+          path: packages/whitehalo/dist/
+
+  pypi:
+    needs: build
+    if: >-
+      vars.PUBLISH_TO_PYPI == 'true' &&
+      (github.event_name == 'push' || inputs.verify_only == false)
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: whitehalo-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
