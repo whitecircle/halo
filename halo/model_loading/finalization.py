@@ -9,6 +9,7 @@ from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
+from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
@@ -58,14 +59,39 @@ def _warn_on_idle_mtp_tail(model: nn.Module) -> None:
         )
 
 
+# The quantization Inkling-2-Mini's release declares, whose experts transformers dequantizes on load.
+_DEQUANTIZED_RELEASE_METHOD = "modelopt"
+
+
+def _quant_method(quantization_config) -> str | None:
+    if isinstance(quantization_config, dict):
+        return quantization_config.get("quant_method")
+    return getattr(quantization_config, "quant_method", None)
+
+
+def drop_dequantized_quantization_config(model: nn.Module) -> None:
+    """transformers dequantizes Inkling-2-Mini's NVFP4/MXFP8 experts to bf16 inside ``from_pretrained`` and keeps the
+    release's ``quantization_config`` (``modelopt``) on the config, which every save writes out again: a bf16
+    checkpoint that claims to be quantized, which the lazy loaders then read whole on every rank. Dropped where the
+    load recorded that dequantize and the config still makes the release's claim, as the native MXFP4 path drops it.
+    A quantization the load applied itself (bitsandbytes over a bf16 save, which records the same dequantize) is kept."""
+    conversions = getattr(model, "_weight_conversions", None) or ()
+    config = getattr(model, "config", None)
+    claim = getattr(config, "quantization_config", None)
+    if _quant_method(claim) == _DEQUANTIZED_RELEASE_METHOD and any(map(dequantizes_loop_experts, conversions)):
+        del config.quantization_config
+
+
 def finalize_loaded_model(
     model: nn.Module, weights_dir: str | None = None, checkpoint_name: Callable[[str], str] | None = None
 ) -> None:
     """Post-load repair every load path must run. transformers 5 re-materializes non-persistent buffers as
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options, attaches external tables and warms
-    the kernels the model's family registered and the q/k norm of its gated-delta-rule layers (rank-local, unfenced)."""
+    the kernels the model's family registered and the q/k norm of its gated-delta-rule layers (rank-local, unfenced).
+    A config claiming experts the load dequantized loses its ``quantization_config``."""
     apply_buffer_repairs(model)
+    drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)
     apply_fla_launch_options()

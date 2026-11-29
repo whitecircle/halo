@@ -53,6 +53,7 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
+    looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -99,6 +100,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
+    if ctx.looped_layers:
+        reasons.append(
+            "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
+            "per pass, where the plan prices one per layer"
+        )
     return reasons
 
 
