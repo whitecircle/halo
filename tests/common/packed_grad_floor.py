@@ -14,12 +14,12 @@ from tests.common.numerics import cos_sim, relative_l2
 GRAD_FLOOR_FACTOR = 2.0
 GRAD_COSINE_MIN = 0.999
 # The unscaled control's error must exceed max(floor, packed error) by this factor. The rescale this suite exercises
-# (rows_per_bin * slots / round_rows, 1.5) moves the gradient by about 1 - 1/1.5 = 0.33, 7.5x the ~0.045 bf16 floor
+# (a slot's rows * slots / round_rows, 2) moves the gradient by about 1 - 1/2 = 0.5, 11x the ~0.045 bf16 floor
 # measured against the fp32 reference; a bf16-noise error cannot reach 5x its own measured level.
 CONTROL_MARGIN = 5
 # Two bf16 windows over identical rows and plan must agree to this relative L2, or to REPEAT_MARGIN times the gap
 # between two runs of the same packed window where the backward is not deterministic (FlashAttention's varlen dq
-# accumulates with atomics): a rescale the loss should not carry moves the gradient by about 0.33.
+# accumulates with atomics): a rescale the loss should not carry moves the gradient by about 0.5.
 IDENTICAL_WINDOW_TOLERANCE = 1e-3
 REPEAT_MARGIN = 3
 
