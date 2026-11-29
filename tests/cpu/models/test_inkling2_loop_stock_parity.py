@@ -71,7 +71,8 @@ def test_the_patched_model_matches_stock_transformers(stock):
     assert grads.keys() == expected["grads"].keys()
     assert any("_message_gate." in name for name in grads), "premise: the later passes take a gradient"
     gaps = {name: _gap(grad, expected["grads"][name]) for name, grad in grads.items()}
-    assert not {name: gap for name, gap in gaps.items() if gap >= TOLERANCE}
+    # Written as not-below, so a NaN gap fails too.
+    assert not {name: gap for name, gap in gaps.items() if not gap < TOLERANCE}
 
 
 if __name__ == "__main__":

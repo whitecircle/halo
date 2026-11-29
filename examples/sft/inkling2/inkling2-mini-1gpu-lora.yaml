@@ -1,4 +1,5 @@
-# Inkling-2-Mini (24 layers, layers 6-17 looped three times) — LoRA SFT on ONE 96 GB card (RTX 6000 Pro), EP1.
+# Inkling-2-Mini (24 layers, layers 6-17 looped three times) — LoRA SFT on one GPU, EP1, sized for a 96 GB card
+# (RTX 6000 Pro) and measured on an H200 capped at that card's budget.
 # The release loads through from_pretrained, which dequantizes its NVFP4/MXFP8 experts to bf16 (a 52.8 GB model), and
 # LoRA r16 trains the text tower's attention (7,716,864 parameters) with every expert frozen.
 # Measured on one H200 with the CUDA caching allocator capped at 94 GiB (the 96 GB card's budget), this config's model,

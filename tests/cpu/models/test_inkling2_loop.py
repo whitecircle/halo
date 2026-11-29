@@ -16,7 +16,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.core_model_loading import Inkling2LoopMergeMessageQueries
 
 from halo.callbacks.balancing import BalancingBiasCallback
-from halo.callbacks.model_flops import estimate_rank_flops
+from halo.callbacks.model_flops import _linear_flops_per_token, estimate_rank_flops
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
@@ -177,6 +177,11 @@ def _calls_by_name(name: str) -> int:
 _LORA_TARGETS = r".*(self_attn\.(q_proj|o_proj)\.linear|_message_gate\.(forget_gate_proj|message_gate_proj))"
 
 
+def _is_expert_by_name(name: str) -> bool:
+    """A routed expert's weight, read off its name alone: the sparsity factor scales these."""
+    return ".mlp.experts." in name and "shared" not in name
+
+
 @pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
 def test_the_flops_count_a_parameter_once_per_call(lora):
     """The 6N term over the trainable parameters and the 4N term over the frozen ones, each as many times as it runs:
@@ -197,6 +202,61 @@ def test_the_flops_count_a_parameter_once_per_call(lora):
     assert flops.model_flops_per_token - flops.attention_flops_per_token == pytest.approx(expected, rel=1e-12)
     # The parameter counts stay counts: each parameter once.
     assert flops.local_params == sum(param.numel() for param in named.values())
+
+
+def test_the_active_flops_thin_every_call_of_an_expert_weight():
+    """Each call of a routed expert's weight runs only ``top_k`` of the experts, the looped layers' later passes as
+    much as their first."""
+    model = _tiny()
+    parallelism = make_parallelism_config(world_size=1, gpus_per_node=1)
+    flops = estimate_rank_flops(model, seq_len=SEQ, parallelism_config=parallelism, full_model_params=None)
+    duty = TOP_K / TINY_INKLING2_LOOP_TEXT["n_routed_experts"]
+    named = dict(model.named_parameters())
+    assert any(_is_expert_by_name(name) and _calls_by_name(name) > 1 for name in named), "premise: a looped expert"
+    expected = sum(
+        6.0 * param.numel() * _calls_by_name(name) * (duty if _is_expert_by_name(name) else 1.0)
+        for name, param in named.items()
+    )
+    assert flops.active_model_flops_per_token - flops.attention_flops_per_token == pytest.approx(expected, rel=1e-12)
+
+
+# Stands in for the weights of one EP layer's frozen quantized banks (Mini at EP >= 2), which no parameter holds.
+_BANK_WEIGHTS = 1_000_003
+
+
+def test_a_frozen_bank_counts_once_per_call(monkeypatch):
+    """A frozen bank's weights are buffers, so no parameter count carries their repeats: the 4N term takes each
+    layer's bank once per call of that layer."""
+    model = _tiny()
+    apply_ep_layers(model, single_process_ep_config())
+    monkeypatch.setattr(EPInkling2LoopMoELayer, "frozen_bank_weight_count", lambda self: _BANK_WEIGHTS)
+    parallelism = make_parallelism_config(world_size=1, gpus_per_node=1)
+    flops = estimate_rank_flops(model, seq_len=SEQ, parallelism_config=parallelism, full_model_params=None)
+    layers = [name for name, module in model.named_modules() if isinstance(module, EPInkling2LoopMoELayer)]
+    assert any(_calls_by_name(f"{name}.") > 1 for name in layers), "premise: a looped layer holds a bank"
+    expected = sum(6.0 * param.numel() * _calls_by_name(name) for name, param in model.named_parameters())
+    expected += sum(4.0 * _BANK_WEIGHTS * _calls_by_name(f"{name}.") for name in layers)
+    assert flops.model_flops_per_token - flops.attention_flops_per_token == pytest.approx(expected, rel=1e-12)
+
+
+def test_a_model_without_parameters_counts_each_call_of_a_layer():
+    """The 12·d²·L stand-in a meta model takes counts L as the layer calls, a looped layer once per pass."""
+    shell = torch.nn.Module()
+    shell.config = _tiny().config
+    hidden = TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    assert _linear_flops_per_token(shell, 0.0, 0.0) == 6.0 * 12 * hidden * hidden * sum(EXPECTED_PASSES)
+
+
+def test_an_adapter_on_a_message_gate_projection_takes_a_gradient():
+    """The gate projections run through the module's own call, which a PEFT adapter wraps: an adapter on them trains,
+    where a forward reading the projection's weight directly would skip it."""
+    targets = r".*_message_gate\.(forget_gate_proj|message_gate_proj)"
+    model = get_peft_model(_tiny(), LoraConfig(r=4, lora_alpha=8, target_modules=targets))
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    adapters = {name: param.grad for name, param in model.named_parameters() if "lora_B" in name}
+    assert adapters, "premise: adapters on the gate projections"
+    untrained = sorted(name for name, grad in adapters.items() if grad is None or not grad.abs().sum() > 0)
+    assert not untrained, untrained
 
 
 def test_the_balancer_records_each_layers_passes():

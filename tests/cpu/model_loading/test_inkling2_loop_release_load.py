@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's release loads through ``from_pretrained``, which dequantizes its NVFP4/MXFP8 experts to bf16 and
 keeps the release's ``quantization_config``. The fp32-master reread must read those experts as transformers decodes
-them, at fp32 rather than rounded, and a save of the bf16 model must not claim to be quantized."""
+them, at fp32 rather than rounded, and read a bf16 save's plain experts as they are. A save of the bf16 model, the
+in-memory merge's included, must not claim to be quantized, and a quantization the load applied itself stays."""
 
 from __future__ import annotations
 
@@ -12,11 +13,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors import safe_open
+from transformers import BitsAndBytesConfig
 from transformers.core_model_loading import Inkling2LoopDequantizeExperts, Interleave
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
+from halo.checkpoint.tools.offline_export import load_task_model
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.model_loading.parallel.fp32_masters import fp32_master_param_keys, restore_fp32_master_parameters
 from halo.model_loading.parallel.lazy_plan import LAZY_QUANTIZED, lazy_load_blocker
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, write_tiny_inkling2_release
@@ -34,6 +38,16 @@ def release(tmp_path_factory) -> str:
     root = tmp_path_factory.mktemp("inkling2_loop_release")
     write_tiny_inkling2_release(str(root / "release"), str(root / "reference"), loop=True)
     return str(root / "release")
+
+
+@pytest.fixture(scope="module")
+def bf16_save(release, tmp_path_factory) -> str:
+    """The release loaded and saved again: its experts one plain bf16 weight each, as a trained run saves them."""
+    path = tmp_path_factory.mktemp("inkling2_loop_bf16") / "save"
+    model = _load(release)
+    finalize_loaded_model(model)
+    model.save_pretrained(path)
+    return str(path)
 
 
 def _load(release: str) -> Inkling2LoopForConditionalGeneration:
@@ -74,17 +88,18 @@ def test_the_release_loads_its_experts_dequantized_and_still_claims_quantization
     assert model.get_parameter(_LIVE_KEY.format(layer=0, proj="gate_up_proj")).dtype == torch.bfloat16
 
 
-@pytest.mark.parametrize(
-    "masters",
-    [
-        pytest.param({"keep_non_ep": True}, id="fp32_non_ep_params_at_ep1"),
-        pytest.param({"keep_non_ep": False, "ep_config": _ep_config(fp32_router=True)}, id="fp32_router"),
-        pytest.param({"keep_non_ep": True, "ep_config": _ep_config(fp32_router=True)}, id="fp32_non_ep_and_router"),
-    ],
-)
+MASTERS = [
+    pytest.param({"keep_non_ep": True}, id="fp32_non_ep_params_at_ep1"),
+    pytest.param({"keep_non_ep": False, "ep_config": _ep_config(fp32_router=True)}, id="fp32_router"),
+    pytest.param({"keep_non_ep": True, "ep_config": _ep_config(fp32_router=True)}, id="fp32_non_ep_and_router"),
+]
+
+
+@pytest.mark.parametrize("masters", MASTERS)
 def test_fp32_masters_reread_minis_release(release, masters):
     """Every configured master is restored from the release (``strict``), and the experts among them hold transformers'
-    fp32 decode, which ``from_pretrained`` rounded to bf16."""
+    decode at fp32, the true values. ``from_pretrained``'s bf16 load rounds that decode through bf16, so the two agree
+    only where its intermediates hold in bf16; the other masters are the load's values at fp32."""
     model = _load(release)
     loaded = {key: value.detach().clone() for key, value in model.state_dict().items()}
     selected = fp32_master_param_keys(model, masters.get("ep_config"), keep_non_ep=masters["keep_non_ep"])
@@ -95,14 +110,39 @@ def test_fp32_masters_reread_minis_release(release, masters):
     )
 
     state = model.state_dict()
+    expected = _upstream_fp32_experts(release)
     for key in selected:
         assert state[key].dtype == torch.float32, key
-        assert torch.equal(state[key].to(torch.bfloat16), loaded[key].to(torch.bfloat16)), key
-    expected = _upstream_fp32_experts(release)
+        if key not in expected:
+            assert torch.equal(state[key].to(torch.bfloat16), loaded[key].to(torch.bfloat16)), key
     expert_masters = sorted(set(expected) & selected)
     assert bool(expert_masters) == ("ep_config" not in masters)
     for key in expert_masters:
         assert torch.equal(state[key], expected[key]), key
+
+
+@pytest.mark.parametrize("masters", MASTERS)
+def test_fp32_masters_reread_a_bf16_save_of_mini(bf16_save, masters):
+    """A checkpoint holding each expert as one plain weight: the load still records transformers' dequantize, which
+    passed the weight through, and the reread reads the weight as stored, so every master is the loaded value."""
+    with safe_open(os.path.join(bf16_save, "model.safetensors"), framework="pt") as handle:
+        stored = list(handle.keys())
+    assert any(key.endswith("experts.w13_weight") for key in stored), "premise: the save keeps the release's names"
+    assert not any(key.endswith("_scale") for key in stored), "premise: the save holds no packed experts"
+    model = Inkling2LoopForConditionalGeneration.from_pretrained(bf16_save, dtype=torch.bfloat16)
+    assert any(map(dequantizes_loop_experts, model._weight_conversions)), "premise: the load records the dequantize"
+    loaded = {key: value.detach().clone() for key, value in model.state_dict().items()}
+    selected = fp32_master_param_keys(model, masters.get("ep_config"), keep_non_ep=masters["keep_non_ep"])
+    assert selected
+
+    restore_fp32_master_parameters(
+        model, bf16_save, masters.get("ep_config"), keep_non_ep=masters["keep_non_ep"], strict=True
+    )
+
+    state = model.state_dict()
+    for key in selected:
+        assert state[key].dtype == torch.float32, key
+        assert torch.equal(state[key], loaded[key].float()), key
 
 
 def test_a_bf16_save_of_the_release_no_longer_claims_quantization(release, tmp_path):
@@ -128,6 +168,21 @@ def test_a_quantization_config_the_load_did_not_dequantize_stays(release):
     ]
     finalize_loaded_model(model)
     assert model.config.quantization_config["quant_method"] == "modelopt"
+
+
+def test_a_quantization_the_load_applied_itself_stays(release):
+    """A bitsandbytes load of a bf16 Mini save records the same dequantize, and its config is its own, not the
+    release's claim."""
+    model = _load(release)
+    model.config.quantization_config = BitsAndBytesConfig(load_in_4bit=True)
+    finalize_loaded_model(model)
+    assert model.config.quantization_config.quant_method == "bitsandbytes"
+
+
+def test_the_merge_and_export_base_load_drops_the_release_claim(release):
+    """The tools' loads (``merge_peft_adapters.py`` in memory, the offline export) skip ``finalize_loaded_model``."""
+    model = load_task_model(release, "causal_lm", excuse_task_head=True, dtype=torch.bfloat16)
+    assert getattr(model.config, "quantization_config", None) is None
 
 
 if __name__ == "__main__":

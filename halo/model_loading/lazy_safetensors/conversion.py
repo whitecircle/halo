@@ -341,7 +341,9 @@ def _group_targets(group: ConversionGroup, config) -> dict[str, ConvertTargets]:
 
 def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
     """An Inkling-2-Mini expert entry: :class:`DequantizeLoopExperts` over the sources the layer stores (weight and
-    scales, plus amax and denominator on an NVFP4 layer), then the entry's ``Interleave`` as its single-source form."""
+    scales, plus amax and denominator on an NVFP4 layer), then the entry's ``Interleave`` as its single-source form. A
+    checkpoint holding the weight alone stores it plain (a bf16 save of a trained run, ``convert_to_bf16.py``'s
+    output), which transformers' dequantize passes through, so only the ``Interleave`` applies."""
     ops = [op for op in group.converter.operations if not isinstance(op, Inkling2LoopDequantizeExperts)]
     if [_op_kind(op) for op in ops] not in (["interleave"], []):
         raise ValueError(
@@ -350,14 +352,17 @@ def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
         )
     weight, scale, amax, denominator = group.converter.source_patterns
     by_source = {pattern: key for key, pattern in group.parts}
+    deinterleave = tuple(Deinterleave(op.dim) for op in ops)
+    if set(by_source) == {weight}:
+        return {by_source[weight]: ((group.targets[0], deinterleave),)}
     if weight not in by_source or scale not in by_source or (amax in by_source) != (denominator in by_source):
         raise ValueError(
             f"Inkling-2-Mini expert entry producing {group.targets[0]!r}: the checkpoint carries "
-            f"{sorted(by_source)}, which is neither an MXFP8 weight and scales nor an NVFP4 weight, scales, amax and "
-            "denominator."
+            f"{sorted(by_source)}, which is neither a plain weight, an MXFP8 weight and scales nor an NVFP4 weight, "
+            "scales, amax and denominator."
         )
     siblings = tuple(by_source[pattern] for pattern in (scale, amax, denominator) if pattern in by_source)
-    pipeline = (DequantizeLoopExperts(siblings), *(Deinterleave(op.dim) for op in ops))
+    pipeline = (DequantizeLoopExperts(siblings), *deinterleave)
     return {by_source[weight]: ((group.targets[0], pipeline),)}
 
 
