@@ -86,7 +86,7 @@ EP/long-context throughput tables live in [Throughput Benchmarks](throughput-ben
 
 `load_distributed_model` applies these automatically.
 
-**Nemotron-H** takes FA4 on both towers, or FA2 where no FA4 build imports. The text tower calls 32 query heads over 2 KV heads at head_dim 128, causal, through the varlen kernel across packed documents and padded rows. The Radio vision tower calls 16 heads at head_dim 80, non-causal, through the varlen kernel across the images of a batch. The warm-up compiles both towers' calls, as it does any non-causal tower on FA4. At 8,192 text tokens a call costs 2.2 ms on FA4 and 6.3 ms on FA2, and at 13,322 vision tokens a block under checkpointing 7.3 ms and 18.8 ms. `kernels/test_nemotron_attention_kernels.py` holds both calls against eager through the real modules.
+**Nemotron-H** takes FA4 on both towers on Blackwell, FA3 on Hopper, where the text-only Lightning has run, and FA2 where neither imports. The text tower calls 32 query heads over 2 KV heads at head_dim 128, causal, through the varlen kernel across packed documents and padded rows. The Radio vision tower calls 16 heads at head_dim 80, non-causal, through the varlen kernel across the images of a batch. The warm-up compiles both towers' calls, as it does any non-causal tower on FA4. At 8,192 text tokens a call costs 2.2 ms on FA4 and 6.3 ms on FA2, and at 13,322 vision tokens a block under checkpointing 7.3 ms and 18.8 ms. `kernels/test_nemotron_attention_kernels.py` holds both calls against eager through the real modules.
 
 **GptOss** (attention sinks):
 
