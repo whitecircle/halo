@@ -157,7 +157,8 @@ episode's `reasoning_effort`, which the hub template has no variable for
 `enable_thinking` switch: `false` closes the reasoning block in the generation prompt
 ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). An assistant turn that carries no
 reasoning renders an empty think block, the hub's `preserve_thinking: true` form, unless `preserve_thinking` is
-`false`: then a turn before the last user query renders none, as the hub's default form does. With reasoning on and
-none carried, a history of empty blocks before the last user turn leads the model to end its turn inside its
-reasoning, which it rarely does without them. The thinking notes recipe, whose every prompt ends with the notes as a
-user turn, sets `rollout_chat_template_kwargs: {preserve_thinking: false}`.
+`false`: then it renders none. With reasoning on and none carried, a history of empty blocks leads the model to end
+its turn inside its reasoning, which it rarely does without them, so the recipes that sample reasoning and carry
+none (the thinking notes recipe and the SGLang recipes, where `carry_reasoning` is vLLM-only) set
+`rollout_chat_template_kwargs: {preserve_thinking: false}`; the stock Qwen3.5 template renders an empty block on
+every turn after the last user query.

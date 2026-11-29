@@ -92,24 +92,19 @@ A submission after an accept takes the post-accept reply whatever its label.
 
 ## Notes
 
-`notes: {}` adds a `notes` tool and turns the episode into a notes harness, the one place a policy's working is kept
-across turns: each turn's message is a status line, and the notes hold the analysis and what later turns need. `max_chars` caps the
-notes' size ([default](README.md#configuration)).
-`NotesConfig`, the tool and the view live in `halo/environments/tools/notes.py`.
+`notes: true` adds a `notes` tool and turns the episode into a notes harness, the one place a policy's working is kept
+across turns: each turn's message is a status line, and the notes hold the analysis and what later turns need. The tool
+lives in `halo/environments/tools/notes.py`.
 
-- The notes are named sections, written in the format they are shown in: one call's `text` holds any number of
-  sections, each a line `## <name>` and its text (text before the first header is section `main`). `mode: replace`
-  (the default) sets each given section and deletes one given empty; `append` extends each. A header
-  `## <name> (append)` or `## <name> (replace)` gives its section that mode whatever the call's, stored as `<name>`.
-  Sections left out stay. An append of the lines its section already ends with changes nothing.
-  The reply names the sections the notes hold (`Notes saved; sections: idea, tests.`); a call past `max_chars`, or
-  with no section, is [refused](#refused-calls) and changes nothing. The cap is enforced but never stated: no tool
-  description, prompt, reply, refusal or notes block gives a size.
-- Every turn's prompt ends with the whole notes as a user turn of their own (`<notes>…</notes>`), after the tool
-  replies, never inside a tool's output; notes calls stay in the history as written. The replay pairs each call with
-  its reply by position, replays only a call whose reply opens `Notes saved`, and reads it through the parsing and
-  binding it ran under; a `max_observation_chars` that would cut that prefix (1 to 10) is refused at construction.
-  A prompt carrying earlier turns starts the episode's notes, and its size cap, from the saved calls it holds.
+- The notes are named sections: one call's `text` holds any number of sections, each a line `## <name>` and its text
+  (text before the first header is section `main`). `mode: replace` (the default) sets each given section and deletes
+  one given empty; `append` extends each. A header `## <name> (append)` or `## <name> (replace)` gives its section that
+  mode whatever the call's. Sections left out stay. An append of the lines its section already ends with changes
+  nothing. The reply names the sections the notes hold (`Notes saved; sections: idea, tests.`); a call with no section
+  is [refused](#refused-calls) and changes nothing.
+- The notes calls stay in the conversation as written and are the model's one copy of its notes: no turn shows them
+  otherwise, and each prompt is the conversation itself. A family whose turn ends at its first tool call (gpt-oss, at
+  `<|call|>`) writes its notes in a turn of their own.
 - The system prompt's brief-summary rule narrows to a status line: the message says what the turn does and what the
   last result showed, and the analysis goes in the notes, the one place working is kept for later turns. It asks
   for `problem`, `idea`, `tests` and `next` sections, the analysis a strong contestant would give before the first
@@ -125,9 +120,6 @@ notes' size ([default](README.md#configuration)).
   `verdict_probe` reads intent from the messages and notes too and leaves a run the policy misread and recorded as matching to `false_record`. Two
   checks audit the notes, `false_record` (logged) and `unexplained_program` (0.2). The no-thinking recipes give the judge `notes-no-thinking.txt`
   as its [context](reward.md#audit-judge), the thinking one `notes-thinking.txt`.
-- The prompt is a function of the history alone (`observation_view`). Its notes turn moves to the end of every prompt,
-  so no prompt extends the one before it and training needs `train_on_sampled_tokens: true`
-  ([Single-row fallback](../../../objective.md#single-row-fallback)).
 
 ## Recovery nudges
 

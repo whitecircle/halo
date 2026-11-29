@@ -306,7 +306,7 @@ FAILING = {"answer": {"tests": [{"input": "", "output": "Y"}]}}
 
 
 def _notes_env(sandbox: SandboxExecutor, **kwargs) -> CodeContestsEnvironment:
-    return _env(sandbox, notes={}, turn_overflow_penalty=0.35, **kwargs)
+    return _env(sandbox, notes=True, turn_overflow_penalty=0.35, **kwargs)
 
 
 def _submit_turn(env: CodeContestsEnvironment, ids: list[int], *programs: str):

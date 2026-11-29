@@ -200,7 +200,7 @@ _SPENT_BUDGET_MARKS = {
 }
 
 
-@pytest.mark.parametrize("notes", [None, {}], ids=["plain", "notes"])
+@pytest.mark.parametrize("notes", [False, True], ids=["plain", "notes"])
 @pytest.mark.parametrize("language", ["python", ["python", "cpp"]], ids=["python_repl", "run_code"])
 @pytest.mark.parametrize(
     ("max_test_calls", "marks"), [(2, _SPENT_BUDGET_MARKS), (8, {})], ids=["runs_spent", "runs_left"]

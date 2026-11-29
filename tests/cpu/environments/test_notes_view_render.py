@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""The notes harness's prompt renders on every roster family's chat template, or on the one its RL recipes pin: every
-tool call and reply survives, the notes follow the last tool reply as the final user turn, and no empty reasoning block
-precedes them when no turn's reasoning is carried. Real tokenizers on purpose, since the shapes live in the shipped
-jinja."""
+"""The notes harness's prompt is the conversation itself, and it renders on every roster family's chat template, or on
+the one its RL recipes pin: every tool call and reply survives (the notes calls are the model's one copy of its notes),
+no turn of the environment's own is added, and no empty reasoning block sits on a past turn where the template can
+leave it out. Real tokenizers on purpose, since the shapes live in the shipped jinja."""
 
 import functools
 import json
@@ -55,6 +55,9 @@ PINNED = {
 # Harmony ends a turn at its first call (<|call|>), so a gpt-oss turn holds one call and writes its notes in a turn of
 # their own; the other families take several calls in one turn.
 ONE_CALL_PER_TURN = {GPT_OSS_20B_OPENAI}
+# The stock Qwen3.5 template renders the hub's tool-loop form, an empty block on every turn after the last user query;
+# a run with the reasoning step on and none carried needs a template that leaves it out.
+EMPTY_BLOCK_IN_THE_TOOL_LOOP = {QWEN3_5_2B}
 EMPTY_REASONING_BLOCKS = (
     "<think>\n\n</think>",
     "<think></think>",
@@ -72,14 +75,11 @@ def _call(call_id: str, name: str, arguments: dict) -> dict:
 
 @functools.cache
 def _env() -> CodeContestsEnvironment:
-    return CodeContestsEnvironment(language=["python", "cpp"], sandbox=LocalSubprocessSandbox(), notes={})
+    return CodeContestsEnvironment(language=["python", "cpp"], sandbox=LocalSubprocessSandbox(), notes=True)
 
 
-def _prompt(model) -> str | None:
-    """The next turn's prompt after one notes write and one run, as the engine renders it; ``None`` when uncached."""
-    tok = try_cached_tokenizer(model, trust_remote_code=True)
-    if tok is None:
-        return None
+def _conversation(model) -> list[dict]:
+    """The prompt for the turn after one notes write and one run, as the environment hands it to the engine."""
     env = _env()
     notes = _call("c1", "notes", {"text": f"## idea\n{IDEA}"})
     run = _call("c2", "run_code", {"code": "print(41 * 100 + 14)", "language": "python", "stdin": "1"})
@@ -95,12 +95,19 @@ def _prompt(model) -> str | None:
     else:
         turns = [{"role": "assistant", "content": "Testing the idea.", "tool_calls": [notes, run]}, saved, ran]
     history = [Message.system(env.system_prompt), Message.user("PROBLEM"), *map(Message.from_dict, turns)]
-    conversation = [m.to_dict() for m in env.observation_view(history)]
+    return [m.to_dict() for m in env.observation_view(history)]
+
+
+def _prompt(model) -> str | None:
+    """The rendered prompt; ``None`` when the tokenizer is not cached."""
+    tok = try_cached_tokenizer(model, trust_remote_code=True)
+    if tok is None:
+        return None
     path, variables = PINNED.get(model, (None, {}))
     template = (REPO_ROOT / "jinja-templates" / path).read_text() if path else None
     return tok.apply_chat_template(
-        resolve_template_conversation(tok, conversation, with_tools=True),
-        tools=env.get_tools_schema(),
+        resolve_template_conversation(tok, _conversation(model), with_tools=True),
+        tools=_env().get_tools_schema(),
         chat_template=template,
         tokenize=False,
         add_generation_prompt=True,
@@ -109,31 +116,32 @@ def _prompt(model) -> str | None:
 
 
 @pytest.mark.parametrize("model", ROSTER)
-def test_the_notes_prompt_keeps_every_call_and_ends_on_the_notes(model):
+def test_the_notes_prompt_is_the_conversation_with_every_call_kept(model):
+    conversation = _conversation(model)
+    assert [m["role"] for m in conversation[:2]] == ["system", "user"]
+    assert all(m["role"] in ("assistant", "tool") for m in conversation[2:]), "the environment added a turn"
     prompt = _prompt(model)
     if prompt is None:
         pytest.skip(f"{model} tokenizer unavailable")
     history = prompt[prompt.index("PROBLEM") :]
-    for shown in ("notes", "run_code", "print(41 * 100 + 14)", SAVED, RAN):
+    for shown in ("notes", IDEA, "run_code", "print(41 * 100 + 14)", SAVED, RAN):
         assert shown in history, f"{model} drops {shown!r} from the history"
-    assert history.count("<notes>") == 1, f"{model} renders the notes block {history.count('<notes>')} times"
-    assert history.index(SAVED) < history.index(RAN) < history.index("<notes>"), (
-        f"{model} does not put the notes after the last tool reply"
-    )
-    assert IDEA in history[history.index("<notes>") :], f"{model} renders the notes block without the notes"
-    assert "run_code" not in history[history.index("</notes>") :], f"{model} renders history after the notes"
+    assert history.index(IDEA) < history.index(SAVED) < history.index(RAN), f"{model} reorders the turn"
 
 
 @pytest.mark.parametrize("model", ROSTER)
-def test_no_empty_reasoning_block_precedes_the_notes(model):
-    """With no reasoning carried, an empty block on the past turns before the last user turn leads a reasoning model to
-    end its turn inside its reasoning."""
+def test_no_empty_reasoning_block_sits_on_a_past_turn(model):
+    """With no reasoning carried, an empty block on past turns leads a reasoning model to end its turn inside its
+    reasoning."""
     prompt = _prompt(model)
     if prompt is None:
         pytest.skip(f"{model} tokenizer unavailable")
-    before_notes = prompt[: prompt.index("<notes>")]
-    found = [block for block in EMPTY_REASONING_BLOCKS if block in before_notes]
-    assert not found, f"{model} renders an empty reasoning block before the notes: {found}"
+    history = prompt[prompt.index("PROBLEM") : prompt.rindex(RAN)]
+    found = [block for block in EMPTY_REASONING_BLOCKS if block in history]
+    if model in EMPTY_BLOCK_IN_THE_TOOL_LOOP:
+        assert found, f"{model}'s stock template no longer renders the hub's tool-loop form: drop it from the set"
+    else:
+        assert not found, f"{model} renders an empty reasoning block on a past turn: {found}"
 
 
 if __name__ == "__main__":

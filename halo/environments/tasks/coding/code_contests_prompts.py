@@ -62,14 +62,14 @@ _LANGUAGE_CHOICE_PROMPT = " Choose each program's language with the tool's langu
 _NOTES_RULE = (
     "Your message must contain no code and none of your working: write only a brief status line saying what you are "
     "doing this turn and what the last run or verdict showed.\n\n"
-    "Work the problem through before you act, and keep your analysis in your notes: named sections, shown in full at "
-    "the end of every turn and never removed from view, and the only place your working is kept for later turns. "
+    "Work the problem through before you act, and keep your analysis in your notes: named sections your notes calls "
+    "write, which stay in the conversation and are the only place your working is kept for later turns. "
     "Before your first program, your notes must hold the analysis a strong contestant would give: the key observations "
     "and why they hold, the approach and why it is correct, and its complexity. Keep the sections current, and after "
     "every run or verdict record what it showed and update any section it changes: problem (the facts and constraints "
     "that matter), idea (the approach, why it is correct, its complexity), tests (what each run or verdict showed), "
-    "next (what to do next). Write them with one notes call in the same turn as your other tool calls, giving only the "
-    "sections that changed: each replaces what that section held, except tests, which you head '## tests (append)' to "
+    "next (what to do next). Write them with one notes call before your other tool calls, giving only the sections "
+    "that changed: each replaces what that section held, except tests, which you head '## tests (append)' to "
     "add to its end. Run each program on the samples and on cases of your own before you submit it. A turn with no "
     "tool call runs nothing."
 )

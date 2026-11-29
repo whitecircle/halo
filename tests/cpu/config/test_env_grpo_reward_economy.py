@@ -112,7 +112,7 @@ _REQUIRED_KEYS = ("reasoning_floor", "reasoning_price_cap", "rollout_max_episode
 
 def _runs_notes(env: dict) -> bool:
     """Whether a recipe's environment runs the notes harness, as the environment reads its ``notes`` kwarg."""
-    return env.get("notes") is not None
+    return bool(env.get("notes"))
 
 
 def _parsed_terms(terms: list, notes: bool) -> tuple:

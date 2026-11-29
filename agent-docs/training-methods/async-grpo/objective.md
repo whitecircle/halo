@@ -24,7 +24,7 @@ A tagged row needs the turn's sampled ids; without them, or on the single-row pa
 
 ### Single-row fallback
 
-- **Lost completion ids** on any untagged turn drop the whole trajectory to one re-tokenized row, warned once with the remedy. Under an environment whose view rewrites earlier turns (the code-contests [notes harness](environments/tasks/code-contests/tools.md#notes)) no one render matches what the engine saw, so the episode is invalidated instead.
+- **Lost completion ids** on any untagged turn drop the whole trajectory to one re-tokenized row, warned once with the remedy. Under an environment whose view rewrites earlier turns (`rewrites_history_in_view`) no one render matches what the engine saw, so the episode is invalidated instead.
 - **Lost prompt ids** alone re-render that prompt through the serving template, silently. A prefix the template rejects invalidates the episode (on an untrainable turn, only that row).
 - **A span boundary** the single-row path cannot pin **invalidates the episode** rather than training a guessed span.
 

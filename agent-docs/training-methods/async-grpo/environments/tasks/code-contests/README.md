@@ -46,7 +46,7 @@ rewards:
 | `stop_on_first_failure` | `false` | Stop at the first failing test. The grade is unchanged; `outcome/test_pass_frac` becomes a lower bound |
 | `max_submissions` / `max_test_calls` | 2 / 5 | Per-episode tool budgets, overridable per effort level, and set here rather than in `tool_budgets`, which raises. The tuning lever; `max_turns` (15) is a backstop |
 | [`eval_protocol`](evaluation.md#evaluation-protocols) | `harness` | `leaderboard` pins both tool budgets |
-| [`notes`](tools.md#notes) | `null` | `{}`, or `{max_chars: <int>}` for the notes' size cap (6000 characters, section names included; the notes recipes set 24000): the notes harness, with the reasoning step on or off |
+| [`notes`](tools.md#notes) | `false` | `true` adds the notes harness, with the reasoning step on or off |
 
 `timeout_per_test`, `max_time_limit` and `compiled_time_limit_scale` must be finite and > 0; a non-positive
 `max_grading_seconds` raises too, at construction.

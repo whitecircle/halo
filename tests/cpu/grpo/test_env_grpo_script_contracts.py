@@ -27,6 +27,7 @@ from datasets import Dataset, DatasetDict
 from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRPOScriptArguments
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
+from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from tests.common.repo import REPO_ROOT, load_script_module
 
 
@@ -87,11 +88,11 @@ def test_a_history_rewriting_environment_without_sampled_tokens_is_refused_befor
     config.write_text(
         f"model_name_or_path: dummy/model\noutput_dir: {tmp_path / 'out'}\n"
         "bf16: false\nuse_cpu: true\nenvironment_type: code_contests\ntrain_on_sampled_tokens: false\n"
-        "environment_kwargs:\n  notes: {}\n"
     )
     with (
         mock.patch("halo.entrypoints.script.install_log_tee"),
         mock.patch.object(sys, "argv", ["prog", str(config)]),
+        mock.patch.object(CodeContestsEnvironment, "rewrites_history_in_view", True),
         mock.patch.object(env_grpo_module, "init_training_script", side_effect=AssertionError("reached the load")),
         pytest.raises(ValueError, match="rewrites earlier turns.*train_on_sampled_tokens: true"),
     ):

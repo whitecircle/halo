@@ -35,8 +35,7 @@ environment_kwargs:
   language: [python, cpp]   # the model names each program's language; python runs at the stated limit, at least
                             # timeout_per_test, cpp at compiled_time_limit_scale x the stated limit (timeout_per_test
                             # where none is stated), both at most max_time_limit (default 15 s)
-  notes: {max_chars: 24000}  # the notes harness: named sections kept across turns, shown as the last user turn; room for
-                             # the analysis and a test log, which the notes alone carry across turns
+  notes: true                # the notes harness: named sections kept across turns in the model's own notes calls
   compiled_time_limit_scale: 2.0   # a compiled solution's time limit as a multiple of the stated one
   timeout_per_test: 5
   max_grading_seconds: 300   # wall-clock budget per submission grade, no test-count limit; a stop before any failure leaves the group baseline, one after is a failure;

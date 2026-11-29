@@ -6,7 +6,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from halo.config_validation import require_finite, require_int
+from halo.config_validation import require_bool, require_finite, require_int
 from halo.environments.episodes.episode_keys import (
     ANSWER_KEY,
     COMPLETED_KEY,
@@ -70,17 +70,7 @@ from halo.environments.tools.definitions import (
     ToolArgumentError,
     ToolCallRefused,
 )
-from halo.environments.tools.notes import (
-    NOTES_SAVED_PREFIX,
-    NOTES_TOOL,
-    NotesConfig,
-    build_notes_tool,
-    notes_after_call,
-    notes_from_messages,
-    notes_saved_reply,
-    notes_size,
-    notes_view,
-)
+from halo.environments.tools.notes import NOTES_TOOL, build_notes_tool, notes_after_call, notes_saved_reply, notes_size
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +188,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
         reasoning_effort_profiles: dict[str, dict[str, int | float]] | None = None,
         eval_protocol: str = DEFAULT_EVAL_PROTOCOL,
-        notes: dict[str, Any] | None = None,
+        notes: bool = False,
         **kwargs,
     ):
         if kwargs.get("tool_budgets"):
@@ -254,20 +244,20 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
             compiled_time_limit_scale=compiled_time_limit_scale,
             max_grading_seconds=max_grading_seconds,
         )
-        self.notes = None if notes is None else NotesConfig(**notes)
+        require_bool(type(self).__name__, notes=notes)
+        self.notes = notes
         test_tool, submit_tool = build_contest_tools(
-            specs, self.sandbox, run_test=self._run_test, submit=self._submit, repeat_ends_task=self.notes is not None
+            specs, self.sandbox, run_test=self._run_test, submit=self._submit, repeat_ends_task=notes
         )
         self.test_tool_name = test_tool.name
-        self.JUDGE_CHECKS = audit_checks(test_tool.name, notes=self.notes is not None)
+        self.JUDGE_CHECKS = audit_checks(test_tool.name, notes=notes)
         registry = NativeToolRegistry().register(test_tool).register(submit_tool)
-        if self.notes is not None:
+        if notes:
             registry.register(build_notes_tool(self._update_notes))
-            self.rewrites_history_in_view = True
         super().__init__(
             tool_registry=registry,
             system_prompt=system_prompt
-            or default_system_prompt(specs, self.test_tool_name, self.grading_spec, notes=self.notes is not None),
+            or default_system_prompt(specs, self.test_tool_name, self.grading_spec, notes=notes),
             reasoning_effort=reasoning_effort,
             reasoning_effort_profiles=reasoning_effort_profiles,
             **kwargs,
@@ -278,14 +268,6 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
             level: without_eval_protocol_pins(entry, eval_protocol, f"reasoning_effort_profiles[{level!r}]")
             for level, entry in self.reasoning_effort_profiles.items()
         }
-        marker_chars = len(NOTES_SAVED_PREFIX)
-        if self.notes is not None and 0 < self.max_observation_chars < marker_chars:
-            raise ValueError(
-                f"notes with max_observation_chars={self.max_observation_chars}: the notes view replays a call only "
-                f"from a reply that opens with {NOTES_SAVED_PREFIX!r}, which a cap below {marker_chars} characters "
-                f"cuts, so every prompt's notes would drop calls the episode applied. Set max_observation_chars to at "
-                f"least {marker_chars}, or to 0 (uncapped)."
-            )
 
     @staticmethod
     def _resolve_eval_protocol_knobs(eval_protocol: str, **configured: int | None) -> dict[str, int]:
@@ -325,28 +307,28 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
 
     def reject_settings_without_thinking(self) -> None:
         super().reject_settings_without_thinking()
-        if self.notes is None:
+        if not self.notes:
             raise ValueError(
                 "code contests with rollout_thinking: false needs the notes harness (environment_kwargs.notes): without "
                 "it the reply rule allows a brief summary only and the audit vetoes working-out in the visible reply, so "
-                "a policy with no reasoning step has nowhere to work. Set notes: {}, or rollout_thinking: true."
+                "a policy with no reasoning step has nowhere to work. Set notes: true, or rollout_thinking: true."
             )
-
-    def observation_view(self, messages: Sequence[Message]) -> list[Message]:
-        view = super().observation_view(messages)
-        return view if self.notes is None else notes_view(view, self.notes, self.registry.get(NOTES_TOOL))
 
     def _reset_single(
         self,
         prompt: str | list[dict[str, str]],
         context: dict[str, Any] | None = None,
     ) -> Trajectory:
-        """A payload with no time limit gets the one each test runs under stated in the task message. A prompt carrying
-        earlier turns may hold saved notes calls, which the view replays, so the episode's notes start from them."""
+        """A payload with no time limit gets the one each test runs under stated in the task message."""
         traj = super()._reset_single(prompt, context)
-        if self.notes is not None:
-            traj.info[NOTES_KEY] = notes_from_messages(
-                traj.messages, self.registry.get(NOTES_TOOL), self.notes.max_chars
+        if self.notes and any(
+            (call.get("function") or {}).get("name") == NOTES_TOOL
+            for m in traj.messages
+            for call in m.tool_calls or []
+        ):
+            raise ValueError(
+                "notes: the prompt holds notes calls, which the model would read as its notes while the episode's "
+                "notes start empty. Start a notes episode from a prompt without them."
             )
         self._store_problem_data(traj, context or {})
         statement = prompt if isinstance(prompt, str) else "\n".join(str(m.get("content") or "") for m in prompt)
@@ -499,19 +481,19 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         return output + tail
 
     def _update_notes(self, text: str, mode: str | None = None) -> str:
-        """Applies one notes call to the episode's notes, which persist across turns as the base every later call
-        applies to. They equal the view's replay of the history, since both apply the saved calls in call order."""
+        """Applies one notes call to the episode's notes, the base every later call applies to; the model reads them
+        from its calls, which stay in the conversation."""
         trajectory = self.active_trajectory()
         if trajectory is None:
             raise ValueError("notes called outside an active episode.")
-        updated = notes_after_call(trajectory.info.get(NOTES_KEY, {}), text, mode, self.notes.max_chars)
+        updated = notes_after_call(trajectory.info.get(NOTES_KEY, {}), text, mode)
         trajectory.info[NOTES_KEY] = updated
         return notes_saved_reply(updated)
 
     def _finalize_text_response(self, trajectory: Trajectory, action: str, *, last_turn: bool) -> StepOutcome:
         """With notes, a turn of text alone is not a final answer: the episode goes on, nudged to act, within
         ``max_turns``."""
-        if self.notes is None:
+        if not self.notes:
             return super()._finalize_text_response(trajectory, action, last_turn=last_turn)
         trajectory.info[TEXT_TURNS_KEY] = trajectory.info.get(TEXT_TURNS_KEY, 0) + 1
         ended = last_turn or trajectory.num_turns >= self.max_turns
@@ -562,7 +544,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         # What an external scorer reads (``_scoring_sample``); private, so it leaves with the grading payload.
         info["_submitted_code"] = code
         if earlier is not None:
-            ending = f" {REPEAT_ENDS_TASK_NOTE}" if self.notes is not None else ""
+            ending = f" {REPEAT_ENDS_TASK_NOTE}" if self.notes else ""
             return f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=ordinal)}{ending}\n{grade.details}"
         if not (grade.infra_errors or is_grade_inconclusive(info)):
             # A grade the backend lost, or one the budget cut short, says nothing about the program: the same one may
@@ -600,7 +582,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         if outcome.done or SANDBOX_FAULT_KEY in info:
             return outcome
         repeated = info.get(IDENTICAL_RESUBMISSIONS_KEY, 0) > repeats_before
-        if self.notes is not None and repeated and not is_accepted(info):
+        if self.notes and repeated and not is_accepted(info):
             info[ENDED_ON_REPEAT_KEY] = True
             return outcome._replace(done=True)
         if is_accepted(info) or self._exhausted_tool_cap(outcome.trajectory, SUBMIT_TOOL) is not None:
@@ -692,7 +674,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
             fracs = info.get(SUBMISSION_PASS_FRACS_KEY, [])
             improved = sum(1 for i in range(1, len(fracs)) if fracs[i] > max(fracs[:i]))
             metrics["episode/resubmission_improved"] = improved / (submissions - 1)
-        if self.notes is not None:
+        if self.notes:
             metrics["episode/notes_calls"] = float(self._tool_calls_made(trajectory, NOTES_TOOL))
             metrics["episode/notes_chars"] = float(notes_size(info.get(NOTES_KEY, {})))
             metrics["episode/text_turns"] = float(info.get(TEXT_TURNS_KEY, 0))
