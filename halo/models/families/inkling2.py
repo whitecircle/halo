@@ -46,10 +46,10 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. transformers
-    5.23 handed that to SDPA, whose memory-efficient backward held a gradient tile of a whole query block per position
-    (three times this peak at Inkling-2-Small's width); 5.24 routes it through the attention interface, which for this
-    family runs the eager attention, the same two matmuls."""
+    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
+    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
+    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
+    matmuls."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]

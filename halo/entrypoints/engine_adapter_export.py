@@ -27,7 +27,11 @@ from halo.model_loading.model_preparation import (
     resolve_build_config,
     resolve_text_only_config,
 )
-from halo.models.moe.family_specs import composite_text_layout, find_moe_family_spec_for_config
+from halo.models.moe.family_specs import (
+    INKLING2_PRE_524_ATTENTION_NAMES,
+    composite_text_layout,
+    find_moe_family_spec_for_config,
+)
 from halo.trainers.grpo.rollout.adapter_sync import (
     build_adapter_serving,
     build_engine_adapter,
@@ -81,7 +85,8 @@ def _remedy(rollout_backend: str, base, adapter: _SavedAdapter, engine_reasons: 
     if adapter.shape == "expert" and not engine_reasons and len(held) == 1:
         return (
             "Train with an attention target beside the experts (lora_target_modules: [o_proj, gate_up_proj, "
-            "down_proj], with o_proj.linear on Inkling 2): this engine serves the expert adapters of this base beside it."
+            f"down_proj], with {INKLING2_PRE_524_ATTENTION_NAMES['o_proj']} on Inkling 2): this engine serves the "
+            "expert adapters of this base beside it."
         )
     merged = _MERGE_REMEDY
     if adapter.shape is not None:

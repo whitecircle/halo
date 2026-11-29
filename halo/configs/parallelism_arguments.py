@@ -9,6 +9,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
 from halo.kernels.lowp.spec import LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
+from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES
 
 
 @dataclass
@@ -369,7 +370,7 @@ def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None
             f"{targets!r} names none: expert targets train as native expert adapters with no PEFT model beside them, "
             "which adapter sync and the export-engine-adapter tool serve only beside an attention adapter, and no "
             "merge folds a delta into the packed experts. Add an attention target, such as the linear inside o_proj: "
-            "lora_target_modules: [o_proj.linear, gate_up_proj, down_proj]."
+            f"lora_target_modules: [{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']}, gate_up_proj, down_proj]."
         )
 
 
