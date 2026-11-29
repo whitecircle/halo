@@ -8,6 +8,9 @@ The image ships a `halo` command with two verbs:
 
 Each one maps a name to a script under `scripts/` and runs it with the right
 launcher. You can also run the scripts directly with `python` or `torchrun`.
+To launch the same commands from the host without writing `docker run` flags
+by hand (or from Python with zero `torch` dependency), see
+[`whitehalo`](whitehalo.md).
 
 ## `halo launch`
 

@@ -9,7 +9,7 @@ truth; where a recipe disagrees with this page, this page wins.
 | --- | --- |
 | Python | 3.12, installed with uv into the system interpreter |
 | PyTorch | 2.11.0, `cu130` wheel (CUDA 13.2 toolkit) |
-| Transformers | 5.23.0 |
+| Transformers | 5.24.1 |
 | TRL | 1.14.2 |
 | Accelerate | 1.11.0 |
 | PEFT | 0.18.1 |
@@ -34,7 +34,8 @@ Pull the prebuilt images or build them from source:
 ## Attention backends
 
 Leave `attn_implementation` unset unless a recipe pins it. Halo picks FA4 on
-Blackwell, FA3 on Hopper and FA2 as the fallback, except:
+Blackwell, FA3 on Hopper and FA2 as the fallback (SDPA on a GPU older than Ampere,
+which no FlashAttention build runs on), except:
 
 | Family | Backend |
 | --- | --- |

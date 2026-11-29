@@ -44,7 +44,8 @@ A family whose release ships a multi-token-prediction head can train it for spec
 
 Continued pre-training tokenizes the corpus once (`halo run prepare-dataset --mode text ...`) and
 trains with `train_on_completions_only: false`; `init_from_scratch: true` starts from random weights,
-on data parallelism only ([Pre-training](../../agent-docs/training-methods/pretraining.md) ↗).
+under data parallelism, EP, CP and attention-only TP on a MoE
+([Pre-training](../../agent-docs/training-methods/pretraining.md) ↗).
 
 ## What to watch
 
