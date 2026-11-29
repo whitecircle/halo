@@ -65,13 +65,17 @@ for a separate fault, so that one fault matches one item.
   `view: digest` raises an error.
 - A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
   events under the same session.
-- Headers: `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key
-  from the environment variable when it creates the HTTP client and never logs it. If the variable is unset,
-  creating the term's scorer raises an error.
-- Requests go only to `https://us.whitecircle.com` or `https://eu.whitecircle.com`; there is no URL option. They carry
-  the environment id, a random session id per completion and term, and message text: the prompt turns, system prompt
-  included, then the final answer or, with `full`, every turn with its tool-call arguments and tool outputs. Tool
-  schemas, the reference answer and, on the environment arm, the turns' reasoning are not sent.
+- Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
+  `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
+  `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
+  `WHITECIRCLE_API_KEY` when it creates the client and never logs it. If the variable is unset, creating the term's
+  scorer raises an error.
+- Requests go only to `https://us.whitecircle.com` or `https://eu.whitecircle.com`; there is no URL option, and the
+  term's explicit `region` and `environment_id` override `WHITECIRCLE_BASE_URL`, `WHITECIRCLE_REGION` and
+  `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per completion and term, and message
+  text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its tool-call
+  arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns' reasoning are
+  not sent.
 - Each term sends its own request for each completion, plus one more for every further 50 events, and the request
   names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
   own. Three terms on one environment check each completion three times against the whole set.
@@ -85,22 +89,24 @@ for a separate fault, so that one fault matches one item.
 | `checklist` | `[]` | Policy ids of a checklist's items ([Checklist](#checklist)) |
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
-| `request_timeout` | `30` s | Timeout of one request attempt |
-| `max_retries`, `retry_wait` | `4`, `1.0` s | Number of retries of one request, and the wait before the first retry ([Failures](#failures)) |
+| `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; Halo caps each request across its retries at `request_timeout × (max_retries + 1) + 8 × max_retries` s |
+| `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
 
 ## Failures
 
-Halo retries a timeout, a transport error, and an HTTP 408, 429 or 5xx up to `max_retries` times. The wait before
-each retry is the `Retry-After` value of the response (at most 60 s), or else `retry_wait × 2^attempt`. Any other
-error status, such as 400 for a malformed request or 401 or 403 for the key, fails immediately.
+The SDK retries `POST /api/events` up to `max_retries` times only when the request never left the host (connect,
+connect-timeout or pool errors), on HTTP `429` outside a monthly-quota rejection, and on HTTP `503`. HTTP `408`,
+`500`, `502`, `504`, read timeouts and mid-request transport errors are not retried because a check is billed once it
+reaches the server. Client errors such as `400`, `401` and `403` also fail immediately. Backoff is exponential (up to
+8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
 Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
-waits between attempts, so at the defaults one request can hold its step for about 165 s (five 30 s attempts plus
-1 + 2 + 4 + 8 s of backoff), or 390 s when the server asks for the 60 s maximum between attempts. On the environment
-arm that time counts against `episode_timeout` ([Settlement](README.md#settlement)).
+waits between attempts, and Halo caps each `POST /api/events` call across all retries at
+`request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
+counts against `episode_timeout` ([Settlement](README.md#settlement)).
 
 A completion gets no score when:
 
