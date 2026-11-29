@@ -83,7 +83,8 @@ Both load callbacks also add each step's counts into a running per-layer, per-ex
 | Field | Meaning |
 |---|---|
 | `format_version` | The record's schema, now 1. A resume refuses any other on every rank |
-| `counts` | `[num_layers][num_experts]` routed token slots, layers in model order across every pipeline stage. Each layer sums to tokens × `top_k`, padding positions included |
+| `counts` | `[num_layers][num_experts]` routed token slots, layers in model order across every pipeline stage. Each layer sums to tokens × `top_k`, padding positions included, times its passes on a looped model |
+| `passes_per_layer` | Present on a looped model (Inkling-2-Mini) alone: each layer's calls per forward. A looped layer's router runs once per pass and its counts add every pass, so they are not divided out |
 | `first_step`, `last_step` | The optimizer steps counted, both included |
 | `top_k` | Experts per token |
 | `discard_slot_last` | The last column is a discard slot (Zaya), not an expert |

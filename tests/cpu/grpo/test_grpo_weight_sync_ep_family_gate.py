@@ -31,6 +31,7 @@ EXPECTED_UNSUPPORTED = {
     "EPCohere2MoELayer",
     "EPInklingMoELayer",
     "EPInkling2MoELayer",
+    "EPInkling2LoopMoELayer",
     "EPNemotronHMoELayer",
     "EPQwen3NextMoELayer",
 }

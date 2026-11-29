@@ -1,0 +1,253 @@
+#!/usr/bin/env python
+"""Inkling-2-Mini (``inkling2_loop``): Inkling 2's family with a span of layers looped. Its classes are transformers'
+copies of Inkling 2's, so the family's patches are checked to reach them; a looped layer runs once per pass, so the
+expert calls, the expert-load counts, the FLOPs and the attention layout are checked to count every pass; and the
+axes Inkling 2 refuses are refused for it by name."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
+from transformers.core_model_loading import Inkling2LoopMergeMessageQueries
+
+from halo.callbacks.model_flops import estimate_rank_flops
+from halo.callbacks.moe_metrics import MoEMetricsCallback
+from halo.distributed.context_parallel.config import CPConfigError
+from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
+from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP, frozen_bank_families
+from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
+from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
+from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
+from halo.models.attention.layout import attention_layout, attention_layout_from_config
+from halo.models.families.inkling2 import (
+    UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
+    UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
+    _block_attention_residual_forward,
+    _message_attention_residual_forward,
+    _router_forward,
+    apply_inkling2_patches,
+)
+from halo.models.introspection.loops import layer_passes, parameter_calls
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
+from halo.models.mtp.spec import require_mtp_head_spec
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT
+from tests.common.parallelism import make_parallelism_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+
+START = TINY_INKLING2_LOOP_TEXT["loop_layer_index_start"]
+END = TINY_INKLING2_LOOP_TEXT["loop_layer_index_end"]
+PASSES = TINY_INKLING2_LOOP_TEXT["loop_num_passes"]
+DEPTH = TINY_INKLING2_LOOP_TEXT["num_hidden_layers"]
+TOP_K = TINY_INKLING2_LOOP_TEXT["num_experts_per_tok"]
+EXPECTED_PASSES = tuple(PASSES if START <= index < END else 1 for index in range(DEPTH))
+BATCH, SEQ = 1, 24
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _patched():
+    apply_inkling2_patches()
+
+
+def _tiny(passes: int = PASSES, *, composite: bool = False):
+    torch.manual_seed(0)
+    family = TINY_MOE_VLM_FAMILIES["inkling2_loop"] if composite else TINY_MOE_FAMILIES["inkling2_loop_text"]
+    model = tiny_family_model(family, overrides={"loop_num_passes": passes})
+    # The message queries start at zero, which would make every message a plain mean over the blocks, and the gate
+    # projections at zero, which would keep every message out of the later passes.
+    with torch.no_grad():
+        backbone = model.model.language_model if composite else model.model
+        backbone.message_input.query.normal_()
+        for name, param in model.named_parameters():
+            if "_gate_proj." in name and "_message_gate." in name:
+                param.normal_(std=0.2)
+    return model.train()
+
+
+def _input_ids() -> torch.Tensor:
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    return torch.randint(0, vocab, (BATCH, SEQ), generator=torch.Generator().manual_seed(1))
+
+
+def test_the_family_claims_minis_spellings_and_block():
+    assert find_moe_family_spec("inkling2_loop") is INKLING2_LOOP
+    assert find_moe_family_spec("inkling2_loop_text") is INKLING2_LOOP
+    assert MOE_LAYER_MAP["Inkling2LoopSparseMoeBlock"] is EPInkling2LoopMoELayer
+    assert INKLING2_LOOP in frozen_bank_families()
+    assert INKLING2_LOOP.frozen_expert_slots == INKLING2.frozen_expert_slots
+    # No engine run serves Mini's adapters, and a replayed selection would need one per pass.
+    assert INKLING2_LOOP.adapter_sync_backends == ()
+    assert not INKLING2_LOOP.supports_routing_replay
+
+
+def test_the_patches_reach_minis_copies():
+    assert loop_modeling.Inkling2LoopTopKRouter.forward is _router_forward
+    assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
+    assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
+    assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
+
+
+def test_the_message_residual_matches_upstreams_attention():
+    """The matmul form against upstream's eager attention over the same block states, every looped layer's queries.
+    Both run in fp32 whatever the input, so they agree to fp32 rounding."""
+    config = loop_modeling.Inkling2LoopTextConfig(**TINY_INKLING2_LOOP_TEXT)
+    config._attn_implementation = "eager"
+    module = loop_modeling.Inkling2LoopMessageAttentionResidual(config).double()
+    generator = torch.Generator().manual_seed(2)
+    with torch.no_grad():
+        module.query.copy_(torch.randn(module.query.shape, generator=generator, dtype=torch.float64))
+    hidden = config.hidden_size
+    block_states = torch.randn(2, 5, 3, hidden, generator=generator, dtype=torch.float64)
+    partial = torch.randn(2, 5, hidden, generator=generator, dtype=torch.float64)
+    for loop_layer in range(END - START):
+        upstream = UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(module, block_states, partial, loop_layer)
+        patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
+        assert patched.shape == (2, 5, 4, hidden)
+        torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
+
+
+def _count_block_calls(model) -> dict[int, int]:
+    calls = dict.fromkeys(range(DEPTH), 0)
+    for index, layer in enumerate(model.model.layers):
+        layer.mlp.register_forward_hook(lambda *_, index=index: calls.__setitem__(index, calls[index] + 1))
+    return calls
+
+
+@pytest.mark.parametrize("passes", [PASSES, 1])
+def test_a_forward_calls_each_looped_block_once_per_pass(passes):
+    model = _tiny(passes)
+    calls = _count_block_calls(model)
+    with torch.no_grad():
+        model(input_ids=_input_ids())
+    assert tuple(calls.values()) == tuple(passes if START <= i < END else 1 for i in range(DEPTH))
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_a_checkpointed_backward_recomputes_each_pass_once(reentrant):
+    """Each call is its own checkpoint frame, so the backward replays the three calls of a looped layer, once each."""
+    model = _tiny()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    calls = _count_block_calls(model)
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    assert tuple(calls.values()) == tuple(2 * count for count in EXPECTED_PASSES)
+    gates = [
+        param.grad for name, param in model.named_parameters() if "_message_gate." in name or "message_input." in name
+    ]
+    assert gates and all(grad is not None and grad.abs().sum() > 0 for grad in gates), "a later pass took no gradient"
+
+
+def test_layer_passes_and_parameter_calls():
+    model = _tiny(composite=True)
+    assert layer_passes(model.config) == EXPECTED_PASSES
+    calls = parameter_calls(model)
+    named = {name: calls.get(id(param), 1) for name, param in model.named_parameters()}
+    text = "model.language_model"
+    assert named[f"{text}.layers.{START}.self_attn.q_proj.linear.weight"] == PASSES
+    assert named[f"{text}.layers.{START}.mlp.experts.gate_up_proj"] == PASSES
+    # The message gates and the message read run in the passes after the first.
+    assert named[f"{text}.layers.{START}.q_message_gate.down_proj.weight"] == PASSES - 1
+    assert named[f"{text}.message_input.query"] == PASSES - 1
+    assert named[f"{text}.layers.0.self_attn.q_proj.linear.weight"] == 1
+    assert all(count == 1 for name, count in named.items() if "vision_tower" in name)
+
+
+def test_the_attention_layout_counts_every_pass():
+    model = _tiny()
+    looped = attention_layout(model)
+    assert len(looped.layers) == sum(EXPECTED_PASSES)
+    assert len(attention_layout_from_config(model.config).layers) == sum(EXPECTED_PASSES)
+    once = attention_layout(_tiny(1))
+    assert len(once.layers) == DEPTH
+    assert looped.flops_per_token(SEQ) > once.flops_per_token(SEQ)
+
+
+def test_the_flops_count_a_parameter_once_per_call():
+    """The 6N term over the parameters each times they run: the looped layers' three times, their message gates
+    twice."""
+    model = _tiny()
+    parallelism = make_parallelism_config(world_size=1, gpus_per_node=1)
+    flops = estimate_rank_flops(model, seq_len=SEQ, parallelism_config=parallelism, full_model_params=None)
+    calls = parameter_calls(model)
+    called = sum(param.numel() * calls.get(id(param), 1) for param in model.parameters())
+    assert flops.model_flops_per_token - flops.attention_flops_per_token == pytest.approx(6.0 * called, rel=1e-12)
+    # The parameter counts stay counts: each parameter once.
+    assert flops.local_params == sum(param.numel() for param in model.parameters())
+
+
+@pytest.mark.parametrize("reentrant", [None, True])
+def test_the_counts_record_names_each_layers_passes(reentrant):
+    """A looped layer's row holds tokens x top_k x its passes, and the record says how many passes; a checkpoint
+    recompute adds nothing."""
+    model = _tiny()
+    if reentrant is not None:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    callback = MoEMetricsCallback(topk=TOP_K, enable_router_logits=True)
+    callback.on_train_begin(args=None, state=None, control=None, model=model)
+    model(input_ids=_input_ids()).logits.sum().backward()
+    callback.on_step_end(args=None, state=SimpleNamespace(global_step=1), control=None)
+    record = callback.run_counts_record(1, token_replicas=1)
+    callback.on_train_end(args=None, state=None, control=None)
+    assert record["passes_per_layer"] == list(EXPECTED_PASSES)
+    assert [sum(layer) for layer in record["counts"]] == [BATCH * SEQ * TOP_K * count for count in EXPECTED_PASSES]
+
+
+def test_a_model_that_loops_nothing_records_no_passes():
+    model = _tiny(1)
+    callback = MoEMetricsCallback(topk=TOP_K, enable_router_logits=True)
+    callback.on_train_begin(args=None, state=None, control=None, model=model)
+    model(input_ids=_input_ids()).logits.sum().backward()
+    callback.on_step_end(args=None, state=SimpleNamespace(global_step=1), control=None)
+    record = callback.run_counts_record(1, token_replicas=1)
+    callback.on_train_end(args=None, state=None, control=None)
+    assert "passes_per_layer" not in record
+
+
+def test_pp_refuses_mini_by_name():
+    with torch.device("meta"):
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    with pytest.raises(ValueError, match="Inkling2LoopTextModel is refused for pipeline parallelism"):
+        reject_unsupported_pp_structure(model)
+
+
+def test_cp_refuses_minis_convolutions_by_name():
+    with torch.device("meta"):
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    with pytest.raises(CPConfigError, match="Inkling2Loop(Dynamic)?ShortConvolution"):
+        reject_unsupported_ulysses_model(model, 2)
+
+
+def test_tp_refuses_minis_attention():
+    with torch.device("meta"):
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    with pytest.raises(ValueError, match="Inkling2Loop(Sliding|Full)Attention"):
+        reject_unshardable_tp_model(model, 2)
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_mtp_refuses_mini_by_name(composite):
+    family = TINY_MOE_VLM_FAMILIES["inkling2_loop"] if composite else TINY_MOE_FAMILIES["inkling2_loop_text"]
+    with torch.device("meta"):
+        model = tiny_family_model(family)
+    with pytest.raises(ValueError, match="mtp_loss_weight cannot train 'inkling2_loop.*three-layer draft head"):
+        require_mtp_head_spec(model.config)
+
+
+def test_the_message_query_fan_in_matches_transformers():
+    generator = torch.Generator().manual_seed(3)
+    loop_layers, hidden = END - START, TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    queries = torch.randn(2 * loop_layers, hidden, generator=generator)
+    key_value = torch.randn(2 * loop_layers, hidden, generator=generator)
+    sources = ["middle_cycle_cross_pass_queries", "middle_cycle_cross_pass_kv_queries"]
+    expected = Inkling2LoopMergeMessageQueries().convert(
+        {sources[0]: queries, sources[1]: key_value}, sources, ["message_input.query"]
+    )["message_input.query"]
+    merged = MergeMessageQueries(siblings=(sources[1],)).combine(queries, [key_value])
+    assert merged.shape == (loop_layers, 4, hidden)
+    assert torch.equal(merged, expected)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

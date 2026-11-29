@@ -223,6 +223,7 @@ advanced parallelism. What each family is for:
 | GLM-4 MoE Lite | Yes | Yes | Yes | Yes | Yes | PP on tiny models only |
 | Laguna S / XS 2.1 | Yes | Yes | No | No | Yes | ETP and PP on tiny models only; on SDPA, so use `packing`, not `padding_free` |
 | Inkling-Small | Yes | Yes | No | No | Yes | multimodal MoE; LoRA and PP on tiny models only; PP takes the text tower, no packing |
+| Inkling-2-Mini | Yes | Yes | No | No | No | Inkling-2-Small's layers with layers 6–17 looped three times per forward. The release trains as LoRA on one card at EP1 over bf16 experts, or over frozen NVFP4/MXFP8 experts at EP ≥ 2, and no rollout engine serves it ([details](../agent-docs/models/inkling2.md#inkling-2-mini) ↗) |
 | Inkling-2-Small | Yes | Yes | No | No | No | runs its own FlexAttention kernel on CUDA; the quantized-only release trains as LoRA over frozen NVFP4/MXFP8 experts at EP ≥ 2, run at EP4 on B300; ETP is refused over the frozen experts, so the release takes none; full fine-tuning and ETP run on tiny bf16 models only ([details](../agent-docs/models/inkling2.md) ↗) |
 | Gemma 4 MoE | Yes | Yes | No | No | No | no router balancing; LoRA adapts the language model only |
 | Bailing MoE / Ling | Yes | Yes | Yes | No | No | EP covers Ling 2.0, Ling 3.0 and Ring; CP on Ling 2.0 only, and EP+CP on a tiny-model LoRA test only |

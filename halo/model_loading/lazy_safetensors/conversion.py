@@ -13,6 +13,7 @@ import torch
 from transformers.core_model_loading import (
     Chunk,
     Concatenate,
+    Inkling2LoopMergeMessageQueries,
     Inkling2UnpadVocab,
     Interleave,
     PermuteForRope,
@@ -107,6 +108,30 @@ class Concat:
 
     def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
         return torch.cat([first, *siblings], dim=self.dim)
+
+
+@dataclass(frozen=True)
+class MergeMessageQueries:
+    """Fan-in of Inkling-2-Mini's message queries, mirroring transformers' ``Inkling2LoopMergeMessageQueries``: the
+    release's ``[2 * L, H]`` query-and-MLP queries (the first source) and key-and-value queries (``siblings``) into the
+    live ``[L, 4, H]``, each looped layer's query, key, value and MLP queries in that order."""
+
+    siblings: tuple[str, ...]
+
+    @property
+    def dim(self) -> int:
+        return 0
+
+    def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
+        (key_value,) = siblings
+        queries, key_value = first.unflatten(0, (-1, 2)), key_value.unflatten(0, (-1, 2))
+        return torch.cat([queries[:, :1], key_value, queries[:, 1:]], dim=1).contiguous()
+
+
+def merges_message_queries(entry) -> bool:
+    return isinstance(entry, WeightConverter) and any(
+        isinstance(op, Inkling2LoopMergeMessageQueries) and not op.inverse for op in entry.operations
+    )
 
 
 # The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
@@ -242,6 +267,8 @@ def _group_targets(group: ConversionGroup, config) -> dict[str, ConvertTargets]:
     """The disk keys of one live converter group → their targets with ops; a fan-in's on its first source."""
     if is_mxfp4_dequantize(group.converter):
         fan_in = Mxfp4Decode
+    elif merges_message_queries(group.converter):
+        fan_in = MergeMessageQueries
     else:
         pipelines, concat_dim = translate_converter(group.converter, config)
         if concat_dim is None:
