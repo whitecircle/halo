@@ -15,15 +15,21 @@ init_from_scratch: true             # random weights — no checkpoint read
 torchrun --nproc_per_node=8 scripts/training/sft.py my-pretrain.yaml --init_from_scratch=true
 ```
 
-The model is built from the config on the meta device and drawn on CPU by the family's own `_init_weights`, one module at a time, under a seed hashed from the run's `seed` and the module's name; a fused expert bank is drawn one expert at a time, with the expert's index in the key (`halo/model_loading/parallel/keyed_init.py`). The weights depend only on the seed and the config: every rank and every supported layout of a job starts from the same ones, and the run's global random state is left untouched. Hosts of different ATen CPU capability (AVX512, or `ATEN_CPU_CAPABILITY=default`) can draw different values for one seed. They match `from_config`'s distribution, not its values, so one seed draws other weights than `from_config` does. A parameter the family's `_init_weights` leaves undrawn takes what `from_config` gives it, under the same key: its module's own `reset_parameters` (a remote-code router) or else transformers' default `_init_weights` (a remote-code norm whose constructor writes ones). A tensor none of them draws is refused by name.
+The model is built from the config on the meta device and drawn on CPU by the family's own `_init_weights`, one module at a time, under a seed hashed from the run's `seed` and the module's name; a fused expert bank is drawn one expert at a time, with the expert's index in the key (`halo/model_loading/parallel/keyed_init.py`). The weights depend only on the seed and the config: every rank and every layout of a job starts from the same ones, and the run's global random state is left untouched. Hosts of different ATen CPU capability (AVX512, or `ATEN_CPU_CAPABILITY=default`) can draw different values for one seed. They match `from_config`'s distribution, not its values, so one seed draws other weights than `from_config` does. A parameter the family's `_init_weights` leaves undrawn takes what `from_config` gives it, under the same key: its module's own `reset_parameters` (a remote-code router) or else transformers' default `_init_weights` (a remote-code norm whose constructor writes ones). A tensor none of them draws is refused by name.
 
-Data parallelism (DDP, FSDP2, `ep1`), EP, CP, EP+CP, attention-only TP on a MoE and EP+TP are supported: each holds the whole model on a rank, so every rank draws it on CPU, a node's ranks at a time, and the loader shards it as it shards a checkpoint. Under EP that is the host memory `ep_lazy_loading: false` costs, a full model per rank. The copies several ranks hold of one parameter come from one rank as well, since DDP broadcasts rank 0's weights and the FSDP2 wrap gives every HSDP replica the first replica's shards and every FSDP-ignored parameter DP rank 0's copy ([Data Parallelism → HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
+Every layout draws, in one of four ways:
+
+- **The whole model on every rank:** data parallelism (DDP, FSDP2, `ep1`), CP, attention-only TP on a MoE, and EP with `ep_lazy_loading: false` hold the whole model on a rank. Every rank draws it on CPU, a node's ranks at a time, and the loader shards it as it shards a checkpoint.
+- **Each rank's part:** the lazy EP loader (EP, EP+CP and EP+TP) and the PP stage loader plan the config-built model as they plan a checkpoint, and each rank draws only what it keeps (`halo/model_loading/parallel/sharded_init.py`). An EP rank draws its slice of every expert bank and the rest of the model, and a stage draws its layers, keyed on their names in the unsplit model. No rank holds the whole model, on the host or the GPU.
+- **ETP:** the plan splits the expert axis across EP ranks only, and ETP narrows each expert after the draw, as it narrows a loaded one. So an EP+ETP rank draws its EP slice of every expert bank at full width on CPU, `expert_tp_size` times the expert weights it keeps, and pure ETP draws the whole model on every rank.
+- **Dense TP:** every rank draws the whole dense model on CPU, a node's ranks at a time, and HF's `tp_plan` load keeps its shard of that draw, as it keeps its shard of a checkpoint.
+
+An EP rank's slice holds its experts' rows of the whole draw, and a stage holds the unsplit model's layers, so every layout starts from the same weights. A family whose lazy load was never checked against `from_pretrained` (`supports_lazy_loading=False`, Cohere2 MoE) draws the whole model under EP and is refused under PP, as its checkpoint is. The copies several ranks hold of one parameter come from one rank as well, since DDP broadcasts rank 0's weights and the FSDP2 wrap gives every HSDP replica the first replica's shards and every FSDP-ignored parameter DP rank 0's copy ([Data Parallelism → HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
 
 A resumed run restores its checkpoint. Where the policy loads from the checkpoint it draws nothing: EP layers, CP and TP, which at the default `use_grouped_gemm: true` is every stock torchrun run ([Resuming training](../reference/checkpoints.md#resuming-training)). A `use_grouped_gemm: false` run with no EP, CP or TP, and a resume from an adapter checkpoint, first draw the keyed weights, and the trainer restores the checkpoint over them. A GptOss run's sinks keep the from-scratch handling they started with, so `reset_sinks` never neutralizes the trained ones.
 
-Six refusals:
+Five refusals:
 
-- **PP, ETP or dense TP** raise `NotImplementedError`: those loaders read only their own part of a checkpoint and have no random-init route.
 - **Quantization** raises — QLoRA loads pretrained weights.
 - **`frozen_quantized_experts`** raises: the random-init route builds bf16 experts and never reaches the lazy loader that installs the release's packed banks, so the adapters would train over random experts.
 - **A multimodal checkpoint** raises at the VLM load; `text_only_model: true` routes it to the text-only sibling, which does random-init.
@@ -41,9 +47,9 @@ model_init_kwargs:
   num_attention_heads: 16
 ```
 
-### Large models, PP, ETP or dense TP
+### A random-init checkpoint ahead of the job
 
-Under PP, ETP or dense TP, or where a whole model per rank does not fit in host memory, materialize the random-init checkpoint once outside the distributed job, then train from it. The host memory is saved only by a loader that reads just its rank's part of the checkpoint: lazy EP, PP and dense TP. Data parallelism, CP and attention-only TP on a MoE hold a whole model per rank either way:
+Where a route that draws the whole model on every rank (data parallelism, CP, attention-only TP, dense TP, or EP with `ep_lazy_loading: false`) cannot fit it in each rank's host memory, materialize the random-init checkpoint once outside the distributed job, then train from it. A checkpoint saves the host memory only for a loader that reads just its rank's part: lazy EP, PP and dense TP. Lazy EP and PP draw only their part from scratch as well. Data parallelism, CP and attention-only TP on a MoE hold a whole model per rank either way:
 
 ```python
 import torch
@@ -58,7 +64,7 @@ model.save_pretrained("/mnt/init/fresh")
 AutoTokenizer.from_pretrained("Qwen/Qwen3-30B-A3B").save_pretrained("/mnt/init/fresh")
 ```
 
-`build_keyed_model` is the draw `init_from_scratch` makes, so at the run's `seed` this checkpoint holds the weights a supported layout would start from. `from_config` draws other values from the same distribution. Point `model_name_or_path` at that directory and drop `init_from_scratch`. For GptOss also set `reset_sinks: false`, as the default `true` would neutralize the sinks the draw gave it. Profile that artifact before committing to the long run ([benchmarks](../optimization/throughput-benchmarks.md#running-benchmarks)).
+`build_keyed_model` is the draw `init_from_scratch` makes, so at the run's `seed` this checkpoint holds the weights every layout would start from. `from_config` draws other values from the same distribution. Point `model_name_or_path` at that directory and drop `init_from_scratch`. For GptOss also set `reset_sinks: false`, as the default `true` would neutralize the sinks the draw gave it. Profile that artifact before committing to the long run ([benchmarks](../optimization/throughput-benchmarks.md#running-benchmarks)).
 
 ## Raw-text data preparation
 

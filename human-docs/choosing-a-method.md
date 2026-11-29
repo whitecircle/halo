@@ -54,9 +54,11 @@ Pretraining runs `sft` on raw text that you tokenize offline first
 `init_from_scratch: true`.
 
 From-scratch runs start from the same weights on every layout for one `seed`.
-Some layouts can't draw the weights, and every rank builds the whole model in host
-memory first. Past either limit, create the random-init checkpoint in a separate
-step and train from it. [Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗
+Under EP and PP each rank builds only its own part of the model (with expert TP,
+its experts at full width). Under data parallelism, CP, TP and pure expert TP
+every rank builds the whole model in host memory first, and
+past that limit you create the random-init checkpoint in a separate step and train
+from it. [Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗
 lists the layouts.
 
 ## Extra infrastructure
