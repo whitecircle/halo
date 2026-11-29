@@ -55,7 +55,10 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
   Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
   `:vllm-0.1.dev25249-1.3.0rc2`.
 
-To build from source instead (no token or registry login):
+A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
+
+To build from source (no token or registry login):
 
 ```bash
 make build-blackwell     # or: make build-hopper

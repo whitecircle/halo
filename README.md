@@ -120,7 +120,8 @@ the images are architecture-specific. The RL inference images are published alon
 Inkling 2 is served from its own vLLM image. [Registry](agent-docs/infrastructure/docker.md#registry) lists its
 tag and pin, and [Inkling 2](agent-docs/models/inkling2.md#rollouts) has the commands that serve and train with it.
 
-To build locally instead:
+A published image holds its release's dependencies, so run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases. To run `main`, build the image from your checkout:
 ```bash
 # B200/B300: FA4 + FA2 + DeepEP
 make build-blackwell
