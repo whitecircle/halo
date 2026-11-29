@@ -14,12 +14,11 @@ from unittest.mock import patch
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM, MistralConfig, MistralForCausalLM
 
-from halo.hardware import is_blackwell_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.backend_setup import patch_transformers_flash_varlen_int_seqlen, warm_fa4_kernels
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from tests.common.flex_sliding import train_row
-from tests.common.harness import gpu_test_main, record_check
+from tests.common.harness import gpu_test_main, record_check, skip_unless_blackwell
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -155,10 +154,8 @@ def check_fa4_compiles_nothing_after_the_warmup(name: str) -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="fa4_warmup_variants")
 def run(ctx) -> dict:
+    skip_unless_blackwell("the FA4 warm-up rows")
     checks: dict[str, bool] = {}
-    if not is_blackwell_gpu():
-        log("  skipped: FlashAttention 4 needs a Blackwell GPU")
-        return {"checks": checks}
     ensure_fa4_kernel_cache_env()
     patch_transformers_flash_varlen_int_seqlen()
     for name in MODELS:
