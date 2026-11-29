@@ -1,14 +1,30 @@
 # Installation
 
-Halo runs inside a Docker image that holds the whole Python stack: PyTorch 2.11
-(CUDA 13), Transformers, TRL, Flash Attention and DeepEP. Don't `pip install`
-Halo on the host; the compiled kernels exist only in the image.
+Halo runs inside a Docker (or rootless Podman) image that holds the whole Python
+stack: PyTorch 2.11 (CUDA 13), Transformers, TRL, Flash Attention and DeepEP.
+Don't `pip install` the training stack on the host; the compiled kernels exist
+only in the image.
+
+For a host-side CLI and Python SDK that checks your setup, pulls the right
+image, and launches containers for you without compiling any ML dependencies,
+install `whitehalo`:
+
+```bash
+pip install whitehalo
+whitehalo doctor
+whitehalo setup
+whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+```
+
+See [The `whitehalo` launcher and Python SDK](whitehalo.md) for Python SDK
+usage, rootless Podman, and agent-native JSON mode. The manual steps below
+show the underlying repo + Docker workflow directly.
 
 The host needs an NVIDIA driver R580 or newer
 ([Docker](../agent-docs/infrastructure/docker.md) ↗), Docker with the NVIDIA
-Container Toolkit, and git. The images are x86_64 only, so Grace-based
-GB200/GB300 hosts (aarch64) need an arm64 build, which the Dockerfile does not
-provide.
+Container Toolkit (or rootless Podman with NVIDIA CDI), and git. The images are
+x86_64 only, so Grace-based GB200/GB300 hosts (aarch64) need an arm64 build,
+which the Dockerfile does not provide.
 
 ## 1. Clone the repo
 
