@@ -94,9 +94,10 @@ print(f"Submitted HF Job: {job.id} ({job.url})")
 ### Using the `whitehalo` CLI inside a Job
 
 If you want `whitehalo`'s strict `--request-json`, structured JSON output, or
-typed `InlineConfig` staging inside the container, invoke `uvx whitehalo` (zero
-`torch` reinstall; `whitehalo` auto-detects that it is already inside a Halo
-container and runs directly without Docker):
+typed `InlineConfig` staging inside the container, invoke
+`uvx whitehalo==1.3.0rc2` (zero `torch` reinstall; installs from PyPI in ~0.1s,
+auto-detects that it is already inside a Halo container, and runs directly
+without Docker):
 
 ```python
 import os
@@ -106,7 +107,7 @@ job = run_job(
     image="public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2",
     command=[
         "uvx",
-        "whitehalo",
+        "whitehalo==1.3.0rc2",
         "launch",
         "sft",
         "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
@@ -147,14 +148,14 @@ hf jobs run --dry-run \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
 Remove `--dry-run` and pass `--detach` to submit (you can also replace
-`uvx whitehalo launch` with `halo launch` to use the baked-in CLI directly):
+`uvx whitehalo==1.3.0rc2 launch` with `halo launch` to use the baked-in CLI directly):
 
 ```bash
 export HF_TOKEN=hf_...
@@ -170,7 +171,7 @@ hf jobs run --detach \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
@@ -233,7 +234,7 @@ hf jobs run --detach \
   -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo launch sft /configs/sft-custom.yaml
+  uvx whitehalo==1.3.0rc2 launch sft /configs/sft-custom.yaml
 ```
 
 You can also mount a Hub dataset repository read-only without copying it into
@@ -254,7 +255,7 @@ hf jobs run --detach \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
+  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
     --output_dir=/outputs/qwen3-4b-full
 ```
 
@@ -274,7 +275,7 @@ hf jobs run --detach \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2 -- \
-  uvx whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --attn_implementation=sdpa \
     --output_dir=/outputs/qwen3-4b-rtx6000 \
     --report_to=none
@@ -312,7 +313,7 @@ hf jobs run --detach \
   -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  bash -lc 'uvx whitehalo launch grpo/online /configs/grpo-online.yaml --nproc 4 -- \
+  bash -lc 'uvx whitehalo==1.3.0rc2 launch grpo/online /configs/grpo-online.yaml --nproc 4 -- \
     --vllm_server_host="${HF_NETWORK_GROUP_PREFIX}vllm" \
     --vllm_server_port=8000 \
     --output_dir=/outputs/grpo-online'
