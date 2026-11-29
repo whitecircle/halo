@@ -15,9 +15,20 @@
 <p align="center">
   <a href="https://whitecircle.com/research/halo"><strong>Blog post</strong></a> ·
   <a href="https://whitecircle.com/halo/docs"><strong>Docs</strong></a> ·
+  <a href="https://pypi.org/project/whitehalo/"><strong>PyPI (<code>whitehalo</code>)</strong></a> ·
   <a href="examples/"><strong>Examples</strong></a> ·
   <a href="https://whitecircle.com/halo/docs/performance"><strong>Benchmarks</strong></a>
 </p>
+
+<br/>
+
+```bash
+pip install whitehalo          # zero-torch launcher & Python SDK (Docker or rootless Podman)
+whitehalo doctor && whitehalo setup
+whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+```
+
+> Or from Python: `import whitehalo as wh; wh.setup(); wh.sft(wh.example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"))` — see [`whitehalo` docs](human-docs/whitehalo.md) or [Quick start](#quick-start) for manual Docker setup.
 
 <br/>
 
