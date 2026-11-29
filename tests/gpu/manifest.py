@@ -602,6 +602,8 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_lowp_production.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_frozen_bank_fused_dequant.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    # pytorch/pytorch#196678: forced cuDNN on an affected Hopper is the control, so the guard's check is not vacuous.
+    "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
@@ -655,6 +657,25 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_muon.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_muon_fsdp.py": TestSpec(nproc=2, markers=("gpu", "full", "2gpu"), timeout=1000),
     "optimizers/test_muon_fsdp_qwen35.py": TestSpec(nproc=2, markers=("gpu", "full", "2gpu", "qwen3"), timeout=1000),
+    # init_from_scratch on every route that holds the whole model on a rank: each saves the keyed CPU draw bit for bit.
+    "parallelism/test_init_from_scratch_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "moe", "qwen3"),
+        args_matrix=tuple(
+            Row(f"--mode {mode}", nproc=2, markers=("gpu", "full", "2gpu", *axes, "moe", "qwen3"))
+            for mode, axes in (
+                ("fsdp", ()),
+                ("ep1", ("ep",)),
+                ("ep1_unsharded", ("ep",)),
+                ("ep2", ("ep",)),
+                ("tp2", ("tp",)),
+                ("cp2", ("cp",)),
+                ("ep2cp2", ("ep", "cp")),
+                ("ep2tp2", ("ep", "tp")),
+            )
+        ),
+        timeout=1200,
+    ),
     "parallelism/combined/test_ep_cp_correctness.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "cp", "moe", "gptoss"), timeout=600
     ),
@@ -1740,8 +1761,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     # Each row asserts logprobs only its own checkpoint's server can produce: VLLM_SERVER_URL serves
     # Qwen/Qwen3-30B-A3B-Instruct-2507 (MoE rows), HALO_TEST_VLLM_DENSE_SERVER_URL Qwen/Qwen3-0.6B (dense and
-    # one-process rows). --servers 2 rows skip without a second server in HALO_TEST_VLLM_SERVER_URLS. --resume rows run
-    # two trainers in one process and load the policy twice, hence the longest timeouts of their policy.
+    # one-process rows), HALO_TEST_VLLM_UNTIED_DENSE_SERVER_URL Qwen/Qwen3-8B (lora_head_fsdp_zero3, the untied_dense pass). --servers 2 rows
+    # skip without a second server in HALO_TEST_VLLM_SERVER_URLS. --resume rows run two trainers in one process and load
+    # the policy twice, hence the longest timeouts of their policy.
     "trainers/grpo/test_online_grpo_vllm_e2e.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "lora", "ep", "etp", "moe", "qwen3", "vllm_server"),
@@ -1760,6 +1782,8 @@ MANIFEST: dict[str, TestSpec] = {
             "--trainer sdpg --mode full_ep2 --chunked",
             "--trainer sdpg --mode lora_ep2 --chunked",
             "--trainer sdpg --mode lora_etp2 --chunked",
+            "--trainer online --mode lora_head_ep2 --chunked",
+            "--trainer sdpg --mode lora_head_ep2 --chunked",
             *(
                 f"--trainer {trainer} --mode {mode}"
                 for mode in ("full_ep1", "full_ep1_unsharded")
@@ -1808,6 +1832,14 @@ MANIFEST: dict[str, TestSpec] = {
                     "--trainer sdpg --mode lora_fsdp --resume",
                 ),
                 markers=("gpu", "full", "2gpu", "lora", "tp", "qwen3", "vllm_server"),
+                timeout=900,
+            ),
+            *_rows(
+                (
+                    "--trainer online --mode lora_head_fsdp_zero3 --chunked",
+                    "--trainer sdpg --mode lora_head_fsdp_zero3 --chunked",
+                ),
+                markers=("gpu", "full", "2gpu", "lora", "qwen3", "untied_dense", "vllm_server"),
                 timeout=900,
             ),
             *_rows(
@@ -2953,6 +2985,7 @@ ALL_MARKERS = (
     "sglang_server",
     "lora",
     "moe",
+    "untied_dense",
     "gptoss",
     "qwen3",
     "glm4",
