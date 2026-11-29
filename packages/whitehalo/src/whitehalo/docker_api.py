@@ -1,4 +1,4 @@
-"""Typed Docker & Podman (rootless/rootful) Engine API client over ``AF_UNIX`` (``h11``), TCP/HTTPS, or daemonless CLI."""
+"""Typed Docker & Podman (rootless/rootful) Engine API client over ``AF_UNIX``, TCP/HTTPS, or daemonless CLI."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from whitehalo.errors import (
     InvalidRequestError,
     ServerUnreachableError,
 )
-from whitehalo.transport import HttpResponse, ModernHttpTransport, UnixHttpTransport
+from whitehalo.transport import HttpResponse, ModernHttpTransport, UnixHttpTransport, strip_userinfo
 from whitehalo.types import (
     ContainerEngine,
     ContainerEngineInfo,
@@ -499,7 +499,7 @@ def _local_storage_free_bytes(path_str: str) -> tuple[Path | None, int | None]:
 
 
 class DockerEngineClient:
-    """Typed client for Docker and Podman (over ``AF_UNIX`` ``h11``, TCP/HTTPS ``niquests``, or daemonless Podman CLI)."""
+    """Typed client for Docker and Podman (over ``AF_UNIX``, TCP/HTTPS, or the daemonless Podman CLI)."""
 
     def __init__(
         self,
@@ -570,7 +570,7 @@ class DockerEngineClient:
         return merged
 
     def close(self) -> None:
-        """Release pooled Unix or TCP connections owned by this client."""
+        """Close the Unix socket or HTTP transport owned by this client."""
         if self._unix is not None:
             self._unix.close()
         if self._owns_http and self._http is not None:
@@ -599,26 +599,19 @@ class DockerEngineClient:
         except subprocess.SubprocessError as exc:
             raise DockerApiError(f"Podman CLI command failed: {exc}", retryable=True) from exc
 
-    def _tcp_tls_options(self, endpoint: TcpHttpEndpoint) -> tuple[str | bool | None, tuple[str, str] | None]:
-        verify: str | bool | None = None
-        cert: tuple[str, str] | None = None
-        if endpoint.cert_dir is not None:
-            ca_pem = endpoint.cert_dir / "ca.pem"
-            cert_pem = endpoint.cert_dir / "cert.pem"
-            key_pem = endpoint.cert_dir / "key.pem"
-            if ca_pem.is_file():
-                verify = str(ca_pem)
-            elif endpoint.tls_verify:
-                verify = True
-            if cert_pem.is_file() and key_pem.is_file():
-                cert = (str(cert_pem), str(key_pem))
-            elif cert_pem.is_file() or key_pem.is_file():
-                raise InvalidConfigError(
-                    f"Incomplete TLS client credentials in {endpoint.cert_dir}: both cert.pem and key.pem are required."
-                )
-        elif endpoint.tls_verify:
-            verify = True
-        return verify, cert
+    def _tcp_tls_options(self, endpoint: TcpHttpEndpoint) -> tuple[Path | None, tuple[Path, Path] | None]:
+        """Return the ``ca.pem`` to verify against (``None``: the system store) and the client cert/key pair."""
+        if endpoint.cert_dir is None:
+            return None, None
+        ca_pem = endpoint.cert_dir / "ca.pem"
+        cert_pem = endpoint.cert_dir / "cert.pem"
+        key_pem = endpoint.cert_dir / "key.pem"
+        if cert_pem.is_file() != key_pem.is_file():
+            raise InvalidConfigError(
+                f"Incomplete TLS client credentials in {endpoint.cert_dir}: both cert.pem and key.pem are required."
+            )
+        client_cert = (cert_pem, key_pem) if cert_pem.is_file() else None
+        return (ca_pem if ca_pem.is_file() else None), client_cert
 
     def _request(self, method: str, path: str, *, timeout_seconds: float | None = None) -> HttpResponse:
         if self._unix is not None:
@@ -627,18 +620,18 @@ class DockerEngineClient:
         assert self._http is not None
         base = self._endpoint.base_url.value.rstrip("/")
         url = f"{base}{path}"
-        verify, cert = self._tcp_tls_options(self._endpoint)
+        ca_file, client_cert = self._tcp_tls_options(self._endpoint)
         try:
             return self._http.request(
                 method,
                 url,
                 timeout_seconds=timeout_seconds,
-                verify=verify,
-                cert=cert,
+                ca_file=ca_file,
+                client_cert=client_cert,
             )
         except ServerUnreachableError as exc:
             raise DockerNotRunningError(
-                f"Cannot reach container engine at {self._endpoint.base_url.value}: {exc}"
+                f"Cannot reach container engine at {strip_userinfo(self._endpoint.base_url.value)}: {exc}"
             ) from exc
 
     def ping(self) -> bool:

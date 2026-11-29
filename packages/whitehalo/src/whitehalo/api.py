@@ -202,7 +202,7 @@ def _resolve_env_file_for_lint(policy: EnvFilePolicy, cwd: Path) -> Path | None:
 
 
 class HaloClient:
-    """Reusable, context-managed client owning pooled Docker/Podman and HTTP/3+HTTP/2 transports."""
+    """Reusable, context-managed client owning the Docker/Podman and HTTP transports."""
 
     def __init__(
         self,
@@ -255,7 +255,7 @@ class HaloClient:
         return self._catalog
 
     def close(self) -> None:
-        """Close pooled Unix socket and HTTP/3+HTTP/2 connections owned by this client."""
+        """Close the Unix socket and HTTP transports owned by this client."""
         for extra in self._extra_clients.values():
             extra.close()
         self._extra_clients.clear()
@@ -952,7 +952,7 @@ class HaloClient:
         return JobListReport(jobs=snapshots)
 
     def probe_server(self, request: ProbeServerRequest) -> RolloutServerProbe:
-        """Probe a vLLM or SGLang rollout server over HTTP/3, HTTP/2, or HTTP/1.1."""
+        """Probe a vLLM or SGLang rollout server's ``/health`` and ``/v1/models``."""
         return probe_rollout_server(request, http=self._http)
 
     def _prepare_engine_context(
@@ -1459,7 +1459,7 @@ def jobs(request: JobsRequest = _DEFAULT_JOBS) -> JobListReport:
 
 
 def probe_server(endpoint: EndpointUrl, *, timeout_seconds: float = 5.0) -> RolloutServerProbe:
-    """Probe a vLLM or SGLang rollout server over HTTP/3, HTTP/2, or HTTP/1.1."""
+    """Probe a vLLM or SGLang rollout server's ``/health`` and ``/v1/models``."""
     with HaloClient() as client:
         return client.probe_server(ProbeServerRequest(endpoint=endpoint, timeout_seconds=timeout_seconds))
 

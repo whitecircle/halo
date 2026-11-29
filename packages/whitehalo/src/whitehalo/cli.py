@@ -434,7 +434,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_images.add_argument("--arch", choices=[a.value for a in GpuArch], default=GpuArch.AUTO.value)
     p_images.add_argument("--version", default=None)
     p_images.add_argument("--moving", action="store_true")
-    p_images.add_argument("--check-remote", action="store_true", help="Probe ECR Public manifests over HTTP/2+3.")
+    p_images.add_argument("--check-remote", action="store_true", help="Check that the images exist on ECR Public.")
     _add_request_json_arg(p_images)
     _add_format_arg(p_images)
 
@@ -444,7 +444,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_request_json_arg(p_jobs)
     _add_format_arg(p_jobs)
 
-    p_probe = sub.add_parser("probe-server", help="Probe a vLLM or SGLang rollout server over HTTP/3+2.")
+    p_probe = sub.add_parser("probe-server", help="Probe a vLLM or SGLang rollout server.")
     p_probe.add_argument("endpoint", nargs="?", default=None, help="Server URL, e.g. http://127.0.0.1:8000")
     p_probe.add_argument("--timeout", type=float, default=5.0)
     _add_request_json_arg(p_probe)
@@ -505,8 +505,7 @@ def _render_text(data: object) -> str:
         return (
             f"whitehalo {data.package_version} (Halo {data.halo_version})\n"
             f"registry: {data.registry}/{data.repository}\n"
-            f"vllm: {data.vllm_version} | vllm-inkling2: {data.vllm_inkling2_version} | sglang: {data.sglang_version}\n"
-            f"dependency quarantine: {data.quarantine_days} days"
+            f"vllm: {data.vllm_version} | vllm-inkling2: {data.vllm_inkling2_version} | sglang: {data.sglang_version}"
         )
     if isinstance(data, PreflightReport):
         lines = [f"mode: {data.mode.value} | ready: {'yes' if data.ok else 'no'}"]
