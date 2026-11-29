@@ -181,11 +181,11 @@ def test_the_merge_loads_what_the_run_adapted_where_peft_rewrites_the_saved_targ
 
 
 def _report_host_memory(monkeypatch, cpu_bytes: int) -> None:
-    """The probe transformers' and accelerate's ``auto`` device maps read reports ``cpu_bytes`` of host memory."""
-    probe = accelerate.utils.modeling.get_max_memory
+    """The probe transformers' and accelerate's ``auto`` device maps read reports ``cpu_bytes`` of host memory and no
+    GPU, which the map would fill first."""
 
     def small_host(max_memory=None):
-        return {**probe(max_memory), "cpu": cpu_bytes}
+        return {"cpu": cpu_bytes}
 
     monkeypatch.setattr(accelerate.utils.modeling, "get_max_memory", small_host)
     monkeypatch.setattr(transformers.integrations.accelerate, "accelerate_max_memory", small_host)
