@@ -16,7 +16,7 @@ from halo.data.pipeline.prompt_completion import (
     tokenize_completions_jointly,
     tokenize_prompt_completions,
 )
-from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected_rows
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
@@ -53,19 +53,22 @@ def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]])
     return n
 
 
+_REPLY_SIDES = ("chosen", "rejected")
+
+
 def is_empty_reply(message: Mapping[str, Any]) -> bool:
-    """An assistant turn with no tool call whose content is ``None``, empty or blank, as a string or as text chunks."""
-    if message.get("tool_calls"):
-        return False
-    content = message.get("content")
-    if content is None:
-        return True
-    if isinstance(content, str):
-        return not content.strip()
-    return all(
-        isinstance(chunk, Mapping) and chunk.get("type") == "text" and not (chunk.get("text") or "").strip()
-        for chunk in content
-    )
+    """An assistant turn with no tool call and no content (:func:`is_content_bearing`): ``None``, empty or blank, as a
+    string or as text chunks. A turn holding only ``reasoning_content`` is empty too, since its answer is."""
+    return not message.get("tool_calls") and not is_content_bearing(message.get("content"))
+
+
+def _ends_on_an_empty_reply(side: Any) -> bool:
+    last = side[-1] if isinstance(side, list) and side else None
+    return isinstance(last, Mapping) and last.get("role") == "assistant" and is_empty_reply(last)
+
+
+def _has_a_reply_on_each(*sides: Any) -> bool:
+    return not any(_ends_on_an_empty_reply(side) for side in sides)
 
 
 def has_a_reply_on_both_sides(row: Mapping[str, Any]) -> bool:
@@ -73,35 +76,43 @@ def has_a_reply_on_both_sides(row: Mapping[str, Any]) -> bool:
     (:func:`is_empty_reply`). Against a real reply an empty one teaches when to end the turn, not which reply is
     better, and a template that checks content (Mistral's) refuses to render it. A side that is missing or does not
     end on an assistant turn passes, for :func:`normalize_preference_row` to refuse by name."""
-    for field in ("chosen", "rejected"):
-        side = row.get(field)
-        last = side[-1] if isinstance(side, list) and side else None
-        if isinstance(last, Mapping) and last.get("role") == "assistant" and is_empty_reply(last):
-            return False
-    return True
+    return _has_a_reply_on_each(*(row.get(field) for field in _REPLY_SIDES))
 
 
-def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int = DATASET_NUM_PROC) -> Dataset:
-    """COLLECTIVE: the pairs :func:`has_a_reply_on_both_sides` keeps, with the count line, before any template map. A
-    split the filter empties raises on every rank."""
+def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int | None = DATASET_NUM_PROC) -> Dataset:
+    """COLLECTIVE: the pairs :func:`has_a_reply_on_both_sides` keeps, with the count line, before any template sees
+    them. It reads the two reply columns alone, so no image is decoded. A split the filter empties raises on every
+    rank."""
+    columns = [field for field in _REPLY_SIDES if field in (dataset.column_names or ())]
+    if not columns:
+        return dataset
     before = len(dataset)
     dataset = coordinated_filter(
         dataset,
-        has_a_reply_on_both_sides,
+        _has_a_reply_on_each,
         desc=f"Dropping {split_name} preference pairs with an empty reply",
         num_proc=num_proc,
+        input_columns=columns,
     )
     # A per-rank fact on a presharded corpus, agreed so the raise lands on every rank at once.
     if agree_probe_across_ranks(
         before > 0 and len(dataset) == 0, f"the {split_name} split", "split emptied by the empty-reply filter"
     ):
         raise ValueError(
-            f"All {before} pairs of the {split_name} split have an empty or blank chosen or rejected reply on at "
-            f"least one data-parallel rank, so none is left to train on. Check the dataset's chosen and rejected "
-            f"columns."
+            f"The {split_name} split has no pair left on at least one data-parallel rank: each one has an empty or "
+            f"blank chosen or rejected reply. Check the dataset's chosen and rejected columns."
         )
     report_rejected_rows(before, len(dataset), f"the {split_name} split (an empty or blank chosen or rejected reply)")
     return dataset
+
+
+def drop_empty_reply_pairs_from_splits(ds, num_proc: int | None) -> tuple[Dataset, Dataset | None]:
+    """COLLECTIVE: ``(train, test)`` through :func:`drop_empty_reply_pairs`, ``test`` ``None`` where ``ds`` has none."""
+    test = ds.get("test")
+    return (
+        drop_empty_reply_pairs(ds["train"], "train", num_proc),
+        None if test is None else drop_empty_reply_pairs(test, "test", num_proc),
+    )
 
 
 def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:

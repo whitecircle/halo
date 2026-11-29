@@ -3,15 +3,18 @@
 every template: Mistral Small 4's refuses to render an empty assistant turn and would stop the run, and an accepting
 template would train on a pair that only teaches when to end the turn."""
 
+import datetime
 import logging
+import os
 from types import SimpleNamespace
 
 import pytest
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Image, Sequence
 from jinja2 import TemplateError
 
 from halo.data.pipeline.preferences import drop_empty_reply_pairs, has_a_reply_on_both_sides, is_empty_reply
 from halo.entrypoints import data_setup
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import MISTRAL3_119B_MOE
 from tests.common.tiny_models import CONTENT_ONLY_CHAT_TEMPLATE, word_level_tokenizer
 from tests.common.tokenizers import load_cached_tokenizer
@@ -19,6 +22,9 @@ from tests.common.tokenizers import load_cached_tokenizer
 PROMPT = [{"role": "user", "content": "Capital of France?"}]
 REAL = "Paris."
 CALL = {"type": "function", "function": {"name": "lookup", "arguments": {"city": "Paris"}}}
+WORLD_SIZE = 2
+# Far below a real barrier wait, so a hung rank fails the test instead of stalling the suite.
+PG_TIMEOUT_SEC = 15
 
 
 def _pair(chosen, rejected="France capital is Paris I think."):
@@ -37,8 +43,11 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         ({"role": "assistant", "content": " \n\t"}, True),
         ({"role": "assistant", "content": []}, True),
         ({"role": "assistant", "content": [{"type": "text", "text": "  "}]}, True),
+        ({"role": "assistant", "content": "", "reasoning_content": "The capital is Paris."}, True),
         ({"role": "assistant", "content": REAL}, False),
         ({"role": "assistant", "content": [{"type": "text", "text": REAL}]}, False),
+        ({"role": "assistant", "content": [{"type": "image"}]}, False),
+        ({"role": "assistant", "content": [{"type": "text", "text": " "}, {"type": "image"}]}, False),
         ({"role": "assistant", "content": None, "tool_calls": [CALL]}, False),
         ({"role": "assistant", "content": "", "tool_calls": [CALL]}, False),
     ],
@@ -48,8 +57,11 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         "blank",
         "no_chunks",
         "blank_chunk",
+        "reasoning_only",
         "text",
         "text_chunk",
+        "image_chunk",
+        "blank_text_and_image_chunks",
         "tool_call_no_content",
         "tool_call_empty_content",
     ],
@@ -79,16 +91,17 @@ def test_a_side_that_does_not_end_on_an_assistant_turn_is_left_to_normalization(
     assert has_a_reply_on_both_sides(row)
 
 
-def _prepare(tokenizer, rows, tmp_path, monkeypatch):
+def _prepare(tokenizer, rows, tmp_path, monkeypatch, *, is_vlm_data=False, splits=None):
     prepared = {}
     monkeypatch.setattr(data_setup, "log_script_dataset_examples", lambda datasets, *_: prepared.update(datasets))
     args = SimpleNamespace(
         tools_field=None, reasoning_effort_field=None, generate_eval_examples=True, num_eval_examples=1
     )
     training_config = SimpleNamespace(dataset_num_proc=None, output_dir=str(tmp_path), report_to=["none"])
-    splits = DatasetDict(train=Dataset.from_list(rows), test=Dataset.from_list(rows))
+    if splits is None:
+        splits = DatasetDict(train=Dataset.from_list(rows), test=Dataset.from_list(rows))
     data_setup.prepare_script_preference_data(
-        args, training_config, splits, tokenizer, is_vlm_data=False, generation_max_prompt_length=None
+        args, training_config, splits, tokenizer, is_vlm_data=is_vlm_data, generation_max_prompt_length=None
     )
     return prepared
 
@@ -122,6 +135,22 @@ def test_an_accepting_template_loses_the_empty_reply_pair_too(tmp_path, monkeypa
     assert "Filtered out 1/2 examples (50.0%)" in caplog.text
 
 
+def test_image_rows_lose_the_empty_reply_pair_without_an_image_decoded(tmp_path, monkeypatch):
+    """The trainers template image rows themselves (SMPO's tokenize, vision DPO), so the filter runs on that arm too.
+    The images are bytes no decoder opens: the filter reads the two reply columns alone."""
+    rows = [_pair(REAL), _pair(REAL, rejected="")]
+    for row in rows:
+        row["images"] = [{"bytes": b"not an image", "path": None}]
+    split = Dataset.from_list(rows).cast_column("images", Sequence(Image()))
+    splits = DatasetDict(train=split, test=split)
+
+    prepared = _prepare(None, None, tmp_path, monkeypatch, is_vlm_data=True, splits=splits)
+
+    for split_name in ("train", "test"):
+        assert len(prepared[split_name]) == 1, f"the {split_name} split kept the empty-reply pair"
+        assert prepared[split_name]["rejected"][0][-1]["content"] != ""
+
+
 def test_a_reply_holding_tool_calls_and_no_content_is_kept():
     call = {"role": "assistant", "content": None, "tool_calls": [CALL]}
     rows = Dataset.from_list([{**_pair(REAL), "rejected": [call]}])
@@ -130,13 +159,39 @@ def test_a_reply_holding_tool_calls_and_no_content_is_kept():
 
 def test_a_split_the_filter_empties_raises():
     rows = Dataset.from_list([_pair(""), _pair(REAL, rejected=" ")])
-    with pytest.raises(ValueError, match="All 2 pairs of the train split have an empty or blank"):
+    with pytest.raises(ValueError, match="The train split has no pair left on at least one data-parallel rank"):
         drop_empty_reply_pairs(rows, "train", num_proc=None)
 
 
 def test_a_split_with_no_rows_to_begin_with_is_not_refused():
     rows = Dataset.from_list([_pair(REAL)]).select([])
     assert len(drop_empty_reply_pairs(rows, "test", num_proc=None)) == 0
+
+
+def _worker(rank: int, tmp_dir: str) -> None:
+    # A presharded corpus: rank 0's shard holds real pairs, rank 1's only empty replies.
+    rows = [_pair(REAL), _pair("Lyon.")] if rank == 0 else [_pair(""), _pair(REAL, rejected=" ")]
+    try:
+        drop_empty_reply_pairs(Dataset.from_list(rows), "train", num_proc=None)
+        outcome = "NO RAISE"
+    except Exception as e:
+        outcome = f"{type(e).__name__}: {e}"
+    with open(os.path.join(tmp_dir, f"result_{rank}.txt"), "w") as fh:
+        fh.write(outcome)
+
+
+def test_a_split_emptied_on_one_rank_raises_on_every_rank(tmp_path):
+    """Rank 0 keeps its pairs and still raises, so no rank goes on to a collective its peer never reaches."""
+    run_gloo_ranks(
+        _worker,
+        WORLD_SIZE,
+        str(tmp_path),
+        pg_timeout=datetime.timedelta(seconds=PG_TIMEOUT_SEC),
+        env={"HF_DATASETS_CACHE": str(tmp_path / "hf_datasets")},
+    )
+    for rank in range(WORLD_SIZE):
+        result = (tmp_path / f"result_{rank}.txt").read_text()
+        assert result.startswith("ValueError: The train split has no pair left"), f"rank {rank}: {result}"
 
 
 if __name__ == "__main__":

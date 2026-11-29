@@ -173,6 +173,20 @@ def test_a_text_checkpoint_refuses_image_data_it_would_drop(tmp_path, dataset, y
         _run_rewards(tmp_path, dataset, yaml_body=yaml_body, model_type="qwen3")
 
 
+@pytest.mark.parametrize("modality", ["text", "image"])
+def test_the_reward_script_drops_a_pair_with_an_empty_reply(tmp_path, modality):
+    """Before TRL's text tokenize map and the VLM render, whose templates would see the empty turn."""
+    rows = [make_row(), make_row(rejected="")]
+    if modality == "text":
+        rows = [{side: row[side] for side in _SIDES} for row in rows]
+    split = Dataset.from_list(rows)
+    captured, *_ = _run_rewards(tmp_path, DatasetDict({"train": split, "test": split}))
+
+    for key in ("train_dataset", "eval_dataset"):
+        assert len(captured[key]) == 1, f"{key} kept the empty-reply pair"
+        assert captured[key]["rejected"][0][-1]["content"] == "A blue circle"
+
+
 def test_a_text_checkpoint_on_text_pairs_stays_a_text_run(tmp_path):
     captured, tokenizer, _processor, processor_loader = _run_rewards(tmp_path, _dataset(), model_type="qwen3")
     assert captured["processing_class"] is tokenizer

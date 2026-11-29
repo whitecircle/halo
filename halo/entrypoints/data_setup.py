@@ -18,7 +18,7 @@ from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc, run_load_rank_first
 from halo.data.pipeline.preferences import (
-    drop_empty_reply_pairs,
+    drop_empty_reply_pairs_from_splits,
     prepare_generative_dataset,
     prepare_preference_datasets,
 )
@@ -616,15 +616,15 @@ def prepare_script_preference_data(
     generation_max_prompt_length: int | None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
-    pass through: both trainers chat-template and tokenize them themselves."""
+    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
     generate_dataset = None
+    num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
+    # Before every template, the trainers' image renders included, and the generation prompts are the eval rows.
+    train_split, test_split = drop_empty_reply_pairs_from_splits(ds, num_proc)
     if is_vlm_data:
-        train_dataset, eval_dataset = ds["train"], ds.get("test")
+        train_dataset, eval_dataset = train_split, test_split
     else:
-        num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
         template_columns = template_column_kwargs(args)
-        # Before both template maps, so no template sees an empty reply and the generation prompts are the eval rows.
-        train_split, test_split = (drop_empty_reply_pairs(ds[split], split, num_proc) for split in ("train", "test"))
         train_dataset, eval_dataset = prepare_preference_datasets(
             train_split, test_split, tokenizer, num_proc=num_proc, **template_columns
         )
