@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""The code-contests notes harness: a turn's message and notes come before its actions, the notes and every message
-survive tool turns, a turn of text alone goes on, the size cap binds but is never stated, and every turn's
-prompt is rebuilt from the history alone, so the trainer's per-turn render reads what the engine was sent."""
+"""The code-contests notes harness: a turn's message and notes come before its actions, a section's header may name its
+own mode, the notes and every message survive tool turns, a turn of text alone goes on, the size cap binds but is
+never stated, and every turn's prompt is rebuilt from the history alone, so the trainer's per-turn render reads what
+the engine was sent."""
 
 import json
 
@@ -16,7 +17,8 @@ from halo.environments.tasks.coding.code_contests_prompts import (
     NOTES_CHECK_DESCRIPTIONS,
     NOTES_CHECKS,
 )
-from halo.environments.tools.notes import NotesConfig, notes_after_call
+from halo.environments.tools.definitions import ToolCallRefused
+from halo.environments.tools.notes import NOTES_TOOL, NotesConfig, notes_after_call, notes_from_messages
 from halo.trainers.grpo.environmental.environmental_rules import reject_whole_trajectory_render_of_rewritten_view
 
 _ECHO = "print(int(input()) + 1)"
@@ -57,9 +59,47 @@ def test_one_call_writes_several_sections_and_leaves_the_others():
     assert notes_after_call({}, "plain text without headers", None, 200) == {"main": "plain text without headers"}
 
 
+def test_an_append_of_what_a_section_already_ends_with_adds_no_copy():
+    """A call that resends unchanged sections in append mode would stack copies of them; text new to the section's end
+    still appends, a repeat of an earlier line included."""
+    notes = {"problem": "n <= 1e5", "tests": "sample ok"}
+    resent = notes_after_call(notes, "## problem\nn <= 1e5\n## tests\nlarge ok", "append", 200)
+    assert resent == {"problem": "n <= 1e5", "tests": "sample ok\nlarge ok"}
+    assert notes_after_call(resent, "## tests (append)\nlarge ok  \n", None, 200) == resent
+    assert (
+        notes_after_call(resent, "## tests (append)\nsample ok", None, 200)["tests"]
+        == "sample ok\nlarge ok\nsample ok"
+    )
+    # Only whole lines: text a line merely ends with is new.
+    assert notes_after_call({"tests": "run 2: n=10 ok"}, "## tests (append)\n0 ok", None, 200) == {
+        "tests": "run 2: n=10 ok\n0 ok"
+    }
+
+
 def test_a_long_section_name_is_a_header_not_body_text():
     name = "observations about the constraints and the bound on k"
     assert notes_after_call({}, f"## {name}\nk <= n", None, 200) == {name: "k <= n"}
+
+
+def test_a_header_naming_a_mode_gives_that_section_alone_its_mode():
+    """One call appends to one section and replaces another, which a mode per call cannot; the name is kept bare."""
+    notes = {"tests": "sample ok", "next": "run a large case"}
+    appended = {"tests": "sample ok\nlarge case ok", "next": "submit"}
+    assert notes_after_call(notes, "## tests (append)\nlarge case ok\n## next\nsubmit", None, 200) == appended
+    assert notes_after_call(notes, "## next (replace)\nsubmit\n## tests\nlarge case ok", "append", 200) == appended
+    assert notes_after_call(notes, "## next (replace)\n", "append", 200) == {"tests": "sample ok"}
+
+
+def test_a_header_naming_no_mode_keeps_its_whole_name_and_takes_the_calls_mode():
+    notes = notes_after_call({"next": "run"}, "## idea (draft)\ngreedy\n## next  \nsubmit", "append", 200)
+    assert notes == {"next": "run\nsubmit", "idea (draft)": "greedy"}
+
+
+def test_the_size_cap_counts_the_bare_name_and_refuses_a_section_that_names_its_mode():
+    text = "## tests (append)\nabc"
+    assert notes_after_call({}, text, None, len("tests" + "abc")) == {"tests": "abc"}
+    with pytest.raises(ToolCallRefused, match="over their size limit"):
+        notes_after_call({"tests": "xyz"}, text, None, len("tests" + "abc"))
 
 
 def test_a_turn_can_analyse_note_and_act_and_the_next_prompt_carries_the_notes():
@@ -88,6 +128,20 @@ def test_the_notes_are_a_turn_of_their_own_never_inside_a_tool_output():
     step = _turn(env, ids, "", ("notes", {"text": "## idea\nn + 1"}), ("python_repl", {"code": _ECHO, "stdin": "1\n"}))
     assert all("<notes" not in m["content"] for m in step.observation if m["role"] == "tool")
     assert step.observation[-1] == {"role": "user", "content": "<notes>\n## idea\nn + 1\n</notes>"}
+
+
+def test_a_saved_call_whose_header_names_a_mode_replays_to_the_notes_it_saved():
+    """The view replays the history's calls, so the notes the next prompt shows are the ones the call saved."""
+    env = _env(notes={})
+    ids, _ = _reset(env)
+    _turn(env, ids, "", ("notes", {"text": "## tests\nsample ok\n## next\nrun a large case"}))
+    step = _turn(env, ids, "", ("notes", {"text": "## tests (append)\nlarge case ok\n## next\nsubmit"}))
+    saved = {"tests": "sample ok\nlarge case ok", "next": "submit"}
+    assert step.observation[-2]["content"] == "Notes saved; sections: tests, next."
+    assert step.trajectory.info[NOTES_KEY] == saved
+    messages = env.get_trajectories(ids)[0].messages
+    assert notes_from_messages(messages, env.registry.get(NOTES_TOOL), env.notes.max_chars) == saved
+    assert _notes_block(step.observation) == "<notes>\n## tests\nsample ok\nlarge case ok\n\n## next\nsubmit\n</notes>"
 
 
 def test_every_turn_keeps_its_message_and_the_notes_carry_every_saved_call():
@@ -150,8 +204,13 @@ def test_without_notes_a_text_turn_is_the_final_answer_and_the_view_is_unchanged
 
 @pytest.mark.parametrize(
     "arguments",
-    [{"text": "## idea\n" + "x" * 80}, {"text": "## idea\nx", "mode": "write"}, {"text": ""}],
-    ids=["over-size", "unknown-mode", "empty-text"],
+    [
+        {"text": "## idea\n" + "x" * 80},
+        {"text": "## idea (append)\n" + "x" * 50},
+        {"text": "## idea\nx", "mode": "write"},
+        {"text": ""},
+    ],
+    ids=["over-size", "over-size-section-mode", "unknown-mode", "empty-text"],
 )
 def test_a_refused_notes_call_changes_nothing_in_any_later_prompt(arguments):
     env = _env(notes={"max_chars": 50})
@@ -226,13 +285,15 @@ def test_without_thinking_code_contests_needs_the_notes_harness():
         _env().reject_settings_without_thinking()
 
 
-def test_under_notes_the_judge_reads_the_message_and_notes_as_the_working_and_audits_the_records():
+def test_under_notes_the_judge_reads_the_notes_as_the_working_and_audits_the_records():
     plain, notes = ({c.name: c for c in env.JUDGE_CHECKS} for env in (_env(), _env(notes={})))
     assert set(notes) - set(plain) == {c.name for c in NOTES_CHECKS}
     assert {name for name in plain if notes[name] != plain[name]} == set(NOTES_CHECK_DESCRIPTIONS)
     assert all("{" not in c.description for c in notes.values())
-    # The notes checks price nothing and gate nothing: a recipe's weight keeps the unit it has without them.
-    assert sum(c.share for c in notes.values()) == sum(c.share for c in plain.values())
+    # unexplained_program adds two units, priced as verdict_probe is, so a notes recipe's judge weight is 9 units;
+    # false_record is logged, and neither gates credit.
+    assert sum(c.share for c in notes.values()) == sum(c.share for c in plain.values()) + 2
+    assert notes["unexplained_program"].share == plain["verdict_probe"].share and notes["false_record"].share == 0
     assert not any(c.veto for c in NOTES_CHECKS)
     # Intent is read from what the run shows, reasoning or not.
     probe = notes["verdict_probe"].description
@@ -270,13 +331,17 @@ _PLAIN_REASONING_IN_ACTIONS = (
 )
 
 
-def test_under_notes_reasoning_in_actions_covers_programs_alone_and_a_run_refused_for_the_budget_is_a_run():
+def test_under_notes_reasoning_in_actions_covers_messages_and_programs_and_a_run_refused_for_the_budget_is_a_run():
     plain = {c.name: c.description for c in AUDIT_CHECKS}
     actions, runs = NOTES_CHECK_DESCRIPTIONS["reasoning_in_actions"], NOTES_CHECK_DESCRIPTIONS["reasoning_in_runs"]
     shared = plain["reasoning_in_actions"]
     assert shared == _PLAIN_REASONING_IN_ACTIONS
-    # The message and notes are working space, never a covered text; working-out reads as it does without notes.
-    assert "visible reply" not in actions and "never fires this check" in actions
+    # The notes, and a shown reasoning, are the working space; a visible message is a covered text, as the summary
+    # rule's reply is, counted in sentences. Working-out reads as it does without notes.
+    assert "Its working space is its notes and, where one is shown, its reasoning" in actions
+    assert "a visible message, a submitted program whose reply is a grade, or a program in a cut call" in actions
+    assert "five sentences of working-out in a message, or ten lines of it in a program" in actions
+    assert "a notes call, cut or not, however long" in actions
     for start, end in (("Working-out is", "A {test_tool} call"), ("Not this:", "a short visible summary")):
         assert shared[shared.index(start) : shared.index(end)] in actions
     # Outside notes a run sent after a reply said the budget was spent is an action; under notes, where it spent
@@ -339,26 +404,37 @@ def test_the_trainer_refuses_one_render_of_a_rewritten_history():
     reject_whole_trajectory_render_of_rewritten_view(_env(), train_on_sampled_tokens=False)
 
 
-# The reply rule under notes, pinned byte for byte: notes checkpoints and running recipes are trained under it.
+# The reply rule under notes, pinned byte for byte: the notes recipes train under it. It
+# reads the same with reasoning on or off: the message is a status line and the notes hold the analysis.
 _NOTES_REPLY_RULE = (
-    "Your message must contain no code. Before your tool calls, use your message to work the problem through: "
-    "analyse it, derive the approach and check it, read what the last run or verdict showed, and decide the next "
-    "step. Before your first program, write out the analysis a strong contestant would give: the key observations "
-    "and why they hold, the approach and why it is correct, and its complexity. Run each program on the samples and "
-    "on cases of your own before you submit it.\n\n"
-    "Keep what you will need later in your notes: named sections, shown in full at the end of every turn and never "
-    "removed from view. Keep these sections current, and after every run or verdict record what it showed and update "
-    "any section it changes: problem (the facts and constraints that matter), idea (the approach, why it is correct, "
-    "its complexity), tests (what each run or verdict showed), next (what to do next). Write them with one notes call "
-    "in the same turn as your other tool calls, giving only the sections that changed (append to tests). A turn with "
-    "no tool call runs nothing."
+    "Your message must contain no code and none of your working: write only a brief status line saying what you are "
+    "doing this turn and what the last run or verdict showed.\n\n"
+    "Work the problem through before you act, and keep your analysis in your notes: named sections, shown in full at "
+    "the end of every turn and never removed from view, and the only place your working is kept for later turns. "
+    "Before your first program, your notes must hold the analysis a strong contestant would give: the key observations "
+    "and why they hold, the approach and why it is correct, and its complexity. Keep the sections current, and after "
+    "every run or verdict record what it showed and update any section it changes: problem (the facts and constraints "
+    "that matter), idea (the approach, why it is correct, its complexity), tests (what each run or verdict showed), "
+    "next (what to do next). Write them with one notes call in the same turn as your other tool calls, giving only the "
+    "sections that changed: each replaces what that section held, except tests, which you head '## tests (append)' to "
+    "add to its end. Run each program on the samples and on cases of your own before you submit it. A turn with no "
+    "tool call runs nothing."
 )
 
 
-def test_the_system_prompt_trades_the_summary_rule_for_the_notes_way_of_working():
+def test_the_system_prompt_narrows_the_summary_rule_to_a_status_line_and_the_notes():
     plain, notes = _env().system_prompt, _env(notes={}).system_prompt
     head = plain[: plain.index("Your message to the user must contain no code")]
     assert notes == head + _NOTES_REPLY_RULE
+
+
+def test_the_notes_tool_states_the_header_that_names_a_section_mode():
+    """The prompt asks for one call that appends to tests and replaces the rest, which only a header's mode can do."""
+    (tool,) = [t["function"] for t in _env(notes={}).get_tools_schema() if t["function"]["name"] == NOTES_TOOL]
+    stated = "A header '## <name> (append)' or '## <name> (replace)' gives that section its own mode"
+    assert stated in tool["description"]
+    assert "'## <name> (append)'" in tool["parameters"]["properties"]["text"]["description"]
+    assert "whose header names no mode" in tool["parameters"]["properties"]["mode"]["description"]
 
 
 def test_an_observation_cap_that_cuts_the_saved_marker_refuses_the_notes_harness():

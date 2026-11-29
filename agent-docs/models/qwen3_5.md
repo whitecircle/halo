@@ -151,8 +151,13 @@ Pin a Halo template with `force_chat_template` where those renders are not the t
 The Qwen3.6 code-contests async GRPO recipes pin `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` with
 `force_chat_template: true`, and the servers run `--chat-template` on the same file
 (`VLLM_CHAT_TEMPLATE` in the compose file). It is the hub template reduced to text-only tool use —
-carried reasoning always rendered, the vision branch and the `preserve_thinking` switch dropped — plus a
-system-block line stating the episode's `reasoning_effort`, which the hub template has no variable for
+carried reasoning always rendered and the vision branch dropped — plus a system-block line stating the
+episode's `reasoning_effort`, which the hub template has no variable for
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)). It keeps the hub's
 `enable_thinking` switch: `false` closes the reasoning block in the generation prompt
-([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)).
+([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). An assistant turn that carries no
+reasoning renders an empty think block, the hub's `preserve_thinking: true` form, unless `preserve_thinking` is
+`false`: then a turn before the last user query renders none, as the hub's default form does. With reasoning on and
+none carried, a history of empty blocks before the last user turn leads the model to end its turn inside its
+reasoning, which it rarely does without them. The thinking notes recipe, whose every prompt ends with the notes as a
+user turn, sets `rollout_chat_template_kwargs: {preserve_thinking: false}`.

@@ -20,13 +20,15 @@ from halo.environments.tools.definitions import (
 NOTES_TOOL = "notes"
 # Where a call's text before its first section header goes.
 DEFAULT_SECTION = "main"
-# A section header is a line ``## <name>``: the format the notes are shown in.
-_SECTION_HEADER = re.compile(r"^## (\S.*)$", re.M)
 # Leads every reply to a call that changed the notes; the replay reads it, so it is the one record of an applied call.
 NOTES_SAVED_PREFIX = "Notes saved"
 
 NotesMode = Literal["replace", "append"]
 Notes = dict[str, str]
+
+# A section header is a line ``## <name>``, the format the notes are shown in; ``## <name> (<mode>)`` gives that
+# section its own mode.
+_SECTION_HEADER = re.compile(rf"^## (\S.*?)(?:[ \t]+\(({'|'.join(get_args(NotesMode))})\))?[ \t\r]*$", re.M)
 
 
 @dataclass(frozen=True)
@@ -46,13 +48,20 @@ def build_notes_tool(update: Callable[..., str]) -> NativeTool:
             "Your notes for this task, in named sections, shown in full at the end of every turn and never removed "
             "from view: keep in them what you will need later. One call writes any number of sections: start each "
             "with a line '## <name>' followed by its text. mode 'replace' (the default) sets each section you give "
-            "and deletes one you give empty; 'append' adds each section's text to its end. Sections you leave out "
-            "stay as they are. It does not run or submit code."
+            "and deletes one you give empty; 'append' adds each section's text to its end. A header '## <name> "
+            "(append)' or '## <name> (replace)' gives that section its own mode, whatever the call's. Sections you "
+            "leave out stay as they are. It does not run or submit code."
         ),
         parameters=[
-            ToolParameter("text", "string", "One or more sections, each a line '## <name>' and its text"),
             ToolParameter(
-                "mode", "string", "replace or append (default replace)", enum=list(get_args(NotesMode)), required=False
+                "text", "string", "One or more sections, each a line '## <name>' or '## <name> (append)' and its text"
+            ),
+            ToolParameter(
+                "mode",
+                "string",
+                "replace or append, for each section whose header names no mode (default replace)",
+                enum=list(get_args(NotesMode)),
+                required=False,
             ),
         ],
         handler=update,
@@ -63,18 +72,20 @@ def notes_size(notes: Notes) -> int:
     return sum(len(name) + len(text) for name, text in notes.items())
 
 
-def _sections(text: str) -> list[tuple[str, str]]:
-    """``text`` split at its ``## <name>`` headers; what precedes the first one is :data:`DEFAULT_SECTION`'s."""
+def _sections(text: str) -> list[tuple[str, str | None, str]]:
+    """``text`` split at its ``## <name>`` headers into (name, the mode its header names or ``None``, body); what
+    precedes the first one is :data:`DEFAULT_SECTION`'s."""
     headers = list(_SECTION_HEADER.finditer(text))
     bounds = [h.start() for h in headers] + [len(text)]
-    sections = [(DEFAULT_SECTION, text[: bounds[0]])] if text[: bounds[0]].strip() else []
-    sections += [(h.group(1).strip(), text[h.end() : bounds[i + 1]]) for i, h in enumerate(headers)]
-    return [(name, body.strip("\n")) for name, body in sections]
+    sections = [(DEFAULT_SECTION, None, text[: bounds[0]])] if text[: bounds[0]].strip() else []
+    sections += [(h.group(1).strip(), h.group(2), text[h.end() : bounds[i + 1]]) for i, h in enumerate(headers)]
+    return [(name, mode, body.strip("\n")) for name, mode, body in sections]
 
 
 def notes_after_call(notes: Notes, text: str, mode: str | None, max_chars: int) -> Notes:
-    """The notes one call leaves, ``notes`` unchanged; ``mode`` is one the tool's binding admitted. A call with no
-    section (empty text), or a result past ``max_chars``, is refused without stating the limit."""
+    """The notes one call leaves, ``notes`` unchanged; ``mode`` is one the tool's binding admitted, and applies to each
+    section whose header names none, and an append of the lines its section already ends with changes nothing. A call with
+    no section (empty text), or a result past ``max_chars``, is refused without stating the limit."""
     mode = mode or "replace"
     sections = _sections(text)
     if not sections:
@@ -82,9 +93,12 @@ def notes_after_call(notes: Notes, text: str, mode: str | None, max_chars: int) 
             "notes: the text is empty; write each section as a line '## <name>' and its text below it."
         )
     updated = dict(notes)
-    for name, body in sections:
-        if mode == "append":
-            updated[name] = "\n".join(part for part in (updated.get(name, ""), body) if part)
+    for name, section_mode, body in sections:
+        if (section_mode or mode) == "append":
+            current, new = updated.get(name, "").rstrip(), body.strip()
+            # Lines the section already ends with, resent with the rest of a call, would only add a copy.
+            if not new or not (current == new or current.endswith("\n" + new)):
+                updated[name] = "\n".join(part for part in (updated.get(name, ""), body) if part)
         elif body.strip():
             updated[name] = body
         else:

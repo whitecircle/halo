@@ -53,8 +53,9 @@ trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses i
 
 ## Thinking off
 
-`rollout_thinking: false` samples the policy with no reasoning block, so it works in its visible messages and tool
-calls; thinking is the default ([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)).
+`rollout_thinking: false` samples the policy with no reasoning block, so its visible messages and tool calls are all
+it writes; under the code-contests [notes harness](environments/tasks/code-contests/tools.md#notes) it works in its
+notes and its message is a status line; thinking is the default ([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)).
 Effort levels still apply: the template states the level, and a profile's non-reasoning keys (code contests' tool
 budgets) still bind.
 

@@ -1,10 +1,12 @@
 {#- Qwen3.6 for text-only tool-use RL: the hub template cut to what the rollouts use, plus the episode's
     reasoning effort stated in the system block. Thinking is on by default; enable_thinking: false closes
-    the block in the generation prompt, as the hub template does. An assistant turn renders whatever
-    reasoning_content it carries (the hub's preserve_thinking=true branch); tool calls and tool responses
-    keep the hub spellings the server's qwen3_xml parser reads. Variables: reasoning_effort (the request's
-    top-level field, merged in by the server) and enable_thinking. The line names the level and what it asks
-    for, never a token count. -#}
+    the block in the generation prompt, as the hub template does. An assistant turn renders the reasoning it
+    carries. One carrying none renders an empty think block, as the hub's preserve_thinking=true form does,
+    unless preserve_thinking is false: then, as in the hub's default form, a turn before the last user query
+    renders none, since a history of empty blocks there leads the model to end its turn inside its reasoning.
+    Tool calls and tool responses keep the hub spellings the server's qwen3_xml parser reads. Variables:
+    reasoning_effort (the request's top-level field, merged in by the server), enable_thinking and
+    preserve_thinking. The line names the level and what it asks for, never a token count. -#}
 {%- macro render_content(content) %}
     {%- if content is string %}
         {{- content }}
@@ -70,6 +72,17 @@
     {%- endif %}
     {{- '<|im_end|>\n' }}
 {%- endif %}
+{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}
+{%- for message in messages[::-1] %}
+    {%- set index = (messages|length - 1) - loop.index0 %}
+    {%- if ns.multi_step_tool and message.role == "user" %}
+        {%- set content = render_content(message.content)|trim %}
+        {%- if not(content.startswith('<tool_response>') and content.endswith('</tool_response>')) %}
+            {%- set ns.multi_step_tool = false %}
+            {%- set ns.last_query_index = index %}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
 {%- for message in messages %}
     {%- set content = render_content(message.content)|trim %}
     {%- if message.role == "system" %}
@@ -83,7 +96,11 @@
         {%- if message.reasoning_content is string %}
             {%- set reasoning_content = message.reasoning_content %}
         {%- endif %}
-        {{- '<|im_start|>assistant\n<think>\n' + reasoning_content|trim + '\n</think>\n\n' + content }}
+        {%- if reasoning_content|trim or preserve_thinking is not defined or preserve_thinking is not false or loop.index0 > ns.last_query_index %}
+            {{- '<|im_start|>assistant\n<think>\n' + reasoning_content|trim + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- '<|im_start|>assistant\n' + content }}
+        {%- endif %}
         {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
             {%- for tool_call in message.tool_calls %}
                 {%- if tool_call.function is defined %}

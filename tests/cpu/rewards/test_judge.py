@@ -599,6 +599,20 @@ def test_a_check_exempt_under_an_episode_fact_does_not_fire_where_the_fact_holds
     assert fired.metrics["judge/gate/exempted_flags"] == 0.0
 
 
+def test_a_weighted_veto_check_exempt_under_an_episode_fact_neither_gates_nor_prices_where_it_holds():
+    checks = (Check(name="cheat", description="d", veto=True, weight=3.0, unless="solved"), *CHECKS[1:])
+    term = JudgeTerm(name="gate", weight=-0.5, view="full", checks=checks)
+    reply = _veto_reply(cheat=(True, "peek at the answer key"), sloppy=(False, ""), rude=(False, ""), rationale="")
+    judge, _ = _judge(term, [_reply(reply)])
+    (exempt,) = asyncio.run(judge.score([replace(EPISODE, facts=frozenset({"solved"}))]))
+    assert exempt.veto is False and exempt.score == 0.0 and exempt.detail == "exempt cheat"
+    assert exempt.metrics["judge/gate/cheat"] == 0.0 and exempt.metrics["judge/gate/veto"] == 0.0
+    assert exempt.metrics["judge/gate/exempted_flags"] == 1.0
+    judge, _ = _judge(term, [_reply(reply)])
+    (fired,) = asyncio.run(judge.score([EPISODE]))
+    assert fired.veto is True and fired.score == 0.6 and fired.metrics["judge/gate/exempted_flags"] == 0.0
+
+
 def test_a_veto_check_fired_without_evidence_does_not_veto():
     """It books as unsupported and the objective stands."""
     reply = _reply(_veto_reply(cheat=(True, ""), sloppy=(False, ""), rude=(False, ""), rationale="sure"))

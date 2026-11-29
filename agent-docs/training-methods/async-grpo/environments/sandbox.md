@@ -347,6 +347,7 @@ Rlimits bound each `local` / `bubblewrap` / `modal` / `baseten` run; `remote` en
 - Every `local` / `bubblewrap` execution takes a slot of a process-global `ExecutionGate` (`sandbox_execution_gate`) before its timeout starts. `HALO_SANDBOX_MAX_CONCURRENCY` sets the slot count (default: the CPUs the process may use, its affinity set capped by any cgroup CPU quota over the process); the rest queue.
 - Oversubscribed cores make a correct solution time out from starvation, and `swe` episodes hit `episode_timeout`.
 - The gate is **per process**, fixed at import: set the variable before the process starts. When several processes share a host, size the slots to **sum** to the core count.
+- Under Ray every environment actor is a process with its own gate, so a host runs up to actors × slots executions at once. Each jail's setup also serializes on the kernel's mount-namespace lock (about 350 jails/s on a B300 host): an execution waits about the jails in flight / 350 s, so keep actors × slots near 100.
 - Each execution writes a working directory plus stdout and stderr files of up to 64 MiB each under `TMPDIR`. Point `TMPDIR` at a large volume; a `swe` session's whole tree lives there for the episode.
 - A high slot count exhausts the default 1024-fd limit (`docker run --ulimit nofile=1048576`).
 - Under Ray the backend resolves inside each `EnvironmentActor`, so these variables must be in the *actor's* environment ([Actor runtime](README.md#actor-runtime)).

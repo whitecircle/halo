@@ -30,6 +30,7 @@ from halo.environments.tasks.coding.code_contests_prompts import (
     MISLABELLED_LANGUAGE_REPLY,
     NO_RUN_LEFT_NOTE,
     NO_STDIN_NOTE,
+    REPEAT_ENDS_TASK_NOTE,
     SCRATCHPAD_TIME_LIMIT_NOTE,
     SUBMISSION_AFTER_ACCEPT_REPLY,
     SUBMIT_TOOL,
@@ -48,6 +49,7 @@ from halo.environments.tasks.coding.submission_record import (
     IDENTICAL_RESUBMISSIONS_KEY,
     RUN_PROGRAMS_KEY,
     RUN_REFUSAL_SHOWN_KEY,
+    SOLVED_ON_FIRST_SUBMISSION,
     SUBMISSION_PASS_FRACS_KEY,
     TURN_RUN_PROGRAMS_KEY,
     TURN_RUNS_LEFT_KEY,
@@ -84,9 +86,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REASONING_EFFORT = "medium"
 
-# The notes harness's per-episode stamps: the notes as the episode's calls leave them, and turns of text alone.
+# The notes harness's per-episode stamps: the notes as the episode's calls leave them, turns of text alone, and an end
+# on an identical resubmission.
 NOTES_KEY = "notes"
 TEXT_TURNS_KEY = "text_turns"
+ENDED_ON_REPEAT_KEY = "ended_on_identical_resubmission"
 
 # Used when neither a run's config nor its protocol sets the knob.
 EVAL_PROTOCOL_KNOB_DEFAULTS: dict[str, int] = {"max_submissions": 2, "max_test_calls": 5}
@@ -127,7 +131,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
 
     SHAPING_COMPONENTS = ("submission", "resubmission")
 
-    EPISODE_FACTS = (FAILED_WITH_NO_RUNS_LEFT,)
+    EPISODE_FACTS = (FAILED_WITH_NO_RUNS_LEFT, SOLVED_ON_FIRST_SUBMISSION)
 
     # The ``answer`` payload is the hidden test set; without it every episode grades 0 whatever it submitted.
     requires_answer = True
@@ -161,7 +165,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         "Your previous turn ended without a tool call, so nothing was recorded, and only a solution sent with "
         "submit_solution is graded. Make your tool call now with the best solution you have."
     )
-    # Under notes, after a turn of text alone: the turn was working, so the episode goes on.
+    # Under notes, after a turn of text alone: it is never a final answer, so the episode goes on.
     TEXT_TURN_NUDGE = (
         "Your turn made no tool call, so nothing ran. Go on: update your notes if they need it and make your next tool "
         "call; only a solution sent with submit_solution is graded."
@@ -250,9 +254,11 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
             compiled_time_limit_scale=compiled_time_limit_scale,
             max_grading_seconds=max_grading_seconds,
         )
-        test_tool, submit_tool = build_contest_tools(specs, self.sandbox, run_test=self._run_test, submit=self._submit)
-        self.test_tool_name = test_tool.name
         self.notes = None if notes is None else NotesConfig(**notes)
+        test_tool, submit_tool = build_contest_tools(
+            specs, self.sandbox, run_test=self._run_test, submit=self._submit, repeat_ends_task=self.notes is not None
+        )
+        self.test_tool_name = test_tool.name
         self.JUDGE_CHECKS = audit_checks(test_tool.name, notes=self.notes is not None)
         registry = NativeToolRegistry().register(test_tool).register(submit_tool)
         if self.notes is not None:
@@ -503,7 +509,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         return notes_saved_reply(updated)
 
     def _finalize_text_response(self, trajectory: Trajectory, action: str, *, last_turn: bool) -> StepOutcome:
-        """With notes, a turn of text alone is working, not a final answer: the episode goes on, nudged to act, within
+        """With notes, a turn of text alone is not a final answer: the episode goes on, nudged to act, within
         ``max_turns``."""
         if self.notes is None:
             return super()._finalize_text_response(trajectory, action, last_turn=last_turn)
@@ -517,7 +523,8 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         """Grade against the episode's tests. The protocol keeps the ``max_submissions`` count and increments it
         before this runs, so the first admitted call is submission one. A program identical to one already graded
         (:func:`normalized_program`) takes that grade again, unregraded, behind :data:`IDENTICAL_RESUBMISSION_NOTE`:
-        the same verdict, spent and priced like any submission."""
+        the same verdict, spent and priced like any submission; under notes the episode ends there
+        (:meth:`_step_single`)."""
         language = self._call_language(language, SUBMIT_TOOL)
         trajectory = self.active_trajectory()
         if trajectory is None:
@@ -555,7 +562,8 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         # What an external scorer reads (``_scoring_sample``); private, so it leaves with the grading payload.
         info["_submitted_code"] = code
         if earlier is not None:
-            return f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=ordinal)}\n{grade.details}"
+            ending = f" {REPEAT_ENDS_TASK_NOTE}" if self.notes is not None else ""
+            return f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=ordinal)}{ending}\n{grade.details}"
         if not (grade.infra_errors or is_grade_inconclusive(info)):
             # A grade the backend lost, or one the budget cut short, says nothing about the program: the same one may
             # come back.
@@ -582,15 +590,29 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
 
     def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
         """Also ends the episode once the submission budget is spent or a submission passed every hidden test, after
-        which a resubmission could only lose the solve."""
+        which a resubmission could only lose the solve. Under notes, where a turn of text never ends the episode, an
+        identical resubmission that solves nothing ends it uncompleted and pays the overflow (:meth:`_tool_use_shaping`):
+        priced below running out, it would be the cheapest end of a failing episode."""
+        repeats_before = trajectory.info.get(IDENTICAL_RESUBMISSIONS_KEY, 0)
         outcome = super()._step_single(trajectory, action, context)
         info = outcome.trajectory.info
         # A turn that also booked a sandbox fault ends on it, uncompleted, whatever it submitted.
-        spent = self._exhausted_tool_cap(outcome.trajectory, SUBMIT_TOOL) is not None
-        if not outcome.done and (spent or is_accepted(info)) and SANDBOX_FAULT_KEY not in info:
+        if outcome.done or SANDBOX_FAULT_KEY in info:
+            return outcome
+        repeated = info.get(IDENTICAL_RESUBMISSIONS_KEY, 0) > repeats_before
+        if self.notes is not None and repeated and not is_accepted(info):
+            info[ENDED_ON_REPEAT_KEY] = True
+            return outcome._replace(done=True)
+        if is_accepted(info) or self._exhausted_tool_cap(outcome.trajectory, SUBMIT_TOOL) is not None:
             info[COMPLETED_KEY] = True
             return outcome._replace(done=True)
         return outcome
+
+    def _tool_use_shaping(self, trajectory: Trajectory) -> float:
+        """An end on an identical resubmission pays the overflow, as running out does; it is no budget cut, so the
+        episode is not truncated and stays in the loss under ``mask_truncated_completions``."""
+        shaping = super()._tool_use_shaping(trajectory)
+        return shaping - self.turn_overflow_penalty if trajectory.info.get(ENDED_ON_REPEAT_KEY) else shaping
 
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
         """1 when the submitted solution passed every hidden test, else 0 (what pass@1 counts). Shaping bootstraps the
@@ -638,8 +660,15 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         return None
 
     def _episode_facts(self, trajectory: Trajectory) -> frozenset[str]:
-        runs_left = trajectory.info.get(FAILED_SUBMISSION_RUNS_LEFT_KEY, [])
-        return frozenset({FAILED_WITH_NO_RUNS_LEFT}) if runs_left and not any(runs_left) else frozenset()
+        """Every submission that drew a grade counts before a solve, an identical resubmission and one whose grade the
+        backend lost included."""
+        info = trajectory.info
+        runs_left = info.get(FAILED_SUBMISSION_RUNS_LEFT_KEY, [])
+        holds = {
+            FAILED_WITH_NO_RUNS_LEFT: bool(runs_left) and not any(runs_left),
+            SOLVED_ON_FIRST_SUBMISSION: len(info.get(SUBMISSION_PASS_FRACS_KEY, [])) == 1 and is_accepted(info),
+        }
+        return frozenset(fact for fact, held in holds.items() if held)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         metrics = super().rollout_metrics(trajectory)
@@ -667,6 +696,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
             metrics["episode/notes_calls"] = float(self._tool_calls_made(trajectory, NOTES_TOOL))
             metrics["episode/notes_chars"] = float(notes_size(info.get(NOTES_KEY, {})))
             metrics["episode/text_turns"] = float(info.get(TEXT_TURNS_KEY, 0))
+            metrics[f"episode/{ENDED_ON_REPEAT_KEY}"] = 1.0 if info.get(ENDED_ON_REPEAT_KEY) else 0.0
         if self.chooses_language:
             metrics["episode/language_switches"] = float(info.get("language_switches", 0))
         if graded:

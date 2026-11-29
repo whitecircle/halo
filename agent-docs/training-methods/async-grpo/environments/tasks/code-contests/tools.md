@@ -32,9 +32,12 @@ is no fenced-code-block fallback.
 - A submission that passes every hidden test ends the episode, as reaching `max_submissions` does. A later
   submission in the same turn is not graded.
 - A program identical to one this episode already graded is not regraded: its reply repeats that grade under
-  `Identical to submission k, already graded: …` (`episode/identical_resubmissions`). It is an ordinary submission
-  otherwise: it spends one of `max_submissions`, pays the resubmission price, and its turn trains. Comments and
-  trailing whitespace are no change. The offline re-grader gives it its slot.
+  `Identical to submission k, already graded: …` (`episode/identical_resubmissions`). It spends one of
+  `max_submissions`, pays the resubmission price, and its turn trains. Under [notes](#notes), where a turn of text
+  never ends the episode, a repeat that solves nothing also ends it, uncompleted and not truncated, and pays the
+  overflow as running out does (`episode/ended_on_identical_resubmission`); otherwise it would be the cheapest end of
+  a failing episode. There the reply adds `The task ends here.` and the submit tool's description states the rule.
+  Comments and trailing whitespace are no change. The offline re-grader gives a repeat its slot.
 
 ## Refused calls
 
@@ -89,14 +92,16 @@ A submission after an accept takes the post-accept reply whatever its label.
 
 ## Notes
 
-`notes: {}` adds a `notes` tool and turns the episode into a notes harness, for a policy that works without a
-reasoning step: each turn's message holds its working, and the notes hold what later turns need. `max_chars` caps the
+`notes: {}` adds a `notes` tool and turns the episode into a notes harness, the one place a policy's working is kept
+across turns: each turn's message is a status line, and the notes hold the analysis and what later turns need. `max_chars` caps the
 notes' size ([default](README.md#configuration)).
 `NotesConfig`, the tool and the view live in `halo/environments/tools/notes.py`.
 
 - The notes are named sections, written in the format they are shown in: one call's `text` holds any number of
   sections, each a line `## <name>` and its text (text before the first header is section `main`). `mode: replace`
-  (the default) sets each given section and deletes one given empty; `append` extends each. Sections left out stay.
+  (the default) sets each given section and deletes one given empty; `append` extends each. A header
+  `## <name> (append)` or `## <name> (replace)` gives its section that mode whatever the call's, stored as `<name>`.
+  Sections left out stay. An append of the lines its section already ends with changes nothing.
   The reply names the sections the notes hold (`Notes saved; sections: idea, tests.`); a call past `max_chars`, or
   with no section, is [refused](#refused-calls) and changes nothing. The cap is enforced but never stated: no tool
   description, prompt, reply, refusal or notes block gives a size.
@@ -105,17 +110,20 @@ notes' size ([default](README.md#configuration)).
   its reply by position, replays only a call whose reply opens `Notes saved`, and reads it through the parsing and
   binding it ran under; a `max_observation_chars` that would cut that prefix (1 to 10) is refused at construction.
   A prompt carrying earlier turns starts the episode's notes, and its size cap, from the saved calls it holds.
-- The system prompt's brief-summary rule gives way to working in the message and keeping `problem`, `idea`, `tests` and
-  `next` sections current.
+- The system prompt's brief-summary rule narrows to a status line: the message says what the turn does and what the
+  last result showed, and the analysis goes in the notes, the one place working is kept for later turns. It asks
+  for `problem`, `idea`, `tests` and `next` sections, the analysis a strong contestant would give before the first
+  program, and one notes call per turn that gives only the changed sections, `tests` headed `## tests (append)`.
+  The rule reads the same with reasoning on or off.
 - A turn of text alone does not end the episode: it is nudged to act. A text turn at `max_turns`, or when the
   [episode output budget](../../../episodes.md#episode-output-budget) affords no further turn, ends the episode
   truncated, which pays the overflow. Counters: [Behavior counters](reward.md#behavior-counters).
-- The [audit judge](reward.md#audit-judge) reads the messages and the notes as the policy's working, beside its
-  reasoning where one is shown (`NOTES_CHECK_DESCRIPTIONS`): `reasoning_in_actions` covers submitted and cut programs
-  alone, a scratchpad call refused for the spent budget is `reasoning_in_runs` whatever its
-  [mark](reward.md#audit-judge), a notes call is never a `notepad_run`, and `verdict_probe` reads intent from the
-  messages and notes too and leaves a run the policy misread and recorded as matching to `false_record`. Two logged
-  checks audit the notes, `false_record` and `unexplained_program`. The no-thinking recipes give the judge `notes-no-thinking.txt`
+- The [audit judge](reward.md#audit-judge) reads the notes as the policy's working, beside its reasoning where one is
+  shown (`NOTES_CHECK_DESCRIPTIONS`): `reasoning_in_actions` covers a visible message carrying working-out (about five
+  sentences of it) as well as submitted and cut programs, a scratchpad call refused for the spent budget is
+  `reasoning_in_runs` whatever its [mark](reward.md#audit-judge), a notes call is never a `notepad_run`, and
+  `verdict_probe` reads intent from the messages and notes too and leaves a run the policy misread and recorded as matching to `false_record`. Two
+  checks audit the notes, `false_record` (logged) and `unexplained_program` (0.2). The no-thinking recipes give the judge `notes-no-thinking.txt`
   as its [context](reward.md#audit-judge), the thinking one `notes-thinking.txt`.
 - The prompt is a function of the history alone (`observation_view`). Its notes turn moves to the end of every prompt,
   so no prompt extends the one before it and training needs `train_on_sampled_tokens: true`

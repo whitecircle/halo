@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """``jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja`` states the episode's reasoning effort level and what it
-asks for in the system block, never a token count, and otherwise renders the hub template's ``preserve_thinking=true`` form token-for-token."""
+asks for in the system block, never a token count, and otherwise renders the hub template's ``preserve_thinking=true`` form
+token-for-token, and its default form under ``preserve_thinking: false``."""
 
 import re
 from pathlib import Path
@@ -159,6 +160,39 @@ def test_matches_the_hub_template_apart_from_the_effort_line(template, switch):
     theirs = _render(stock, CONVERSATION, tools=TOOLS, add_generation_prompt=True, preserve_thinking=True, **switch)
     assert ours.replace("\n\n" + LEVEL_LINES["high"], "") == theirs
     assert _render(template, CONVERSATION, tools=TOOLS, add_generation_prompt=True, **switch) == theirs
+
+
+# The notes harness's history: every past turn precedes the notes, the last user turn, and carries no reasoning.
+NOTES_HISTORY = [
+    {"role": "user", "content": "Print 1."},
+    {"role": "assistant", "content": "Testing.", "tool_calls": CONVERSATION[2]["tool_calls"]},
+    {"role": "tool", "content": "1"},
+    {"role": "user", "content": "<notes>\n(empty)\n</notes>"},
+]
+
+
+def test_without_preserved_thinking_a_turn_before_the_last_query_renders_no_empty_block(template):
+    """A history of empty think blocks before the last user turn leads the model to end its turn inside its
+    reasoning; preserve_thinking: false renders those turns as the hub's default form does. A turn after the last
+    query, or one carrying reasoning, keeps its block."""
+    preserved = _render(template, NOTES_HISTORY, add_generation_prompt=True)
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n\nTesting." in preserved
+    dropped = _render(template, NOTES_HISTORY, add_generation_prompt=True, preserve_thinking=False)
+    assert "<|im_start|>assistant\nTesting.\n\n<tool_call>" in dropped and "</think>" not in dropped
+    assert dropped.endswith("<|im_start|>assistant\n<think>\n")
+    in_loop = _render(template, NOTES_HISTORY[:3], preserve_thinking=False)
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n\nTesting." in in_loop
+    carried = [NOTES_HISTORY[0], {**NOTES_HISTORY[1], "reasoning_content": "Try it."}, *NOTES_HISTORY[2:]]
+    assert "<think>\nTry it.\n</think>" in _render(template, carried, preserve_thinking=False)
+
+
+@pytest.mark.parametrize("switch", [{}, {"enable_thinking": False}], ids=str)
+def test_without_preserved_thinking_matches_the_hub_default_form(template, switch):
+    stock = _stock_template()
+    if stock is None:
+        skip_uncached(STOCK_TEMPLATE_REPO, "chat template of")
+    ours = _render(template, NOTES_HISTORY, tools=TOOLS, add_generation_prompt=True, preserve_thinking=False, **switch)
+    assert ours == _render(stock, NOTES_HISTORY, tools=TOOLS, add_generation_prompt=True, **switch)
 
 
 if __name__ == "__main__":
