@@ -25,6 +25,8 @@ from transformers.models.inkling.configuration_inkling import InklingTextConfig
 from transformers.models.inkling.modeling_inkling import InklingMoE
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2SparseMoeBlock
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSparseMoeBlock
 from transformers.models.lfm2_moe.configuration_lfm2_moe import Lfm2MoeConfig
 from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeSparseMoeBlock
 from transformers.models.mistral4.configuration_mistral4 import Mistral4Config
@@ -51,7 +53,7 @@ from halo.distributed.expert_parallel.families.glm4 import EPGlm4MoELayer
 from halo.distributed.expert_parallel.families.glm5_next import EPGlm5NextMoELayer
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.inkling import EPInklingMoELayer
-from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer, EPInkling2MoELayer
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
@@ -243,12 +245,12 @@ def _inkling() -> InklingMoE:
     )
 
 
-def _inkling2() -> Inkling2SparseMoeBlock:
+def _inkling2(block: type = Inkling2SparseMoeBlock, config: type = Inkling2TextConfig) -> Inkling2SparseMoeBlock:
     """``route_scale`` is non-neutral; the config aliases ``intermediate_size`` to the expert width, so it is not
     passed twice."""
     common = {key: value for key, value in _COMMON.items() if key != "intermediate_size"}
-    return Inkling2SparseMoeBlock(
-        Inkling2TextConfig(
+    return block(
+        config(
             n_routed_experts=E,
             num_experts_per_tok=K,
             route_scale=2.5,
@@ -257,6 +259,11 @@ def _inkling2() -> Inkling2SparseMoeBlock:
             **common,
         )
     )
+
+
+def _inkling2_loop() -> Inkling2LoopSparseMoeBlock:
+    """Inkling-2-Mini's block, a copy of Inkling 2's."""
+    return _inkling2(Inkling2LoopSparseMoeBlock, Inkling2LoopTextConfig)
 
 
 def _step3p7() -> Step3p7SparseMoeBlock:
@@ -331,6 +338,7 @@ FAMILIES = [
     ("deepseek_v4", EPDeepseekV4MoELayer, _deepseek_v4, _block_inputs),
     ("inkling", EPInklingMoELayer, _inkling, _block_inputs),
     ("inkling2", EPInkling2MoELayer, _inkling2, _block_inputs),
+    ("inkling2_loop", EPInkling2LoopMoELayer, _inkling2_loop, _block_inputs),
     ("cohere2_moe", EPCohere2MoELayer, _cohere2_moe, _block_inputs),
     ("step3p7", EPStep3p7MoELayer, _step3p7, _block_inputs),
 ]
@@ -362,7 +370,7 @@ def _build(factory, wrapper, dtype: torch.dtype) -> tuple[nn.Module, nn.Module]:
     because the routing biases live there."""
     torch.manual_seed(0)
     module = factory().to(dtype)
-    if isinstance(module, Inkling2SparseMoeBlock):
+    if isinstance(module, (Inkling2SparseMoeBlock, Inkling2LoopSparseMoeBlock)):
         # transformers pins ``mlp.gate.weight`` to fp32 (``_keep_in_fp32_modules_strict``) and the router casts its
         # input to fp32, so the reference cannot run with an fp64 router.
         module.gate.float()

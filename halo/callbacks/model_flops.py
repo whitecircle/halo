@@ -9,6 +9,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.layout import AttentionLayout, attention_layout
 from halo.models.introspection.config_access import get_config_field, text_config
+from halo.models.introspection.loops import is_looped, layer_passes, module_calls, parameter_calls
 from halo.models.moe.config_fields import resolve_expert_count, resolve_router_topk
 from halo.models.moe.family_specs import expert_weight_roots, experts_container_attrs
 from halo.runtime.dtensor import local_numel
@@ -81,6 +82,33 @@ def _frozen_bank_weights(model) -> int:
     return sum(layer.frozen_bank_weight_count() for _, layer in named_ep_layers(model))
 
 
+def _repeated_calls(model) -> tuple[float, float, float, float]:
+    """``(trainable, frozen, trainable_expert, frozen_expert)``: this rank's parameters a looped model calls again
+    within one forward, each once per further call (a looped layer's once per pass after the first), frozen banks as
+    frozen expert weights. All zero for a model that loops nothing."""
+    calls = module_calls(model)
+    if not calls:
+        return 0.0, 0.0, 0.0, 0.0
+    by_param = parameter_calls(model)
+    trainable = frozen = trainable_expert = frozen_expert = 0.0
+    for name, param in model.named_parameters():
+        repeats = by_param.get(id(param), 1) - 1
+        if repeats <= 0:
+            continue
+        count = float(local_numel(param) * repeats)
+        expert = count if _is_expert_param(name) else 0.0
+        if param.requires_grad:
+            trainable, trainable_expert = trainable + count, trainable_expert + expert
+        else:
+            frozen, frozen_expert = frozen + count, frozen_expert + expert
+    for _, layer in named_ep_layers(model):
+        repeats = calls.get(id(layer), 1) - 1
+        if repeats > 0:
+            count = float(layer.frozen_bank_weight_count() * repeats)
+            frozen, frozen_expert = frozen + count, frozen_expert + count
+    return trainable, frozen, trainable_expert, frozen_expert
+
+
 def _moe_param_split(model, num_experts: int, top_k: int, bank_weights: int) -> tuple[float, float, float, float]:
     """``(sparsity_factor, expert, trainable_expert, frozen_expert)`` local counts. A frozen expert still counts: a
     frozen LoRA base runs the expert forward and its input gradient."""
@@ -104,6 +132,8 @@ def _linear_flops_per_token(model, trainable_params: float, frozen_params: float
     config = getattr(model, "config", None)
     d_model = getattr(config, "hidden_size", None)
     n_layers = getattr(config, "num_hidden_layers", None)
+    if n_layers is not None and is_looped(config):
+        n_layers = sum(layer_passes(config))
     if d_model is None or n_layers is None:
         raise ValueError(
             "Cannot estimate model FLOPS/token: the model exposes no parameters and its config "
@@ -124,7 +154,9 @@ def estimate_rank_flops(
     bank_weights = _frozen_bank_weights(model)
     local_params += bank_weights
     frozen_params = local_params - trainable_params
-    linear_flops = _linear_flops_per_token(model, trainable_params, frozen_params)
+    # The FLOPs count a parameter once per call; the parameter counts above, once.
+    repeat_trainable, repeat_frozen, repeat_trainable_expert, repeat_frozen_expert = _repeated_calls(model)
+    linear_flops = _linear_flops_per_token(model, trainable_params + repeat_trainable, frozen_params + repeat_frozen)
 
     has_full_baseline = full_model_params is not None and full_model_params > 0
     full_params = float(full_model_params) if has_full_baseline else float(local_params)
@@ -143,8 +175,12 @@ def estimate_rank_flops(
     # This rank holds num_experts/ep_size experts but serves the whole EP group's tokens, so its active FLOPs/token is
     # ep-invariant; expert_tp_size already divides the expert counts.
     expert_duty = sparsity * parallelism_config.ep_size
-    trainable_active_flops = trainable_params - trainable_expert_params * (1.0 - expert_duty)
-    frozen_active_flops = frozen_params - frozen_expert_params * (1.0 - expert_duty)
+    trainable_active_flops = (
+        trainable_params + repeat_trainable - (trainable_expert_params + repeat_trainable_expert) * (1.0 - expert_duty)
+    )
+    frozen_active_flops = (
+        frozen_params + repeat_frozen - (frozen_expert_params + repeat_frozen_expert) * (1.0 - expert_duty)
+    )
 
     if has_full_baseline and sparsity < 1.0:
         # Both axes shard the expert FFN; counting only EP would push expert_tp_size of the bank into shared.

@@ -2,6 +2,7 @@
 """Inkling 2 on ``inkling2_relative_flex``: the tiny model's logits and parameter gradients match the eager path on a
 batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and at 300
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
+the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
@@ -17,6 +18,7 @@ from halo.models.attention.inkling2_relative_flex import (
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import excite_messages
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -29,9 +31,11 @@ DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
 
 
-def _model():
+def _model(family: str = "inkling2_text"):
     torch.manual_seed(0)
-    return tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]).to(DEV)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family])
+    excite_messages(model)
+    return model.to(DEV)
 
 
 def _use(model, attn_implementation: str) -> None:
@@ -55,8 +59,8 @@ def _max_gap(a: dict, b: dict) -> tuple[str, float]:
     return worst, gaps[worst]
 
 
-def check_matches_eager(length: int = LENGTH) -> None:
-    model = _model()
+def check_matches_eager(length: int = LENGTH, family: str = "inkling2_text") -> None:
+    model = _model(family)
     generator = torch.Generator(device=DEV).manual_seed(1)
     input_ids = torch.randint(3, model.config.vocab_size, (2, length), device=DEV, generator=generator)
     attention_mask = torch.ones_like(input_ids)
@@ -73,8 +77,8 @@ def check_matches_eager(length: int = LENGTH) -> None:
     assert grad_gap < TOLERANCE, f"{name} gradient differs from eager by {grad_gap:.2e}"
 
 
-def check_packed_documents_stay_apart() -> None:
-    model = _model()
+def check_packed_documents_stay_apart(family: str = "inkling2_text") -> None:
+    model = _model(family)
     _use(model, INKLING2_RELATIVE_FLEX)
     generator = torch.Generator(device=DEV).manual_seed(2)
     documents = [torch.randint(3, model.config.vocab_size, (1, n), device=DEV, generator=generator) for n in DOCUMENTS]
@@ -233,6 +237,10 @@ def run(ctx) -> dict:
     record_check(checks, "matches_eager", check_matches_eager)
     record_check(checks, "matches_eager_over_several_tiles", lambda: check_matches_eager(SEVERAL_TILES))
     record_check(checks, "packed_documents_stay_apart", check_packed_documents_stay_apart)
+    record_check(checks, "mini_matches_eager", lambda: check_matches_eager(family="inkling2_loop_text"))
+    record_check(
+        checks, "mini_packed_documents_stay_apart", lambda: check_packed_documents_stay_apart("inkling2_loop_text")
+    )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     return {"checks": checks}

@@ -78,7 +78,12 @@ class InklingHeadTransform(HeadTransformSpec):
 class Inkling2HeadTransform(HeadTransformSpec):
     """``final_logit_softcapping`` caps the logits; the padded vocabulary columns are cut off."""
 
-    HF_MODULE_NAMES = ("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration")
+    HF_MODULE_NAMES = (
+        "Inkling2ForCausalLM",
+        "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForCausalLM",
+        "Inkling2LoopForConditionalGeneration",
+    )
 
     @classmethod
     def transform(cls, config) -> HeadTransform:

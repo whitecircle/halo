@@ -18,6 +18,7 @@
   "EPNemotronHMoELayer",
   "EPMistral4MoELayer",
   "EPInkling2MoELayer",
+  "EPInkling2LoopMoELayer",
   "EPGlm5NextMoELayer",
   "EPGlm4MoELayer",
   "EPLagunaMoELayer"
@@ -40,6 +41,7 @@
   "NemotronHMoE": "EPNemotronHMoELayer",
   "Mistral4MoE": "EPMistral4MoELayer",
   "Inkling2SparseMoeBlock": "EPInkling2MoELayer",
+  "Inkling2LoopSparseMoeBlock": "EPInkling2LoopMoELayer",
   "Glm5NextTextMoE": "EPGlm5NextMoELayer",
   "Glm4MoeLiteMoE": "EPGlm4MoELayer",
   "LagunaSparseMoeBlock": "EPLagunaMoELayer"
@@ -73,6 +75,8 @@
   "mistral3": "EPMistral4MoELayer",
   "inkling2": "EPInkling2MoELayer",
   "inkling2_text": "EPInkling2MoELayer",
+  "inkling2_loop": "EPInkling2LoopMoELayer",
+  "inkling2_loop_text": "EPInkling2LoopMoELayer",
   "glm5_next": "EPGlm5NextMoELayer",
   "glm5_next_text": "EPGlm5NextMoELayer",
   "glm4_moe_lite": "EPGlm4MoELayer",
@@ -92,6 +96,8 @@
   "glm5_next_text",
   "gpt_oss",
   "inkling2",
+  "inkling2_loop",
+  "inkling2_loop_text",
   "inkling2_text",
   "inkling_mm_model",
   "inkling_text",
@@ -191,6 +197,18 @@
    ],
    "config_flag": null
   },
+  "inkling2_loop": {
+   "attrs": [
+    "gate.e_score_correction_bias"
+   ],
+   "config_flag": null
+  },
+  "inkling2_loop_text": {
+   "attrs": [
+    "gate.e_score_correction_bias"
+   ],
+   "config_flag": null
+  },
   "laguna": {
    "attrs": [
     "gate.e_score_correction_bias",
@@ -272,6 +290,7 @@
   "Gemma4TextModel",
   "Glm5NextTextModel",
   "Inkling2TextModel",
+  "Inkling2LoopTextModel",
   "NemotronHModel",
   "Qwen4ExpTextModel"
  ],
@@ -289,6 +308,8 @@
   "Cohere2MoeForCausalLM": "CohereHeadTransform",
   "Inkling2ForCausalLM": "Inkling2HeadTransform",
   "Inkling2ForConditionalGeneration": "Inkling2HeadTransform",
+  "Inkling2LoopForCausalLM": "Inkling2HeadTransform",
+  "Inkling2LoopForConditionalGeneration": "Inkling2HeadTransform",
   "InklingForCausalLM": "InklingHeadTransform",
   "InklingForConditionalGeneration": "InklingHeadTransform"
  },
@@ -679,6 +700,29 @@
    "modeling_module": "transformers.models.inkling2.modeling_inkling2",
    "rms_norm": [
     "Inkling2RMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "native",
+   "gated_rms_norm": [],
+   "glu_mlp": [],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
+    "inkling2_loop_text",
+    "inkling2_loop"
+   ],
+   "modeling_module": "transformers.models.inkling2_loop.modeling_inkling2_loop",
+   "rms_norm": [
+    "Inkling2LoopRMSNorm"
    ],
    "rms_norm_casting_mode": "gemma",
    "rms_norm_offset": 0.0,
