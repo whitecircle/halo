@@ -129,7 +129,8 @@ def _tuner_layers(peft_model: PeftModel) -> set[str]:
 def test_the_merge_loads_what_the_run_adapted_where_peft_rewrites_the_saved_targets(tmp_path, family, target, saved):
     """PEFT's load reads a shared expert's or dense layer's projection name as the fused experts too: it refuses
     ``gate_proj`` named without ``up_proj`` and adds zero adapters on the experts beside ``down_proj``. A run saves the
-    leaf names PEFT condenses 20 or more paths to; an earlier release, on PEFT 0.18.1, saved the pattern as written."""
+    leaf names PEFT condenses 20 or more paths to; a save from a PEFT that condenses nothing holds the pattern as
+    written."""
     base_dir, adapter_dir, merged_dir = (str(tmp_path / name) for name in ("base", "adapter", "merged"))
     build_tiny_family_checkpoint(
         TINY_MOE_FAMILIES[family], base_dir, word_level_tokenizer(), seed=0, overrides=_DEEP_OVERRIDES[family]
