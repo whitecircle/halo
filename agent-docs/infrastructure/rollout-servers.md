@@ -251,7 +251,8 @@ one server and has no such field. The default `per_server` is unchanged. Both en
 `rollout_adapter_sync: true` serves a LoRA policy as an adapter beside the frozen base instead of pushing it folded
 into the weights. SGLang takes each version in the request body or from `rollout_adapter_dir`, a directory the trainer
 and every server mount at the same path. vLLM loads it only from `rollout_adapter_dir` and serves an adapter only for
-Inkling 2, the one family validated on it (`adapter_sync_backends` on the family spec).
+Inkling 2, the one family validated on it (`adapter_sync_backends` on the family spec). Inkling-2-Mini (`inkling2_loop`)
+lists no backend, so no engine serves it.
 
 - **First sync.** The base goes out as above, adapters left out (`fold_adapters=False`), then the adapter loads. A
   restarted trainer first retires the `halo-adapter-*` versions its predecessor left on the engines and removes every
@@ -279,10 +280,10 @@ Inkling 2, the one family validated on it (`adapter_sync_backends` on the family
   round keep the version they started on. A request with no version published raises, since the engine would serve the
   base. The `isr_engine_reference` re-score names the newest version the same way.
 - **Base no push carries.** A family whose `weight_sync_refusal` is set is never pushed, and runs only on a backend
-  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM. Every
-  server must serve the trainer's launch base from the start, by the match under **Restart**; the preflight skips its
-  quantization and MoE-runner checks, and the trainer forms no weight-sync group. A server that serves another base
-  fails the sync.
+  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM.
+  Every server must serve the trainer's launch base from the start, by the match under **Restart**; the preflight
+  skips its quantization and MoE-runner checks, and the trainer forms no weight-sync group. A server that serves
+  another base fails the sync. Inkling-2-Mini lists no backend and is refused on every one.
 - **Retirement.** After each load the ranks join the versions their episodes still hold, and rank 0 unloads the
   others. An episode cancelled at its deadline can outlive its lease; SGLang's unload then waits for its request.
   On SGLang an unload frees the adapter's slot and its host copy, and GPU memory stays flat, since the adapter pool is
@@ -326,7 +327,7 @@ Inkling 2, the one family validated on it (`adapter_sync_backends` on the family
   base, and 3.0 to 4.6% slower with an adapter selected; vLLM missed the 5% bar, so it serves an adapter only where
   no merged push exists (Inkling 2).
 
-Refused at construction, with the reason in the message: vLLM for any family but Inkling 2, vLLM without
+Refused at construction, with the reason in the message: vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without
 `rollout_adapter_dir`, a `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`,
 `routing_replay: rollout`, a
 `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP, native expert LoRA (served on Inkling 2's experts

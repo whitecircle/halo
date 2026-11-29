@@ -105,7 +105,7 @@ NON_MODEL_BUILDERS = frozenset(
 # the single stage of a one-stage split.
 FP32_MASTER_LOADERS = ("path_string", "ep_lazy", "ep_lazy_config_shell", "pp_stage", "pp_stage_config_shell")
 # The pinned families whose text model a declared PP refusal claims, as their pipeline load refuses before the pins.
-_PP_REFUSED_FAMILIES = {"inkling2_text"}
+_PP_REFUSED_FAMILIES = {"inkling2_text", "inkling2_loop_text"}
 
 
 class _Mixed(nn.Module):

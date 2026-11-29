@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -270,6 +270,16 @@ INKLING2 = MoEFamilySpec(
     # Attention LoRA over the release's frozen experts, the adapters loaded by vLLM beside its launch base.
     adapter_sync_backends=("vllm",),
 )
+# Inkling-2-Mini: Inkling 2's layers, a span of them looped (``loop_config``: each pass restarts from the pre-loop
+# states and reads the previous pass through four message gates per layer). Its checkpoint keeps Inkling 2's
+# expert layout. No engine run serves its adapters, and a replayed selection would need one per pass.
+INKLING2_LOOP = replace(
+    INKLING2,
+    model_types=("inkling2_loop", "inkling2_loop_text"),
+    hub_conversion_keys=("inkling2_loop",),
+    adapter_sync_backends=(),
+    supports_routing_replay=False,
+)
 # Inkling 2's attention linears, each inside a projection module of its own (transformers 5.24), so LoRA targets the
 # ``linear`` under it: a recipe's attention targets and what vLLM serves.
 INKLING2_ATTENTION_LINEARS = (
@@ -425,6 +435,7 @@ MOE_FAMILY_SPECS: tuple[MoEFamilySpec, ...] = (
     GPT_OSS,
     INKLING,
     INKLING2,
+    INKLING2_LOOP,
     LAGUNA,
     LFM2,
     MISTRAL4,

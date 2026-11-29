@@ -16,6 +16,7 @@ from halo.models.moe.family_specs import (
     GLM5_NEXT,
     INKLING,
     INKLING2,
+    INKLING2_LOOP,
     NEMOTRON_H,
     QWEN3_5,
     QWEN3_NEXT,
@@ -155,6 +156,11 @@ MTP_REFUSALS: dict[str, str] = {
         INKLING2.model_types,
         "its release ships a five-layer draft head of its own configuration (mtp_config) that transformers' class does "
         "not build",
+    ),
+    **dict.fromkeys(
+        INKLING2_LOOP.model_types,
+        "its release ships a three-layer draft head of its own configuration (mtp_config, in mtp.safetensors outside "
+        "the weight index) that transformers' class does not build",
     ),
     **dict.fromkeys(
         QWEN4_EXP.model_types,
