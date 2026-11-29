@@ -155,7 +155,13 @@ The commands below run inside a container started from the image, so the host ne
 `docker run` line that starts the container.
 
 ### Launch a training run
-`halo launch` takes a training method and a YAML config:
+
+There are two CLIs — which one you call depends on where you are running:
+
+- **`halo`** is baked **inside the Halo container** (where PyTorch, FlashAttention, and DeepEP live). It selects `python`, `torchrun`, or `accelerate launch` and runs the training script directly.
+- **`whitehalo`** (`pip install whitehalo`, CLI + Python SDK) runs on your **host** (or inside cloud containers like Modal / Hugging Face Jobs) with zero `torch` or CUDA install on the host. On a host, `whitehalo launch` wraps Docker or rootless Podman with GPU, `--shm-size`, `--ulimit`, and scratch mounts and delegates to `halo launch` inside the container; inside a Halo container it automatically runs `halo launch` directly. See [`whitehalo` docs](human-docs/whitehalo.md).
+
+Inside a Halo container, `halo launch` takes a training method and a YAML config:
 
 ```bash
 # SFT + LoRA (fits into a single GPU)
@@ -170,6 +176,18 @@ halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml \
 
 # all training methods (sft, preference/smpo, grpo/online, grpo/environmental, ...)
 halo launch --list
+```
+
+From the host (or Python), run the same jobs through `whitehalo`:
+
+```python
+import whitehalo as wh
+
+wh.sft(
+    wh.example("examples/sft/qwen3_5/qwen3.5-35b-a3b-ultrachat-ep.yaml"),
+    nproc=8,
+    overrides=[wh.override("learning_rate", 1e-5)],
+)
 ```
 
 `halo` selects `python`, `torchrun`, or `accelerate launch` based on the arguments, and `--dry_run`
