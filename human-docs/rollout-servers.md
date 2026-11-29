@@ -89,6 +89,9 @@ SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUD
     docker compose -f docker-compose.sglang.yml up -d
 ```
 
+A Mistral 3 model (Ministral 3, Devstral Small 2) needs `make build-sglang`: the published
+tags, through `sglang-0.5.22-1.3.0rc2`, lack the patch its weight updates need.
+
 The variables mirror vLLM's (`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_CUDA_DEVICES`,
 `SGLANG_TP`, `SGLANG_GPU_MEM`), with two differences:
 

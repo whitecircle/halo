@@ -2,6 +2,8 @@
 """The SGLang image's edit table must rewrite exactly the upstream code it names and refuse anything else.
 Fixtures are the pin's verbatim upstream code; replace-once mechanics are pinned in ``test_engine_source_patch.py``."""
 
+import types
+
 import pytest
 
 from tests.common.repo import load_script_module
@@ -183,6 +185,49 @@ LORA_CONTROL = """                        unload_result = await self._unload_lor
 """
 
 
+# sglang 0.5.22 srt/multimodal/processors/llava.py, class LlavaMultimodalProcessor.
+LLAVA_PROCESSOR = """class LlavaMultimodalProcessor(BaseMultimodalProcessor):
+    \"\"\"
+    This is a wrapper class used to identify the multimodal processor for Llava architectures' vision model.
+    \"\"\"
+
+    models = [LlavaForConditionalGeneration, Mistral3ForConditionalGeneration]
+
+    def _get_sgl_processor_cls(self, model_type: str):
+        if model_type == "clip_vision_model":
+            return LlavaImageProcessor
+        if hf_name := HF_MAPPING_NAMES.get(model_type):
+            sgl_mm_processor_set = sgl_mm_processor_utils.PROCESSOR_MAPPING.values()
+            sgl_processor_cls = list(
+                filter(lambda p: p.__name__ == hf_name, sgl_mm_processor_set)
+            )
+            if sgl_processor_cls:
+                return sgl_processor_cls[0]
+        raise ValueError(
+            f"Cannot find corresponding multimodal processor registered in sglang for model type `{model_type}`"
+        )
+
+    def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+        assert hasattr(hf_config, "vision_config")
+        assert hasattr(hf_config, "text_config")
+        self.vision_config = hf_config.vision_config
+        self.text_config = hf_config.text_config
+        self.hf_config = hf_config
+
+        if vision_type := getattr(self.vision_config, "model_type"):
+            self.inner = self._get_sgl_processor_cls(vision_type)(
+                hf_config, server_args, _processor, *args, **kwargs
+            )
+        else:
+            raise ValueError(
+                f"Required `vision_config.model_type` is not found in hf_config: `{hf_config}`"
+            )
+
+    async def process_mm_data_async(self, *args, **kwargs):
+        return await self.inner.process_mm_data_async(*args, **kwargs)
+"""
+
+
 def _patched(text, path):
     for edit in patches.EDITS:
         if edit.path == path:
@@ -263,6 +308,62 @@ def test_an_explicit_unload_forgets_the_name_an_eviction_keeps():
     _verify(patched, patches._LORA_CONTROL_FILE)
     with pytest.raises(SystemExit, match="LoRA unload forgets the name: the post-image is not in place"):
         _verify(LORA_CONTROL, patches._LORA_CONTROL_FILE)
+
+
+def _llava_processor_class(source):
+    """The class ``source`` defines, over stand-ins for its module's names: a base that builds the preprocess cache
+    every update clears, and the CLIP processor a Mistral 3 or Llava vision tower selects."""
+
+    class BaseMultimodalProcessor:
+        def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+            self.mm_preprocess_cache = {}
+
+    class LlavaImageProcessor(BaseMultimodalProcessor):
+        pass
+
+    names = {
+        "BaseMultimodalProcessor": BaseMultimodalProcessor,
+        "LlavaImageProcessor": LlavaImageProcessor,
+        "LlavaForConditionalGeneration": object,
+        "Mistral3ForConditionalGeneration": object,
+        "HF_MAPPING_NAMES": {},
+        "sgl_mm_processor_utils": types.SimpleNamespace(PROCESSOR_MAPPING={}),
+    }
+    exec(compile(source, "llava.py", "exec"), names)  # noqa: S102 - the pinned upstream class, run over stand-ins
+    return names["LlavaMultimodalProcessor"], LlavaImageProcessor
+
+
+def _construct(processor_cls):
+    vision = types.SimpleNamespace(model_type="clip_vision_model")
+    config = types.SimpleNamespace(vision_config=vision, text_config=types.SimpleNamespace())
+    return processor_cls(config, server_args=None, _processor=None)
+
+
+def test_the_llava_wrapper_returns_the_processor_it_selects():
+    """Every update and /flush_cache clear the processor's preprocess cache, which only the base constructor builds:
+    upstream's wrapper never runs it, the patched one hands back the selected processor, built."""
+    stock_cls, _ = _llava_processor_class(LLAVA_PROCESSOR)
+    assert not hasattr(_construct(stock_cls), "mm_preprocess_cache"), "premise: the stock wrapper has no cache"
+
+    patched = _patched(LLAVA_PROCESSOR, patches._LLAVA_PROCESSOR_FILE)
+    processor_cls, selected_cls = _llava_processor_class(patched)
+    processor = _construct(processor_cls)
+    assert type(processor) is selected_cls and processor.mm_preprocess_cache == {}
+    assert processor_cls.models == stock_cls.models
+    _verify(patched, patches._LLAVA_PROCESSOR_FILE)
+
+
+def test_the_llava_edits_refuse_the_unpatched_and_a_reworded_file():
+    with pytest.raises(SystemExit, match="Llava processor lookup: the post-image is not in place"):
+        _verify(LLAVA_PROCESSOR, patches._LLAVA_PROCESSOR_FILE)
+    lookup_only = next(e for e in patches.EDITS if e.path == patches._LLAVA_PROCESSOR_FILE).apply(LLAVA_PROCESSOR)
+    with pytest.raises(SystemExit, match="Llava selected processor: the post-image is not in place"):
+        _verify(lookup_only, patches._LLAVA_PROCESSOR_FILE)
+    reworded = LLAVA_PROCESSOR.replace("self.inner = self._get_sgl_processor_cls", "self.inner = self.lookup")
+    with pytest.raises(SystemExit):
+        _patched(reworded, patches._LLAVA_PROCESSOR_FILE)
+    with pytest.raises(SystemExit):
+        _patched(_patched(LLAVA_PROCESSOR, patches._LLAVA_PROCESSOR_FILE), patches._LLAVA_PROCESSOR_FILE)
 
 
 def test_verify_refuses_a_gate_whose_weight_is_in_the_default_dtype():

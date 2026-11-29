@@ -101,6 +101,16 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
         # Every update of a ``mistral3`` composite answers 500 without it (docker/sglang/patches/patch_sglang.py).
         "mistral3": "llava_selected_processor",
     }
+    MISSING_PATCH_EFFECTS = {
+        "llava_selected_processor": (
+            "without it every update answers 500, as LlavaMultimodalProcessor has no mm_preprocess_cache for the cache "
+            "clear after the load, and the published sglang-0.5.22-1.3.0rc2 image lacks it. Serve from an image built "
+            "from this tree (make build-sglang)."
+        ),
+    }
+    # ministral3.py reads the scale's start as the tower config's top-level ``original_max_position_embeddings``, a
+    # field transformers keeps under ``rope_parameters``, so its default applies to every tower.
+    FIXED_LLAMA_4_SCALE_START = 16384
     # The MLA loaders fuse this pair from a cache local to one ``load_weights`` call and silently drop a lone half.
     CO_LOADED_PARAM_GROUPS = (("self_attn.q_a_proj.weight", "self_attn.kv_a_proj_with_mqa.weight"),)
     ADAPTER_SYNC_REFUSAL = None
@@ -133,6 +143,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     SESSION_REQUEST = {"json": {}}
     IMAGE_REMEDY = "Serve from the toolkit's SGLang image (make build-sglang), or its docker-compose.sglang.yml."
     MOE_BACKEND_FLAG = "--moe-runner-backend triton (SGLANG_MOE_RUNNER_BACKEND)"
+    CONTEXT_WINDOW_FLAG = "--context-length"
     REASONING_PARSER_FLAG = "--reasoning-parser (SGLANG_REASONING_PARSER)"
     ADAPTER_LOADED_LIMIT_FLAG = "--max-loaded-loras"
     ADAPTER_BATCH_LIMIT_FLAG = "--max-loras-per-batch"

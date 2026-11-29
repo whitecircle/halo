@@ -129,6 +129,9 @@ class MoEFamilySpec:
     # The rollout backends an engine run validated ``rollout_adapter_sync`` on for the family: its adapters load beside
     # the launch base, which lifts ``weight_sync_refusal`` and the engine client's ``ADAPTER_SYNC_REFUSAL`` there.
     adapter_sync_backends: tuple[str, ...] = ()
+    # Dense text towers (their ``model_type``) under the family's composite spelling that a full-weight sync takes, as
+    # both engines did in a GPU row. ``rollout_adapter_sync`` still refuses them.
+    synced_dense_towers: tuple[str, ...] = ()
     # Why no block-FP8 rollout server is validated for the family; None where a GPU row passed.
     fp8_rollout_refusal: str | None = UNVALIDATED_FP8_ROLLOUT
     # vLLM's reload rebuilds a module that received part of its tensors from uninitialized storage
@@ -344,6 +347,9 @@ MISTRAL4 = MoEFamilySpec(
     # under it resolves to no family (:func:`find_moe_family_spec_for_config`).
     model_types=("mistral4", "mistral3"),
     shared_expert_attrs=("shared_experts",),
+    # Ministral 3 (tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3, Ministral 3 3B). Devstral Small 2
+    # is the same tower, admitted by type with no row run on it.
+    synced_dense_towers=("ministral3",),
 )
 # Gateless experts on a latent, stored per expert; no ``per_expert_keys``, as there is no gate half to name. Both engines
 # parse the release's own config schema (``llm_config``, ``vit_hidden_size``), which transformers absorbs at load.
@@ -492,7 +498,13 @@ def llama_4_query_scale_start(config) -> int | None:
         return None
     tower = text_config(config)
     start = (getattr(tower, "rope_parameters", None) or {}).get("original_max_position_embeddings")
-    return int(start or tower.original_max_position_embeddings)
+    if not start:
+        raise ValueError(
+            f"The {getattr(tower, 'model_type', None)} text tower sets llama_4_scaling_beta but no "
+            f"original_max_position_embeddings in rope_parameters, where its attention reads the scale's start. Add "
+            f"the release's value there."
+        )
+    return int(start)
 
 
 def composite_text_layout(spec: MoEFamilySpec | None) -> CompositeTextLayout:

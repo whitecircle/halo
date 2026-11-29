@@ -37,7 +37,7 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
-from halo.models.moe.family_specs import moe_family_spellings
+from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
 from halo.models.peft_adapters import LoraFolds, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -141,22 +141,19 @@ _TRAIN_OFFLINE = (
     "(agent-docs/training-methods/grpo/offline.md)."
 )
 _PUSH_THE_BASE = "Set rollout_adapter_sync: false: a full-weight sync into it is validated on both engines."
-# Composite spelling → the dense text towers under it whose full-weight sync both engines took in a GPU row
-# (tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3, Ministral 3 3B). No adapter sync into one ran.
-_SYNCED_DENSE_TOWERS: dict[str, frozenset[str]] = {"mistral3": frozenset({"ministral3"})}
 
 
 def _synced_dense_tower(config) -> bool:
+    """A dense text tower its composite's family lists in ``MoEFamilySpec.synced_dense_towers``."""
     tower = text_config(config)
-    return tower is not config and getattr(tower, "model_type", None) in _SYNCED_DENSE_TOWERS.get(
-        getattr(config, "model_type", None), frozenset()
-    )
+    spec = find_moe_family_spec(getattr(config, "model_type", None))
+    return tower is not config and spec is not None and getattr(tower, "model_type", None) in spec.synced_dense_towers
 
 
 def dense_tower_refusal(config, *, adapter_sync: bool = False) -> str | None:
     """Why no weight sync takes ``config``, read off the config alone: a dense model under a spelling a MoE family
-    claims, other than a composite whose full-weight sync was validated (``mistral3`` over ``ministral3``: Ministral 3,
-    Devstral Small 2), which ``adapter_sync`` still refuses. ``None`` for any other config. The caller adds the
+    claims, other than a tower its family lists in ``synced_dense_towers`` (``ministral3`` under ``mistral3``: Ministral
+    3, run, and Devstral Small 2, admitted by type), which ``adapter_sync`` still refuses. ``None`` for any other config. The caller adds the
     remedy that fits it (:func:`dense_tower_remedy` for a GRPO run)."""
     spellings = moe_family_spellings(config)
     if not spellings or has_routed_experts(config):

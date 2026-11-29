@@ -569,8 +569,9 @@ model load and the server preflights:
   spelling a MoE family claims (`lfm2_vl` over `lfm2`, `mistral3` over `mistral` for Mistral Small 3.x, `gemma4`
   with `enable_moe_block: false`): `reject_unsyncable_config` refuses it off the config, before the load, as no
   weight sync into its composite class has been validated and no `use_grouped_gemm` remedy applies, so train it
-  offline. `mistral3` over `ministral3` (Ministral 3, Devstral Small 2) is the one measured: a full-weight sync takes
-  it ([Dense mistral3 towers](#dense-mistral3-towers)), and `rollout_adapter_sync` refuses it. Any MoE with no
+  offline. `mistral3` over `ministral3` is the one a full-weight sync takes (`synced_dense_towers` on the family
+  spec), measured on Ministral 3 and admitted by type for Devstral Small 2, which no row has run
+  ([Dense mistral3 towers](#dense-mistral3-towers)), and `rollout_adapter_sync` refuses it. Any MoE with no
   family spec, read off the config's routed-expert count: SGLang's loaders drop its fused experts with a
   `200`, vLLM's take them only where the checkpoint spells `gate_proj`/`up_proj` and drop `w1`/`w3` names,
   and no sync into one has run. Train it offline, or [add the family](../models/adding-a-model.md).
@@ -606,7 +607,8 @@ server that does not answer is logged as unread.
 | A server off the toolkit's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, with none of the patches: experts revert behind a `200`. Each client also refuses it at group formation; serving-only use without a sync stays free |
 | A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.1.dev25249` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
 | A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged and part of the model keeps serving launch weights, or, for `mistral3` on SGLang, every push answers `500` |
-| A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, so every token past the start is scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
+| A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, and `/server_info` does not show which route `auto` took, so every token past the start may be scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
+| An SGLang server whose window reaches past a tower's scale start other than 16,384 (Devstral Small 2: 8,192) | SGLang 0.5.22 scales every `ministral3` tower from 16,384, so the trainer and it part from the earlier start ([Dense mistral3 towers](#dense-mistral3-towers)) |
 | A MoE on a backend other than `triton` | The auto backends repack expert weights and a push corrupts them |
 | A quantized server under a bf16 run, or a server not serving `fp8` under `rollout_weight_precision: fp8_block` (SGLang's format read as in [FP8 rollouts](#fp8-rollouts); an unreadable one passes a bf16 run and refuses an fp8 one) | A push lands in tensors of another format, transformed or dropped, behind a `200` |
 | Servers of a `single_group` run that serve different models or launch flags | One broadcast reaches all of them, and each would load it differently |
@@ -722,11 +724,12 @@ Five SGLang 0.5.22 loader facts shape its image and client:
 
 #### Dense mistral3 towers
 
-Ministral 3 and Devstral Small 2 (`mistral3` over a dense `ministral3` tower) sync into
-`Mistral3ForConditionalGeneration` on both engines. `tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3`
-runs Ministral 3 3B: the unchanged push, the scaled control, the push after a real step and, with `--reach`, a push of
-each forwarded name. Its tower scales queries by position from `original_max_position_embeddings` (16,384, beta 0.1),
-which the engines read differently:
+Ministral 3 (`mistral3` over a dense `ministral3` tower) syncs into `Mistral3ForConditionalGeneration` on both
+engines. `tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3` runs Ministral 3 3B: the unchanged push,
+the scaled control, the push after a real step and, with `--reach`, a push of each forwarded name. Devstral Small 2 is
+the same composite and tower, admitted by type: it ships FP8 weights only, and no row has run on it. The tower scales
+queries by position from `original_max_position_embeddings` in `rope_parameters` (16,384 on Ministral 3, 8,192 on
+Devstral Small 2, beta 0.1), which the engines read differently:
 
 - **vLLM 0.32.0** routes a Hub repo that ships `params.json` to `PixtralForConditionalGeneration` (`--config-format`
   `auto` resolves to `mistral` there), which applies the scale from `params.json`. On a `config.json` (an HF-format
@@ -734,9 +737,15 @@ which the engines read differently:
   `config.llama_4_scaling`, a field only the `params.json` path sets, so it applies none. Both routes take the push.
   `/server_info` names the launch flag and not what `auto` resolved, so the startup preflight takes only an explicit
   `--config-format mistral` as scaled, and refuses any other launch whose window reaches past the scale's start. Serve
-  a Hub release with `--config-format mistral`, or anything else with `--max-model-len 16384`.
-- **SGLang 0.5.22** reads `llama_4_scaling_beta` from `rope_parameters` and needs the image's
-  `llava_selected_processor` patch above.
+  a Hub release with `--config-format mistral`, or anything else with `--max-model-len` at the start. The `hf` route is
+  for a Halo export, which ships `config.json` alone: on a Hub release vLLM takes `consolidated.safetensors` whenever
+  the repo ships one, so `--config-format hf` starts there only with `--load-format hf --tokenizer-mode hf`.
+- **SGLang 0.5.22** reads `llama_4_scaling_beta` from `rope_parameters` but the start from a top-level
+  `original_max_position_embeddings` the tower's config does not carry, so it scales every `ministral3` tower from
+  its default, 16,384. That is Ministral 3's start. For any other (Devstral Small 2) the startup preflight refuses a
+  server whose `--context-length` reaches past the tower's start. It also needs the image's
+  `llava_selected_processor` patch above, which the published `sglang-0.5.22-1.3.0rc2` lacks, so serve from
+  `make build-sglang`.
 
 On one 20,480-token row of Ministral 3 3B (H200, bf16), the mean gap between the trainer's and the server's prompt
 log-probs was 0.017 to 0.018 nats below position 16,384 on every route. Past it the gap was 0.062 on vLLM's
@@ -920,6 +929,9 @@ off its model allowlist; no online update into that runner is validated.
 make build-sglang    # or: export SGLANG_IMAGE=public.ecr.aws/whitecircle/halo:sglang-0.5.22
 SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=/path/to/checkpoints docker compose -f docker-compose.sglang.yml up
 ```
+
+A `mistral3` model (Ministral 3, Devstral Small 2) needs `make build-sglang`: the published tags, through
+`sglang-0.5.22-1.3.0rc2`, lack the `llava_selected_processor` patch, and every update answers `500` without it.
 
 | Variable | Default | Purpose |
 |---|---|---|

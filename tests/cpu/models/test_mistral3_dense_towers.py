@@ -36,7 +36,7 @@ from halo.models.moe.family_specs import (
     llama_4_scaling_beta,
 )
 from halo.models.segment_markers import packing_isolation_is_measured
-from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, _server_flag_refusals
+from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, _llama_4_scale_refusal
 from halo.trainers.grpo.rollout.weight_push import (
     dense_tower_refusal,
     reject_unsyncable_config,
@@ -307,26 +307,43 @@ def _flags(**served) -> ServerFlags:
 
 
 @pytest.mark.parametrize(
-    ("served", "refused"),
+    ("scaled", "window", "refused"),
     [
-        ({"scales_llama_4_queries": False, "max_model_len": 262144}, True),
-        ({"scales_llama_4_queries": False, "max_model_len": None}, True),
-        ({"scales_llama_4_queries": False, "max_model_len": _WINDOW}, False),
-        ({"scales_llama_4_queries": True, "max_model_len": 262144}, False),
-        ({"scales_llama_4_queries": None, "max_model_len": 262144}, False),
+        (False, 262144, True),
+        (False, None, True),
+        (False, _WINDOW, False),
+        (False, _WINDOW + 1, True),
+        (True, 262144, False),
+        (None, 262144, False),
     ],
-    ids=["unscaled-past-the-window", "unscaled-unread-window", "unscaled-capped", "scaled", "unread"],
+    ids=[
+        "unscaled-past-the-window",
+        "unscaled-unread-window",
+        "unscaled-capped",
+        "unscaled-one-past",
+        "scaled",
+        "unread",
+    ],
 )
-def test_a_server_that_skips_the_scale_is_held_to_its_window(served, refused):
+def test_a_server_that_skips_the_scale_is_held_to_its_window(scaled, window, refused):
     """vLLM on a Ministral 3 config.json applies no llama-4 query scale, so the trainer and it part from the window on."""
     client_cls = resolve_weight_sync_client("vllm")
-    needs = ServerRequirements(is_moe=False, llama_4_scale_start=_WINDOW)
-    found = [reason for reason in _server_flag_refusals(client_cls, _flags(**served), needs) if "llama-4" in reason]
-    assert bool(found) is refused, found
+    flags = _flags(scales_llama_4_queries=scaled)
+    found = _llama_4_scale_refusal(
+        client_cls, flags, ServerRequirements(is_moe=False, llama_4_scale_start=_WINDOW), window
+    )
+    assert (found is not None) is refused, found
     if refused:
-        assert f"--max-model-len {_WINDOW}" in found[0] and "--config-format mistral" in found[0], found[0]
-    tower_without = ServerRequirements(is_moe=False)
-    assert not [r for r in _server_flag_refusals(client_cls, _flags(**served), tower_without) if "llama-4" in r]
+        assert f"--max-model-len {_WINDOW}" in found and "--config-format mistral" in found, found
+    assert _llama_4_scale_refusal(client_cls, flags, ServerRequirements(is_moe=False), window) is None
+
+
+def test_a_scale_with_no_start_in_the_rope_parameters_is_refused_by_name():
+    """The tower's attention reads the start from ``rope_parameters`` alone, so nothing else may stand in for it."""
+    config = _ministral3()
+    del config.rope_parameters["original_max_position_embeddings"]
+    with pytest.raises(ValueError, match="no original_max_position_embeddings in rope_parameters"):
+        llama_4_query_scale_start(config)
 
 
 @pytest.mark.parametrize(
