@@ -22,16 +22,6 @@
 
 <br/>
 
-```bash
-pip install whitehalo          # zero-torch launcher & Python SDK (Docker or rootless Podman)
-whitehalo doctor && whitehalo setup
-whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
-```
-
-> Or from Python: `import whitehalo as wh; wh.setup(); wh.sft(wh.example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"))` — see [`whitehalo` docs](human-docs/whitehalo.md) or [Quick start](#quick-start) for manual Docker setup.
-
-<br/>
-
 ## What is Halo
 
 Halo is an open-source framework built by [White Circle](https://whitecircle.com) for training large language and multimodal models. It supports pre-training, SFT, preference optimization, fully asynchronous multi-turn RL, and much more.
