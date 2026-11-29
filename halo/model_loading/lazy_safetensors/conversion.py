@@ -153,7 +153,8 @@ class DequantizeLoopExperts:
         if len(siblings) not in (1, 3):
             raise ValueError(
                 f"Inkling-2-Mini expert tensor with siblings {self.siblings}: expected its block scales, and on an "
-                "NVFP4 layer also its amax and outer_scale_denominator."
+                "NVFP4 layer also its amax and outer_scale_denominator. Plan it through lazy_key_mapping, which "
+                "passes the siblings the checkpoint stores for the layer."
             )
         scale, *nvfp4 = siblings
         num_experts, rows = first.shape[:2]
@@ -348,7 +349,9 @@ def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
     if [_op_kind(op) for op in ops] not in (["interleave"], []):
         raise ValueError(
             f"Inkling-2-Mini expert entry {group.converter.source_patterns} carries {[_op_kind(op) for op in ops]} "
-            "after its dequantize; the lazy loaders follow it with one Interleave or nothing."
+            "after its dequantize; the lazy loaders follow it with one Interleave or nothing. The entry is "
+            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers (5.24.1), or "
+            "teach _loop_expert_targets the new op."
         )
     weight, scale, amax, denominator = group.converter.source_patterns
     by_source = {pattern: key for key, pattern in group.parts}
@@ -359,7 +362,8 @@ def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
         raise ValueError(
             f"Inkling-2-Mini expert entry producing {group.targets[0]!r}: the checkpoint carries "
             f"{sorted(by_source)}, which is neither a plain weight, an MXFP8 weight and scales nor an NVFP4 weight, "
-            "scales, amax and denominator."
+            "scales, amax and denominator. Load the release as published, re-downloading a shard that lacks a "
+            "sibling, or a save with plain expert weights such as scripts/after_training/convert_to_bf16.py writes."
         )
     siblings = tuple(by_source[pattern] for pattern in (scale, amax, denominator) if pattern in by_source)
     pipeline = (DequantizeLoopExperts(siblings), *deinterleave)

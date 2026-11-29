@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's release loads through ``from_pretrained``, which dequantizes its NVFP4/MXFP8 experts to bf16 and
 keeps the release's ``quantization_config``. The fp32-master reread must read those experts as transformers decodes
-them, at fp32 rather than rounded, and read a bf16 save's plain experts as they are. A save of the bf16 model, the
+them, at fp32 rather than rounded, and read a save's plain experts as stored. A save of the bf16 model, the
 in-memory merge's included, must not claim to be quantized, and a quantization the load applied itself stays."""
 
 from __future__ import annotations
@@ -45,6 +45,17 @@ def bf16_save(release, tmp_path_factory) -> str:
     """The release loaded and saved again: its experts one plain bf16 weight each, as a trained run saves them."""
     path = tmp_path_factory.mktemp("inkling2_loop_bf16") / "save"
     model = _load(release)
+    finalize_loaded_model(model)
+    model.save_pretrained(path)
+    return str(path)
+
+
+@pytest.fixture(scope="module")
+def fp32_save(release, tmp_path_factory) -> str:
+    """The release loaded at fp32 and saved: each expert one plain fp32 weight. The reread reads a key stored at fp32
+    from disk, where one stored at the loaded bf16 is promoted from the loaded value."""
+    path = tmp_path_factory.mktemp("inkling2_loop_fp32") / "save"
+    model = Inkling2LoopForConditionalGeneration.from_pretrained(release, dtype=torch.float32)
     finalize_loaded_model(model)
     model.save_pretrained(path)
     return str(path)
@@ -143,6 +154,32 @@ def test_fp32_masters_reread_a_bf16_save_of_mini(bf16_save, masters):
     for key in selected:
         assert state[key].dtype == torch.float32, key
         assert torch.equal(state[key], loaded[key].float()), key
+
+
+@pytest.mark.parametrize("masters", MASTERS)
+def test_fp32_masters_reread_an_fp32_save_of_mini_from_disk(fp32_save, masters):
+    """A plain checkpoint stored at fp32: every master is read from disk, a routed expert's through the entry's
+    interleave, and equals an fp32 load of the same checkpoint."""
+    with safe_open(os.path.join(fp32_save, "model.safetensors"), framework="pt") as handle:
+        dtypes = {key: handle.get_slice(key).get_dtype() for key in handle.keys()}  # noqa: SIM118 - not a mapping
+    experts = [key for key in dtypes if key.endswith(("experts.w13_weight", "experts.w2_weight"))]
+    assert experts, "premise: the save keeps the release's names"
+    assert {dtypes[key] for key in experts} == {"F32"}, "premise: the experts are stored at fp32"
+    assert not any(key.endswith("_scale") for key in dtypes), "premise: the save holds no packed experts"
+    reference = Inkling2LoopForConditionalGeneration.from_pretrained(fp32_save, dtype=torch.float32).state_dict()
+    model = Inkling2LoopForConditionalGeneration.from_pretrained(fp32_save, dtype=torch.bfloat16)
+    selected = fp32_master_param_keys(model, masters.get("ep_config"), keep_non_ep=masters["keep_non_ep"])
+    assert selected
+
+    restore_fp32_master_parameters(
+        model, fp32_save, masters.get("ep_config"), keep_non_ep=masters["keep_non_ep"], strict=True
+    )
+
+    state = model.state_dict()
+    for key in selected:
+        assert state[key].dtype == torch.float32, key
+        assert torch.equal(state[key], reference[key]), key
+    assert any(".mlp.experts." in key for key in selected) == ("ep_config" not in masters)
 
 
 def test_a_bf16_save_of_the_release_no_longer_claims_quantization(release, tmp_path):

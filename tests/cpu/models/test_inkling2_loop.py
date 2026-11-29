@@ -247,14 +247,17 @@ def test_a_model_without_parameters_counts_each_call_of_a_layer():
     assert _linear_flops_per_token(shell, 0.0, 0.0) == 6.0 * 12 * hidden * hidden * sum(EXPECTED_PASSES)
 
 
-def test_an_adapter_on_a_message_gate_projection_takes_a_gradient():
-    """The gate projections run through the module's own call, which a PEFT adapter wraps: an adapter on them trains,
-    where a forward reading the projection's weight directly would skip it."""
-    targets = r".*_message_gate\.(forget_gate_proj|message_gate_proj)"
+def test_an_adapter_on_each_message_gate_projection_takes_a_gradient():
+    """The message gate's three projections run through each module's own call, which a PEFT adapter wraps: an adapter
+    on any of them trains, where a forward reading the projection's weight directly would skip it. A target list naming
+    ``down_proj`` matches the gate's own ``down_proj`` too."""
+    projections = {"down_proj", "forget_gate_proj", "message_gate_proj"}
+    targets = rf".*_message_gate\.({'|'.join(sorted(projections))})"
     model = get_peft_model(_tiny(), LoraConfig(r=4, lora_alpha=8, target_modules=targets))
     model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
     adapters = {name: param.grad for name, param in model.named_parameters() if "lora_B" in name}
-    assert adapters, "premise: adapters on the gate projections"
+    adapted = {name.split("_message_gate.")[1].split(".")[0] for name in adapters}
+    assert adapted == projections, f"premise: adapters on every gate projection, got {sorted(adapted)}"
     untrained = sorted(name for name, grad in adapters.items() if grad is None or not grad.abs().sum() > 0)
     assert not untrained, untrained
 

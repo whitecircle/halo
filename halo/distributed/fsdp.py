@@ -76,9 +76,8 @@ def mixed_precision_policy(
 
 def _should_cast_forward_inputs(model: nn.Module) -> bool:
     """False when a layer class declares :data:`FP32_INTERLAYER_RESIDUAL_ATTR`: an fp32 tensor crosses its boundary,
-    which one process keeps fp32. Zaya's residual, where a bf16 cast makes non-reentrant GC save bf16 where the
-    recompute keeps fp32, which torch rejects, and Inkling-2-Mini's messages, which a cast would round per looped
-    layer."""
+    which one process keeps fp32. A bf16 cast would round it at every boundary, and under non-reentrant GC would save
+    bf16 where the recompute keeps fp32, which torch rejects."""
     return not any(getattr(type(module), FP32_INTERLAYER_RESIDUAL_ATTR, False) for module in model.modules())
 
 
