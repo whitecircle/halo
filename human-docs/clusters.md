@@ -185,6 +185,12 @@ Nomad has no gang scheduling, so a two-node job can half-place: rank 0 holds 8
 GPUs while rank 1 waits. The spec bounds that with a rendezvous timeout but
 cannot prevent it. [Nomad](../agent-docs/infrastructure/nomad.md) ↗.
 
+## Modal
+
+For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
+`H100`) using Halo's prebuilt Amazon ECR Public images, `whitehalo`, and Modal
+Volumes v2, see [Running Halo on Modal](modal.md).
+
 ## When it hangs
 
 NCCL timeouts, rendezvous errors and stragglers are in
