@@ -7,11 +7,16 @@ and no manual cluster setup.
 
 ## Prerequisites
 
-1. **Install `huggingface_hub >= 1.0` (includes the `hf` CLI and Python `run_job` API):**
+1. **Install `huggingface_hub >= 1.8.0` (minimum version required for `-v hf://...` and `Volume`):**
 
    ```bash
-   uv tool install "huggingface_hub>=1.0"
-   # or: pip install -U "huggingface_hub>=1.0"
+   # Install into your Python environment (provides both the Python SDK and the `hf` CLI):
+   pip install -U "huggingface_hub>=1.8.0"
+   # or with uv:
+   uv pip install "huggingface_hub>=1.8.0"
+
+   # CLI-only alternative (isolated tool env; does not expose `huggingface_hub` to local Python scripts):
+   uv tool install "huggingface_hub>=1.8.0"
    ```
 
 2. **Authenticate with a token that includes `job.write` (and `repo.write` to push checkpoints):**
@@ -25,14 +30,15 @@ and no manual cluster setup.
    billing enabled. Fine-grained tokens without Jobs permissions return
    `403 Forbidden ... missing permissions: job.write`.
 
-3. **Create a persistent Storage Bucket (recommended):**
+3. **Create a private persistent Storage Bucket (recommended):**
 
-   Job container disks are ephemeral and discarded when the job exits. Mount a
-   Hugging Face Storage Bucket (`hf://buckets/<user>/<bucket>:/outputs`) so
-   checkpoints, logs, and Hugging Face caches persist across runs:
+   Job container disks are ephemeral and discarded when the job exits. Personal
+   buckets default to public visibility, so pass `--private` when storing
+   checkpoints or caches (for an existing bucket, switch visibility with
+   `hf buckets settings /halo-runs --private`):
 
    ```bash
-   hf buckets create halo-runs
+   hf buckets create halo-runs --private
    ```
 
 ## Matching HF Jobs hardware flavors to Halo images
@@ -60,7 +66,11 @@ Hub:
 
 ```python
 import os
-from huggingface_hub import Volume, run_job
+from huggingface_hub import Volume, get_token, run_job
+
+hf_token = os.environ.get("HF_TOKEN") or get_token()
+if not hf_token:
+    raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
     image="public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2",
@@ -82,7 +92,7 @@ job = run_job(
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
     },
-    secrets={"HF_TOKEN": os.environ["HF_TOKEN"]},
+    secrets={"HF_TOKEN": hf_token},
     volumes=[
         Volume(type="bucket", source="my-user/halo-runs", mount_path="/outputs"),
     ],
@@ -101,7 +111,11 @@ without Docker):
 
 ```python
 import os
-from huggingface_hub import Volume, run_job
+from huggingface_hub import Volume, get_token, run_job
+
+hf_token = os.environ.get("HF_TOKEN") or get_token()
+if not hf_token:
+    raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
     image="public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2",
@@ -124,7 +138,7 @@ job = run_job(
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         "HF_HOME": "/outputs/hf",
     },
-    secrets={"HF_TOKEN": os.environ["HF_TOKEN"]},
+    secrets={"HF_TOKEN": hf_token},
     volumes=[
         Volume(type="bucket", source="my-user/halo-runs", mount_path="/outputs"),
     ],
@@ -285,7 +299,11 @@ hf jobs run --detach \
 
 HF Jobs network groups (`--network-group` and `--network-alias`) let Halo's
 vLLM rollout server and GRPO trainer run as sibling GPU jobs reachable over any
-port:
+port. Because HF Jobs executes the command directly (bypassing the image's
+default `CMD`), pass Halo's rollout server flags (`--weight-transfer-config`,
+`--return-tokens-as-token-ids`, `--logprobs-mode processed_logprobs`) explicitly
+and invoke `vllm serve` (the vLLM base image does not provide a bare `python`
+binary):
 
 ```bash
 # 1. Start the pinned vLLM rollout server in network group "halo-grpo"
@@ -295,28 +313,34 @@ hf jobs run --detach \
   --timeout 4h \
   --network-group halo-grpo \
   --network-alias vllm \
+  -e VLLM_SERVER_DEV_MODE=1 \
   --secrets HF_TOKEN \
   public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0rc2 -- \
-  python -m vllm.entrypoints.openai.api_server \
-    --model Qwen/Qwen3-4B-Instruct-2507 \
-    --port 8000
+  vllm serve Qwen/Qwen3-4B-Instruct-2507 \
+    --port 8000 \
+    --dtype auto \
+    --weight-transfer-config '{"backend":"nccl"}' \
+    --return-tokens-as-token-ids \
+    --logprobs-mode processed_logprobs \
+    --enable-prefix-caching
 
-# 2. Launch the Halo GRPO trainer in the same network group
+# 2. Launch the Halo GRPO trainer in the same network group using a shipped config
 hf jobs run --detach \
   --name halo-grpo-trainer \
   --flavor h200x4 \
   --timeout 4h \
   --network-group halo-grpo \
   --secrets HF_TOKEN \
-  --secrets WANDB_API_KEY \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
   public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  bash -lc 'uvx whitehalo==1.3.0rc2 launch grpo/online /configs/grpo-online.yaml --nproc 4 -- \
+  bash -lc 'uvx whitehalo==1.3.0rc2 launch grpo/online \
+    examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml --nproc 4 -- \
     --vllm_server_host="${HF_NETWORK_GROUP_PREFIX}vllm" \
     --vllm_server_port=8000 \
-    --output_dir=/outputs/grpo-online'
+    --output_dir=/outputs/grpo-online \
+    --save_strategy=steps \
+    --save_steps=3'
 ```
 
 ## Monitoring and troubleshooting
