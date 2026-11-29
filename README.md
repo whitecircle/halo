@@ -81,7 +81,7 @@ Only the highlights are here. Each release's full notes, with its breaking chang
     faster LoRA steps at EP8 on 8× B300), and its weights sync to vLLM and SGLang for RL.
   - **Also:** rollouts without reasoning, MaxRL advantages, chunked distillation losses, fused MXFP4 and NVFP4
     fake-quantization kernels, native MXFP4 gpt-oss loading, pre-training on datatrove token folders and
-    Transformers 5.23.
+    support added for Transformers 5.23.
 - **2026-11-24 — Halo Competition.** Dec 1–10, with $200k in cash prizes and $1.5M in compute and API credits.
   Apply by Nov 30 ([Halo Competition](#halo-competition)).
 - **2026-11-07 — Halo 1.3.0rc1.** Faster RL at scale: a synchronous GRPO step on Qwen3.5-35B-A3B over two 8× B300
@@ -104,7 +104,18 @@ Only the highlights are here. Each release's full notes, with its breaking chang
 
 ### Installation
 Halo ships as separate Docker images for Blackwell and Hopper, with PyTorch, Flash Attention, and
-DeepEP V2 built in. Pull them anonymously, with no account:
+DeepEP V2 built in. The fastest way to pull the matching image and launch from your host (Docker
+or rootless Podman, zero `torch` or kernel builds on the host) is the lightweight
+[`whitehalo`](human-docs/whitehalo.md) PyPI launcher and Python SDK:
+
+```bash
+pip install whitehalo
+whitehalo doctor    # checks Docker/Podman, NVIDIA driver, GPU arch, toolkit/CDI, disk
+whitehalo setup     # pulls and retags the matching Blackwell or Hopper image
+whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+```
+
+Or pull the images directly from Amazon ECR Public anonymously, with no account:
 
 ```bash
 # B200/B300: FA4 + FA2 + DeepEP
@@ -211,6 +222,7 @@ The full reference is also perfectly readable if you're human and want the detai
 [Quickstart](human-docs/quickstart.md) ·
 [Choosing a Method](human-docs/choosing-a-method.md) ·
 [The halo CLI](human-docs/cli.md) ·
+[whitehalo PyPI Launcher & SDK](human-docs/whitehalo.md) ·
 [Writing a Config](human-docs/configuration.md) ·
 [Datasets](human-docs/data.md) ·
 [Training Methods](human-docs/training-methods/README.md) ·

@@ -90,7 +90,7 @@ docker run -d --rm --name <job> \
 |-----------|--------|-----------|
 | Base NGC `nvcr.io/nvidia/pytorch:26.03-py3` (Ubuntu 24.04, Python 3.12, CUDA 13.2) | Yes | Yes |
 | PyTorch 2.11.0+cu130 (reinstalled from the cu130 index over the base's build) | Yes | Yes |
-| Transformers 5.23.0 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.18.1 · sentence-transformers 6.1.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
+| Transformers 5.24.1 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.18.1 · sentence-transformers 6.1.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
 | Flash Attention 2 | Built from tag `v2.8.3.post1`, split-K kernels stubbed | Inherited from `BASE_IMAGE`, which is the pin; the build asserts it imports |
 | Flash Attention 3 (SM90) | Yes | No |
 | Flash Attention 4 (`flash-attn-4[cu13]==4.0.0b37`, `flash_attn.cute`) | No | Yes |
@@ -138,7 +138,7 @@ release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `A
 `ARG SGLANG_VERSION`).
 
 - **uv, not Poetry.** Dependencies install into the system interpreter: `uv export --locked` (the dev
-  group plus the `gigatoken`, `flash-optimizers` and `modal` extras) into a requirements file, then
+  group plus the `gigatoken`, `flash-optimizers`, `modal` and `whitecircle` extras) into a requirements file, then
   `uv pip install --system --no-deps -r` it. `--no-deps` is load-bearing: without it the resolver
   reinstalls torch, Flash Attention and DeepEP over the source builds. The source-built pre-installs
   (`causal-conv1d`, `flash-linear-attention`) take it too, so their dependencies come from the lock.

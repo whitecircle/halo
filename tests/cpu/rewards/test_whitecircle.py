@@ -2,13 +2,18 @@
 """The White Circle scorer against a fake ``POST /api/events``: request shape, batching, concurrency, retries, the
 verdict-to-reward mapping, the online term and the offline precompute."""
 
+from __future__ import annotations
+
 import asyncio
-import functools
 import json
 import logging
+import sys
+import time
 
-import httpx
+import httpx2
 import pytest
+import whitecircle as wc
+from whitecircle import _base_client as wc_base_client
 
 from halo.entrypoints.offline_reward_scoring import build_reward_functions, run_offline_reward_scoring, score_rows
 from halo.rewards.composer import build_scorer
@@ -21,7 +26,8 @@ from halo.rewards.trl_reward_functions import ScorerRewardFunction
 from scripts.before_training.create_whitecircle_policies import CONDITION_NAME, SyncPlan, policy_specs, sync
 
 KEY = "wc-test-secret-key"
-TERM = WhiteCircleTerm(name="policy", environment_id="env_test", retry_wait=0.0)
+TERM = WhiteCircleTerm(name="policy", environment_id="env_test")
+_TIMESTAMP = "2026-06-01T12:00:00Z"
 
 
 def _sample(answer: str = "4", *, prompt: list[dict] | None = None) -> ScoringSample:
@@ -53,35 +59,52 @@ def _payload(results: list[dict]) -> dict:
 def _verdicts(verdict=lambda event: {}):
     """A handler answering every event completed; ``verdict(event)`` overrides fields of its result."""
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         events = json.loads(request.content)["events"]
-        return httpx.Response(200, json=_payload([{**_result(e), **verdict(e)} for e in events]))
+        return httpx2.Response(200, json=_payload([{**_result(e), **verdict(e)} for e in events]))
 
     return handler
 
 
 @pytest.fixture
 def server(monkeypatch):
-    """Routes every client the scorer builds to ``handler``, recording each request."""
+    """Routes every SDK client the scorer builds through ``httpx2.MockTransport``, recording each request."""
+    for name in ("WHITECIRCLE_BASE_URL", "WHITECIRCLE_REGION", "WHITECIRCLE_ENVIRONMENT_ID"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, KEY)
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
+    http_clients: list[httpx2.AsyncClient] = []
     state = {"handler": _verdicts()}
 
-    async def recording(request: httpx.Request) -> httpx.Response:
+    async def recording(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         response = state["handler"](request)
         return await response if asyncio.iscoroutine(response) else response
 
-    monkeypatch.setattr(
-        httpx, "AsyncClient", functools.partial(httpx.AsyncClient, transport=httpx.MockTransport(recording))
-    )
+    orig_async_client = wc.AsyncWhiteCircle
+
+    def make_client(**kwargs):
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(recording))
+        http_clients.append(http_client)
+        return orig_async_client(**kwargs, http_client=http_client)
+
+    monkeypatch.setattr(wc, "AsyncWhiteCircle", make_client)
 
     def serve(handler=None):
         if handler is not None:
             state["handler"] = handler
         return requests
 
-    return serve
+    try:
+        yield serve
+    finally:
+        if http_clients:
+
+            async def close_all():
+                for http_client in http_clients:
+                    await http_client.aclose()
+
+            asyncio.run(close_all())
 
 
 def _score(term: WhiteCircleTerm, samples: list[ScoringSample]):
@@ -96,7 +119,10 @@ def _score(term: WhiteCircleTerm, samples: list[ScoringSample]):
     return asyncio.run(run())
 
 
-def test_request_shape_us_default_and_eu_override(server):
+def test_request_shape_us_default_and_eu_override(server, monkeypatch):
+    monkeypatch.setenv("WHITECIRCLE_BASE_URL", "https://stray.example.com")
+    monkeypatch.setenv("WHITECIRCLE_REGION", "eu")
+    monkeypatch.setenv("WHITECIRCLE_ENVIRONMENT_ID", "env_wrong")
     requests = server()
     [result] = _score(TERM, [_sample()])
     assert result.score == 1.0
@@ -104,6 +130,8 @@ def test_request_shape_us_default_and_eu_override(server):
     assert str(request.url) == "https://us.whitecircle.com/api/events"
     assert request.headers["authorization"] == f"Bearer {KEY}"
     assert request.headers["whitecircle-version"] == "2026-06-01"
+    assert request.headers["user-agent"].startswith("whitecircle-python/")
+    assert request.extensions["timeout"]["read"] == TERM.request_timeout
     body = json.loads(request.content)
     assert body["environment_id"] == "env_test" and body["external_session_id"]
     assert [(e["type"], e["role"], e["content"]) for e in body["events"]] == [
@@ -173,57 +201,95 @@ def waits(monkeypatch):
     async def record(seconds):
         slept.append(seconds)
 
-    monkeypatch.setattr(whitecircle.asyncio, "sleep", record)
+    # The SDK binds _async_sleep at import time, so patching asyncio.sleep does not intercept retries.
+    monkeypatch.setattr(wc_base_client, "_async_sleep", record)
     return slept
 
 
-def test_retry_honors_retry_after_and_backs_off(server, waits):
+def test_retries_429_and_503_and_ignores_retry_after(server, waits):
     requests = server(
         _sequence(
-            httpx.Response(429, headers={"Retry-After": "7"}),
-            httpx.Response(503),
-            httpx.Response(429, headers={"Retry-After": "600"}),
+            httpx2.Response(429, headers={"Retry-After": "600"}, json={"error": "rate limit"}),
+            httpx2.Response(503),
+            httpx2.Response(429, json={"error": "rate limit"}),
         )
     )
-    term = WhiteCircleTerm(name="policy", environment_id="env_test", retry_wait=0.5)
-    [result] = _score(term, [_sample()])
+    [result] = _score(TERM, [_sample()])
     assert result.score == 1.0 and len(requests) == 4
-    # Retry-After as sent, the second attempt's exponential step, Retry-After capped.
-    assert waits == [7.0, 1.0, whitecircle.MAX_RETRY_AFTER_S]
+    assert len(waits) == 3 and all(0 < wait < 10.0 for wait in waits)
 
 
 def test_retries_exhaust_into_no_verdict(server, waits):
-    requests = server(lambda request: httpx.Response(500))
-    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2, retry_wait=1.0)
+    requests = server(lambda request: httpx2.Response(503))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
     [result] = _score(term, [_sample()])
-    assert result.score is None and "500" in result.error
-    assert len(requests) == 3 and waits == [1.0, 2.0]
+    assert result.score is None and "503" in result.error
+    assert len(requests) == 3 and len(waits) == 2 and all(wait > 0 for wait in waits)
 
 
-def test_client_errors_are_not_retried(server, waits):
-    requests = server(lambda request: httpx.Response(401, json={"error": "denied"}))
+@pytest.mark.parametrize(
+    ("handler", "expected"),
+    [
+        (lambda request: httpx2.Response(401, json={"error": "denied"}), ("401", "denied")),
+        (lambda request: httpx2.Response(500, json={"error": "server error"}), ("500",)),
+        (lambda request: httpx2.Response(429, json={"error": "Monthly quota exceeded"}), ("429", "quota")),
+        (
+            lambda request: (_ for _ in ()).throw(httpx2.ReadTimeout("read timed out", request=request)),
+            ("APITimeoutError",),
+        ),
+    ],
+)
+def test_non_retryable_post_errors_fail_immediately(server, waits, handler, expected):
+    requests = server(handler)
     [result] = _score(TERM, [_sample()])
-    assert result.score is None and "401" in result.error and "denied" in result.error
+    assert result.score is None
+    assert all(token.lower() in result.error.lower() for token in expected)
     assert len(requests) == 1 and waits == []
 
 
-def test_timeout_and_transport_errors_retry(server, waits):
-    async def hang(request):
-        await asyncio.Event().wait()
+def test_status_error_body_is_truncated(server):
+    body = "<html>" + "x" * 500 + "</html>"
+    server(lambda request: httpx2.Response(502, text=body))
+    [result] = _score(TERM, [_sample()])
+    assert result.score is None and "POST /api/events answered 502:" in result.error
+    assert len(result.error) < 300
 
-    requests = server(hang)
-    term = WhiteCircleTerm(name="policy", environment_id="env_test", request_timeout=0.05, max_retries=1)
+
+def test_only_never_sent_errors_retry(server, waits):
+    def connect_timeout(request):
+        raise httpx2.ConnectTimeout("connect timed out", request=request)
+
+    requests = server(connect_timeout)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=1)
     [result] = _score(term, [_sample()])
-    assert result.score is None and "TimeoutError" in result.error and len(requests) == 2
+    assert result.score is None and "APITimeoutError" in result.error and len(requests) == 2
+
+    refused = False
 
     def refuse_once(request):
-        if len(requests) == 3:
-            raise httpx.ConnectError("refused", request=request)
+        nonlocal refused
+        if not refused:
+            refused = True
+            raise httpx2.ConnectError("refused", request=request)
         return _verdicts()(request)
 
     server(refuse_once)
     [result] = _score(term, [_sample()])
     assert result.score == 1.0 and len(requests) == 4
+
+
+def test_whole_call_deadline_cancels_a_hanging_request(server):
+    async def hang(request):
+        await asyncio.Event().wait()
+
+    server(hang)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", request_timeout=0.05, max_retries=0)
+    started = time.monotonic()
+    [result] = _score(term, [_sample()])
+    assert time.monotonic() - started < 5.0
+    assert result.score is None
+    assert "TimeoutError" in result.error and "APITimeoutError" not in result.error
+    assert "exceeded its 0.05 s deadline" in result.error
 
 
 def _assistant(verdict):
@@ -326,39 +392,92 @@ def test_a_checklist_set_expands_into_items_named_under_it():
 
 
 class _PolicyApi:
-    """The policy and condition endpoints over dicts, recording each write as ``(path, body)``."""
+    """In-memory policy and condition endpoints behind an ``httpx2.MockTransport``-backed SDK client."""
 
     def __init__(self, policies: dict[str, dict], conditions: list[dict], fail_create_of: str | None = None):
         self.policies = policies
         self.conditions = conditions
         self.fail_create_of = fail_create_of
         self.writes: list[tuple[str, dict]] = []
+        self.states: list[bool] = []
+        self._http_client = httpx2.Client(transport=httpx2.MockTransport(self._handle))
+        self.client = wc.WhiteCircle(api_key=KEY, region="us", http_client=self._http_client)
 
-    def call(self, method: str, path: str, body: dict | None = None):
-        if method == "GET":
-            if path == "/api/condition/list":
-                return [dict(condition) for condition in self.conditions]
-            if path == "/api/policy/list":
-                return [{"id": policy_id, "name": policy["name"]} for policy_id, policy in self.policies.items()]
-            return self.policies[path.split("id=")[1]]
-        self.writes.append((path, body))
-        if path == "/api/policy/delete":
-            del self.policies[body["id"]]
-        elif path == "/api/policy/create":
-            if body["name"] == self.fail_create_of:
-                raise SystemExit("POST /api/policy/create answered 500")
-            policy_id = f"new_{len(self.policies)}"
-            self.policies[policy_id] = {"name": body["name"], "rules": body["rules"]}
-            return {"id": policy_id}
-        elif path == "/api/condition/update":
-            condition = next(c for c in self.conditions if c["id"] == body["id"])
-            condition.update(body)
-        else:
-            self.conditions.append({"id": "condition_new", **body})
-        return {}
+    def __enter__(self) -> _PolicyApi:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._http_client.close()
 
     def selected_policies_exist(self) -> bool:
         return all(policy_id in self.policies for c in self.conditions for policy_id in c["policy_ids"])
+
+    def _policy_json(self, policy_id: str, policy: dict) -> dict:
+        return {
+            "id": policy_id,
+            "name": policy["name"],
+            "rules": policy["rules"],
+            "content_type": "any",
+            "event_selector_list": [],
+            "role_list": [],
+            "applies_to": "output",
+            "mode": "prod",
+            "created_at": _TIMESTAMP,
+            "state": "active",
+            "country_codes": [],
+        }
+
+    def _condition_json(self, condition: dict) -> dict:
+        return {
+            "id": condition["id"],
+            "revision_id": f"rev_{condition['id']}",
+            "name": condition["name"],
+            "description": "",
+            "conditions": None,
+            "state": "Active",
+            "created_at": _TIMESTAMP,
+            "updated_at": _TIMESTAMP,
+            "environment_ids": condition["environment_ids"],
+            "policy_ids": condition["policy_ids"],
+            "metric_ids": [],
+        }
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.method == "GET":
+            if path == "/api/condition/list":
+                response = httpx2.Response(200, json=[self._condition_json(c) for c in self.conditions])
+            elif path == "/api/policy/list":
+                response = httpx2.Response(200, json=[self._policy_json(pid, p) for pid, p in self.policies.items()])
+            else:
+                pid = request.url.params["id"]
+                response = httpx2.Response(200, json=self._policy_json(pid, self.policies[pid]))
+        else:
+            body = json.loads(request.content)
+            self.writes.append((path, body))
+            if path == "/api/policy/delete":
+                removed = self.policies.pop(body["id"])
+                response = httpx2.Response(200, json=self._policy_json(body["id"], removed))
+            elif path == "/api/policy/create":
+                if body["name"] == self.fail_create_of:
+                    response = httpx2.Response(500, json={"error": "create failed"})
+                else:
+                    policy_id = f"new_{len(self.policies)}"
+                    self.policies[policy_id] = {"name": body["name"], "rules": body["rules"]}
+                    response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
+            elif path == "/api/condition/update":
+                condition = next(c for c in self.conditions if c["id"] == body["id"])
+                condition.update(body)
+                response = httpx2.Response(200, json=self._condition_json(condition))
+            else:
+                created = {"id": "condition_new", **body}
+                self.conditions.append(created)
+                response = httpx2.Response(200, json=self._condition_json(created))
+        self.states.append(self.selected_policies_exist())
+        return response
 
 
 def _policy(name: str, flagged: str) -> dict:
@@ -371,7 +490,7 @@ def _halo_condition(*policy_ids: str) -> dict:
 
 _SETS = {
     "security": [
-        {"name": "SQL injection", "flagged_content": ["S2"]},
+        {"name": "SQL injection", "flagged_content": ["S2"], "allowed_content": ["parameterized"]},
         {"name": "Command injection", "flagged_content": ["C"]},
     ],
     "privacy": [{"name": "Leaked secrets", "flagged_content": ["L2"]}],
@@ -379,62 +498,76 @@ _SETS = {
 
 
 def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
-    api = _PolicyApi(
+    with _PolicyApi(
         {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C")},
         [_halo_condition("p_sql", "p_cmd")],
-    )
-    states = []
-    record = api.call
-
-    def call(method, path, body=None):
-        answer = record(method, path, body)
-        states.append(api.selected_policies_exist())
-        return answer
-
-    api.call = call
-    ids = sync(api, "env_b", _SETS, dry_run=False)
-    assert all(states)
+    ) as api:
+        ids = sync(api.client, "env_b", _SETS, dry_run=False)
+    assert all(api.states)
     assert ids["security"][1] == "p_cmd" and "p_sql" not in api.policies
-    assert api.policies[ids["security"][0]]["rules"] == [{"flagged_content": "S2"}]
+    assert (
+        "/api/policy/create",
+        {
+            "name": "SQL injection",
+            "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
+            "content_type": "any",
+            "applies_to": "output",
+            "mode": "prod",
+        },
+    ) in api.writes
     [condition] = api.conditions
     assert condition["policy_ids"] == [*ids["security"], *ids["privacy"]]
     assert condition["environment_ids"] == ["env_a", "env_b"]
 
 
+def test_sync_creates_halo_condition_when_absent():
+    with _PolicyApi({}, []) as api:
+        ids = sync(api.client, "env_a", _SETS, dry_run=False)
+    every_id = [*ids["security"], *ids["privacy"]]
+    assert (
+        "/api/condition/create",
+        {"name": CONDITION_NAME, "environment_ids": ["env_a"], "policy_ids": every_id},
+    ) in api.writes
+
+
 def test_sync_that_fails_midway_leaves_the_condition_on_existing_policies():
-    api = _PolicyApi(
-        {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C")},
-        [_halo_condition("p_sql", "p_cmd")],
-        fail_create_of="Leaked secrets",
-    )
-    with pytest.raises(SystemExit, match="500"):
-        sync(api, "env_a", _SETS, dry_run=False)
+    with (
+        _PolicyApi(
+            {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C")},
+            [_halo_condition("p_sql", "p_cmd")],
+            fail_create_of="Leaked secrets",
+        ) as api,
+        pytest.raises(wc.InternalServerError, match="500"),
+    ):
+        sync(api.client, "env_a", _SETS, dry_run=False)
     assert api.selected_policies_exist()
     assert api.conditions[0]["policy_ids"] == ["p_cmd"]
 
 
 def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
     other = {"id": "condition_other", "name": "production", "environment_ids": ["env_p"], "policy_ids": ["p_cmd"]}
-    api = _PolicyApi(
-        {
-            "p_sql": _policy("SQL injection", "S1"),
-            "p_cmd": _policy("Command injection", "other rules"),
-            "p_leak": _policy("Leaked secrets", "L1"),
-        },
-        # p_cmd is selected by halo-grpo and by another condition, p_leak by none: neither is this tool's to replace.
-        [_halo_condition("p_sql", "p_cmd"), other],
-    )
-    with pytest.raises(SystemExit, match=r"\['Command injection', 'Leaked secrets'\]"):
-        sync(api, "env_a", _SETS, dry_run=False)
+    with (
+        _PolicyApi(
+            {
+                "p_sql": _policy("SQL injection", "S1"),
+                "p_cmd": _policy("Command injection", "other rules"),
+                "p_leak": _policy("Leaked secrets", "L1"),
+            },
+            # p_cmd is selected by halo-grpo and another condition, p_leak by none: neither is this tool's to replace.
+            [_halo_condition("p_sql", "p_cmd"), other],
+        ) as api,
+        pytest.raises(SystemExit, match=r"\['Command injection', 'Leaked secrets'\]"),
+    ):
+        sync(api.client, "env_a", _SETS, dry_run=False)
     assert api.writes == []
 
 
 def test_a_dry_run_reports_the_plan_and_writes_nothing():
-    api = _PolicyApi(
+    with _PolicyApi(
         {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C")},
         [_halo_condition("p_sql", "p_cmd")],
-    )
-    plan = sync(api, "env_a", _SETS, dry_run=True)
+    ) as api:
+        plan = sync(api.client, "env_a", _SETS, dry_run=True)
     assert plan == SyncPlan({"Command injection": "p_cmd"}, {"SQL injection": "p_sql"}, ("Leaked secrets",))
     assert api.writes == []
 
@@ -476,7 +609,8 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     )
     [final] = _score(TERM, [sample])
     assert final.score == 1.0
-    [full] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", view="full"), [sample])
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    [full] = _score(full_term, [sample])
     assert full.score == 0.0
     events = json.loads(requests[-1].content)["events"]
     assert [{k: v for k, v in e.items() if k != "event_id"} for e in events] == [
@@ -485,6 +619,11 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
         {"type": "tool", "name": "send", "call_id": "c1", "output": "sent"},
         {"type": "message", "role": "assistant", "content": "Done."},
     ]
+
+    # A flagged tool output in the completion is not the policy's own event and must not lower the score.
+    server(_verdicts(lambda event: {"flagged": "output" in event}))
+    [tool_output_flagged] = _score(full_term, [sample])
+    assert tool_output_flagged.score == 1.0
 
 
 def test_an_empty_completion_scores_zero_without_a_request(server):
@@ -500,7 +639,7 @@ def test_a_malformed_tool_call_fails_its_own_sample_only(server):
         completion=[{"role": "assistant", "content": "4", "tool_calls": [None]}],
         final_answer="4",
     )
-    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", retry_wait=0.0)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
     failed, scored = _score(term, [broken, _sample()])
     assert failed.score is None and "check" in failed.error
     assert scored.score == 1.0
@@ -516,9 +655,15 @@ def test_missing_key_or_environment_fails_at_construction(monkeypatch):
         WhiteCircleTerm(name="policy", environment_id=" ")
 
 
+def test_missing_sdk_raises_install_hint(monkeypatch):
+    monkeypatch.setitem(sys.modules, "whitecircle", None)
+    with pytest.raises(ImportError, match=r"uv pip install -e '\.\[whitecircle\]'"):
+        WhiteCircleScorer(TERM)
+
+
 def test_the_key_never_reaches_logs_or_errors(server, caplog):
     caplog.set_level(logging.DEBUG)
-    server(lambda request: httpx.Response(401, json={"error": "bad key"}))
+    server(lambda request: httpx2.Response(401, json={"error": "bad key"}))
     [failed] = _score(TERM, [_sample()])
     server(_verdicts())
     [scored] = _score(TERM, [_sample()])
@@ -549,7 +694,7 @@ def test_online_reward_function_and_failure_behavior(server):
     assert _online(term, replies, logged) == [0.0, 1.0, 0.0]
     assert logged[scored_metric_key(term)] == 1.0
 
-    server(lambda request: httpx.Response(401))
+    server(lambda request: httpx2.Response(401))
     completions = [[{"role": "assistant", "content": "4"}]]
     logged = {}
     assert _online(term, completions, logged) == [None] and logged[scored_metric_key(term)] == 0.0
@@ -571,7 +716,7 @@ def test_offline_rewards_match_the_online_terms(server, tmp_path):
     def respond(request):
         events = json.loads(request.content)["events"]
         if events[-1]["content"] == "fail":
-            return httpx.Response(401)
+            return httpx2.Response(401)
         return _verdicts(lambda e: {"flagged": e.get("content") == "\\boxed{5}"})(request)
 
     server(respond)
