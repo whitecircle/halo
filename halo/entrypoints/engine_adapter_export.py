@@ -41,6 +41,8 @@ from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backen
 
 logger = logging.getLogger(__name__)
 
+_MERGE_REMEDY = "merge_peft_adapters.py folds it into its base"
+
 
 class _SavedAdapter(NamedTuple):
     """What the engine checks read off a saved adapter."""
@@ -81,7 +83,7 @@ def _remedy(rollout_backend: str, base, adapter: _SavedAdapter, engine_reasons: 
             "Train with an attention target beside the experts (lora_target_modules: [o_proj, gate_up_proj, "
             "down_proj], with o_proj.linear on Inkling 2): this engine serves the expert adapters of this base beside it."
         )
-    merged = "merge_peft_adapters.py folds it into its base"
+    merged = _MERGE_REMEDY
     if adapter.shape is not None:
         merged += (
             " where its streaming merge finds each expert layer stored under its module path as floats, and "
@@ -159,7 +161,7 @@ def export_engine_adapter(
     if (dense := dense_tower_refusal(base.config)) is not None:
         raise ValueError(
             f"{dense} A run under rollout_adapter_sync refuses it too, so no engine directory is written for it. "
-            f"Serve it merged instead: merge_peft_adapters.py folds it into its base."
+            f"Serve it merged instead: {_MERGE_REMEDY}."
         )
     reject_unsyncable_config(base.config, rollout_backend, adapter_sync=True)
     weight_file = find_adapter_weight_file(adapter_dir)

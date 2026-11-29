@@ -340,8 +340,8 @@ LFM2 = MoEFamilySpec(
 )
 MISTRAL4 = MoEFamilySpec(
     # The published Mistral-Small-4 checkpoints are composite: ``mistral3`` wrapping a ``mistral4`` text tower. The
-    # root spelling stays for the lookups that read the root type alone; a dense ``ministral3`` or ``mistral`` tower
-    # under it is no Mistral 4.
+    # root spelling serves the lookups that read the root type alone; a dense ``ministral3`` or ``mistral`` tower under
+    # it is no Mistral 4.
     model_types=("mistral4", "mistral3"),
     shared_expert_attrs=("shared_experts",),
 )
