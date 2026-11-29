@@ -22,6 +22,8 @@ FIXED_STATEMENTS: dict[str, re.Pattern[str]] = {
     **dict.fromkeys(DOCKERFILES, ARG_VERSION),
     "CITATION.cff": re.compile(r'^version:\s*"?(?P<version>[^"\s]+)"?\s*$', re.MULTILINE),
     "uv.lock": re.compile(r'^name = "halo"\nversion = "(?P<version>[^"]+)"$', re.MULTILINE),
+    "packages/whitehalo/pyproject.toml": re.compile(r'^version = "(?P<version>[^"]+)"$', re.MULTILINE),
+    "packages/whitehalo/src/whitehalo/_catalog.py": re.compile(r'^HALO_VERSION = "(?P<version>[^"]+)"$', re.MULTILINE),
 }
 
 # A release version, with its release-candidate suffix where it has one (``1.3.0rc1``).

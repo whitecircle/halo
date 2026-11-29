@@ -1,0 +1,103 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "whitehalo"
+version = "1.3.0rc2"
+description = "Lightweight, zero-torch launcher and agent-native Python SDK for Halo Docker runtimes."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "LicenseRef-Halo"
+license-files = ["LICENSE", "APACHE-2.0.txt"]
+authors = [
+    { name = "White Circle", email = "hello@whitecircle.com" },
+]
+keywords = [
+    "halo",
+    "whitecircle",
+    "llm",
+    "training",
+    "grpo",
+    "sft",
+    "docker",
+    "launcher",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "msgspec[yaml]>=0.20.0,<1.0.0",
+    "niquests>=3.15.0,<4.0.0",
+]
+
+[project.urls]
+Homepage = "https://whitecircle.com/halo/docs"
+Documentation = "https://whitecircle.com/halo/docs"
+Repository = "https://github.com/whitecircle/halo"
+Issues = "https://github.com/whitecircle/halo/issues"
+
+[project.scripts]
+whitehalo = "whitehalo.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0,<10.0.0",
+    "pyright>=1.1.400,<2.0.0",
+    "ruff>=0.9.9,<1.0.0",
+]
+
+[tool.uv]
+required-version = ">=0.10.5"
+exclude-newer = "60 days"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/whitehalo"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/whitehalo/**",
+    "tests/**",
+    "README.md",
+    "LICENSE",
+    "APACHE-2.0.txt",
+    "pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 119
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E", "F", "I", "W", "UP", "B", "C4", "SIM", "T20", "PLC0415",
+    "D200", "D202", "D210", "D300", "D419", "ERA001",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20", "SIM117"]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+include = ["src", "tests"]
+exclude = ["**/__pycache__", ".venv"]
+reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra"
