@@ -1,14 +1,30 @@
 # Installation
 
-Halo runs inside a Docker image that holds the whole Python stack: PyTorch 2.11
-(CUDA 13), Transformers, TRL, Flash Attention and DeepEP. Don't `pip install`
-Halo on the host; the compiled kernels exist only in the image.
+Halo runs inside a Docker (or rootless Podman) image that holds the whole Python
+stack: PyTorch 2.11 (CUDA 13), Transformers, TRL, Flash Attention and DeepEP.
+Don't `pip install` the training stack on the host; the compiled kernels exist
+only in the image.
+
+For a host-side CLI and Python SDK that checks your setup, pulls the right
+image, and launches containers for you without compiling any ML dependencies,
+install `whitehalo`:
+
+```bash
+pip install whitehalo
+whitehalo doctor
+whitehalo setup
+whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml
+```
+
+See [The `whitehalo` launcher and Python SDK](whitehalo.md) for Python SDK
+usage, rootless Podman, and agent-native JSON mode. The manual steps below
+show the underlying repo + Docker workflow directly.
 
 The host needs an NVIDIA driver R580 or newer
 ([Docker](../agent-docs/infrastructure/docker.md) ↗), Docker with the NVIDIA
-Container Toolkit, and git. The images are x86_64 only, so Grace-based
-GB200/GB300 hosts (aarch64) need an arm64 build, which the Dockerfile does not
-provide.
+Container Toolkit (or rootless Podman with NVIDIA CDI), and git. The images are
+x86_64 only, so Grace-based GB200/GB300 hosts (aarch64) need an arm64 build,
+which the Dockerfile does not provide.
 
 ## 1. Clone the repo
 
@@ -55,7 +71,10 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
   Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
   `:vllm-0.1.dev25249-1.3.0rc2`.
 
-To build from source instead (no token or registry login):
+A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
+
+To build from source (no token or registry login):
 
 ```bash
 make build-blackwell     # or: make build-hopper
@@ -119,8 +138,12 @@ docker run --rm -it --gpus all \
     halo:blackwell bash
 ```
 
-- `--ipc=host`, `--shm-size=128g` and the two ulimits are required. NCCL and the
-  dataloaders fail without them.
+- `--ipc=host`, `--shm-size=128g` and the two ulimits serve NCCL across GPUs, a rollout
+  server in a second container and the environment sandbox. If you run one process on one
+  GPU, you need none of them, with two exceptions. Raise `--shm-size` when the batches your
+  DataLoader workers hold at once (workers × prefetch factor) outgrow docker's 64 MB
+  `/dev/shm`, and keep the stack ulimit when an environment grades compiled programs in the
+  local sandbox ([what each flag does](../agent-docs/infrastructure/docker.md#standard-training-launch) ↗).
 - `--cap-add=SYS_PTRACE` lets py-spy attach to a hung run. Without it, that works
   only on hosts where `kernel.yama.ptrace_scope` is 0.
 - For an RL run, add `--network host` so the trainer can reach a rollout server
