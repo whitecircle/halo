@@ -314,8 +314,12 @@ class ModernHttpTransport:
         socket_tuning: SocketTuning = DEFAULT_SOCKET_TUNING,
         multiplexed: bool = True,
         happy_eyeballs: bool = True,
+        verify: str | bool | None = None,
+        cert: tuple[str, str] | str | None = None,
     ) -> None:
         self._timeout_seconds = timeout_seconds
+        self._verify = verify
+        self._cert = cert
         self._session = niquests.Session(multiplexed=multiplexed, happy_eyeballs=happy_eyeballs)
         adapter = _TunedHttpAdapter(
             socket_options=build_tcp_socket_options(socket_tuning),
@@ -344,9 +348,13 @@ class ModernHttpTransport:
         headers: Sequence[HeaderEntry] = (),
         body: bytes | None = None,
         timeout_seconds: float | None = None,
+        verify: str | bool | None = None,
+        cert: tuple[str, str] | str | None = None,
     ) -> HttpResponse:
         """Execute an HTTP request over HTTP/3, HTTP/2, or HTTP/1.1 with Happy Eyeballs and tuned TCP options."""
         effective_timeout = self._timeout_seconds if timeout_seconds is None else timeout_seconds
+        effective_verify = self._verify if verify is None else verify
+        effective_cert = self._cert if cert is None else cert
         header_map = {entry.name: entry.value for entry in headers}
         started = time.perf_counter()
         try:
@@ -356,6 +364,8 @@ class ModernHttpTransport:
                 headers=header_map,
                 data=body,
                 timeout=effective_timeout,
+                verify=effective_verify,
+                cert=effective_cert,
             )
             content = response.content if response.content is not None else b""
             status_code = response.status_code if response.status_code is not None else 0

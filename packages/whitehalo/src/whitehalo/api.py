@@ -18,13 +18,16 @@ from whitehalo.codec import build_json_schema
 from whitehalo.docker_api import DockerEndpoint, DockerEngineClient, InspectedImage
 from whitehalo.errors import (
     ArchDetectionError,
+    DockerApiError,
     DockerNotInstalledError,
     DockerNotRunningError,
     DockerPermissionDeniedError,
     ErrorCode,
     ErrorDetail,
     ExitCode,
+    GpuUnavailableError,
     ImageNotFoundError,
+    InsufficientDiskError,
     UnsupportedHostArchError,
 )
 from whitehalo.executor import JobHandle, execute_plan
@@ -38,6 +41,7 @@ from whitehalo.images import (
 )
 from whitehalo.planner import plan_launch, plan_run, plan_shell
 from whitehalo.probe import (
+    GpuProbeResult,
     check_env_file_hygiene,
     check_tmpdir_length,
     detect_execution_mode,
@@ -46,6 +50,7 @@ from whitehalo.probe import (
     ensure_scratch_subdirs,
     is_in_container,
     is_supported_host_arch,
+    probe_gpus,
     probe_rollout_server,
     resolve_gpu_arch,
 )
@@ -62,6 +67,7 @@ from whitehalo.types import (
     ContainerEngine,
     ContainerEngineInfo,
     ContainerOptions,
+    CpuOnly,
     CustomMethod,
     DoctorRequest,
     EndpointUrl,
@@ -275,9 +281,10 @@ class HaloClient:
             return explicit_image, engine_client.inspect_image(explicit_image)
 
         if isinstance(version, PinnedRelease):
-            pinned_candidates: list[ImageRef] = [pair.remote]
+            pinned_candidates: list[ImageRef] = []
             if pair.local_pinned is not None:
                 pinned_candidates.append(pair.local_pinned)
+            pinned_candidates.append(pair.remote)
             for ref in pinned_candidates:
                 hit = engine_client.inspect_image(ref)
                 if hit is not None:
@@ -299,6 +306,7 @@ class HaloClient:
         checks: list[PreflightCheck],
         *,
         gpus: tuple[GpuDevice, ...],
+        gpu_probe: GpuProbeResult | None,
         requested_arch: ResolvedGpuArch | None,
         arch_error: ArchDetectionError | None,
         is_remote_host: bool,
@@ -314,11 +322,33 @@ class HaloClient:
             )
             return
 
-        if arch_error is not None:
+        if gpu_probe is not None and gpu_probe.error is not None:
             checks.append(
                 PreflightCheck(
                     name="gpu_hardware",
-                    status=CheckStatus.WARN,
+                    status=CheckStatus.FAIL,
+                    summary=gpu_probe.error,
+                    hint="Verify NVIDIA drivers and `nvidia-smi` (or pass `--gpus cpu` for CPU-only tools).",
+                    error_code=ErrorCode.GPU_UNAVAILABLE,
+                    exit_code=ExitCode.GPU_UNAVAILABLE,
+                )
+            )
+        elif not gpus:
+            checks.append(
+                PreflightCheck(
+                    name="gpu_hardware",
+                    status=CheckStatus.FAIL,
+                    summary="No NVIDIA GPUs detected via `nvidia-smi`.",
+                    hint="Verify GPU hardware and driver installation (or pass `--gpus cpu` for CPU-only tools).",
+                    error_code=ErrorCode.GPU_UNAVAILABLE,
+                    exit_code=ExitCode.GPU_UNAVAILABLE,
+                )
+            )
+        elif arch_error is not None:
+            checks.append(
+                PreflightCheck(
+                    name="gpu_hardware",
+                    status=CheckStatus.FAIL,
                     summary=arch_error.detail.message,
                     hint=arch_error.detail.hint,
                     error_code=arch_error.detail.code,
@@ -349,20 +379,12 @@ class HaloClient:
                         ),
                     )
                 )
-            elif gpus:
+            else:
                 checks.append(
                     PreflightCheck(
                         name="gpu_hardware",
                         status=CheckStatus.PASS,
                         summary=f"Detected {len(gpus)} GPU(s) ({gpus[0].name}); target arch: {requested_arch.value}.",
-                    )
-                )
-            else:
-                checks.append(
-                    PreflightCheck(
-                        name="gpu_hardware",
-                        status=CheckStatus.WARN,
-                        summary=f"No NVIDIA GPUs detected; using explicit arch {requested_arch.value}.",
                     )
                 )
 
@@ -400,7 +422,8 @@ class HaloClient:
         is_remote = active_mode is not ExecutionMode.CONTAINER and engine_client.is_remote
         checks: list[PreflightCheck] = []
 
-        gpus: tuple[GpuDevice, ...] = () if is_remote else detect_gpus()
+        gpu_probe = None if is_remote else probe_gpus()
+        gpus: tuple[GpuDevice, ...] = () if gpu_probe is None else gpu_probe.devices
         recommended_arch: ResolvedGpuArch | None = None
         arch_error: ArchDetectionError | None = None
         try:
@@ -411,6 +434,7 @@ class HaloClient:
         self._append_gpu_and_driver_checks(
             checks,
             gpus=gpus,
+            gpu_probe=gpu_probe,
             requested_arch=recommended_arch,
             arch_error=arch_error,
             is_remote_host=is_remote,
@@ -659,13 +683,30 @@ class HaloClient:
                     )
                 )
 
+        target_image: ImageRef | None = request.image
+        image_present = False
+        image_version: str | None = None
+        inspected: InspectedImage | None = None
+        if target_image is None and recommended_arch is not None:
+            pair = resolve_image_pair(
+                ImageRole.TRAINER,
+                arch=recommended_arch,
+                version=request.version,
+                catalog=self._catalog,
+            )
+            chosen_ref, inspected = self._inspect_candidate_image(engine_client, pair, None, request.version)
+            target_image = chosen_ref
+        elif target_image is not None:
+            inspected = engine_client.inspect_image(target_image)
+
         if engine_info.storage_free_bytes is not None and engine_info.storage_root is not None:
             free_gib = engine_info.storage_free_bytes / (1024**3)
             if engine_info.storage_free_bytes < MIN_CONTAINER_STORAGE_BYTES:
+                storage_status = CheckStatus.FAIL if inspected is None else CheckStatus.WARN
                 checks.append(
                     PreflightCheck(
                         name="container_storage",
-                        status=CheckStatus.WARN,
+                        status=storage_status,
                         summary=(
                             f"Container storage {engine_info.storage_root} has only {free_gib:.1f} GiB free "
                             "(Halo images require ~45 GiB)."
@@ -683,22 +724,6 @@ class HaloClient:
                         summary=f"Container storage {engine_info.storage_root} ({free_gib:.1f} GiB free).",
                     )
                 )
-
-        target_image: ImageRef | None = request.image
-        image_present = False
-        image_version: str | None = None
-        inspected: InspectedImage | None = None
-        if target_image is None and recommended_arch is not None:
-            pair = resolve_image_pair(
-                ImageRole.TRAINER,
-                arch=recommended_arch,
-                version=request.version,
-                catalog=self._catalog,
-            )
-            chosen_ref, inspected = self._inspect_candidate_image(engine_client, pair, None, request.version)
-            target_image = chosen_ref
-        elif target_image is not None:
-            inspected = engine_client.inspect_image(target_image)
 
         if target_image is None:
             checks.append(
@@ -786,15 +811,37 @@ class HaloClient:
 
         pulled: list[PulledImage] = []
         trainer_ref: ImageRef | None = None
-        for role in request.roles:
-            pair = resolve_image_pair(
+        resolved_pairs: list[tuple[ImageRole, ImagePair]] = [
+            (
                 role,
-                arch=resolved_arch,
-                version=request.version,
-                catalog=self._catalog,
-                registry=self._catalog.registry if request.registry is None else request.registry,
-                repository=self._catalog.repository if request.repository is None else request.repository,
+                resolve_image_pair(
+                    role,
+                    arch=resolved_arch,
+                    version=request.version,
+                    catalog=self._catalog,
+                    registry=self._catalog.registry if request.registry is None else request.registry,
+                    repository=self._catalog.repository if request.repository is None else request.repository,
+                ),
             )
+            for role in request.roles
+        ]
+        needs_pull = request.force_pull or any(
+            engine_client.inspect_image(pair.remote) is None
+            and (pair.local_pinned is None or engine_client.inspect_image(pair.local_pinned) is None)
+            for _, pair in resolved_pairs
+        )
+        if (
+            needs_pull
+            and engine_info.storage_free_bytes is not None
+            and engine_info.storage_free_bytes < MIN_CONTAINER_STORAGE_BYTES
+        ):
+            free_gib = engine_info.storage_free_bytes / (1024**3)
+            raise InsufficientDiskError(
+                f"Container storage {engine_info.storage_root} has only {free_gib:.1f} GiB free "
+                "(Halo images require ~45 GiB)."
+            )
+
+        for role, pair in resolved_pairs:
             outcome = pull_and_retag_image(
                 pair,
                 docker_client=engine_client,
@@ -806,13 +853,20 @@ class HaloClient:
                 trainer_ref = outcome.local_alias or outcome.remote
 
         verified = False
-        if request.verify_gpu and trainer_ref is not None:
+        if request.verify_gpu:
+            if trainer_ref is None:
+                raise GpuUnavailableError("GPU verification requires pulling the trainer image role.")
             runtime = "nvidia" if engine_info.needs_nvidia_runtime_flag else None
             verified = verify_container_gpu(
                 trainer_ref,
                 docker_client=engine_client,
                 docker_runtime=runtime,
             )
+            if not verified:
+                raise GpuUnavailableError(
+                    f"GPU verification failed inside {trainer_ref.full_name} (`torch.cuda.is_available()` was false or container exited non-zero).",
+                    hint="Run `whitehalo doctor` to check NVIDIA driver R580+, NVIDIA Container Toolkit, or Podman CDI configuration.",
+                )
 
         return SetupResult(
             mode=active_mode,
@@ -903,6 +957,8 @@ class HaloClient:
         engine_client = self._engine_client_for(options.engine)
         needs_nvidia = False
         rootless = False
+        daemon_reachable = False
+
         if not dry_run and not skip_preflight:
             engine_name = engine_client.engine_kind.value
             if shutil.which(engine_name) is None:
@@ -910,11 +966,35 @@ class HaloClient:
             if not engine_client.ping():
                 raise DockerNotRunningError(f"{engine_name} is not running.")
             info = engine_client.daemon_info()
+            daemon_reachable = True
             # Only block non-x86_64 hosts when pulling/using published Halo catalog images; explicit custom images are allowed.
             if options.image is None and not is_supported_host_arch(info.architecture):
                 raise UnsupportedHostArchError(info.architecture)
             needs_nvidia = info.needs_nvidia_runtime_flag
             rootless = info.rootless
+        elif dry_run:
+            # Probe daemon read-only during dry-run so --runtime nvidia, rootless memlock, and image ref match real runs.
+            try:
+                info = engine_client.daemon_info()
+                needs_nvidia = info.needs_nvidia_runtime_flag
+                rootless = info.rootless
+                daemon_reachable = True
+            except (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError):
+                daemon_reachable = False
+
+        gpu_probe = None if engine_client.is_remote else probe_gpus()
+        gpus = () if gpu_probe is None else gpu_probe.devices
+        if (
+            not dry_run
+            and not skip_preflight
+            and not engine_client.is_remote
+            and not isinstance(options.gpus, CpuOnly)
+            and (gpu_probe is not None and (gpu_probe.error is not None or not gpus))
+        ):
+            raise GpuUnavailableError(
+                gpu_probe.error or "No NVIDIA GPUs detected via `nvidia-smi`.",
+                hint="Verify `nvidia-smi` and NVIDIA Container Toolkit, or pass `CpuOnly()` / `--gpus cpu`.",
+            )
 
         if options.image is not None:
             chosen = options.image
@@ -924,7 +1004,6 @@ class HaloClient:
                 pull_explicit_image(chosen, docker_client=engine_client)
             return engine_client, chosen, needs_nvidia, rootless
 
-        gpus = () if engine_client.is_remote else detect_gpus()
         resolved_arch = resolve_gpu_arch(options.arch, gpus)
         pair = resolve_image_pair(
             ImageRole.TRAINER,
@@ -932,7 +1011,18 @@ class HaloClient:
             version=options.version,
             catalog=self._catalog,
         )
-        if dry_run or skip_preflight:
+        if dry_run:
+            if daemon_reachable:
+                try:
+                    chosen, inspected = self._inspect_candidate_image(engine_client, pair, None, options.version)
+                    if inspected is not None:
+                        return engine_client, chosen, needs_nvidia, rootless
+                except (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError):
+                    pass
+            preferred = pair.local_pinned if pair.local_pinned is not None else pair.local_alias
+            return engine_client, preferred, needs_nvidia, rootless
+
+        if skip_preflight:
             preferred = pair.local_pinned if pair.local_pinned is not None else pair.local_alias
             return engine_client, preferred, needs_nvidia, rootless
 

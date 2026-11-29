@@ -22,7 +22,7 @@ from whitehalo.docker_api import (
     demux_docker_logs,
     resolve_docker_endpoint,
 )
-from whitehalo.errors import DockerNotRunningError
+from whitehalo.errors import DockerNotRunningError, InvalidConfigError, InvalidRequestError
 from whitehalo.probe import probe_rollout_server
 from whitehalo.transport import ModernHttpTransport, SocketTuning, UnixHttpTransport, build_tcp_socket_options
 from whitehalo.types import (
@@ -218,8 +218,36 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         base_url=EndpointUrl(value="http://10.0.0.5:2375")
     )
     assert resolve_docker_endpoint("tcp://10.0.0.5:2376", env={"DOCKER_TLS_VERIFY": "1"}) == TcpHttpEndpoint(
-        base_url=EndpointUrl(value="https://10.0.0.5:2376")
+        base_url=EndpointUrl(value="https://10.0.0.5:2376"),
+        tls_verify=True,
     )
+
+    # Unsupported schemes like ssh:// fail explicitly instead of falling back to local docker.sock
+    with pytest.raises(InvalidRequestError, match="Unsupported container host URI"):
+        resolve_docker_endpoint("ssh://gpu-node-1", env={})
+
+    # DOCKER_CERT_PATH is loaded into TcpHttpEndpoint and propagated via cli_env()
+    certs = tmp_path / "docker_certs"
+    certs.mkdir()
+    (certs / "ca.pem").write_text("ca", encoding="utf-8")
+    (certs / "cert.pem").write_text("cert", encoding="utf-8")
+    (certs / "key.pem").write_text("key", encoding="utf-8")
+    tls_ep = resolve_docker_endpoint(
+        "tcp://10.0.0.5:2376",
+        env={"DOCKER_TLS_VERIFY": "1", "DOCKER_CERT_PATH": str(certs)},
+    )
+    assert tls_ep == TcpHttpEndpoint(
+        base_url=EndpointUrl(value="https://10.0.0.5:2376"),
+        tls_verify=True,
+        cert_dir=certs.resolve(),
+    )
+    with DockerEngineClient(tls_ep) as tls_client:
+        cenv = tls_client.cli_env(base_env={})
+        assert cenv["DOCKER_TLS_VERIFY"] == "1"
+        assert cenv["DOCKER_CERT_PATH"] == str(certs.resolve())
+
+    with pytest.raises(InvalidConfigError, match="DOCKER_CERT_PATH"):
+        resolve_docker_endpoint("tcp://10.0.0.5:2376", env={"DOCKER_CERT_PATH": str(tmp_path / "missing_certs")})
 
     # Stale non-listening podman.sock falls back to DaemonlessPodmanEndpoint instead of failing
     stale_sock = tmp_path / "run" / "podman" / "podman.sock"
@@ -252,7 +280,10 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         env={"DOCKER_CONTEXT": "env-box", "DOCKER_TLS_VERIFY": "1"},
         home=fake_home,
     )
-    assert resolved_ctx == TcpHttpEndpoint(base_url=EndpointUrl(value="https://10.20.30.40:2376"))
+    assert resolved_ctx == TcpHttpEndpoint(
+        base_url=EndpointUrl(value="https://10.20.30.40:2376"),
+        tls_verify=True,
+    )
 
     # cli_env binds CLI subprocesses to the exact endpoint and clears conflicting DOCKER_CONTEXT
     with DockerEngineClient(resolved_ctx) as remote_client:

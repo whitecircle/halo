@@ -184,11 +184,23 @@ def parse_nvidia_smi_output(raw: str) -> tuple[GpuDevice, ...]:
     return tuple(devices)
 
 
-def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
-    """Probe local NVIDIA GPUs via ``nvidia-smi``, returning an empty tuple if unavailable."""
+class GpuProbeResult(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Structured result of probing local NVIDIA GPUs via ``nvidia-smi``."""
+
+    devices: tuple[GpuDevice, ...]
+    nvidia_smi_found: bool
+    error: str | None = None
+
+
+def probe_gpus(*, timeout_seconds: float = 5.0) -> GpuProbeResult:
+    """Probe local NVIDIA GPUs via ``nvidia-smi``, capturing tool/driver failures explicitly."""
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
-        return ()
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=False,
+            error="`nvidia-smi` not found on PATH; NVIDIA driver or GPU hardware is unavailable.",
+        )
     try:
         completed = subprocess.run(
             [
@@ -201,11 +213,32 @@ def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
             timeout=timeout_seconds,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"`nvidia-smi` failed: {exc}",
+        )
     if completed.returncode != 0:
-        return ()
-    return parse_nvidia_smi_output(completed.stdout)
+        detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"`nvidia-smi` failed (exit {completed.returncode}): {detail}",
+        )
+    devices = parse_nvidia_smi_output(completed.stdout)
+    if not devices and completed.stdout.strip():
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"Could not parse `nvidia-smi` output: {completed.stdout.strip()[:120]}",
+        )
+    return GpuProbeResult(devices=devices, nvidia_smi_found=True, error=None)
+
+
+def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
+    """Probe local NVIDIA GPUs via ``nvidia-smi``, returning an empty tuple if unavailable."""
+    return probe_gpus(timeout_seconds=timeout_seconds).devices
 
 
 def resolve_gpu_arch(requested: GpuArch, gpus: tuple[GpuDevice, ...]) -> ResolvedGpuArch:

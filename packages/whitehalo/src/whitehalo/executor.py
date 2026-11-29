@@ -177,6 +177,18 @@ def _run_foreground(
     return completed.returncode
 
 
+def _container_cli_env(plan: CommandPlan, docker_client: DockerEngineClient | None) -> dict[str, str] | None:
+    base = docker_client.cli_env() if docker_client is not None else None
+    if not plan.redacted_env_names:
+        return base
+    merged = dict(os.environ) if base is None else dict(base)
+    secret_names = frozenset(plan.redacted_env_names)
+    for entry in plan.env:
+        if entry.name in secret_names:
+            merged[entry.name] = entry.value
+    return merged
+
+
 def execute_plan(
     plan: CommandPlan,
     *,
@@ -187,11 +199,12 @@ def execute_plan(
     stream_to_stderr: bool = False,
 ) -> RunResult | JobHandle:
     """Execute a :class:`CommandPlan` in Docker, Podman, or in-container mode."""
+    safe_plan = plan.redacted()
     if dry_run:
-        return RunResult(mode=plan.mode, returncode=0, plan=plan, dry_run=True)
+        return RunResult(mode=plan.mode, returncode=0, plan=safe_plan, dry_run=True)
 
     if plan.mode in (ExecutionMode.DOCKER, ExecutionMode.PODMAN):
-        cli_env = docker_client.cli_env() if docker_client is not None else None
+        cli_env = _container_cli_env(plan, docker_client)
         if detach:
             try:
                 completed = subprocess.run(
@@ -212,7 +225,7 @@ def execute_plan(
             if not lines:
                 raise DockerApiError(f"`{plan.mode.value} run -d` returned an empty container ID.")
             return JobHandle(
-                plan=plan,
+                plan=safe_plan,
                 container_id=ContainerId(value=lines[-1][:12]),
                 name=name,
                 docker_client=docker_client,
@@ -224,7 +237,7 @@ def execute_plan(
             raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
         except OSError as exc:
             raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
-        return RunResult(mode=plan.mode, returncode=rc, plan=plan, dry_run=False)
+        return RunResult(mode=plan.mode, returncode=rc, plan=safe_plan, dry_run=False)
 
     env = _merged_local_env(plan)
     if detach:
@@ -241,7 +254,7 @@ def execute_plan(
                 ExitCode.RUNTIME_FAILED,
                 f"Failed to start in-container process: {exc}",
             ) from exc
-        return JobHandle(plan=plan, name=name, process=proc)
+        return JobHandle(plan=safe_plan, name=name, process=proc)
 
     try:
         rc_local = _run_foreground(
@@ -256,4 +269,4 @@ def execute_plan(
             ExitCode.RUNTIME_FAILED,
             f"Failed to execute in-container command: {exc}",
         ) from exc
-    return RunResult(mode=plan.mode, returncode=rc_local, plan=plan, dry_run=False)
+    return RunResult(mode=plan.mode, returncode=rc_local, plan=safe_plan, dry_run=False)

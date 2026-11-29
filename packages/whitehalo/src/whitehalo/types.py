@@ -178,11 +178,12 @@ class GrpoMode(StrEnum):
 
 
 class NumaAffinity(StrEnum):
-    """``torchrun --numa-binding`` affinity modes (pure stdlib; zero ``torch`` dependency)."""
+    """``torchrun --numa-binding`` affinity modes matching ``torch.numa.binding.AffinityMode``."""
 
     NODE = "node"
     SOCKET = "socket"
-    CORE = "core"
+    EXCLUSIVE = "exclusive"
+    CORE_COMPLEX = "core-complex"
 
 
 class RolloutBackend(StrEnum):
@@ -532,17 +533,17 @@ type EnvFilePolicy = AutoEnvFile | ExplicitEnvFile | NoEnvFile
 
 
 class AutoAwsMount(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True, tag="auto"):
-    """Mount ``~/.aws`` into ``/root/.aws`` when it exists on the host."""
+    """Mount ``~/.aws`` read-only into ``/root/.aws`` when it exists on the host."""
 
 
 class ExplicitAwsMount(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True, tag="explicit"):
-    """Mount an explicit host AWS config directory into ``/root/.aws``."""
+    """Mount an explicit host AWS config directory read-only into ``/root/.aws``."""
 
     path: Path
 
 
 class NoAwsMount(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True, tag="none"):
-    """Do not mount host AWS credentials into the container."""
+    """Do not mount host AWS credentials into the container (default)."""
 
 
 type AwsMountPolicy = AutoAwsMount | ExplicitAwsMount | NoAwsMount
@@ -562,7 +563,7 @@ class ContainerOptions(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown
     repo: RepoMount = msgspec.field(default_factory=AutoRepo)
     scratch: ScratchPolicy = msgspec.field(default_factory=AutoScratch)
     env_file: EnvFilePolicy = msgspec.field(default_factory=AutoEnvFile)
-    aws: AwsMountPolicy = msgspec.field(default_factory=AutoAwsMount)
+    aws: AwsMountPolicy = msgspec.field(default_factory=NoAwsMount)
     env: tuple[EnvEntry, ...] = ()
     mounts: tuple[BindMount, ...] = ()
     rdma: RdmaMode = RdmaMode.NONE
@@ -837,6 +838,27 @@ class CommandPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fiel
     env: tuple[EnvEntry, ...]
     staged_config_path: Path | None
     warnings: tuple[str, ...]
+    redacted_env_names: tuple[str, ...] = ()
+
+    def redacted(self) -> CommandPlan:
+        """Return a copy with user-supplied ``--env`` values masked for safe display or logging."""
+        if not self.redacted_env_names:
+            return self
+        names = frozenset(self.redacted_env_names)
+        masked_env = tuple(
+            EnvEntry(name=entry.name, value="<redacted>") if entry.name in names else entry for entry in self.env
+        )
+        return CommandPlan(
+            mode=self.mode,
+            argv=self.argv,
+            image=self.image,
+            working_dir=self.working_dir,
+            mounts=self.mounts,
+            env=masked_env,
+            staged_config_path=self.staged_config_path,
+            warnings=self.warnings,
+            redacted_env_names=self.redacted_env_names,
+        )
 
 
 class RunResult(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

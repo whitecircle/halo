@@ -181,3 +181,79 @@ def test_cli_shell_json_routes_command_stdout_to_stderr_and_negative_overrides_w
     assert run_cli(["version", "--format", "json", "--", "--stray"]) == int(ExitCode.USAGE)
     with pytest.raises(ValueError, match="finite"):
         ProbeServerRequest(endpoint=EndpointUrl(value="http://127.0.0.1:8000"), timeout_seconds=float("nan"))
+
+
+def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_warnings_render_in_text(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
+        # Defect 1: --request-json + --dry-run must NOT silently drop --dry-run and execute
+        rc = run_cli(
+            ["shell", "--request-json", '{"command":["echo","EXECUTED"]}', "--dry-run", "--format", "json"],
+            client=client,
+        )
+        assert rc == int(ExitCode.USAGE)
+        captured = capsys.readouterr()
+        assert "EXECUTED" not in captured.out
+        assert "EXECUTED" not in captured.err
+
+        # Defect 10: --run_name=007 stays "007", not 7; --version=1.20 stays "1.20"
+        rc_ov = run_cli(
+            [
+                "launch",
+                "sft",
+                "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
+                "--dry-run",
+                "--format",
+                "json",
+                "--",
+                "--run_name=007",
+                "--version=1.20",
+            ],
+            client=client,
+        )
+        assert rc_ov == int(ExitCode.OK)
+        resp_ov = decode_json(capsys.readouterr().out, CliResponse[RunResult])
+        assert resp_ov.data is not None
+        assert "--run_name=007" in resp_ov.data.plan.argv
+        assert "--version=1.20" in resp_ov.data.plan.argv
+
+        # Defect 8: --env secret is redacted in JSON and not echoed after foreground text run
+        rc_env = run_cli(
+            [
+                "shell",
+                "--env",
+                "API_KEY=super-secret-token",
+                "--format",
+                "json",
+                "--dry-run",
+            ],
+            client=client,
+        )
+        assert rc_env == int(ExitCode.OK)
+        env_out = capsys.readouterr().out
+        assert "super-secret-token" not in env_out
+        assert "<redacted>" in env_out
+
+    # Defect 5: plan warnings render to stderr in text mode
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path) as docker_client:
+        rc_warn = run_cli(
+            [
+                "launch",
+                "sft",
+                "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
+                "--arch",
+                "blackwell",
+                "--scratch",
+                "none",
+                "--dry-run",
+                "--format",
+                "text",
+            ],
+            client=docker_client,
+        )
+        assert rc_warn == int(ExitCode.OK)
+        warn_cap = capsys.readouterr()
+        assert "warning:" in warn_cap.err
+        assert "No scratch volume" in warn_cap.err

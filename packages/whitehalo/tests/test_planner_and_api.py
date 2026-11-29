@@ -8,12 +8,14 @@ from pathlib import Path
 import msgspec
 import pytest
 
+from whitehalo import api as api_mod
 from whitehalo._catalog import ReleaseCatalog
 from whitehalo.api import HaloClient, custom_method, example, override
 from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint
-from whitehalo.errors import ErrorCode, ExitCode, InvalidRequestError
+from whitehalo.errors import ErrorCode, ExitCode, GpuUnavailableError, InsufficientDiskError, InvalidRequestError
 from whitehalo.executor import JobHandle, execute_plan
 from whitehalo.planner import plan_launch, plan_run
+from whitehalo.probe import GpuProbeResult
 from whitehalo.types import (
     BindMount,
     BuiltinExample,
@@ -30,7 +32,9 @@ from whitehalo.types import (
     EndpointUrl,
     EnvEntry,
     ExecutionMode,
+    ExplicitAwsMount,
     GpuArch,
+    GpuDevice,
     ImageRef,
     ImageWorkspace,
     InlineConfig,
@@ -43,6 +47,7 @@ from whitehalo.types import (
     PortNumber,
     RdmaMode,
     ResolvedContainerEngine,
+    ResolvedGpuArch,
     RolloutBackend,
     RunRequest,
     RunResult,
@@ -311,8 +316,10 @@ def test_zero_clone_example_mounts_checkpoints_and_rewrites_output_dir_override(
     assert any(m.host_path == expected_out and m.container_path == expected_out for m in plan_override.mounts)
     assert f"--output_dir={expected_out.as_posix()}" in plan_override.argv
     assert any(
-        m.host_path == tmp_path.resolve() and m.container_path == tmp_path.resolve() for m in plan_override.mounts
+        m.host_path == accel.resolve() and m.container_path == accel.resolve() and m.read_only
+        for m in plan_override.mounts
     )
+    assert not any(m.host_path == tmp_path.resolve() for m in plan_override.mounts)
 
 
 def test_rootless_podman_launch_uses_cdi_and_selinux_label_disable(tmp_path: Path) -> None:
@@ -554,3 +561,192 @@ def test_setup_inherits_custom_client_catalog_and_detached_killpg_terminates_chi
     handle.stop(timeout_seconds=2)
     assert handle.is_running() is False
     assert custom_cat.registry == "registry.internal"
+
+
+def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Defect 2: CpuOnly suppresses image's NVIDIA_VISIBLE_DEVICES=all on Docker & container paths
+    run_plan = plan_run(
+        RunRequest(
+            tool=ToolName(value="prepare-dataset"),
+            container=ContainerOptions(
+                gpus=CpuOnly(),
+                repo=ImageWorkspace(),
+                env_file=NoEnvFile(),
+                env=(EnvEntry(name="HF_TOKEN", value="hf_top_secret"),),
+            ),
+        ),
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert "NVIDIA_VISIBLE_DEVICES=void" in run_plan.argv
+    assert "CUDA_VISIBLE_DEVICES=" in run_plan.argv
+    # Defect 8: user --env passed as -e KEY (never value in argv) and redacted in RunResult
+    assert "-e" in run_plan.argv and "HF_TOKEN" in run_plan.argv
+    assert not any("hf_top_secret" in tok for tok in run_plan.argv)
+    dry_outcome = execute_plan(run_plan, detach=False, dry_run=True)
+    assert isinstance(dry_outcome, RunResult)
+    assert any(e.name == "HF_TOKEN" and e.value == "<redacted>" for e in dry_outcome.plan.env)
+
+    # Defect 3: NumaAffinity matches torch.numa.binding.AffinityMode exactly
+    assert {m.value for m in NumaAffinity} == {"node", "socket", "exclusive", "core-complex"}
+
+    # Defect 6: default AWS is NoAwsMount; explicit AWS mounts read-only; ConfigFile mounts file :ro; output_dir=/ rejected
+    assert isinstance(ContainerOptions().aws, NoAwsMount)
+    fake_aws = tmp_path / "aws_creds"
+    fake_aws.mkdir()
+    cfg = tmp_path / "train.yaml"
+    cfg.write_text("model_name_or_path: test\noutput_dir: checkpoints/run1\n", encoding="utf-8")
+    aws_plan = plan_launch(
+        LaunchRequest(
+            method=TrainingMethod.SFT,
+            config=ConfigFile(path=cfg),
+            container=ContainerOptions(
+                repo=ImageWorkspace(),
+                env_file=NoEnvFile(),
+                aws=ExplicitAwsMount(path=fake_aws),
+            ),
+        ),
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=tmp_path,
+        host_env={},
+    )
+    assert any(m.host_path == fake_aws.resolve() and m.read_only for m in aws_plan.mounts)
+    assert any(
+        m.host_path == cfg.resolve() and m.container_path == cfg.resolve() and m.read_only for m in aws_plan.mounts
+    )
+    assert not any(m.host_path == tmp_path.resolve() for m in aws_plan.mounts)
+
+    with pytest.raises(InvalidRequestError, match="Refusing to bind-mount"):
+        plan_launch(
+            LaunchRequest(
+                method=TrainingMethod.SFT,
+                config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+                overrides=(override("output_dir", "/"),),
+                container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile()),
+            ),
+            mode=ExecutionMode.DOCKER,
+            image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+            scratch=None,
+            cwd=tmp_path,
+            host_env={},
+        )
+
+    # Defect 4: dry-run queries daemon read-only so sysbox --runtime nvidia & exact image ref match real runs
+    class _SysboxFakeClient(DockerEngineClient):
+        def __init__(self, *, free_bytes: int) -> None:
+            self._free_bytes = free_bytes
+            super().__init__(TcpHttpEndpoint(base_url=EndpointUrl(value="http://127.0.0.1:2375")))
+
+        @property
+        def is_remote(self) -> bool:
+            return False
+
+        def ping(self) -> bool:
+            return True
+
+        def daemon_info(self) -> ContainerEngineInfo:
+            return ContainerEngineInfo(
+                engine=ResolvedContainerEngine.DOCKER,
+                server_version="27.0.0",
+                default_runtime="sysbox-runc",
+                runtimes=("nvidia", "sysbox-runc"),
+                architecture="x86_64",
+                ncpu=64,
+                mem_total_bytes=256 * 1024**3,
+                needs_nvidia_runtime_flag=True,
+                storage_root=tmp_path,
+                storage_free_bytes=self._free_bytes,
+                has_nvidia_toolkit=True,
+            )
+
+        def inspect_image(self, ref: ImageRef) -> InspectedImage | None:
+            if ref.registry == "public.ecr.aws":
+                return InspectedImage(
+                    image_id="sha256:abc",
+                    size_bytes=100,
+                    version_label="1.3.0rc2",
+                    repo_tags=(ref.full_name,),
+                )
+            return None
+
+    b300 = GpuDevice(
+        index=0,
+        name="NVIDIA B300",
+        compute_major=10,
+        compute_minor=3,
+        memory_mib=275040,
+        recommended_arch=ResolvedGpuArch.BLACKWELL,
+        driver_version="580.159.03",
+        driver_major=580,
+    )
+    monkeypatch.setattr(api_mod, "probe_gpus", lambda: GpuProbeResult(devices=(b300,), nvidia_smi_found=True))
+    with HaloClient(
+        mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_SysboxFakeClient(free_bytes=200 * 1024**3)
+    ) as client:
+        dry_plan = client.plan_launch(
+            LaunchRequest(
+                method=TrainingMethod.SFT,
+                config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+                container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), scratch=NoScratch()),
+            )
+        )
+        assert "--runtime" in dry_plan.argv and "nvidia" in dry_plan.argv
+        assert dry_plan.image is not None and dry_plan.image.registry == "public.ecr.aws"
+
+    # Defect 9: failing nvidia-smi marks doctor NOT ready (ExitCode 13); low disk + missing image fails (ExitCode 21)
+    monkeypatch.setattr(
+        api_mod,
+        "probe_gpus",
+        lambda: GpuProbeResult(
+            devices=(), nvidia_smi_found=True, error="`nvidia-smi` failed (exit 9): driver mismatch"
+        ),
+    )
+
+    def _fake_which(name: str) -> str:
+        return f"/usr/bin/{name}"
+
+    def _fake_verify(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    with HaloClient(
+        mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_SysboxFakeClient(free_bytes=10 * 1024**3)
+    ) as client:
+        monkeypatch.setattr(api_mod.shutil, "which", _fake_which)
+        rep = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
+        assert rep.ok is False
+        gpu_chk = next(c for c in rep.checks if c.name == "gpu_hardware")
+        assert gpu_chk.status is CheckStatus.FAIL and gpu_chk.exit_code is ExitCode.GPU_UNAVAILABLE
+
+        # Image missing + <50 GiB free -> container_storage FAIL with ExitCode 21, and setup() raises InsufficientDiskError
+        class _EmptyImgClient(_SysboxFakeClient):
+            def inspect_image(self, ref: ImageRef) -> InspectedImage | None:
+                return None
+
+        with HaloClient(
+            mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_EmptyImgClient(free_bytes=10 * 1024**3)
+        ) as low_client:
+            rep_disk = low_client.doctor(
+                DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile())
+            )
+            disk_chk = next(c for c in rep_disk.checks if c.name == "container_storage")
+            assert disk_chk.status is CheckStatus.FAIL and disk_chk.exit_code is ExitCode.INSUFFICIENT_DISK
+            with pytest.raises(InsufficientDiskError) as exc_disk:
+                low_client.setup(SetupRequest(arch=GpuArch.BLACKWELL))
+            assert exc_disk.value.detail.exit_code is ExitCode.INSUFFICIENT_DISK
+
+        # Failed setup --verify raises GpuUnavailableError (ExitCode 13)
+        monkeypatch.setattr(api_mod, "verify_container_gpu", _fake_verify)
+        with HaloClient(
+            mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_SysboxFakeClient(free_bytes=200 * 1024**3)
+        ) as ok_disk_client:
+            with pytest.raises(GpuUnavailableError) as exc_gpu:
+                ok_disk_client.setup(SetupRequest(arch=GpuArch.BLACKWELL, retag=False, verify_gpu=True))
+            assert exc_gpu.value.detail.exit_code is ExitCode.GPU_UNAVAILABLE

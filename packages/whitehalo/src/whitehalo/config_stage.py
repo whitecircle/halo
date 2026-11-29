@@ -10,7 +10,7 @@ from pathlib import Path
 import msgspec
 
 from whitehalo.codec import encode_inline_config_yaml
-from whitehalo.errors import InvalidConfigError
+from whitehalo.errors import InvalidConfigError, InvalidRequestError
 from whitehalo.types import (
     BindMount,
     BuiltinExample,
@@ -20,6 +20,56 @@ from whitehalo.types import (
     InlineConfig,
     ScratchVolume,
 )
+
+_FORBIDDEN_EXACT_MOUNT_DIRS = frozenset(
+    {
+        Path("/"),
+        Path("/bin"),
+        Path("/boot"),
+        Path("/dev"),
+        Path("/etc"),
+        Path("/home"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/opt"),
+        Path("/proc"),
+        Path("/root"),
+        Path("/run"),
+        Path("/sbin"),
+        Path("/srv"),
+        Path("/sys"),
+        Path("/tmp"),
+        Path("/usr"),
+        Path("/var"),
+    }
+)
+_FORBIDDEN_SUBTREE_MOUNT_DIRS = (
+    Path("/bin"),
+    Path("/boot"),
+    Path("/dev"),
+    Path("/etc"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/proc"),
+    Path("/sbin"),
+    Path("/sys"),
+    Path("/usr"),
+)
+
+
+def validate_output_dir_mount(resolved: Path) -> None:
+    """Reject dangerous system directories before auto-mounting ``output_dir`` into a container."""
+    if resolved == resolved.parent or resolved in _FORBIDDEN_EXACT_MOUNT_DIRS:
+        raise InvalidRequestError(
+            f"Refusing to bind-mount system or root directory as output_dir: {resolved}",
+            hint="Choose a dedicated subdirectory for output_dir (e.g. ./checkpoints/my-run).",
+        )
+    for forbidden in _FORBIDDEN_SUBTREE_MOUNT_DIRS:
+        if resolved.is_relative_to(forbidden):
+            raise InvalidRequestError(
+                f"Refusing to bind-mount system path as output_dir: {resolved}",
+                hint="Choose a dedicated writable data or scratch subdirectory for output_dir.",
+            )
 
 
 class ResolvedConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -129,7 +179,8 @@ def resolve_config_source(
                 warnings=(),
             )
 
-        mount = BindMount(host_path=resolved.parent, container_path=resolved.parent, read_only=False)
+        # Mount only the single config file read-only so sibling host files are never exposed read-write.
+        mount = BindMount(host_path=resolved, container_path=resolved, read_only=True)
         return ResolvedConfig(
             cli_arg=resolved.as_posix(),
             host_file_path=resolved,
@@ -141,6 +192,8 @@ def resolve_config_source(
     assert isinstance(source, InlineConfig)
     output_dir = source.output_dir.expanduser()
     resolved_output = output_dir.resolve() if output_dir.is_absolute() else (cwd / output_dir).resolve()
+    if mode is not ExecutionMode.CONTAINER:
+        validate_output_dir_mount(resolved_output)
     yaml_bytes = encode_inline_config_yaml(source, resolved_output_dir=resolved_output)
     digest = hashlib.sha256(yaml_bytes).hexdigest()[:12]
     stage_dir = _stage_directory(cwd, scratch)
@@ -153,7 +206,7 @@ def resolve_config_source(
     mounts: list[BindMount] = []
     if mode is not ExecutionMode.CONTAINER:
         if scratch is None or not stage_dir.is_relative_to(scratch.mount_point):
-            mounts.append(BindMount(host_path=stage_dir, container_path=stage_dir, read_only=False))
+            mounts.append(BindMount(host_path=staged_file, container_path=staged_file, read_only=True))
         if scratch is None or not resolved_output.is_relative_to(scratch.mount_point):
             mounts.append(BindMount(host_path=resolved_output, container_path=resolved_output, read_only=False))
 
