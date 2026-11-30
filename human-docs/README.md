@@ -69,6 +69,8 @@ mechanism.
   reject a bad shape before it costs you a run.
 - [Clusters and multi-node](clusters.md): one torchrun per node, fabric,
   storage, SkyPilot, RunPod, Nomad.
+- [Hugging Face Jobs](huggingface-jobs.md): run Halo on managed HF GPUs
+  (`h200`, `rtx-pro-6000`) with Storage Buckets and Network Groups.
 - [Performance](performance.md): the throughput to expect, the levers that move
   it, and the ones that don't.
 - [Supported matrix](supported-matrix.md): model family × mode, runtime
