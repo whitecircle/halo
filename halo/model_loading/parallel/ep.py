@@ -34,9 +34,9 @@ from halo.model_loading.parallel.lazy_plan import (
 )
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
 from halo.model_loading.parallel.sharded_init import (
-    draw_planned_weights,
+    build_random_init_plan,
+    draw_planned_weights_,
     random_init_blocker,
-    random_init_plan,
 )
 from halo.model_loading.parallel.whole_model import (
     cast_loaded_parameters,
@@ -230,7 +230,7 @@ def load_ep_model_random_init(
             revision=kwargs.get("revision"),
             attn_implementation=kwargs.get("attn_implementation"),
         )
-    base = random_init_plan(shell, ep_config, dtype)
+    base = build_random_init_plan(shell, ep_config, dtype)
     counts = Counter(plan.action for plan in base.plans)
     logger.info(
         f"[Rank {rank}] Keyed random init of experts [{ep_config.expert_start_idx}, {ep_config.expert_end_idx}): "
@@ -240,7 +240,7 @@ def load_ep_model_random_init(
     # Node-throttled as load_whole_model's draw is: a rank holds its CPU copy until the move, so a node's ranks draw a
     # batch at a time. The region is collective-free, and its exit raises a rank's failure on every rank.
     with joined_node_load(f"Keyed random init of {type(shell).__name__}", pc.max_concurrent_loading):
-        weights_already_sharded = draw_planned_weights(
+        weights_already_sharded = draw_planned_weights_(
             shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
         )
         # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.

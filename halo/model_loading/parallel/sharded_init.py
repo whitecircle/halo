@@ -1,4 +1,4 @@
-"""The keyed random init on the lazy EP and PP loaders (issue #146). A rank plans the config-built meta shell with the
+"""The keyed random init on the lazy EP and PP loaders. A rank plans the config-built meta shell with the
 planner a checkpoint load uses, gives storage only to the tensors it keeps (its slice of each fused expert bank, its
 experts of a per-expert one, its pipeline stage's layers) and draws those as the whole-model draw does
 (:mod:`halo.model_loading.parallel.keyed_init`). No rank builds the whole model, and every layout starts from the same
@@ -41,7 +41,7 @@ def random_init_blocker(config) -> str | None:
     return LAZY_FAMILY_UNVERIFIED if spec is not None and not spec.supports_lazy_loading else None
 
 
-def random_init_plan(shell: nn.Module, ep_config: EPConfig | None, dtype: torch.dtype) -> LazyLoadPlan:
+def build_random_init_plan(shell: nn.Module, ep_config: EPConfig | None, dtype: torch.dtype) -> LazyLoadPlan:
     """The plan a checkpoint load makes, over the shell's own keys: this rank's slice of each fused expert bank
     (``EXPERT_SHARD``), its own experts of a per-expert bank, and every other tensor whole. ``ep_config`` must have its
     experts assigned; ``None`` shards nothing."""
@@ -69,7 +69,7 @@ def random_init_plan(shell: nn.Module, ep_config: EPConfig | None, dtype: torch.
     )
 
 
-def draw_planned_weights(
+def draw_planned_weights_(
     model: nn.Module,
     plans: list[WeightPlan],
     *,

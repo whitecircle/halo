@@ -36,7 +36,7 @@ from halo.model_loading.parallel.lazy_plan import (
     lazy_load_prologue,
 )
 from halo.model_loading.parallel.model_source import ModelSource
-from halo.model_loading.parallel.sharded_init import draw_planned_weights, random_init_blocker, random_init_plan
+from halo.model_loading.parallel.sharded_init import build_random_init_plan, draw_planned_weights_, random_init_blocker
 from halo.model_loading.parallel.whole_model import cast_loaded_parameters, move_model_to_local_device
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, built_level_path, tie_flag_configs
 from halo.models.introspection.module_tree import split_layer_path
@@ -361,7 +361,7 @@ def _draw_stage(
             config_only=True,
             **model_kwargs,
         )
-    base = random_init_plan(shell, ep_config, dtype)
+    base = build_random_init_plan(shell, ep_config, dtype)
     plans, _dropped, _fusion, partition, stage_filter = _plan_stage(base, model_path, pp_rank, pp_size, pp_split, None)
     model = base.model
     lo, hi = partition[pp_rank]
@@ -369,7 +369,7 @@ def _draw_stage(
     # A stage-local raise would strand the other stages, so every verdict below is joined.
     reason, weights_already_sharded = None, False
     try:
-        weights_already_sharded = draw_planned_weights(
+        weights_already_sharded = draw_planned_weights_(
             model, plans, seed=seed, what=type(model).__name__, name_in_model=stage_filter.model_key
         )
         cast_loaded_parameters(model, dtype, keep_fp32=keep_fp32_params, ep_wrapped=ep_config is not None)
