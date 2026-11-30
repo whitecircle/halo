@@ -16,8 +16,9 @@ MIN_ROW_TOKENS = 2
 @dataclasses.dataclass(frozen=True)
 class MicrobatchPlan:
     """``bins`` are round-row indices, heaviest bin first, over the ``round_rows`` rows of the round (the dummy rows
-    that pad it hold no bin). ``rows_per_bin`` is the world's widest bin, which every slot's index pads to with
-    ``-1``, since TRL splits its buffer into equal chunks; the loss forward takes a slot's real rows only."""
+    that pad it hold no bin). ``rows_per_bin`` is the world's widest bin, which every slot pads to with filler
+    (``-1``) rows, since TRL splits its buffer into equal chunks and gathers per-slot tensors; the loss forward carries
+    a slot's real rows only."""
 
     bins: tuple[tuple[int, ...], ...]
     rows_per_bin: int

@@ -10,6 +10,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCa
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration
 from transformers.models.inkling2.modeling_inkling2 import Inkling2ForConditionalGeneration
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 from transformers.models.step3p7.configuration_step3p7 import Step3p7Config
 from transformers.models.step3p7.modeling_step3p7 import Step3p7ForConditionalGeneration
 
@@ -20,7 +21,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.model_loading.parallel.ep import load_ep_model_lazy
 from halo.model_loading.parallel.lazy_plan import is_lazy_loadable
 from halo.models.moe.family_specs import expert_weight_roots
-from tests.common.inkling2 import tiny_inkling2_config
+from tests.common.inkling2 import tiny_inkling2_config, tiny_inkling2_loop_config
 from tests.common.models import (
     TINY_DSV4_CONFIG,
     TINY_GLM5_CONFIG,
@@ -51,8 +52,22 @@ def _inkling2():
     return Inkling2ForConditionalGeneration, Inkling2ForConditionalGeneration(tiny_inkling2_config())
 
 
+def _inkling2_loop():
+    model = Inkling2LoopForConditionalGeneration(tiny_inkling2_loop_config())
+    # Zero at init; the merged message queries are read back, so they hold distinct values.
+    with torch.no_grad():
+        model.model.language_model.message_input.query.normal_()
+    return Inkling2LoopForConditionalGeneration, model
+
+
 # model_type → (model class, tiny random-init instance) for the families with a tiny config.
-_BUILDERS = {"glm5_next": _glm5_next, "step3p7": _step3p7, "deepseek_v4": _deepseek_v4, "inkling2": _inkling2}
+_BUILDERS = {
+    "glm5_next": _glm5_next,
+    "step3p7": _step3p7,
+    "deepseek_v4": _deepseek_v4,
+    "inkling2": _inkling2,
+    "inkling2_loop": _inkling2_loop,
+}
 
 
 def _lazy_converted_families() -> list[str]:

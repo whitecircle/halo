@@ -56,7 +56,12 @@ _UNSUPPORTED_SEQUENCE_AXIS_LAYERS: dict[str, str] = {
         "no Ulysses wrapper is possible. Inkling does not support CP — use EP (optionally + ETP) instead.",
     ),
     **dict.fromkeys(
-        ("Inkling2ShortConvolution", "Inkling2DynamicShortConvolution"),
+        (
+            "Inkling2ShortConvolution",
+            "Inkling2DynamicShortConvolution",
+            "Inkling2LoopShortConvolution",
+            "Inkling2LoopDynamicShortConvolution",
+        ),
         _sequence_axis_detail(
             "this depthwise causal Conv1d runs (Inkling 2 applies it to the projected K/V inside attention and "
             "after each decoder sublayer)",

@@ -360,6 +360,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         for router in routers:
             # Arms recording on routers whose bias exists regardless of balancing (Zaya's native buffer).
             router.balancing_active = True
+        self._record_layer_passes(model, routers)
         # Transient only: a native slot sits in the family's own score space, where GPT-OSS logits want a larger rate.
         transient_widths = {r.balancing_biases.numel() for r in routers if is_transient_balancing_router(r)}
         if transient_widths:

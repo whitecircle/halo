@@ -369,7 +369,7 @@ def _no_recompute_registration_case(mesh) -> dict:
 def _dtype_blind_units_case(mesh) -> dict:
     """Negative control: the float64 layer grouped with its neighbor."""
 
-    def blind(layers, splits, left_out, layers_per_unit):
+    def blind(layers, splits, left_out, layers_per_unit, calls=None):
         return [list(range(len(layers)))[i : i + layers_per_unit] for i in range(0, len(layers), layers_per_unit)]
 
     with patch.object(fsdp, "_layer_units", blind):

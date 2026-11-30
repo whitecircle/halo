@@ -68,6 +68,7 @@ _TINY_MOE_FAMILY_MARKERS = {
     "gpt_oss": "gptoss",
     "inkling_text": "inkling",
     "inkling2_text": "inkling2",
+    "inkling2_loop_text": "inkling2",
     "laguna": "laguna",
     "lfm2_moe": "lfm2",
     "mistral4": "mistral4",
@@ -1022,7 +1023,14 @@ MANIFEST: dict[str, TestSpec] = {
                     markers=("gpu", "full", "4gpu", "ep", "etp", "moe", _TINY_MOE_FAMILY_MARKERS[family]),
                     timeout=900,
                 )
-                for family in ("gpt_oss", "inkling_text", "inkling2_text", "nemotron_h", "qwen4_exp_text")
+                for family in (
+                    "gpt_oss",
+                    "inkling_text",
+                    "inkling2_text",
+                    "inkling2_loop_text",
+                    "nemotron_h",
+                    "qwen4_exp_text",
+                )
             ),
             # No latent, the shape of Nemotron-H's Lightning release, on the wire and through the expert split.
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
@@ -1058,7 +1066,10 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", "inkling"), timeout=900
     ),
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
-        nproc=2, markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"), timeout=900
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
+        args_matrix=("--family inkling2", "--family inkling2_loop"),
+        timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
     # Nemotron-H's level drop and per-expert banks.
@@ -1528,11 +1539,17 @@ MANIFEST: dict[str, TestSpec] = {
     "trainers/grpo/test_environmental_grpo_benchmarks.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "qwen3", "vllm_server"), timeout=600
     ),
-    # The packed window against the per-row one on FA2; the --moe row adds DeepEP dispatch per bin and R2/R3 replay.
+    # The packed window against the per-row one on FA2; the --moe rows add DeepEP dispatch per bin and R2/R3 replay, the
+    # --uneven ones ranks whose bins differ in rows, one of them empty.
     "trainers/grpo/test_env_packed_microbatches.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "qwen3"),
-        args_matrix=("", Row("--moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3"))),
+        args_matrix=(
+            "",
+            "--uneven",
+            Row("--moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+            Row("--moe --uneven", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
         timeout=900,
     ),
     # Online GRPO: TRL's whole-round old-policy pass planned and scored bin by bin, then the packed window against the

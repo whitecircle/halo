@@ -32,6 +32,8 @@ SLOT_ACTIVE_KEY = "slot_active"
 # Host values of the slot a micro-step trains on, read by ``compute_loss``.
 SLOT_IS_ACTIVE_KEY = "packed_slot_active"
 LOSS_SCALE_KEY = "packed_loss_scale"
+# How many leading rows of the slot's view are its bin's; the rest are filler.
+BIN_ROWS_KEY = "packed_bin_rows"
 
 
 class PackedRoundMixin:
@@ -53,6 +55,8 @@ class PackedRoundMixin:
     # The plan of the round being built, agreed by the first scoring call that needs it or by the layout.
     _round_plan: MicrobatchPlan | None = None
     _bins_round_scoring = False
+    # Armed for a slot's loss: its view's ``(bin rows, rows)``.
+    _slot_rows: tuple[int, int] | None = None
 
     def _configure_packed_microbatches(self, *, length_ordered: bool | None = None) -> None:
         """Refuse at construction every setup the packed path cannot hold, then turn it on. ``length_ordered`` is the
@@ -81,13 +85,15 @@ class PackedRoundMixin:
             )
 
     def _warm_packed_row_kernels(self) -> None:
-        """COLLECTIVE. A two-document packed forward and backward, so the varlen attention and the delta-rule and conv
-        variants a packed call launches compile and load at construction (:meth:`_warm_scoring_pass`)."""
+        """COLLECTIVE. A one-document and a two-document packed forward and backward, so the kernels both launch
+        compile and load at construction (:meth:`_warm_scoring_pass`): a one-row bin or an inert row runs as the
+        per-row path while its peers' wider bins run the varlen attention and the delta-rule and conv variants."""
         if not torch.cuda.is_available():
             return
         keep = 4
-        ids = torch.zeros(2, 2 * keep, dtype=torch.long, device=self.accelerator.device)
-        self._warm_scoring_pass(ids, keep, compute_entropy=False)
+        for documents in (1, 2):
+            ids = torch.zeros(documents, 2 * keep, dtype=torch.long, device=self.accelerator.device)
+            self._warm_scoring_pass(ids, keep, compute_entropy=False)
 
     def _plan_round(self, attention_mask: torch.Tensor, num_dummy_rows: int = 0) -> MicrobatchPlan:
         """COLLECTIVE. The round's real rows planned into bins, the world's bin count and widest bin agreed."""
@@ -242,19 +248,22 @@ class PackedRoundMixin:
         return self._build_slot_view(inputs)
 
     def _build_slot_view(self, slot: dict) -> dict:
-        """The micro-step's view of the round: its bin's rows and no filler, so the loss forward carries the tokens
-        the plan capped, or one inert row where this rank holds none for the bin. A no-op slot carries only its
-        flag."""
+        """The micro-step's ``[rows_per_bin, width]`` view of the round: its bin's rows first, then inert filler rows,
+        so the per-row tensors TRL gathers are one length on every rank. A no-op slot carries only its flag."""
+        rows = slot[SLOT_ROWS_KEY].tolist()
         if not slot[SLOT_ACTIVE_KEY][0]:
             return {SLOT_IS_ACTIVE_KEY: False}
         store = self._round_store
+        positions = [i for i, row in enumerate(rows) if row >= 0]
         device = store["advantages"].device
-        sources = torch.tensor(
-            [row for row in slot[SLOT_ROWS_KEY].tolist() if row >= 0], dtype=torch.long, device=device
-        )
-        rows = max(sources.numel(), 1)
+        sources = torch.tensor([rows[i] for i in positions], dtype=torch.long, device=device)
+        targets = torch.tensor(positions, dtype=torch.long, device=device)
         round_rows = store["advantages"].size(0)
-        view: dict = {"num_items_in_batch": slot["num_items_in_batch"], SLOT_IS_ACTIVE_KEY: True}
+        view: dict = {
+            "num_items_in_batch": slot["num_items_in_batch"],
+            SLOT_IS_ACTIVE_KEY: True,
+            BIN_ROWS_KEY: len(positions),
+        }
         for key, value in store.items():
             if value is None or (isinstance(value, torch.Tensor) and value.ndim == 0):
                 view[key] = value
@@ -267,23 +276,57 @@ class PackedRoundMixin:
             filler = (
                 self.pad_token_id if key in ("prompt_ids", "completion_ids") else self.PACKED_FILLER_VALUES.get(key, 0)
             )
-            gathered = value.new_full((rows, *value.shape[1:]), filler)
-            gathered[: sources.numel()] = value[sources]
+            gathered = value.new_full((len(rows), *value.shape[1:]), filler)
+            gathered[targets] = value[sources]
             view[key] = gathered
-        if not sources.numel():
-            view["prompt_mask"][0, -1] = True
+        fillers = torch.tensor([i for i, row in enumerate(rows) if row < 0], dtype=torch.long, device=device)
+        view["prompt_mask"][fillers, -1] = True
         steps = self.args.steps_per_generation
-        view[LOSS_SCALE_KEY] = rows * steps / round_rows if self.loss_type in ROW_MEAN_LOSS_TYPES else 1.0
+        view[LOSS_SCALE_KEY] = len(rows) * steps / round_rows if self.loss_type in ROW_MEAN_LOSS_TYPES else 1.0
         return view
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        """A no-op slot of a window returns before any forward; a real one's loss is rescaled for its row count."""
+        """A no-op slot of a window returns before any forward; a real one's scoring forwards carry its bin's rows
+        (:meth:`_packed_logps`) and its loss is rescaled for its row count."""
         if self._is_noop_slot(model, inputs):
             return self._noop_loss()
-        loss = super().compute_loss(
-            model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
-        )
+        if isinstance(inputs, dict) and BIN_ROWS_KEY in inputs:
+            self._slot_rows = (inputs[BIN_ROWS_KEY], inputs["advantages"].size(0))
+        try:
+            loss = super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+        finally:
+            self._slot_rows = None
         return self._scale_packed_loss(loss, inputs)
+
+    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+        """A slot's view forwards its bin's rows only, so the call carries the tokens the plan capped, or its first
+        filler row where this rank holds none for the bin. The filler rows score 0, which their masked completions
+        never read."""
+        if self._slot_rows is None:
+            return super()._packed_logps(
+                unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
+            )
+        bin_rows, rows = self._slot_rows
+        if input_ids.size(0) != rows:
+            raise RuntimeError(
+                f"A scoring call inside a packed slot's loss holds {input_ids.size(0)} rows, not the slot's {rows}: "
+                f"only the slot's own view is scored there."
+            )
+        carried = slice(max(bin_rows, 1))
+        candidates = self._armed_candidate_ids
+        self._armed_candidate_ids = None if candidates is None else candidates[carried]
+        try:
+            scored = super()._packed_logps(
+                unwrapped_model, input_ids[carried], attention_mask[carried], logits_to_keep, compute_entropy, head
+            )
+        finally:
+            self._armed_candidate_ids = candidates
+        return tuple(
+            None if part is None else torch.cat([part, part.new_zeros(rows - part.size(0), *part.shape[1:])])
+            for part in scored
+        )
 
     def _is_noop_slot(self, model, inputs) -> bool:
         return model.training and isinstance(inputs, dict) and inputs.get(SLOT_IS_ACTIVE_KEY) is False
