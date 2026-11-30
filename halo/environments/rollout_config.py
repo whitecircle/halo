@@ -171,13 +171,17 @@ def verify_template_reads_preserve_thinking(tokenizer, template_kwargs: Mapping[
         )
 
 
-def verify_template_states_effort(tokenizer, template_kwargs: Mapping[str, Any], levels: Sequence[str | None]) -> None:
-    """The chat-template check of an environment's reasoning effort levels. Raises when the template refuses a level an
-    episode can draw, and when it renders the same generation prompt at two of them, since the policy would never learn
-    which of their contracts (budgets, prices) its episode runs under."""
+def verify_template_states_effort(
+    tokenizer, template_kwargs: Mapping[str, Any], levels: Sequence[str | None], row_levels: Sequence[str] = ()
+) -> None:
+    """The chat-template check of the reasoning effort levels a run's episodes bind: ``levels`` the environment draws,
+    ``row_levels`` the dataset's rows set. Raises when the template refuses one, and when it renders the same
+    generation prompt at two of them, since the policy would never learn which of their contracts (budgets, prices)
+    its episode runs under."""
     messages = [{"role": "system", "content": "Probe."}, {"role": "user", "content": "Probe."}]
+    bound = tuple(dict.fromkeys((*levels, *row_levels)))
     prompts = set()
-    for level in levels:
+    for level in bound:
         try:
             prompts.add(
                 tokenizer.apply_chat_template(
@@ -188,18 +192,26 @@ def verify_template_states_effort(tokenizer, template_kwargs: Mapping[str, Any],
                 )
             )
         except TemplateError as exc:
+            remedy = (
+                "a level this run's episodes draw, so every episode drawing it would fail. Set the environment's "
+                "reasoning_effort to a level the template takes"
+                if level in levels
+                else "a level the dataset's reasoning_effort cells set, so every episode of those rows would fail. Set "
+                "those cells to a level the template takes"
+            )
             raise ValueError(
-                f"the chat template refuses reasoning_effort={level!r}, a level this run's episodes draw, so every "
-                f"episode drawing it would fail. Set the environment's reasoning_effort to a level the template takes, "
-                f"or set chat_template: to one that takes every level."
+                f"the chat template refuses reasoning_effort={level!r}, {remedy}, or set chat_template: to one that "
+                f"takes every level."
             ) from exc
-    if len(prompts) < len(levels):
+    if len(prompts) < len(bound):
+        from_rows = not set(bound) <= set(levels)
         raise ValueError(
-            f"the environment draws reasoning_effort among {list(levels)}, but the chat template renders the same "
-            f"generation prompt at two of them, so the policy is never told which level's contract its episode runs "
-            f"under. "
-            f"Set chat_template: to a template that states the level (a jinja-templates/<family>/*-reasoning-effort."
-            f"jinja file) with force_chat_template: true and serve the same file, or set reasoning_effort to one level."
+            f"{'the environment and the rows set' if from_rows else 'the environment draws'} reasoning_effort among "
+            f"{list(bound)}, but the chat template renders the same generation prompt at two of them, so the policy is "
+            f"never told which level's contract its episode runs under. Set chat_template: to a template that states "
+            f"the level (a jinja-templates/<family>/*-reasoning-effort.jinja file) with force_chat_template: true and "
+            f"serve the same file, or set reasoning_effort to one level"
+            + (" and the dataset's reasoning_effort cells to that level or null." if from_rows else ".")
         )
 
 

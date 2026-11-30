@@ -98,7 +98,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.context_window import resolve_model_context_window
 from halo.models.moe.config_fields import has_routed_experts
-from halo.runtime.collectives import barrier
+from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
@@ -160,9 +160,10 @@ def probe_template_kwargs(async_config: AsyncRolloutConfig, environment) -> dict
     return rollout_template_kwargs(async_config.rollout_chat_template_kwargs, effort.level)
 
 
-def dataset_reasoning_efforts(args: EnvironmentalGRPOScriptArguments, ds) -> tuple[str, ...]:
-    """The distinct levels the dataset's rows set through a ``reasoning_effort`` cell named in ``context_fields``, each
-    refused as an episode would refuse it."""
+def gather_dataset_reasoning_efforts(args: EnvironmentalGRPOScriptArguments, ds) -> tuple[str, ...]:
+    """COLLECTIVE when ``reasoning_effort`` is named in ``context_fields``: the distinct levels the rows of every rank
+    set through that cell, each refused on every rank as an episode would refuse it. A presharded load gives each rank
+    its own rows, whose levels alone would give the ranks different template verdicts."""
     if "reasoning_effort" not in (args.context_fields or []):
         return ()
     cells = {
@@ -170,23 +171,25 @@ def dataset_reasoning_efforts(args: EnvironmentalGRPOScriptArguments, ds) -> tup
         for split in ds.values()
         if "reasoning_effort" in split.column_names
         for cell in split.unique("reasoning_effort")
+        if cell is not None
     }
-    return tuple(
-        sorted(require_row_reasoning_effort({"reasoning_effort": cell}) for cell in cells if cell is not None)
+    every_rank = combine_across_ranks(
+        cells, lambda per_rank: sorted(set().union(*per_rank), key=repr), what="the rows' reasoning_effort cells"
     )
+    return tuple(require_row_reasoning_effort({"reasoning_effort": cell}) for cell in every_rank)
 
 
 def verify_rollout_template(
     async_config: AsyncRolloutConfig, environment, tokenizer, row_levels: Sequence[str] = ()
 ) -> None:
-    """Raise, on every rank alike, on each setting the run's chat template cannot render: thinking off on a template
-    blind to the switch, levels an episode can run at (the environment's and the rows' own) that it renders alike or
-    refuses, carried reasoning it drops, and a ``preserve_thinking`` it ignores."""
+    """Raise, on every rank alike given the same ``row_levels`` (:func:`gather_dataset_reasoning_efforts`), on each
+    setting the run's chat template cannot render: thinking off on a template blind to the switch, levels an episode
+    can run at (the environment's and the rows' own) that it renders alike or refuses, carried reasoning it drops, and a
+    ``preserve_thinking`` it ignores."""
     template_kwargs = probe_template_kwargs(async_config, environment)
     if not async_config.rollout_thinking:
         verify_template_closes_thinking(tokenizer, template_kwargs)
-    levels = tuple(dict.fromkeys((*drawable_levels(environment), *row_levels)))
-    verify_template_states_effort(tokenizer, template_kwargs, levels)
+    verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(environment), row_levels)
     if environment.carry_reasoning:
         verify_template_carries_reasoning(tokenizer, template_kwargs)
     if PRESERVE_THINKING in template_kwargs:
@@ -457,7 +460,7 @@ def main():
     # All ranks raise together. A single turn (prompt budget, including the env's preamble, plus per-turn generation)
     # has to fit; the multi-turn worst case is advisory.
     max_turns = probe_env.max_turns
-    verify_rollout_template(async_config, probe_env, tokenizer, dataset_reasoning_efforts(args, processed_ds))
+    verify_rollout_template(async_config, probe_env, tokenizer, gather_dataset_reasoning_efforts(args, processed_ds))
     template_kwargs = probe_template_kwargs(async_config, probe_env)
     prompt_budget = (args.max_prompt_length or 0) + measure_env_prompt_overhead(probe_env, tokenizer, template_kwargs)
     full_trajectory_tokens = prompt_budget + worst_case_generation(async_config, max_turns)

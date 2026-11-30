@@ -1,16 +1,24 @@
 #!/usr/bin/env python
 """The Hub seed and its cache-miss policy: ``HALO_TEST_REQUIRE_HUB_CACHE`` turns a miss on any repo the seed could
-hold into a failure, so a new repo cannot pass an offline run as a skip. Gated repos and local paths still skip."""
+hold into a failure, so a new repo cannot pass an offline run as a skip. Gated repos and local paths still skip, and a
+snapshot fetched without its tokenizer files is a miss."""
 
 import json
 
+import huggingface_hub.constants
 import pytest
 import yaml
 
 from tests.common.hub_seed import GATED_REPOS, example_repos, is_hub_repo, roster_repos, seed_repos
 from tests.common.models import GEMMA3_4B_IT, GEMMA4_26B_A4B, GPT_OSS_20B_PATCHED, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.repo import REPO_ROOT
-from tests.common.tokenizers import REQUIRE_HUB_CACHE, fail_if_cache_required, try_cached_config, try_cached_tokenizer
+from tests.common.tokenizers import (
+    REQUIRE_HUB_CACHE,
+    fail_if_cache_required,
+    load_cached_tokenizer,
+    try_cached_config,
+    try_cached_tokenizer,
+)
 
 _UNSEEDED = "halo-tests/no-such-repo"
 
@@ -64,6 +72,36 @@ def test_a_miss_skips_by_default(monkeypatch):
 def test_a_miss_fails_where_the_cache_must_be_complete(monkeypatch):
     monkeypatch.setenv(REQUIRE_HUB_CACHE, "1")
     with pytest.raises(pytest.fail.Exception, match="not in the local HF cache"):
+        try_cached_tokenizer(_UNSEEDED)
+
+
+def _cache_holding(monkeypatch, cache, files: dict[str, dict]) -> None:
+    """A Hub cache at ``cache`` whose one snapshot of ``_UNSEEDED`` holds ``files``, as a partial fetch leaves it."""
+    root = cache / f"models--{_UNSEEDED.replace('/', '--')}"
+    snapshot = root / "snapshots" / ("0" * 40)
+    snapshot.mkdir(parents=True)
+    (root / "refs").mkdir()
+    (root / "refs" / "main").write_text("0" * 40)
+    for name, content in files.items():
+        (snapshot / name).write_text(json.dumps(content))
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.delenv(REQUIRE_HUB_CACHE, raising=False)
+
+
+def test_a_snapshot_fetched_without_its_tokenizer_files_skips_naming_them(monkeypatch, tmp_path):
+    """transformers builds the tokenizer from the model config there, and raises ValueError, not OSError."""
+    _cache_holding(monkeypatch, tmp_path, {"config.json": {"model_type": "llama"}})
+    with pytest.raises(pytest.skip.Exception, match="holds no tokenizer_config.json or tokenizer.json"):
+        load_cached_tokenizer(_UNSEEDED)
+
+
+def test_a_tokenizer_failing_to_build_from_its_own_files_raises(monkeypatch, tmp_path):
+    _cache_holding(
+        monkeypatch,
+        tmp_path,
+        {"config.json": {"model_type": "llama"}, "tokenizer_config.json": {"tokenizer_class": "NoSuchTokenizerFast"}},
+    )
+    with pytest.raises(ValueError, match="backend tokenizer"):
         try_cached_tokenizer(_UNSEEDED)
 
 

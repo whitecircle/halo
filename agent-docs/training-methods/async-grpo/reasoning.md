@@ -17,7 +17,8 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
   precedence over the environment's `reasoning_effort`; a null cell keeps the environment's. Under an environment
   level of `random`, the trainer stamps the group's draw over every row's level, in training and in its eval rounds;
   otherwise, and in the standalone eval, a row's cell is read, and one other than `low`, `medium`, `high` or null
-  raises (a row's own `random` would draw differently across its group). The standalone eval draws from the problem's
+  raises (a row's own `random` would draw differently across its group). The training script refuses such a cell at
+  startup whatever the environment's level, over every rank's rows. The standalone eval draws from the problem's
   text only for a missing or null cell. The
   [reasoning length terms](#reasoning-length-reward) switch on from the levels the environment draws alone
   ([Construction checks](#construction-checks)), so a row's other level is priced only while one of those is.
@@ -71,8 +72,9 @@ trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses i
 A stock template stays usable, effort templates being opt-in: before any server check the training script refuses
 each setting the run's template cannot render.
 
-- **Levels** (`verify_template_states_effort`): a template raising at a level an episode can draw, a fixed one
-  included, and under `reasoning_effort: random` one rendering the same generation prompt at two levels.
+- **Levels** (`verify_template_states_effort`): a template raising at a level an episode can run at, the
+  environment's (a fixed one included) or one the dataset's rows set, and one rendering the same generation prompt at
+  two of those levels (under `reasoning_effort: random`, or where the rows set a level other than the environment's).
 - **`rollout_thinking: false`**: a template rendering one generation prompt either way (below).
 - **`carry_reasoning: true`**: a template dropping a tool-calling turn's reasoning, as the harmony file does
   (`verify_template_carries_reasoning`).

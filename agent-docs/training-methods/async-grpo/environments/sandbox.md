@@ -82,7 +82,7 @@ Before each run the host empties `/sandbox`, `/tmp` and `/dev/shm`, three host d
 
 - Running as another uid, the program cannot signal, `prlimit`, reprioritize or trace the init, nor open its descriptors or memory.
 - A run the init cannot clean up after (a process still alive 5 s after the kill, an object it cannot remove) ends the jail, and the next run opens another. A program itself still alive then, as one in uninterruptible sleep is, reads as a time limit.
-- Once the host loses a batch jail (an init that dies, a program it cannot exec, an answer missing 35 s past the time limit), that test and the session's remaining ones run each in a jail of its own, as the default `run_batch` runs them, so a failing batch path costs no verdict. A fault writing or building the source is the test's infra error, as on a one-shot run.
+- Once the host loses a batch jail (an init that dies, a program it cannot exec, a jail directory it cannot empty between runs, an answer missing 35 s past the time limit), that test and the session's remaining ones run each in a jail of its own, as the default `run_batch` runs them, so a failing batch path costs no verdict. A fault writing or building the source is the test's infra error, as on a one-shot run.
 - The init's parent-death signal, which `--die-with-parent` sets and each change of its effective uid clears, is set again after each, and the init exits if that fails; the host's closed socket also ends the init, at the latest after the run in progress.
 - Construction probes a batch jail and raises where it cannot run: the init needs bwrap's `--as-pid-1`, `--mqueue` and `--remount-ro`, and the kernel's System V IPC calls.
 
@@ -138,7 +138,7 @@ Each session runs as its own user in a directory only that user can enter.
 - It cannot signal another session's programs or the process that supervises it.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
-- It cannot leave a file, a replaced build or an extended attribute to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
+- It cannot leave a file, a replaced build or an extended attribute in its working directory to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 World-writable directories of the image, such as `/tmp`, stay shared between sessions. The image must run as root.
 
@@ -205,7 +205,7 @@ The program runs as a different user from the process that supervises it.
 - It cannot signal that process or replace its files.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
-- It cannot leave a file, a replaced build or an extended attribute to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
+- It cannot leave a file, a replaced build or an extended attribute in its working directory to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 **Images**
 
@@ -284,7 +284,7 @@ with sandbox.open_session() as session:
 
 `close()` deletes the working directory (`remote`: drops the written files), is idempotent and never raises; the context manager calls it.
 
-`session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed reset no further run of the batch starts: each takes the reset's error.
+`session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed `reset_to_prepared()` no further run of the batch starts: each takes the reset's error. A `bubblewrap` batch jail whose directories cannot be emptied between runs is lost instead, and that run and the rest run one jail each ([Batch jails](#batch-jails)).
 
 On `local`, `bubblewrap`, `modal` and `baseten`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal` and `baseten` apply it in the sandbox before the next call):
 

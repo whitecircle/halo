@@ -16,9 +16,12 @@
 """
 
 import ast
+import datetime
+import json
 import re
 import sys
 import types
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -29,6 +32,7 @@ from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRP
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
+from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tokenizers import TemplateTokenizer
 
@@ -164,11 +168,13 @@ def test_the_rows_own_levels_join_the_template_check(env_grpo_module):
     environment = build_environment("code_contests", {"notes": True, "reasoning_effort": "medium"})
     stating = TemplateTokenizer((_TEMPLATES / "qwen3/qwen3.8-reasoning-effort.jinja").read_text())
     env_grpo_module.verify_rollout_template(run, environment, stating, ("low",))
-    with pytest.raises(ValueError, match="refuses reasoning_effort='high'"):
+    with pytest.raises(
+        ValueError, match="refuses reasoning_effort='high', a level the dataset's reasoning_effort cells"
+    ):
         env_grpo_module.verify_rollout_template(run, environment, stating, ("high",))
     blind = TemplateTokenizer((_TEMPLATES / "qwen3/qwen3-native.jinja").read_text())
     env_grpo_module.verify_rollout_template(run, environment, blind)
-    with pytest.raises(ValueError, match="same generation prompt at two of them"):
+    with pytest.raises(ValueError, match="the environment and the rows set .* same generation prompt at two of them"):
         env_grpo_module.verify_rollout_template(run, environment, blind, ("low",))
 
 
@@ -178,11 +184,30 @@ def test_the_dataset_s_row_levels_are_read_from_its_named_cell_and_checked(env_g
         test=Dataset.from_dict({"prompt": ["d"], "reasoning_effort": ["low"]}),
     )
     named = types.SimpleNamespace(context_fields=["reasoning_effort"])
-    assert env_grpo_module.dataset_reasoning_efforts(named, ds) == ("high", "low")
-    assert env_grpo_module.dataset_reasoning_efforts(types.SimpleNamespace(context_fields=None), ds) == ()
+    assert env_grpo_module.gather_dataset_reasoning_efforts(named, ds) == ("high", "low")
+    assert env_grpo_module.gather_dataset_reasoning_efforts(types.SimpleNamespace(context_fields=None), ds) == ()
     drawn = DatasetDict(train=Dataset.from_dict({"prompt": ["a"], "reasoning_effort": ["random"]}))
     with pytest.raises(ValueError, match="reasoning_effort cell reads 'random'"):
-        env_grpo_module.dataset_reasoning_efforts(named, drawn)
+        env_grpo_module.gather_dataset_reasoning_efforts(named, drawn)
+
+
+def _row_levels_on_rank(rank: int, root: str) -> None:
+    """A presharded load: rank 0's rows set ``low`` and rank 1's ``high``, then ``random``, which raises."""
+    module = load_script_module("scripts/training/grpo/environmental.py", "halo_test_environmental_grpo")
+    named = types.SimpleNamespace(context_fields=["reasoning_effort"])
+    shard = DatasetDict(train=Dataset.from_dict({"prompt": ["a"], "reasoning_effort": [("low", "high")[rank]]}))
+    levels = module.gather_dataset_reasoning_efforts(named, shard)
+    drawn = DatasetDict(train=Dataset.from_dict({"prompt": ["a"], "reasoning_effort": [("low", "random")[rank]]}))
+    with pytest.raises(ValueError, match="reasoning_effort cell reads 'random'"):
+        module.gather_dataset_reasoning_efforts(named, drawn)
+    (Path(root) / f"rank_{rank}.json").write_text(json.dumps(levels))
+
+
+def test_every_rank_judges_the_row_levels_of_every_rank(tmp_path):
+    """Each rank's own levels would give the ranks different template verdicts before the server checks, leaving the
+    one that passes waiting in the trainer's first collective for the one that raised."""
+    run_gloo_ranks(_row_levels_on_rank, 2, str(tmp_path), pg_timeout=datetime.timedelta(seconds=60))
+    assert [json.loads((tmp_path / f"rank_{rank}.json").read_text()) for rank in range(2)] == [["high", "low"]] * 2
 
 
 class _Tokenizer:
