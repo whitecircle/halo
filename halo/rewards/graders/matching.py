@@ -1,5 +1,6 @@
 """Rule-based answer normalization and matching; every environment grades through :func:`is_correct_answer`."""
 
+import math
 import re
 from typing import Any
 
@@ -144,7 +145,7 @@ def exact_match(predicted: str, expected: str) -> bool:
     return normalize_text(predicted) == normalize_text(expected)
 
 
-def _stated_values(text: str) -> list[float]:
+def _stated_numbers(text: str) -> list[re.Match[str]]:
     """Every number a normalized answer states, or none when it is an expression or a bound."""
     text = _LATEX_GROUPING_RE.sub(",", text)
     text = _LATEX_FORMATTING_RE.sub(" ", text).translate(_CHAR_MAP)
@@ -152,16 +153,20 @@ def _stated_values(text: str) -> list[float]:
     if _EXPRESSION_OR_BOUND_RE.search(text) or _VARIABLE_OPERAND_RE.search(text):
         return []
 
-    values: list[float] = []
+    numbers: list[re.Match[str]] = []
     previous_end = None
     for match in _NUMBER_RE.finditer(text):
         # The gap runs up to the digits, so a sign right after an operand reads as the operator it is.
         if previous_end is not None and _OPERATOR_GAP_RE.fullmatch(text, previous_end, match.start("value")):
             return []
-        value = float(match["sign"] + match["value"].replace(",", ""))
-        values.append(value / 100.0 if match["percent"] else value)
+        numbers.append(match)
         previous_end = match.end()
-    return values
+    return numbers
+
+
+def _number_value(number: re.Match[str]) -> float:
+    value = float(number["sign"] + number["value"].replace(",", ""))
+    return value / 100.0 if number["percent"] else value
 
 
 def numeric_match(
@@ -172,16 +177,25 @@ def numeric_match(
 ) -> bool:
     """Whether the prediction states one value equal to the expected number within tolerance. Every number in it must
     match, so a hedge (``7 or 8``), restated working, an operand or expression (``1/2``, ``10²``, ``\\sqrt{2}``,
-    ``log 2``) and a bound (``x < 3``) grade wrong. The expected answer must state exactly one value."""
-    expected_values = _stated_values(normalize_text(expected))
-    if len(expected_values) != 1:
-        return False
-    target = expected_values[0]
+    ``log 2``) and a bound (``x < 3``) grade wrong. The expected answer must state exactly one finite value.
 
-    values = _stated_values(normalize_text(predicted))
-    return bool(values) and all(
-        abs(value - target) <= atol or (target != 0 and abs(value - target) / abs(target) <= rtol) for value in values
-    )
+    A gold written as an integer caps the ``rtol`` band at half a unit of its last digit (0.5, or 0.005 for an
+    integer percent), so it accepts what rounds to it and no other integer (``895`` grades wrong for ``902``). A
+    float tells neighboring golds apart below 2**53 in magnitude for a plain integer and below about 7.0e15% for an
+    integer percent."""
+    expected_numbers = _stated_numbers(normalize_text(expected))
+    if len(expected_numbers) != 1:
+        return False
+    expected_number = expected_numbers[0]
+    target = _number_value(expected_number)
+    if not math.isfinite(target):
+        return False
+    band = rtol * abs(target)
+    if "." not in expected_number["value"] and "e" not in expected_number["value"]:
+        band = min(band, 0.005 if expected_number["percent"] else 0.5)
+
+    values = [_number_value(number) for number in _stated_numbers(normalize_text(predicted))]
+    return bool(values) and all(abs(value - target) <= max(band, atol) for value in values)
 
 
 def is_correct_answer(predicted: Any, expected: Any) -> bool:
