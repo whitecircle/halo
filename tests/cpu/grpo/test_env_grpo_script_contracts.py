@@ -136,13 +136,53 @@ def test_the_script_refuses_what_the_template_cannot_render(env_grpo_module, tem
         _template_check(env_grpo_module, template, **settings)
 
 
+# main's preflights that contact the rollout servers.
+_SERVER_PREFLIGHTS = (
+    "verify_context_window",
+    "verify_turn_deadline",
+    "verify_server_flags",
+    "verify_group_servers",
+    "verify_served_template",
+)
+
+
 def test_the_script_checks_the_template_before_it_probes_the_servers():
-    calls = [
-        ast.unparse(node.func)
-        for node in ast.walk(ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text()))
-        if isinstance(node, ast.Call)
-    ]
-    assert calls.index("verify_rollout_template") < calls.index("verify_served_template")
+    tree = ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    first_line = {}
+    for node in ast.walk(main):
+        if isinstance(node, ast.Call):
+            first_line.setdefault(ast.unparse(node.func), node.lineno)
+    assert set(_SERVER_PREFLIGHTS) <= set(first_line), "a server preflight was renamed: update the list"
+    assert first_line["verify_rollout_template"] < min(first_line[name] for name in _SERVER_PREFLIGHTS)
+
+
+def test_the_rows_own_levels_join_the_template_check(env_grpo_module):
+    """A row's reasoning_effort cell overrides the environment's level for its episodes, so the template has to take
+    and state it too."""
+    run = AsyncRolloutConfig()
+    environment = build_environment("code_contests", {"notes": True, "reasoning_effort": "medium"})
+    stating = TemplateTokenizer((_TEMPLATES / "qwen3/qwen3.8-reasoning-effort.jinja").read_text())
+    env_grpo_module.verify_rollout_template(run, environment, stating, ("low",))
+    with pytest.raises(ValueError, match="refuses reasoning_effort='high'"):
+        env_grpo_module.verify_rollout_template(run, environment, stating, ("high",))
+    blind = TemplateTokenizer((_TEMPLATES / "qwen3/qwen3-native.jinja").read_text())
+    env_grpo_module.verify_rollout_template(run, environment, blind)
+    with pytest.raises(ValueError, match="same generation prompt at two of them"):
+        env_grpo_module.verify_rollout_template(run, environment, blind, ("low",))
+
+
+def test_the_dataset_s_row_levels_are_read_from_its_named_cell_and_checked(env_grpo_module):
+    ds = DatasetDict(
+        train=Dataset.from_dict({"prompt": ["a", "b", "c"], "reasoning_effort": ["low", None, "high"]}),
+        test=Dataset.from_dict({"prompt": ["d"], "reasoning_effort": ["low"]}),
+    )
+    named = types.SimpleNamespace(context_fields=["reasoning_effort"])
+    assert env_grpo_module.dataset_reasoning_efforts(named, ds) == ("high", "low")
+    assert env_grpo_module.dataset_reasoning_efforts(types.SimpleNamespace(context_fields=None), ds) == ()
+    drawn = DatasetDict(train=Dataset.from_dict({"prompt": ["a"], "reasoning_effort": ["random"]}))
+    with pytest.raises(ValueError, match="reasoning_effort cell reads 'random'"):
+        env_grpo_module.dataset_reasoning_efforts(named, drawn)
 
 
 class _Tokenizer:
