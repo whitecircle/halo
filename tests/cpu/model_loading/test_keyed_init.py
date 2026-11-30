@@ -269,6 +269,32 @@ def test_a_tensor_without_an_expert_axis_draws_alike_beside_a_slice():
     assert torch.equal(half.scale, whole.scale)
 
 
+class _TwoTensorBank(nn.Module):
+    """A fused bank of two expert tensors, drawn in order by one init."""
+
+    def __init__(self, up_rows: int, down_rows: int):
+        super().__init__()
+        self.up = nn.Parameter(torch.empty(up_rows, 3, 2))
+        self.down = nn.Parameter(torch.empty(down_rows, 2, 3))
+
+
+def _init_up_then_down(module: nn.Module) -> None:
+    nn.init.normal_(module.up)
+    nn.init.normal_(module.down)
+
+
+def test_a_bank_tensor_holding_every_expert_draws_alike_beside_a_slice():
+    """When one tensor of a bank holds a slice and another every expert, each expert outside the slice is drawn with
+    one row of scratch standing in for the sliced tensor. Without it the init would draw into the slice itself, and
+    the tensor after it in the init would start where a two-row draw left off."""
+    whole, mixed = _TwoTensorBank(4, 4), _TwoTensorBank(2, 4)
+    with torch.no_grad():
+        draw_module(whole, _init_up_then_down, seed=SEED, name="bank", num_experts=4)
+        draw_module(mixed, _init_up_then_down, seed=SEED, name="bank", num_experts=4, sliced={"up": range(2, 4)})
+    assert torch.equal(mixed.up, whole.up[2:])
+    assert torch.equal(mixed.down, whole.down)
+
+
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
 def test_no_expert_or_layer_starts_as_a_copy(name):
     """A pair ``from_config`` leaves equal too is a deterministic init (Mamba's ``A_log``, a fixed layer-scale
