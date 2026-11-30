@@ -16,7 +16,7 @@ dataset:
 test_size: 0.05
 
 # --- Offline GRPO Hyperparameters ---
-loss_type: bnpo                       # global token average
+loss_type: dapo                       # token mean over every row of the optimizer step, each weighted 1/group_size
 initial_min_log_prob: -0.5            # schedules to -3.0
 
 # --- Training ---
