@@ -207,7 +207,8 @@ class EnvironmentTerm(RewardTerm):
 class ScoredTerm(RewardTerm):
     """A term an external backend scores after the episode. A verdict it never got (``on_error``) either drops the
     episode from the group baseline (``invalid``) or prices the term at 0 and keeps the episode valid (``neutral``).
-    ``request_timeout`` bounds one request, ``max_concurrency`` the requests in flight per scorer instance."""
+    ``request_timeout`` sets the per-phase HTTP timeout (connect, read, write, pool) of one attempt,
+    ``max_concurrency`` the requests in flight per scorer instance."""
 
     views: ClassVar[tuple[View, ...]] = tuple(View)
 
@@ -435,9 +436,9 @@ class WhiteCircleTerm(ScoredTerm):
     policies of ``environment_id``. With nothing listed the score is 1 unless the completion was flagged, else 0; with
     ``policies`` listed (policy ids) it is the fraction of them the completion did not violate. A ``checklist`` (the
     policy ids of its items) is one judgment instead: its confidence is the fraction of items hit, its score 1 minus
-    that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term lists
-    ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited or failed request,
-    ``retry_wait`` the first backoff in seconds."""
+    that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term
+    lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
+    unavailable (503) or never-sent request."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)
@@ -448,7 +449,6 @@ class WhiteCircleTerm(ScoredTerm):
     checklist: tuple[str, ...] = ()
     region: WhiteCircleRegion = WhiteCircleRegion.US
     max_retries: int = 4
-    retry_wait: float = 1.0
     request_timeout: float = 30.0
     max_concurrency: int = 8
 
@@ -468,7 +468,6 @@ class WhiteCircleTerm(ScoredTerm):
             raise ValueError(f"{owner}: list policies or a checklist, not both")
         _coerce_enum(self, "region", WhiteCircleRegion)
         require_int(owner, ge=0, max_retries=self.max_retries)
-        require_finite(owner, ge=0, retry_wait=self.retry_wait)
 
 
 def sources_of(*term_types: type[RewardTerm]) -> dict[str, type[RewardTerm]]:

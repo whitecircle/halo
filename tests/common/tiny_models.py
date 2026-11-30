@@ -43,6 +43,10 @@ from transformers import (
     Inkling2Config,
     Inkling2ForCausalLM,
     Inkling2ForConditionalGeneration,
+    Inkling2LoopConfig,
+    Inkling2LoopForCausalLM,
+    Inkling2LoopForConditionalGeneration,
+    Inkling2LoopTextConfig,
     Inkling2TextConfig,
     InklingConfig,
     InklingForCausalLM,
@@ -109,10 +113,11 @@ from transformers.models.zaya.modeling_zaya import ZayaQKNorm
 from halo.checkpoint.config_export import restore_model_type
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.sdpa_flex_sliding import FLEX_MIN_HEAD_DIM
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.introspection.param_roles import fp32_pinned_names
 from halo.models.upstream.seq_cls_heads import Gemma4TextForSequenceClassification
 from tests.common.distributed import shared_scratch_dir
-from tests.common.inkling2 import TINY_INKLING2_TEXT, TINY_INKLING2_VISION
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, TINY_INKLING2_VISION
 from tests.common.models import (
     BAILING_LING_3_TINY,
     BAILING_MOE_LING_MINI,
@@ -172,7 +177,15 @@ VOCAB_PAD_MULTIPLE = 128
 TINY_SHARD_SIZE = "4MB"
 DSV4_TID2EID_SEED = 1234
 # Families whose transformers class pins parameters (not only buffers) in fp32 via ``_keep_in_fp32_modules_strict``.
-PINNED_FP32_FAMILIES = ("deepseek_v4", "glm4_moe_lite", "glm5_next", "inkling_text", "inkling2_text", "nemotron_h")
+PINNED_FP32_FAMILIES = (
+    "deepseek_v4",
+    "glm4_moe_lite",
+    "glm5_next",
+    "inkling_text",
+    "inkling2_text",
+    "inkling2_loop_text",
+    "nemotron_h",
+)
 # A release's router bias: far from zero with a small spread, where bf16's spacing erases its differences. A bias near
 # zero survives the cast, so a lost fp32 pin would pass.
 RELEASE_BIAS_CENTER = 42.0
@@ -361,9 +374,9 @@ def _composite(
     )
 
 
-def _inkling2_text(overrides: dict) -> dict:
+def _inkling2_text(overrides: dict, tiny: dict = TINY_INKLING2_TEXT) -> dict:
     """The roster draws labels from the whole vocabulary, so no padded rows are cut from the head."""
-    config = {**TINY_INKLING2_TEXT, **overrides}
+    config = {**tiny, **overrides}
     return {**config, "unpadded_vocab_size": config["vocab_size"]}
 
 
@@ -374,6 +387,22 @@ def _tiny_inkling2(overrides: dict) -> PreTrainedModel:
 def _tiny_inkling2_composite(overrides: dict) -> PreTrainedModel:
     return Inkling2ForConditionalGeneration(
         Inkling2Config(text_config=_inkling2_text(overrides), vision_config=dict(TINY_INKLING2_VISION))
+    )
+
+
+def _tiny_inkling2_loop(overrides: dict) -> PreTrainedModel:
+    # Upstream's message gates multiply fp32 inputs by the weights it pins to fp32, which a run-dtype cast breaks; every
+    # Halo load patches them (apply_family_patches), so a tiny model the tests build without the loader does too.
+    apply_inkling2_patches()
+    return Inkling2LoopForCausalLM(Inkling2LoopTextConfig(**_inkling2_text(overrides, TINY_INKLING2_LOOP_TEXT)))
+
+
+def _tiny_inkling2_loop_composite(overrides: dict) -> PreTrainedModel:
+    apply_inkling2_patches()
+    return Inkling2LoopForConditionalGeneration(
+        Inkling2LoopConfig(
+            text_config=_inkling2_text(overrides, TINY_INKLING2_LOOP_TEXT), vision_config=dict(TINY_INKLING2_VISION)
+        )
     )
 
 
@@ -469,6 +498,12 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         # linear sits inside a projection module.
         attention_targets=("q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"),
     ),
+    # Inkling 2's layers with the middle block looped three times per forward.
+    "inkling2_loop_text": TinyFamily(
+        _tiny_inkling2_loop,
+        text_overrides={"max_position_embeddings": 512},
+        attention_targets=("q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"),
+    ),
     # Neither attention is one the Ulysses wrapper implements.
     "laguna": TinyFamily(_causal(LagunaConfig, LagunaForCausalLM, TINY_LAGUNA_CONFIG)),
     "lfm2_moe": TinyFamily(_causal(Lfm2MoeConfig, Lfm2MoeForCausalLM, TINY_LFM2_MOE_CONFIG)),
@@ -543,6 +578,7 @@ TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
         load_class=AutoModelForImageTextToText,
     ),
     "inkling2": TinyFamily(_tiny_inkling2_composite, load_class=AutoModelForImageTextToText),
+    "inkling2_loop": TinyFamily(_tiny_inkling2_loop_composite, load_class=AutoModelForImageTextToText),
     "lfm2_vl": TinyFamily(
         _composite(
             Lfm2VlConfig,

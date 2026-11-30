@@ -25,6 +25,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
     DECODER_LAYER_LIST_ATTRS,
@@ -74,8 +75,9 @@ def mixed_precision_policy(
 
 
 def _should_cast_forward_inputs(model: nn.Module) -> bool:
-    """False when a layer class declares :data:`FP32_INTERLAYER_RESIDUAL_ATTR` (Zaya): a bf16 cast at the layer
-    boundary makes non-reentrant GC save bf16 where the recompute keeps fp32, which torch rejects."""
+    """False when a layer class declares :data:`FP32_INTERLAYER_RESIDUAL_ATTR`: an fp32 tensor crosses its boundary,
+    which one process keeps fp32. A bf16 cast would round it at every boundary, and under non-reentrant GC would save
+    bf16 where the recompute keeps fp32, which torch rejects."""
     return not any(getattr(type(module), FP32_INTERLAYER_RESIDUAL_ATTR, False) for module in model.modules())
 
 
@@ -194,9 +196,12 @@ def _layer_units(
     splits: list[list[nn.Module]],
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
+    calls: Sequence[int] | None = None,
 ) -> list[list[int]]:
     """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group."""
+    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
+    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
+    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
     for index, layer in enumerate(layers):
@@ -204,7 +209,8 @@ def _layer_units(
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
         }
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1:
+        same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
+        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -370,7 +376,8 @@ def apply_fsdp2_per_layer(
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
-        units = _layer_units(trunk, splits, left_out, per_unit)
+        layer_calls = module_calls(model)
+        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
         for unit in units:

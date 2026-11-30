@@ -1,4 +1,5 @@
-"""EP layer for Inkling 2 (Thinking Machines): sigmoid-routed fused experts, softcapped SwiGLU, no shared expert."""
+"""EP layers for Inkling 2 (Thinking Machines): sigmoid-routed fused experts, softcapped SwiGLU, no shared expert;
+and Inkling-2-Mini, whose MoE block is a copy of Inkling 2's."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
-from halo.models.moe.family_specs import INKLING2
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
 _FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
@@ -115,3 +116,12 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             yield ExpertLoraTarget(
                 name, (bank.num_experts, bank.in_features, bank.out_features), torch.bfloat16, bank.data.device
             )
+
+
+class EPInkling2LoopMoELayer(EPInkling2MoELayer):
+    """Inkling-2-Mini's ``Inkling2LoopSparseMoeBlock``, a copy of Inkling 2's block. A looped layer's block runs once
+    per pass, each call its own dispatch and combine, and under gradient checkpointing its own frame, which the
+    recompute replays."""
+
+    HF_MODULE_NAMES = ("Inkling2LoopSparseMoeBlock",)
+    FAMILY = INKLING2_LOOP
