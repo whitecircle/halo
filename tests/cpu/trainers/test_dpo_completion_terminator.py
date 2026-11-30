@@ -3,18 +3,22 @@
 ``<turn|>\\n``) gets no second terminator, a template that writes its own BOS (LFM2) starts the prompt with one, and
 gpt-oss, whose turns end on ``eos_token``, tokenizes as TRL's own path does."""
 
+import json
+import logging
+
 import pytest
 from datasets import Dataset, IterableDataset
 from transformers import GenerationConfig
 from trl import DPOConfig, DPOTrainer
 
+from halo.data.pipeline import rejected_rows
 from halo.data.pipeline.preferences import render_preference_row
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.preference.dpo import DistributedDPOTrainer
 from tests.common.models import GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, LFM2_24B_A2B, QWEN3_5_9B
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
-from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
+from tests.common.tokenizers import load_cached_config, load_cached_generation_config, load_cached_tokenizer
 
 ROWS = [
     {
@@ -27,12 +31,43 @@ ROWS = [
         ("What is 2+2, written as a digit and not as a word?", "The answer is 4.", "It is 22, by concatenation."),
     )
 ]
+# Gemma 4 stops a tool call at ``<|tool_response>``, which only its generation config lists.
+TOOL_CALL_ROW = {
+    "prompt": [{"role": "user", "content": "What is 2+2?"}],
+    "chosen": [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"type": "function", "function": {"name": "add", "arguments": {"a": 2, "b": 2}}}],
+        }
+    ],
+    "rejected": [{"role": "assistant", "content": "5."}],
+    "tools": json.dumps(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "description": "Add two integers",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "integer", "description": "first"},
+                            "b": {"type": "integer", "description": "second"},
+                        },
+                        "required": ["a", "b"],
+                    },
+                },
+            }
+        ]
+    ),
+}
 COLUMNS = ["prompt_ids", "chosen_ids", "rejected_ids"]
 
 
-def _rendered_rows(tokenizer) -> Dataset:
+def _rendered_rows(tokenizer, rows=ROWS) -> Dataset:
     """The rows the DPO script hands the trainer."""
-    return Dataset.from_list([render_preference_row(dict(row), tokenizer) for row in ROWS])
+    return Dataset.from_list([render_preference_row(dict(row), tokenizer, tools_field="tools") for row in rows])
 
 
 def _policy_configs(model) -> tuple:
@@ -57,7 +92,6 @@ def _dpo_config(tmp_path, max_length=None) -> DPOConfig:
 def _bare_trainer(model, tokenizer) -> DistributedDPOTrainer:
     trainer = object.__new__(DistributedDPOTrainer)
     trainer._tokenizer = tokenizer
-    trainer._is_vlm = False
     # What the constructor captures off the policy before TRL prepares the splits.
     trainer._turn_end_configs = _policy_configs(model)
     return trainer
@@ -135,15 +169,22 @@ def test_an_iterable_split_tokenizes_as_a_map_style_one(fills_a_prompt, tmp_path
     _assert_completions_end_on_one_terminator(tokenizer, terminators, rows.select(range(len(expected))), streamed_rows)
 
 
-def test_the_constructor_reads_the_terminators_off_the_policy(tmp_path):
-    """Gemma 4's tokenizer names ``<eos>`` and its config ``<turn|>``, which TRL's constructor tokenizes ahead of."""
+@pytest.mark.parametrize("handed_as", ["module", "model_id"])
+def test_the_constructor_reads_the_terminators_off_the_policy(handed_as, tmp_path):
+    """Gemma 4's tokenizer names ``<eos>``, its config ``<turn|>`` and its generation config ``<|tool_response>``. TRL's
+    constructor tokenizes before it builds the policy, and before it loads one handed as a model id."""
     tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
-    terminators = resolve_eos_token_ids(tokenizer, *_policy_configs(GEMMA4_26B_A4B))
-    rows = _rendered_rows(tokenizer)
+    generation_config = load_cached_generation_config(GEMMA4_26B_A4B)
+    declared = resolve_eos_token_ids(tokenizer, load_cached_config(GEMMA4_26B_A4B))
+    terminators = resolve_eos_token_ids(tokenizer, load_cached_config(GEMMA4_26B_A4B), generation_config)
+    rows = _rendered_rows(tokenizer, [*ROWS, TOOL_CALL_ROW])
     policy, reference = (
-        tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides={"eos_token_id": sorted(terminators)})
-        for _ in range(2)
+        tiny_family_model(TINY_DENSE_FAMILIES["qwen3"], overrides={"eos_token_id": sorted(declared)}) for _ in range(2)
     )
+    policy.generation_config = generation_config
+    if handed_as == "model_id":
+        policy.save_pretrained(tmp_path / "policy")
+        policy = str(tmp_path / "policy")
 
     trainer = DistributedDPOTrainer(
         model=policy,
@@ -163,6 +204,27 @@ def _trl_prepare(tokenizer, rows, tmp_path, max_length=None) -> Dataset:
     return DPOTrainer._prepare_dataset(trl_stub, rows, tokenizer, _dpo_config(tmp_path, max_length), "train")
 
 
+def test_message_rows_take_trls_own_path(tmp_path):
+    tokenizer = load_cached_tokenizer(QWEN3_5_9B)
+    rows = Dataset.from_list([dict(row) for row in ROWS])
+
+    prepared = _prepare(QWEN3_5_9B, tokenizer, rows, tmp_path)
+
+    assert (
+        prepared.select_columns(COLUMNS).to_list()
+        == _trl_prepare(tokenizer, rows, tmp_path).select_columns(COLUMNS).to_list()
+    )
+
+
+def test_text_rows_without_a_prompt_are_refused(tmp_path):
+    """No prompt to split the completions off: the rendered sides alone do not say where the prompt ends."""
+    tokenizer = load_cached_tokenizer(QWEN3_5_9B)
+    rows = _rendered_rows(tokenizer).remove_columns("prompt")
+
+    with pytest.raises(ValueError, match="without a 'prompt' column"):
+        _prepare(QWEN3_5_9B, tokenizer, rows, tmp_path)
+
+
 def test_gpt_oss_tokenizes_as_trls_own_path(tmp_path):
     tokenizer = load_cached_tokenizer(GPT_OSS_20B_OPENAI)
     rows = _rendered_rows(tokenizer)
@@ -175,15 +237,17 @@ def test_gpt_oss_tokenizes_as_trls_own_path(tmp_path):
     )
 
 
-def test_a_prompt_that_fills_max_length_drops_its_row_as_trl_does(tmp_path):
+def test_a_prompt_that_fills_max_length_drops_its_row_as_trl_does(tmp_path, caplog):
     """Under ``keep_start`` the collator would cut every completion token of such a row."""
     tokenizer = load_cached_tokenizer(GPT_OSS_20B_OPENAI)
     rows = _rendered_rows(tokenizer)
     max_length = len(_prepare(GPT_OSS_20B_OPENAI, tokenizer, rows, tmp_path)[1]["prompt_ids"])
 
-    prepared = _prepare(GPT_OSS_20B_OPENAI, tokenizer, rows, tmp_path, max_length)
+    with caplog.at_level(logging.INFO, logger=rejected_rows.__name__):
+        prepared = _prepare(GPT_OSS_20B_OPENAI, tokenizer, rows, tmp_path, max_length)
 
     assert prepared["prompt"] == [rows[0]["prompt"]]
+    assert "Filtered out 1/2 examples" in caplog.text
     assert (
         prepared.select_columns(COLUMNS).to_list()
         == _trl_prepare(tokenizer, rows, tmp_path, max_length).select_columns(COLUMNS).to_list()

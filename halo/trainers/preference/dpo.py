@@ -24,10 +24,12 @@ from trl.data_utils import is_conversational
 from halo.data.completion_spans import completion_labels
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.preferences import tokenize_preference_row
+from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, sequence_logprobs
+from halo.model_loading.model_preparation import find_generation_config, resolve_build_config
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.trainers.construction.ctor_slots import get_ctor_arg
+from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import (
     PipelineLossAdapter,
@@ -65,10 +67,6 @@ def _ipo_pair_loss(
     return (ipo_delta - 1 / (2 * beta)) ** 2
 
 
-def _prompt_leaves_room(row: dict, max_length: int) -> bool:
-    return len(row["prompt_ids"]) < max_length
-
-
 # ``(beta, chosen_scores, rejected_scores, labels) -> per-pair loss``, shared by the PP gate and the
 # last-stage loss so the two cannot drift apart; score-only types drop the labels.
 _PP_PAIR_LOSSES: dict[str, Callable[[float, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]] = {
@@ -76,6 +74,23 @@ _PP_PAIR_LOSSES: dict[str, Callable[[float, torch.Tensor, torch.Tensor, torch.Te
     "hinge": lambda beta, chosen, rejected, labels: torch.relu(1 - beta * (chosen - rejected)),
     "ipo": _ipo_pair_loss,
 }
+
+
+def _prompt_leaves_room(row: dict, max_length: int) -> bool:
+    return len(row["prompt_ids"]) < max_length
+
+
+def _resolve_turn_end_configs(model, args) -> tuple:
+    """The policy's model and generation configs; for a model id, read from the checkpoint TRL's constructor loads."""
+    if not isinstance(model, str):
+        return getattr(model, "config", None), getattr(model, "generation_config", None)
+    init_kwargs = getattr(args, "model_init_kwargs", None) or {}
+    revision = init_kwargs.get("revision")
+    trust_remote_code = init_kwargs.get("trust_remote_code", getattr(args, "trust_remote_code", False))
+    return (
+        resolve_build_config(model, revision=revision, trust_remote_code=trust_remote_code),
+        find_generation_config(model, revision=revision),
+    )
 
 
 class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer):
@@ -94,8 +109,10 @@ class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
     def __init__(self, *args, **kwargs):
         # TRL tokenizes inside its constructor, before ``self.model`` exists, and the model config is where Gemma 4
         # lists the ``<turn|>`` that closes its turns.
-        model = get_ctor_arg(args, kwargs, "model", self.CTOR_POSITIONS)
-        self._turn_end_configs = (getattr(model, "config", None), getattr(model, "generation_config", None))
+        self._turn_end_configs = _resolve_turn_end_configs(
+            get_ctor_arg(args, kwargs, "model", self.CTOR_POSITIONS),
+            get_ctor_config(args, kwargs, self.CTOR_POSITIONS),
+        )
         super().__init__(*args, **kwargs)
 
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
@@ -142,13 +159,20 @@ class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
         ).rename_columns(_TRL_TOKEN_COLUMNS)
         if not drops_full_prompts:
             return dataset
-        return coordinated_filter(
+        before = len(dataset)
+        dataset = coordinated_filter(
             dataset,
             _prompt_leaves_room,
             desc=f"Dropping fully truncated {dataset_name} rows",
             num_proc=num_proc,
             fn_kwargs={"max_length": args.max_length},
         )
+        report_rejected_rows(
+            before,
+            len(dataset),
+            f"the {dataset_name} split's keep_start cut (a prompt filling max_length={args.max_length})",
+        )
+        return dataset
 
     def _reject_unsupported_pp_options(self, kwargs: dict) -> None:
         """Ctor parameters are read from ``kwargs`` only, since a positional argument would rebind TRL's ``model``
