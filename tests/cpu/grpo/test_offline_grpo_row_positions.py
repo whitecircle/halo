@@ -18,7 +18,7 @@ from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, rows_forward
 from halo.trainers.grpo.offline import trainer as offline_module
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import (
-    MISTRAL4_STEPPED_ROPE,
+    ROW_POSITION_FAMILIES,
     make_offline_tokenizer,
     mixed_length_groups,
     offline_grpo_config,
@@ -26,13 +26,6 @@ from tests.common.offline_grpo import (
 )
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
-_STEPPED = {"rope_parameters": MISTRAL4_STEPPED_ROPE}
-# The published Mistral Small 4 checkpoints are the composite ``mistral3``.
-_ROWS = {
-    "deepseek_v4": (TINY_MOE_FAMILIES["deepseek_v4"], {}, (24, 6), "eager"),
-    "mistral4": (TINY_MOE_FAMILIES["mistral4"], _STEPPED, (40, 6), "sdpa"),
-    "mistral3": (TINY_MOE_VLM_FAMILIES["mistral3"], _STEPPED, (40, 6), "sdpa"),
-}
 _COMPLETIONS = (8, 4)
 
 
@@ -62,9 +55,9 @@ def _alone(model, document, completion: int) -> torch.Tensor:
     return torch.log_softmax(logits, -1).gather(-1, ids[0, 1:, None])[-completion:, 0]
 
 
-@pytest.mark.parametrize("name", list(_ROWS))
+@pytest.mark.parametrize("name", list(ROW_POSITION_FAMILIES))
 def test_a_left_padded_row_scores_as_it_does_alone(name):
-    family, overrides, prompts, attn = _ROWS[name]
+    family, overrides, prompts, attn = ROW_POSITION_FAMILIES[name]
     model = _model(family, overrides, attn)
     documents = _documents(model, prompts)
     features = [
@@ -96,11 +89,11 @@ def test_a_relative_attention_keeps_the_padded_path_at_batch_two():
 
 
 @pytest.mark.parametrize("kl_beta", [0.0, 0.1], ids=["no_reference", "reference_sweep"])
-@pytest.mark.parametrize("name", list(_ROWS))
+@pytest.mark.parametrize("name", list(ROW_POSITION_FAMILIES))
 def test_a_full_run_forwards_every_row_alone_with_no_flag_set(tmp_path, name, kl_beta):
     """The trainer as a user runs it, ``use_chunked_grpo_logprobs`` unset at batch 2, its run-start reference sweep and
     its training steps both: no forward of the backbone may hold a pad or a second row."""
-    family, overrides, _prompts, attn = _ROWS[name]
+    family, overrides, _prompts, attn = ROW_POSITION_FAMILIES[name]
     tokenizer = make_offline_tokenizer()
     torch.manual_seed(0)
     model = tiny_family_model(family, tokenizer, overrides=overrides).float()
