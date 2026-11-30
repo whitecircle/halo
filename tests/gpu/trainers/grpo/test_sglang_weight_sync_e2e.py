@@ -12,6 +12,7 @@ import urllib.request
 import torch
 from transformers import AutoModelForCausalLM
 
+from halo.environments.registry import resolve_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.engine_wire import capture_generation_tokens
 from halo.environments.rollouts.ray_actors import EnvironmentActor
@@ -51,7 +52,7 @@ def _greedy_probe() -> list[tuple[int, float]]:
 def test_capture_via_production_path():
     cls = EnvironmentActor.__ray_metadata__.modified_class
     actor = cls.__new__(cls)
-    actor.__init__(actor_id=0, env_type="native_math", env_config={"max_turns": 3})
+    actor.__init__(actor_id=0, env_type=resolve_environment("native_math"), env_config={"max_turns": 3})
     config = RolloutConfig(
         backend="sglang", capture_token_ids=True, max_tokens=16, temperature=0.0, model_name=QWEN3_0_6B
     )

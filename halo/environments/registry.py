@@ -1,9 +1,13 @@
 """Registry mapping ``env_type`` strings to environment factories. Built-ins register at import
-time; custom types via register_environment(). build_environment() instantiates by name."""
+time; custom types via register_environment(). build_environment() instantiates by name or from a resolved
+:class:`RegisteredEnvironment`."""
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
+
+from ray import cloudpickle
 
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.protocols.mcp import build_mcp_environment
@@ -25,6 +29,38 @@ logger = logging.getLogger(__name__)
 _environment_registry: dict[str, Callable[[dict[str, Any]], EnvironmentBase]] = {}
 
 
+def _unpickle_registered_environment(name: str, factory_bytes: bytes) -> "RegisteredEnvironment":
+    try:
+        factory = cloudpickle.loads(factory_bytes)
+    except ModuleNotFoundError as e:
+        if e.name is None:
+            raise
+        raise ModuleNotFoundError(
+            f"Environment type '{name}': its factory needs module '{e.name}', which this process cannot import. A "
+            f"Ray actor unpickles the factory registered in the training process, so '{e.name}' must be importable on "
+            f"every node: install it there or put its directory on PYTHONPATH.",
+            name=e.name,
+        ) from e
+    return RegisteredEnvironment(name, factory)
+
+
+@dataclass(frozen=True)
+class RegisteredEnvironment:
+    """A registry name with the factory it resolved to where it was registered. A Ray actor is a fresh process whose
+    registry holds only the built-ins, so it builds from the factory it is handed, not from the name."""
+
+    name: str
+    factory: Callable[[dict[str, Any]], EnvironmentBase]
+
+    def __reduce__(self):
+        # cloudpickle stores whatever the factory reaches in a module as an import of that module; unpickled in our own
+        # call, a module the receiving process lacks is reported by name.
+        return _unpickle_registered_environment, (self.name, cloudpickle.dumps(self.factory))
+
+
+EnvironmentSpec = str | RegisteredEnvironment | tuple[type, dict[str, Any]]
+
+
 def register_environment(
     name: str,
     factory: Callable[[dict[str, Any]], EnvironmentBase],
@@ -37,13 +73,9 @@ def register_environment(
     logger.debug(f"Registered environment type: {name}")
 
 
-def build_environment(env_type: str | tuple[type, dict[str, Any]], env_config: dict[str, Any]) -> EnvironmentBase:
-    """``kwargs`` of an explicit ``(cls, kwargs)`` pair override ``env_config``."""
-    if isinstance(env_type, tuple):
-        cls, kwargs = env_type
-        return cls(**{**env_config, **kwargs})
-    if not isinstance(env_type, str):
-        raise TypeError(f"env_type must be str or (cls, kwargs) tuple, got {type(env_type)}")
+def resolve_environment(env_type: str) -> RegisteredEnvironment:
+    """The lowercased ``env_type`` paired with the factory registered under it in this process; raises ``ValueError``
+    on an unknown name."""
     name = env_type.lower()
     if name not in _environment_registry:
         available = sorted(_environment_registry.keys())
@@ -53,7 +85,19 @@ def build_environment(env_type: str | tuple[type, dict[str, Any]], env_config: d
             f"Use register_environment() to add custom types, "
             f"or pass environment_cls directly to the trainer."
         )
-    return _environment_registry[name](env_config)
+    return RegisteredEnvironment(name, _environment_registry[name])
+
+
+def build_environment(env_type: EnvironmentSpec, env_config: dict[str, Any]) -> EnvironmentBase:
+    """``kwargs`` of an explicit ``(cls, kwargs)`` pair override ``env_config``."""
+    if isinstance(env_type, tuple):
+        cls, kwargs = env_type
+        return cls(**{**env_config, **kwargs})
+    if isinstance(env_type, RegisteredEnvironment):
+        return env_type.factory(env_config)
+    if not isinstance(env_type, str):
+        raise TypeError(f"env_type must be str, RegisteredEnvironment or (cls, kwargs) tuple, got {type(env_type)}")
+    return resolve_environment(env_type).factory(env_config)
 
 
 def get_registered_environments() -> list[str]:

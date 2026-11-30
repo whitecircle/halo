@@ -283,7 +283,7 @@ def test_requests_name_the_newest_version_for_a_whole_episode(sync_of, servers, 
     (sync, trainer), (_, [fake, _]) = sync_of, servers
     manager = RolloutManager(
         num_workers=1,
-        env_type="unused",
+        env_type="native_math",
         env_config={},
         server_urls=[fake.url],
         rollout_config=RolloutConfig(backend="sglang", model_name=_BASE_MODEL),
@@ -329,7 +329,7 @@ class _FakeActor:
 def _manager_over(sync, fakes, actor=None) -> RolloutManager:
     manager = RolloutManager(
         num_workers=1,
-        env_type="unused",
+        env_type="native_math",
         env_config={},
         server_urls=[fake.url for fake in fakes],
         rollout_config=RolloutConfig(backend="sglang", model_name=_BASE_MODEL),
@@ -1027,7 +1027,7 @@ def test_a_manager_without_adapters_keeps_its_config(servers):
     config = RolloutConfig(backend="sglang", model_name=_BASE_MODEL)
     manager = RolloutManager(
         num_workers=1,
-        env_type="unused",
+        env_type="native_math",
         env_config={},
         server_urls=["http://x"],
         rollout_config=config,
