@@ -34,8 +34,8 @@ counts. Partial credit would pay a brute force that times out on the large tests
 
 `resubmission_penalty` is flat, whether a resubmission fixes or re-rolls, and never stated to the model. A
 resubmission identical to a program the episode already graded is not regraded: it counts and pays like any
-other, and its reply repeats the earlier verdict; under notes it also ends the episode and pays the overflow as
-running out does ([submit_solution](tools.md#submit_solution)).
+other, and its reply repeats the earlier verdict; under notes its turn is the episode's last, and unless a later
+submission in that turn solves, it pays the overflow as running out does ([submit_solution](tools.md#submit_solution)).
 `episode/resubmission_improved` is the share of resubmissions whose pass fraction beat every earlier one.
 
 ### What scorers read

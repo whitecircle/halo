@@ -505,7 +505,7 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
         """Grade against the episode's tests. The protocol keeps the ``max_submissions`` count and increments it
         before this runs, so the first admitted call is submission one. A program identical to one already graded
         (:func:`normalized_program`) takes that grade again, unregraded, behind :data:`IDENTICAL_RESUBMISSION_NOTE`:
-        the same verdict, spent and priced like any submission; under notes the episode ends there
+        the same verdict, spent and priced like any submission; under notes the episode ends with its turn
         (:meth:`_step_single`)."""
         language = self._call_language(language, SUBMIT_TOOL)
         trajectory = self.active_trajectory()
@@ -572,9 +572,10 @@ class CodeContestsEnvironment(NativeToolUseEnvironment):
 
     def _step_single(self, trajectory: Trajectory, action: str, context: dict[str, Any] | None = None) -> StepOutcome:
         """Also ends the episode once the submission budget is spent or a submission passed every hidden test, after
-        which a resubmission could only lose the solve. Under notes, where a turn of text never ends the episode, an
-        identical resubmission that solves nothing ends it uncompleted and pays the overflow (:meth:`_tool_use_shaping`):
-        priced below running out, it would be the cheapest end of a failing episode."""
+        which a resubmission could only lose the solve. Under notes, where a turn of text never ends the episode, a turn
+        holding an identical resubmission ends it, uncompleted and paying the overflow (:meth:`_tool_use_shaping`)
+        unless a later submission in that turn solved: priced below running out, a repeat would be the cheapest end of
+        a failing episode."""
         repeats_before = trajectory.info.get(IDENTICAL_RESUBMISSIONS_KEY, 0)
         outcome = super()._step_single(trajectory, action, context)
         info = outcome.trajectory.info

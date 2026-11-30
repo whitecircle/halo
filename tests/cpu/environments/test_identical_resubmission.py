@@ -1,8 +1,9 @@
 """A resubmission identical to a program this episode already graded, comments aside, takes that grade again
 unregraded behind a note naming the earlier submission: the call is spent, priced as a resubmission and trains like
 any submission; a changed program grades; a grade the backend lost records no program; a repeat beside the accept in
-one turn takes the free post-accept reply; the offline re-grader gives the repeat its slot. Under notes a repeat
-that solves nothing also ends the episode, uncompleted and untruncated, and pays the overflow."""
+one turn takes the free post-accept reply; the offline re-grader gives the repeat its slot. Under notes a turn
+holding a repeat is the episode's last: its other calls still run, and unless one solves the episode ends uncompleted
+and untruncated and pays the overflow."""
 
 import json
 import pickle
@@ -343,6 +344,27 @@ def test_under_notes_a_repeat_beside_a_solve_in_one_turn_never_pays_the_overflow
     assert ENDED_ON_REPEAT_KEY not in traj.info and env._tool_use_shaping(traj) == 0.0
 
 
+def test_under_notes_the_calls_after_a_repeat_in_its_turn_still_run_before_the_episode_ends():
+    """What the repeat's reply and the submit tool state: the episode ends once the turn's remaining calls have run."""
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0))
+    env = _notes_env(sandbox, max_submissions=4)
+    ids, _ = env.reset(["solve it"], [FAILING])
+    _submit_turn(env, ids, WRONG)
+    calls = [
+        {**_call("submit_solution", code=WRONG_COMMENTED), "id": "repeat"},
+        {**_call("python_repl", code=RIGHT, stdin="1"), "id": "run"},
+        {**_call("notes", text="## tests\nrepeat sent"), "id": "note"},
+    ]
+    traj = env.step(ids, [""], [{"tool_calls": calls}])[0].trajectory
+    assert traj.done and traj.info[ENDED_ON_REPEAT_KEY]
+    replies = {m.tool_call_id: m.content for m in traj.messages if m.role == "tool"}
+    assert replies["repeat"].startswith(
+        f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=1)} The task ends once this turn's remaining calls have run.\n"
+    )
+    assert len(sandbox.runs) == 2 and sandbox.runs[-1] == RIGHT, "the scratchpad call after the repeat ran"
+    assert replies["note"] == "Notes saved; sections: tests."
+
+
 def test_under_notes_a_repeat_is_booked_as_a_failed_submission_before_the_episode_ends():
     """What the judge's facts read: the repeat's verdict as a failed submission and its program as the one submitted.
     Driven below the step's finalization, which strips these private stamps once the episode ends."""
@@ -366,7 +388,10 @@ def test_without_notes_a_repeat_goes_on_and_the_submit_tool_states_no_end():
     _submit_turn(plain, ids, WRONG)
     step = _submit_turn(plain, ids, WRONG_COMMENTED)
     assert not step.done and REPEAT_ENDS_TASK_NOTE not in step.trajectory.messages[-1].content
-    stated = "Resending a program already graded, comments aside, repeats its verdict and ends the task."
+    stated = (
+        "Resending a program already graded, comments aside, repeats its verdict and ends the task once that turn's "
+        "remaining calls have run."
+    )
     descriptions = [
         next(
             t["function"]["description"] for t in env.get_tools_schema() if t["function"]["name"] == "submit_solution"

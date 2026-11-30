@@ -33,11 +33,13 @@ is no fenced-code-block fallback.
   submission in the same turn is not graded.
 - A program identical to one this episode already graded is not regraded: its reply repeats that grade under
   `Identical to submission k, already graded: …` (`episode/identical_resubmissions`). It spends one of
-  `max_submissions`, pays the resubmission price, and its turn trains. Under [notes](#notes), where a turn of text
-  never ends the episode, a repeat that solves nothing also ends it, uncompleted and not truncated, and pays the
-  overflow as running out does (`episode/ended_on_identical_resubmission`); otherwise it would be the cheapest end of
-  a failing episode. There the reply adds `The task ends here.` and the submit tool's description states the rule.
-  Comments and trailing whitespace are no change. The offline re-grader gives a repeat its slot.
+  `max_submissions`, pays the resubmission price, and its turn trains. Comments and trailing whitespace are no
+  change. The offline re-grader gives a repeat its slot.
+- Under [notes](#notes), where a turn of text never ends the episode, a turn holding a repeat is the episode's last.
+  The turn's other calls still run, and a later submission in it is graded; unless one solves, the episode ends
+  uncompleted and not truncated, and pays the overflow as running out does (`episode/ended_on_identical_resubmission`),
+  since otherwise a repeat would be the cheapest end of a failing episode. There the reply adds
+  `The task ends once this turn's remaining calls have run.` and the submit tool's description states the rule.
 
 ## Refused calls
 

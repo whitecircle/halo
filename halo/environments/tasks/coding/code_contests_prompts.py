@@ -42,8 +42,8 @@ IDENTICAL_RESUBMISSION_NOTE = (
     "Identical to submission {ordinal}, already graded: its verdict is repeated, not regraded, and this counts as a "
     "submission."
 )
-# Follows that note under notes, where a turn of text never ends the task: the repeat ends it instead.
-REPEAT_ENDS_TASK_NOTE = "The task ends here."
+# Follows that note under notes, where a turn of text never ends the task: the repeat's turn is its last instead.
+REPEAT_ENDS_TASK_NOTE = "The task ends once this turn's remaining calls have run."
 SYSTEM_PROMPT = (
     "You are an expert competitive programmer. Write a correct and efficient {language} solution "
     "to the problem below, at the standard expected to pass a rated contest.\n\n"
@@ -465,7 +465,7 @@ def build_contest_tools(
 ) -> tuple[NativeTool, NativeTool]:
     """The scratchpad runs through the sandbox that grades ``submit_solution`` (a subprocess, not the in-process REPL,
     which blocks imports), on the stdin the call passes, never on the graded tests. ``repeat_ends_task``: the submit
-    tool states that resending a graded program ends the task."""
+    tool states that resending a graded program ends the task with that turn."""
     phrase = _language_phrase(specs)
     # Empty where the backend states none.
     toolchain = [f"{spec.name} {stated}" for spec in specs if (stated := sandbox.toolchain(spec.name))]
@@ -502,7 +502,8 @@ def build_contest_tools(
             f"write to stdout.{toolchain_clause} Returns how many tests passed. A submission that "
             "passes every test ends the task; otherwise the last graded submission is the one that counts."
             + (
-                " Resending a program already graded, comments aside, repeats its verdict and ends the task."
+                " Resending a program already graded, comments aside, repeats its verdict and ends the task once "
+                "that turn's remaining calls have run."
                 if repeat_ends_task
                 else ""
             )
