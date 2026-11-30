@@ -7,18 +7,28 @@ import signal
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 
 from whitehalo.docker_api import DockerEngineClient
-from whitehalo.errors import DockerApiError, DockerNotInstalledError, ErrorCode, ExitCode, WhitehaloError
+from whitehalo.errors import (
+    DockerApiError,
+    DockerNotInstalledError,
+    ErrorCode,
+    ExitCode,
+    InvalidRequestError,
+    WhitehaloError,
+)
 from whitehalo.types import (
     CommandPlan,
     ContainerId,
     ContainerStatus,
+    EnvEntry,
     ExecutionMode,
     JobSnapshot,
     RunResult,
 )
+
+# Name families the docker and podman clients read from their own environment.
+_CLIENT_ENV_PREFIXES = ("DOCKER_", "CONTAINER_", "CONTAINERS_", "XDG_", "LD_", "DYLD_")
 
 
 def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
@@ -168,84 +178,84 @@ def _run_foreground(
     cwd: str | None,
     env: dict[str, str] | None,
     stream_to_stderr: bool,
+    pass_fds: tuple[int, ...],
 ) -> int:
     if not stream_to_stderr:
-        return subprocess.run(argv, cwd=cwd, env=env, check=False).returncode
+        return subprocess.run(argv, cwd=cwd, env=env, pass_fds=pass_fds, check=False).returncode
     if _stderr_has_fd():
-        return subprocess.run(argv, cwd=cwd, env=env, stdout=sys.stderr, check=False).returncode
-    completed = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, check=False)
+        return subprocess.run(argv, cwd=cwd, env=env, stdout=sys.stderr, pass_fds=pass_fds, check=False).returncode
+    completed = subprocess.run(
+        argv, cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, pass_fds=pass_fds, check=False
+    )
     if completed.stdout:
         sys.stderr.write(completed.stdout)
     return completed.returncode
 
 
-_CLI_CONTROL_ENV_VARS = frozenset(
-    {
-        "DOCKER_HOST",
-        "DOCKER_CONTEXT",
-        "DOCKER_TLS_VERIFY",
-        "DOCKER_CERT_PATH",
-        "CONTAINER_HOST",
-        "PATH",
-    }
-)
+def _options_end(plan: CommandPlan) -> int:
+    """Return where a container plan's options end: at the ``-w <working_dir> <image>`` the planner puts last."""
+    image = plan.image.full_name if plan.image is not None else None
+    for idx in range(len(plan.argv) - 2):
+        if plan.argv[idx : idx + 3] == ("-w", plan.working_dir.as_posix(), image):
+            return idx
+    raise InvalidRequestError(
+        "Container plan argv has no `-w <working_dir> <image>` sequence, so its options cannot be told apart "
+        "from the container's own command.",
+        hint="Build container plans with plan_launch, plan_run or plan_shell.",
+    )
+
+
+def _open_env_file(entries: list[EnvEntry]) -> int:
+    """Return a descriptor, at offset 0, of an unnamed ``0600`` file holding ``NAME=VALUE`` lines."""
+    with tempfile.TemporaryFile() as handle:
+        handle.write("".join(f"{entry.name}={entry.value}\n" for entry in entries).encode("utf-8"))
+        handle.flush()
+        handle.seek(0)
+        return os.dup(handle.fileno())
 
 
 def _prepare_container_exec(
     plan: CommandPlan,
     docker_client: DockerEngineClient | None,
-) -> tuple[list[str], dict[str, str] | None, Path | None]:
-    """Pass user ``--env`` secrets via a temporary ``0600`` ``--env-file`` so they neither appear in argv nor clobber CLI control env."""
-    cli_env = docker_client.cli_env() if docker_client is not None else None
+) -> tuple[list[str], dict[str, str], int | None]:
+    """Return the argv, CLI environment and env-file descriptor that carry user ``--env`` values outside argv.
+
+    Single-line values go in an unnamed file the CLI opens as ``/dev/fd/N``, so no signal can leave it on disk.
+    Docker's env-file format ends a value at a newline, so a multi-line value goes in the CLI's own environment for
+    its ``-e NAME``, and raises :class:`InvalidRequestError` where that would change how the CLI itself runs.
+    """
+    cli_env = docker_client.cli_env() if docker_client is not None else dict(os.environ)
     if not plan.redacted_env_names:
         return list(plan.argv), cli_env, None
 
-    secret_names = frozenset(plan.redacted_env_names)
-    secret_entries = [entry for entry in plan.env if entry.name in secret_names]
-    file_entries = [entry for entry in secret_entries if "\n" not in entry.value and "\r" not in entry.value]
-    multiline_entries = {entry.name: entry.value for entry in secret_entries if entry not in file_entries}
+    names = frozenset(plan.redacted_env_names)
+    values = {entry.name: entry.value for entry in plan.env if entry.name in names}
+    multiline = {name for name, value in values.items() if "\n" in value or "\r" in value}
+    for name in sorted(multiline):
+        if name.startswith(_CLIENT_ENV_PREFIXES) or cli_env.get(name, values[name]) != values[name]:
+            raise InvalidRequestError(
+                f"--env {name} has a multi-line value, which reaches the container only through the `{plan.argv[0]}` "
+                f"CLI's own environment, where setting {name} could change how that CLI runs.",
+                hint="Write the value to a file, mount it with --mount HOST:CONTAINER:ro and read it from there.",
+            )
+        cli_env[name] = values[name]
 
-    tmp_env_path: Path | None = None
-    file_names = frozenset(entry.name for entry in file_entries)
-    if file_entries:
-        fd, tmp_name = tempfile.mkstemp(prefix="whitehalo-env-", suffix=".env")
-        tmp_env_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                for entry in file_entries:
-                    handle.write(f"{entry.name}={entry.value}\n")
-        except BaseException:
-            tmp_env_path.unlink(missing_ok=True)
-            raise
-
+    options_end = _options_end(plan)
+    file_names = names - multiline
     exec_argv: list[str] = []
-    inserted_env_file = False
     idx = 0
-    raw_argv = plan.argv
-    while idx < len(raw_argv):
-        if raw_argv[idx] == "-e" and idx + 1 < len(raw_argv):
-            var_name = raw_argv[idx + 1]
-            if var_name in file_names:
-                if tmp_env_path is not None and not inserted_env_file:
-                    exec_argv.extend(["--env-file", str(tmp_env_path)])
-                    inserted_env_file = True
-                idx += 2
-                continue
-            if var_name in multiline_entries:
-                val = multiline_entries[var_name]
-                if var_name in _CLI_CONTROL_ENV_VARS:
-                    exec_argv.extend(["-e", f"{var_name}={val}"])
-                else:
-                    if cli_env is None:
-                        cli_env = dict(os.environ)
-                    cli_env[var_name] = val
-                    exec_argv.extend(["-e", var_name])
-                idx += 2
-                continue
-        exec_argv.append(raw_argv[idx])
+    while idx < options_end:
+        if plan.argv[idx] == "-e" and plan.argv[idx + 1] in file_names:
+            idx += 2
+            continue
+        exec_argv.append(plan.argv[idx])
         idx += 1
-
-    return exec_argv, cli_env, tmp_env_path
+    env_fd = None
+    if file_names:
+        env_fd = _open_env_file([entry for entry in plan.env if entry.name in file_names])
+        exec_argv.extend(["--env-file", f"/dev/fd/{env_fd}"])
+    exec_argv.extend(plan.argv[options_end:])
+    return exec_argv, cli_env, env_fd
 
 
 def execute_plan(
@@ -263,7 +273,8 @@ def execute_plan(
         return RunResult(mode=plan.mode, returncode=0, plan=safe_plan, dry_run=True)
 
     if plan.mode in (ExecutionMode.DOCKER, ExecutionMode.PODMAN):
-        exec_argv, cli_env, tmp_env_path = _prepare_container_exec(plan, docker_client)
+        exec_argv, cli_env, env_fd = _prepare_container_exec(plan, docker_client)
+        pass_fds = () if env_fd is None else (env_fd,)
         try:
             if detach:
                 try:
@@ -272,6 +283,7 @@ def execute_plan(
                         capture_output=True,
                         text=True,
                         env=cli_env,
+                        pass_fds=pass_fds,
                         check=False,
                     )
                 except FileNotFoundError as exc:
@@ -292,15 +304,17 @@ def execute_plan(
                 )
 
             try:
-                rc = _run_foreground(exec_argv, cwd=None, env=cli_env, stream_to_stderr=stream_to_stderr)
+                rc = _run_foreground(
+                    exec_argv, cwd=None, env=cli_env, stream_to_stderr=stream_to_stderr, pass_fds=pass_fds
+                )
             except FileNotFoundError as exc:
                 raise DockerNotInstalledError(f"Container CLI `{plan.argv[0]}` not found on PATH.") from exc
             except OSError as exc:
                 raise DockerApiError(f"Failed to start `{plan.argv[0]}`: {exc}") from exc
             return RunResult(mode=plan.mode, returncode=rc, plan=safe_plan, dry_run=False)
         finally:
-            if tmp_env_path is not None:
-                tmp_env_path.unlink(missing_ok=True)
+            if env_fd is not None:
+                os.close(env_fd)
 
     env = _merged_local_env(plan)
     if detach:
@@ -325,6 +339,7 @@ def execute_plan(
             cwd=str(plan.working_dir),
             env=env,
             stream_to_stderr=stream_to_stderr,
+            pass_fds=(),
         )
     except OSError as exc:
         raise WhitehaloError(

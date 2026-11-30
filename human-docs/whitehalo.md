@@ -69,6 +69,22 @@ When run outside a Halo git checkout, `whitehalo launch` mounts
 `--output_dir` path) so saved checkpoints survive `--rm`. Inside a cloned Halo
 repo—or with `--repo /path/to/halo`—it mounts that checkout at `/workspace`.
 
+## Environment values and the container host
+
+`--env NAME=VALUE` keeps the value out of the plan, the printed command and the
+process list. whitehalo passes single-line values to the CLI in a file that has
+no name on disk, as `--env-file /dev/fd/N`. A run killed by any signal leaves
+nothing in `TMPDIR`.
+
+An env file ends a value at a newline, so a multi-line value reaches the
+container as `-e NAME`, read from the docker or podman process's own
+environment. Your user and root can read it in `/proc/<pid>/environ` while that
+process runs. whitehalo refuses a multi-line value under a name the CLI reads
+itself: one that starts with `DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`,
+`LD_` or `DYLD_`, or one the CLI's environment already holds with another value.
+Every value is stored in the container's configuration, where `docker inspect`
+shows it to anyone who can reach the daemon.
+
 ## Python SDK
 
 Every request, option, and report is a strictly typed frozen `msgspec.Struct`

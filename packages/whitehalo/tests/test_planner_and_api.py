@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import msgspec
@@ -11,14 +13,10 @@ import pytest
 from whitehalo import api as api_mod
 from whitehalo._catalog import ReleaseCatalog
 from whitehalo.api import HaloClient, custom_method, example, override
-from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint
+from whitehalo.docker_api import DockerEngineClient, InspectedImage, TcpHttpEndpoint, UnixSocketEndpoint
 from whitehalo.errors import ErrorCode, ExitCode, GpuUnavailableError, InsufficientDiskError, InvalidRequestError
-from whitehalo.executor import (
-    JobHandle,
-    _prepare_container_exec,  # pyright: ignore[reportPrivateUsage]
-    execute_plan,
-)
-from whitehalo.planner import plan_launch, plan_run
+from whitehalo.executor import JobHandle, execute_plan
+from whitehalo.planner import plan_launch, plan_run, plan_shell
 from whitehalo.probe import GpuProbeResult
 from whitehalo.types import (
     BindMount,
@@ -57,6 +55,7 @@ from whitehalo.types import (
     RunResult,
     ScratchVolume,
     SetupRequest,
+    ShellRequest,
     ToolName,
     TrainingMethod,
 )
@@ -777,31 +776,97 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
             assert mixed_gpu_chk.status is CheckStatus.WARN
             assert mixed_gpu_chk.hint is None
 
-    # Container --env DOCKER_HOST=... uses temp --env-file and never overwrites docker_client.cli_env()
-    ctrl_plan = plan_run(
-        RunRequest(
-            tool=ToolName(value="prepare-dataset"),
-            container=ContainerOptions(
-                gpus=CpuOnly(),
-                repo=ImageWorkspace(),
-                env_file=NoEnvFile(),
-                env=(EnvEntry(name="DOCKER_HOST", value="tcp://container-sidecar:2375"),),
+
+# Resolves a container's env as the docker CLI does: env files first, then -e, where `-e NAME` reads the CLI's env.
+_FAKE_DOCKER = """
+import json, os, sys
+argv = sys.argv[1:]
+image_at = argv.index("-w") + 2
+options = argv[:image_at]
+env = {}
+for flag, value in zip(options, options[1:]):
+    if flag == "--env-file":
+        with open(value, encoding="utf-8") as handle:
+            env.update(line.split("=", 1) for line in handle.read().splitlines())
+for flag, value in zip(options, options[1:]):
+    if flag == "-e":
+        name, has_value, given = value.partition("=")
+        if has_value:
+            env[name] = given
+        elif name in os.environ:
+            env[name] = os.environ[name]
+        else:
+            env.pop(name, None)
+record = {"argv": argv, "command": argv[image_at + 1 :], "container_env": env,
+          "cli_docker_host": os.environ.get("DOCKER_HOST"), "tmpdir": os.listdir(os.environ["TMPDIR"])}
+with open(os.environ["FAKE_DOCKER_RECORD"], "w", encoding="utf-8") as handle:
+    json.dump(record, handle)
+print("0123456789abcdef")
+"""
+
+
+class _DockerCall(msgspec.Struct, frozen=True):
+    argv: list[str]
+    command: list[str]
+    container_env: dict[str, str]
+    cli_docker_host: str | None
+    tmpdir: list[str]
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_env_values_reach_the_container_without_argv_cli_env_or_a_file_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detach: bool
+) -> None:
+    fake_docker = tmp_path / "docker.py"
+    fake_docker.write_text(_FAKE_DOCKER, encoding="utf-8")
+    env_tmp = tmp_path / "tmp"
+    env_tmp.mkdir()
+    record = tmp_path / "call.json"
+    monkeypatch.setenv("TMPDIR", str(env_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setenv("FAKE_DOCKER_RECORD", str(record))
+    monkeypatch.delenv("DOCKER_CONFIG", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    daemon = DockerEngineClient(UnixSocketEndpoint(socket_path=tmp_path / "absent.sock"))
+
+    def shell_plan(*env: EnvEntry) -> CommandPlan:
+        plan = plan_shell(
+            ShellRequest(
+                command=("grep", "-e", "PATTERN", "/etc/hostname"),
+                container=ContainerOptions(
+                    gpus=CpuOnly(), repo=ImageWorkspace(), env_file=NoEnvFile(), scratch=NoScratch(), env=env
+                ),
             ),
-        ),
-        mode=ExecutionMode.DOCKER,
-        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
-        scratch=None,
-        cwd=tmp_path,
-        host_env={},
+            mode=ExecutionMode.DOCKER,
+            image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+            scratch=None,
+            cwd=tmp_path,
+            interactive_tty=False,
+            host_env={},
+        )
+        return msgspec.structs.replace(plan, argv=(sys.executable, str(fake_docker), *plan.argv[1:]))
+
+    pem = "-----BEGIN KEY-----\nAAAA\n-----END KEY-----"
+    sent = {"PATTERN": "x", "DOCKER_HOST": "tcp://sidecar:2375", "MY_PEM": pem}
+    open_fds = len(os.listdir("/dev/fd"))
+    execute_plan(
+        shell_plan(*(EnvEntry(name=k, value=v) for k, v in sent.items())),
+        detach=detach,
+        dry_run=False,
+        docker_client=daemon,
     )
-    with DockerEngineClient(TcpHttpEndpoint(base_url=EndpointUrl(value="http://127.0.0.1:2375"))) as real_daemon:
-        exec_argv, exec_env, tmp_env_file = _prepare_container_exec(ctrl_plan, real_daemon)
-        try:
-            assert exec_env is not None and exec_env["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
-            assert tmp_env_file is not None and tmp_env_file.is_file()
-            assert "DOCKER_HOST=tcp://container-sidecar:2375" in tmp_env_file.read_text(encoding="utf-8")
-            assert "--env-file" in exec_argv and str(tmp_env_file) in exec_argv
-            assert not any("container-sidecar" in tok for tok in exec_argv)
-        finally:
-            if tmp_env_file is not None:
-                tmp_env_file.unlink(missing_ok=True)
+    call = msgspec.json.decode(record.read_bytes(), type=_DockerCall)
+    assert call.command == ["grep", "-e", "PATTERN", "/etc/hostname"]
+    assert {name: call.container_env.get(name) for name in sent} == sent
+    assert call.cli_docker_host == f"unix://{tmp_path / 'absent.sock'}"
+    assert not any("sidecar" in tok or "BEGIN" in tok for tok in call.argv)
+    assert call.tmpdir == [] and not any(env_tmp.iterdir())
+    assert len(os.listdir("/dev/fd")) == open_fds
+
+    record.unlink()
+    for name in ("DOCKER_CONFIG", "XDG_RUNTIME_DIR", "PATH"):
+        with pytest.raises(InvalidRequestError, match=f"--env {name} has a multi-line value"):
+            execute_plan(
+                shell_plan(EnvEntry(name=name, value="/a\nb")), detach=detach, dry_run=False, docker_client=daemon
+            )
+    assert not record.exists()
