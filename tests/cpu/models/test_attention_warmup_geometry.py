@@ -3,6 +3,7 @@ FA4 keys on the query/KV head ratio, so a global head count leaves the real comp
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from unittest import mock
 
@@ -31,15 +32,19 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.step3p7.configuration_step3p7 import Step3p7TextConfig
 from transformers.models.step3p7.modeling_step3p7 import Step3p7TextModel
 
+from halo.distributed.context_parallel import ulysses_attention
+from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
+from halo.distributed.context_parallel.ulysses_model import apply_ulysses_attention
 from halo.models.attention import sdpa_flex_sliding
-from halo.models.attention.backend_setup import WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
+from halo.models.attention.backend_setup import FA4_BWD_PACK_GQA_ENV, WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.layout import AttentionCall, attention_calls, non_causal_attention_calls
 from halo.models.attention.sdpa_flex_sliding import (
     flex_attention_calls,
     register_flex_sliding_attention,
     warm_flex_sliding_kernels,
 )
-from tests.common.attention_stubs import CompileCountingCute, install_compile_counting_cute
+from tests.common.attention_stubs import PACKED_ROWS, CompileCountingCute, install_compile_counting_cute
 from tests.common.flex_sliding import FLEX_ROWS, flex_layers, flex_sliding_on_cpu, no_device_check, train_row
 from tests.common.models import (
     TINY_GEMMA2_CONFIG,
@@ -51,6 +56,7 @@ from tests.common.models import (
 )
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
+    TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MOE_VLM_FAMILIES,
     TINY_UNWRAPPED_COMPOSITE_FAMILIES,
@@ -121,21 +127,24 @@ def _on_fa4(model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
-def _train_step(model: torch.nn.Module, lengths: list[int]) -> None:
+def _run_row(model: torch.nn.Module, lengths: list[int], *, train: bool = True) -> None:
     ids = torch.randint(3, 64, (1, sum(lengths)), generator=torch.Generator().manual_seed(sum(lengths)))
     position_ids = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0)
-    model(input_ids=ids, position_ids=position_ids, use_cache=False)[0].float().sum().backward()
+    with torch.set_grad_enabled(train):
+        out = model(input_ids=ids, position_ids=position_ids, use_cache=False)[0]
+    if train:
+        out.float().sum().backward()
 
 
 # Rows past the window and within it, single-document (dense kernel) and packed (varlen kernel).
 _ROWS = ([150], [40], [100, 30, 90], [20, 30])
 
 
-def _fa4_rows(model: torch.nn.Module) -> tuple[list[int], ...]:
+def _fa4_rows(model: torch.nn.Module, rows: tuple[list[int], ...] = _ROWS) -> tuple[list[int], ...]:
     """A softcapped model runs single-document rows only, since a softcap stays off FA4's varlen kernels."""
     if any(call.softcap for call in attention_calls(model)):
-        return tuple(lengths for lengths in _ROWS if len(lengths) == 1)
-    return _ROWS
+        return tuple(lengths for lengths in rows if len(lengths) == 1)
+    return rows
 
 
 @pytest.mark.parametrize(
@@ -255,7 +264,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_step(cute, build, full_rat
     warmed = set(cute.compiled)
     cute.calls.clear()
     for lengths in _ROWS:
-        _train_step(model, lengths)
+        _run_row(model, lengths)
     dispatched = set(cute.calls)
     # The rows reach six distinct calls, two of them windowless sliding-layer ones, each forward and backward.
     assert {(key.head_ratio, key.window, key.varlen, key.backward) for key in dispatched} == {
@@ -267,7 +276,9 @@ def test_a_warmed_model_compiles_nothing_on_its_first_step(cute, build, full_rat
     assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
 
 
-def _warm_then_run_rows(cute: CompileCountingCute, name: str) -> tuple[set[tuple], set[tuple]]:
+def _warm_then_run_rows(
+    cute: CompileCountingCute, name: str, rows: tuple[list[int], ...] | None = None, *, train: bool = True
+) -> tuple[set[tuple], set[tuple]]:
     model = _FLASH_SWEEP[name]()
     if not model._supports_flash_attn:
         pytest.skip(f"{type(model).__name__} declares no flash support, so no run reaches FA4")
@@ -275,8 +286,8 @@ def _warm_then_run_rows(cute: CompileCountingCute, name: str) -> tuple[set[tuple
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     warmed = set(cute.compiled)
     cute.calls.clear()
-    for lengths in _fa4_rows(model):
-        _train_step(model, lengths)
+    for lengths in _fa4_rows(model, rows or _ROWS):
+        _run_row(model, lengths, train=train)
     return warmed, set(cute.calls)
 
 
@@ -285,6 +296,110 @@ def test_every_flash_model_compiles_nothing_on_its_first_step(cute, name):
     warmed, dispatched = _warm_then_run_rows(cute, name)
     assert any(key.backward for key in dispatched), "no backward reached the flash kernel"
     assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
+
+
+@pytest.mark.parametrize("name", sorted(_FLASH_SWEEP))
+def test_every_flash_model_compiles_nothing_on_a_forward_without_grad(cute, name):
+    """A forward whose inputs need no gradient (evaluation, a frozen reference, a reentrant checkpoint's first pass)
+    writes no log-sum-exp, a forward kernel of its own; a sink parameter left trainable still asks for one."""
+    warmed, dispatched = _warm_then_run_rows(cute, name, train=False)
+    assert dispatched and not any(key.backward for key in dispatched)
+    assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
+
+
+@pytest.mark.parametrize("name", sorted(_FLASH_SWEEP))
+def test_every_flash_model_compiles_nothing_on_rows_of_one_tile(cute, name):
+    """A batch whose longest row fits one 128-row tile keys FA4's single-block backward."""
+    warmed, dispatched = _warm_then_run_rows(cute, name, rows=([100], [60, 40]))
+    assert any(key.single_block for key in dispatched), "no single-block backward reached the flash kernel"
+    assert dispatched <= warmed, f"compiled mid-run: {sorted(dispatched - warmed, key=str)}"
+
+
+def test_a_reentrant_checkpoint_compiles_nothing_on_its_first_step(cute):
+    model = _on_fa4(_mistral())
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    _run_row(model, [150])
+    assert {key.lse for key in cute.calls if not key.backward} == {False, True}  # The first pass and the recompute.
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
+
+
+# GQA models of each window layout whose backward can pack: per-layer heads, a window on every layer, neither.
+_PACKING = {"step3p7": _step3p7, "laguna": _laguna, "mistral": _mistral, "qwen3": partial(_tiny, TINY_DENSE_FAMILY)}
+
+
+@pytest.mark.parametrize("name", sorted(_PACKING))
+def test_a_backward_that_packs_compiles_nothing(cute, name):
+    """FA4's backward packs the query heads of each KV head by the call's shape, which no warm-up row reaches."""
+    model = _on_fa4(_PACKING[name]())
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    for lengths in ([PACKED_ROWS], [PACKED_ROWS // 2] * 2):
+        _run_row(model, lengths)
+    assert any(key.packed_kv_heads for key in cute.calls), "no backward packed"
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
+
+
+@pytest.mark.parametrize("pinned", [None, "0", "1"])
+def test_the_warmup_warms_a_pinned_packing_choice_alone_and_restores_it(cute, monkeypatch, pinned):
+    if pinned is None:
+        monkeypatch.delenv(FA4_BWD_PACK_GQA_ENV, raising=False)
+    else:
+        monkeypatch.setenv(FA4_BWD_PACK_GQA_ENV, pinned)
+    warm_fa4_kernels(_on_fa4(_mistral()), dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert os.environ.get(FA4_BWD_PACK_GQA_ENV) == pinned
+    packed = {bool(key.packed_kv_heads) for key in cute.compiled if key.backward}
+    assert packed == ({False, True} if pinned is None else {pinned == "1"})
+
+
+def test_a_trained_sink_compiles_nothing_on_its_first_step(cute):
+    """A trained sink reaches FA4 sink-less through its rescale, whose backward takes the LSE's gradient."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"])
+    apply_sinks_policy(model, model.config, policy=SinksPolicy.TRAINABLE, attn_implementation=FA4)
+    model = _on_fa4(model)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    for lengths in _ROWS:
+        _run_row(model, lengths)
+    assert any(key.dlse and not key.sink for key in cute.calls), "no call took the sink-less rescale"
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
+
+
+@pytest.fixture
+def ulysses_on_fa4(monkeypatch):
+    """Ulysses picks its kernel by the GPU, not the attention label."""
+    monkeypatch.setattr("halo.models.attention.selection.is_blackwell_gpu", lambda: True)
+    ulysses_attention._flash_attn_func.cache_clear()
+    yield
+    ulysses_attention._flash_attn_func.cache_clear()
+
+
+@pytest.mark.usefixtures("ulysses_on_fa4")
+@pytest.mark.parametrize("name", ["qwen3", "gpt_oss"])
+def test_a_ulysses_call_compiles_nothing_on_its_first_step(cute, name):
+    """Ulysses attends over its rank's share of the heads with no sink; a packed backward keys on that share."""
+    family = TINY_DENSE_FAMILY if name == "qwen3" else TINY_MOE_FAMILIES[name]
+    torch.manual_seed(0)
+    model = tiny_family_model(family, overrides={"num_attention_heads": 8, "num_key_value_heads": 4})
+    apply_ulysses_attention(model, None, 2)
+    model = _on_fa4(model)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    warmed = set(cute.compiled)
+    cute.calls.clear()
+    wrappers = [module for module in model.modules() if isinstance(module, UlyssesAttention)]
+    for wrapper in wrappers:
+        q = torch.randn(1, PACKED_ROWS, wrapper.local_q_heads, wrapper.head_dim, dtype=torch.bfloat16)
+        kv = torch.randn(1, PACKED_ROWS, wrapper.local_kv_heads, wrapper.head_dim, dtype=torch.bfloat16)
+        wrapper._attend(q.requires_grad_(), kv, kv).float().sum().backward()
+    assert cute.calls and not any(key.sink for key in cute.calls)
+    local_kv_heads = {wrapper.local_kv_heads for wrapper in wrappers}
+    assert {key.packed_kv_heads for key in cute.calls if key.backward} == local_kv_heads == {2}
+    assert set(cute.calls) <= warmed, sorted(set(cute.calls) - warmed, key=str)
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_VLM_FAMILIES))
@@ -345,7 +460,11 @@ def test_a_softcapped_layer_warms_its_dense_call_only(cute):
     assert {bool(call.window) for call in attention_calls(model) if call.softcap} == {True, False}
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     softcapped = {(key.varlen, key.window, key.lse, key.backward) for key in cute.calls if key.softcap}
-    assert softcapped == {(False, window, True, backward) for window in (False, True) for backward in (False, True)}
+    assert softcapped == {
+        (False, window, lse, backward)
+        for window in (False, True)
+        for lse, backward in ((False, False), (True, False), (True, True))
+    }
 
 
 def test_the_softcap_kernel_is_warmed_at_the_layers_cap(cute):
@@ -377,7 +496,8 @@ def test_the_warmup_sizes_each_sink_to_its_layer(cute, monkeypatch):
     cute._run = run
     warm_fa4_kernels(_on_fa4(_laguna()), dtype=torch.bfloat16, device=torch.device("cpu"))
     assert {heads for heads, _ in shapes} == {4, 8}  # both layer types warmed
-    assert all(sink == (heads,) for heads, sink in shapes)
+    assert {sink is None for _, sink in shapes} == {True, False}  # and the calls passing no sink
+    assert all(sink == (heads,) for heads, sink in shapes if sink is not None)
 
 
 def test_a_window_longer_than_the_floor_lengthens_the_warmup_rows(cute):
@@ -397,7 +517,7 @@ def test_a_window_longer_than_the_floor_lengthens_the_warmup_rows(cute):
 
     cute._run = run
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert min(lengths) > 2 * WARMUP_MIN_SEQ_LEN
+    assert max(lengths) > 2 * WARMUP_MIN_SEQ_LEN
 
 
 if __name__ == "__main__":

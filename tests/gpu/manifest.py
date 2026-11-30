@@ -556,6 +556,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_attention_warmup_per_layer_heads.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "laguna"), timeout=900
     ),
+    # 900s: three cold FA4 warm-ups, about 100 s together on a B300, then the steps diffed after them.
+    "kernels/test_fa4_warmup_variants.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "gptoss"), timeout=900
+    ),
     "kernels/test_flex_masked_layers.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
