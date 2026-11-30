@@ -374,10 +374,10 @@ offline text bake), the text self-distillation collator's student and teacher br
 (the runtime collators, their over-length filter and the offline VLM bake) append it to the text
 (`render_vlm_training_text`, `halo/data/vlm_render.py`), probed on the processor's template, since a
 processor tokenizes and pads in one call; on a prefix LM it lands ahead of the newline the processor appends.
-SMPO (text and VLM) and offline-GRPO completions append the tokenizer's eos through `_close_completions`
-(`halo/data/pipeline/prompt_completion.py`) where they end on no token from the same set. DPO's text
-completions reach TRL rendered, and TRL appends the tokenizer's `eos_token` to each one not ending in it,
-whatever the set; the async-GRPO re-render appends nothing to the template's own render.
+SMPO (text and VLM), DPO text and offline-GRPO completions append the tokenizer's eos through `_close_completions`
+(`halo/data/pipeline/prompt_completion.py`) where they end on no token from the same set; DPO message rows
+keep TRL's path ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)). The async-GRPO
+re-render appends nothing to the template's own render.
 
 A turn the template terminates stays as rendered, and a row ending on a user or tool turn, like a
 generation prompt, takes nothing. A tool-call turn ends at its stop: gpt-oss's `…<|call|>` and Gemma 4's
