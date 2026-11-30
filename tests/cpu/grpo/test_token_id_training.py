@@ -17,6 +17,7 @@ from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
+from halo.trainers.grpo.environmental.environmental_rules import reject_whole_trajectory_render_of_rewritten_view
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer as Trainer
 from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
@@ -618,10 +619,21 @@ def test_prefix_render_failure_on_a_later_turn_masks_the_earlier_rows_too():
     assert len(rows) == 1 and int(rows[0][2].sum()) == 0
 
 
-def _played_notes_episode() -> tuple[CodeContestsEnvironment, Trajectory, list[list[dict]]]:
-    """Three notes turns played through a code-contests env, each with sampled ids but no engine prompt ids, so the
+class _RewritingEnv(CodeContestsEnvironment):
+    """A view that rewrites earlier turns: each prompt ends with a state turn rebuilt from the history, so no turn's
+    prompt is a prefix of the next one's."""
+
+    rewrites_history_in_view = True
+
+    def observation_view(self, messages):
+        view = super().observation_view(messages)
+        return [*view, Message.user(f"state after {len(messages)} messages")] if view[-1].role != "assistant" else view
+
+
+def _played_rewriting_episode() -> tuple[CodeContestsEnvironment, Trajectory, list[list[dict]]]:
+    """Three notes turns played through a rewriting env, each with sampled ids but no engine prompt ids, so the
     trainer re-renders every turn's prompt; returned with the prompt the env sent for each turn."""
-    env = CodeContestsEnvironment(language="python", sandbox=LocalSubprocessSandbox(), notes={})
+    env = _RewritingEnv(language="python", sandbox=LocalSubprocessSandbox(), notes=True)
     ids, steps = env.reset(["Add one to n."], [{"answer": json.dumps({"tests": [{"input": "1\n", "output": "2\n"}]})}])
     sent = [steps[0].observation]
     for text, arguments in (
@@ -636,9 +648,9 @@ def _played_notes_episode() -> tuple[CodeContestsEnvironment, Trajectory, list[l
 
 
 def test_a_rewriting_views_per_turn_render_is_the_prompt_the_env_sent():
-    """The notes view pins the notes last, so no turn's prompt is a prefix of the next one's: each turn's render must
-    read the env's own view of the history before it."""
-    env, traj, sent = _played_notes_episode()
+    """No turn's prompt is a prefix of the next one's: each turn's render must read the env's own view of the history
+    before it."""
+    env, traj, sent = _played_rewriting_episode()
     seen = []
 
     def render(msgs, add_generation_prompt, _kwargs, include_thinking=True):
@@ -654,13 +666,21 @@ def test_a_rewriting_views_per_turn_render_is_the_prompt_the_env_sent():
 def test_a_rewriting_view_drops_an_episode_with_a_turn_missing_its_sampled_ids():
     """No one render of a rewritten history is what the engine saw, so the re-tokenized fallback a plain env takes
     would train on context never sent."""
-    env, traj, _ = _played_notes_episode()
+    env, traj, _ = _played_rewriting_episode()
     next(m for m in traj.messages if m.role == "assistant").token_ids = None
     stub = _render_stub(lambda *_a, **_k: [1, 2, 3])
     stub._rollout_env = env
     rows = stub._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
     assert [row.loss_mask.tolist() for row in rows] == [[0]]
     assert traj.episode_invalid and "rewrites earlier turns" in traj.info[EPISODE_INVALID_REASON_KEY]
+
+
+def test_the_trainer_refuses_one_render_of_a_rewritten_history():
+    rewriting, plain = (types.SimpleNamespace(rewrites_history_in_view=flag) for flag in (True, False))
+    with pytest.raises(ValueError, match="train_on_sampled_tokens"):
+        reject_whole_trajectory_render_of_rewritten_view(rewriting, train_on_sampled_tokens=False)
+    reject_whole_trajectory_render_of_rewritten_view(rewriting, train_on_sampled_tokens=True)
+    reject_whole_trajectory_render_of_rewritten_view(plain, train_on_sampled_tokens=False)
 
 
 if __name__ == "__main__":

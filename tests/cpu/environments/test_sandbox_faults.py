@@ -4,6 +4,7 @@ voids the episode; a sandbox the program broke (:class:`SandboxAgentFault`) is t
 baseline; nothing the program controls may read as infra."""
 
 import asyncio
+import dataclasses
 import errno
 import json
 import logging
@@ -500,7 +501,7 @@ def test_a_program_that_locks_its_workdir_gets_a_verdict_not_an_infra_error():
     assert (grade["graded"], grade["infra_errors"], grade["passed"]) == (3, 0, 0), grade["details"]
     assert "Tests 1, 2, 3: FAIL" in grade["details"], "each test judges the program's own output"
     assert "tampered" not in grade["details"] and "ERROR --" not in grade["details"], grade["details"]
-    assert report["after_reset"] == ["main.py"], "the reset removes what the program locked"
+    assert report["after_reset"] == [], "the reset removes what the program locked, its source too, which it changed"
     assert report["rerun"] == [0, "1"], "the next run writes over the lock"
     assert report["left"] == [], "the session removes the working directory the program locked"
 
@@ -660,6 +661,31 @@ def test_restoring_owner_access_reaches_nested_entries_and_never_follows_a_link(
         assert (host / "secret").stat().st_mode & 0o777 == 0o400, "a link to a file is never followed"
     finally:
         host.chmod(0o700)
+
+
+def _nested_workspace(root: pathlib.Path) -> Workspace:
+    (root / "sub").mkdir()
+    (root / "sub" / "data.txt").write_text("x")
+    (root / "kept.txt").write_text("y")
+    return Workspace(str(root))
+
+
+@pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])
+def test_a_prepared_entry_whose_stamp_differs_in_any_field_goes_with_the_reset(tmp_path, field):
+    """Type, inode and change time each count: where timestamps are coarse, a replacement can keep the change time.
+    The entry goes and the rest stays; an unchanged tree keeps everything."""
+    workspace = _nested_workspace(tmp_path)
+    info = os.lstat(tmp_path / "sub" / "data.txt")
+    prepared = workspace.record()
+    recorded = {entry.path: entry for entry in prepared}
+    assert recorded["sub/data.txt"].stamp == (stat.S_IFREG, info.st_ino, info.st_ctime_ns)
+    assert not workspace.reset_to(prepared, {})
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"] and os.listdir(tmp_path / "sub") == ["data.txt"]
+    changed = [
+        dataclasses.replace(entry, **{field: -1}) if entry.path == "sub/data.txt" else entry for entry in prepared
+    ]
+    assert workspace.reset_to(changed, {})
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"] and os.listdir(tmp_path / "sub") == []
 
 
 def test_a_fifo_where_the_host_writes_or_reads_never_blocks_it():

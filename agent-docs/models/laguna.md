@@ -45,6 +45,30 @@ vLLM 0.32.0 does not: its Laguna loader registers that tensor under a different 
 
 RL weight sync runs on vLLM only. SGLang 0.5.22's Laguna loader asserts every routed-expert tensor of every sparse layer in each `load_weights` call, which a chunked online update cannot satisfy, so `rollout_backend: sglang` is refused at trainer construction ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
+## RL chat template
+
+Env-GRPO pins `jinja-templates/laguna/laguna-reasoning-effort.jinja` with `force_chat_template: true` and serves the
+same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is Laguna-S-2.1's hub
+template (XS-2.1's plus `preserve_thinking`, thinking on by default) with a system-block line after the system text
+stating the episode's `reasoning_effort`, which the hub has no variable for
+([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+`tests/cpu/config/test_laguna_effort_template.py` holds it to both hub templates.
+
+- Thinking is on unless `enable_thinking` is `false`, which opens the generation prompt and every assistant turn with
+  a bare `</think>`, as the hub does ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)).
+  XS-2.1's own template defaults thinking off; its model card serves it on.
+- With thinking on, a turn renders `<think>`, the reasoning it carries and `</think>`, an empty block when it carries
+  none, unless `preserve_thinking` is `false`: then it renders the bare `</think>` of a turn without thinking. The model
+  card serves preserved thinking and warns that dropped reasoning can stop the model reasoning in later steps:
+  `carry_reasoning` keeps that form. Whether a run that carries none does better with empty blocks or with
+  `rollout_chat_template_kwargs: {preserve_thinking: false}` is unmeasured.
+- Serve with `VLLM_REASONING_PARSER=poolside_v1` beside the `poolside_v1` tool parser
+  ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)). The reasoning parser splits a
+  turn only when the request's template kwargs carry `enable_thinking: true`, which vLLM derives from the request's
+  `reasoning_effort`; a run with no level adds
+  `VLLM_EXTRA_ARGS="--default-chat-template-kwargs '{\"enable_thinking\": true}'"`, or every turn's reasoning lands in
+  its content.
+
 ## Fused SwiGLU
 
 Laguna's experts use a standard SwiGLU, so the base combine latch runs the fused Triton kernel whenever the resolved activation really is SiLU. Both the kernel and its behavioral gate are documented on the base class's page — [GLM-4 MoE Lite → Fused SwiGLU](glm4.md#fused-swiglu).

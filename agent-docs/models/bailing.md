@@ -131,6 +131,17 @@ The vLLM server needs `VLLM_TRUST_REMOTE_CODE=1` and the SGLang server `SGLANG_T
 
 The trainer holds the gate's `expert_bias` as a buffer and both engines hold it as a parameter, so the family spec declares it (`engine_loaded_buffers`) and every push forwards it. vLLM's reload would otherwise rewrite the served bias from fresh storage on the first update ([Partly loaded layers](../infrastructure/rollout-servers.md#partly-loaded-layers)).
 
+## RL chat template
+
+Ling 2.0 is an instruct model: its hub template pins `detailed thinking off` in the system block (Ring is the reasoning
+line) and reads no `reasoning_effort`, and no other Ling template ([Configs](#configs)) states a level. Env-GRPO pins
+`jinja-templates/ling/ling-reasoning-effort.jinja` with `force_chat_template: true` and serves the same file
+([Chat template](../training-methods/async-grpo/episodes.md#chat-template)): `ling-native.jinja` plus the effort line
+after the system text, which a model without reasoning still needs, and no `enable_thinking` switch
+([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+`tests/cpu/config/test_ling_effort_template.py` holds it to the hub render apart from that line. Its calls are hermes
+JSON, the vLLM default; SGLang needs the parser named, as above.
+
 ## Configs
 
 `inclusionAI/Ling-mini-2.0` (16B, 256 experts) trains under EP=8 at 24K max length with `moe_balancing: bias_update`: `examples/sft/bailing/ling-mini-2-ultrachat-ep.yaml`.

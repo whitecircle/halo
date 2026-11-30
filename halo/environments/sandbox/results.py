@@ -64,12 +64,17 @@ def compile_failure_verdict(stderr: str, stdout: str, returncode: int) -> Sandbo
     return SandboxResult(stderr=diagnostics, returncode=returncode, compile_failed=True)
 
 
+def host_fault_result(stage: str, exc: Exception) -> SandboxResult:
+    """The infra error a host-side exception at ``stage`` (``backend``, ``reset``) makes of its run. Logged at debug
+    with its traceback: the grade logs one line counting its infra errors by text."""
+    logger.debug("Sandbox %s failed during grading; scoring the test as an infra error", stage, exc_info=exc)
+    return SandboxResult(error=f"sandbox {stage} failure: {type(exc).__name__}: {exc}")
+
+
 def run_reporting_faults(run: Callable[..., SandboxResult], code: str, **kwargs) -> SandboxResult:
     """An exception becomes ``SandboxResult(error=...)``: an escaping one would grade the episode 0 as a wrong program
     with the infra-outage guard never firing."""
     try:
         return run(code, **kwargs)
     except Exception as exc:  # anything raised on the grading side is infra, not a verdict
-        # Per test at debug: the grade logs one line counting its infra errors by text.
-        logger.debug("Sandbox run failed during grading; scoring the test as an infra error", exc_info=True)
-        return SandboxResult(error=f"sandbox backend failure: {type(exc).__name__}: {exc}")
+        return host_fault_result("backend", exc)

@@ -19,6 +19,7 @@ QWEN3_5_MOE = "Qwen/Qwen3.5-397B-A17B"
 QWEN3_5_MOE_35B = "Qwen/Qwen3.5-35B-A3B"
 QWEN3_NEXT_80B_A3B = "Qwen/Qwen3-Next-80B-A3B-Instruct"
 QWEN3_8_FLASH_NEXT = "Qwen/Qwen3.8-Flash-Next"
+QWEN3_8_27B = "Qwen/Qwen3.8-27B"
 NEMOTRON_3_5_SUPER_VL = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16"
 NEMOTRON_3_5_LIGHTNING = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
 QWEN3_5_MOE_122B = "Qwen/Qwen3.5-122B-A10B"
@@ -941,6 +942,7 @@ QWEN3_VL_2B = "Qwen/Qwen3-VL-2B-Instruct"
 
 # Pinned because hub main can drift the files a test reads (a chat template, the set of processor configs).
 PINNED_REVISIONS = {
+    BAILING_MOE_LING_MINI: "a810f6416bc4e1e29c9d7f271dd2fa7e56e71eab",
     GLM5_3_FLASH: "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
     QWEN2_5_VL_3B: "66285546d2b821cf421d4f5eb2576359d3770cd3",
     QWEN3_VL_2B: "89644892e4d85e24eaac8bacfd4f463576704203",

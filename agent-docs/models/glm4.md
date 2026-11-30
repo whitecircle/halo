@@ -63,18 +63,36 @@ Router precision comes from `fp32_router`, and `fp32_non_ep_params` (dense atten
 
 ## Chat templates
 
-Three templates under `jinja-templates/glm/` serve this family (`glm5-chat.jinja` beside them is [GLM-5 Next's](glm5-next.md#tree-packing)). The first two render the native non-thinking assistant format (`<|assistant|></think>…`):
+Three templates under `jinja-templates/glm/` serve this family's training data, and an env-GRPO run pins a fourth, the [RL chat template](#rl-chat-template) (`glm5-chat.jinja` and `glm5.3-reasoning-effort.jinja` beside them are [GLM-5 Next's](glm5-next.md)). The first two render the native non-thinking assistant format (`<|assistant|></think>…`):
 
 - `glm-instruct.jinja` — single-turn (raises on more than one assistant message).
 - `glm-chat.jinja` — multi-turn system/user/assistant.
 - `glm-native.jinja` — the verbatim upstream `zai-org/GLM-4.7-Flash` template: system messages, tools
   (`<tool_call>` XML arg pairs), thinking via `reasoning_content`/`<think>`, observation turns. Use it
-  when the training render must match native serving byte-for-byte (tool data, RL); a call's
+  when the training render must match native serving byte-for-byte (tool data); a call's
   `arguments` reach it as [Tool-call arguments](../data/dataset-formats.md#tool-call-arguments) describes.
 
 None of the three injects a per-turn `<|endoftext|>` mid-conversation, matching native serving where an assistant turn ends at the next role marker (`<|user|>` / `<|observation|>`, both in `config.eos_token_id`). Completion masking stops each turn at that terminator (`halo/data/turn_markers.py`). `glm-instruct.jinja` and `glm-chat.jinja` end the final assistant turn with an explicit `<|endoftext|>`, so it carries an in-document terminator under packing; `glm-native.jinja` writes none, and the training renders close a row's last turn with the marker the template writes after it when the conversation goes on: `<|observation|>` after a tool call, `<|user|>` after an answer ([Collators](../data/collators.md#eos-pad-and-the-response-template)).
 
 Pair them with `assistant_message_template: "<|assistant|>"` — the role token alone marks every assistant turn and matches both the thinking and non-thinking renders, where `<|assistant|></think>` would silently miss a thinking turn. See [Collators](../data/collators.md).
+
+## RL chat template
+
+An env-GRPO run pins `jinja-templates/glm/glm4.7-reasoning-effort.jinja` with `force_chat_template: true`, and its
+servers run `--chat-template` on the same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)).
+It is the hub template plus a system turn ahead of the tools stating the episode's `reasoning_effort`, which the hub
+template has no variable for ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)); it
+sits where GLM-5.3-Flash's hub template states its level. Everything else renders as the hub's
+(`tests/cpu/config/test_glm47_effort_template.py`):
+
+- `enable_thinking: false` closes the block in the generation prompt (`<|assistant|></think>`), the form a turn
+  without reasoning renders, so [thinking off](../training-methods/async-grpo/reasoning.md#thinking-off) runs on it.
+- A turn showing no reasoning renders a lone `</think>`, never an empty block, so `preserve_thinking: false` changes
+  nothing.
+- Reasoning carried on a turn before the last user message renders as a lone `</think>` unless `clear_thinking: false`
+  is in `rollout_chat_template_kwargs`.
+
+The tool and reasoning parsers are in [Rollout Servers](../infrastructure/rollout-servers.md#running-it).
 
 ## Configs and serving
 

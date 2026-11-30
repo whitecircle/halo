@@ -897,7 +897,7 @@ their recipes serve without a parser.
 | Qwen3.5 / 3.6, Qwen3-Coder | `qwen3_xml` (hermes does not parse their XML `<function=…>` calls) |
 | Qwen3.8-Flash-Next | `qwen3_xml`, with `--reasoning-parser qwen3`; `qwen3_xml` and `qwen3_coder` are one parser class in 0.32.0 (same `<tool_call>` around `<function=…>`/`<parameter=…>` XML; the template opens `<think>` in the generation prompt) |
 | GPT-OSS | plugin `gpt_oss_text` via `VLLM_TOOL_PARSER_PLUGIN`; reasoning plugin `/opt/gpt_oss_reasoning_parser.py`, parser `openai_gptoss` ([GPT-OSS](../models/gpt-oss.md#serving-for-grpo-vllm)) |
-| GLM-4.7-Flash | `glm47` |
+| GLM-4.7-Flash, GLM-5.3-Flash | `glm47` (`<tool_call>` with `<arg_key>`/`<arg_value>` pairs, the format both write); reasoning parser `glm45` (vLLM registers `glm47` as the same parser) |
 | Gemma 4 | `gemma4` (hermes leaves its `<\|tool_call>call:…<tool_call\|>` calls as text); with a reasoning cap (`rollout_max_thinking_tokens`, or `rollout_max_tokens` less `rollout_max_answer_tokens`) also `VLLM_REASONING_PARSER=gemma4` |
 | LFM-2 | `lfm2` (pythonic calls between `<\|tool_call_start\|>` and `<\|tool_call_end\|>`) |
 | Laguna | `poolside_v1` (`<tool_call>` with `<arg_key>`/`<arg_value>` pairs) |
@@ -1000,6 +1000,7 @@ opens `<think>` in the generation prompt, and a parser that starts outside reaso
 
 Serve the Qwen3 2507 releases with `SGLANG_TOOL_PARSER=qwen25`, which ran on Qwen3-30B-A3B-Instruct-2507 (0.5.22 logs it
 as the old spelling of `qwen`), and Ling-mini-2.0 with `SGLANG_TOOL_PARSER=hermes`, the parser its rows ran on.
+GLM-5.3-Flash writes GLM-4.7's call format: serve it with `SGLANG_TOOL_PARSER=glm47`.
 
 Sampling stays off any grammar. By upstream's code, `glm47`, the parser `auto` resolves on GLM-4.7, builds a
 full-assistant grammar for every tool-bearing request: the sampler masks tokens under it, the reported log-probs carry

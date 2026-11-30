@@ -1,7 +1,9 @@
 """A resubmission identical to a program this episode already graded, comments aside, takes that grade again
 unregraded behind a note naming the earlier submission: the call is spent, priced as a resubmission and trains like
 any submission; a changed program grades; a grade the backend lost records no program; a repeat beside the accept in
-one turn takes the free post-accept reply; the offline re-grader gives the repeat its slot."""
+one turn takes the free post-accept reply; the offline re-grader gives the repeat its slot. Under notes a turn
+holding a repeat is the episode's last: its other calls still run, and unless one solves the episode ends uncompleted
+and untruncated and pays the overflow."""
 
 import json
 import pickle
@@ -10,18 +12,24 @@ from unittest import mock
 import pytest
 
 from halo.entrypoints.code_contests_regrade import submitted_solutions
+from halo.environments.episodes.episode_keys import COMPLETED_KEY
 from halo.environments.episodes.episode_scoring import EpisodeScoringMixin
 from halo.environments.sandbox.base import SandboxExecutor
 from halo.environments.sandbox.results import SandboxResult
 from halo.environments.tasks.coding import grading as grading_module
-from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
+from halo.environments.tasks.coding.code_contests import ENDED_ON_REPEAT_KEY, CodeContestsEnvironment
 from halo.environments.tasks.coding.code_contests_prompts import (
     IDENTICAL_RESUBMISSION_NOTE,
+    REPEAT_ENDS_TASK_NOTE,
     SUBMISSION_AFTER_ACCEPT_REPLY,
     SUBMISSION_BUDGET_SPENT_REPLY,
 )
 from halo.environments.tasks.coding.program_source import normalized_program, strip_comments
-from halo.environments.tasks.coding.submission_record import GRADED_PROGRAMS_KEY
+from halo.environments.tasks.coding.submission_record import (
+    FAILED_SUBMISSION_RUNS_LEFT_KEY,
+    GRADED_PROGRAMS_KEY,
+    SOLVED_ON_FIRST_SUBMISSION,
+)
 from halo.rewards.samples import REFUSED_CALL_IDS_KEY
 from tests.common.code_contests import SINGLE_TEST_ANSWER
 
@@ -190,6 +198,7 @@ def test_a_program_whose_grade_the_backend_lost_may_come_back():
     step = env.step(ids, [""], [{"tool_calls": [_call("submit_solution", code=RIGHT)]}])[0]
     assert step.done and traj.info["submission_result"].startswith("Passed 1/1") and len(sandbox.runs) == 2
     assert "identical_resubmissions" not in traj.info
+    assert SOLVED_ON_FIRST_SUBMISSION not in env._scoring_sample(traj).facts, "the lost grade was a submission"
 
 
 class _TickingSandbox(SandboxExecutor):
@@ -292,6 +301,104 @@ def test_a_submission_the_run_passed_over_takes_no_slot_in_the_regrade(reply):
         ]
     }
     assert submitted_solutions(episode, env) == [(RIGHT, None)]
+
+
+FAILING = {"answer": {"tests": [{"input": "", "output": "Y"}]}}
+
+
+def _notes_env(sandbox: SandboxExecutor, **kwargs) -> CodeContestsEnvironment:
+    return _env(sandbox, notes=True, turn_overflow_penalty=0.35, **kwargs)
+
+
+def _submit_turn(env: CodeContestsEnvironment, ids: list[int], *programs: str):
+    calls = [{**_call("submit_solution", code=code), "id": f"call_{i}"} for i, code in enumerate(programs)]
+    return env.step(ids, [""], [{"tool_calls": calls}])[0]
+
+
+@pytest.mark.parametrize("max_submissions", [2, 4])
+def test_under_notes_a_repeat_ends_the_episode_and_pays_the_overflow_whatever_is_left(max_submissions):
+    """With submissions left, and when the repeat spends the last one (the only repeat medium effort's two allow): a
+    repeat that could change nothing must not be a cheaper end of a failing episode than running out."""
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0))
+    env = _notes_env(sandbox, max_submissions=max_submissions, resubmission_penalty=0.1)
+    ids, _ = env.reset(["solve it"], [FAILING])
+    first = _submit_turn(env, ids, WRONG)
+    assert not first.done
+    traj = _submit_turn(env, ids, WRONG_COMMENTED).trajectory
+    assert traj.done and not traj.truncated and not traj.info.get(COMPLETED_KEY), "an end, not a budget cut"
+    assert traj.info[ENDED_ON_REPEAT_KEY] and len(sandbox.runs) == 1
+    assert traj.messages[-1].content.startswith(
+        f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=1)} {REPEAT_ENDS_TASK_NOTE}"
+    )
+    assert env._tool_use_shaping(traj) == pytest.approx(-0.35), "the overflow, once"
+    assert env.rollout_metrics(traj)["episode/ended_on_identical_resubmission"] == 1.0
+
+
+def test_under_notes_a_repeat_beside_a_solve_in_one_turn_never_pays_the_overflow():
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0), SandboxResult(stdout="2\n", returncode=0))
+    env = _notes_env(sandbox, max_submissions=4)
+    ids, _ = env.reset(["solve it"], [{"answer": {"tests": [{"input": "", "output": "2"}]}}])
+    _submit_turn(env, ids, WRONG)
+    traj = _submit_turn(env, ids, WRONG_COMMENTED, RIGHT).trajectory
+    assert traj.done and traj.info[COMPLETED_KEY] and traj.info["submission_result"].startswith("Passed 1/1")
+    assert ENDED_ON_REPEAT_KEY not in traj.info and env._tool_use_shaping(traj) == 0.0
+
+
+def test_under_notes_the_calls_after_a_repeat_in_its_turn_still_run_before_the_episode_ends():
+    """What the repeat's reply and the submit tool state: the episode ends once the turn's remaining calls have run."""
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0))
+    env = _notes_env(sandbox, max_submissions=4)
+    ids, _ = env.reset(["solve it"], [FAILING])
+    _submit_turn(env, ids, WRONG)
+    calls = [
+        {**_call("submit_solution", code=WRONG_COMMENTED), "id": "repeat"},
+        {**_call("python_repl", code=RIGHT, stdin="1"), "id": "run"},
+        {**_call("notes", text="## tests\nrepeat sent"), "id": "note"},
+    ]
+    traj = env.step(ids, [""], [{"tool_calls": calls}])[0].trajectory
+    assert traj.done and traj.info[ENDED_ON_REPEAT_KEY]
+    replies = {m.tool_call_id: m.content for m in traj.messages if m.role == "tool"}
+    assert replies["repeat"].startswith(
+        f"{IDENTICAL_RESUBMISSION_NOTE.format(ordinal=1)} The task ends once this turn's remaining calls have run.\n"
+    )
+    assert len(sandbox.runs) == 2 and sandbox.runs[-1] == RIGHT, "the scratchpad call after the repeat ran"
+    assert replies["note"] == "Notes saved; sections: tests."
+
+
+def test_under_notes_a_repeat_is_booked_as_a_failed_submission_before_the_episode_ends():
+    """What the judge's facts read: the repeat's verdict as a failed submission and its program as the one submitted.
+    Driven below the step's finalization, which strips these private stamps once the episode ends."""
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0))
+    env = _notes_env(sandbox, max_submissions=3)
+    ids, _ = env.reset(["solve it"], [FAILING])
+    _submit_turn(env, ids, WRONG)
+    context = {"tool_calls": [_call("submit_solution", code=WRONG_COMMENTED)]}
+    traj, standing = env._begin_step(ids[0], "", context)
+    assert standing is None
+    outcome = env._step_single(traj, "", context)
+    assert outcome.done and traj.info[FAILED_SUBMISSION_RUNS_LEFT_KEY] == [True, True]
+    assert traj.info["_submitted_code"] == WRONG_COMMENTED
+
+
+def test_without_notes_a_repeat_goes_on_and_the_submit_tool_states_no_end():
+    """Outside notes a turn of text ends the episode, so a repeat is no cheaper end and keeps its old contract."""
+    sandbox = _ScriptedSandbox(SandboxResult(stdout="X\n", returncode=0))
+    plain, notes = _env(sandbox, max_submissions=3, turn_overflow_penalty=0.35), _notes_env(sandbox, max_submissions=3)
+    ids, _ = plain.reset(["solve it"], [FAILING])
+    _submit_turn(plain, ids, WRONG)
+    step = _submit_turn(plain, ids, WRONG_COMMENTED)
+    assert not step.done and REPEAT_ENDS_TASK_NOTE not in step.trajectory.messages[-1].content
+    stated = (
+        "Resending a program already graded, comments aside, repeats its verdict and ends the task once that turn's "
+        "remaining calls have run."
+    )
+    descriptions = [
+        next(
+            t["function"]["description"] for t in env.get_tools_schema() if t["function"]["name"] == "submit_solution"
+        )
+        for env in (plain, notes)
+    ]
+    assert stated not in descriptions[0] and stated in descriptions[1]
 
 
 if __name__ == "__main__":

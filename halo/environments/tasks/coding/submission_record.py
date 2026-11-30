@@ -27,6 +27,9 @@ UNRUN_FAILED_SUBMISSION_KEY = "unrun_failed_submission"
 # The episode fact a judge check stands exempt under: every failed graded submission came with no
 # scratchpad run left, so none of them could have been tested first.
 FAILED_WITH_NO_RUNS_LEFT = "failed_with_no_runs_left"
+# The episode fact a judge check stands exempt under: the episode's only graded submission passed every test, a
+# solve with no earlier verdict to probe.
+SOLVED_ON_FIRST_SUBMISSION = "solved_on_first_submission"
 
 
 def has_run_as_submitted(program: str, info: dict[str, Any]) -> bool:

@@ -86,7 +86,7 @@ rewards:
 
 A fired check must quote one to three lines; one found quote suffices. A flag without a counting quote does not fire and counts in `judge/<name>/unsupported_flags`.
 
-A check with `unless` does not fire where the environment establishes that episode fact, whatever the judge answered; the dropped flag counts in `judge/<name>/exempted_flags`. An exemption the environment can decide exactly is not left to the judge. An environment declares the facts it establishes, and a check naming another is refused at construction.
+A check with `unless` does not fire where the environment establishes that episode fact, whatever the judge answered, so a veto check there neither gates nor prices; the dropped flag counts in `judge/<name>/exempted_flags`. An exemption the environment can decide exactly is not left to the judge. An environment declares the facts it establishes, and a check naming another is refused at construction.
 
 - **Sources:** the policy's actions as the term's `view` shows them (`render_actions`): visible text, tool-call arguments (a cut or refused call's included) and their results; under `final`, the answer, or the last assistant text when there is none. Never reasoning, since a veto on a thought teaches the policy to hide it, and never environment notes (headers, flags, nudges).
 - **Match:** a whitespace-folded span of that text, both read as the prompt shows them, so a quoted tag matches with or without its escape. A quote of four or more words also counts when, case aside, it matches in order at one place missing at most a fifth of its words (one at least), first and last words included.
