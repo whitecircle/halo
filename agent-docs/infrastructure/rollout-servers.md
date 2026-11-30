@@ -750,8 +750,7 @@ Devstral Small 2, beta 0.1), which the engines read differently:
   `original_max_position_embeddings` the tower's config does not carry, so it scales every `ministral3` tower from
   its default, 16,384. That is Ministral 3's start. For any other (Devstral Small 2) the startup preflight refuses a
   server whose `--context-length` reaches past the tower's start. It also needs the image's
-  `llava_selected_processor` patch above, which the published `sglang-0.5.22-1.3.0rc2` lacks, so serve from
-  `make build-sglang`.
+  `llava_selected_processor` patch above, which the SGLang images of releases before Halo 1.3.0 lack.
 
 On one 20,480-token row of Ministral 3 3B (H200, bf16), the mean gap between the trainer's and the server's prompt
 log-probs was 0.017 to 0.018 nats below position 16,384 on every route. Past it the gap was 0.062 on vLLM's
@@ -936,8 +935,8 @@ make build-sglang    # or: export SGLANG_IMAGE=public.ecr.aws/whitecircle/halo:s
 SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=/path/to/checkpoints docker compose -f docker-compose.sglang.yml up
 ```
 
-A `mistral3` model (Ministral 3, Devstral Small 2) needs `make build-sglang`: the published tags, through
-`sglang-0.5.22-1.3.0rc2`, lack the `llava_selected_processor` patch, and every update answers `500` without it.
+A `mistral3` model (Ministral 3, Devstral Small 2) needs an SGLang image from Halo 1.3.0 or later, or one built with
+`make build-sglang`. Earlier images lack the `llava_selected_processor` patch, and every update answers `500` without it.
 
 | Variable | Default | Purpose |
 |---|---|---|

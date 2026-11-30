@@ -104,8 +104,8 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     MISSING_PATCH_EFFECTS = {
         "llava_selected_processor": (
             "without it every update answers 500, as LlavaMultimodalProcessor has no mm_preprocess_cache for the cache "
-            "clear after the load, and the published sglang-0.5.22-1.3.0rc2 image lacks it. Serve from an image built "
-            "from this tree (make build-sglang)."
+            "clear after the load, and SGLang images published before Halo 1.3.0 lack it. Pull the 1.3.0 SGLang image "
+            "or a later one, or serve from an image built from this tree (make build-sglang)."
         ),
     }
     # ministral3.py reads the scale's start as the tower config's top-level ``original_max_position_embeddings``, a

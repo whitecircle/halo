@@ -101,14 +101,16 @@ def test_an_sglang_image_without_the_mix_up_patch_is_refused_for_a_family_that_n
 
 
 def test_an_sglang_image_without_the_llava_patch_names_the_500_and_the_build():
-    """The published image lacks the patch, so pulling it is no remedy, and the failure is a 500 on every update."""
+    """An image without the patch fails every update with a 500, and the refusal names the release that has it and the
+    build."""
     server = FakeSGLangServer()
     try:
         server.image_patches = ["hyperconnection_mix_up"]
         with pytest.raises(ValueError, match="lacks the llava_selected_processor patch") as refused:
             _verify(server, SGLangWeightSyncClient, is_moe=False, patches=frozenset({"llava_selected_processor"}))
         message = str(refused.value)
-        assert "every update answers 500" in message and "sglang-0.5.22-1.3.0rc2 image lacks it" in message, message
+        assert "every update answers 500" in message and "published before Halo 1.3.0 lack it" in message, message
+        assert "Pull the 1.3.0 SGLang image" in message, message
         assert "an image built from this tree (make build-sglang)" in message, message
         assert "part of the model keeps serving launch weights" not in message, message
     finally:
