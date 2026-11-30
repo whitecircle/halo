@@ -1,5 +1,4 @@
-"""The guard on a toolkit forward written against one transformers release, so a release that moved it fails at load,
-and the cache keyword such a forward takes and hands on: ``cache``, or a legacy name a caller or remote code uses."""
+"""The guard on a toolkit forward written against one transformers release, so a release that moved it fails at load."""
 
 import functools
 import inspect
