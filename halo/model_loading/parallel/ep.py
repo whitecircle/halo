@@ -44,9 +44,8 @@ from halo.model_loading.parallel.whole_model import (
     move_model_to_local_device,
 )
 from halo.models.moe.config_fields import require_expert_count
-from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.filesystem import fs_aware_main_first
-from halo.runtime.load_coordination import timed_global_load
+from halo.runtime.load_coordination import joined_node_load, timed_global_load
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -237,14 +236,19 @@ def load_ep_model_random_init(
         f"{counts[WeightAction.EXPERT_SHARD]} expert-sharded, {counts[WeightAction.REPLICATE]} whole, "
         f"{counts[WeightAction.IGNORE]} other ranks'"
     )
-    weights_already_sharded = draw_planned_weights(
-        shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
-    )
-    # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.
-    cast_loaded_parameters(shell, dtype, keep_fp32=pc.fp32_non_ep_params, ep_wrapped=True)
-    model = apply_ep_layers(shell, ep_config, weights_already_sharded=weights_already_sharded)
-    reject_across_ranks(stranded_on_meta(model, f"EP random init (rank {rank})"), "EP random init")
-    model = move_model_to_local_device(model)
+    # Node-throttled as load_whole_model's draw is: a rank holds its CPU copy until the move, so a node's ranks draw a
+    # batch at a time. The region is collective-free, and its exit raises a rank's failure on every rank.
+    with joined_node_load(f"Keyed random init of {type(shell).__name__}", pc.max_concurrent_loading):
+        weights_already_sharded = draw_planned_weights(
+            shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
+        )
+        # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.
+        cast_loaded_parameters(shell, dtype, keep_fp32=pc.fp32_non_ep_params, ep_wrapped=True)
+        model = apply_ep_layers(shell, ep_config, weights_already_sharded=weights_already_sharded)
+        stranded = stranded_on_meta(model, f"EP random init (rank {rank})")
+        if stranded is not None:
+            raise RuntimeError(stranded)
+        model = move_model_to_local_device(model)
     finalize_loaded_model(model, weights_dir=None)
     logger.info(f"[Rank {rank}] EP random init complete")
     return model
