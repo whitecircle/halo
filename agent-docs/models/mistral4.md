@@ -1,8 +1,8 @@
-# Mistral4 (text backbone of Mistral3 VLMs)
+# Mistral4 (text backbone of Mistral Small 4)
 
-`Mistral4ForCausalLM` is the text side of `Mistral3ForConditionalGeneration` — the LM in `mistralai/Mistral-Small-4-*` and any `mistral3` VLM. It is a DeepSeek-V3 clone: softmax + group-topk routing with an always-on shared expert, MLA (multi-head latent attention) with llama-4 logarithmic position scaling, and YARN RoPE.
+`Mistral4ForCausalLM` is the text side of `Mistral3ForConditionalGeneration` — the LM in `mistralai/Mistral-Small-4-*` and any other `mistral3` VLM with a `mistral4` text tower. It is a DeepSeek-V3 clone: softmax + group-topk routing with an always-on shared expert, MLA (multi-head latent attention) with llama-4 logarithmic position scaling, and YARN RoPE.
 
-A `mistral3` checkpoint whose tower is dense is no Mistral 4: Ministral 3 and Devstral Small 2 wrap `ministral3`, Mistral Small 3.x wraps `mistral`. `find_moe_family_spec_for_config` and `ep_layer_classes_for_config` resolve the family through the text tower, so such a tower gets no family and no EP layer, and `quantize_to_lowp` exports it as dense. The `mistral3` spelling stays on this spec for the lookups that read a checkpoint's root type alone (the sharded EP save, `merge_ep_shards`, the expert-adapter streaming merge), which Mistral Small 4 needs.
+A `mistral3` checkpoint whose tower is dense is no Mistral 4: [Ministral 3](ministral3.md) and Devstral Small 2 wrap `ministral3`, Mistral Small 3.x wraps `mistral`. `find_moe_family_spec_for_config` and `ep_layer_classes_for_config` resolve the family through the text tower, so such a tower gets no family and no EP layer, and `quantize_to_lowp` exports it as dense. The `mistral3` spelling stays on this spec for the lookups that read a checkpoint's root type alone (the sharded EP save, `merge_ep_shards`, the expert-adapter streaming merge), which Mistral Small 4 needs.
 
 Online and environmental GRPO take a full-weight sync of the `ministral3` tower on both engines (`synced_dense_towers` on this spec), measured on Ministral 3 and admitted by type for Devstral Small 2 ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). They refuse a `mistral` tower before the load, as no engine row has run one, and refuse `rollout_adapter_sync` on either ([Construction gates](../infrastructure/rollout-servers.md#construction-gates)). A `ministral3` tower applies the same llama-4 query scale as Mistral 4, so `attention_reads_row_positions` holds for both, read off a nonzero `llama_4_scaling_beta` in `rope_parameters` (Devstral 2 123B's is 0). `ministral3` is a packing-measured dense type (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`).
 
@@ -73,7 +73,7 @@ Both `Mistral3ForConditionalGeneration` and `Mistral4ForCausalLM` are registered
 
 | `model_type` | Class |
 |---|---|
-| `mistral3` | `Mistral3ForConditionalGeneration` (Pixtral vision + Mistral4 text) |
+| `mistral3` | `Mistral3ForConditionalGeneration` (Pixtral vision + Mistral4 text, or a dense `ministral3` text tower: [Ministral 3](ministral3.md)) |
 | `mistral4` | `Mistral4ForCausalLM` (text only — `mistral4` *is* the Mistral text decoder, so nothing is lost) |
 
 Pass `model_class=` to override; the same resolver backs `scripts/before_training/patch_vocab.py`.

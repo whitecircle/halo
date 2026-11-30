@@ -65,7 +65,6 @@ def _attached(name: str, path, *, ep_config=None):
         source=ModelSource(str(path), None, str(path)),
         dtype=torch.bfloat16,
         wraps_experts=ep_config is not None,
-        init_from_scratch=False,
         preserve_checkpoint_precision=False,
     )
     return model

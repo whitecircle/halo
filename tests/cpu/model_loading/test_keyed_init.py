@@ -1,18 +1,6 @@
-"""The keyed random init a from-scratch run draws (issue #146):
-- every family's tensors are all drawn, constants exactly as ``from_config`` sets them and random ones from the same
-  distribution,
-- the draw depends only on the seed and the model, not on the global random state, which it leaves as it found it,
-  DeepSeek-V4's routing table included,
-- an expert drawn alone, as a rank holding a slice of the bank will draw it, equals its slice of the whole draw,
-- no expert or layer starts as a copy of another,
-- a tied pair is drawn once, by the embedding, as ``from_config`` leaves it,
-- every fused expert bank the EP roster claims is drawn as one, Gemma 4's claimed experts module included,
-- DeepSeek-V4's token-indexed routing table holds distinct experts per token,
-- the key scheme is pinned to golden values,
-- every MoE family's draw, through the EP patch, its gathered save and back through stock ``from_pretrained``, is the
-  draw,
-- two gloo ranks that enter ``load_whole_model`` with different global seeds hold the same weights.
-Tiny models on CPU."""
+"""The keyed random init a from-scratch run draws, on tiny models of every family on CPU: what it draws against
+``from_config``, its independence from the global random state and the layout, its key scheme, the slice of a bank a
+sharded loader draws, and its round trip through the EP patch and the gathered save."""
 
 from __future__ import annotations
 
@@ -155,9 +143,10 @@ def _keyed_from(config, seed: int = SEED, name: str = "qwen3_moe") -> nn.Module:
     )
 
 
-@pytest.mark.parametrize("name", ["qwen3_moe", "deepseek_v4"])
+@pytest.mark.parametrize("name", ["qwen3_moe", "deepseek_v4", "qwen3_next"])
 def test_the_draw_ignores_the_global_random_state_and_leaves_it_as_it_was(name):
-    """DeepSeek-V4 holds its routing table to its key as well, which ``_init_weights`` never draws."""
+    """DeepSeek-V4 holds its routing table to its key as well, which ``_init_weights`` never draws. Qwen3-Next's
+    constructor draws on CPU before the meta shell takes its tensors."""
     config = _config(name)
     torch.manual_seed(0)
     before = torch.random.get_rng_state()
@@ -226,26 +215,58 @@ def test_a_token_indexed_routing_table_holds_distinct_experts_per_token():
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
-def test_an_expert_drawn_alone_equals_its_slice_of_the_whole_draw(name):
-    """The draw a rank holding the upper half of every bank makes (ep2's rank 1): only those experts, keyed by their
-    global index. The lower half stays as it was."""
+def test_a_bank_holding_a_slice_draws_its_experts_as_the_whole_draw(name):
+    """The draw a rank holding the upper half of every bank makes (ep2's rank 1): its bank tensors hold only those
+    experts' rows, each drawn keyed by its global index, the generator stepping past the experts it does not hold."""
     model = _keyed(name)
     banks = _banks_or_skip(model)
     order = {module_name: (module, init_fn) for module_name, module, init_fn in init_order(model)}
     for bank, num_experts in banks.items():
         module, init_fn = order[bank]
         whole = {n: p.detach().clone() for n, p in module.named_parameters(recurse=False)}
-        with torch.no_grad():
-            for param in module.parameters(recurse=False):
-                param.fill_(float("nan"))
         upper = range(num_experts // 2, num_experts)
+        banked = [n for n, p in whole.items() if p.dim() > 0 and p.shape[0] == num_experts]
+        for param_name in banked:
+            slice_ = torch.full_like(whole[param_name][upper.start :], float("nan"))
+            setattr(module, param_name, nn.Parameter(slice_, requires_grad=False))
         with torch.no_grad():
-            draw_module(module, init_fn, seed=SEED, name=bank, num_experts=num_experts, experts=upper)
-        for param_name, param in module.named_parameters(recurse=False):
-            if param.shape[0] != num_experts:
-                continue
-            assert torch.equal(param[upper.start :], whole[param_name][upper.start :]), f"{bank}.{param_name}"
-            assert torch.isnan(param[: upper.start]).all(), f"{bank}.{param_name}: drew experts outside the slice"
+            draw_module(
+                module,
+                init_fn,
+                seed=SEED,
+                name=bank,
+                num_experts=num_experts,
+                sliced=dict.fromkeys(banked, upper),
+            )
+        for param_name in banked:
+            held = getattr(module, param_name)
+            assert held.shape[0] == len(upper), f"{bank}.{param_name}: the draw resized the slice"
+            assert torch.equal(held, whole[param_name][upper.start :]), f"{bank}.{param_name}"
+
+
+class _BankWithAScale(nn.Module):
+    """A fused bank that also owns a tensor without an expert axis, which no tiny family's bank does."""
+
+    def __init__(self, rows: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(rows, 3, 2))
+        self.scale = nn.Parameter(torch.empty(5))
+
+
+def _init_bank_then_scale(module: nn.Module) -> None:
+    nn.init.normal_(module.weight)
+    nn.init.normal_(module.scale)
+
+
+def test_a_tensor_without_an_expert_axis_draws_alike_beside_a_slice():
+    """Drawn once, keyed on the module, after the init has drawn the experts' rows: beside a slice of the bank it must
+    step the generator past every expert's rows, or it starts where a smaller draw left off."""
+    whole, half = _BankWithAScale(4), _BankWithAScale(2)
+    with torch.no_grad():
+        draw_module(whole, _init_bank_then_scale, seed=SEED, name="bank", num_experts=4)
+        draw_module(half, _init_bank_then_scale, seed=SEED, name="bank", num_experts=4, sliced={"weight": range(2, 4)})
+    assert torch.equal(half.weight, whole.weight[2:])
+    assert torch.equal(half.scale, whole.scale)
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))

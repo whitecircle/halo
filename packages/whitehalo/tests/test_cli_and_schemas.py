@@ -11,6 +11,7 @@ import pytest
 from whitehalo.api import HaloClient, export_schemas
 from whitehalo.cli import run_cli
 from whitehalo.codec import decode_json, encode_json
+from whitehalo.docker_api import UnixSocketEndpoint
 from whitehalo.errors import ErrorCode, ExitCode
 from whitehalo.types import (
     BuiltinExample,
@@ -181,3 +182,114 @@ def test_cli_shell_json_routes_command_stdout_to_stderr_and_negative_overrides_w
     assert run_cli(["version", "--format", "json", "--", "--stray"]) == int(ExitCode.USAGE)
     with pytest.raises(ValueError, match="finite"):
         ProbeServerRequest(endpoint=EndpointUrl(value="http://127.0.0.1:8000"), timeout_seconds=float("nan"))
+
+
+def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_warnings_render_in_text(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
+        # Defect 1 & secret hygiene: --request-json + --env must reject without executing or leaking the value
+        rc = run_cli(
+            [
+                "shell",
+                "--request-json",
+                '{"command":["echo","EXECUTED"]}',
+                "--dry-run",
+                "--env",
+                "API_KEY=never-leak-this",
+                "--format",
+                "json",
+            ],
+            client=client,
+        )
+        assert rc == int(ExitCode.USAGE)
+        captured = capsys.readouterr()
+        assert "EXECUTED" not in captured.out
+        assert "EXECUTED" not in captured.err
+        assert "never-leak-this" not in captured.out
+        assert "--dry-run" in captured.out
+        assert "--env" in captured.out
+
+        # Defect 10: --run_name=007 stays "007", not 7; --version=1.20 stays "1.20"
+        rc_ov = run_cli(
+            [
+                "launch",
+                "sft",
+                "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
+                "--dry-run",
+                "--format",
+                "json",
+                "--",
+                "--run_name=007",
+                "--version=1.20",
+            ],
+            client=client,
+        )
+        assert rc_ov == int(ExitCode.OK)
+        resp_ov = decode_json(capsys.readouterr().out, CliResponse[RunResult])
+        assert resp_ov.data is not None
+        assert "--run_name=007" in resp_ov.data.plan.argv
+        assert "--version=1.20" in resp_ov.data.plan.argv
+
+        # Defect 8: --env secret is redacted in JSON and not echoed after foreground text run
+        rc_env = run_cli(
+            [
+                "shell",
+                "--env",
+                "API_KEY=super-secret-token",
+                "--format",
+                "json",
+                "--dry-run",
+            ],
+            client=client,
+        )
+        assert rc_env == int(ExitCode.OK)
+        env_out = capsys.readouterr().out
+        assert "super-secret-token" not in env_out
+        assert "<redacted>" in env_out
+
+    # Defect 5: plan warnings render to stderr in text mode
+    absent = UnixSocketEndpoint(socket_path=tmp_path / "absent.sock")
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_endpoint=absent) as docker_client:
+        rc_warn = run_cli(
+            [
+                "launch",
+                "sft",
+                "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
+                "--arch",
+                "blackwell",
+                "--scratch",
+                "none",
+                "--dry-run",
+                "--format",
+                "text",
+            ],
+            client=docker_client,
+        )
+        assert rc_warn == int(ExitCode.OK)
+        warn_cap = capsys.readouterr()
+        assert "warning:" in warn_cap.err
+        assert "No scratch volume" in warn_cap.err
+        assert "warning: Dry run without a container engine" in warn_cap.err
+
+
+def test_cli_parses_the_container_host_only_for_commands_that_reach_the_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DOCKER_HOST", "ssh://me@gpu-node")
+    monkeypatch.setenv("HALO_IN_CONTAINER", "0")
+    probe = ["probe-server", "http://127.0.0.1:9", "--timeout", "1", "--format", "json"]
+    assert run_cli(probe) == int(ExitCode.SERVER_UNREACHABLE)
+    dry = ["launch", "sft", "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml", "--arch", "blackwell", "--dry-run"]
+    assert run_cli([*dry, "--format", "json"]) == int(ExitCode.USAGE)
+    assert "ssh://me@gpu-node" in capsys.readouterr().out
+
+    monkeypatch.setenv("HALO_IN_CONTAINER", "1")
+    assert run_cli(["shell", "--scratch", "none", "--format", "json", "--", sys.executable, "-c", "pass"]) == 0
+    assert run_cli(["images", "--format", "json"]) == int(ExitCode.OK)
+    run_cli(["doctor", "--scratch", "none", "--env-file", "none", "--format", "json"])
+    assert "invalid_request" not in capsys.readouterr().out

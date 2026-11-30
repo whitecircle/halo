@@ -14,7 +14,7 @@ import torch
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.introspection.loops import layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
-from halo.models.introspection.unwrapping import unwrap_toolkit_wrappers
+from halo.models.introspection.unwrapping import CP_ATTENTION_INNER_ATTR, unwrap_toolkit_wrappers
 
 # The key/value head split a GatedDeltaNet mixer is built from. Kimi Delta Attention also spells its layers
 # ``linear_attention`` but declares a single ``linear_num_heads``.
@@ -390,8 +390,21 @@ def attention_call(module: torch.nn.Module) -> AttentionCall | None:
 
 
 def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
-    """Read per module, so a pipeline stage reports its own layers and a Ulysses wrapper the module it wraps."""
-    return {call for call in map(attention_call, model.modules()) if call is not None}
+    """Read per module, so a pipeline stage reports its own layers. A Ulysses wrapper makes the call of the module it
+    wraps over its rank's share of the heads, which FA4's backward keys on once it packs them."""
+    modules = list(model.modules())
+    cp_shards = {
+        id(getattr(module, CP_ATTENTION_INNER_ATTR)): module.cp_size
+        for module in modules
+        if hasattr(module, CP_ATTENTION_INNER_ATTR) and hasattr(module, "cp_size")
+    }
+    calls = set()
+    for module in modules:
+        call = attention_call(module)
+        if call is not None:
+            shards = cp_shards.get(id(module), 1)
+            calls.add(call._replace(heads=call.heads // shards, kv_heads=call.kv_heads // shards))
+    return calls
 
 
 def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int]]:

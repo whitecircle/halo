@@ -9,6 +9,7 @@ from transformers.models.glm5_next import modeling_glm5_next
 
 from halo.models.attention import tree_sparse
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 _stock_forward = modeling_glm5_next.Glm5NextTextIndexer.forward
 
@@ -71,4 +72,7 @@ def _forward(indexer, hidden_states, q_resid, attention_mask, cache):
 
 def patch_glm5_next_indexer() -> None:
     """Idempotent."""
+    verify_upstream_parameters(
+        _stock_forward, ("self", "hidden_states", "q_resid", "attention_mask", "cache"), "_forward"
+    )
     patch_layer_forward(modeling_glm5_next.Glm5NextTextIndexer, _forward)

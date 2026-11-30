@@ -11,8 +11,9 @@ everything but the host-runnable gates ([Contributing → Ground rules](../contr
 
 All five are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
 (anonymous pulls, no AWS account; [Registry](#registry)), or build credential-free from source
-([Building](#building)) under these local names. The images are x86_64-only: Grace-based GB200/GB300
-hosts (aarch64) need an arm64 build the Dockerfile does not provide.
+([Building](#building)) under these local names. A published image holds its release's dependencies, so it runs
+the checkout of its own release tag, and a checkout of `main` needs an image built from it. The images are
+x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does not provide.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
 tiers run on 580.159.03), and the NVIDIA Container Toolkit.
@@ -107,7 +108,7 @@ docker run -d --rm --name <job> \
 |-----------|--------|-----------|
 | Base NGC `nvcr.io/nvidia/pytorch:26.03-py3` (Ubuntu 24.04, Python 3.12, CUDA 13.2) | Yes | Yes |
 | PyTorch 2.11.0+cu130 (reinstalled from the cu130 index over the base's build) | Yes | Yes |
-| Transformers 5.24.1 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.18.1 · sentence-transformers 6.1.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
+| Transformers 5.24.1 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.22.0 · sentence-transformers 6.1.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
 | Flash Attention 2 | Built from tag `v2.8.3.post1`, split-K kernels stubbed | Inherited from `BASE_IMAGE`, which is the pin; the build asserts it imports |
 | Flash Attention 3 (SM90) | Yes | No |
 | Flash Attention 4 (`flash-attn-4[cu13]==4.0.0b37`, `flash_attn.cute`) | No | Yes |
@@ -119,7 +120,7 @@ docker run -d --rm --name <job> \
 | `nvidia-cutlass-dsl` 4.6.2 (CUDA 13 runtime flavor only) + `quack-kernels` 0.6.4 | Yes | Yes |
 | `flash-linear-attention` 0.6.0 + `causal-conv1d` 1.6.2.post1, built at `uv.lock`'s pins (FLA's Blackwell state-kernel restriction: [Qwen3.5](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) | Yes | Yes |
 | FlashAdamW (`flashoptim==0.1.4`) | Yes | Yes |
-| DeepGEMM (commit `559d79f`, native fp8/fp4 grouped MoE GEMM behind `HALO_DEEPGEMM_NATIVE=1`; JIT-compiles at runtime) | No | Yes |
+| DeepGEMM (2.8.2, commit `5081f85`; native fp8/fp4 grouped MoE GEMM behind `lowp_backend: native`; JIT-compiles at runtime) | No | Yes |
 | Gigatoken tokenizer backend (`gigatoken` 0.9.x, `tokenizer_backend: gigatoken`) | Yes | Yes |
 | uv 0.10.x, AWS CLI v2, bubblewrap (Claude Code via `INSTALL_CLAUDE_CODE=1`, off by default) | Yes | Yes |
 
@@ -281,15 +282,15 @@ docker pull public.ecr.aws/whitecircle/halo:vllm-0.1.dev25249   # Inkling 2 only
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
-Each moving tag has an immutable release pin: `blackwell-1.3.0rc2`, `hopper-1.3.0rc2`, `vllm-0.32.0-1.3.0rc2`,
-`vllm-0.1.dev25249-1.3.0rc2`, `sglang-0.5.22-1.3.0rc2`. There is deliberately no `latest`, which would let a Hopper host pull a
+Each moving tag has an immutable release pin: `blackwell-1.3.0`, `hopper-1.3.0`, `vllm-0.32.0-1.3.0`,
+`vllm-0.1.dev25249-1.3.0`, `sglang-0.5.22-1.3.0`. There is deliberately no `latest`, which would let a Hopper host pull a
 Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
 the trainer's `ncclUniqueId` through a shim at the trainer's module path. Pin a release by pulling its
 tag and retagging it under the local name the `make` targets use:
 
 ```bash
-docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2
-docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 halo:hopper
+docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.0
+docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.0 halo:hopper
 ```
 
 The compose files take the server images from `VLLM_IMAGE` / `SGLANG_IMAGE` (default: the local

@@ -445,7 +445,7 @@ def _run_sft_main(
             plan.attn_default,
             torch.bfloat16,
             sinks_policy=kwargs["sinks_policy"],
-            init_from_scratch=kwargs["init_from_scratch"],
+            sinks_drawn=kwargs["init_from_scratch"],
         )
         return plan
 
@@ -456,7 +456,7 @@ def _run_sft_main(
             kwargs["attn_implementation"],
             kwargs["dtype"],
             sinks_policy=SinksPolicy.from_flags(reset_sinks=kwargs["reset_sinks"], train_sinks=kwargs["train_sinks"]),
-            init_from_scratch=kwargs["init_from_scratch"],
+            sinks_drawn=kwargs["sinks_drawn"],
         )
         raise _Stop
 

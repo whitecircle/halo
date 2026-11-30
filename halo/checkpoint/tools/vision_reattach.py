@@ -28,14 +28,12 @@ from halo.models.mtp.spec import find_mtp_head_spec, stored_tail_keys
 logger = logging.getLogger(__name__)
 
 
-def _declared_text_layout(model_type: str | None) -> CompositeTextLayout | None:
-    spec = find_moe_family_spec(model_type)
-    return None if spec is None else spec.text_only_layout
-
-
 def _require_text_only_export(input_dir: str, trust_remote_code: bool) -> AutoConfig:
     config = AutoConfig.from_pretrained(input_dir, trust_remote_code=trust_remote_code)
-    text_only_type = str(config.model_type).endswith("_text") or _declared_text_layout(config.model_type) is not None
+    spec = find_moe_family_spec(config.model_type)
+    text_only_type = str(config.model_type).endswith("_text") or (
+        spec is not None and spec.text_only_layout is not None
+    )
     if getattr(config, "vision_config", None) is not None or not text_only_type:
         raise ValueError(
             f"{input_dir} is not a text-only export (model_type={config.model_type!r}): it already "
