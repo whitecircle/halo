@@ -34,11 +34,70 @@ ok()   { printf '      %sdone:%s %s\n' "$green" "$plain" "$1"; }
 skip() { printf '      %salready there: %s%s\n' "$dim" "$1" "$plain"; }
 stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
 git_gh() { git -c credential.helper= -c credential.helper='!gh auth git-credential' "$@"; }
+confirm() {  # confirm "<question>": yes with --yes, otherwise asks; the default answer is no
+  [ "$yes" -eq 1 ] && return 0
+  printf '\n      %s [y/N] ' "$1"
+  read -r answer
+  case "$answer" in y|Y|yes) return 0 ;; *) return 1 ;; esac
+}
+
+# The GitHub CLI: with Homebrew if it is there, otherwise the official release for this machine, checked
+# against its published checksum and put in ~/.local/bin. No sudo.
+install_gh() {
+  if command -v brew >/dev/null 2>&1; then
+    brew install gh
+    return
+  fi
+  local os ext arch tag base tmp sum
+  case "$(uname -s)" in
+    Linux) os=linux; ext=tar.gz ;;
+    Darwin) os=macOS; ext=zip ;;
+    *) return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    arm64|aarch64) arch=arm64 ;;
+    armv6l|armv7l) arch=armv6 ;;
+    i386|i686) arch=386 ;;
+    *) return 1 ;;
+  esac
+  command -v curl >/dev/null || return 1
+  tag=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest \
+    | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -n 1)
+  [ -n "$tag" ] || return 1
+  base="gh_${tag}_${os}_${arch}"
+  tmp=$(mktemp -d)
+  curl -fsSL "https://github.com/cli/cli/releases/download/v$tag/$base.$ext" -o "$tmp/$base.$ext" || return 1
+  curl -fsSL "https://github.com/cli/cli/releases/download/v$tag/gh_${tag}_checksums.txt" -o "$tmp/sums" || return 1
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum "$tmp/$base.$ext"); else sum=$(shasum -a 256 "$tmp/$base.$ext"); fi
+  grep -q "^${sum%% *}  $base.$ext\$" "$tmp/sums" || { rm -rf "$tmp"; return 1; }
+  if [ "$ext" = zip ]; then unzip -q "$tmp/$base.$ext" -d "$tmp"; else tar -xzf "$tmp/$base.$ext" -C "$tmp"; fi
+  mkdir -p "$HOME/.local/bin"
+  cp "$tmp/$base/bin/gh" "$HOME/.local/bin/gh"
+  chmod 755 "$HOME/.local/bin/gh"
+  rm -rf "$tmp"
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) export PATH="$HOME/.local/bin:$PATH"
+       printf '      %sadd ~/.local/bin to your PATH to use gh outside this script%s\n' "$dim" "$plain" ;;
+  esac
+}
 
 step 1 "Your GitHub account"
 command -v git >/dev/null || stop "git is not installed."
-command -v gh >/dev/null || stop "the GitHub CLI is not installed. Get it at https://cli.github.com and run: gh auth login"
-gh auth status >/dev/null 2>&1 || stop "the GitHub CLI is not signed in. Run: gh auth login"
+if ! command -v gh >/dev/null; then
+  printf '      The GitHub CLI (gh) is not installed. The script uses it to fork and create repositories.\n'
+  confirm "Install it now?" || stop "nothing was changed. Install it from https://cli.github.com and run the script again."
+  install_gh || stop "gh could not be installed here. Install it from https://cli.github.com and run the script again."
+  command -v gh >/dev/null || stop "gh was installed but is not on your PATH. Open a new terminal and run the script again."
+  ok "installed $(gh --version | head -n 1)"
+fi
+if ! gh auth status >/dev/null 2>&1; then
+  printf '      The GitHub CLI is not signed in.\n'
+  confirm "Sign in to GitHub now?" || stop "nothing was changed. Run: gh auth login, then run the script again."
+  gh auth login --hostname github.com --git-protocol https --web
+  gh auth status >/dev/null 2>&1 || stop "the GitHub CLI is still not signed in. Run: gh auth login, then run the script again."
+fi
 login=$(gh api user --jq .login)
 user_id=$(gh api user --jq .id)
 ok "signed in as $login"
