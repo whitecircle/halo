@@ -423,17 +423,15 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         info=info_x86,
         images={
             "halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=()),
-            "halo:blackwell-1.3.0rc2": InspectedImage(
-                image_id="new", size_bytes=1, version_label="1.3.0rc2", repo_tags=()
-            ),
+            "halo:blackwell-1.3.0": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.0", repo_tags=()),
         },
         remote=True,
     )
     with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_pinned, cwd=tmp_path) as client:
         report = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
         assert report.ok is True
-        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.0rc2"
-        assert report.image_version == "1.3.0rc2"
+        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.0"
+        assert report.image_version == "1.3.0"
         assert any(c.name == "gpu_hardware" and c.status is CheckStatus.SKIP for c in report.checks)
 
     # 2. ARM64 host fails host_architecture check deterministically
@@ -464,9 +462,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
     fake_arm_custom = _FakeEngineClient(
         info=info_arm,
         images={
-            custom_arm_ref.full_name: InspectedImage(
-                image_id="arm", size_bytes=1, version_label="1.3.0rc2", repo_tags=()
-            )
+            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.0", repo_tags=())
         },
         remote=True,
     )
@@ -475,7 +471,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         assert report_custom.ok is True
         assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
 
-    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0rc2)
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0)
     fake_stale = _FakeEngineClient(
         info=info_x86,
         images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},
