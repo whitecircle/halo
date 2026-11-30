@@ -129,6 +129,7 @@ _DEFAULT_SETUP = SetupRequest()
 _DEFAULT_IMAGES = ImagesRequest()
 _DEFAULT_JOBS = JobsRequest()
 _DEFAULT_SHELL = ShellRequest()
+_CPU_ONLY_HINT = "CPU-only work runs with `--gpus cpu` on `whitehalo launch` or `shell`, the default of `run`."
 _ENGINE_UNREACHABLE = (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError)
 
 
@@ -334,7 +335,7 @@ class HaloClient:
                     name="gpu_hardware",
                     status=CheckStatus.FAIL,
                     summary=gpu_probe.error,
-                    hint="Verify NVIDIA drivers and `nvidia-smi` (or pass `--gpus cpu` for CPU-only tools).",
+                    hint=f"Verify NVIDIA drivers and `nvidia-smi`. {_CPU_ONLY_HINT}",
                     error_code=ErrorCode.GPU_UNAVAILABLE,
                     exit_code=ExitCode.GPU_UNAVAILABLE,
                 )
@@ -345,7 +346,7 @@ class HaloClient:
                     name="gpu_hardware",
                     status=CheckStatus.FAIL,
                     summary="No NVIDIA GPUs detected via `nvidia-smi`.",
-                    hint="Verify GPU hardware and driver installation (or pass `--gpus cpu` for CPU-only tools).",
+                    hint=f"Verify GPU hardware and driver installation. {_CPU_ONLY_HINT}",
                     error_code=ErrorCode.GPU_UNAVAILABLE,
                     exit_code=ExitCode.GPU_UNAVAILABLE,
                 )

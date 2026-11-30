@@ -149,7 +149,7 @@ The commands below run inside a container started from the image, so the host ne
 There are two CLIs — which one you call depends on where you are running:
 
 - **`halo`** is baked **inside the Halo container** (where PyTorch, FlashAttention, and DeepEP live). It selects `python`, `torchrun`, or `accelerate launch` and runs the training script directly.
-- **`whitehalo`** (`pip install whitehalo`, CLI + Python SDK) runs on your **host** (or inside cloud containers like Modal / Hugging Face Jobs) with zero `torch` or CUDA install on the host. On a host, `whitehalo launch` wraps Docker or rootless Podman with GPU, `--shm-size`, `--ulimit`, and scratch mounts and delegates to `halo launch` inside the container; inside a Halo container it automatically runs `halo launch` directly. See [`whitehalo` docs](human-docs/whitehalo.md).
+- **`whitehalo`** (`pip install whitehalo`, CLI + Python SDK) runs on your **host** with zero `torch` or CUDA install on the host. On a host, `whitehalo launch` wraps Docker or rootless Podman with GPU, `--shm-size`, `--ulimit`, and scratch mounts and delegates to `halo launch` inside the container; inside a Halo container it runs `halo launch` directly. In any other container, such as a Modal or Hugging Face Jobs sandbox built from another image, it needs a Docker or Podman daemon it can reach. See [`whitehalo` docs](human-docs/whitehalo.md).
 
 Inside a Halo container, `halo launch` takes a training method and a YAML config:
 

@@ -728,6 +728,7 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
         assert rep.ok is False
         gpu_chk = next(c for c in rep.checks if c.name == "gpu_hardware")
         assert gpu_chk.status is CheckStatus.FAIL and gpu_chk.exit_code is ExitCode.GPU_UNAVAILABLE
+        assert gpu_chk.hint is not None and "`--gpus cpu` on `whitehalo launch` or `shell`" in gpu_chk.hint
 
         # Image missing + <50 GiB free -> container_storage FAIL with ExitCode 21, and setup() raises InsufficientDiskError
         class _EmptyImgClient(_SysboxFakeClient):

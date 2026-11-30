@@ -100,6 +100,12 @@ A dry run that cannot reach the engine still prints a plan, with a warning. A
 real run asks the engine whether it needs `--runtime nvidia`, whether it is
 rootless and which image tag it holds, so its command may differ.
 
+whitehalo counts a process as inside a Halo container when it finds
+`/.dockerenv` or `/run/.containerenv` and two of `/etc/cuda_arch`,
+`/workspace/scripts/training` and `halo` on `PATH`. `HALO_IN_CONTAINER=1` or `0`
+overrides the check. In any other container it runs in Docker mode and needs a
+Docker or Podman daemon it can reach.
+
 ## Python SDK
 
 Every request, option, and report is a strictly typed frozen `msgspec.Struct`
