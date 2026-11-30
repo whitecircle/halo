@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import dataclasses
+import importlib
 import json
 import os
 import pickle
@@ -16,7 +17,7 @@ import ray
 
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment, NativeToolUseEnvironment
-from halo.environments.registry import build_environment
+from halo.environments.registry import build_environment, register_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts import ray_actors
 from halo.environments.rollouts.episode_loop import RolloutResult, TurnGeneration, step_context_from_generation
@@ -205,6 +206,53 @@ async def test_a_node_without_a_scorers_key_fails_the_pool_start(monkeypatch):
             max_concurrent_rollouts=2,
         )
         with pytest.raises(RuntimeError, match=f"no API key — set {whitecircle.API_KEY_VARIABLE}"):
+            await manager.start()
+        await manager.shutdown()
+    finally:
+        ray.shutdown()
+
+
+_FACTORY_MODULE = """
+from halo.environments.registry import build_environment
+
+
+def build(config):
+    return build_environment("react_math", config)
+"""
+
+
+def test_an_unknown_name_raises_before_ray_starts():
+    if ray.is_initialized():
+        ray.shutdown()
+    with pytest.raises(ValueError, match="Unknown environment type: 'no_such_env'. Available types: \\["):
+        RolloutManager(1, "no_such_env", {}, ["http://localhost:8000"], RolloutConfig(), 1)
+    assert not ray.is_initialized()
+
+
+async def test_a_type_registered_in_this_process_builds_in_the_actors(isolated_registry, tmp_path, monkeypatch):
+    """An actor is a fresh process whose registry holds only the built-ins, so the manager resolves a name here and the
+    actors build from the factory. One defined in this process travels by value; one from a module travels by
+    reference, and an actor that cannot import the module fails the start naming it."""
+    shipped, local_only = tmp_path / "shipped", tmp_path / "local_only"
+    for directory, module in ((shipped, "shipped_envs"), (local_only, "local_only_envs")):
+        directory.mkdir()
+        (directory / f"{module}.py").write_text(_FACTORY_MODULE)
+        monkeypatch.syspath_prepend(str(directory))
+    register_environment("by_value_math", lambda config: build_environment("react_math", config))
+    register_environment("shipped_math", importlib.import_module("shipped_envs").build)
+    register_environment("local_only_math", importlib.import_module("local_only_envs").build)
+    if ray.is_initialized():
+        ray.shutdown()
+    # The actors' workers see the shipped module's directory alone.
+    ray.init(**ray_init_kwargs(num_cpus=2, runtime_env={"env_vars": {"PYTHONPATH": str(shipped)}}))
+    try:
+        for name in ("by_value_math", "shipped_math"):
+            manager = RolloutManager(1, name, {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
+            await manager.start()
+            await manager.shutdown()
+
+        manager = RolloutManager(1, "local_only_math", {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
+        with pytest.raises(ray.exceptions.RayError, match="needs module 'local_only_envs'.*importable on every node"):
             await manager.start()
         await manager.shutdown()
     finally:
