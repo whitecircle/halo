@@ -306,6 +306,14 @@ INKLING2_PP = PPFamilySpec(
         "does not carry."
     ),
 )
+INKLING2_LOOP_PP = PPFamilySpec(
+    hf_module_names=("Inkling2LoopTextModel",),
+    refusal=(
+        "Inkling-2-Mini carries Inkling 2's block_states stack across every layer, and its looped layers run once "
+        "per pass, each pass restarting from the pre-loop hidden and block states and reading the previous pass's "
+        "block states, so a stage would hold state from layers on other stages."
+    ),
+)
 # Nothing in the loop indexes by list position (masks are loop-invariant, per-layer state hangs off
 # each module's own layer_idx), so any split offset is exact.
 DEEPSEEK_V4_PP = PPFamilySpec(
@@ -362,6 +370,7 @@ PP_FAMILY_SPECS = (
     GEMMA4_PP,
     GLM5_NEXT_PP,
     INKLING2_PP,
+    INKLING2_LOOP_PP,
     NEMOTRON_H_PP,
     QWEN4_EXP_PP,
 )

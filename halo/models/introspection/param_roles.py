@@ -16,6 +16,8 @@ EMBEDDING_HEAD_MARKERS: tuple[str, ...] = (
     "score",
 )
 
+# Declared on a decoder-layer class whose forward takes an fp32 tensor a bf16 cast would change: the FSDP2 wrap then
+# leaves its forward-input cast off, so the tensor reaches the layer as one process hands it over.
 FP32_INTERLAYER_RESIDUAL_ATTR = "_fp32_interlayer_residual"
 
 

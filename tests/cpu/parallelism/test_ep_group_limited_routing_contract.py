@@ -112,6 +112,7 @@ def test_the_roster_routing_this_way_is_exactly_the_families_that_do():
         "EPMistral4MoELayer",
         "EPGlm5NextMoELayer",
         "EPInkling2MoELayer",
+        "EPInkling2LoopMoELayer",
         "EPNemotronHMoELayer",
         "EPStep3p7MoELayer",
     }

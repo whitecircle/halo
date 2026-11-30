@@ -32,12 +32,17 @@ def _scoring_client(client):
 
 def _trainer_logps(trainer, token_ids: list[int]) -> list[float]:
     """COLLECTIVE: every rank scores the same row. Log-probs of ``token_ids[1:]`` given the first token, in the model's
-    current train/eval mode, as the loss path's own recomputation runs."""
+    current train/eval mode and at temperature 1.0 so they match the engine's raw pre-sampler prefill log-probs."""
     ids = torch.tensor([token_ids], device=trainer.accelerator.device)
-    with torch.no_grad():
-        logps, _entropies, _aux = trainer._get_per_token_logps_and_entropies(
-            trainer.model, ids, torch.ones_like(ids), len(token_ids) - 1
-        )
+    saved_temperature = trainer.temperature
+    trainer.temperature = 1.0
+    try:
+        with torch.no_grad():
+            logps, _entropies, _aux = trainer._get_per_token_logps_and_entropies(
+                trainer.model, ids, torch.ones_like(ids), len(token_ids) - 1
+            )
+    finally:
+        trainer.temperature = saved_temperature
     return logps[0].float().cpu().tolist()
 
 
