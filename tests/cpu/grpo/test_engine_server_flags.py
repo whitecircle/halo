@@ -13,8 +13,10 @@ from huggingface_hub import constants
 
 from halo.models.moe.family_specs import QWEN4_EXP
 from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_group_servers, verify_server_flags
+from halo.weight_sync.clients.base import ServerFlags
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
+from halo.weight_sync.group_eligibility import find_fleet_disagreement
 from tests.common.fake_engines import FakeSGLangServer, FakeVLLMServer
 from tests.common.ports import free_port
 from tests.common.repo import REPO_ROOT, load_script_module
@@ -98,6 +100,23 @@ def test_an_sglang_image_without_the_mix_up_patch_is_refused_for_a_family_that_n
         server.close()
 
 
+def test_an_sglang_image_without_the_llava_patch_names_the_500_and_the_build():
+    """An image without the patch fails every update with a 500, and the refusal names the release that has it and the
+    build."""
+    server = FakeSGLangServer()
+    try:
+        server.image_patches = ["hyperconnection_mix_up"]
+        with pytest.raises(ValueError, match="lacks the llava_selected_processor patch") as refused:
+            _verify(server, SGLangWeightSyncClient, is_moe=False, patches=frozenset({"llava_selected_processor"}))
+        message = str(refused.value)
+        assert "every update answers 500" in message and "published before Halo 1.3.0 lack it" in message, message
+        assert "Pull the 1.3.0 SGLang image" in message, message
+        assert "an image built from this tree (make build-sglang)" in message, message
+        assert "part of the model keeps serving launch weights" not in message, message
+    finally:
+        server.close()
+
+
 def test_an_sglang_image_with_the_mix_up_patch_passes_for_a_family_that_needs_it():
     server = FakeSGLangServer()
     try:
@@ -106,11 +125,109 @@ def test_an_sglang_image_with_the_mix_up_patch_passes_for_a_family_that_needs_it
         server.close()
 
 
-def test_flash_next_needs_exactly_the_patch_the_image_names():
-    """The client's requirement must be a name the image's patch table reports."""
+def test_each_family_needs_exactly_the_patch_the_image_names():
+    """The client's requirement must be a name the image's patch table reports: Flash-Next's mix-up loader, and the
+    Llava processor every ``mistral3`` update clears."""
     patch_names = load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES
-    assert set(SGLangWeightSyncClient.REQUIRED_PATCHES) == set(QWEN4_EXP.model_types)
+    assert {
+        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
+        "mistral3": "llava_selected_processor",
+    } == SGLangWeightSyncClient.REQUIRED_PATCHES
     assert set(SGLangWeightSyncClient.REQUIRED_PATCHES.values()) <= set(patch_names)
+
+
+# Ministral 3's llama-4 query scale start (``original_max_position_embeddings``).
+_SCALE_START = 16384
+
+
+@pytest.mark.parametrize(
+    ("config_format", "window", "refused"),
+    [("auto", 262144, True), ("hf", 262144, True), ("auto", None, True), ("hf", _SCALE_START, False)]
+    + [("hf", _SCALE_START + 1, True), ("mistral", 262144, False)],
+    ids=["auto", "hf", "auto-no-window", "hf-capped", "hf-one-past", "mistral"],
+)
+def test_a_vllm_server_not_known_to_scale_queries_is_held_to_the_scale_start(config_format, window, refused):
+    """vLLM applies the llama-4 query scale only off a params.json config, and names its launch flag, not what ``auto``
+    resolved to: only ``--config-format mistral`` is known scaled. A window that ends at the start serves no scaled
+    position, and one more does."""
+    server = FakeVLLMServer()
+    try:
+        server.config_format, server.max_model_len = config_format, window
+        _verify(server, VLLMWeightSyncClient, is_moe=False)
+        if refused:
+            reach = "it reports no window" if window is None else f"its window of {window} reaches it"
+            with pytest.raises(
+                ValueError, match=f"--max-model-len {_SCALE_START}, or with --config-format mistral"
+            ) as e:
+                _verify(server, VLLMWeightSyncClient, is_moe=False, llama_4_scale_start=_SCALE_START)
+            assert "not the route --config-format auto took" in str(e.value) and reach in str(e.value), str(e.value)
+        else:
+            _verify(server, VLLMWeightSyncClient, is_moe=False, llama_4_scale_start=_SCALE_START)
+    finally:
+        server.close()
+
+
+# Devstral Small 2's start, which SGLang 0.5.22 does not read: it scales every ministral3 tower from 16,384.
+_EARLIER_START = 8192
+
+
+@pytest.mark.parametrize(
+    ("start", "window", "refused"),
+    [(_SCALE_START, None, False), (_SCALE_START, 262144, False), (_EARLIER_START, 262144, True)]
+    + [
+        (_EARLIER_START, None, True),
+        (_EARLIER_START, _EARLIER_START, False),
+        (_EARLIER_START, _EARLIER_START + 1, True),
+    ],
+    ids=["its-start", "its-start-long", "earlier", "earlier-no-window", "earlier-capped", "earlier-one-past"],
+)
+def test_sglang_is_held_only_to_a_scale_start_it_does_not_read(start, window, refused):
+    """SGLang scales every ``ministral3`` tower from its default start, 16,384, which is Ministral 3's. A tower that
+    starts earlier parts from the trainer there."""
+    server = FakeSGLangServer()
+    try:
+        server.max_model_len = window
+        if refused:
+            with pytest.raises(
+                ValueError, match=f"from position 16384 whatever its config holds.*--context-length {start}"
+            ):
+                _verify(server, SGLangWeightSyncClient, is_moe=False, llama_4_scale_start=start)
+        else:
+            _verify(server, SGLangWeightSyncClient, is_moe=False, llama_4_scale_start=start)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("engine_cls", [FakeVLLMServer, FakeSGLangServer], ids=["vllm", "sglang"])
+def test_servers_that_differ_in_window_or_query_scale_share_one_group(engine_cls, tmp_path):
+    """Each server's own preflight holds its window and its query scale to the trained tower, and neither changes how a
+    broadcast loads, so a fleet that differs in them forms one group, explicit or ``auto``."""
+    servers = [engine_cls(), engine_cls()]
+    try:
+        for server, window in zip(servers, (32768, 65536), strict=True):
+            server.model_path = _checkpoint(tmp_path)
+            server.max_model_len = window
+        if engine_cls is FakeVLLMServer:
+            servers[1].config_format = "mistral"
+        verify_group_servers(
+            [s.url for s in servers], backend=engine_cls.CLIENT_CLASS.BACKEND_KEY, connection_timeout=5.0
+        )
+    finally:
+        for server in servers:
+            server.close()
+    flags = [ServerFlags(toolkit_image=True, scales_llama_4_queries=scaled) for scaled in (False, True)]
+    assert find_fleet_disagreement(["a", "b"], ["m", "m"], flags) is None
+
+
+@pytest.mark.parametrize("script", [_ENV_SCRIPT, _ONLINE_SCRIPT], ids=["environmental", "online"])
+def test_each_script_hands_the_preflight_the_scale_start(script):
+    """A script that drops the keyword leaves a vLLM server that skips the scale unrefused."""
+    requirements = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
+        for node in ast.walk(ast.parse(script.read_text()))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
+    ]
+    assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
 
 
 def test_a_report_that_cannot_be_read_does_not_stop_a_vllm_group_forming(caplog):
@@ -333,7 +450,8 @@ def test_a_vllm_server_without_token_ids_is_refused_under_train_on_sampled_token
 
 @_ENGINES_FIXTURE
 def test_a_reply_missing_a_flag_passes_with_it_unread(engine, monkeypatch):
-    """A renamed upstream field must not refuse a good server; the image identity is the one field a server owes."""
+    """A renamed upstream field must not refuse a good server; the image identity is the one field a server owes. A
+    reply without ``config_format`` leaves the query scale unread, so it holds no server to the scale's start."""
     server, client_cls = engine
     original = server.answer
 
@@ -347,7 +465,14 @@ def test_a_reply_missing_a_flag_passes_with_it_unread(engine, monkeypatch):
         return 200, {"tp_size": 1, **identity}
 
     monkeypatch.setattr(server, "answer", bare)
-    _verify(server, client_cls, is_moe=True, reasoning_consumers=("reasoning_floor",), sends_tools=True)
+    _verify(
+        server,
+        client_cls,
+        is_moe=True,
+        reasoning_consumers=("reasoning_floor",),
+        sends_tools=True,
+        llama_4_scale_start=_SCALE_START,
+    )
 
 
 @pytest.mark.parametrize("script", [_ENV_SCRIPT, _ONLINE_SCRIPT], ids=["environmental", "online"])

@@ -20,7 +20,7 @@ import msgspec
 
 from whitehalo._catalog import MAX_TMPDIR_PATH_LENGTH
 from whitehalo.errors import ArchDetectionError, ScratchUnavailableError, ServerUnreachableError
-from whitehalo.transport import ModernHttpTransport
+from whitehalo.transport import REDIRECT_LIMIT, ModernHttpTransport, strip_userinfo
 from whitehalo.types import (
     AutoScratch,
     EndpointUrl,
@@ -184,11 +184,23 @@ def parse_nvidia_smi_output(raw: str) -> tuple[GpuDevice, ...]:
     return tuple(devices)
 
 
-def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
-    """Probe local NVIDIA GPUs via ``nvidia-smi``, returning an empty tuple if unavailable."""
+class GpuProbeResult(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Structured result of probing local NVIDIA GPUs via ``nvidia-smi``."""
+
+    devices: tuple[GpuDevice, ...]
+    nvidia_smi_found: bool
+    error: str | None = None
+
+
+def probe_gpus(*, timeout_seconds: float = 5.0) -> GpuProbeResult:
+    """Probe local NVIDIA GPUs via ``nvidia-smi``, capturing tool/driver failures explicitly."""
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
-        return ()
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=False,
+            error="`nvidia-smi` not found on PATH; NVIDIA driver or GPU hardware is unavailable.",
+        )
     try:
         completed = subprocess.run(
             [
@@ -201,11 +213,32 @@ def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
             timeout=timeout_seconds,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"`nvidia-smi` failed: {exc}",
+        )
     if completed.returncode != 0:
-        return ()
-    return parse_nvidia_smi_output(completed.stdout)
+        detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"`nvidia-smi` failed (exit {completed.returncode}): {detail}",
+        )
+    devices = parse_nvidia_smi_output(completed.stdout)
+    if not devices and completed.stdout.strip():
+        return GpuProbeResult(
+            devices=(),
+            nvidia_smi_found=True,
+            error=f"Could not parse `nvidia-smi` output: {completed.stdout.strip()[:120]}",
+        )
+    return GpuProbeResult(devices=devices, nvidia_smi_found=True, error=None)
+
+
+def detect_gpus(*, timeout_seconds: float = 5.0) -> tuple[GpuDevice, ...]:
+    """Probe local NVIDIA GPUs via ``nvidia-smi``, returning an empty tuple if unavailable."""
+    return probe_gpus(timeout_seconds=timeout_seconds).devices
 
 
 def resolve_gpu_arch(requested: GpuArch, gpus: tuple[GpuDevice, ...]) -> ResolvedGpuArch:
@@ -382,9 +415,14 @@ def probe_rollout_server(
     *,
     http: ModernHttpTransport,
 ) -> RolloutServerProbe:
-    """Probe a vLLM or SGLang rollout server over HTTP/3, HTTP/2, or HTTP/1.1 via ``niquests``."""
+    """Probe a vLLM or SGLang rollout server's ``/health`` and ``/v1/models``; the result shows no URL userinfo."""
     base = request.endpoint.value.rstrip("/")
-    health_resp = http.request("GET", _endpoint_subpath(base, "/health"), timeout_seconds=request.timeout_seconds)
+    health_resp = http.request(
+        "GET",
+        _endpoint_subpath(base, "/health"),
+        timeout_seconds=request.timeout_seconds,
+        max_redirects=REDIRECT_LIMIT,
+    )
     healthy = 200 <= health_resp.status_code < 300
     models: tuple[str, ...] = ()
     if healthy:
@@ -393,6 +431,7 @@ def probe_rollout_server(
                 "GET",
                 _endpoint_subpath(base, "/v1/models"),
                 timeout_seconds=request.timeout_seconds,
+                max_redirects=REDIRECT_LIMIT,
             )
             if models_resp.status_code == 200 and models_resp.body:
                 parsed = msgspec.json.decode(models_resp.body, type=_WireModelList)
@@ -400,7 +439,7 @@ def probe_rollout_server(
         except (ServerUnreachableError, msgspec.DecodeError):
             models = ()
     return RolloutServerProbe(
-        endpoint=EndpointUrl(value=base),
+        endpoint=EndpointUrl(value=strip_userinfo(base)),
         healthy=healthy,
         http_version=health_resp.http_version,
         latency_ms=round(health_resp.elapsed_ms, 2),

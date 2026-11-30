@@ -1,4 +1,4 @@
-"""Typed Docker & Podman (rootless/rootful) Engine API client over ``AF_UNIX`` (``h11``), TCP/HTTPS, or daemonless CLI."""
+"""Typed Docker & Podman (rootless/rootful) Engine API client over ``AF_UNIX``, TCP/HTTPS, or daemonless CLI."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from whitehalo.errors import (
     DockerApiError,
     DockerNotInstalledError,
     DockerNotRunningError,
+    InvalidConfigError,
+    InvalidRequestError,
     ServerUnreachableError,
 )
-from whitehalo.transport import HttpResponse, ModernHttpTransport, UnixHttpTransport
+from whitehalo.transport import HttpResponse, ModernHttpTransport, UnixHttpTransport, strip_userinfo
 from whitehalo.types import (
     ContainerEngine,
     ContainerEngineInfo,
@@ -170,10 +172,12 @@ class UnixSocketEndpoint(msgspec.Struct, frozen=True, kw_only=True, forbid_unkno
 
 
 class TcpHttpEndpoint(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True, tag="tcp"):
-    """Remote Docker or Podman TCP/HTTPS endpoint."""
+    """Remote Docker or Podman TCP/HTTPS endpoint (with optional ``DOCKER_TLS_VERIFY`` / ``DOCKER_CERT_PATH``)."""
 
     base_url: EndpointUrl
     engine: ResolvedContainerEngine = ResolvedContainerEngine.DOCKER
+    tls_verify: bool = False
+    cert_dir: Path | None = None
 
 
 class DaemonlessPodmanEndpoint(
@@ -214,11 +218,35 @@ def has_nvidia_cdi_spec(*, home: Path | None = None) -> bool:
     return any(path.is_file() for path in candidates)
 
 
+def _resolve_tls_cert_dir(
+    env: Mapping[str, str],
+    *,
+    tls_verify: bool,
+    home: Path | None,
+) -> Path | None:
+    raw_cert_path = env.get("DOCKER_CERT_PATH", "").strip()
+    if raw_cert_path:
+        cert_dir = Path(raw_cert_path).expanduser()
+        if not cert_dir.is_dir():
+            raise InvalidConfigError(
+                f"DOCKER_CERT_PATH does not point to an existing directory: {cert_dir}",
+                hint="Point DOCKER_CERT_PATH to a directory containing ca.pem, cert.pem, and key.pem.",
+            )
+        return cert_dir.resolve()
+    if tls_verify:
+        default_dir = (Path.home() if home is None else home) / ".docker"
+        if (default_dir / "ca.pem").is_file() or (default_dir / "cert.pem").is_file():
+            return default_dir.resolve()
+    return None
+
+
 def _parse_host_uri(
     raw: str,
     *,
     engine: ResolvedContainerEngine,
     tls_verify: bool,
+    env: Mapping[str, str],
+    home: Path | None = None,
 ) -> UnixSocketEndpoint | TcpHttpEndpoint | None:
     cleaned = raw.strip()
     if not cleaned:
@@ -226,14 +254,52 @@ def _parse_host_uri(
     if cleaned.startswith("unix://"):
         return UnixSocketEndpoint(socket_path=Path(cleaned.removeprefix("unix://")), engine=engine)
     if cleaned.startswith("tcp://"):
-        scheme = "https://" if tls_verify else "http://"
+        if engine is ResolvedContainerEngine.PODMAN:
+            # Podman's CONTAINER_HOST does not use Docker's DOCKER_TLS_VERIFY / DOCKER_CERT_PATH.
+            return TcpHttpEndpoint(
+                base_url=EndpointUrl(value="http://" + cleaned.removeprefix("tcp://").rstrip("/")),
+                engine=engine,
+                tls_verify=False,
+                cert_dir=None,
+            )
+        if tls_verify:
+            cert_dir = _resolve_tls_cert_dir(env, tls_verify=True, home=home)
+            return TcpHttpEndpoint(
+                base_url=EndpointUrl(value="https://" + cleaned.removeprefix("tcp://").rstrip("/")),
+                engine=engine,
+                tls_verify=True,
+                cert_dir=cert_dir,
+            )
         return TcpHttpEndpoint(
-            base_url=EndpointUrl(value=scheme + cleaned.removeprefix("tcp://").rstrip("/")),
+            base_url=EndpointUrl(value="http://" + cleaned.removeprefix("tcp://").rstrip("/")),
             engine=engine,
+            tls_verify=False,
+            cert_dir=None,
         )
-    if cleaned.startswith(("http://", "https://")):
-        return TcpHttpEndpoint(base_url=EndpointUrl(value=cleaned.rstrip("/")), engine=engine)
-    return None
+    if cleaned.startswith("https://"):
+        if engine is ResolvedContainerEngine.PODMAN:
+            raise InvalidRequestError(
+                f"Unsupported Podman remote TLS URI {cleaned!r}: Podman CLI does not use Docker TLS environment variables.",
+                hint="Tunnel the remote Podman Unix socket locally or connect over a local podman.sock.",
+            )
+        cert_dir = _resolve_tls_cert_dir(env, tls_verify=True, home=home)
+        return TcpHttpEndpoint(
+            base_url=EndpointUrl(value=cleaned.rstrip("/")),
+            engine=engine,
+            tls_verify=True,
+            cert_dir=cert_dir,
+        )
+    if cleaned.startswith("http://"):
+        return TcpHttpEndpoint(
+            base_url=EndpointUrl(value=cleaned.rstrip("/")),
+            engine=engine,
+            tls_verify=False,
+            cert_dir=None,
+        )
+    raise InvalidRequestError(
+        f"Unsupported container host URI {cleaned!r}: only unix://, tcp://, http://, and https:// are supported.",
+        hint="For SSH Docker hosts, tunnel the remote daemon (`ssh -L ...`) or expose a TLS-authenticated tcp:// endpoint with DOCKER_TLS_VERIFY=1 and DOCKER_CERT_PATH.",
+    )
 
 
 def _is_live_unix_socket(path: Path) -> bool:
@@ -334,7 +400,9 @@ def resolve_docker_endpoint(
 
     if requested is ContainerEngine.PODMAN:
         raw_podman = docker_host if docker_host is not None else source.get("CONTAINER_HOST", "")
-        parsed = _parse_host_uri(raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=tls_verify)
+        parsed = _parse_host_uri(
+            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=False, env=source, home=home
+        )
         if parsed is not None:
             return parsed
         for sock in _candidate_podman_sockets(source):
@@ -349,7 +417,9 @@ def resolve_docker_endpoint(
         )
 
     raw_docker = docker_host if docker_host is not None else source.get("DOCKER_HOST", "")
-    parsed_docker = _parse_host_uri(raw_docker, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify)
+    parsed_docker = _parse_host_uri(
+        raw_docker, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, env=source, home=home
+    )
     if parsed_docker is not None:
         return parsed_docker
 
@@ -357,7 +427,9 @@ def resolve_docker_endpoint(
         env_ctx = source.get("DOCKER_CONTEXT", "").strip() or None
         ctx_host = _docker_context_host(context_name=env_ctx, home=home)
         if ctx_host is not None:
-            parsed_ctx = _parse_host_uri(ctx_host, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify)
+            parsed_ctx = _parse_host_uri(
+                ctx_host, engine=ResolvedContainerEngine.DOCKER, tls_verify=tls_verify, env=source, home=home
+            )
             if parsed_ctx is not None:
                 return parsed_ctx
 
@@ -367,7 +439,9 @@ def resolve_docker_endpoint(
 
     if requested is ContainerEngine.AUTO:
         raw_podman = source.get("CONTAINER_HOST", "")
-        parsed_podman = _parse_host_uri(raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=tls_verify)
+        parsed_podman = _parse_host_uri(
+            raw_podman, engine=ResolvedContainerEngine.PODMAN, tls_verify=False, env=source, home=home
+        )
         if parsed_podman is not None:
             return parsed_podman
         for sock in _candidate_podman_sockets(source):
@@ -425,7 +499,7 @@ def _local_storage_free_bytes(path_str: str) -> tuple[Path | None, int | None]:
 
 
 class DockerEngineClient:
-    """Typed client for Docker and Podman (over ``AF_UNIX`` ``h11``, TCP/HTTPS ``niquests``, or daemonless Podman CLI)."""
+    """Typed client for Docker and Podman (over ``AF_UNIX``, TCP/HTTPS, or the daemonless Podman CLI)."""
 
     def __init__(
         self,
@@ -486,14 +560,17 @@ class DockerEngineClient:
         if self.engine_kind is ResolvedContainerEngine.DOCKER:
             merged["DOCKER_HOST"] = uri
             merged.pop("DOCKER_CONTEXT", None)
-            if isinstance(self._endpoint, TcpHttpEndpoint) and self._endpoint.base_url.value.startswith("https://"):
-                merged.setdefault("DOCKER_TLS_VERIFY", "1")
+            if isinstance(self._endpoint, TcpHttpEndpoint):
+                if self._endpoint.tls_verify or self._endpoint.base_url.value.startswith("https://"):
+                    merged["DOCKER_TLS_VERIFY"] = "1"
+                if self._endpoint.cert_dir is not None:
+                    merged["DOCKER_CERT_PATH"] = str(self._endpoint.cert_dir)
         else:
             merged["CONTAINER_HOST"] = uri
         return merged
 
     def close(self) -> None:
-        """Release pooled Unix or TCP connections owned by this client."""
+        """Close the Unix socket or HTTP transport owned by this client."""
         if self._unix is not None:
             self._unix.close()
         if self._owns_http and self._http is not None:
@@ -522,6 +599,20 @@ class DockerEngineClient:
         except subprocess.SubprocessError as exc:
             raise DockerApiError(f"Podman CLI command failed: {exc}", retryable=True) from exc
 
+    def _tcp_tls_options(self, endpoint: TcpHttpEndpoint) -> tuple[Path | None, tuple[Path, Path] | None]:
+        """Return the ``ca.pem`` to verify against (``None``: the system store) and the client cert/key pair."""
+        if endpoint.cert_dir is None:
+            return None, None
+        ca_pem = endpoint.cert_dir / "ca.pem"
+        cert_pem = endpoint.cert_dir / "cert.pem"
+        key_pem = endpoint.cert_dir / "key.pem"
+        if cert_pem.is_file() != key_pem.is_file():
+            raise InvalidConfigError(
+                f"Incomplete TLS client credentials in {endpoint.cert_dir}: both cert.pem and key.pem are required."
+            )
+        client_cert = (cert_pem, key_pem) if cert_pem.is_file() else None
+        return (ca_pem if ca_pem.is_file() else None), client_cert
+
     def _request(self, method: str, path: str, *, timeout_seconds: float | None = None) -> HttpResponse:
         if self._unix is not None:
             return self._unix.request(method, path, timeout_seconds=timeout_seconds)
@@ -529,11 +620,18 @@ class DockerEngineClient:
         assert self._http is not None
         base = self._endpoint.base_url.value.rstrip("/")
         url = f"{base}{path}"
+        ca_file, client_cert = self._tcp_tls_options(self._endpoint)
         try:
-            return self._http.request(method, url, timeout_seconds=timeout_seconds)
+            return self._http.request(
+                method,
+                url,
+                timeout_seconds=timeout_seconds,
+                ca_file=ca_file,
+                client_cert=client_cert,
+            )
         except ServerUnreachableError as exc:
             raise DockerNotRunningError(
-                f"Cannot reach container engine at {self._endpoint.base_url.value}: {exc}"
+                f"Cannot reach container engine at {strip_userinfo(self._endpoint.base_url.value)}: {exc}"
             ) from exc
 
     def ping(self) -> bool:

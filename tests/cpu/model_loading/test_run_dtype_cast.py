@@ -62,8 +62,14 @@ EAGER_LOADERS = frozenset(
     }
 )
 
-# The dense TP load materializes into DTensors, which the cast cannot re-dtype. No dense family pins a parameter.
-UNCAST_LOADERS = frozenset({("halo/model_loading/parallel/tp.py", "load_tp_model")})
+# The dense TP load materializes into DTensors, which the cast cannot re-dtype, from a checkpoint or from the keyed draw
+# a random init hands it. No dense family pins a parameter.
+UNCAST_LOADERS = frozenset(
+    {
+        ("halo/model_loading/parallel/tp.py", "load_tp_model"),
+        ("halo/model_loading/parallel/tp.py", "_tp_load_from_keyed_draw"),
+    }
+)
 
 ASSEMBLED_FROM_LOADED = frozenset({("scripts/training/embedding.py", "_assemble_preloaded_pipeline")})
 
@@ -71,7 +77,7 @@ ASSEMBLED_FROM_LOADED = frozenset({("scripts/training/embedding.py", "_assemble_
 # weights.
 NON_TRAINING_BUILDS = frozenset(
     {
-        ("halo/checkpoint/tools/adapter_merge.py", "apply_adapter"),
+        ("halo/checkpoint/tools/adapter_merge.py", "_load_adapter"),
         ("halo/models/head_transform.py", "_probe_logits"),
     }
 )
@@ -105,7 +111,7 @@ NON_MODEL_BUILDERS = frozenset(
 # the single stage of a one-stage split.
 FP32_MASTER_LOADERS = ("path_string", "ep_lazy", "ep_lazy_config_shell", "pp_stage", "pp_stage_config_shell")
 # The pinned families whose text model a declared PP refusal claims, as their pipeline load refuses before the pins.
-_PP_REFUSED_FAMILIES = {"inkling2_text"}
+_PP_REFUSED_FAMILIES = {"inkling2_text", "inkling2_loop_text"}
 
 
 class _Mixed(nn.Module):

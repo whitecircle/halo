@@ -40,6 +40,7 @@ from halo.kernels.lowp.quantization import (
     cached_fake_quant,
     fake_quant,
 )
+from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
 from tests.common.harness import gpu_test_main, record_check
 
 DEV = "cuda"
@@ -279,12 +280,6 @@ def test_bit_exact_against_eager():
             continue
         n = 0
         for name, t in _cases(fmt):
-            if t.numel() == 0 and fused.scale_max is not None:
-                # Eager nvfp4 cannot take an empty tensor (its tensor amax reduces over no dim), so there is nothing to
-                # match: the kernel returns an empty tensor of the input's shape, as the MX kernels do.
-                out = _launch(fused, fmt, t)
-                assert out.shape == t.shape and out.dtype == t.dtype, f"{fmt}/{name}"
-                continue
             ref = _block_round_trip(t, fmt, -1).to(t.dtype)
             _assert_bits_equal(_launch(fused, fmt, t), ref, f"{fmt}/{name}")
             n += 1
@@ -359,9 +354,10 @@ def test_uncached_expert_gemm_takes_the_kernel():
     x = torch.randn(96, 256, device=DEV, dtype=torch.bfloat16)
     w = torch.randn(4, 256, 128, device=DEV, dtype=torch.bfloat16) * 0.02
     offs = torch.tensor([16, 48, 48, 96], device=DEV, dtype=torch.int32)
+    precision = {recipe.quant_format: name for name, recipe in LOWP_RECIPES.items()}
     for fmt in FUSED:
         with _Spy() as s:
-            out = expert_gemm(x, w, offs=offs, quant_format=fmt, weight_cacheable=False)
+            out = expert_gemm(x, w, offs=offs, lowp=LowpSpec(precision=precision[fmt]), weight_cacheable=False)
         ref = grouped_mm(
             _block_round_trip(x, fmt, -1).to(x.dtype), _block_round_trip(w, fmt, 1).to(w.dtype), offs=offs
         )

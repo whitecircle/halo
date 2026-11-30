@@ -38,7 +38,7 @@ submissions go through the competition platform, in the format your track's rule
   submission must use. A security vulnerability is the exception: report it privately, as
   [SECURITY.md](SECURITY.md) says.
 - Questions about the rules, teams, submissions or compute credits go to the organizers on the
-  competition Discord or at hello@whitecircle.com. A loophole in a track's benchmark, or a bug that
+  competition Discord or at halo@whitecircle.ai. A loophole in a track's benchmark, or a bug that
   changes a track's score, goes to them too and not into a public issue (Terms, section 5.2).
 - Issues and pull requests here are public, so every team can read what you post in them.
 

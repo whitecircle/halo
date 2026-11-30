@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 
+import torch
 from transformers import DistributedConfig, PreTrainedModel
 
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
@@ -14,10 +15,16 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.tensor_parallel.hf_plan import finish_hf_tp_load, toolkit_tp_plan
 from halo.distributed.tensor_parallel.parallelize_attention import apply_tp_to_attention_only
 from halo.hardware import current_device
-from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.checkpoint_coverage import (
+    from_pretrained_verified,
+    full_weights_on_every_rank,
+    verify_checkpoint_coverage,
+)
+from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.parallel.ep import load_ep_model
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
+from halo.model_loading.parallel.keyed_init import build_keyed_model
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.whole_model import load_whole_model
 from halo.models.moe.config_fields import has_routed_experts
@@ -68,6 +75,43 @@ def _toolkit_tp_mesh(device_mesh, tp_mesh):
         del PreTrainedModel.prepare_distribute_model
 
 
+def _keyed_draw_state_dict(
+    source: ModelSource, pc: ParallelismConfig, model_class, from_pretrained_kwargs: dict
+) -> tuple[type, dict[str, torch.Tensor]]:
+    """The class and state dict of the keyed random init, drawn whole on CPU a node's ranks at a time (the draw is
+    collective-free), for the ``tp_plan`` load to shard as it shards a checkpoint: every shard is its slice of the
+    whole draw."""
+    config = from_pretrained_kwargs["config"]
+    with joined_node_load(f"Model build from {model_class.__name__} config", pc.max_concurrent_loading):
+        model = build_keyed_model(
+            model_class,
+            config,
+            resolve_load_dtype(from_pretrained_kwargs.get("dtype"), config),
+            seed=source.random_init_seed,
+            trust_remote_code=from_pretrained_kwargs.get("trust_remote_code", True),
+            attn_implementation=from_pretrained_kwargs.get("attn_implementation"),
+            revision=from_pretrained_kwargs.get("revision"),
+        )
+    return type(model), model.state_dict()
+
+
+def _tp_load_from_keyed_draw(
+    source: ModelSource, pc: ParallelismConfig, model_class, from_pretrained_kwargs: dict, **tp_kwargs
+) -> PreTrainedModel:
+    """``from_pretrained`` of the keyed draw's state dict in place of a checkpoint, its coverage gated alike."""
+    load_class, state_dict = _keyed_draw_state_dict(source, pc, model_class, from_pretrained_kwargs)
+    # The arguments that name a checkpoint go: there is none to read.
+    kwargs = {key: value for key, value in from_pretrained_kwargs.items() if key != "revision"}
+    with full_weights_on_every_rank():
+        model, loading_info = load_class.from_pretrained(
+            None, state_dict=state_dict, output_loading_info=True, **kwargs, **tp_kwargs
+        )
+    verify_checkpoint_coverage(
+        model, loading_info["missing_keys"], source=f"the keyed random init of {load_class.__name__}"
+    )
+    return model
+
+
 def load_tp_model(
     source: ModelSource,
     pc: ParallelismConfig,
@@ -76,12 +120,15 @@ def load_tp_model(
     *,
     preserve_checkpoint_precision: bool,
 ) -> PreTrainedModel:
-    """COLLECTIVE: load a dense model with HF-native ``tp_plan`` weight sharding over a (DP, TP) mesh."""
+    """COLLECTIVE: load a dense model with HF-native ``tp_plan`` weight sharding over a (DP, TP) mesh. A random init
+    hands the load the keyed draw's state dict, which it shards as a checkpoint's."""
     tp_size, dp_size = pc.tp_size, pc.data_parallel_size
     device_mesh = build_dp_tp_mesh(tp_size=tp_size, dp_size=dp_size)
     tp_mesh = tp_submesh(device_mesh)
     if is_global_main_process():
         logger.info(f"Created device mesh ({'DP x TP' if dp_size > 1 else 'TP only'}): {device_mesh}")
+    random_init = source.random_init_seed is not None
+    distributed_config = DistributedConfig(tp_plan="auto", tp_size=tp_size)
 
     # Not node-throttled: the load ends in ``tie_weights``, whose equality check on a tied pair of
     # DTensors is an all-reduce on the default group, which a rank-serialized region deadlocks. Each
@@ -90,29 +137,33 @@ def load_tp_model(
         toolkit_tp_plan(model_class, from_pretrained_kwargs["config"]),
         _toolkit_tp_mesh(device_mesh, tp_mesh),
     ):
-        model = from_pretrained_verified(
-            model_class,
-            source.name,
-            distributed_config=DistributedConfig(tp_plan="auto", tp_size=tp_size),
-            **from_pretrained_kwargs,
-        )
+        if random_init:
+            model = _tp_load_from_keyed_draw(
+                source, pc, model_class, from_pretrained_kwargs, distributed_config=distributed_config
+            )
+        else:
+            model = from_pretrained_verified(
+                model_class, source.name, distributed_config=distributed_config, **from_pretrained_kwargs
+            )
     # The toolkit owns this model's DP wrap, grad reduction, loss scaling and checkpoints. The flag would
     # send HF's Trainer down its own prepare and save paths and refuse checkpoints that carry optimizer
     # state; the size would make it rescale token counts and losses and require its own TP accelerator.
     model._is_distributed_loading_by_transformers = False
     model._tp_size = None
-    precision_guard = DeferredRankFailure(f"FP32-master TP checkpoint load from {source.name}")
-    # Throttled: collective-free, and every rank stages each full FP32 tensor in host memory before keeping its shard.
-    with joined_node_load(f"FP32-master TP restore from {source.name}", pc.max_concurrent_loading):
-        precision_guard.run(
-            lambda: restore_fp32_master_parameters(
-                model, source.local_dir, keep_non_ep=pc.fp32_non_ep_params, strict=preserve_checkpoint_precision
+    if not random_init:  # a draw has no masters to restore
+        precision_guard = DeferredRankFailure(f"FP32-master TP checkpoint load from {source.name}")
+        # Throttled: collective-free, and every rank stages each full FP32 tensor in host memory before keeping its
+        # shard.
+        with joined_node_load(f"FP32-master TP restore from {source.name}", pc.max_concurrent_loading):
+            precision_guard.run(
+                lambda: restore_fp32_master_parameters(
+                    model, source.local_dir, keep_non_ep=pc.fp32_non_ep_params, strict=preserve_checkpoint_precision
+                )
             )
-        )
-    precision_guard.reject()
+        precision_guard.reject()
     finish_hf_tp_load(model, device_mesh, tp_size)
     # After finish_hf_tp_load's tie check: the seam re-ties, which would mask a load that left the pair untied.
-    finalize_loaded_model(model, weights_dir=source.local_dir)
+    finalize_loaded_model(model, weights_dir=None if random_init else source.local_dir)
 
     if is_global_main_process():
         logger.info(f"Model loaded with TP (tp_size={tp_size})")

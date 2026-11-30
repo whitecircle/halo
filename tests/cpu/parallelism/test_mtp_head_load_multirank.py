@@ -35,7 +35,6 @@ def _load_on_rank(rank: int, directory: str, source_of_rank: list[str]) -> None:
             source=ModelSource(path, None, path),
             dtype=torch.bfloat16,
             wraps_experts=False,
-            init_from_scratch=False,
             preserve_checkpoint_precision=False,
         )
         outcome = {"sum": float(head.fc.weight.float().abs().sum())}

@@ -140,6 +140,7 @@ MTP-carrying checkpoint names that reason first.
 | Zaya (`ZayaModel`) | refused | two tensors cross every layer boundary — the fp32 residual stream and the accumulating EDA router state (`prev_router_hidden_states`) — a mixed-dtype boundary the single-activation contract does not carry; the loop also selects `layer_types` by list position |
 | Gemma 4 (`Gemma4TextModel`) | refused | per-layer embeddings sliced by enumerate position, and the trailing KV-shared layers read an earlier layer's K/V through a forward-threaded dict |
 | Inkling 2 (`Inkling2TextModel`) | refused | each decoder layer reads a learned mix of every completed residual block before it (`block_states`), a stack the loop grows layer by layer, which one activation at a stage boundary does not carry |
+| Inkling-2-Mini (`Inkling2LoopTextModel`) | refused | Inkling 2's `block_states` stack, and its looped layers run once per pass, each pass restarting from the states before the loop and reading the previous pass's block states |
 | Any other backbone (Bailing, Mistral 4, LFM-2, Cohere2 MoE, Qwen3-Next, …) | not registered | refused by name |
 
 Models with **live** MTP tail layers are refused: MTP re-embeds `input_ids` mid-backbone, a second
@@ -279,7 +280,6 @@ before any rank math; the rest by their own gate.
 | PP + `optim: muon` / `flash_adamw` | The stage-local optimizer build and the per-stage optimizer shards a resume restores are validated with the AdamW family only. |
 | PP + `moe_balancing: bias_update_transient` | The transient side-buffer is a plain attribute the stage split and the PP resume never carry. |
 | PP + `lowp_precision` other than `bf16` | `lowp_keep_first_blocks`/`lowp_keep_last_blocks` would apply to every stage's own ends instead of the network's. |
-| PP + `init_from_scratch` | The stage loader has no checkpoint to stream, so every rank would build the whole model. |
 | PP + quantized (QLoRA) loading | The stage loader materializes plain weights, never bitsandbytes `Params4bit`, and the stage's FSDP2 wrap cannot shard `Params4bit` either. The adapter QLoRA trains is PEFT, refused above. |
 | PP + `accelerate launch` | Accelerate owns the FSDP/DDP wrap the pipeline replaces. Launch with `torchrun`. |
 | PP + padding-free collators | Their flattened width varies per batch while the P2P buffers are frozen, and the single row cannot be microbatched. Use [packing](#packing). |
@@ -487,7 +487,7 @@ the EP lazy loader's random-init policy ([EP → Model loading](expert-paralleli
 
 The stage loader reads configured FP32 masters (`fp32_non_ep_params`, `fp32_router`, `fp32_experts`)
 at FP32 ([Load precision](../models/README.md#load-precision)). PP **requires a safetensors
-checkpoint**; `init_from_scratch`, QLoRA loading and `lowp_precision != bf16` are rejected. The stage
+checkpoint**, except under `init_from_scratch`, where each stage draws only its own layers, keyed on their names in the unsplit model ([Pre-training](../training-methods/pretraining.md#random-initialization)). QLoRA loading and `lowp_precision != bf16` are rejected. The stage
 load runs on every rank at once; `max_concurrent_loading` does not apply
 ([Multi-Node → Model loading](multi-node.md#model-loading)).
 

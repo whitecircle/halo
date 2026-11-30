@@ -14,9 +14,12 @@ from halo.weight_sync.group_layout import (
 )
 
 # A launch flag the servers of one group must agree on: every one but the image check, the id each launch has alone,
-# the pipeline stages, which the group's layout read refuses, and the engine facts that only get logged.
+# the pipeline stages, which the group's layout read refuses, the engine facts that only get logged, and the query
+# scale, which each server's own preflight holds to the trained tower and which changes no load of a broadcast.
 GROUP_UNIFORM_FLAGS = tuple(
-    name for name in ServerFlags._fields if name not in ("toolkit_image", "instance_id", "pipeline_stages", "extras")
+    name
+    for name in ServerFlags._fields
+    if name not in ("toolkit_image", "instance_id", "pipeline_stages", "extras", "scales_llama_4_queries")
 )
 
 

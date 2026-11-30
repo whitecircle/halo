@@ -1,16 +1,14 @@
-"""Output classes upstream Liger's fused forwards import, and the keywords they construct them with. transformers folded
-some into the generic outputs and (5.24) rebased others on multimodal outputs without ``rope_deltas`` or
-``image_hidden_states``, so the fused forwards fail on import or on construction until those names and fields are put
-back."""
+"""Output classes upstream Liger's fused forwards import, and the keywords they construct them with. transformers defines
+some only as the generic outputs and bases others on multimodal outputs without ``rope_deltas`` or
+``image_hidden_states``, so the fused forwards fail on import or on construction until those names and fields are bound."""
 
 from __future__ import annotations
 
-import importlib
 import sys
 from dataclasses import dataclass, field, fields, make_dataclass
 
 import torch
-from liger_kernel.transformers.model import output_classes
+from liger_kernel.transformers.model import output_classes, smolvlm
 from liger_kernel.transformers.model.output_classes import LigerCausalLMOutputWithPast, LigerMoeCausalLMOutputWithPast
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
@@ -53,12 +51,7 @@ _LEGACY_FIELDS: dict[str, tuple[str, ...]] = {
     "LigerMuseGlimmerCausalLMOutputWithPast": _IMAGE,
     "LigerPaliGemmaCausalLMOutputWithPast": _IMAGE,
 }
-# A fused forward that constructs transformers' own class, bound in its module rather than in ``output_classes``.
-_MODULE_BOUND_LEGACY_FIELDS = {
-    "liger_kernel.transformers.model.smolvlm": {"SmolVLMCausalLMOutputWithPast": _IMAGE},
-}
-_FUSED_FORWARD_PACKAGE = "liger_kernel.transformers.model."
-# What those families' decoders return: from transformers 5.24 a composite's is a multimodal output (Qwen3.5 MoE's
+# What those families' decoders return: a composite's is a multimodal output (Qwen3.5 MoE's
 # ``Qwen3_5MoeBaseModelOutputWithPast`` derives the MoE one), which carries no ``rope_deltas`` either.
 _FOLDED_MODEL_OUTPUTS = (
     BaseModelOutputWithPast,
@@ -85,7 +78,7 @@ def _with_fields(defined: type, names: tuple[str, ...]) -> type:
 
 def _rebind_in_fused_forwards(name: str, defined: type, replacement: type) -> None:
     for module_name, module in list(sys.modules.items()):
-        if module_name.startswith(_FUSED_FORWARD_PACKAGE) and getattr(module, name, None) is defined:
+        if module_name.startswith(f"{output_classes.__package__}.") and getattr(module, name, None) is defined:
             setattr(module, name, replacement)
 
 
@@ -103,12 +96,9 @@ def ensure_folded_output_classes() -> None:
         replacement = _with_fields(defined, missing)
         setattr(output_classes, name, replacement)
         _rebind_in_fused_forwards(name, defined, replacement)
-    for module_name, classes in _MODULE_BOUND_LEGACY_FIELDS.items():
-        module = importlib.import_module(module_name)
-        for name, names in classes.items():
-            defined = getattr(module, name)
-            if missing := _missing(defined, names):
-                setattr(module, name, _with_fields(defined, missing))
+    # SmolVLM's fused forward constructs transformers' own class, bound in its module rather than in ``output_classes``.
+    if missing := _missing(smolvlm.SmolVLMCausalLMOutputWithPast, _IMAGE):
+        smolvlm.SmolVLMCausalLMOutputWithPast = _with_fields(smolvlm.SmolVLMCausalLMOutputWithPast, missing)
     for model_output in _FOLDED_MODEL_OUTPUTS:
         if not hasattr(model_output, "rope_deltas"):
             model_output.rope_deltas = None

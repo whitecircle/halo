@@ -89,6 +89,9 @@ SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUD
     docker compose -f docker-compose.sglang.yml up -d
 ```
 
+For a Mistral 3 model (Ministral 3, Devstral Small 2), use an SGLang image from Halo 1.3.0 or
+later, or build one with `make build-sglang`: earlier images lack the patch its weight updates need.
+
 The variables mirror vLLM's (`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_CUDA_DEVICES`,
 `SGLANG_TP`, `SGLANG_GPU_MEM`), with two differences:
 
@@ -187,7 +190,7 @@ freezes them, SGLang requeues them.
 A LoRA run on SGLang can send only the adapter instead: `rollout_adapter_sync: true`
 pushes the frozen base once, then loads the small adapter after each step without
 pausing the server. Launch the server with `SGLANG_LORA_MAX_RANK` set to at least
-`lora_r`. On vLLM only Inkling 2 serves this way, from `halo:vllm-0.1.dev25249`
+`lora_r`. On vLLM only Inkling 2 (not Inkling-2-Mini) serves this way, from `halo:vllm-0.1.dev25249`
 with `rollout_adapter_dir` set and no base push. Give each live run its own
 servers and its own `rollout_adapter_dir`: a run's first sync unloads every
 `halo-adapter-*` version on the servers and deletes every `halo-adapter-*`
