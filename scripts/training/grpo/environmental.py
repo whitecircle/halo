@@ -72,9 +72,21 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.environments.episodes.episode_keys import ANSWER_KEY
-from halo.environments.episodes.reasoning_effort import bind_episode_effort, efforts_by_level, has_thinking_cap
+from halo.environments.episodes.reasoning_effort import (
+    bind_episode_effort,
+    drawable_levels,
+    efforts_by_level,
+    has_thinking_cap,
+)
 from halo.environments.registry import build_environment
-from halo.environments.rollout_config import VLLM_BACKEND, verify_template_closes_thinking
+from halo.environments.rollout_config import (
+    PRESERVE_THINKING,
+    VLLM_BACKEND,
+    verify_template_carries_reasoning,
+    verify_template_closes_thinking,
+    verify_template_reads_preserve_thinking,
+    verify_template_states_effort,
+)
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -413,6 +425,11 @@ def main():
     template_kwargs = probe_template_kwargs(async_config, probe_env)
     if not async_config.rollout_thinking:
         verify_template_closes_thinking(tokenizer, template_kwargs)
+    verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(probe_env))
+    if probe_env.carry_reasoning:
+        verify_template_carries_reasoning(tokenizer, template_kwargs)
+    if PRESERVE_THINKING in template_kwargs:
+        verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
     prompt_budget = (args.max_prompt_length or 0) + measure_env_prompt_overhead(probe_env, tokenizer, template_kwargs)
     full_trajectory_tokens = prompt_budget + worst_case_generation(async_config, max_turns)
     verify_context_window(

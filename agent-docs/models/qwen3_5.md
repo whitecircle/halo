@@ -157,8 +157,25 @@ episode's `reasoning_effort`, which the hub template has no variable for
 `enable_thinking` switch: `false` closes the reasoning block in the generation prompt
 ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). An assistant turn that carries no
 reasoning renders an empty think block, the hub's `preserve_thinking: true` form, unless `preserve_thinking` is
-`false`: then it renders none. With reasoning on and none carried, a history of empty blocks leads the model to end
-its turn inside its reasoning, which it rarely does without them, so the recipes that sample reasoning and carry
-none (the thinking notes recipe and the SGLang recipes, where `carry_reasoning` is vLLM-only) set
-`rollout_chat_template_kwargs: {preserve_thinking: false}`; the stock Qwen3.5 template renders an empty block on
-every turn after the last user query.
+`false` with thinking on: then it renders none (with thinking off, the closed empty block is what each turn was
+sampled after, so it stays). The recipes that sample reasoning and carry none (the thinking notes recipe and the
+SGLang recipes, where `carry_reasoning` is vLLM-only) set `rollout_chat_template_kwargs: {preserve_thinking: false}`
+([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+
+Qwen3.5 pins `jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`: the same cut of the Qwen3.5 hub template, with
+the same line, switch and `preserve_thinking: false`. It keeps two hub renders the Qwen3.6 file does not. A turn
+before the last user query renders no reasoning, and a turn after it renders its own, an empty block when it carries
+none; a code-contests nudge or a ReAct observation is a user turn, so every turn before it loses its block. A boolean
+or null tool argument is written `True` or `None`. The file thinks unless `enable_thinking` is false on every size,
+Qwen3.5-2B included, whose hub template thinks only when it is true: vLLM derives the switch from the request's level
+([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)), so the trainer's render must think too.
+
+Qwen3.8-27B pins `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`: its hub template cut to text-only tool use,
+with the hub's own effort lines and levels ([Qwen3.8-27B](#qwen38-27b)), `enable_thinking` and `preserve_thinking`,
+except that under `preserve_thinking: false` a turn carrying no reasoning renders no block, where the hub renders an
+empty one after the last user query. An environment level of `low` or `medium` runs, and no level reads as `xhigh`;
+`high` fails the render, so `random`, which can draw it, is refused at startup. With thinking off the template states
+no level, so a thinking-off run takes a single one.
+
+Both serve like the Qwen3.6 file, with the family's tool parser
+([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).

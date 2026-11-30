@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""The notes harness's prompt is the conversation itself, and it renders on every roster family's chat template, or on
-the one its RL recipes pin: every tool call and reply survives (the notes calls are the model's one copy of its notes),
-no turn of the environment's own is added, and no empty reasoning block sits on a past turn where the template can
-leave it out. Real tokenizers on purpose, since the shapes live in the shipped jinja."""
+"""The notes harness's prompt is the conversation itself, and it renders on the chat template every family env-GRPO
+serves pins for RL: every tool call and reply survives (the notes calls are the model's one copy of its notes), no turn
+of the environment's own is added, and no empty reasoning block sits on a past turn. Real tokenizers on purpose, since
+the shapes live in the shipped jinja."""
 
 import functools
 import json
@@ -17,51 +17,52 @@ from halo.environments.episodes.messages import Message
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from tests.common.models import (
-    BAILING_MOE_RING_MINI,
+    BAILING_MOE_LING_MINI,
     GEMMA4_31B_QAT,
     GLM4_FLASH,
+    GLM5_3_FLASH,
     GPT_OSS_20B_OPENAI,
+    LAGUNA_S_2_1,
     LFM2_24B_A2B,
-    MISTRAL3_119B_MOE,
+    PINNED_REVISIONS,
     QWEN3_0_6B,
     QWEN3_5_2B,
     QWEN3_6_MOE_35B,
-    ZAYA_8B,
+    QWEN3_8_27B,
+    QWEN3_30B_A3B,
+    STEP3P7_FLASH,
 )
 from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import try_cached_tokenizer
 
-ROSTER = (
-    QWEN3_0_6B,
-    QWEN3_5_2B,
-    QWEN3_6_MOE_35B,
-    ZAYA_8B,
-    GPT_OSS_20B_OPENAI,
-    GLM4_FLASH,
-    GEMMA4_31B_QAT,
-    MISTRAL3_119B_MOE,
-    BAILING_MOE_RING_MINI,
-    LFM2_24B_A2B,
-)
-# The template a family's RL recipes pin and the variables the notes recipes send; the rest render their stock one.
+MEDIUM = {"reasoning_effort": "medium"}
+# Reasoning with none carried: the recipes' preserve_thinking: false, where the template reads it.
+NO_CARRY = {**MEDIUM, "preserve_thinking": False}
+# One model per family env-GRPO serves, with the effort template its RL runs pin and the variables a notes run sends.
 PINNED = {
-    QWEN3_6_MOE_35B: (
-        "qwen3/qwen3.6-reasoning-effort.jinja",
-        {"reasoning_effort": "medium", "preserve_thinking": False},
-    ),
-    GEMMA4_31B_QAT: ("gemma4/gemma4-reasoning-effort.jinja", {"reasoning_effort": "medium"}),
-    GPT_OSS_20B_OPENAI: ("gpt-oss/gpt-oss-harmony.jinja", {"reasoning_effort": "medium"}),
+    QWEN3_0_6B: ("qwen3/qwen3-reasoning-effort.jinja", MEDIUM),
+    QWEN3_30B_A3B: ("qwen3/qwen3-instruct-2507-reasoning-effort.jinja", MEDIUM),
+    QWEN3_5_2B: ("qwen3/qwen3.5-reasoning-effort.jinja", NO_CARRY),
+    QWEN3_6_MOE_35B: ("qwen3/qwen3.6-reasoning-effort.jinja", NO_CARRY),
+    QWEN3_8_27B: ("qwen3/qwen3.8-reasoning-effort.jinja", NO_CARRY),
+    GPT_OSS_20B_OPENAI: ("gpt-oss/gpt-oss-harmony.jinja", MEDIUM),
+    GLM4_FLASH: ("glm/glm4.7-reasoning-effort.jinja", MEDIUM),
+    GLM5_3_FLASH: ("glm/glm5.3-reasoning-effort.jinja", NO_CARRY),
+    GEMMA4_31B_QAT: ("gemma4/gemma4-reasoning-effort.jinja", MEDIUM),
+    BAILING_MOE_LING_MINI: ("ling/ling-reasoning-effort.jinja", MEDIUM),
+    LFM2_24B_A2B: ("lfm2/lfm2-reasoning-effort.jinja", MEDIUM),
+    LAGUNA_S_2_1: ("laguna/laguna-reasoning-effort.jinja", NO_CARRY),
+    STEP3P7_FLASH: ("step3p7/step3.7-reasoning-effort.jinja", NO_CARRY),
 }
+ROSTER = tuple(PINNED)
 # Harmony ends a turn at its first call (<|call|>), so a gpt-oss turn holds one call and writes its notes in a turn of
 # their own; the other families take several calls in one turn.
 ONE_CALL_PER_TURN = {GPT_OSS_20B_OPENAI}
-# The stock Qwen3.5 template renders the hub's tool-loop form, an empty block on every turn after the last user query;
-# a run with the reasoning step on and none carried needs a template that leaves it out.
-EMPTY_BLOCK_IN_THE_TOOL_LOOP = {QWEN3_5_2B}
 EMPTY_REASONING_BLOCKS = (
     "<think>\n\n</think>",
     "<think></think>",
     "<|channel|>analysis<|message|><|end|>",
+    "<|channel>thought\n<channel|>",
     "[THINK][/THINK]",
 )
 IDEA = "sort by deadline"
@@ -100,11 +101,12 @@ def _conversation(model) -> list[dict]:
 
 def _prompt(model) -> str | None:
     """The rendered prompt; ``None`` when the tokenizer is not cached."""
-    tok = try_cached_tokenizer(model, trust_remote_code=True)
+    revision = {"revision": PINNED_REVISIONS[model]} if model in PINNED_REVISIONS else {}
+    tok = try_cached_tokenizer(model, trust_remote_code=True, **revision)
     if tok is None:
         return None
-    path, variables = PINNED.get(model, (None, {}))
-    template = (REPO_ROOT / "jinja-templates" / path).read_text() if path else None
+    path, variables = PINNED[model]
+    template = (REPO_ROOT / "jinja-templates" / path).read_text()
     return tok.apply_chat_template(
         resolve_template_conversation(tok, _conversation(model), with_tools=True),
         tools=_env().get_tools_schema(),
@@ -138,10 +140,7 @@ def test_no_empty_reasoning_block_sits_on_a_past_turn(model):
         pytest.skip(f"{model} tokenizer unavailable")
     history = prompt[prompt.index("PROBLEM") : prompt.rindex(RAN)]
     found = [block for block in EMPTY_REASONING_BLOCKS if block in history]
-    if model in EMPTY_BLOCK_IN_THE_TOOL_LOOP:
-        assert found, f"{model}'s stock template no longer renders the hub's tool-loop form: drop it from the set"
-    else:
-        assert not found, f"{model} renders an empty reasoning block on a past turn: {found}"
+    assert not found, f"{model} renders an empty reasoning block on a past turn: {found}"
 
 
 if __name__ == "__main__":

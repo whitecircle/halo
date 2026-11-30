@@ -7,6 +7,7 @@ from typing import NoReturn
 
 import pytest
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig
+from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.env import env_flag
@@ -102,3 +103,15 @@ def resolve_cached_eos_token_ids(reference: str, tokenizer, **kwargs) -> frozens
     return resolve_eos_token_ids(
         tokenizer, load_cached_config(reference, **kwargs), load_cached_generation_config(reference, **kwargs)
     )
+
+
+class TemplateTokenizer:
+    """A chat template's text as the one tokenizer method the startup template checks call."""
+
+    def __init__(self, template: str):
+        self._template = _compile_jinja_template(template)
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+        return self._template.render(
+            messages=messages, add_generation_prompt=add_generation_prompt, bos_token="<s>", **kwargs
+        )

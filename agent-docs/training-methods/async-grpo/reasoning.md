@@ -29,13 +29,33 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
 
 ## Effort templates
 
-- gpt-oss's harmony template renders the level natively, `medium` when none is passed.
-- The stock Qwen3.x and Gemma 4 templates have no effort variable. The code-contests recipes pin
-  `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` and `jinja-templates/gemma4/gemma4-reasoning-effort.jinja`: the hub
-  template cut to text only, plus one system-block line read off `reasoning_effort`.
-- The Qwen3.6 file thinks unless `enable_thinking` is false, which closes the block in the generation prompt as the
-  hub template does ([Thinking off](#thinking-off)).
-- The Gemma 4 file opens every system turn with `<|think|>`: thinking is always on.
+A family's stock template mostly states no level, so its RL runs pin an effort template: its hub template cut to
+text-only tool use, plus one system line read off `reasoning_effort`, and `preserve_thinking` where the hub renders an
+empty reasoning block on a past turn. Pin it with `chat_template:` + `force_chat_template: true` and serve the same
+file (`VLLM_CHAT_TEMPLATE` / `SGLANG_CHAT_TEMPLATE` in the compose files; [Chat template](episodes.md#chat-template)).
+Each family's page says where its file renders otherwise than its hub template.
+
+| Family | `jinja-templates/…` | Level line | `enable_thinking: false` |
+|---|---|---|---|
+| [gpt-oss](../../models/gpt-oss.md#chat-template) | `gpt-oss/gpt-oss-harmony.jinja` | native, `medium` when none is passed | refused: always reasons |
+| [Qwen3 (hybrid)](../../models/qwen3.md#rl-chat-template) | `qwen3/qwen3-reasoning-effort.jinja` | below | closes the block |
+| [Qwen3 Instruct-2507](../../models/qwen3.md#rl-chat-template) | `qwen3/qwen3-instruct-2507-reasoning-effort.jinja` | below | refused: never reasons |
+| [Qwen3.5](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.5-reasoning-effort.jinja` | below | closes the block |
+| [Qwen3.6](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.6-reasoning-effort.jinja` | below | closes the block |
+| [Qwen3.8-27B](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.8-reasoning-effort.jinja` | native: `low`, `medium`; `high` refused | closes the block, states no level |
+| [GLM-4.7-Flash](../../models/glm4.md#rl-chat-template) | `glm/glm4.7-reasoning-effort.jinja` | below | closes the block |
+| [GLM-5.3-Flash](../../models/glm5-next.md#rl-chat-template) | `glm/glm5.3-reasoning-effort.jinja` | below, in place of the hub's level turn | refused: always reasons |
+| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<|think|>`, as the hub |
+| [Laguna](../../models/laguna.md#rl-chat-template) | `laguna/laguna-reasoning-effort.jinja` | below | closes the block |
+| [Step-3.7 Flash](../../models/step3p7.md#rl-chat-template) | `step3p7/step3.7-reasoning-effort.jinja` | native: `Reasoning: <level>` | refused: always reasons |
+| [LFM-2 MoE](../../models/lfm2.md#rl-chat-template) | `lfm2/lfm2-reasoning-effort.jinja` | below | refused: never reasons |
+| [Ling 2.0](../../models/bailing.md#rl-chat-template) | `ling/ling-reasoning-effort.jinja` | below | refused: never reasons |
+
+A run that carries no reasoning sets `rollout_chat_template_kwargs: {preserve_thinking: false}` where the family's
+file reads it: with reasoning on and none carried, a history of empty blocks leads a model to end its turn inside its
+reasoning. A family that never reasons still needs the line, which alone tells the policy which level's contract
+(code contests' tool budgets) it runs under; such a run keeps `rollout_thinking: true`, serves no reasoning parser and
+sets no reasoning length term, which would read every episode as reasoning nothing.
 
 | Level | Line |
 |---|---|
@@ -45,11 +65,19 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
 
 Any other level renders `Reasoning effort: <level>.` alone, and a render with no level gets no line.
 
-Pin either with `chat_template:` + `force_chat_template: true` and serve the same file (`VLLM_CHAT_TEMPLATE` /
-`SGLANG_CHAT_TEMPLATE` in the compose files; [Chat template](episodes.md#chat-template)).
-
 `reasoning_effort` travels as the request's top-level field (copied into `chat_template_kwargs` on SGLang). The
 trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses it.
+
+A stock template stays usable, effort templates being opt-in: before any server check the training script refuses
+each setting the run's template cannot render.
+
+- **Drawn levels** (`reasoning_effort: random`): a template rendering the same generation prompt at two levels, or
+  raising at a level an episode can draw (`verify_template_states_effort`).
+- **`rollout_thinking: false`**: a template rendering one generation prompt either way (below).
+- **`carry_reasoning: true`**: a template dropping a tool-calling turn's reasoning, as the harmony file does
+  (`verify_template_carries_reasoning`).
+- **`preserve_thinking`**: a template rendering a tool loop alike with and without it, as the stock Qwen3.6 template
+  does at `false` (`verify_template_reads_preserve_thinking`).
 
 ## Thinking off
 
@@ -64,7 +92,8 @@ budgets) still bind.
   carry it, and its qwen3 reasoning parser reads a turn under `enable_thinking: false` as content.
 - The chat template must read the switch. The training script renders a generation prompt with `enable_thinking`
   false and true before any server check and refuses a template that renders both alike.
-  `qwen3/qwen3.6-reasoning-effort.jinja` reads it; the Gemma 4 file does not, so it is refused.
+  The [effort templates](#effort-templates) that read it close the block as their hub does; one that renders one
+  prompt either way, as a family that always reasons or never does, is refused.
 - Serve the same file, the server's other flags unchanged (`--reasoning-parser` included). The
   [startup probe](episodes.md#chat-template) refuses a server whose generation prompt differs from the trainer's at
   all, or that does not answer it: the request carries the switch, so no derived toggle explains a difference.

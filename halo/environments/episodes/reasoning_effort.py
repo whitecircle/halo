@@ -210,6 +210,11 @@ def bind_episode_effort(
     )
 
 
+def drawable_levels(env: EffortProfilesMixin) -> tuple[str | None, ...]:
+    """The levels an episode can bind: every valid level under ``'random'``, else the env's own."""
+    return VALID_REASONING_EFFORTS if env.reasoning_effort == RANDOM_REASONING_EFFORT else (env.reasoning_effort,)
+
+
 def efforts_by_level(
     env: EffortProfilesMixin,
     *,
@@ -220,7 +225,7 @@ def efforts_by_level(
 ) -> dict[str | None, EpisodeEffort]:
     """Each drawable level's contract, bound before the first request so a bad level refuses the run rather than
     failing every episode."""
-    levels = VALID_REASONING_EFFORTS if env.reasoning_effort == RANDOM_REASONING_EFFORT else (env.reasoning_effort,)
+    levels = drawable_levels(env)
     return {
         level: bind_episode_effort(
             {"reasoning_effort": level},

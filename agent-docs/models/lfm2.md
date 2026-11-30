@@ -33,6 +33,16 @@ LFM-2 is architecturally hybrid: `Lfm2MoeDecoderLayer` interleaves `full_attenti
 
 The short-conv layers mix tokens along the sequence axis, so a Ulysses sequence split would sever the convolution receptive field across CP ranks. That is the same blocker as Qwen3.5/3.6's `Qwen3_5MoeGatedDeltaNet`. No Ulysses wrapper is provided for the hybrid stack, so CP is unavailable on released LFM-2 checkpoints.
 
+## RL chat template
+
+LFM2-24B-A2B is an instruct model without reasoning traces (its model card), and its hub template reads no
+`reasoning_effort`. Env-GRPO pins `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` with `force_chat_template: true`
+and serves the same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)): that template
+plus the effort line after the system text, which a model without reasoning still needs, and no `enable_thinking`
+switch ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+`tests/cpu/config/test_lfm2_effort_template.py` holds it to the hub render apart from that line. The tool parser is
+`lfm2` ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).
+
 ## Configs
 
 The production SFT example is `examples/sft/lfm2/lfm2.5-8b-a1b-ultrachat-ep2.yaml`.
