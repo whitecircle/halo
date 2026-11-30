@@ -18,7 +18,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
+from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
 from halo.model_loading.lazy_safetensors.meta_shell import build_config_meta_shell, instantiate_on_meta
 from halo.model_loading.parallel.expert_fuser import ExpertFuser
 from halo.model_loading.parallel.frozen_experts import apply_frozen_bank_slots
@@ -37,7 +37,6 @@ from halo.model_loading.parallel.sharded_init import (
     draw_planned_weights,
     random_init_blocker,
     random_init_plan,
-    stranded_on_meta,
 )
 from halo.model_loading.parallel.whole_model import (
     cast_loaded_parameters,

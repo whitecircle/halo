@@ -220,6 +220,18 @@ def materialize_empty_like(model: nn.Module, key: str, device: str, dtype: torch
     assign_tensor_to_model(model, key, torch.empty_like(old, device=device, dtype=target_dtype))
 
 
+def stranded_on_meta(model: nn.Module, context: str) -> str | None:
+    """Why a parameter or buffer of a loaded ``model`` is still on meta, or ``None``. Equal layer shapes hide one until
+    the first forward, and allocating it would train uninitialized memory."""
+    stranded = sorted(name for name, tensor in model.state_dict().items() if tensor is not None and tensor.is_meta)
+    if not stranded:
+        return None
+    return (
+        f"{context}: {len(stranded)} parameter(s)/buffer(s) were never materialized and remain on the meta device, "
+        f"so they would train as garbage or fail at the first forward. First few: {stranded[:KEY_PREVIEW_COUNT]}."
+    )
+
+
 def _nearest_init_weights(model: nn.Module, owner: str) -> Callable[[nn.Module], None]:
     """The ``_init_weights`` of the closest ``PreTrainedModel`` at or above ``owner``, as ``from_pretrained`` dispatches
     them: a composite's own knows nothing of a parameter its tower declares and leaves it uninitialized."""

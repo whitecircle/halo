@@ -101,14 +101,3 @@ def draw_planned_weights(
     with torch.random.fork_rng(devices=[]):
         draw_from_scratch_(model, seed, what=what, sliced=sliced, name_in_model=name_in_model)
     return bool(sliced)
-
-
-def stranded_on_meta(model: nn.Module, context: str) -> str | None:
-    """Why a parameter or buffer of a loaded ``model`` is still on meta, or ``None``."""
-    stranded = sorted(name for name, tensor in model.state_dict().items() if tensor is not None and tensor.is_meta)
-    if not stranded:
-        return None
-    return (
-        f"{context}: {len(stranded)} tensor(s) were never drawn and remain on the meta device. First few: "
-        f"{stranded[:KEY_PREVIEW_COUNT]}."
-    )

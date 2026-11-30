@@ -25,7 +25,7 @@ from halo.distributed.pipeline_parallel.stage import (
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
+from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.parallel.expert_fuser import ExpertFuser, FusionTask
 from halo.model_loading.parallel.lazy_load import load_planned_weights
@@ -181,18 +181,6 @@ def _unresolved_plans_reason(model: nn.Module, plans: list[WeightPlan], pp_rank:
     )
 
 
-def _unmaterialized_reason(model: nn.Module, model_path: str, pp_rank: int, lo: int, hi: int) -> str | None:
-    """Why a stage ``state_dict`` tensor is still on meta, or ``None``; equal layer shapes hide it until forward."""
-    stranded = sorted(name for name, tensor in model.state_dict().items() if tensor is not None and tensor.is_meta)
-    if not stranded:
-        return None
-    return (
-        f"PP stage {pp_rank} (layers [{lo}, {hi})): {len(stranded)} parameter(s)/buffer(s) were "
-        f"never materialized from {model_path} and remain on the meta device — they would train "
-        f"as garbage or fail at the first forward. First few: {stranded[:KEY_PREVIEW_COUNT]}."
-    )
-
-
 def _plan_stage(
     base: LazyLoadPlan,
     model_path: str,
@@ -334,7 +322,9 @@ def _load_stage_lazy(
         reject_across_ranks(reason, _PP_LOAD_LABEL)
     # External tables are planned in the checkpoint's key space, so a table on a later stage reads its own layer's.
     finalize_loaded_model(model, checkpoint_name=stage_filter.model_key)
-    reject_across_ranks(_unmaterialized_reason(model, model_path, pp_rank, lo, hi), _PP_LOAD_LABEL)
+    reject_across_ranks(
+        stranded_on_meta(model, f"PP stage {pp_rank} (layers [{lo}, {hi})) of {model_path}"), _PP_LOAD_LABEL
+    )
     return model
 
 
@@ -392,7 +382,9 @@ def _draw_stage(
         except Exception as e:  # a stage-local verdict, joined below
             reason = f"EP patching failed on pipeline stage {pp_rank}: {type(e).__name__}: {e}"
         reject_across_ranks(reason, _PP_LOAD_LABEL)
-    reject_across_ranks(_unmaterialized_reason(model, model_path, pp_rank, lo, hi), _PP_LOAD_LABEL)
+    reject_across_ranks(
+        stranded_on_meta(model, f"PP stage {pp_rank} (layers [{lo}, {hi})) random init"), _PP_LOAD_LABEL
+    )
     model = move_model_to_local_device(model)
     finalize_loaded_model(model, checkpoint_name=stage_filter.model_key)
     return model
