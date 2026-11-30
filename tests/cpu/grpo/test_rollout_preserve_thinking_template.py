@@ -6,8 +6,6 @@ passes with the template it pins.
 Run: python tests/cpu/grpo/test_rollout_preserve_thinking_template.py  (or pytest)
 """
 
-import ast
-
 import pytest
 import yaml
 
@@ -56,14 +54,6 @@ def test_every_example_setting_it_pins_a_template_it_changes(path):
     )
     tokenizer = TemplateTokenizer((REPO_ROOT / config["chat_template"]).read_text())
     verify_template_reads_preserve_thinking(tokenizer, {**run.rollout_chat_template_kwargs, "reasoning_effort": "low"})
-
-
-def test_the_script_checks_it_before_it_probes_the_servers():
-    first_line = {}
-    for node in ast.walk(ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text())):
-        if isinstance(node, ast.Call):
-            first_line.setdefault(ast.unparse(node.func), node.lineno)
-    assert first_line["verify_template_reads_preserve_thinking"] < first_line["verify_served_template"]
 
 
 if __name__ == "__main__":

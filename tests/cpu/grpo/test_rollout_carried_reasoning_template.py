@@ -6,8 +6,6 @@ template it pins.
 Run: python tests/cpu/grpo/test_rollout_carried_reasoning_template.py  (or pytest)
 """
 
-import ast
-
 import pytest
 import yaml
 
@@ -68,14 +66,6 @@ def test_every_example_carrying_reasoning_pins_a_template_that_renders_it(path):
     config = yaml.safe_load(path.read_text())
     tokenizer = TemplateTokenizer((REPO_ROOT / config["chat_template"]).read_text())
     verify_template_carries_reasoning(tokenizer, config.get("rollout_chat_template_kwargs") or {})
-
-
-def test_the_script_checks_the_carry_before_it_probes_the_servers():
-    first_line = {}
-    for node in ast.walk(ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text())):
-        if isinstance(node, ast.Call):
-            first_line.setdefault(ast.unparse(node.func), node.lineno)
-    assert first_line["verify_template_carries_reasoning"] < first_line["verify_served_template"]
 
 
 if __name__ == "__main__":

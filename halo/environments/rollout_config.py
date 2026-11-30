@@ -135,16 +135,27 @@ def verify_template_carries_reasoning(tokenizer, template_kwargs: Mapping[str, A
 
 
 def verify_template_reads_preserve_thinking(tokenizer, template_kwargs: Mapping[str, Any]) -> None:
-    """The chat-template check of a run setting ``preserve_thinking``. Raises when the template renders a tool loop
-    whose past turn carries no reasoning alike with and without it: the setting changes nothing, so the history the
-    run meant to change (an empty reasoning block on every past turn, which leads a model reasoning afresh each turn
-    to end its turn inside its reasoning) stays as the template renders it."""
-    call = {"id": "probe", "type": "function", "function": {"name": "probe", "arguments": {}}}
+    """The chat-template check of a run setting ``preserve_thinking``. Raises when the template renders alike with and
+    without it a tool loop holding each turn the setting can act on (one carrying reasoning and one carrying none,
+    before the last user turn and after it): the setting changes nothing, so the history the run meant to change
+    stays as the template renders it."""
+
+    def turn(index: int, **reasoning) -> list[dict]:
+        call = {"id": f"probe{index}", "type": "function", "function": {"name": "probe", "arguments": {}}}
+        return [
+            {"role": "assistant", "content": "Probe.", "tool_calls": [call], **reasoning},
+            {"role": "tool", "content": "Probe.", "tool_call_id": f"probe{index}"},
+        ]
+
+    carried = dict.fromkeys(REASONING_KEYS, "Probe reasoning.")
     messages = [
         {"role": "system", "content": "Probe."},
         {"role": "user", "content": "Probe."},
-        {"role": "assistant", "content": "Probe.", "tool_calls": [call]},
-        {"role": "tool", "content": "Probe.", "tool_call_id": "probe"},
+        *turn(0, **carried),
+        *turn(1),
+        {"role": "user", "content": "Probe."},
+        *turn(2, **carried),
+        *turn(3),
     ]
     unset = {key: value for key, value in template_kwargs.items() if key != PRESERVE_THINKING}
 

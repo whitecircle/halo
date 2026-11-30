@@ -15,6 +15,7 @@
     python tests/cpu/grpo/test_env_grpo_script_contracts.py
 """
 
+import ast
 import re
 import sys
 import types
@@ -29,6 +30,7 @@ from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from tests.common.repo import REPO_ROOT, load_script_module
+from tests.common.tokenizers import TemplateTokenizer
 
 
 @pytest.fixture(scope="module")
@@ -97,6 +99,50 @@ def test_a_history_rewriting_environment_without_sampled_tokens_is_refused_befor
         pytest.raises(ValueError, match="rewrites earlier turns.*train_on_sampled_tokens: true"),
     ):
         env_grpo_module.main()
+
+
+# Each of verify_rollout_template's refusals, driven through the script with a template from the repo.
+_TEMPLATES = REPO_ROOT / "jinja-templates"
+
+
+def _template_check(env_grpo_module, template: str, *, thinking: bool = True, preserve=None, **env_kwargs):
+    run = AsyncRolloutConfig(
+        rollout_thinking=thinking,
+        rollout_chat_template_kwargs={} if preserve is None else {"preserve_thinking": preserve},
+    )
+    environment = build_environment("code_contests", {"notes": True, "reasoning_effort": "random", **env_kwargs})
+    env_grpo_module.verify_rollout_template(run, environment, TemplateTokenizer((_TEMPLATES / template).read_text()))
+
+
+def test_a_notes_run_on_its_recipes_template_passes_every_check(env_grpo_module):
+    _template_check(env_grpo_module, "qwen3/qwen3.6-reasoning-effort.jinja", preserve=False)
+    _template_check(env_grpo_module, "qwen3/qwen3.6-reasoning-effort.jinja", thinking=False)
+    _template_check(env_grpo_module, "gpt-oss/gpt-oss-harmony.jinja", notes=False, carry_reasoning=False)
+
+
+@pytest.mark.parametrize(
+    ("template", "settings", "refusal"),
+    [
+        ("qwen3/qwen3-native.jinja", {}, "same generation prompt at two of them"),
+        ("qwen3/qwen3.8-reasoning-effort.jinja", {"reasoning_effort": "high"}, "refuses reasoning_effort='high'"),
+        ("step3p7/step3.7-reasoning-effort.jinja", {"thinking": False}, "same generation prompt either way"),
+        ("gpt-oss/gpt-oss-harmony.jinja", {"carry_reasoning": True}, "drops the reasoning of a tool-calling turn"),
+        ("qwen3/qwen3.6-reasoning-effort.jinja", {"preserve": True}, "changes nothing"),
+    ],
+    ids=["levels-alike", "refused-fixed-level", "no-switch", "carry-dropped", "preserve-ignored"],
+)
+def test_the_script_refuses_what_the_template_cannot_render(env_grpo_module, template, settings, refusal):
+    with pytest.raises(ValueError, match=refusal):
+        _template_check(env_grpo_module, template, **settings)
+
+
+def test_the_script_checks_the_template_before_it_probes_the_servers():
+    calls = [
+        ast.unparse(node.func)
+        for node in ast.walk(ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text()))
+        if isinstance(node, ast.Call)
+    ]
+    assert calls.index("verify_rollout_template") < calls.index("verify_served_template")
 
 
 class _Tokenizer:

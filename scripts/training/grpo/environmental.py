@@ -146,9 +146,9 @@ def measure_env_prompt_overhead(environment, tokenizer, template_kwargs: dict) -
 
 def probe_template_kwargs(async_config: AsyncRolloutConfig, environment) -> dict:
     """The kwargs a rollout request carries: the run's template variables plus the level an episode binds under the
-    run's bounds (a ``'random'`` setting draws one level), as an episode's requests state it."""
+    run's bounds, the first drawable one, so every rank probes the same render."""
     effort = bind_episode_effort(
-        None,
+        {"reasoning_effort": drawable_levels(environment)[0]},
         environment,
         max_tokens=async_config.rollout_max_tokens,
         max_thinking_tokens=async_config.rollout_max_thinking_tokens,
@@ -156,6 +156,20 @@ def probe_template_kwargs(async_config: AsyncRolloutConfig, environment) -> dict
         max_answer_tokens=async_config.rollout_max_answer_tokens,
     )
     return rollout_template_kwargs(async_config.rollout_chat_template_kwargs, effort.level)
+
+
+def verify_rollout_template(async_config: AsyncRolloutConfig, environment, tokenizer) -> None:
+    """Raise, on every rank alike, on each setting the run's chat template cannot render: thinking off on a template
+    blind to the switch, drawn levels it renders alike or a level it refuses, carried reasoning it drops, and a
+    ``preserve_thinking`` it ignores."""
+    template_kwargs = probe_template_kwargs(async_config, environment)
+    if not async_config.rollout_thinking:
+        verify_template_closes_thinking(tokenizer, template_kwargs)
+    verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(environment))
+    if environment.carry_reasoning:
+        verify_template_carries_reasoning(tokenizer, template_kwargs)
+    if PRESERVE_THINKING in template_kwargs:
+        verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
 
 
 def server_requirements(async_config: AsyncRolloutConfig, environment, model) -> ServerRequirements:
@@ -422,14 +436,8 @@ def main():
     # All ranks raise together. A single turn (prompt budget, including the env's preamble, plus per-turn generation)
     # has to fit; the multi-turn worst case is advisory.
     max_turns = probe_env.max_turns
+    verify_rollout_template(async_config, probe_env, tokenizer)
     template_kwargs = probe_template_kwargs(async_config, probe_env)
-    if not async_config.rollout_thinking:
-        verify_template_closes_thinking(tokenizer, template_kwargs)
-    verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(probe_env))
-    if probe_env.carry_reasoning:
-        verify_template_carries_reasoning(tokenizer, template_kwargs)
-    if PRESERVE_THINKING in template_kwargs:
-        verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
     prompt_budget = (args.max_prompt_length or 0) + measure_env_prompt_overhead(probe_env, tokenizer, template_kwargs)
     full_trajectory_tokens = prompt_budget + worst_case_generation(async_config, max_turns)
     verify_context_window(

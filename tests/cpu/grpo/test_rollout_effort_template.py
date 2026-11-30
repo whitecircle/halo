@@ -6,8 +6,6 @@ and every shipped recipe that draws levels passes with the template it pins.
 Run: python tests/cpu/grpo/test_rollout_effort_template.py  (or pytest)
 """
 
-import ast
-
 import pytest
 import yaml
 
@@ -80,15 +78,6 @@ def test_every_example_drawing_levels_pins_a_template_that_states_them(path):
         rollout_chat_template_kwargs=config.get("rollout_chat_template_kwargs") or {},
     )
     verify_template_states_effort(tokenizer, run.rollout_chat_template_kwargs, VALID_REASONING_EFFORTS)
-
-
-def test_the_script_checks_the_level_before_it_probes_the_servers():
-    """Dropped, a template blind to the level on both sides passes the server probe, which compares the renders."""
-    first_line = {}
-    for node in ast.walk(ast.parse((REPO_ROOT / "scripts/training/grpo/environmental.py").read_text())):
-        if isinstance(node, ast.Call):
-            first_line.setdefault(ast.unparse(node.func), node.lineno)
-    assert first_line["verify_template_states_effort"] < first_line["verify_served_template"]
 
 
 if __name__ == "__main__":

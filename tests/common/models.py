@@ -940,6 +940,7 @@ QWEN3_VL_2B = "Qwen/Qwen3-VL-2B-Instruct"
 
 # Pinned because hub main can drift the files a test reads (a chat template, the set of processor configs).
 PINNED_REVISIONS = {
+    BAILING_MOE_LING_MINI: "a810f6416bc4e1e29c9d7f271dd2fa7e56e71eab",
     GLM5_3_FLASH: "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
     QWEN2_5_VL_3B: "66285546d2b821cf421d4f5eb2576359d3770cd3",
     QWEN3_VL_2B: "89644892e4d85e24eaac8bacfd4f463576704203",

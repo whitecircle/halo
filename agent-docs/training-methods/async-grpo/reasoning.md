@@ -45,15 +45,15 @@ Each family's page says where its file renders otherwise than its hub template.
 | [Qwen3.8-27B](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.8-reasoning-effort.jinja` | native: `low`, `medium`; `high` refused | closes the block, states no level |
 | [GLM-4.7-Flash](../../models/glm4.md#rl-chat-template) | `glm/glm4.7-reasoning-effort.jinja` | below | closes the block |
 | [GLM-5.3-Flash](../../models/glm5-next.md#rl-chat-template) | `glm/glm5.3-reasoning-effort.jinja` | below, in place of the hub's level turn | refused: always reasons |
-| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<|think|>`, as the hub |
+| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<\|think\|>`, as the hub |
 | [Laguna](../../models/laguna.md#rl-chat-template) | `laguna/laguna-reasoning-effort.jinja` | below | closes the block |
 | [Step-3.7 Flash](../../models/step3p7.md#rl-chat-template) | `step3p7/step3.7-reasoning-effort.jinja` | native: `Reasoning: <level>` | refused: always reasons |
 | [LFM-2 MoE](../../models/lfm2.md#rl-chat-template) | `lfm2/lfm2-reasoning-effort.jinja` | below | refused: never reasons |
 | [Ling 2.0](../../models/bailing.md#rl-chat-template) | `ling/ling-reasoning-effort.jinja` | below | refused: never reasons |
 
-A run that carries no reasoning sets `rollout_chat_template_kwargs: {preserve_thinking: false}` where the family's
-file reads it: with reasoning on and none carried, a history of empty blocks leads a model to end its turn inside its
-reasoning. A family that never reasons still needs the line, which alone tells the policy which level's contract
+A run that carries no reasoning sets `rollout_chat_template_kwargs: {preserve_thinking: false}` on the files that
+otherwise render an empty block on a past turn (Qwen3.5, Qwen3.6, Qwen3.8, GLM-5.3, Laguna, Step-3.7): with reasoning
+on and none carried, a history of empty blocks leads a model to end its turn inside its reasoning. A family that never reasons still needs the line, which alone tells the policy which level's contract
 (code contests' tool budgets) it runs under; such a run keeps `rollout_thinking: true`, serves no reasoning parser and
 sets no reasoning length term, which would read every episode as reasoning nothing.
 
@@ -71,13 +71,14 @@ trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses i
 A stock template stays usable, effort templates being opt-in: before any server check the training script refuses
 each setting the run's template cannot render.
 
-- **Drawn levels** (`reasoning_effort: random`): a template rendering the same generation prompt at two levels, or
-  raising at a level an episode can draw (`verify_template_states_effort`).
+- **Levels** (`verify_template_states_effort`): a template raising at a level an episode can draw, a fixed one
+  included, and under `reasoning_effort: random` one rendering the same generation prompt at two levels.
 - **`rollout_thinking: false`**: a template rendering one generation prompt either way (below).
 - **`carry_reasoning: true`**: a template dropping a tool-calling turn's reasoning, as the harmony file does
   (`verify_template_carries_reasoning`).
-- **`preserve_thinking`**: a template rendering a tool loop alike with and without it, as the stock Qwen3.6 template
-  does at `false` (`verify_template_reads_preserve_thinking`).
+- **`preserve_thinking`**: a template rendering alike with and without it a tool loop that holds turns with and
+  without reasoning on both sides of a user turn, as the stock Qwen3.6 template does at `false`
+  (`verify_template_reads_preserve_thinking`).
 
 ## Thinking off
 
