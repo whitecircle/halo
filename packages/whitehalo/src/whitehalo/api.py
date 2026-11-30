@@ -222,14 +222,16 @@ class HaloClient:
         self._owns_http = http_transport is None
         self._http = http_transport if http_transport is not None else ModernHttpTransport()
         self._owns_docker = docker_client is None
-        self._docker = (
-            docker_client
-            if docker_client is not None
-            else DockerEngineClient(docker_endpoint, engine=engine, http_transport=self._http)
-        )
+        self._docker_endpoint = docker_endpoint
+        self._docker = docker_client
         self._extra_clients: dict[ContainerEngine, DockerEngineClient] = {}
 
     def _engine_client_for(self, requested: ContainerEngine) -> DockerEngineClient:
+        # Built on first use, so DOCKER_HOST is parsed only by commands that need a container engine.
+        if self._docker is None:
+            self._docker = DockerEngineClient(
+                self._docker_endpoint, engine=self._default_engine, http_transport=self._http
+            )
         if requested is ContainerEngine.AUTO or requested.value == self._docker.engine_kind.value:
             return self._docker
         if requested not in self._extra_clients:
@@ -259,7 +261,7 @@ class HaloClient:
         for extra in self._extra_clients.values():
             extra.close()
         self._extra_clients.clear()
-        if self._owns_docker:
+        if self._owns_docker and self._docker is not None:
             self._docker.close()
         if self._owns_http:
             self._http.close()
@@ -428,8 +430,7 @@ class HaloClient:
     def doctor(self, request: DoctorRequest = _DEFAULT_DOCTOR) -> PreflightReport:
         """Run full host or in-container diagnostics (engine, arch, driver floor, GPU runtime, storage, scratch, .env, image)."""
         active_mode = self._effective_mode(request.engine)
-        engine_client = self._engine_client_for(request.engine)
-        is_remote = active_mode is not ExecutionMode.CONTAINER and engine_client.is_remote
+        is_remote = active_mode is not ExecutionMode.CONTAINER and self._engine_client_for(request.engine).is_remote
         checks: list[PreflightCheck] = []
 
         gpu_probe = None if is_remote else probe_gpus()
@@ -542,6 +543,7 @@ class HaloClient:
                 checks=tuple(checks),
             )
 
+        engine_client = self._engine_client_for(request.engine)
         engine_name = engine_client.engine_kind.value
         engine_bin = shutil.which(engine_name)
         if engine_bin is None:
@@ -888,10 +890,10 @@ class HaloClient:
     def images(self, request: ImagesRequest = _DEFAULT_IMAGES) -> ImageCatalogReport:
         """Inspect local (and optionally remote ECR Public) status for all Halo catalog images."""
         active_mode = self._effective_mode(request.engine)
-        engine_client = self._engine_client_for(request.engine)
+        engine_client = None if active_mode is ExecutionMode.CONTAINER else self._engine_client_for(request.engine)
         resolved_arch: ResolvedGpuArch | None = None
         try:
-            gpus = () if (active_mode is not ExecutionMode.CONTAINER and engine_client.is_remote) else detect_gpus()
+            gpus = () if engine_client is not None and engine_client.is_remote else detect_gpus()
             resolved_arch = resolve_gpu_arch(request.arch, gpus)
         except ArchDetectionError:
             resolved_arch = None
@@ -910,7 +912,7 @@ class HaloClient:
                 catalog=self._catalog,
             )
             inspected: InspectedImage | None = None
-            if active_mode is not ExecutionMode.CONTAINER:
+            if engine_client is not None:
                 try:
                     _, inspected = self._inspect_candidate_image(engine_client, pair, None, request.version)
                 except (DockerNotRunningError, DockerPermissionDeniedError):

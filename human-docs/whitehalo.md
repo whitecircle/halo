@@ -85,6 +85,11 @@ itself: one that starts with `DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`,
 Every value is stored in the container's configuration, where `docker inspect`
 shows it to anyone who can reach the daemon.
 
+`DOCKER_HOST` and `CONTAINER_HOST` take `unix://`, `tcp://`, `http://` and
+`https://`. An `ssh://` host, or a `DOCKER_CERT_PATH` that is not a directory,
+fails the first command that needs the engine with exit code 2. `probe-server`,
+`version`, `schema` and all commands inside a Halo container never read them.
+
 ## Python SDK
 
 Every request, option, and report is a strictly typed frozen `msgspec.Struct`

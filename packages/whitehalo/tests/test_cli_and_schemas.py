@@ -269,3 +269,24 @@ def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_war
         warn_cap = capsys.readouterr()
         assert "warning:" in warn_cap.err
         assert "No scratch volume" in warn_cap.err
+
+
+def test_cli_parses_the_container_host_only_for_commands_that_reach_the_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DOCKER_HOST", "ssh://me@gpu-node")
+    monkeypatch.setenv("HALO_IN_CONTAINER", "0")
+    probe = ["probe-server", "http://127.0.0.1:9", "--timeout", "1", "--format", "json"]
+    assert run_cli(probe) == int(ExitCode.SERVER_UNREACHABLE)
+    dry = ["launch", "sft", "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml", "--arch", "blackwell", "--dry-run"]
+    assert run_cli([*dry, "--format", "json"]) == int(ExitCode.USAGE)
+    assert "ssh://me@gpu-node" in capsys.readouterr().out
+
+    monkeypatch.setenv("HALO_IN_CONTAINER", "1")
+    assert run_cli(["shell", "--scratch", "none", "--format", "json", "--", sys.executable, "-c", "pass"]) == 0
+    assert run_cli(["images", "--format", "json"]) == int(ExitCode.OK)
+    run_cli(["doctor", "--scratch", "none", "--env-file", "none", "--format", "json"])
+    assert "invalid_request" not in capsys.readouterr().out
