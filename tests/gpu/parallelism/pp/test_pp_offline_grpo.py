@@ -2,8 +2,8 @@
 """End-to-end PP through the real OfflineGRPOTrainer at kl_beta == 0, step-1 loss pinned against an unsplit copy.
 
 Each loss type's step denominator, the replicas' mean of their batches' normalizers, folds into the runner's normalizer
-while the microbatch loss has the bare numerator, and every seam yields a silently wrong number. Inert row-padding uses group_size filler 1, since 0 would NaN
-via inf x 0.
+while the microbatch loss has the bare numerator, and every seam yields a silently wrong number. Inert row-padding uses
+group_size filler 1, since 0 would NaN via inf x 0.
 """
 
 import sys

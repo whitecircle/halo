@@ -72,6 +72,12 @@ def test_rows_without_a_supervised_token_divide_their_zero_numerator_by_one():
     assert loss.item() == 0.0
 
 
+def test_a_row_without_a_supervised_token_adds_zero_to_the_grpo_numerator():
+    """``grpo`` averages each row over its own tokens, which for such a row is 0 over 0."""
+    empty = torch.zeros_like(MASK)
+    assert offline_loss_numerator(PER_TOKEN_LOSS, empty, GROUP_SIZES, loss_type="grpo").item() == 0.0
+
+
 def test_unknown_loss_type_is_refused():
     with pytest.raises(ValueError, match="Unknown loss type"):
         offline_loss_normalizer(

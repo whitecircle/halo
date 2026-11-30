@@ -78,7 +78,7 @@ Each row carries the weight `w = 1/group_size`, and the loss divides by one deno
 | `dr_grpo` | `w·T / (Σ w × max_completion_length)` | no length bias from the denominator; a `null` cap raises at init |
 
 - A group counts equally only approximately. The sampler deals a group's rows across steps, and each step divides by the weights of the rows it holds, so a group's share follows how many of its rows share a step. With group sizes 4 to 16, a simulation put the largest groups about 27% above the smallest at 8 rows per step and about 3% at 64.
-- `loss_type: bnpo` raises at parse time and names the two forms to choose from: `dapo`, the step-wide token mean, and `grpo`, every completion alike whatever its length.
+- `loss_type: bnpo` raises when the config is built, from a YAML, a CLI flag or Python, and names the two forms to choose from: `dapo`, the step-wide token mean, and `grpo`, every completion alike whatever its length.
 - A step whose rows hold no supervised token divides its zero `dapo` numerator by 1; a weighted token count below 1 is a real denominator.
 - Evaluation keeps per-batch normalization: each evaluation batch divides by its own rows, so `eval_loss` depends on `per_device_eval_batch_size` and is not the estimator the train loss is.
 

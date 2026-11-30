@@ -74,8 +74,9 @@ def offline_loss_numerator(
     row_token_counts: torch.Tensor | None = None,
     cp_config: CPConfig | None = None,
 ) -> torch.Tensor:
-    """Summed over supervised tokens, each row weighted ``1/group_size`` so every source group counts equally; ``grpo``
-    first averages each row over its own tokens. Row-local, so pipeline microbatch numerators sum to the batch's."""
+    """Summed over supervised tokens, each row weighted ``1/group_size`` so groups of different sizes count about
+    equally; ``grpo`` first averages each row over its own tokens. Row-local, so pipeline microbatch numerators sum to
+    the batch's."""
     if per_token_loss.shape != supervised_mask.shape or per_token_loss.shape[0] != group_sizes.numel():
         raise ValueError("Offline loss needs one supervision mask and group size per token row")
     group_weights = 1.0 / group_sizes.float()

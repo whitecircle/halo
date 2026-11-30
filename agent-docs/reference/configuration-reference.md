@@ -785,7 +785,7 @@ method page links its own.
 
 - A toolkit default applies only where neither the YAML nor the CLI wrote the field, and reaches every config declaring it before that config is built, so `TrainingArguments` derives `mixed_precision` from `bf16`. The `bf16` default yields to an explicitly-enabled `fp16`.
 - Every key no config declares raises and names the field. Nothing is migrated or stripped, ecosystem spellings included.
-- A `Literal[...]` field rejects an out-of-set value (`advantage_method`), in YAML and on the CLI alike. Mixed unions (`float | Literal["auto"]`) are not validated. A value the class's `RETIRED_CHOICES` lists for the field raises with that remedy first (offline GRPO's `loss_type: bnpo`).
+- A `Literal[...]` field rejects an out-of-set value (`advantage_method`), in YAML and on the CLI alike. Mixed unions (`float | Literal["auto"]`) are not validated. A value the class's `RETIRED_CHOICES` lists for the field (offline GRPO's `loss_type: bnpo`) passes these checks, and building the config raises with the remedy, from a YAML, a CLI flag or Python alike.
 - A string on a bool field is rejected: YAML 1.2 reads the 1.1 spellings `yes`/`no`/`on`/`off` as truthy strings, which would silently invert `packing: no`.
 
 Every training script parses through `parse_script_args` (`halo/entrypoints/script.py`), which adds four effects around the pure parser:
