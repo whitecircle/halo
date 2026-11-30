@@ -55,7 +55,7 @@ register_environment("guess", lambda env_config: GuessEnvironment(**env_config))
 ```
 
 - Forward the whole `env_config`: a factory that ignores it drops every `environment_kwargs` key silently.
-- A training run resolves `environment_type` against the factories registered in the training process and hands each Ray actor the factory it found, since an actor's own registry holds only the built-ins. Register the name in a wrapper that then runs the stock script, and launch the wrapper in its place (`torchrun --nproc_per_node=N train_guess.py <config.yaml>`):
+- A training run resolves `environment_type` against the factories registered in the training process and sends the factory it finds to each Ray actor, since an actor's own registry holds only the built-ins. Register the name in a wrapper that then runs the stock script, and launch the wrapper in its place (`torchrun --nproc_per_node=N train_guess.py <config.yaml>`):
 
   ```python
   import guess_env  # calls register_environment("guess", ...)
@@ -65,7 +65,7 @@ register_environment("guess", lambda env_config: GuessEnvironment(**env_config))
   with_distributed_teardown(main)()
   ```
 
-  Ray copies a factory defined in the wrapper and references one defined in a module, so that module must import on every node, as for `environment_cls`; an actor that cannot import it fails the pool's start with the module's name.
+  Ray copies what the wrapper itself defines and pickles everything that lives in a module as an import of that module: a factory defined there, the environment class, any function the factory reaches. Each of those modules must import on every node, as for `environment_cls`; an actor that cannot import one fails the pool's start with that module's name.
 - The eval scripts build the environment in their own process, so a module their wrapper imports is enough ([Test it](#test-it)).
 - From Python, skip the registry: `DistributedAsyncEnvironmentalGRPOTrainer(..., environment_cls=GuessEnvironment, environment_kwargs={...})`; the class itself travels to the actors.
 

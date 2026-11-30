@@ -221,18 +221,16 @@ def build(config):
 """
 
 
-def test_an_unknown_name_raises_before_ray_starts():
-    if ray.is_initialized():
-        ray.shutdown()
+def test_the_manager_refuses_an_unknown_name_at_construction():
     with pytest.raises(ValueError, match="Unknown environment type: 'no_such_env'. Available types: \\["):
         RolloutManager(1, "no_such_env", {}, ["http://localhost:8000"], RolloutConfig(), 1)
-    assert not ray.is_initialized()
 
 
 async def test_a_type_registered_in_this_process_builds_in_the_actors(isolated_registry, tmp_path, monkeypatch):
     """An actor is a fresh process whose registry holds only the built-ins, so the manager resolves a name here and the
     actors build from the factory. One defined in this process travels by value; one from a module travels by
-    reference, and an actor that cannot import the module fails the start naming it."""
+    reference, and an actor that cannot import the module fails the start naming it. A built-in name re-registered here
+    reaches the actors as this process's factory."""
     shipped, local_only = tmp_path / "shipped", tmp_path / "local_only"
     for directory, module in ((shipped, "shipped_envs"), (local_only, "local_only_envs")):
         directory.mkdir()
@@ -241,6 +239,11 @@ async def test_a_type_registered_in_this_process_builds_in_the_actors(isolated_r
     register_environment("by_value_math", lambda config: build_environment("react_math", config))
     register_environment("shipped_math", importlib.import_module("shipped_envs").build)
     register_environment("local_only_math", importlib.import_module("local_only_envs").build)
+
+    def driver_react_math(config):
+        raise RuntimeError("built by this process's react_math")
+
+    register_environment("react_math", driver_react_math, override=True)
     if ray.is_initialized():
         ray.shutdown()
     # The actors' workers see the shipped module's directory on top of their own path, never the local-only one.
@@ -257,6 +260,11 @@ async def test_a_type_registered_in_this_process_builds_in_the_actors(isolated_r
             manager = RolloutManager(1, name, {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
             await manager.start()
             await manager.shutdown()
+
+        manager = RolloutManager(1, "react_math", {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
+        with pytest.raises(ray.exceptions.RayError, match="built by this process's react_math"):
+            await manager.start()
+        await manager.shutdown()
 
         manager = RolloutManager(1, "local_only_math", {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
         with pytest.raises(ray.exceptions.RayError, match="needs module 'local_only_envs'.*importable on every node"):

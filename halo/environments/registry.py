@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 _environment_registry: dict[str, Callable[[dict[str, Any]], EnvironmentBase]] = {}
 
 
-def _load_registered_environment(name: str, factory_bytes: bytes) -> "RegisteredEnvironment":
+def _unpickle_registered_environment(name: str, factory_bytes: bytes) -> "RegisteredEnvironment":
     try:
         factory = cloudpickle.loads(factory_bytes)
     except ModuleNotFoundError as e:
@@ -53,9 +53,9 @@ class RegisteredEnvironment:
     factory: Callable[[dict[str, Any]], EnvironmentBase]
 
     def __reduce__(self):
-        # cloudpickle copies a factory defined in the entry script and references one from a module; unpickled in our
-        # own call, a module the receiving process lacks is reported by name.
-        return _load_registered_environment, (self.name, cloudpickle.dumps(self.factory))
+        # cloudpickle stores whatever the factory reaches in a module as an import of that module; unpickled in our own
+        # call, a module the receiving process lacks is reported by name.
+        return _unpickle_registered_environment, (self.name, cloudpickle.dumps(self.factory))
 
 
 EnvironmentSpec = str | RegisteredEnvironment | tuple[type, dict[str, Any]]
@@ -74,7 +74,8 @@ def register_environment(
 
 
 def resolve_environment(env_type: str) -> RegisteredEnvironment:
-    """The factory registered under ``env_type`` in this process; raises ``ValueError`` on an unknown name."""
+    """The lowercased ``env_type`` paired with the factory registered under it in this process; raises ``ValueError``
+    on an unknown name."""
     name = env_type.lower()
     if name not in _environment_registry:
         available = sorted(_environment_registry.keys())
