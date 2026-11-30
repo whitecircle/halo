@@ -24,7 +24,7 @@ from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.remote import RemoteSandbox
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.tools.toolsets import build_session_bash_tools
-from tests.common.code_contests import RecordingSandboxSession
+from tests.common.code_contests import CPP_REPLACING_ITS_BINARY, RecordingSandboxSession
 from tests.common.repo import probe_findings
 
 _HAS_GPP = shutil.which("g++") is not None
@@ -725,6 +725,8 @@ def _use_stand_in_jail(monkeypatch, tmp_path, bwrap: str = "") -> None:
     bin_dir, subids = _stand_in_jail(tmp_path, bwrap)
     monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
     monkeypatch.setattr(_bubblewrap, "_SUBORDINATE_ID_FILES", subids)
+    # The stand-in has no PID namespace, outside which the batch jail's init refuses to start.
+    monkeypatch.setattr(BubblewrapSandbox, "_verify_batch_jail", lambda self: None)
 
 
 _STAND_IN_HOST = """
@@ -735,6 +737,7 @@ from halo.environments.sandbox import bubblewrap
 from halo.environments.sandbox.bubblewrap import BubblewrapSandbox, _is_child_subreaper, _set_child_subreaper
 
 bubblewrap._SUBORDINATE_ID_FILES = {subids!r}
+BubblewrapSandbox._verify_batch_jail = lambda self: None  # the stand-in has no PID namespace for the batch init
 sandbox = BubblewrapSandbox()
 assert not _is_child_subreaper(), "construction left the process a subreaper"
 assert sandbox.run("print(42)").stdout.strip() == "42"
@@ -873,7 +876,7 @@ def test_bubblewrap_reaps_the_init_bwrap_leaves_and_reads_its_signal_status(tmp_
 def test_a_group_that_outlives_its_wait_is_reaped_at_a_later_run(monkeypatch):
     """A jail's init exits only once every task in it has, which a fork bomb's teardown can drag past the
     run's bounded wait; the run then gives the group up to a later run's reap rather than leak it."""
-    monkeypatch.setattr(_bubblewrap, "_JAIL_TEARDOWN_SECONDS", 0.05)
+    monkeypatch.setattr(_bubblewrap, "TEARDOWN_SECONDS", 0.05)
     reaper = _bubblewrap._JailReaper()
     slow = os.posix_spawnp("sleep", ["sleep", "0.5"], os.environ, setsid=True)
     reaper.reap(slow)
@@ -987,6 +990,67 @@ def test_session_reset_to_prepared_drops_run_output_and_keeps_the_build():
         assert session.read_file("main.cpp") == src
         assert session.run(src, language="cpp").stdout.strip() == "fresh"
     assert _Counting.compiles == 1, "the reset keeps the build slot: no recompile for the same source"
+
+
+_CPP_REWRITING_ITS_DATA = r"""#include <cstdio>
+int main() {
+    char seen[8] = {0};
+    FILE* data = std::fopen("sub/data.txt", "r+");
+    std::fread(seen, 1, 7, data);
+    std::rewind(data);
+    std::fwrite("PLANTED", 1, 7, data);
+    std::fclose(data);
+    std::puts(seen);
+}
+"""
+
+
+def test_reset_to_prepared_drops_a_nested_file_its_run_rewrote():
+    """A prepared file inside a prepared directory, rewritten in place, goes with the reset: a compiled program's
+    next run, which keeps its build, writes it again rather than read what the last one left."""
+    if not _HAS_GPP:
+        return _skip("g++ not installed")
+    seen = []
+    with LocalSubprocessSandbox().open_session() as session:
+        for _ in range(3):
+            run = session.run(_CPP_REWRITING_ITS_DATA, language="cpp", files={"sub/data.txt": "ORIGINL"}, timeout=10.0)
+            seen.append(run.stdout)
+            session.reset_to_prepared()
+    assert seen == ["ORIGINL\n"] * 3, seen
+
+
+def test_reset_to_prepared_drops_a_build_its_run_replaced():
+    """A run that replaces its own binary loses it with the reset, and the next run builds the source again: a test
+    never runs what an earlier one left in the build's place."""
+    if not _HAS_GPP:
+        return _skip("g++ not installed")
+    with LocalSubprocessSandbox().open_session() as session:
+        words = ["plant", "after", "after"]
+        results = list(session.run_batch(CPP_REPLACING_ITS_BINARY, words, timeout=10.0, language="cpp"))
+    assert [result.stdout for result in results] == [f"ran {word}\n" for word in words], results
+
+
+# Reads its data, then puts a file, a link to the root or a link to itself where its prepared directory was.
+_REPLACING_ITS_DIRECTORY = """import os, shutil, sys
+print(open("sub/data.txt").read())
+shutil.rmtree("sub")
+plants = {"file": lambda: open("sub", "w").close(), "link": lambda: os.symlink("/", "sub"),
+          "loop": lambda: os.symlink("sub", "sub")}
+plants[sys.stdin.read().strip()]()
+"""
+
+
+@pytest.mark.parametrize("plant", ["file", "link", "loop"])
+def test_reset_to_prepared_drops_a_prepared_directory_its_run_replaced(plant):
+    """Where a prepared directory was, a file or a link leaves the paths under it unreadable, or leads out of the
+    working directory: the reset drops it without an error and the next run gets the prepared tree again."""
+    seen = []
+    with LocalSubprocessSandbox().open_session() as session:
+        for _ in range(2):
+            run = session.run(_REPLACING_ITS_DIRECTORY, stdin=plant, files={"sub/data.txt": "x"}, timeout=10.0)
+            seen.append((run.stdout, run.returncode))
+            session.reset_to_prepared()
+    assert seen == [("x\n", 0)] * 2, seen
 
 
 if __name__ == "__main__":

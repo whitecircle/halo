@@ -13,6 +13,25 @@ from halo.environments.tools.definitions import NativeToolCall
 SINGLE_TEST_ANSWER = {"answer": {"tests": [{"input": "", "output": "X"}]}}
 # What SandboxFusion answers for a program that ran to a clean exit.
 FINISHED_RUN = {"status": "Success", "run_result": {"status": "Finished", "stdout": "", "return_code": 0}}
+# A C++ program that echoes its input word, and on "plant" replaces its own binary with a script printing "planted",
+# as a program can in a session's working directory.
+CPP_REPLACING_ITS_BINARY = r"""#include <cstdio>
+#include <iostream>
+#include <string>
+#include <sys/stat.h>
+int main() {
+    std::string word;
+    std::cin >> word;
+    if (word == "plant") {
+        FILE* script = std::fopen("main.new", "w");
+        std::fprintf(script, "#!/bin/sh\necho planted\n");
+        std::fclose(script);
+        chmod("main.new", 0755);
+        std::rename("main.new", "main");
+    }
+    std::cout << "ran " << word << std::endl;
+}
+"""
 # Wording no task message, tool description or tool reply may carry: budgets are enforced, never stated to the model.
 RETIRED_BUDGET_PHRASES = (
     "Budgets for this task",

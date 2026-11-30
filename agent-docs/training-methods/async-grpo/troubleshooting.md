@@ -35,12 +35,14 @@ Symptom → cause → fix for Async GRPO runs. Distributed-training failures (NC
 
 ## Sandboxes and environments
 
-All five are raised at environment construction.
+All seven are raised at environment construction.
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `SweEnvironment has nothing to grade against` | `requires_answer: false` with no `test_function`, while the reward prices the grade | Grade against an `answer` column, pass a `test_function`, or reward with external terms only ([SWE → Reward](environments/tasks/swe.md#reward)) |
-| `bubblewrap sandbox runs the jail's root as a subordinate uid` | The image lacks `uidmap`, `unshare` or a subordinate range for root, or the trainer does not run as root | Run the training image, which ships them, as root ([Sandboxes](environments/sandbox.md#choosing-a-backend)) |
+| `bubblewrap sandbox runs the jail's root as a subordinate uid` | The image lacks `uidmap`, `unshare` or a subordinate range of at least two ids for root, or the trainer does not run as root | Run the training image, which ships them, as root ([Sandboxes](environments/sandbox.md#choosing-a-backend)) |
+| `bubblewrap sandbox cannot run a submission's tests in one jail` | The `bwrap` lacks `--as-pid-1`, `--mqueue` or `--remount-ro`, or the kernel refuses the init's System V IPC calls | Run the training image's `bwrap`, or use the `local` or `remote` backend ([Batch jails](environments/sandbox.md#batch-jails)) |
+| `bubblewrap sandbox has no keyring syscall table for machine` | The host is neither x86_64 nor aarch64, so no seccomp filter keeps a program from this process's session keyring | Use the `local` or `remote` backend ([Inside the jail](environments/sandbox.md#inside-the-jail)) |
 | `bubblewrap's jail cannot reach a path it binds` | `TMPDIR` or a directory above it is private, and the jail's root is not this process's uid | Point `TMPDIR` at a directory every user can search, as `/tmp` is ([Sandboxes](environments/sandbox.md#choosing-a-backend)) |
 | `bubblewrap cannot mount the jail's /proc` | Docker (and the NVIDIA runtime) mask parts of the container's `/proc`, so the kernel refuses the jail a fresh one | Before the trainer starts: `mkdir -p /run/fullproc && mount -t proc proc /run/fullproc` ([Sandboxes](environments/sandbox.md#choosing-a-backend)) |
 | `the local sandbox waits on its programs through pidfd_open, which this environment refuses` | A kernel before 5.3 or the container's seccomp profile refuses `pidfd_open` | Run on Linux 5.3+ with `pidfd_open` allowed, or set `sandbox_backend: remote` with its `sandbox_url` ([Sandboxes](environments/sandbox.md#choosing-a-backend)) |

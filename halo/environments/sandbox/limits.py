@@ -1,5 +1,5 @@
 """The limits and the environment every backend gives a program, and the rlimits a process sets before it execs one.
-Standard library only: the program runner uses this file inside the sandbox."""
+Standard library only: the program runner and the batch jail's init use this file inside the sandbox."""
 
 import math
 import os

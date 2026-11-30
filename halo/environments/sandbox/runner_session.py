@@ -47,9 +47,10 @@ _HALO_IMPORT = re.compile(r"^from halo\.[\w.]+ import (\([^)]*\)|[^\n(]*)\n", re
 
 
 @functools.cache
-def runner_source() -> str:
-    """The runner and the modules it uses as one file: a sandbox has no ``halo`` package to import them from."""
-    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in _RUNNER_FILES]
+def runner_source(files: tuple[str, ...] = _RUNNER_FILES) -> str:
+    """A runner, the last of ``files``, after the modules it uses, as one file: a sandbox has no ``halo`` package to
+    import them from. By default the program runner."""
+    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in files]
     return "\n".join(_HALO_IMPORT.sub("", source) for source in sources)
 
 

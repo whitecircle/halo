@@ -8,8 +8,11 @@ and runs without `max_grading_seconds` ([Re-grading](../../../evaluation.md#re-g
 
 ## Grading rules
 
-- One sandbox session serves the whole grade: on every backend but `remote` a compiled submission builds once, and
-  the session resets after every test.
+- One sandbox session serves the whole grade through its batch (`run_batch`), which starts each test only once the
+  last is judged, so `stop_on_first_failure` and the [grading budget](#grading-budget) start no test after their stop.
+- On every backend but `remote` a compiled submission builds once. `bubblewrap` runs every test in one jail
+  ([Batch jails](../../sandbox.md#batch-jails)); `local`, `modal` and `baseten` reset the session after every test;
+  `remote` sends the source with every test, so its service rebuilds per test.
 - The verdict lists non-passing tests only, one entry per distinct verdict with the tests that failed the same way
   folded in, at most five.
 

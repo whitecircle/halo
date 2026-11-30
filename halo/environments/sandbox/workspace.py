@@ -28,6 +28,15 @@ class Entry:
     kind: int
 
 
+class Stamp(NamedTuple):
+    """An entry's file type, inode and change time: lstat, so a link is a link, and a change time no unprivileged
+    process can set back, so an entry rewritten in place differs too."""
+
+    kind: int
+    inode: int
+    changed_ns: int
+
+
 class _Identity(NamedTuple):
     device: int
     inode: int
@@ -47,6 +56,15 @@ def grant_owner(name: str, bits: int, dir_fd: int | None = None) -> None:
         mode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
         if (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) and mode & bits != bits:
             os.chmod(name, stat.S_IMODE(mode) | bits, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def _stamp(path: str) -> Stamp | None:
+    """None for a path that cannot be stat'ed: gone, or under an entry a program replaced."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return Stamp(stat.S_IFMT(info.st_mode), info.st_ino, info.st_ctime_ns)
 
 
 def _identity(fd: int) -> _Identity:
@@ -192,19 +210,46 @@ class Workspace:
                 found.add(Entry(name, stat.S_IFMT(os.lstat(os.path.join(self.path, name)).st_mode)))
         return found
 
+    def stamps(self) -> dict[str, Stamp]:
+        """Every entry by relative path, each directory before what it holds; links are not followed."""
+        found = {}
+        for directory, subdirectories, names in os.walk(self.path):
+            for name in (*subdirectories, *names):
+                path = os.path.join(directory, name)
+                if (stamp := _stamp(path)) is not None:
+                    found[os.path.relpath(path, self.path)] = stamp
+        return found
+
     def keep_only(self, entries: set[Entry]) -> None:
         """Remove every top-level entry that is not in ``entries``."""
         self.restore_owner_access()
-        for entry in self.entries() - entries:
-            path = os.path.join(self.path, entry.name)
-            if entry.kind == stat.S_IFDIR:
-                walk_tree(path, remove=True)
-            else:
-                with contextlib.suppress(FileNotFoundError, PermissionError):
-                    os.remove(path)
+        self._remove(self.entries() - entries)
+
+    def keep_unchanged(self, stamps: dict[str, Stamp]) -> bool:
+        """Remove every top-level entry that is not in ``stamps`` or holds one whose stamp changed, nested ones
+        included; whether one changed. Only stamped paths are stat'ed and none under a changed one, so the comparison
+        follows no link a program planted."""
+        self.restore_owner_access()
+        changed: set[str] = set()
+        for path, kept in stamps.items():
+            top = path.split(os.sep, 1)[0]
+            if top not in changed and _stamp(os.path.join(self.path, path)) != kept:
+                changed.add(top)
+        self._remove({entry for entry in self.entries() if entry.name in changed or entry.name not in stamps})
+        return bool(changed)
 
     def restore_owner_access(self) -> None:
         walk_tree(self.path, remove=False)
 
     def remove(self) -> None:
         walk_tree(self.path, remove=True)
+
+    def _remove(self, entries: set[Entry]) -> None:
+        for entry in entries:
+            path = os.path.join(self.path, entry.name)
+            if entry.kind == stat.S_IFDIR:
+                walk_tree(path, remove=True)
+            else:
+                # Refused right after the restore means an escaped child locked it; it stays.
+                with contextlib.suppress(FileNotFoundError, PermissionError):
+                    os.remove(path)

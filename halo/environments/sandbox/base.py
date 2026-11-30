@@ -2,8 +2,9 @@
 across runs."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator
 
-from halo.environments.sandbox.results import SandboxResult
+from halo.environments.sandbox.results import SandboxResult, host_fault_result, run_reporting_faults
 
 # Per-execution wall-clock cap (seconds); large enough that a slower but correct CPython solution passes.
 SANDBOX_DEFAULT_TIMEOUT = 15.0
@@ -39,6 +40,21 @@ class SandboxSession(ABC):
     def reset_to_prepared(self) -> None:  # noqa: B027 — optional hook; a stateless backend keeps nothing to drop
         """Drop what the last :meth:`run` produced, keeping its source and build, so consecutive runs of one program
         start from the same state. A backend whose service starts every run fresh has nothing to drop."""
+
+    def run_batch(
+        self, code: str, stdins: Iterable[str], *, timeout: float = SANDBOX_DEFAULT_TIMEOUT, language: str = "python"
+    ) -> Iterator[SandboxResult]:
+        """One run of ``code`` per stdin, in order, each from the state the session prepared, as far as
+        :meth:`reset_to_prepared` restores it; each result is yielded as its run finishes, and closing the iterator
+        starts no further run. A host-side exception becomes its run's ``error`` result. Here each runs through
+        :meth:`run`, the session reset after it; a backend that can serve every run from one launch overrides this."""
+        for stdin in stdins:
+            result = run_reporting_faults(self.run, code, stdin=stdin, timeout=timeout, language=language)
+            try:
+                self.reset_to_prepared()
+            except Exception as exc:  # the next run would inherit this one's files: no verdict for either
+                result = host_fault_result("reset", exc)
+            yield result
 
     def close(self) -> None:  # noqa: B027 — optional hook; a base session holds no resources to free
         """Release session resources. Idempotent."""

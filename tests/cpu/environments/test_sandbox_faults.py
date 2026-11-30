@@ -500,7 +500,7 @@ def test_a_program_that_locks_its_workdir_gets_a_verdict_not_an_infra_error():
     assert (grade["graded"], grade["infra_errors"], grade["passed"]) == (3, 0, 0), grade["details"]
     assert "Tests 1, 2, 3: FAIL" in grade["details"], "each test judges the program's own output"
     assert "tampered" not in grade["details"] and "ERROR --" not in grade["details"], grade["details"]
-    assert report["after_reset"] == ["main.py"], "the reset removes what the program locked"
+    assert report["after_reset"] == [], "the reset removes what the program locked, its source too, which it changed"
     assert report["rerun"] == [0, "1"], "the next run writes over the lock"
     assert report["left"] == [], "the session removes the working directory the program locked"
 
@@ -660,6 +660,43 @@ def test_restoring_owner_access_reaches_nested_entries_and_never_follows_a_link(
         assert (host / "secret").stat().st_mode & 0o777 == 0o400, "a link to a file is never followed"
     finally:
         host.chmod(0o700)
+
+
+def _nested_workspace(root: pathlib.Path) -> Workspace:
+    (root / "sub").mkdir()
+    (root / "sub" / "data.txt").write_text("x")
+    (root / "kept.txt").write_text("y")
+    return Workspace(str(root))
+
+
+@pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])
+def test_a_stamp_that_differs_in_any_field_marks_its_entry_changed(tmp_path, field):
+    """Type, inode and change time each count: where timestamps are coarse, a replacement can keep the change time.
+    The changed entry's top-level directory goes; an unchanged tree keeps everything."""
+    workspace = _nested_workspace(tmp_path)
+    info = os.lstat(tmp_path / "sub" / "data.txt")
+    stamps = workspace.stamps()
+    assert stamps["sub/data.txt"] == (stat.S_IFREG, info.st_ino, info.st_ctime_ns)
+    assert not workspace.keep_unchanged(stamps)
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"]
+    stamps["sub/data.txt"] = stamps["sub/data.txt"]._replace(**{field: -1})
+    assert workspace.keep_unchanged(stamps)
+    assert os.listdir(tmp_path) == ["kept.txt"]
+
+
+@pytest.mark.parametrize("plant", ["file", "loop"])
+def test_a_stamped_path_the_reset_cannot_stat_counts_as_changed(tmp_path, plant):
+    """A directory swapped after the reset compared it (an escaped process racing it) leaves the paths under it
+    unreadable, not a directory or a link loop: each counts as changed, never an error."""
+    workspace = _nested_workspace(tmp_path)
+    nested = {"sub/data.txt": workspace.stamps()["sub/data.txt"], "kept.txt": workspace.stamps()["kept.txt"]}
+    shutil.rmtree(tmp_path / "sub")
+    if plant == "file":
+        (tmp_path / "sub").write_text("")
+    else:
+        (tmp_path / "sub").symlink_to("sub")
+    assert workspace.keep_unchanged(nested)
+    assert os.listdir(tmp_path) == ["kept.txt"]
 
 
 def test_a_fifo_where_the_host_writes_or_reads_never_blocks_it():
