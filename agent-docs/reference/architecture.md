@@ -1,6 +1,6 @@
 # Architecture
 
-Halo extends HuggingFace — Transformers, Accelerate, TRL — with Expert, Context, Tensor,
+Halo extends HuggingFace Transformers, Accelerate and TRL with Expert, Context, Tensor,
 Expert-Tensor, and Pipeline parallelism plus alignment methods TRL does not ship (SMPO, Offline GRPO) and Async
 GRPO with Environments. Every trainer subclasses a TRL, Transformers, or SentenceTransformers trainer
 and adds `DistributedTrainerMixin`.
@@ -26,10 +26,10 @@ host has no usable Python ([Docker](../infrastructure/docker.md)).
 | Checkpoints | The flat saver ladder and its rungs (PEFT and expert-LoRA adapters, PP, EP, CP, TP, FSDP2), weight resume, per-rank optimizer shards + LR scheduler, load-coverage gate — over the sharding-agnostic on-disk layer; beside it, `tools/` holds the offline checkpoint tools' drivers (shard and model merges, the bf16, low-precision and fp8 conversions, sink reset, expert unfuse, vision re-attach, vocabulary patch) | `halo/checkpoint/parallel/`, `halo/checkpoint/`, `halo/checkpoint/tools/`, `halo/model_loading/checkpoint_coverage.py` | [Checkpoints](checkpoints.md) |
 | Optimizers | AdamWBF16 (SR), Muon, FlashAdamW | `halo/optimizers/` | [BF16 Optimizer](../optimization/bf16-optimizer.md) |
 | Models | The sharding-agnostic model side: module-tree introspection, composite-config access, the context window, load-time patches (attention selection, GLM-5 Next's DSA masked matmul, GptOss sinks, Zaya, Nemotron-H's Mamba scan, Qwen3.8-Flash-Next's host n-gram table, hyper-connections), MoE router balancing, the head-path transform contract, the released MTP heads (`halo/models/mtp/`), and the sequence-classification heads transformers does not ship (`halo/models/upstream/seq_cls_heads.py`, registered by an import in `halo/model_loading/model_preparation.py`) | `halo/models/` | [Adding a Model](../models/adding-a-model.md) |
-| Model loading | Sharding-agnostic model construction: the `Auto*` class and the coverage-verified `from_pretrained` call that leaves the full weights on every rank, the family patches and run policies every loaded model takes, the run dtype and the loaded-parameter cast, the processing class and its `model_max_length` pin, remote-code compatibility, the post-load repair (non-persistent buffers, FLA's launch options, the external tables a family holds outside its module state), Liger applied at load (`liger/`), and the lazy safetensors core the EP and PP loaders share. Above it, `parallel/` holds the parallelism-aware loads: the `load_distributed_model` dispatcher (`loader.py`), the refusals it runs before any weight (`load_rules.py`), the `ModelSource` every rank agrees on (`model_source.py`), the whole-model load core (`whole_model.py`), the TP and CP loaders (`tp.py`, `cp.py`), the frozen reference and teacher loads, and the PEFT and freeze-pattern setup | `halo/model_loading/` | [Models](../models/README.md) |
+| Model loading | Sharding-agnostic model construction: the `Auto*` class and the coverage-verified `from_pretrained` call that leaves the full weights on every rank, the family patches and run policies every loaded model takes, the run dtype and the loaded-parameter cast, the processing class and its `model_max_length` pin, remote-code compatibility, the post-load repair (non-persistent buffers, FLA's launch options, the external tables a family holds outside its module state), Liger applied at load (`liger/`), and the lazy safetensors core the EP and PP loaders share. Above it, `parallel/` holds the parallelism-aware loads: the `load_distributed_model` dispatcher (`loader.py`), the keyed `init_from_scratch` draw every layout shares (`keyed_init.py`), the refusals it runs before any weight (`load_rules.py`), the `ModelSource` every rank agrees on (`model_source.py`), the whole-model load core (`whole_model.py`), the TP and CP loaders (`tp.py`, `cp.py`), the frozen reference and teacher loads, and the PEFT and freeze-pattern setup | `halo/model_loading/` | [Models](../models/README.md) |
 | Rewards | Config-parsed reward terms (`terms.py`), the sample and the views a scorer reads (`samples.py`), the scorers behind the external sources (`scorers/`: the contract, the generative judge — scoring or veto — the served reward model, the White Circle policy check), the scorer catalog and the settlement of verdicts into one reward (`composer.py`), the TRL adapters (`trl_reward_functions.py`) and the rule-based graders (`graders/`: RLVR graders, answer matching) | `halo/rewards/` | [Reward Terms](../training-methods/grpo/rewards/README.md) |
 | Environments | RL environment registry, Ray rollout actors, tools, sandboxes, eval runner, the code-contest test-suite compaction | `halo/environments/` | [Environments](../training-methods/async-grpo/environments/README.md) |
-| Weight sync | Trainer-to-rollout-engine weight sync: one client per engine (`VLLMWeightSyncClient`, `SGLangWeightSyncClient`), the backend registry and the pool over several servers, with the one NCCL group of `rollout_sync_topology: single_group` (`group.py`, its rank layout in `group_layout.py`, the `auto` resolution in `group_eligibility.py`), both over the update stream they share (`update_stream.py`: the chunk buffer, the open, the send and the close), the chunking (the chunk budget, the co-load groups, the snapshots on the sync device), and the NCCL transport — the rendezvous listener and the group-address policy, the bounded broadcast waits, the vLLM pynccl communicator and packed broadcast, the SGLang c10d weight-update group, the send-stream buffers; and the transport preflight (`transport_check.py`) | `halo/weight_sync/` | [Rollout Servers](../infrastructure/rollout-servers.md) |
+| Weight sync | Trainer-to-rollout-engine weight sync: one client per engine (`VLLMWeightSyncClient`, `SGLangWeightSyncClient`), the backend registry and the pool over several servers, with the one NCCL group of `rollout_sync_topology: single_group` (`group.py`, its rank layout in `group_layout.py`, the `auto` resolution in `group_eligibility.py`), both over the update stream they share (`update_stream.py`: the chunk buffer, the open, the send and the close), the chunking (the chunk budget, the co-load groups, the snapshots on the sync device), and the NCCL transport — the rendezvous listener and the group-address policy, the bounded broadcast waits, the vLLM pynccl communicator and packed broadcast, the SGLang c10d weight-update group, the send-stream buffers; the transport preflight (`transport_check.py`); and the adapter sync of `rollout_adapter_sync` (`adapter_*.py`: the versions on disk, their wire form, their registration on every server and the routing by version) | `halo/weight_sync/` | [Rollout Servers](../infrastructure/rollout-servers.md) |
 | Entry-script plumbing | The `scripts/training/**` backbone (`parse_script_args`, `ScriptContext`, the run lifecycle and teardown), run setup (output dir, HF caches, seed, resume detection, the `run.log` tee), the policy load and window pins, script dataset loading; the generation CLIs' runs (resumable S3 generation, reward-model scoring, rejection sampling); the environment tools' runs (the code-contest and generic evals, the re-grade, the code-pool preparation) and the evals' training contract and output writer; a saved adapter's export as the directory a rollout engine loads (`engine_adapter_export.py`); root/CLI logging and the `halo launch` / `halo run` surface | `halo/entrypoints/`, `halo/cli.py`, `halo/log.py` | [Scripts](scripts-reference.md) |
 | Served endpoints | The OpenAI-compatible client every rollout, judge and batch-generation script talks through: endpoint defaults, key resolution and the loopback test (`endpoints.py`), the async client, one request with the upstream retry and the single-request helper that normalizes a reply (`openai_client.py`), the parallel resumable batch with its JSONL resume store (`batch_requests.py`), and the response record with its finish-reason contract (`response.py`) | `halo/inference/` | [Rollout Servers](../infrastructure/rollout-servers.md) |
 
@@ -76,7 +76,7 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/data/vlm_render.py` | the VLM chat render, the processor call, the over-length refusal, image decoding and the placeholder token ids; one render for the batch and the offline bake, so both tokenize a row identically |
 | `halo/data/vlm_detection.py` | whether a run takes the VLM data path: the image-column spellings, a dataset's image evidence and the cross-rank verdicts and refusals off them |
 | `halo/data/preprocessed/metadata.py` | the `metadata.json` contract: the recorded `PreprocessingConfig`, the stamp and the compatibility verdicts, readable without importing the bake that wrote the rows |
-| `halo/environments/rollout_config.py` | `RolloutConfig`, the rollout defaults `AsyncRolloutConfig` reads, the reasoning-effort levels, the stop-token and reasoning-end id resolvers, and the chat-template check of `rollout_thinking: false`; pickled to the Ray rollout actors, which keeps the Ray import out of `halo.configs` |
+| `halo/environments/rollout_config.py` | `RolloutConfig`, the rollout defaults `AsyncRolloutConfig` reads, the reasoning-effort levels, the stop-token and reasoning-end id resolvers, and the chat-template checks of `rollout_thinking: false`, `carry_reasoning`, `preserve_thinking` and the effort levels a run binds; pickled to the Ray rollout actors, which keeps the Ray import out of `halo.configs` |
 | `halo/config_validation.py` | the bounds guards, the validation base, the declared-default comparison and the argument refusals — standard library only |
 | `halo/subclass_registry.py` | the subclass-tree walk, the class-claim maps (a key claimed twice raises), the swap of claimed modules and the package import that registers every family — torch only, so a family registers by subclassing, with no list to edit |
 | `halo/rewards/terms.py` | the typed reward terms and their config parse — the endpoint defaults and the `halo/config_validation.py` guards are its only first-party imports, so `rewards:` parses at config time without the scorers' SDK client |
@@ -84,14 +84,16 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 
 `halo/runtime/` therefore holds only what needs a process group or the launcher: rank and node math
 (`ranks.py`), `init_distributed` and the subgroup timeout pin (`process_group.py`), barriers,
-broadcasts, fixed-order group creation and the rank-0 object gather (`collectives.py`; a ring reduce, since a
-per-peer send connects every peer to rank 0 and NCCL keeps those buffers, about 0.3 GiB per NVLink peer within
-one NVLink domain, for the run, 2.94 GiB on rank 0 of 8 GPUs against 0.75 GiB over the ring), the cross-rank rejection/consensus seams
-and the c10d-store joins (`consensus.py`), the shared-filesystem scope, FS-aware writer ranks,
-main-first ordering and the output-FS probe (`filesystem.py`), the per-node load throttle
-(`load_coordination.py`) and DTensor access (`dtensor.py`); anything a single rank can compute alone
+broadcasts, fixed-order group creation and the rank-0 object gather (`collectives.py`), the cross-rank
+rejection/consensus seams and the c10d-store joins (`consensus.py`), the shared-filesystem scope, FS-aware
+writer ranks, main-first ordering and the output-FS probe (`filesystem.py`), the per-node load throttle
+(`load_coordination.py`) and DTensor access (`dtensor.py`). Anything a single rank can compute alone
 lives in the leaves above. It imports only `halo.env`, `halo.log` and `halo.hardware`, and the
 parallelism strategies in `halo/distributed/` import it, never the reverse.
+
+The rank-0 gather is a sum-reduce over the existing ring. A per-peer send connects every peer to rank 0, and
+NCCL keeps those buffers for the run: about 0.3 GiB per NVLink peer within one NVLink domain, 2.94 GiB on
+rank 0 of 8 GPUs against 0.75 GiB over the ring.
 
 ## Layer table
 
@@ -140,8 +142,8 @@ persistence, which DPO/KTO precompute also use). Storage, resume and recovery:
 `ParallelismConfig` (`halo/distributed/parallelism_config.py`) is the single source of truth: it
 validates the requested combination against the allowlist and refusals in
 `halo/distributed/parallelism_rules.py`, computes `data_parallel_size`, and builds the `EPConfig` /
-`CPConfig` process groups, whose membership comes from the layouts in `halo/distributed/group_layout.py`; the DeviceMeshes come from
-`halo/distributed/mesh.py`. The trainer reads mode flags (`has_ep_group`, `is_cp_mode`, …) off it and
+`CPConfig` process groups. Their membership comes from the layouts in `halo/distributed/group_layout.py`, and
+the DeviceMeshes come from `halo/distributed/mesh.py`. The trainer reads mode flags (`has_ep_group`, `is_cp_mode`, …) off it and
 never re-derives them.
 
 What each mode shards and its backend: [Parallelism → Parallelism modes](../parallelism/README.md#parallelism-modes);
@@ -164,29 +166,27 @@ of `halo/model_loading/` stays sharding-agnostic. The collective checkpoint half
 These packages import each other acyclically
 (`tests/cpu/conventions/test_import_layering.py`).
 
-The lazy load sits whole in the dispatch package, since only its loaders use it: `lazy_plan.py` holds the
-expert-key vocabulary, the lazy gate, the per-key weight planner and the prologue the EP and PP loaders share
-(a dense PP load runs it too); `expert_fuser.py` stacks a per-expert checkpoint's local experts; beside them
+The lazy load's plans sit in the dispatch package beside its loaders, the only code that uses them: `lazy_plan.py`
+holds the expert-key vocabulary, the lazy gate, the per-key weight planner and the prologue the EP and PP loaders
+share (a dense PP load runs it too); `expert_fuser.py` stacks a per-expert checkpoint's local experts; beside them
 sit the loaders, `ep.py` and `pp.py`, the weight load both run once their plans are final
-(`lazy_load.py`), and `fp32_masters.py`, which selects the configured FP32 parameter masters off the EP
+(`lazy_load.py`), the `init_from_scratch` draw of only the tensors a rank keeps (`sharded_init.py`), and
+`fp32_masters.py`, which selects the configured FP32 parameter masters off the EP
 layer registry and streams their stored values back for eager construction
 ([Load precision](../models/README.md#load-precision)).
 
-The machinery both lazy loaders share — the conversion-op vocabulary and the key plan translated into it
-(`conversion.py`), which transformers conversions a load plans with (`conversion_selection.py`), per-key
-weight plans and the shared stream tail (`materialization.py`), meta-shell instantiation (`meta_shell.py`) —
-lives in `halo/model_loading/lazy_safetensors/`, with no parallelism knowledge.
+The machinery both lazy loaders share lives in `halo/model_loading/lazy_safetensors/`, with no parallelism
+knowledge: the conversion-op vocabulary and the key plan translated into it (`conversion.py`), which
+transformers conversions a load plans with (`conversion_selection.py`), per-key weight plans and the shared
+stream tail (`materialization.py`), and meta-shell instantiation (`meta_shell.py`).
 
 The FSDP2, HSDP, and TP axes ride a torch `DeviceMesh` (`halo/distributed/mesh.py`); EP and CP use
 hand-built groups (`build_groups`) whose all-to-all patterns do not map to a mesh. The trainer reads
 the mesh groups (DP, TP) through the mesh accessors (`dp_group`, `tp_group`) and the expert
 groups (dispatch, expert-TP, expert-replica) off `EPConfig`. The bucketed
-gradient all-reduce and the grad-presence agreement every post-backward sweep shares — deferred EP
-cross-replica, TP replicated, QLoRA — live in a leaf (`halo/distributed/grad_reduce.py`) that
+gradient all-reduce and the grad-presence agreement that every post-backward sweep shares (deferred EP
+cross-replica, TP replicated, QLoRA) live in a leaf (`halo/distributed/grad_reduce.py`) that
 imports torch, `halo.env` and `halo.runtime`, and no parallelism implementation.
-
-Which axis combinations may run is an allowlist, not a denylist — see
-[Parallelism](../parallelism/README.md#supported-combinations).
 
 ## A training step
 
@@ -223,9 +223,9 @@ The backend choice and its per-model redirects are on [Flash Attention](../optim
 the EP layers and their FSDP2 treatment on [Expert Parallelism](../parallelism/expert-parallelism.md); the
 gathered save on [Checkpoints & Resume](checkpoints.md).
 
-## RL: the rollout engine as a separate container
+## Rollout engine in its own container
 
-Online and async GRPO generate on a rollout engine (vLLM 0.32.0, or SGLang 0.5.22 under async GRPO's
+Online and async GRPO generate on a rollout engine (vLLM, or SGLang under async GRPO's
 `rollout_backend: sglang`) that runs in its own container and is never imported into the training
 environment, since it pins its own torch/transformers stack. The trainer talks to it over HTTP for
 generation and through an NCCL weight-sync client (`halo/weight_sync/`) for weights, which it gathers
@@ -237,8 +237,4 @@ the trainers: [Online GRPO](../training-methods/grpo/online.md), [Async GRPO](..
 
 ## Related pages
 
-- [Trainer Architecture](trainer-architecture.md) — the mixin lifecycle, gradient sync, per-trainer notes
-- [Why This Framework](why-this-framework.md) — comparison to TRL, Unsloth, Megatron-LM, veRL, MS-SWIFT
-- [Parallelism](../parallelism/README.md) — EP, CP, TP, ETP, PP and valid combinations
-- [Configuration](configuration-reference.md#parsing) — the YAML system and toolkit defaults
-- [Checkpoints & Resume](checkpoints.md) — checkpoint formats and the two resume paths
+[Why This Framework](why-this-framework.md) compares Halo with TRL, Unsloth, Megatron-LM, veRL and MS-SWIFT.

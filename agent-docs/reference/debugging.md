@@ -11,7 +11,7 @@ Every helper here is opt-in and costs nothing when disabled.
 | Step time, tokens/s, peak memory, MFU/S-MFU | `EfficiencyCallback` | `enable_efficiency_metrics` YAML flag; MFU/S-MFU also need `report_mfu_diagnostics` |
 | Rank skew on a collective | TraceLens collective report | `profiler_ranks: "all"`, then `scripts/profiling/trace_report.py` |
 | Cross-rank value divergence | `assert_rank_uniform` | add the call; `strict=True` raises instead of warning |
-| Hang stack dump (every rank on the node) | `scripts/profiling/py_spy_diag.py dump` | run standalone; needs ptrace access ([§1c](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)) |
+| Hang stack dump (every rank on the node) | `scripts/profiling/py_spy_diag.py dump` | run standalone; needs ptrace access ([py-spy](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)) |
 | NVLink lane health (hard errors: Rx, symbol, link recovery, link integrity) | `scripts/profiling/nvlink_health.py` | run standalone; exit 1 = hard lane errors, a down link or a GPU short of links, while a failed `nvidia-smi` or an unrecognized counter layout raises |
 | NCCL watchdog timeout | `init_distributed` | `DIST_NCCL_TIMEOUT_MINUTES` (default 30) |
 | Weight-sync hang or slow sync: the transport the trainer↔rollout-server group formed on (EFA, InfiniBand, sockets, CUDA IPC, shared memory), plugin build, GB/s | `scripts/profiling/weight_sync_transport.py` | run standalone against a live server; `--expect efa` exits 1 off the fabric ([Rollout Servers](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)) |
@@ -19,16 +19,14 @@ Every helper here is opt-in and costs nothing when disabled.
 Each `scripts/profiling/` tool also runs by name: `halo run trace-report`, `halo run py-spy-diag dump`,
 `halo run nvlink-health`, `halo run weight-sync-transport`.
 
-The consistency check is `assert_rank_uniform` in `halo/runtime/consensus.py`. It is **manual
-instrumentation** — the toolkit ships no call sites for it, so add the call to the code you are
-investigating. The profiler session and CUDA-memory helpers live in
-`halo/diagnostics/profiling.py`, the py-spy captures behind `py_spy_diag.py` in
+The consistency check `assert_rank_uniform` lives in `halo/runtime/consensus.py`, the profiler session and
+CUDA-memory helpers in `halo/diagnostics/profiling.py`, the py-spy captures behind `py_spy_diag.py` in
 `halo/diagnostics/py_spy.py`, and the in-loop callbacks in `halo/callbacks/`.
 
 ## 1. Flame graphs
 
-Use the **torch profiler** for the GPU/operator picture (which kernels dominate, CPU↔GPU gaps) and
-**py-spy** for the pure-CPU picture (Python stalls between kernels).
+Use the torch profiler for the GPU and operator picture (which kernels dominate, the gaps between CPU and
+GPU) and py-spy for the CPU picture (Python stalls between kernels).
 
 ### 1a. torch.profiler — GPU/operator trace
 
@@ -46,7 +44,7 @@ On a multi-GPU EP run with FA4 active, CUPTI does not complete a step (the CuTe-
 `attn_implementation: sdpa`, one GPU or a smaller model, or answer the memory-vs-compute question with
 `tests/gpu/profiling/benchmark_roofline.py`.
 
-Each selected rank writes into `profiler_output_dir`; artifacts carry a `-cycleN` label (one per wait→active cycle):
+Each selected rank writes into `profiler_output_dir`; artifacts carry a `-cycleN` label, one per profiling cycle:
 
 | Artifact | View with |
 |----------|-----------|
@@ -54,20 +52,20 @@ Each selected rank writes into `profiler_output_dir`; artifacts carry a `-cycleN
 | `<label>-cycleN-rankNN.memory_timeline.html` | browser |
 | `<label>-cycleN-rankNN.top_ops.txt` (top 25 ops by self-CUDA) | eyeball |
 
-Traces label the toolkit's own phases as named ranges: `ep.dispatch` / `ep.expert_compute` /
+Traces label Halo's own phases as named ranges: `ep.dispatch` / `ep.expert_compute` /
 `ep.combine` around the DeepEP spans of every EP layer, and `grad_sync.reduce_bucketed` around the
-post-backward grad-sync sweep — so the EP and grad-sync fractions read off the timeline directly. A rank's
+post-backward grad-sync sweep, so the EP and grad-sync fractions read off the timeline directly. A rank's
 `ep.combine` includes its wait for the slowest rank, so it is not wire time.
 
-`with_stack=True` puts the Python frames in the trace itself (`python_function` events, readable in
-Perfetto and the TraceLens workbook of §1b); torch's collapsed-stacks export writes nothing on the
-image's torch, so `export_profiler_artifacts` drops the empty file rather than leaving a 0-byte one.
-For a collapsed-stack flame graph use py-spy (§1c).
+`with_stack=True` puts the Python frames in the trace itself as `python_function` events, which Perfetto
+and the TraceLens workbook read. torch's collapsed-stacks export writes nothing on the image's torch, so
+`export_profiler_artifacts` drops the empty file. For a collapsed-stack flame graph use
+[py-spy](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls).
 
-Keep the window small — stacks and shapes add real overhead, and the capture is one-shot so the
-rest of training runs at full speed. On a large multi-GPU MoE, CPU per-op tracing starves the GPUs
-(the first step crawls): build `TorchProfilerCallback(cpu_activity=False)` for a CUDA-kernel-only trace,
-at the cost of host-side op attribution and the TraceLens report (§1b). Profile an arbitrary region the same way:
+Keep the window small, because stacks and shapes add real overhead; the capture runs once, so the rest
+of training runs at full speed. On a large multi-GPU MoE, CPU per-op tracing starves the GPUs and the
+first step crawls. Build `TorchProfilerCallback(cpu_activity=False)` for a trace of CUDA kernels only;
+it loses the host-side op attribution and the TraceLens report. Profile an arbitrary region the same way:
 
 ```python
 from halo.diagnostics.profiling import torch_profiler_session
@@ -80,8 +78,8 @@ with torch_profiler_session("<large-volume>/profiling/gen", label="generate", ra
 
 [TraceLens](https://github.com/AMD-AGI/TraceLens) (in the images via the `profiling` dependency
 group) turns the Chrome traces into workbooks: hierarchical compute/communication/idle attribution,
-unique-op launcher tables, per-op roofline placement, and — for `profiler_ranks: "all"` captures —
-per-collective latency, bus bandwidth, and cross-rank skew.
+unique-op launcher tables, per-op roofline placement and, for `profiler_ranks: "all"` captures,
+per-collective latency, bus bandwidth and cross-rank skew.
 
 ```bash
 python scripts/profiling/trace_report.py                    # $HALO_DATA_ROOT/profiling/torch
@@ -89,16 +87,16 @@ python scripts/profiling/trace_report.py <large-volume>/profiling/torch --label 
 ```
 
 Writes `<label>-rankNN.tracelens.xlsx` per rank and, for multi-rank captures dense from 0,
-`<label>.collective.xlsx`, next to the traces (`--no_collective` skips the second). A CUDA-only
-capture (`cpu_activity=False`) is refused — the report hangs every kernel off the `cpu_op` that
-launched it — and any trace set left without a report exits 1 unless `--keep_going`. For short-kernel
+`<label>.collective.xlsx`, next to the traces (`--no_collective` skips the second). The report hangs
+every kernel off the `cpu_op` that launched it, so it refuses a CUDA-only capture (`cpu_activity=False`).
+Any trace set left without a report exits 1 unless `--keep_going`. For short-kernel
 studies, CSV output, or report diffs, call the TraceLens CLIs directly
 (`TraceLens_generate_perf_report_pytorch`, `TraceLens_compare_perf_reports_pytorch`).
 
 ### 1c. py-spy — CPU flame graph (dataloader / Python stalls)
 
 When GPUs are idle between steps, the bottleneck is CPU-side. Attach to the running job from a
-shell in the same container — no launch-time flags:
+shell in the same container; it needs no launch-time flag.
 
 ```bash
 # One SVG per rank → $HALO_DATA_ROOT/profiling/py_spy/flamegraphs/<ts>-rank00/pid<pid>.svg (--output_dir moves it)
@@ -107,15 +105,15 @@ python scripts/profiling/py_spy_diag.py record --duration 30
 
 One SVG per torchrun rank, every rank sampled over the same window, spots a single straggler; `--pid`
 narrows the target, `--rate` sets the sampling rate (default 100/s), `--native` adds C/CUDA-runtime
-frames. In-script, `record_flamegraphs` defaults to `this_rank_only=True` — one SVG for the
+frames. In-script, `record_flamegraphs` defaults to `this_rank_only=True`, one SVG for the
 calling process; pass `this_rank_only=False` for the per-rank sweep. Without py-spy on `PATH` the CLI
 exits 2. A pid either subcommand cannot attach to is named with its reason (also in
 `pid<pid>.error`) and the CLI exits 1.
 
-Attaching needs ptrace access to the target — py-spy reads its memory with `process_vm_readv` and
-pauses it with `ptrace` — which the host kernel's Yama setting (`kernel.yama.ptrace_scope`, not
-namespaced) and the container's capabilities decide, for a same-uid shell in the job's pid
-namespace (`docker exec`):
+Attaching needs ptrace access to the target, because py-spy reads its memory with `process_vm_readv`
+and pauses it with `ptrace`. For a same-uid shell in the job's pid namespace (`docker exec`), the host
+kernel's Yama setting (`kernel.yama.ptrace_scope`, which is not namespaced) and the container's
+capabilities decide it:
 
 | `ptrace_scope` | Attach from a sibling shell |
 |---|---|
@@ -134,32 +132,32 @@ utilization and the SM clock together
 
 Open the Chrome trace in Perfetto and read the gaps on the CUDA stream:
 
-- Large gaps with NCCL kernels (`ncclDevKernel…`, all-to-all, reduce-scatter) →
-  communication-bound. On multi-node, check whether the slow collective is cross-node (RDMA) that
-  could be kept NVLink-local ([Multi-Node](../parallelism/multi-node.md)). At single-node ep8, DeepEP combine gaps are
+- Large gaps beside NCCL kernels (`ncclDevKernel…`, all-to-all, reduce-scatter) mean the step is
+  communication-bound. On multi-node, check whether the slow collective crosses nodes over RDMA where it
+  could stay inside the NVLink domain ([Multi-Node](../parallelism/multi-node.md)). At single-node ep8, DeepEP combine gaps are
   mostly the wait for the busiest rank ([measured split](../optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
-- CPU thread busy, GPU idle → dataloader / host overhead; confirm with a py-spy flame graph (§1c)
-  and raise `dataloader_num_workers`.
-- Back-to-back kernels with no gaps → no host or communication stall. Whether the step is compute- or
+- A busy CPU thread beside an idle GPU means dataloader or host overhead. Confirm it with a
+  [py-spy flame graph](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls) and raise `dataloader_num_workers`.
+- Back-to-back kernels with no gaps mean no host or communication stall. Whether the step is compute- or
   memory-bound shows in the dominant kernels of `top_ops.txt`; utilization does not tell the two apart.
 
 `enable_efficiency_metrics: true` logs per-step time, tokens/s, and peak memory. MFU/S-MFU are
-computed every step but reach the headline log only with `report_mfu_diagnostics: true` — MFU as
-`step_mfu_percent` / `avg_mfu_percent`, S-MFU as `step_smfu_percent` / `avg_smfu_percent` (MoE
+computed every step but reach the headline log only with `report_mfu_diagnostics: true`, which logs MFU
+as `step_mfu_percent` / `avg_mfu_percent` and S-MFU as `step_smfu_percent` / `avg_smfu_percent` (MoE
 only, `sparsity_factor < 1.0`).
 
-For MoE, read **S-MFU** and tokens/s/GPU, not plain MFU. Plain MFU charges every local expert for
+For MoE, read S-MFU and tokens/s/GPU, not plain MFU. Plain MFU charges every local expert for
 every token, so it over-reads at low EP and falls as EP grows at the same throughput
 ([why](../optimization/throughput-benchmarks.md#why-moe-utilization-reads-low)). It matches S-MFU only
 at `ep_size = num_experts / top_k`. Achieved TFLOPS has the same numerator as plain MFU, so it compares
-only configurations with the same parameters per rank. Judge against the model class and EP degree, not
-the dense ceiling.
+only configurations with the same parameters per rank. Judge it against runs of the same model class
+and EP degree.
 
-**Rank skew (stragglers)** — capture every rank with `profiler_ranks: "all"` and read the TraceLens
+To find a straggler, capture every rank with `profiler_ranks: "all"` and read the TraceLens
 collective report (`scripts/profiling/trace_report.py`), which attributes wait time per collective
 per rank without a code change.
 
-**EP phase split** — `tests/gpu/profiling/benchmark_sft_ep.py --comm_profile` swaps the EP layers'
+For the EP phase split, `tests/gpu/profiling/benchmark_sft_ep.py --comm_profile` swaps the EP layers'
 dispatch/expert-compute/combine labels for the benchmark's span timer (`tests/common/ep_span_timer.py`),
 which times each phase on CUDA events, and prints each rank's per-layer split past the warm-up steps. It
 syncs twice per phase, so it measures shares, not throughput, and a rank's combine includes its wait for the
@@ -186,18 +184,17 @@ with cuda_memory_history(ranks="all"):  # → $HALO_DATA_ROOT/profiling/memory/s
 ```
 
 Drag the `.pickle` onto <https://pytorch.org/memory_viz> for the allocation timeline and
-per-allocation flame graph, each block traced to its Python call site — the fastest way to find an
-OOM source or a leak. For a quick textual check, `log_cuda_memory("after forward")` in
+per-allocation flame graph, each block traced to its Python call site. For a quick textual check, `log_cuda_memory("after forward")` in
 `halo.diagnostics.profiling` logs this rank's allocated, reserved and peak memory
 (`read_cuda_memory()` returns them as GiB); `torch.cuda.reset_peak_memory_stats()` scopes the peaks to
 a region. `EfficiencyCallback` already reports peak memory per step.
 
 `HALO_WEIGHT_SYNC_MEM_LOG=1` brackets every collective weight sync with per-rank
-`[mem rankNN] weight-sync pre/post` lines (allocated / reserved / peaks, GiB) — Online GRPO and
-Async GRPO with Environments share the same sync path, so both emit them. *post − pre* isolates the
-sync, and the per-rank spread exposes forwarding-rank asymmetry.
+`[mem rankNN] weight-sync pre/post` lines (allocated / reserved / peaks, GiB). Online GRPO and
+Async GRPO with Environments share the sync path, so both emit them. The difference between the post
+and pre lines isolates the sync, and the per-rank spread exposes forwarding-rank asymmetry.
 
-Nothing resets the peak counters at a sync, so the *pre* peaks run since process start, or since the
+Nothing resets the peak counters at a sync, so the pre peaks run since process start, or since the
 current step began under `enable_efficiency_metrics: true`, which resets them every step.
 `reserved` far above `peak_alloc` on
 one rank means allocator pools are stranding blocks (e.g. allocations on short-lived CUDA streams),
@@ -213,8 +210,8 @@ all-gather, broadcast, barrier) that another never reaches, so NCCL blocks until
 Signature: every GPU reads **100% utilization at the power of an idle process** (238 W, 22% of the
 1,100 W board power limit, SM clock at its 2,032 MHz maximum, measured on two B300s), every rank spins
 a full CPU core, and no NCCL error is raised until the watchdog fires. PyTorch's flight recorder for
-its NCCL collectives names it exactly: at the same `collective_seq_id` one rank issues a *different*
-collective than its peers (e.g. `_reduce_scatter_base` on one rank, `_all_gather_base` on the others).
+its NCCL collectives names it exactly: at the same `collective_seq_id` one rank issues a different
+collective than its peers (`_reduce_scatter_base` on one rank, `_all_gather_base` on the others).
 
 Root cause is a **per-rank backward graph**: every rank must run the same FSDP2 / EP grad
 collectives in the same order, so any rank that skips a module's backward deadlocks the rest.
@@ -224,8 +221,8 @@ contribution is zero. If its forward output is left disconnected from the loss, 
 row's backbone backward and its reduce-scatter never fires, on the rank that padded more such rows.
 
 Keep every row connected to the loss (a value masked downstream is fine) so the backward is
-identical on all ranks. This is *not* a `CUDA_DEVICE_MAX_CONNECTIONS` issue; CDMC only shifts the
-timing that decides which step the mismatch lands on.
+identical on all ranks. `CUDA_DEVICE_MAX_CONNECTIONS` does not cause it; it only shifts the timing
+that decides which step the mismatch lands on.
 
 ### Dump every rank's stack
 
@@ -233,16 +230,17 @@ timing that decides which step the mismatch lands on.
 python scripts/profiling/py_spy_diag.py dump   # → $HALO_DATA_ROOT/profiling/py_spy/stacks/<ts>-rank00/pid<pid>.txt (--output_dir moves it)
 ```
 
-It attaches to every training process on the node, so it needs ptrace access to each ([§1c](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)).
-The rank *not* in a collective (still in the dataloader, or a different `if` branch) is the culprit.
+It attaches to every training process on the node, so it needs ptrace access to each
+([py-spy](#1c-py-spy--cpu-flame-graph-dataloader--python-stalls)). The rank that is not in a collective
+(still in the dataloader, or in another `if` branch) is the culprit.
 In-script, `dump_node_stacks` (`halo/diagnostics/py_spy.py`) takes the same snapshot.
 
 ### Catch divergence before it deadlocks
 
 `assert_rank_uniform` compares a value's digest across a process group, so a divergence surfaces as
 a warning, or a clear error, instead of a downstream NCCL hang. Pass `tuple(t.shape)` to compare only
-a shape, the usual first sign of a TP/EP collective deadlock. Add the call at the suspect point —
-nothing in the toolkit calls it for you. It warns by default, `strict=True` raises on every rank of
+a shape, the usual first sign of a TP/EP collective deadlock. Halo calls it nowhere itself, so add the
+call at the suspect point. It warns by default, `strict=True` raises on every rank of
 the group, and `group=None` or a one-rank group is a no-op.
 
 ```python
@@ -254,8 +252,8 @@ assert_rank_uniform(tuple(hidden_states.shape), group=tp_group, label="attn_in",
 
 PyTorch's NCCL watchdog defaults to 10 minutes; `init_distributed()` raises it via
 `DIST_NCCL_TIMEOUT_MINUTES` (default 30). Raise it further for very large cross-node all-to-all or
-gathered checkpoint saves. To capture every rank's NCCL state at the moment of a timeout — the
-definitive "which collective did rank K miss?":
+gathered checkpoint saves. The flight recorder captures every rank's NCCL state at the moment of a
+timeout, which shows the collective a rank missed:
 
 ```bash
 export DIST_NCCL_TIMEOUT_MINUTES=60
@@ -271,6 +269,6 @@ For NCCL transport/topology problems (RDMA not engaging, falling back to TCP), s
 
 ## Related
 
-- [Troubleshooting](troubleshooting.md) — symptom → cause → fix
-- [Multi-Node Parallelism](../parallelism/multi-node.md) — NCCL/IB env vars, launch, FS coordination
-- [Throughput Benchmarks](../optimization/throughput-benchmarks.md) — throughput methodology
+- [Troubleshooting](troubleshooting.md): symptom, cause and fix
+- [Multi-Node Parallelism](../parallelism/multi-node.md): NCCL and IB variables, launch, filesystem coordination
+- [Throughput Benchmarks](../optimization/throughput-benchmarks.md): throughput methodology
