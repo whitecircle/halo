@@ -16,6 +16,8 @@ Notes = dict[str, str]
 
 # A section header is a line ``## <name>``; ``## <name> (<mode>)`` gives that section its own mode.
 _SECTION_HEADER = re.compile(rf"^## (\S.*?)(?:[ \t]+\(({'|'.join(get_args(NotesMode))})\))?[ \t\r]*$", re.M)
+# A name ending in a mode the header did not read, written without its space or in capitals.
+_MISREAD_MODE = re.compile(rf"\(\s*(?:{'|'.join(get_args(NotesMode))})\s*\)$", re.I)
 
 
 def build_notes_tool(update: Callable[..., str]) -> NativeTool:
@@ -62,12 +64,19 @@ def _sections(text: str) -> list[tuple[str, str | None, str]]:
 def notes_after_call(notes: Notes, text: str, mode: str | None) -> Notes:
     """The notes one call leaves, ``notes`` unchanged; ``mode`` is one the tool's binding admitted, and applies to each
     section whose header names none. An append of whitespace alone, or of the lines its section already ends with
-    (compared whole, trailing whitespace aside), changes nothing. A call with no section (empty text) is refused."""
+    (compared whole, trailing whitespace aside), changes nothing. A call with no section (empty text), or with a header
+    whose name ends in a mode it did not read (``## tests(append)``), is refused."""
     mode = mode or "replace"
     sections = _sections(text)
     if not sections:
         raise ToolCallRefused(
             "notes: the text is empty; write each section as a line '## <name>' and its text below it."
+        )
+    misread = next((name for name, _, _ in sections if _MISREAD_MODE.search(name)), None)
+    if misread is not None:
+        raise ToolCallRefused(
+            f"notes: the header '## {misread}' names no mode the notes read, so nothing was saved; write "
+            "'## <name> (append)' or '## <name> (replace)', with a space before the lower-case mode."
         )
     updated = dict(notes)
     for name, section_mode, body in sections:

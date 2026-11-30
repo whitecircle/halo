@@ -16,6 +16,7 @@ from halo.environments.tasks.coding.code_contests_prompts import (
     NOTES_CHECK_DESCRIPTIONS,
     NOTES_CHECKS,
 )
+from halo.environments.tools.definitions import ToolCallRefused
 from halo.environments.tools.notes import NOTES_TOOL, notes_after_call
 
 _ECHO = "print(int(input()) + 1)"
@@ -72,6 +73,16 @@ def test_an_append_compares_whole_lines_indentation_kept_and_adds_no_blank_body(
     assert notes_after_call(indented, "## tests (append)\n    edge ok", None) == indented
     assert notes_after_call({"tests": "x"}, "## tests (append)\n   x", None) == {"tests": "x\n   x"}
     assert notes_after_call({"tests": "x"}, "## tests (append)\n   \n", None) == {"tests": "x"}
+
+
+def test_a_header_writing_its_mode_in_another_form_is_refused():
+    """Read as a name, such a header would start a section the model believes it appended to or replaced."""
+    for header in ("## tests(append)", "## tests (Append)", "## next(replace)"):
+        with pytest.raises(ToolCallRefused) as refused:
+            notes_after_call({"tests": "sample ok"}, f"{header}\nlarge ok", None)
+        assert f"'{header}'" in str(refused.value) and "'## <name> (append)' or '## <name> (replace)'" in str(
+            refused.value
+        )
 
 
 def test_a_long_section_name_is_a_header_not_body_text():
