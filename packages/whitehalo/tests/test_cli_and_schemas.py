@@ -11,6 +11,7 @@ import pytest
 from whitehalo.api import HaloClient, export_schemas
 from whitehalo.cli import run_cli
 from whitehalo.codec import decode_json, encode_json
+from whitehalo.docker_api import UnixSocketEndpoint
 from whitehalo.errors import ErrorCode, ExitCode
 from whitehalo.types import (
     BuiltinExample,
@@ -249,7 +250,8 @@ def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_war
         assert "<redacted>" in env_out
 
     # Defect 5: plan warnings render to stderr in text mode
-    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path) as docker_client:
+    absent = UnixSocketEndpoint(socket_path=tmp_path / "absent.sock")
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_endpoint=absent) as docker_client:
         rc_warn = run_cli(
             [
                 "launch",
@@ -269,6 +271,7 @@ def test_cli_request_json_rejects_extra_flags_overrides_preserve_strings_and_war
         warn_cap = capsys.readouterr()
         assert "warning:" in warn_cap.err
         assert "No scratch volume" in warn_cap.err
+        assert "warning: Dry run without a container engine" in warn_cap.err
 
 
 def test_cli_parses_the_container_host_only_for_commands_that_reach_the_engine(

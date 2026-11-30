@@ -538,6 +538,18 @@ def plan_launch(
         mount_cwd_if_zero_clone=None,
     )
     warnings.extend(resolved_cfg.warnings)
+    hidden = [
+        path
+        for path in resolved_cfg.sibling_paths
+        if not any(m.host_path == m.container_path and path.is_relative_to(m.host_path) for m in mounts)
+    ]
+    if hidden and resolved_cfg.host_file_path is not None:
+        config_dir = resolved_cfg.host_file_path.parent
+        warnings.append(
+            f"Only the config file is mounted from {config_dir}, so these paths it names are missing in the "
+            f"container: {', '.join(path.relative_to(config_dir).as_posix() for path in hidden)}. "
+            "Mount them with --mount HOST:HOST:ro and name them by absolute path in the config."
+        )
     env_file = _resolve_env_file(request.container, cwd)
     docker_runtime = _resolve_docker_runtime(
         request.container,

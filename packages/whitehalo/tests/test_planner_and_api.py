@@ -703,6 +703,7 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
         )
         assert "--runtime" in dry_plan.argv and "nvidia" in dry_plan.argv
         assert dry_plan.image is not None and dry_plan.image.registry == "public.ecr.aws"
+        assert not any(w.startswith("Dry run without") for w in dry_plan.warnings)
 
     # Defect 9: failing nvidia-smi marks doctor NOT ready (ExitCode 13); low disk + missing image fails (ExitCode 21)
     monkeypatch.setattr(
@@ -870,3 +871,60 @@ def test_env_values_reach_the_container_without_argv_cli_env_or_a_file_on_disk(
                 shell_plan(EnvEntry(name=name, value="/a\nb")), detach=detach, dry_run=False, docker_client=daemon
             )
     assert not record.exists()
+
+
+def test_config_siblings_left_out_of_the_mount_are_named_and_dry_run_without_engine_warns(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    (proj / "templates").mkdir(parents=True)
+    (proj / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    (proj / "templates" / "chat.jinja").write_text("{{ messages }}\n", encoding="utf-8")
+    (tmp_path / "eval.jsonl").write_text("{}\n", encoding="utf-8")
+    cfg = proj / "run.yaml"
+    cfg.write_text(
+        f"model_name_or_path: m\ndataset:\n- {proj}/train.jsonl\nchat_template_path: templates/chat.jinja\n"
+        "eval_dataset: ../eval.jsonl\n",
+        encoding="utf-8",
+    )
+
+    def launch_plan(*mounts: BindMount) -> CommandPlan:
+        return plan_launch(
+            LaunchRequest(
+                method=TrainingMethod.SFT,
+                config=ConfigFile(path=cfg),
+                container=ContainerOptions(repo=ImageWorkspace(), env_file=NoEnvFile(), mounts=mounts),
+            ),
+            mode=ExecutionMode.DOCKER,
+            image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+            scratch=None,
+            cwd=tmp_path,
+            host_env={},
+        )
+
+    sibling_warnings = [w for w in launch_plan().warnings if w.startswith("Only the config file is mounted")]
+    assert (
+        len(sibling_warnings) == 1
+        and "missing in the container: templates/chat.jinja, train.jsonl." in sibling_warnings[0]
+    )
+    mounted = launch_plan(BindMount(host_path=proj.resolve(), container_path=proj.resolve(), read_only=True))
+    assert not any(w.startswith("Only the config file is mounted") for w in mounted.warnings)
+
+    options = ContainerOptions(
+        arch=GpuArch.BLACKWELL, repo=ImageWorkspace(), env_file=NoEnvFile(), scratch=NoScratch()
+    )
+    example_cfg = example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml")
+    launch = LaunchRequest(method=TrainingMethod.SFT, config=example_cfg, container=options, dry_run=True)
+    run = RunRequest(tool=ToolName(value="merge-ep-shards"), container=options, dry_run=True)
+    shell = ShellRequest(container=options, dry_run=True)
+    absent = UnixSocketEndpoint(socket_path=tmp_path / "absent.sock")
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_endpoint=absent) as client:
+        plans = [
+            client.plan_launch(launch),
+            client.plan_run(run),
+            client.plan_shell(shell),
+            *(outcome.plan for outcome in (client.launch(launch), client.run(run), client.shell(shell))),
+        ]
+    assert len(plans) == 6 and all(plan.image is not None for plan in plans)
+    assert {plan.image.full_name for plan in plans if plan.image is not None} == {
+        f"halo:blackwell-{client.catalog.halo_version}"
+    }
+    assert all(any(w.startswith("Dry run without a container engine") for w in plan.warnings) for plan in plans)

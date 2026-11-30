@@ -69,6 +69,12 @@ When run outside a Halo git checkout, `whitehalo launch` mounts
 `--output_dir` path) so saved checkpoints survive `--rm`. Inside a cloned Halo
 repo—or with `--repo /path/to/halo`—it mounts that checkout at `/workspace`.
 
+A config file outside a Halo checkout is mounted alone, read-only, at its own
+path. A dataset or template the config names beside it is missing in the
+container, and the plan warns with its name. Mount it with
+`--mount HOST:HOST:ro` and give its absolute path in the config, because a
+relative path resolves against `/workspace` in the container.
+
 ## Environment values and the container host
 
 `--env NAME=VALUE` keeps the value out of the plan, the printed command and the
@@ -89,6 +95,10 @@ shows it to anyone who can reach the daemon.
 `https://`. An `ssh://` host, or a `DOCKER_CERT_PATH` that is not a directory,
 fails the first command that needs the engine with exit code 2. `probe-server`,
 `version`, `schema` and all commands inside a Halo container never read them.
+
+A dry run that cannot reach the engine still prints a plan, with a warning. A
+real run asks the engine whether it needs `--runtime nvidia`, whether it is
+rootless and which image tag it holds, so its command may differ.
 
 ## Python SDK
 

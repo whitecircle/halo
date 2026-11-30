@@ -6,6 +6,8 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
+import msgspec
+
 from whitehalo._catalog import (
     DEFAULT_CATALOG,
     HALO_VERSION,
@@ -127,6 +129,7 @@ _DEFAULT_SETUP = SetupRequest()
 _DEFAULT_IMAGES = ImagesRequest()
 _DEFAULT_JOBS = JobsRequest()
 _DEFAULT_SHELL = ShellRequest()
+_ENGINE_UNREACHABLE = (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError)
 
 
 def _all_schema_types() -> tuple[type[object], ...]:
@@ -964,11 +967,13 @@ class HaloClient:
         auto_pull: bool,
         skip_preflight: bool,
         dry_run: bool,
-    ) -> tuple[DockerEngineClient, ImageRef, bool, bool]:
+    ) -> tuple[DockerEngineClient, ImageRef, bool, bool, tuple[str, ...]]:
+        """Return the engine client, image, ``--runtime nvidia`` need, rootless flag and any plan warnings."""
         engine_client = self._engine_client_for(options.engine)
         needs_nvidia = False
         rootless = False
         daemon_reachable = False
+        engine_warnings: tuple[str, ...] = ()
 
         if not dry_run and not skip_preflight:
             engine_name = engine_client.engine_kind.value
@@ -990,8 +995,12 @@ class HaloClient:
                 needs_nvidia = info.needs_nvidia_runtime_flag
                 rootless = info.rootless
                 daemon_reachable = True
-            except (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError):
-                daemon_reachable = False
+            except _ENGINE_UNREACHABLE as exc:
+                engine_warnings = (
+                    f"Dry run without a container engine ({exc.detail.message}). A real run asks the engine whether it "
+                    "needs `--runtime nvidia`, whether it is rootless and which image tag it holds, so its command "
+                    "may differ from this plan.",
+                )
 
         gpu_probe = None if engine_client.is_remote else probe_gpus()
         gpus = () if gpu_probe is None else gpu_probe.devices
@@ -1013,7 +1022,7 @@ class HaloClient:
                 if not auto_pull:
                     raise ImageNotFoundError(chosen.full_name, explicit=True)
                 pull_explicit_image(chosen, docker_client=engine_client)
-            return engine_client, chosen, needs_nvidia, rootless
+            return engine_client, chosen, needs_nvidia, rootless, engine_warnings
 
         resolved_arch = resolve_gpu_arch(options.arch, gpus)
         pair = resolve_image_pair(
@@ -1027,15 +1036,15 @@ class HaloClient:
                 try:
                     chosen, inspected = self._inspect_candidate_image(engine_client, pair, None, options.version)
                     if inspected is not None:
-                        return engine_client, chosen, needs_nvidia, rootless
-                except (DockerNotInstalledError, DockerNotRunningError, DockerPermissionDeniedError, DockerApiError):
+                        return engine_client, chosen, needs_nvidia, rootless, engine_warnings
+                except _ENGINE_UNREACHABLE:
                     pass
             preferred = pair.local_pinned if pair.local_pinned is not None else pair.local_alias
-            return engine_client, preferred, needs_nvidia, rootless
+            return engine_client, preferred, needs_nvidia, rootless, engine_warnings
 
         if skip_preflight:
             preferred = pair.local_pinned if pair.local_pinned is not None else pair.local_alias
-            return engine_client, preferred, needs_nvidia, rootless
+            return engine_client, preferred, needs_nvidia, rootless, engine_warnings
 
         chosen, inspected = self._inspect_candidate_image(engine_client, pair, None, options.version)
         if inspected is None:
@@ -1043,7 +1052,7 @@ class HaloClient:
                 raise ImageNotFoundError(pair.remote.full_name)
             pulled = pull_and_retag_image(pair, docker_client=engine_client, retag=True, force_pull=False)
             chosen = pair.local_pinned or pulled.local_alias or pulled.remote
-        return engine_client, chosen, needs_nvidia, rootless
+        return engine_client, chosen, needs_nvidia, rootless, engine_warnings
 
     def plan_launch(self, request: LaunchRequest, *, write_staged_file: bool = False) -> CommandPlan:
         """Compute a side-effect-free :class:`CommandPlan` for a training launch."""
@@ -1058,13 +1067,13 @@ class HaloClient:
                 cwd=self._cwd,
                 write_staged_file=write_staged_file,
             )
-        engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
+        engine_client, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
             request.container,
             auto_pull=False,
             skip_preflight=True,
             dry_run=True,
         )
-        return plan_launch(
+        plan = plan_launch(
             request,
             mode=active_mode,
             image=image,
@@ -1075,6 +1084,7 @@ class HaloClient:
             is_remote_engine=engine_client.is_remote,
             write_staged_file=write_staged_file,
         )
+        return msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
 
     def launch(self, request: LaunchRequest, *, stream_to_stderr: bool = False) -> RunResult | JobHandle:
         """Validate preflight, stage any inline config, and launch a Halo training run."""
@@ -1085,8 +1095,9 @@ class HaloClient:
         rootless = False
         is_remote = False
         engine_client: DockerEngineClient | None = None
+        engine_warnings: tuple[str, ...] = ()
         if active_mode is not ExecutionMode.CONTAINER:
-            engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
+            engine_client, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
                 request.container,
                 auto_pull=request.auto_pull,
                 skip_preflight=request.skip_preflight,
@@ -1106,6 +1117,7 @@ class HaloClient:
             is_remote_engine=is_remote,
             write_staged_file=not request.dry_run,
         )
+        plan = msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
         return execute_plan(
             plan,
             detach=request.detach,
@@ -1121,13 +1133,13 @@ class HaloClient:
         scratch = discover_scratch_volume(request.container.scratch)
         if active_mode is ExecutionMode.CONTAINER:
             return plan_run(request, mode=active_mode, image=None, scratch=scratch, cwd=self._cwd)
-        _, image, needs_nvidia, rootless = self._prepare_engine_context(
+        _, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
             request.container,
             auto_pull=False,
             skip_preflight=True,
             dry_run=True,
         )
-        return plan_run(
+        plan = plan_run(
             request,
             mode=active_mode,
             image=image,
@@ -1136,6 +1148,7 @@ class HaloClient:
             needs_nvidia_runtime_flag=needs_nvidia,
             rootless=rootless,
         )
+        return msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
 
     def run(self, request: RunRequest, *, stream_to_stderr: bool = False) -> RunResult | JobHandle:
         """Validate preflight and execute a Halo non-training tool."""
@@ -1145,8 +1158,9 @@ class HaloClient:
         needs_nvidia = False
         rootless = False
         engine_client: DockerEngineClient | None = None
+        engine_warnings: tuple[str, ...] = ()
         if active_mode is not ExecutionMode.CONTAINER:
-            engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
+            engine_client, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
                 request.container,
                 auto_pull=request.auto_pull,
                 skip_preflight=request.skip_preflight,
@@ -1163,6 +1177,7 @@ class HaloClient:
             needs_nvidia_runtime_flag=needs_nvidia,
             rootless=rootless,
         )
+        plan = msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
         return execute_plan(
             plan,
             detach=request.detach,
@@ -1178,13 +1193,13 @@ class HaloClient:
         scratch = discover_scratch_volume(request.container.scratch)
         if active_mode is ExecutionMode.CONTAINER:
             return plan_shell(request, mode=active_mode, image=None, scratch=scratch, cwd=self._cwd)
-        _, image, needs_nvidia, rootless = self._prepare_engine_context(
+        _, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
             request.container,
             auto_pull=False,
             skip_preflight=True,
             dry_run=True,
         )
-        return plan_shell(
+        plan = plan_shell(
             request,
             mode=active_mode,
             image=image,
@@ -1194,6 +1209,7 @@ class HaloClient:
             rootless=rootless,
             interactive_tty=interactive_tty,
         )
+        return msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
 
     def shell(
         self,
@@ -1209,8 +1225,9 @@ class HaloClient:
         needs_nvidia = False
         rootless = False
         engine_client: DockerEngineClient | None = None
+        engine_warnings: tuple[str, ...] = ()
         if active_mode is not ExecutionMode.CONTAINER:
-            engine_client, image, needs_nvidia, rootless = self._prepare_engine_context(
+            engine_client, image, needs_nvidia, rootless, engine_warnings = self._prepare_engine_context(
                 request.container,
                 auto_pull=request.auto_pull,
                 skip_preflight=request.skip_preflight,
@@ -1228,6 +1245,7 @@ class HaloClient:
             rootless=rootless,
             interactive_tty=interactive_tty and not stream_to_stderr,
         )
+        plan = msgspec.structs.replace(plan, warnings=(*plan.warnings, *engine_warnings))
         return execute_plan(
             plan,
             detach=False,

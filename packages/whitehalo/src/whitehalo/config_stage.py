@@ -80,6 +80,7 @@ class ResolvedConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_f
     staged_path: Path | None
     extra_mounts: tuple[BindMount, ...]
     warnings: tuple[str, ...]
+    sibling_paths: tuple[Path, ...] = ()
 
 
 def _stage_directory(cwd: Path, scratch: ScratchVolume | None) -> Path:
@@ -120,6 +121,37 @@ def read_config_output_dir(path: Path) -> Path | None:
     if parsed.output_dir is not None and parsed.output_dir.strip():
         return Path(parsed.output_dir.strip())
     return None
+
+
+# The shape the sibling walk relies on; msgspec decodes no recursive alias, so the walk decodes untyped.
+type _YamlNode = str | int | float | bool | None | list[_YamlNode] | dict[str, _YamlNode]
+
+
+def read_config_sibling_paths(path: Path) -> tuple[Path, ...]:
+    """Return the existing files and directories under ``path``'s directory that its YAML string values name."""
+    try:
+        pending: list[_YamlNode] = [msgspec.yaml.decode(path.read_bytes())]
+    except (OSError, msgspec.DecodeError):
+        return ()
+    found: set[Path] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, str) and node.strip():
+            try:
+                candidate = (path.parent / Path(node).expanduser()).resolve()
+                if (
+                    candidate not in (path, path.parent)
+                    and candidate.is_relative_to(path.parent)
+                    and candidate.exists()
+                ):
+                    found.add(candidate)
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return tuple(sorted(found))
 
 
 def resolve_config_source(
@@ -187,6 +219,7 @@ def resolve_config_source(
             staged_path=None,
             extra_mounts=(mount,),
             warnings=(),
+            sibling_paths=read_config_sibling_paths(resolved),
         )
 
     assert isinstance(source, InlineConfig)
