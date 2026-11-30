@@ -243,8 +243,15 @@ async def test_a_type_registered_in_this_process_builds_in_the_actors(isolated_r
     register_environment("local_only_math", importlib.import_module("local_only_envs").build)
     if ray.is_initialized():
         ray.shutdown()
-    # The actors' workers see the shipped module's directory alone.
-    ray.init(**ray_init_kwargs(num_cpus=2, runtime_env={"env_vars": {"PYTHONPATH": str(shipped)}}))
+    # The actors' workers see the shipped module's directory on top of their own path, never the local-only one.
+    ray.init(
+        **ray_init_kwargs(
+            num_cpus=2,
+            runtime_env={
+                "env_vars": {"PYTHONPATH": os.pathsep.join(filter(None, [str(shipped), os.environ.get("PYTHONPATH")]))}
+            },
+        )
+    )
     try:
         for name in ("by_value_math", "shipped_math"):
             manager = RolloutManager(1, name, {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)

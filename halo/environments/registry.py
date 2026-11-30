@@ -33,6 +33,8 @@ def _load_registered_environment(name: str, factory_bytes: bytes) -> "Registered
     try:
         factory = cloudpickle.loads(factory_bytes)
     except ModuleNotFoundError as e:
+        if e.name is None:
+            raise
         raise ModuleNotFoundError(
             f"Environment type '{name}': its factory needs module '{e.name}', which this process cannot import. A "
             f"Ray actor unpickles the factory registered in the training process, so '{e.name}' must be importable on "
