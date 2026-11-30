@@ -22,6 +22,12 @@ class OfflineGRPOScriptArguments(GenerationEvalArguments, CommonScriptArguments)
 class OfflineGRPOConfig(
     ChunkedLogprobsArguments, DatasetNumProcArguments, ModelInitKwargsArguments, ValidatedConfig, TrainingArguments
 ):
+    RETIRED_CHOICES: ClassVar[dict[str, dict[str, str]]] = {
+        "loss_type": {
+            "bnpo": "it divided each micro-batch by its own weighted token count. The step-wide weighted token mean "
+            "is 'dapo'; 'grpo' weighs each completion alike whatever its length. Set loss_type to 'dapo' or 'grpo'."
+        }
+    }
     max_prompt_length: int | None = field(
         default=512,
         metadata={
@@ -80,12 +86,13 @@ class OfflineGRPOConfig(
             "are kept, since the rank-based advantage methods train them at full scale."
         },
     )
-    loss_type: Literal["grpo", "bnpo", "dr_grpo"] = field(
-        default="bnpo",
+    loss_type: Literal["grpo", "dapo", "dr_grpo"] = field(
+        default="dapo",
         metadata={
-            "help": "Loss normalization, all group-weighted: 'grpo' (per-sequence average, then weighted group "
-            "mean), 'bnpo' (global weighted token average, token-level like online 'dapo' without importance "
-            "ratios) or 'dr_grpo' (normalized by effective batch size and max completion length, length-bias-free)."
+            "help": "Loss normalization over the optimizer step's rows, each weighted 1/group_size: 'dapo' (the "
+            "weighted token mean, a row weighing w·tokens), 'grpo' (each row's token mean, then the weighted row "
+            "mean, a row weighing w) or 'dr_grpo' (the weighted token sum over the summed weights times "
+            "max_completion_length, a row weighing w·tokens, length-bias-free)."
         },
     )
     policy_gradient_formulation: Literal["prob_weighted", "reinforce"] = field(

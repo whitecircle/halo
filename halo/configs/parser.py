@@ -13,6 +13,8 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 from ruamel.yaml import YAML
 from transformers import HfArgumentParser
 
+from halo.config_validation import is_retired_choice
+
 # Name -> (value, guard): applies only to a field the config leaves unset, and only when the guard holds over the rest.
 _TOOLKIT_DEFAULTS = {
     "use_liger_kernel": (True, None),
@@ -203,8 +205,9 @@ class HaloArgumentParser(HfArgumentParser):
 
     def parse_dict(self, values: dict[str, Any], allow_extra_keys: bool = False):
         """Refuse a raw value its field's annotation rules out, then build: ``HfArgumentParser.parse_dict`` runs
-        neither argparse ``choices`` nor a type cast. Annotations come from the class: ``HfArgumentParser.__init__``
-        rewrites ``Field.type`` in place, where ``Optional[Literal[...]]`` loses its ``None``."""
+        neither argparse ``choices`` nor a type cast. A value the class's ``RETIRED_CHOICES`` lists passes, for the
+        build to refuse with its remedy. Annotations come from the class: ``HfArgumentParser.__init__`` rewrites
+        ``Field.type`` in place, where ``Optional[Literal[...]]`` loses its ``None``."""
         _reject_retired_keys(values)
         for dataclass_type in self.dataclass_types:
             annotations = get_type_hints(dataclass_type)
@@ -214,7 +217,11 @@ class HaloArgumentParser(HfArgumentParser):
                 value = values[field.name]
                 annotation = annotations[field.name]
                 choices = _literal_choices(annotation)
-                if choices is not None and value not in choices:
+                if (
+                    choices is not None
+                    and value not in choices
+                    and not is_retired_choice(dataclass_type, field.name, value)
+                ):
                     raise ValueError(
                         f"Invalid value {value!r} for field '{field.name}' of "
                         f"{dataclass_type.__name__}: allowed values are {list(choices)}"
@@ -262,6 +269,8 @@ class HaloArgumentParser(HfArgumentParser):
         declared = declarers[0].__dataclass_fields__[name]
         literal_choices = _literal_choices(annotation)
         if literal_choices is not None:
+            if any(is_retired_choice(dataclass_type, name, raw) for dataclass_type in declarers):
+                return raw
             # Match by string form so str and int literals cast alike. A literal "none" wins over None-clearing:
             # --moe_balancing=none selects the string, --field=None still clears an Optional.
             matches = [c for c in literal_choices if c is not None and str(c) == raw]
@@ -295,3 +304,9 @@ class HaloArgumentParser(HfArgumentParser):
         )
         namespace = self.parse_args(args, namespace=seeded)
         return {key: value for key, value in vars(namespace).items() if value is not _UNSET}
+
+    def _check_value(self, action: argparse.Action, value: Any) -> None:
+        """argparse's ``choices`` gate, which lets a value a class's ``RETIRED_CHOICES`` lists through to the build
+        that refuses it with its remedy."""
+        if not any(is_retired_choice(dataclass_type, action.dest, value) for dataclass_type in self.dataclass_types):
+            super()._check_value(action, value)

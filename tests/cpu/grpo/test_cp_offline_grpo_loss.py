@@ -66,8 +66,8 @@ def _trainer(logps, *, beta: float, loss_type: str):
 
 @pytest.mark.parametrize(
     ("beta", "loss_type"),
-    [(0.0, "grpo"), (0.2, "bnpo"), (0.0, "dr_grpo")],
-    ids=["0.0-grpo", "0.2-bnpo", "0.0-dr_grpo"],
+    [(0.0, "grpo"), (0.2, "dapo"), (0.0, "dr_grpo")],
+    ids=["0.0-grpo", "0.2-dapo", "0.0-dr_grpo"],
 )
 def test_cp_dispatch_loss_and_gradient_use_only_completion_targets(loss_type, beta):
     batch = _inputs(with_reference=beta != 0.0)
@@ -87,8 +87,8 @@ def test_cp_dispatch_loss_and_gradient_use_only_completion_targets(loss_type, be
     counts = valid.sum(1).float()
     if loss_type == "grpo":
         expected = (numerators / counts.clamp(min=1)).sum() / weights.sum()
-    elif loss_type == "bnpo":
-        expected = numerators.sum() / (counts * weights).sum().clamp(min=1)
+    elif loss_type == "dapo":
+        expected = numerators.sum() / (counts * weights).sum()
     else:
         expected = numerators.sum() / (weights.sum() * trainer.max_completion_length)
     torch.testing.assert_close(loss, expected, rtol=1e-6, atol=1e-6)
@@ -140,8 +140,8 @@ def _kl_oracle(batch: dict, logps: torch.Tensor, loss_type: str, formulation: st
     counts = valid.sum(dim=1).float()
     if loss_type == "grpo":
         return (numerators / counts.clamp(min=1)).sum() / weights.sum()
-    if loss_type == "bnpo":
-        return numerators.sum() / (counts * weights).sum().clamp(min=1)
+    if loss_type == "dapo":
+        return numerators.sum() / (counts * weights).sum()
     return numerators.sum() / (weights.sum() * 7)
 
 
@@ -153,7 +153,7 @@ def _ranked_kl_oracle(rank: int, cp_size: int) -> None:
     trainer = _trainer(scores, beta=0.2, loss_type="grpo")
     trainer.cp_config = SimpleNamespace(cp_size=cp_size, cp_rank=rank, process_group=dist.group.WORLD)
     trainer.max_completion_length = 7
-    for loss_type in ("grpo", "bnpo", "dr_grpo"):
+    for loss_type in ("grpo", "dapo", "dr_grpo"):
         for formulation in ("reinforce", "prob_weighted"):
             policy = scores.clone().requires_grad_()
             trainer.loss_type = loss_type
@@ -193,7 +193,7 @@ def _cp_sum_count_worker(rank: int) -> None:
     trainer = _trainer(scores, beta=0.2, loss_type="grpo")
     trainer.cp_config = SimpleNamespace(cp_size=cp_size, cp_rank=rank, process_group=dist.group.WORLD)
     trainer.max_completion_length = 7
-    for loss_type in ("grpo", "bnpo", "dr_grpo"):
+    for loss_type in ("grpo", "dapo", "dr_grpo"):
         policy = scores.clone().requires_grad_()
         trainer.loss_type = loss_type
         trainer._cp_chunked_logps = lambda model, ids, mask, labels, policy=policy: (

@@ -117,8 +117,8 @@ def _reference_offline_loss(losses, mask, loss_type):
     counts = mask.sum(dim=1)
     if loss_type == "grpo":
         return (numerators / counts.clamp(min=1)).sum() / group_weights.sum()
-    if loss_type == "bnpo":
-        return numerators.sum() / (counts * group_weights).sum().clamp(min=1)
+    if loss_type == "dapo":
+        return numerators.sum() / (counts * group_weights).sum()
     return numerators.sum() / (group_weights.sum() * MAX_COMPLETION_LENGTH)
 
 
@@ -126,7 +126,7 @@ def _offline_worker(rank: int, cp_size: int) -> None:
     cp_config = CPConfig(cp_size, stage_world_size=cp_size, stage_base_rank=0, nvlink_domain_size=cp_size)
     full_coefficients = TOKEN_COEFFICIENTS[:cp_size].permute(1, 0, 2).reshape(3, -1)
     full_mask = SUPERVISION[:cp_size].permute(1, 0, 2).reshape(3, -1)
-    for loss_type in ("grpo", "bnpo", "dr_grpo"):
+    for loss_type in ("grpo", "dapo", "dr_grpo"):
         weight = torch.nn.Parameter(torch.tensor(INITIAL_WEIGHT))
         local_loss = weight * TOKEN_COEFFICIENTS[rank]
         got = offline_loss(
@@ -188,13 +188,13 @@ def test_offline_loss_rejects_invalid_row_shapes_and_dr_grpo_window():
             local,
             mask,
             torch.tensor([2, 2]),
-            loss_type="bnpo",
+            loss_type="dapo",
             max_completion_length=3,
             cp_config=SimpleNamespace(cp_size=2),
         )
 
 
-@pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo"])
+@pytest.mark.parametrize("loss_type", ["grpo", "dapo", "dr_grpo"])
 def test_local_and_pipeline_microbatch_reductions_match_the_full_row_oracle(loss_type):
     full = TOKEN_COEFFICIENTS.permute(1, 0, 2).reshape(3, -1).clone().requires_grad_()
     mask = SUPERVISION.permute(1, 0, 2).reshape(3, -1)

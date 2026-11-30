@@ -16,7 +16,7 @@ from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.grpo.objective.logratio import KL_LOGRATIO_CLAMP
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
-from tests.common.distributed import hf_eval_loss_reference, shared_output_dir, world_mean
+from tests.common.distributed import hf_eval_loss_reference, shared_output_dir
 from tests.common.harness import gpu_test_main
 from tests.common.models import QWEN3_0_6B
 from tests.common.pp_equivalence import build_dense_model
@@ -29,8 +29,10 @@ from tests.gpu.parallelism.pp.test_pp_offline_grpo import (
     PP_SIZE,
     REL_TOL,
     VOCAB_SIZE,
+    batch_objective,
     build_args,
     build_dataset,
+    step_objective,
 )
 
 KL_BETA = 0.2
@@ -55,8 +57,9 @@ def offline_grpo_kl_reference(
     policy_gradient_formulation,
     min_log_prob,
     beta,
-) -> float:
-    """``ref_logps`` is on the shifted ``[B, S-1]`` grid, the extra target the step receives."""
+) -> tuple[float, float]:
+    """The objective's ``(numerator, denominator)``; ``ref_logps`` is on the shifted ``[B, S-1]`` grid, the extra
+    target the step receives."""
     with torch.no_grad():
         logits = model(input_ids=input_ids, attention_mask=attention_mask).logits.float()
     shift_labels = labels[:, 1:]
@@ -76,10 +79,10 @@ def offline_grpo_kl_reference(
     group_weights = 1.0 / group_size.float()
     weighted = per_token_loss * mask * group_weights.unsqueeze(1)
     if loss_type == "grpo":
-        return float((weighted.sum(1) / mask.sum(1).clamp(min=1)).sum() / group_weights.sum())
-    if loss_type == "bnpo":
-        return float(weighted.sum() / (mask.float() * group_weights.unsqueeze(1)).sum().clamp(min=1.0))
-    return float(weighted.sum() / (group_weights.sum() * MAX_COMPLETION))  # dr_grpo
+        return float((weighted.sum(1) / mask.sum(1).clamp(min=1)).sum()), float(group_weights.sum())
+    if loss_type == "dapo":
+        return float(weighted.sum()), float((mask.float() * group_weights.unsqueeze(1)).sum())
+    return float(weighted.sum()), float(group_weights.sum() * MAX_COMPLETION)  # dr_grpo
 
 
 def unsplit_completion_logps(model, device, prompt_ids: list[int], completion_ids: list[int]) -> torch.Tensor:
@@ -194,7 +197,7 @@ def run(ctx):
     checks["ran_all_steps"] = trainer.state.global_step == N_STEPS and len(losses) == N_STEPS
     checks["losses_finite"] = bool(torch.isfinite(torch.tensor(losses)).all())
 
-    def reference(call, beta, **overrides) -> float:
+    def reference(call, beta, **overrides) -> tuple[float, float]:
         real = (call["labels"] != -100).any(dim=-1)
         params = {"loss_type": "grpo", "policy_gradient_formulation": "reinforce", "min_log_prob": MIN_LOG_PROB}
         params.update(overrides)
@@ -210,15 +213,15 @@ def run(ctx):
             **params,
         )
 
-    expected = world_mean(reference(captured, KL_BETA))
+    expected = step_objective(reference(captured, KL_BETA))
     metrics["step1_loss"], metrics["step1_reference"] = losses[0], expected
     checks["step1_loss_matches_kl_reference"] = abs(losses[0] - expected) < REL_TOL * max(1.0, abs(expected))
-    without_kl = world_mean(reference(captured, 0.0))
+    without_kl = step_objective(reference(captured, 0.0))
     metrics["step1_reference_without_kl"] = without_kl
     checks["kl_term_enters_the_loss"] = abs(losses[0] - without_kl) > 1e-2
 
     # Init weights: HF's mean over the per-batch objectives (zero remainder).
-    step_losses = [reference(call, KL_BETA) for call in eval_calls]
+    step_losses = [batch_objective(reference(call, KL_BETA)) for call in eval_calls]
     expected_eval = hf_eval_loss_reference(
         step_losses,
         BATCH,
@@ -240,26 +243,26 @@ def run(ctx):
     checks["grad_norm_logged_finite"] = bool(grad_norms) and bool(torch.isfinite(torch.tensor(grad_norms)).all())
 
     # The KL rides every loss type's numerator.
-    bnpo_args = build_args(
-        output_dir + "/bnpo",
+    dapo_args = build_args(
+        output_dir + "/dapo",
         max_steps=2,
         kl_beta=KL_BETA,
-        loss_type="bnpo",
+        loss_type="dapo",
         policy_gradient_formulation="prob_weighted",
         min_log_prob=None,
         eval_strategy="steps",
         eval_steps=2,
     )
-    bnpo_trainer, _, bnpo_captured, _, _ = run_trainer(config, bnpo_args, dataset, tokenizer, eval_dataset)
-    bnpo_losses = [e["loss"] for e in bnpo_trainer.state.log_history if "loss" in e]
-    bnpo_expected = world_mean(
+    dapo_trainer, _, dapo_captured, _, _ = run_trainer(config, dapo_args, dataset, tokenizer, eval_dataset)
+    dapo_losses = [e["loss"] for e in dapo_trainer.state.log_history if "loss" in e]
+    dapo_expected = step_objective(
         reference(
-            bnpo_captured, KL_BETA, loss_type="bnpo", policy_gradient_formulation="prob_weighted", min_log_prob=None
+            dapo_captured, KL_BETA, loss_type="dapo", policy_gradient_formulation="prob_weighted", min_log_prob=None
         )
     )
-    metrics["bnpo_step1_loss"], metrics["bnpo_step1_reference"] = bnpo_losses[0], bnpo_expected
-    checks["bnpo_step1_loss_matches_kl_reference"] = abs(bnpo_losses[0] - bnpo_expected) < REL_TOL * max(
-        1.0, abs(bnpo_expected)
+    metrics["dapo_step1_loss"], metrics["dapo_step1_reference"] = dapo_losses[0], dapo_expected
+    checks["dapo_step1_loss_matches_kl_reference"] = abs(dapo_losses[0] - dapo_expected) < REL_TOL * max(
+        1.0, abs(dapo_expected)
     )
 
     return {"checks": checks, "metrics": metrics}

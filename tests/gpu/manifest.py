@@ -1726,7 +1726,7 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=("", Row("--hsdp", nproc=4, markers=("gpu", "full", "4gpu", "hsdp", "qwen3"))),
         timeout=600,
     ),
-    "trainers/grpo/test_offline_grpo_bnpo.py": TestSpec(
+    "trainers/grpo/test_offline_grpo_dapo.py": TestSpec(
         # FSDP then TP=2 in one process; 900s covers the one-time FA2 compile + both modes + evals.
         nproc=2,
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
