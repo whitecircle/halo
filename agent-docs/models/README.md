@@ -22,11 +22,12 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [Laguna S / XS 2.1](laguna.md) | `laguna` | Yes | Yes ⁶ | No | No | Yes ¹³ | `examples/sft/laguna/*` |
 | [Inkling-Small](inkling.md) | `inkling_text` | Yes | Yes | No | No | Yes ¹⁰ ¹³ | `examples/sft/inkling/*` |
 | [Inkling-2-Small](inkling2.md) | `inkling2_text` | Yes ¹⁷ | Yes ⁶ ¹⁷ | No | No | No | `examples/grpo/environmental/inkling2/vllm/*` |
+| [Inkling-2-Mini](inkling2.md#inkling-2-mini) | `inkling2_loop_text` | Yes ¹⁸ | Yes ⁶ ¹⁸ | No | No | No | — |
 | [Gemma 4 MoE](gemma4.md) | `gemma4` | Yes | Yes | No | No | No | `examples/sft/gemma4/*` |
 | [Bailing MoE / Ling](bailing.md) | `bailing_moe` | Yes | Yes | Yes ⁷ | No | No | `examples/sft/bailing/*` |
 | [LFM-2 MoE](lfm2.md) | `lfm2_moe` | Yes | Yes | No | Yes | No | `examples/sft/lfm2/*` |
 | [Mistral4 MoE](mistral4.md) | `mistral4` | Yes | Yes | Yes ⁸ | Yes | No | `examples/sft/mistral4/*` |
-| [Ministral 3 (dense)](ministral3.md) | `ministral3` | — | — | No | Yes ¹⁸ | No | `examples/*/ministral3/*`, `examples/grpo/offline/ministral3/*` |
+| [Ministral 3 (dense)](ministral3.md) | `ministral3` | — | — | No | Yes ¹⁹ | No | `examples/*/ministral3/*`, `examples/grpo/offline/ministral3/*` |
 | [DeepSeek-V4](deepseek-v4.md) | `deepseek_v4` | Yes | Yes ⁶ | No | No | Yes | `examples/sft/deepseek_v4/*` |
 | [Nemotron-H (Nemotron 3.5 Super VL, Lightning)](nemotron-h.md) | `nemotron_h` | Yes ¹⁵ | Yes ¹⁵ | No | No | Yes ¹⁰ ¹³ | `examples/sft/nemotron_h/*` |
 | [Zaya (ZAYA1)](zaya.md) | `zaya` | Yes ⁹ | Yes ⁹ | No | No | No | `examples/sft/zaya/*` |
@@ -71,7 +72,9 @@ The combined modes follow the columns: EP+CP runs where EP and CP both do, EP+TP
 
 ¹⁷ The release ships its routed experts only as NVFP4/MXFP8, so it trains as LoRA (attention, alone or beside the experts) over frozen quantized experts at `expert_parallel_size` ≥ 2 ([Inkling 2](inkling2.md#frozen-quantized-experts)), where ETP is refused; full fine-tuning and ETP run on tiny bf16 models only.
 
-¹⁸ From the text config's `base_model_tp_plan`. TP has not run on a Ministral 3 release; its recipes train under FSDP2.
+¹⁸ `from_pretrained` dequantizes the release's experts to bf16, so LoRA trains at EP1 on one card ([One card](inkling2.md#inkling-2-mini)), and over frozen quantized experts at `expert_parallel_size` ≥ 2 as Inkling-2-Small does. ETP runs on tiny bf16 models only.
+
+¹⁹ From the text config's `base_model_tp_plan`. TP has not run on a Ministral 3 release; its recipes train under FSDP2.
 
 ## MoE knobs
 
@@ -138,6 +141,7 @@ Each family page covers its model-specific caveats (attention quirks, checkpoint
 - [GPT-OSS](gpt-oss.md): 20B/120B, GLU experts and attention sinks.
 - [GLM-4 MoE Lite](glm4.md): LoRA-style attention compression, 64 routed + shared experts.
 - [Laguna](laguna.md): Poolside MoE; its EP layer subclasses GLM-4 MoE Lite's, differing in the top-k weight default and the key spellings between hub and module.
+- [Inkling-2-Mini](inkling2.md#inkling-2-mini): Inkling 2 at 24 layers and 128 experts with layers 6–17 looped three times per forward, the first looped model. Its EP layer, expert counts and FLOPs count every pass.
 - [Inkling](inkling.md): Thinking Machines multimodal MoE; joint routed+shared router normalization forces a standalone wrapper, and its shipped config runs multi-node EP16.
 - [Inkling 2](inkling2.md): Thinking Machines multimodal MoE, 384 sigmoid-routed experts, relative-logits attention on Halo's FlexAttention kernel; the quantized-only release trains as LoRA over frozen NVFP4/MXFP8 experts.
 - [Gemma 4 MoE](gemma4.md): router outside the EP-wrapped module.

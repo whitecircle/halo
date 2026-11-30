@@ -279,12 +279,6 @@ def test_bit_exact_against_eager():
             continue
         n = 0
         for name, t in _cases(fmt):
-            if t.numel() == 0 and fused.scale_max is not None:
-                # Eager nvfp4 cannot take an empty tensor (its tensor amax reduces over no dim), so there is nothing to
-                # match: the kernel returns an empty tensor of the input's shape, as the MX kernels do.
-                out = _launch(fused, fmt, t)
-                assert out.shape == t.shape and out.dtype == t.dtype, f"{fmt}/{name}"
-                continue
             ref = _block_round_trip(t, fmt, -1).to(t.dtype)
             _assert_bits_equal(_launch(fused, fmt, t), ref, f"{fmt}/{name}")
             n += 1

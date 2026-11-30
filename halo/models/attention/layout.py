@@ -12,7 +12,8 @@ from typing import NamedTuple
 import torch
 
 from halo.models.introspection.config_access import get_config_field, text_config
-from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.loops import layer_passes
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
 from halo.models.introspection.unwrapping import unwrap_toolkit_wrappers
 
 # The key/value head split a GatedDeltaNet mixer is built from. Kimi Delta Attention also spells its layers
@@ -68,6 +69,10 @@ _INDEXER_FIELDS = (
 
 # Read before ``config.layer_types``, as a sliced pipeline stage re-bases list positions.
 _LAYER_TYPE_ATTRS = ("layer_type", "attention_type", "block_type")
+
+# Stamped by install_local_forward on ungathered colwise TP projections.
+TP_OUTPUT_SHARD_SIZE_ATTR = "_halo_tp_output_shard_size"
+_QUERY_PROJECTION_ATTRS = ("q_proj", "q_b_proj")
 
 
 @dataclass(frozen=True)
@@ -284,17 +289,6 @@ def _declared_layer_types(decoder) -> list[str]:
     return [_uniform_layer_type(decoder)] * int(depth)
 
 
-def _layer_index(layer: torch.nn.Module, position: int) -> int:
-    own = getattr(layer, "layer_idx", None)
-    if isinstance(own, int):
-        return own
-    for child in layer.children():
-        child_idx = getattr(child, "layer_idx", None)
-        if isinstance(child_idx, int):
-            return child_idx
-    return position
-
-
 def _layer_type_of(layer: torch.nn.Module, index: int, declared: list[str]) -> str:
     for attr in _LAYER_TYPE_ATTRS:
         value = getattr(layer, attr, None)
@@ -371,10 +365,18 @@ def _module_window(module: torch.nn.Module) -> int | None:
     return get_config_field(module.config, "sliding_window") or None
 
 
+def _query_tp_shard_size(module: torch.nn.Module) -> int:
+    for name in _QUERY_PROJECTION_ATTRS:
+        proj = getattr(module, name, None)
+        if proj is not None:
+            return getattr(proj, TP_OUTPUT_SHARD_SIZE_ATTR, 1)
+    return 1
+
+
 def attention_call(module: torch.nn.Module) -> AttentionCall | None:
     if not getattr(module, "is_causal", False) or not hasattr(module, "num_key_value_groups"):
         return None
-    heads = _module_heads(module)
+    heads = _module_heads(module) // _query_tp_shard_size(module)
     head_dim = getattr(module, "qk_head_dim", None) or module.head_dim
     return AttentionCall(
         heads=heads,
@@ -394,7 +396,9 @@ def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 
 def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int]]:
     """``(heads, head_dim)`` of each module running ``attn_implementation`` with no causal mask, a vision tower's, which
-    :func:`attention_calls` leaves out as no decoder layer makes that call."""
+    :func:`attention_calls` leaves out as no decoder layer makes that call. A non-causal module with no ``head_dim`` is
+    no head-split call: Inkling 2's block residual (transformers 5.24) mixes block states under one query, and the
+    toolkit runs it as two matmuls."""
     return {
         (
             getattr(module, "num_heads", None)
@@ -404,12 +408,18 @@ def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str)
         )
         for module in model.modules()
         if getattr(module, "is_causal", None) is False
+        and hasattr(module, "head_dim")
         and getattr(getattr(module, "config", None), "_attn_implementation", None) == attn_implementation
     }
 
 
+def _calls(passes: tuple[int, ...], index: int) -> int:
+    return passes[index] if index < len(passes) else 1
+
+
 def attention_layout(model: torch.nn.Module) -> AttentionLayout:
-    """The decoder layers this rank holds, the full depth when the tree exposes none."""
+    """The decoder layers this rank holds, the full depth when the tree exposes none; a looped layer once per pass,
+    as each pass attends again."""
     if isinstance(model, torch.nn.Module):
         model = unwrap_toolkit_wrappers(model)
     config = getattr(model, "config", None)
@@ -421,10 +431,13 @@ def attention_layout(model: torch.nn.Module) -> AttentionLayout:
     if layers is None:
         return attention_layout_from_config(config)
     declared = _declared_layer_types(decoder)
+    passes = layer_passes(decoder)
     return AttentionLayout(
         tuple(
-            _layer_attention(decoder, _layer_type_of(layer, index, declared), index)
-            for index, layer in ((_layer_index(layer, position), layer) for position, layer in enumerate(layers))
+            attention
+            for index, layer in ((layer_module_index(layer, position), layer) for position, layer in enumerate(layers))
+            for attention in (_layer_attention(decoder, _layer_type_of(layer, index, declared), index),)
+            * _calls(passes, index)
         )
     )
 
@@ -432,8 +445,14 @@ def attention_layout(model: torch.nn.Module) -> AttentionLayout:
 def attention_layout_from_config(config) -> AttentionLayout:
     decoder = text_config(config)
     declared = _declared_layer_types(decoder)
+    passes = layer_passes(decoder)
     return AttentionLayout(
-        tuple(_layer_attention(decoder, kind, index) for index, kind in enumerate(declared)), source="config"
+        tuple(
+            attention
+            for index, kind in enumerate(declared)
+            for attention in (_layer_attention(decoder, kind, index),) * _calls(passes, index)
+        ),
+        source="config",
     )
 
 

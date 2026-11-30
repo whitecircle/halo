@@ -156,9 +156,8 @@ def ensure_cudnn_sdpa_off_on_affected_hopper() -> bool:
     """Turn off cuDNN SDPA alone (flash and mem-efficient stay on) on Hopper under a cuDNN before 9.26, whose SM90
     backward returns NaN in dQ for a call with an explicit mask at a key length 64 mod 128 once a query row's logsumexp
     is below -ln(FLT_MAX) (:data:`CUDNN_SDPA_HOPPER_ISSUE`). PyTorch's guard (pytorch/pytorch#196861) refuses cuDNN per
-    such call; this one flag takes it off every SDPA call, on the same device and cuDNN bound. Every model load calls
-    it, whatever the attention label: DSA layers, QSA tiles and flex-sliding's fallbacks reach SDPA under others.
-    Blackwell keeps cuDNN. Idempotent; returns whether this call turned it off, which global rank 0 logs."""
+    such call; this one flag takes it off every SDPA call, under any attention label, on the same device and cuDNN
+    bound. Blackwell keeps cuDNN. Idempotent; returns whether this call turned it off, which global rank 0 logs."""
     if not is_hopper_gpu():
         return False
     version = torch.backends.cudnn.version()
@@ -183,17 +182,13 @@ def patch_transformers_packed_sequence_probe() -> None:
         return
 
     @functools.wraps(fn)
-    def preprocess(
-        config, inputs_embeds, attention_mask, past_key_values, position_ids, layer_idx, encoder_hidden_states=None
-    ):
+    def preprocess(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states=None):
         interfaces = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS
         impl = config._attn_implementation
         # An implementation outside the global table exits before the probe, and indexing it would raise.
         if impl in interfaces._global_mapping and interfaces[impl] is masking_utils.flash_attention_mask:
             position_ids = None
-        return fn(
-            config, inputs_embeds, attention_mask, past_key_values, position_ids, layer_idx, encoder_hidden_states
-        )
+        return fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
 
     expected, found = inspect.signature(preprocess).parameters, inspect.signature(fn).parameters
     if list(found) != list(expected) or found["encoder_hidden_states"].default is not None:

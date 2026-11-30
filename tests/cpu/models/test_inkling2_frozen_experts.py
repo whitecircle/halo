@@ -22,7 +22,7 @@ from halo.model_loading.parallel import whole_model
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
-from halo.models.moe.family_specs import INKLING2, frozen_expert_sidecar_attrs
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, frozen_expert_sidecar_attrs
 from tests.common.inkling2 import NVFP4_OUTER_SCALE_DENOMINATOR, quantize_release_bank
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 
@@ -247,7 +247,12 @@ _EXPERTS_ALONE = "frozen_quantized_experts needs a LoRA target outside the route
         (True, False, None, "frozen_quantized_experts needs use_peft: true"),
         (True, True, ["o_proj"], None),
         (True, True, ["o_proj", "gate_up_proj", "down_proj"], None),
-        (True, True, r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|r_proj|o_proj)", None),
+        (
+            True,
+            True,
+            r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear",
+            None,
+        ),
         (True, True, ["gate_up_proj", "down_proj"], _EXPERTS_ALONE),
         (True, True, ["experts"], _EXPERTS_ALONE),
         (True, True, "down_proj", _EXPERTS_ALONE),
@@ -314,7 +319,7 @@ def test_frozen_quantized_experts_take_low_precision_on_the_dense_mlp_alone():
 
 
 def test_the_frozen_bank_families_are_the_ep_layers_that_declare_them():
-    assert frozen_bank_families() == (INKLING2,)
+    assert frozen_bank_families() == (INKLING2, INKLING2_LOOP)
     for cls in ep_layer_classes():
         assert not cls.SUPPORTS_FROZEN_BANKS or cls.FAMILY.frozen_expert_slots, cls.__name__
 
@@ -334,7 +339,7 @@ def _reject_unsupported_model(model_config) -> None:
 
 
 def test_another_family_is_refused_from_its_config_before_the_load():
-    with pytest.raises(ValueError, match=r"frozen_quantized_experts.*\['inkling2'\].*'qwen3_moe'"):
+    with pytest.raises(ValueError, match=r"frozen_quantized_experts.*\['inkling2', 'inkling2_loop'\].*'qwen3_moe'"):
         _reject_unsupported_model(Qwen3MoeConfig(num_experts=8))
 
 

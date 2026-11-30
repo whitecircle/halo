@@ -16,6 +16,7 @@ from halo.models.moe.family_specs import (
     GLM5_NEXT,
     INKLING,
     INKLING2,
+    INKLING2_LOOP,
     NEMOTRON_H,
     QWEN3_5,
     QWEN3_NEXT,
@@ -157,6 +158,11 @@ MTP_REFUSALS: dict[str, str] = {
         "not build",
     ),
     **dict.fromkeys(
+        INKLING2_LOOP.model_types,
+        "its release ships a three-layer draft head of its own configuration (mtp_config, in mtp.safetensors outside "
+        "the weight index) that transformers' class does not build",
+    ),
+    **dict.fromkeys(
         QWEN4_EXP.model_types,
         "its draft layer reads hyper-connection streams the trunk's layers carry between them, which an embedding and "
         "a hidden state do not supply",
@@ -182,6 +188,7 @@ MTP_REFUSALS: dict[str, str] = {
             "granite_docling",
             "hy_v3",
             "hy_v4",
+            "hy_v4_vl",
             "longcat_flash",
             "mellum",
             "mimo_v2_flash",
@@ -189,6 +196,8 @@ MTP_REFUSALS: dict[str, str] = {
             "minimax_m3_vl",
             "minimax_m3_vl_text",
             "olmo_hybrid",
+            "sarvam_mla",
+            "sarvam_moe",
         ),
         UNSURVEYED_TAIL,
     ),

@@ -8,7 +8,7 @@ FROM ${BASE_IMAGE}
 
 # Static identity labels. The release labels sit below the dependency layers to preserve the
 # dependency cache.
-LABEL maintainer="White Circle <hello@whitecircle.com>"
+LABEL maintainer="White Circle <halo@whitecircle.ai>"
 LABEL org.opencontainers.image.title="Halo"
 LABEL org.opencontainers.image.description="Halo is an open-source framework built by White Circle for training large language and multimodal models"
 LABEL org.opencontainers.image.vendor="White Circle"
@@ -287,10 +287,11 @@ RUN export TORCH_CUDA_ARCH_LIST=$(cat /etc/cuda_arch) \
     && pip install --no-build-isolation --no-deps "causal-conv1d==1.6.2.post1" "flash-linear-attention==0.6.0"
 
 # Remaining locked deps (flat export; compiled deps already satisfy their pins and are skipped).
-# The export carries the dev group — this image is also the test/docs/lint runtime — and all three optional
-# extras, so FlashAdamW, Gigatoken, the Modal client and their dependencies install at their locked versions.
+# The export carries the dev group — this image is also the test/docs/lint runtime — and all four optional
+# extras, so FlashAdamW, Gigatoken, the Modal client, the White Circle SDK and their dependencies install at
+# their locked versions.
 COPY pyproject.toml uv.lock* ./
-RUN uv export --locked --no-emit-project --no-hashes --extra gigatoken --extra flash-optimizers --extra modal \
+RUN uv export --locked --no-emit-project --no-hashes --extra gigatoken --extra flash-optimizers --extra modal --extra whitecircle \
       --format requirements-txt -o /tmp/requirements.txt \
     && uv pip install --system --no-deps -r /tmp/requirements.txt \
     && rm -rf ${UV_CACHE_DIR} /tmp/requirements.txt

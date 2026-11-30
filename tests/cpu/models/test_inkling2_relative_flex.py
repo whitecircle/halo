@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
@@ -22,10 +23,12 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
-from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
+from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
 from tests.common.flex_sliding import no_device_check
+from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 # Past the tiny config's 16-token window and relative extent.
@@ -47,9 +50,19 @@ def fresh_dynamo():
     torch._dynamo.reset()
 
 
-def _model(dtype: torch.dtype = torch.float32):
+# Inkling 2, and Inkling-2-Mini, whose looped layers call the kernel once per pass.
+FAMILIES = ("inkling2_text", "inkling2_loop_text")
+
+
+def _model(dtype: torch.dtype = torch.float32, family: str = "inkling2_text"):
     torch.manual_seed(0)
-    return tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]).to(dtype)
+    model = tiny_family_model(TINY_MOE_FAMILIES[family])
+    excite_messages(model)
+    return model.to(dtype)
+
+
+def _layer_calls(model) -> int:
+    return sum(layer_passes(model.config))
 
 
 def _ids(model, *shape, seed: int = 1) -> torch.Tensor:
@@ -175,6 +188,32 @@ def test_a_padded_batch_matches_eager():
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
 
+def test_an_uncached_forward_builds_no_dense_relative_distance():
+    """transformers 5.24 builds two int64 ``[q_len, kv_len]`` distance matrices per forward, of which the kernel reads
+    the shape alone: every layer gets a zero-stride view."""
+    bias_cls = inkling2_modeling.Inkling2RelativePositionBias
+    patched, seen = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        seen.append(relative_distance)
+        return patched(self, hidden_states, relative_distance, position_ids)
+
+    model = _model()
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 1, LENGTH))
+    assert len(seen) == model.config.num_hidden_layers
+    assert all(d.shape == (LENGTH, LENGTH) and d.untyped_storage().nbytes() == d.element_size() for d in seen)
+
+
+def test_the_eager_bias_rebuilds_the_distances_upstream_builds():
+    model = _model()
+    input_ids = _ids(model, 2, LENGTH)
+    patched = _logits(model, "eager", input_ids)
+    with mock.patch.object(inkling2_modeling, "get_relative_distance", UPSTREAM_GET_RELATIVE_DISTANCE):
+        upstream = _logits(model, "eager", input_ids)
+    torch.testing.assert_close(patched, upstream, rtol=0, atol=0)
+
+
 def test_an_image_row_runs_its_vision_tower_on_the_eager_attention():
     """The composite's vision config takes the kernel's name with the text config, and its attention passes no
     relative bias or sinks."""
@@ -193,11 +232,12 @@ def test_an_image_row_runs_its_vision_tower_on_the_eager_attention():
     assert _gap(flex, eager) < TOLERANCE
 
 
+@pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("attn_implementation", ["eager", INKLING2_RELATIVE_FLEX])
-def test_a_packed_row_scores_each_document_as_that_document_alone(attn_implementation):
+def test_a_packed_row_scores_each_document_as_that_document_alone(attn_implementation, family):
     """On eager the attention reads the documents off its own mask, so the row isolates through the convolution
     patches alone."""
-    model = _model()
+    model = _model(family=family)
     input_ids = _ids(model, 1, sum(DOCUMENTS), seed=2)
     with kernel_on_cpu():
         packed = _logits(model, attn_implementation, input_ids, position_ids=_packed_positions())
@@ -209,9 +249,10 @@ def test_a_packed_row_scores_each_document_as_that_document_alone(attn_implement
     assert _gap(crossed, alone) > 100 * TOLERANCE, "premise: the row read as one document differs"
 
 
-def test_packed_gradients_are_the_documents_alone_on_eager():
+@pytest.mark.parametrize("family", FAMILIES)
+def test_packed_gradients_are_the_documents_alone_on_eager(family):
     """The convolution patches carry the gradient of each document to its own tokens only."""
-    model = _model()
+    model = _model(family=family)
     model.config._attn_implementation = "eager"
     input_ids = _ids(model, 1, sum(DOCUMENTS), seed=2)
 
@@ -282,14 +323,15 @@ def test_generation_decodes_on_the_eager_attention():
 def _train_only_output_projections(model) -> None:
     """The first layer's attention inputs then require no gradient while grad mode is on."""
     for name, parameter in model.named_parameters():
-        parameter.requires_grad_(name.endswith("o_proj.weight"))
+        parameter.requires_grad_(name.endswith("o_proj.linear.weight"))
 
 
 @pytest.mark.usefixtures("fresh_dynamo")
+@pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize("frozen", [False, True], ids=["full", "output projections only"])
-def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen):
+def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
     """Training and scoring, on a packed ``[1, N]`` row and on a padded ``[B, L]`` batch."""
-    model = _model(torch.bfloat16).train()
+    model = _model(torch.bfloat16, family).train()
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     if frozen:
         _train_only_output_projections(model)
@@ -315,7 +357,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == row["input_ids"].shape[0] * model.config.num_hidden_layers
+                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():

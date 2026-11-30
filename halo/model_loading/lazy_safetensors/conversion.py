@@ -13,6 +13,9 @@ import torch
 from transformers.core_model_loading import (
     Chunk,
     Concatenate,
+    Inkling2LoopDequantizeExperts,
+    Inkling2LoopMergeMessageQueries,
+    Inkling2UnpadVocab,
     Interleave,
     PermuteForRope,
     WeightConverter,
@@ -45,6 +48,21 @@ class TakeChunk:
 
     def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
         return torch.chunk(tensor, self.count, dim=self.dim)[self.index].contiguous()
+
+
+@dataclass(frozen=True)
+class TakeRows:
+    """The first ``rows`` rows on dim 0, equal to transformers' ``Inkling2UnpadVocab``: the release stores its
+    unembedding padded past the real vocabulary, which the live head holds unpadded."""
+
+    rows: int
+
+    @property
+    def dim(self) -> int:
+        return 0
+
+    def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor[: self.rows].contiguous()
 
 
 @dataclass(frozen=True)
@@ -91,6 +109,73 @@ class Concat:
 
     def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
         return torch.cat([first, *siblings], dim=self.dim)
+
+
+@dataclass(frozen=True)
+class MergeMessageQueries:
+    """Fan-in of Inkling-2-Mini's message queries, mirroring transformers' ``Inkling2LoopMergeMessageQueries``: the
+    release's ``[2 * L, H]`` query-and-MLP queries (the first source) and key-and-value queries (``siblings``) into the
+    live ``[L, 4, H]``, each looped layer's query, key, value and MLP queries in that order."""
+
+    siblings: tuple[str, ...]
+
+    @property
+    def dim(self) -> int:
+        return 0
+
+    def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
+        (key_value,) = siblings
+        queries, key_value = first.unflatten(0, (-1, 2)), key_value.unflatten(0, (-1, 2))
+        return torch.cat([queries[:, :1], key_value, queries[:, 1:]], dim=1).contiguous()
+
+
+def merges_message_queries(entry) -> bool:
+    return isinstance(entry, WeightConverter) and any(
+        isinstance(op, Inkling2LoopMergeMessageQueries) and not op.inverse for op in entry.operations
+    )
+
+
+@dataclass(frozen=True)
+class DequantizeLoopExperts:
+    """Fan-in of an Inkling-2-Mini release expert tensor, mirroring transformers' ``Inkling2LoopDequantizeExperts``:
+    the packed ``w13``/``w2`` weight (the first source) with its block scales, and on an NVFP4 layer its per-expert
+    ``amax`` and the ``outer_scale_denominator`` (``siblings``), decoded at fp32. ``from_pretrained`` rounds the result
+    to the parameter's bf16; an fp32-master reread keeps it whole. Planned only by that reread, which reads each tensor
+    whole: the denominator has no expert dim to range over."""
+
+    siblings: tuple[str, ...]
+
+    @property
+    def dim(self) -> int:
+        return 0
+
+    def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
+        if len(siblings) not in (1, 3):
+            raise ValueError(
+                f"Inkling-2-Mini expert tensor with siblings {self.siblings}: expected its block scales, and on an "
+                "NVFP4 layer also its amax and outer_scale_denominator. Plan it through lazy_key_mapping, which "
+                "passes the siblings the checkpoint stores for the layer."
+            )
+        scale, *nvfp4 = siblings
+        num_experts, rows = first.shape[:2]
+        block_scale = scale.float()
+        if not nvfp4:
+            values = first.float().view(*block_scale.shape, 32) * torch.exp2(block_scale - 127)[..., None]
+            return values.reshape(num_experts, rows, -1)
+        amax, denominator = nvfp4
+        e2m1 = torch.tensor(Inkling2LoopDequantizeExperts.E2M1_VALUES, device=first.device)
+        byte = torch.arange(256, device=first.device)
+        byte_to_values = torch.stack((e2m1[byte & 0xF], e2m1[byte >> 4]), dim=-1)
+        values = byte_to_values[first.to(torch.uint8).long()].view(*block_scale.shape, 16) * block_scale[..., None]
+        values = values * (amax.float() / denominator.float())[:, None, None, None]
+        return values.reshape(num_experts, rows, -1)
+
+
+def dequantizes_loop_experts(entry) -> bool:
+    """Whether ``entry`` is transformers' Inkling-2-Mini expert dequantize, four release sources into one weight."""
+    return isinstance(entry, WeightConverter) and any(
+        isinstance(op, Inkling2LoopDequantizeExperts) for op in entry.operations
+    )
 
 
 # The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
@@ -144,7 +229,7 @@ def mxfp4_dequantize_conversions() -> list[WeightConverter]:
     ]
 
 
-_TensorOp = Deinterleave | TakeChunk | PermuteRope
+_TensorOp = Deinterleave | TakeChunk | PermuteRope | TakeRows
 # A converted disk key's targets: (canonical key, op pipeline) per target.
 ConvertTargets = tuple[tuple[str, tuple[FanIn | _TensorOp, ...]], ...]
 
@@ -156,6 +241,8 @@ def _op_kind(op) -> str:
         return "permute_rope"
     if isinstance(op, Concatenate):
         return "concat"
+    if isinstance(op, Inkling2UnpadVocab):
+        return "unpad_vocab" if not op.inverse else "unpad_vocab_inverse"
     return "chunk" if isinstance(op, Chunk) else type(op).__name__
 
 
@@ -173,8 +260,9 @@ def _permute_rope(op: PermuteForRope, config, entry: WeightConverter) -> Permute
 
 def translate_converter(entry: WeightConverter, config=None) -> tuple[tuple[tuple[_TensorOp, ...], ...], int | None]:
     """A ``WeightConverter`` → its op pipeline per target and a fan-in's concat dim (``None`` for one source).
-    Supported: ``[Interleave]``, ``[Chunk]``, ``[Interleave, Chunk]``, ``[Chunk, PermuteForRope]``, and
-    ``[Concatenate]`` over several sources; anything else is refused rather than materialized incorrectly."""
+    Supported: ``[Interleave]``, ``[Chunk]``, ``[Interleave, Chunk]``, ``[Chunk, PermuteForRope]``,
+    ``[Inkling2UnpadVocab]``, and ``[Concatenate]`` over several sources; anything else is refused rather than
+    materialized incorrectly."""
     ops = tuple(entry.operations)
     targets = tuple(entry.target_patterns)
     multi_source = len(entry.source_patterns) > 1
@@ -191,6 +279,10 @@ def translate_converter(entry: WeightConverter, config=None) -> tuple[tuple[tupl
         concat_dim = ops[0].dim
     elif kinds == ("interleave",) and len(targets) == 1:
         pipelines = ((Deinterleave(ops[0].dim),),)
+    elif kinds == ("unpad_vocab",) and len(targets) == 1:
+        if config is None:
+            raise ValueError(f"Inkling2UnpadVocab for {entry.source_patterns[0]!r} needs the model config's vocab.")
+        pipelines = ((TakeRows(config.get_text_config().unpadded_vocab_size),),)
     elif kinds == ("chunk",) and len(targets) > 1:
         pipelines = tuple((TakeChunk(ops[0].dim, i, len(targets)),) for i in range(len(targets)))
     elif kinds == ("interleave", "chunk") and len(targets) > 1:
@@ -209,8 +301,8 @@ def translate_converter(entry: WeightConverter, config=None) -> tuple[tuple[tupl
     else:
         raise ValueError(
             f"Unsupported conversion ops {list(kinds)} → {len(targets)} target(s) for "
-            f"{entry.source_patterns[0]!r}: the lazy loaders support Interleave/Chunk/PermuteForRope "
-            f"pipelines and a multi-source Concatenate only."
+            f"{entry.source_patterns[0]!r}: the lazy loaders support Interleave/Chunk/PermuteForRope/"
+            f"Inkling2UnpadVocab pipelines and a multi-source Concatenate only."
         )
     return pipelines, concat_dim
 
@@ -219,6 +311,10 @@ def _group_targets(group: ConversionGroup, config) -> dict[str, ConvertTargets]:
     """The disk keys of one live converter group → their targets with ops; a fan-in's on its first source."""
     if is_mxfp4_dequantize(group.converter):
         fan_in = Mxfp4Decode
+    elif merges_message_queries(group.converter):
+        fan_in = MergeMessageQueries
+    elif dequantizes_loop_experts(group.converter):
+        return _loop_expert_targets(group)
     else:
         pipelines, concat_dim = translate_converter(group.converter, config)
         if concat_dim is None:
@@ -242,6 +338,36 @@ def _group_targets(group: ConversionGroup, config) -> dict[str, ConvertTargets]:
         )
     first, *siblings = (by_source[pattern] for pattern in sources)
     return {first: ((group.targets[0], (fan_in(tuple(siblings)),)),)}
+
+
+def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
+    """An Inkling-2-Mini expert entry: :class:`DequantizeLoopExperts` over the sources the layer stores (weight and
+    scales, plus amax and denominator on an NVFP4 layer), then the entry's ``Interleave`` as its single-source form. A
+    checkpoint holding the weight alone stores it plain (a bf16 save of a trained run, ``convert_to_bf16.py``'s
+    output), which transformers' dequantize passes through, so only the ``Interleave`` applies."""
+    ops = [op for op in group.converter.operations if not isinstance(op, Inkling2LoopDequantizeExperts)]
+    if [_op_kind(op) for op in ops] not in (["interleave"], []):
+        raise ValueError(
+            f"Inkling-2-Mini expert entry {group.converter.source_patterns} carries {[_op_kind(op) for op in ops]} "
+            "after its dequantize; the lazy loaders follow it with one Interleave or nothing. The entry is "
+            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers (5.24.1), or "
+            "teach _loop_expert_targets the new op."
+        )
+    weight, scale, amax, denominator = group.converter.source_patterns
+    by_source = {pattern: key for key, pattern in group.parts}
+    deinterleave = tuple(Deinterleave(op.dim) for op in ops)
+    if set(by_source) == {weight}:
+        return {by_source[weight]: ((group.targets[0], deinterleave),)}
+    if weight not in by_source or scale not in by_source or (amax in by_source) != (denominator in by_source):
+        raise ValueError(
+            f"Inkling-2-Mini expert entry producing {group.targets[0]!r}: the checkpoint carries "
+            f"{sorted(by_source)}, which is neither a plain weight, an MXFP8 weight and scales nor an NVFP4 weight, "
+            "scales, amax and denominator. Load the release as published, re-downloading a shard that lacks a "
+            "sibling, or a save with plain expert weights such as scripts/after_training/convert_to_bf16.py writes."
+        )
+    siblings = tuple(by_source[pattern] for pattern in (scale, amax, denominator) if pattern in by_source)
+    pipeline = (DequantizeLoopExperts(siblings), *deinterleave)
+    return {by_source[weight]: ((group.targets[0], pipeline),)}
 
 
 def lazy_key_mapping(plan: CheckpointKeyPlan, config) -> tuple[dict[str, str], dict[str, ConvertTargets]]:

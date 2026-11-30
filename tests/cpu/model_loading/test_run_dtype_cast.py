@@ -57,7 +57,6 @@ EAGER_LOADERS = frozenset(
     {
         ("scripts/training/embedding.py", "_load_sentence_transformer"),
         ("halo/model_loading/parallel/frozen_models.py", "load_frozen_auxiliary_model"),
-        ("halo/model_loading/parallel/loader.py", "_build_random_init"),
         ("halo/model_loading/parallel/whole_model.py", "load_whole_model"),
         ("halo/model_loading/parallel/whole_model.py", "resolve_trainer_model"),
     }
@@ -106,7 +105,7 @@ NON_MODEL_BUILDERS = frozenset(
 # the single stage of a one-stage split.
 FP32_MASTER_LOADERS = ("path_string", "ep_lazy", "ep_lazy_config_shell", "pp_stage", "pp_stage_config_shell")
 # The pinned families whose text model a declared PP refusal claims, as their pipeline load refuses before the pins.
-_PP_REFUSED_FAMILIES = {"inkling2_text"}
+_PP_REFUSED_FAMILIES = {"inkling2_text", "inkling2_loop_text"}
 
 
 class _Mixed(nn.Module):
@@ -243,8 +242,14 @@ def pinned_checkpoints(roster_checkpoints) -> dict[str, str]:
 
 @pytest.mark.parametrize("family", PINNED_FP32_FAMILIES)
 def test_the_frozen_loader_scores_in_the_run_dtype(pinned_checkpoints, family):
+    """At SDPA, since the resolver picks a flash kernel for some families (GLM-4 MoE Lite, Nemotron-H) that CPU lacks."""
     model = load_frozen_auxiliary_model(
-        pinned_checkpoints[family], dtype=torch.bfloat16, device_map="cpu", trust_remote_code=False, download_tag=None
+        pinned_checkpoints[family],
+        dtype=torch.bfloat16,
+        device_map="cpu",
+        trust_remote_code=False,
+        download_tag=None,
+        attn_implementation="sdpa",
     )
 
     assert params_off_dtype(model, torch.bfloat16) == []

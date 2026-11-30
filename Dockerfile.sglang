@@ -10,7 +10,7 @@ ARG SGLANG_VERSION=0.5.22
 FROM lmsysorg/sglang:v${SGLANG_VERSION}
 
 # Static label metadata; the per-build version, date and revision labels are set last.
-LABEL maintainer="White Circle <hello@whitecircle.com>"
+LABEL maintainer="White Circle <halo@whitecircle.ai>"
 LABEL org.opencontainers.image.title="Halo SGLang Server"
 LABEL org.opencontainers.image.description="SGLang 0.5.22 with NCCL matched to the Halo training image (RL weight sync over /update_weights_from_distributed)"
 LABEL org.opencontainers.image.vendor="White Circle"
