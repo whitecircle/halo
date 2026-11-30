@@ -35,9 +35,11 @@ git clone https://github.com/<your-handle>/halo.git   # maintainers: whitecircle
 cd halo
 
 cp .env.example .env          # the GPU make targets pass it with --env-file and fail without it
-# Either pull the prebuilt image under the name the make targets use ...
-docker pull public.ecr.aws/whitecircle/halo:blackwell && docker tag public.ecr.aws/whitecircle/halo:blackwell halo:blackwell
-# ... or build it: B200 (SM100) / B300 (SM103); build-hopper for H100/H200 (SM90)
+# Build the image under the name the make targets use: B200 (SM100) / B300 (SM103); build-hopper for H100/H200 (SM90).
+# A checkout of main needs an image built from it. A published image runs the checkout of its own release tag, so
+# after git checkout v<version> you can pull it instead:
+#   docker pull public.ecr.aws/whitecircle/halo:blackwell-<version>
+#   docker tag public.ecr.aws/whitecircle/halo:blackwell-<version> halo:blackwell
 make build-blackwell
 make check-lock               # check uv.lock installs into the image
 make seed-hf-cache            # configs + tokenizers the CPU tests read into HF_CACHE (no weights)

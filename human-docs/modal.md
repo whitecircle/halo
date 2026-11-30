@@ -25,14 +25,14 @@ Public** container images (`public.ecr.aws/whitecircle/halo:*`) and persistent
 ## Matching Modal GPUs to Halo images
 
 Halo publishes architecture-specific images with no floating `:latest` tag.
-Pin a release tag such as `1.3.0rc2` so Modal caches the 45 GB image once and
+Pin a release tag such as `1.3.0` so Modal caches the 45 GB image once and
 subsequent runs start in seconds.
 
 | Modal `gpu=` | Architecture & VRAM | Halo image |
 | --- | --- | --- |
-| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2` |
-| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2` |
-| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2` |
+| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` |
+| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
+| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
 
 > **Important (Modal Image Builder):** Upgrade your workspace to Modal Image
 > Builder `2025.06` or newer (or run with `MODAL_IMAGE_BUILDER_VERSION=2025.06`)
@@ -58,12 +58,12 @@ import modal
 app = modal.App("halo-sft-b200")
 
 image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2")
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
     .entrypoint([])
     # Keep Halo's required versions on workspaces still using Modal's legacy Image Builder,
     # and install the lightweight zero-torch whitehalo SDK/CLI inside the container.
     .run_commands(
-        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0rc2'"
+        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'"
     )
     .env(
         {
@@ -198,7 +198,7 @@ the `report_to` override:
 ```python
 @app.function(
     image=image,
-    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2
+    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.0
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=12 * 3600,

@@ -22,6 +22,6 @@ labels: question
 ## Environment (if relevant)
 
 - GPU(s): <!-- e.g. 8x B300 / 8x H200 -->
-- Image tag: <!-- halo:blackwell / hopper, or public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2 -->
+- Image tag: <!-- halo:blackwell / hopper, or public.ecr.aws/whitecircle/halo:blackwell-1.3.0 -->
 - Halo version / commit: <!-- git rev-parse --short HEAD in a clone, the release tag, or the Version line of `pip show halo` in the image -->
 - Model + parallelism: <!-- HF id + FSDP / EP=? / CP=? / TP=? / ETP=? / PP=? -->

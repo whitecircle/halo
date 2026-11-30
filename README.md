@@ -79,23 +79,18 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-11-25 — Halo 1.3.0rc2.** Adds Inkling 2: Inkling-2-Small trains with LoRA on its attention, alone or
-  beside its routed experts, while the released NVFP4/MXFP8 expert weights stay frozen
-  ([Inkling 2](agent-docs/models/inkling2.md),
-  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0rc2)).
-  - **Adapter sync on vLLM:** in environmental GRPO the server keeps Inkling 2's released weights and loads each
-    adapter version from a shared directory, so no full weights are pushed.
-  - **Qwen3.8-Flash-Next:** block-sparse attention and gated-residual kernels are on by default (1.57× and 1.22×
-    faster LoRA steps at EP8 on 8× B300), and its weights sync to vLLM and SGLang for RL.
-  - **Also:** rollouts without reasoning, MaxRL advantages, chunked distillation losses, fused MXFP4 and NVFP4
-    fake-quantization kernels, native MXFP4 gpt-oss loading and pre-training on datatrove token folders. The
-    release's images shipped Transformers 5.23.
+- **2026-11-30 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
+  takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
+  ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
+  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
+  - **Inkling 2:** LoRA over the released NVFP4/MXFP8 experts, which stay frozen, with each adapter version served
+    to vLLM in environmental GRPO, and Inkling-2-Mini, the first looped model Halo trains, on one GPU.
+  - **RL:** rollouts without reasoning, MaxRL advantages, score centering, FP8-weight rollouts and White Circle
+    policies as a reward.
+  - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
+    DeepGEMM backend for low-precision MoE experts, pre-training on datatrove token folders and Transformers 5.24.1.
 - **2026-11-24 — Halo Competition.** Dec 1–10, with $200k in cash prizes and $1.5M in compute and API credits.
   Apply by Nov 30 ([Halo Competition](#halo-competition)).
-- **2026-11-07 — Halo 1.3.0rc1.** Faster RL at scale: a synchronous GRPO step on Qwen3.5-35B-A3B over two 8× B300
-  nodes takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
-  ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
-  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0rc1)).
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes
   benchmarked against it. It also adds pipeline parallelism, tree packing, MTP head training and three model
   families ([benchmarks](human-docs/performance.md),
@@ -133,9 +128,9 @@ docker pull public.ecr.aws/whitecircle/halo:blackwell
 docker pull public.ecr.aws/whitecircle/halo:hopper
 ```
 
-Versioned tags (`:blackwell-1.3.0rc2`, `:hopper-1.3.0rc2`) pin the release. There is no `latest` tag, since
+Versioned tags (`:blackwell-1.3.0`, `:hopper-1.3.0`) pin the release. There is no `latest` tag, since
 the images are architecture-specific. The RL inference images are published alongside them
-(`:vllm-0.32.0`, `:sglang-0.5.22`), pinned as `:vllm-0.32.0-1.3.0rc2` and `:sglang-0.5.22-1.3.0rc2`.
+(`:vllm-0.32.0`, `:sglang-0.5.22`), pinned as `:vllm-0.32.0-1.3.0` and `:sglang-0.5.22-1.3.0`.
 Inkling 2 is served from its own vLLM image. [Registry](agent-docs/infrastructure/docker.md#registry) lists its
 tag and pin, and [Inkling 2](agent-docs/models/inkling2.md#rollouts) has the commands that serve and train with it.
 

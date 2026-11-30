@@ -45,13 +45,13 @@ and no manual cluster setup.
 
 Halo publishes architecture-specific images (`:hopper-*` for SM90 and
 `:blackwell-*` for SM100/SM103) with no floating `:latest` tag. Pin a release
-tag such as `1.3.0rc2` for reproducible jobs.
+tag such as `1.3.0` for reproducible jobs.
 
 | HF Jobs `--flavor` | GPUs & VRAM | Local storage | Halo image | Notes |
 | --- | --- | --- | --- | --- |
-| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2` | Validated SM90 (FlashAttention-3 + DeepEP) |
-| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2` | Validated multi-GPU SM90 (`--nproc 2/4/8`) |
-| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2` | Workstation Blackwell SM120 — pass `--attn_implementation=sdpa` |
+| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` | Validated SM90 (FlashAttention-3 + DeepEP) |
+| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` | Validated multi-GPU SM90 (`--nproc 2/4/8`) |
+| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` | Workstation Blackwell SM120 — pass `--attn_implementation=sdpa` |
 
 Run `hf jobs hardware` to see current pricing and availability for your account.
 All `public.ecr.aws/whitecircle/halo:*` images are publicly pullable with no
@@ -73,7 +73,7 @@ if not hf_token:
     raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
-    image="public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2",
+    image="public.ecr.aws/whitecircle/halo:hopper-1.3.0",
     command=[
         "halo",
         "launch",
@@ -105,7 +105,7 @@ print(f"Submitted HF Job: {job.id} ({job.url})")
 
 If you want `whitehalo`'s strict `--request-json`, structured JSON output, or
 typed `InlineConfig` staging inside the container, invoke
-`uvx whitehalo==1.3.0rc2` (zero `torch` reinstall; installs from PyPI in ~0.1s,
+`uvx whitehalo==1.3.0` (zero `torch` reinstall; installs from PyPI in ~0.1s,
 auto-detects that it is already inside a Halo container, and runs directly
 without Docker):
 
@@ -118,10 +118,10 @@ if not hf_token:
     raise RuntimeError("Run `hf auth login` or export HF_TOKEN first.")
 
 job = run_job(
-    image="public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2",
+    image="public.ecr.aws/whitecircle/halo:hopper-1.3.0",
     command=[
         "uvx",
-        "whitehalo==1.3.0rc2",
+        "whitehalo==1.3.0",
         "launch",
         "sft",
         "examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml",
@@ -161,15 +161,15 @@ hf jobs run --dry-run \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- \
+  uvx whitehalo==1.3.0 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
 Remove `--dry-run` and pass `--detach` to submit (you can also replace
-`uvx whitehalo==1.3.0rc2 launch` with `halo launch` to use the baked-in CLI directly):
+`uvx whitehalo==1.3.0 launch` with `halo launch` to use the baked-in CLI directly):
 
 ```bash
 export HF_TOKEN=hf_...
@@ -184,8 +184,8 @@ hf jobs run --detach \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- \
+  uvx whitehalo==1.3.0 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --output_dir=/outputs/qwen3-4b-lora \
     --push_to_hub=true \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
@@ -247,8 +247,8 @@ hf jobs run --detach \
   -e HF_HOME=/outputs/hf \
   -v ./configs:/configs:ro \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo==1.3.0rc2 launch sft /configs/sft-custom.yaml
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- \
+  uvx whitehalo==1.3.0 launch sft /configs/sft-custom.yaml
 ```
 
 You can also mount a Hub dataset repository read-only without copying it into
@@ -268,8 +268,8 @@ hf jobs run --detach \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- \
+  uvx whitehalo==1.3.0 launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml --nproc 8 -- \
     --output_dir=/outputs/qwen3-4b-full
 ```
 
@@ -288,8 +288,8 @@ hf jobs run --detach \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e HF_HOME=/outputs/hf \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2 -- \
-  uvx whitehalo==1.3.0rc2 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
+  public.ecr.aws/whitecircle/halo:blackwell-1.3.0 -- \
+  uvx whitehalo==1.3.0 launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -- \
     --attn_implementation=sdpa \
     --output_dir=/outputs/qwen3-4b-rtx6000 \
     --report_to=none
@@ -315,7 +315,7 @@ hf jobs run --detach \
   --network-alias vllm \
   -e VLLM_SERVER_DEV_MODE=1 \
   --secrets HF_TOKEN \
-  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0rc2 -- \
+  public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 -- \
   vllm serve Qwen/Qwen3-4B-Instruct-2507 \
     --port 8000 \
     --dtype auto \
@@ -333,8 +333,8 @@ hf jobs run --detach \
   --secrets HF_TOKEN \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -v hf://buckets/<YOUR_USER>/halo-runs:/outputs \
-  public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 -- \
-  bash -lc 'uvx whitehalo==1.3.0rc2 launch grpo/online \
+  public.ecr.aws/whitecircle/halo:hopper-1.3.0 -- \
+  bash -lc 'uvx whitehalo==1.3.0 launch grpo/online \
     examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml --nproc 4 -- \
     --vllm_server_host="${HF_NETWORK_GROUP_PREFIX}vllm" \
     --vllm_server_port=8000 \

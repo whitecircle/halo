@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Every place that states the Halo release version states the one ``pyproject.toml`` declares: ``uv.lock``, the
 ``Makefile``, each Dockerfile's ``ARG VERSION``, the citation, the README's newest entry (dated as the citation
-is) and every documented image pin."""
+is) and every documented image pin but the few listed as naming an earlier release on purpose."""
 
 import re
 import tomllib
@@ -67,6 +67,15 @@ PIN_TREES = (
 # Where the release's pins are documented: the README, both doc trees, and the issue and PR templates.
 DOCUMENTED_PIN_AREAS = ("README.md", "agent-docs/", "human-docs/", ".github/")
 
+# Pins that name an earlier release on purpose: the image that still reads an artifact this release refuses (Inkling 2
+# adapters saved on 1.3.0rc2). Each must still be stated, so an entry cannot outlive its pin.
+EARLIER_RELEASE_PINS = frozenset(
+    {
+        ("agent-docs/models/inkling2.md", "1.3.0rc2"),
+        ("halo/models/moe/family_specs.py", "1.3.0rc2"),
+    }
+)
+
 
 class Statement(NamedTuple):
     path: str
@@ -106,7 +115,11 @@ def release_statements(texts: Mapping[str, str]) -> list[Statement]:
         statements += found
     statements.append(_statement("README.md", texts["README.md"], _newest_release_entry(texts["README.md"])))
     for path, text in texts.items():
-        statements += [_statement(path, text, match) for match in IMAGE_PIN.finditer(text)]
+        statements += [
+            _statement(path, text, match)
+            for match in IMAGE_PIN.finditer(text)
+            if (path, match["version"]) not in EARLIER_RELEASE_PINS
+        ]
     return statements
 
 
@@ -212,6 +225,18 @@ def test_the_pin_scan_reads_every_documented_area(texts):
     pinned = {path for path, text in texts.items() if IMAGE_PIN.search(text)}
     silent = [area for area in DOCUMENTED_PIN_AREAS if not any(path.startswith(area) for path in pinned)]
     assert not silent, f"the scan read no image pin under {silent}; the gate certifies nothing there"
+
+
+def test_an_earlier_release_pin_is_excused_only_where_it_is_listed(texts):
+    stated = {(path, match["version"]) for path, text in texts.items() for match in IMAGE_PIN.finditer(text)}
+    missing = EARLIER_RELEASE_PINS - stated
+    assert not missing, f"listed pins no file states; delete them: {sorted(missing)}"
+
+    declared = declared_version(texts)
+    for path, version in sorted(EARLIER_RELEASE_PINS):
+        assert version != declared, f"{path} excuses the declared release {declared} as an earlier one"
+        reported = disagreements({**texts, "human-docs/planted.md": f"halo:hopper-{version}\n"})
+        assert reported == [f"human-docs/planted.md:1 states {version}"], reported
 
 
 def test_a_release_candidate_is_read_with_its_suffix(texts):

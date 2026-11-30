@@ -2,7 +2,7 @@
 
 import msgspec
 
-HALO_VERSION = "1.3.0rc2"
+HALO_VERSION = "1.3.0"
 ECR_PUBLIC_REGISTRY = "public.ecr.aws"
 ECR_PUBLIC_REPOSITORY = "whitecircle/halo"
 LOCAL_IMAGE_REPOSITORY = "halo"
