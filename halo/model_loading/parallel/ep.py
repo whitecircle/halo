@@ -1,5 +1,6 @@
 """Expert-parallel loads: each rank streams only its expert slice from safetensors, or, where the lazy path
-cannot read the checkpoint, loads the whole model through ``from_pretrained`` and patches its MoE layers."""
+cannot read the checkpoint, loads the whole model through ``from_pretrained`` and patches its MoE layers. A random init
+draws only the rank's slice the same way, or the whole model where the lazy path is off."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
-from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
+from halo.model_loading.lazy_safetensors.meta_shell import build_config_meta_shell, instantiate_on_meta
 from halo.model_loading.parallel.expert_fuser import ExpertFuser
 from halo.model_loading.parallel.frozen_experts import apply_frozen_bank_slots
 from halo.model_loading.parallel.lazy_load import load_planned_weights
@@ -31,8 +32,20 @@ from halo.model_loading.parallel.lazy_plan import (
     lazy_load_prologue,
 )
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
-from halo.model_loading.parallel.whole_model import load_whole_model
+from halo.model_loading.parallel.sharded_init import (
+    draw_planned_weights,
+    random_init_blocker,
+    random_init_plan,
+    stranded_on_meta,
+)
+from halo.model_loading.parallel.whole_model import (
+    cast_loaded_parameters,
+    load_whole_model,
+    move_model_to_local_device,
+)
 from halo.models.moe.config_fields import require_expert_count
+from halo.runtime.consensus import reject_across_ranks
+from halo.runtime.filesystem import fs_aware_main_first
 from halo.runtime.load_coordination import timed_global_load
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
@@ -191,6 +204,52 @@ def _load_ep_model_huggingface(
     return model
 
 
+def load_ep_model_random_init(
+    source: ModelSource,
+    pc: ParallelismConfig,
+    ep_config: EPConfig,
+    model_class,
+    from_pretrained_kwargs: dict,
+) -> nn.Module:
+    """COLLECTIVE: a keyed random init in which each rank draws only what it keeps, its slice of every expert bank and
+    the rest of the model, on CPU, then EP-patches it and moves it to its device. The values are the whole-model
+    draw's, so the job starts where ``ep_lazy_loading: false`` or ep1 would."""
+    rank = get_global_rank()
+    kwargs = from_pretrained_kwargs
+    config = kwargs["config"]
+    dtype = resolve_load_dtype(kwargs.get("dtype"), config)
+    if ep_config.num_experts is None:
+        ep_config.finalize_expert_assignment(require_expert_count(config))
+    # A store rendezvous: remote code resolves once per filesystem.
+    with fs_aware_main_first("ep_random_init_meta"):
+        shell = build_config_meta_shell(
+            model_class or AutoModelForCausalLM,
+            config,
+            dtype,
+            trust_remote_code=kwargs.get("trust_remote_code", True),
+            revision=kwargs.get("revision"),
+            attn_implementation=kwargs.get("attn_implementation"),
+        )
+    base = random_init_plan(shell, ep_config, dtype)
+    counts = Counter(plan.action for plan in base.plans)
+    logger.info(
+        f"[Rank {rank}] Keyed random init of experts [{ep_config.expert_start_idx}, {ep_config.expert_end_idx}): "
+        f"{counts[WeightAction.EXPERT_SHARD]} expert-sharded, {counts[WeightAction.REPLICATE]} whole, "
+        f"{counts[WeightAction.IGNORE]} other ranks'"
+    )
+    weights_already_sharded = draw_planned_weights(
+        shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
+    )
+    # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.
+    cast_loaded_parameters(shell, dtype, keep_fp32=pc.fp32_non_ep_params, ep_wrapped=True)
+    model = apply_ep_layers(shell, ep_config, weights_already_sharded=weights_already_sharded)
+    reject_across_ranks(stranded_on_meta(model, f"EP random init (rank {rank})"), "EP random init")
+    model = move_model_to_local_device(model)
+    finalize_loaded_model(model, weights_dir=None)
+    logger.info(f"[Rank {rank}] EP random init complete")
+    return model
+
+
 def load_ep_model(
     source: ModelSource,
     pc: ParallelismConfig,
@@ -201,16 +260,25 @@ def load_ep_model(
 ) -> nn.Module:
     """COLLECTIVE: a MoE distributed by EP, streamed lazily where allowed and readable, else through
     ``from_pretrained``. ``preserve_checkpoint_precision`` marks a full-finetune resume and makes fp32-master coverage
-    strict."""
+    strict. A random init draws each rank's slice under the same rule, else the whole model."""
     # First: ep_config() builds the EP groups on every rank, which no per-rank filesystem probe may precede.
     ep_config = pc.ep_config()
     main = is_global_main_process()
     if source.random_init_seed is not None:
-        # The lazy path reads a checkpoint's index, and a random init has none: every rank draws the whole model on
-        # CPU, as ep_lazy_loading: false loads one, and apply_ep_layers keeps its experts.
+        blocker = None if pc.ep_lazy_loading else "ep_lazy_loading_off"
+        blocker = blocker or random_init_blocker(from_pretrained_kwargs["config"])
+        if blocker is None:
+            if main:
+                logger.info("[Rank 0] init_from_scratch: keyed random init of each rank's slice, then the EP patch")
+            return timed_global_load(
+                "EP",
+                "random_init_sharded",
+                lambda: load_ep_model_random_init(source, pc, ep_config, model_class, from_pretrained_kwargs),
+            )
+        # Every rank draws the whole model on CPU, and apply_ep_layers keeps its experts.
         if main:
-            logger.info("[Rank 0] init_from_scratch: keyed random init of the whole model, then the EP patch")
-        method = "random_init_whole_model"
+            logger.info(f"[Rank 0] init_from_scratch: keyed random init of the whole model (reason={blocker})")
+        method = f"random_init_whole_model_{blocker}"
     elif not pc.ep_lazy_loading:
         reject_ep_sharded_checkpoint(source)
         if main:

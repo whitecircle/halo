@@ -243,21 +243,8 @@ def reject_unsupported_load(
             "quantization)."
         )
     if init_from_scratch:
-        # The keyed draw runs on every route that holds the whole model on a rank. A PP stage, an ETP slice and HF's
-        # dense tp_plan load each read a part of a checkpoint, and have no random-init route.
-        dense_tp = pc.is_tp_mode and not uses_attention_only_tp(pc, model_config)
-        unsupported = [
-            axis for axis, on in (("PP", pc.is_pp_mode), ("ETP", pc.is_expert_tp_mode), ("dense TP", dense_tp)) if on
-        ]
-        if unsupported:
-            raise NotImplementedError(
-                f"init_from_scratch is not supported under {', '.join(unsupported)}: those loaders read only "
-                "their own part of a checkpoint and have no random-init route. Data parallelism, EP, CP and "
-                "attention-only TP on a MoE are supported. To train from scratch under these axes, draw the model "
-                "once outside the job (halo.model_loading.parallel.keyed_init.build_keyed_model under the run's "
-                "seed, then save_pretrained), point model_name_or_path at it and drop init_from_scratch — see "
-                "'Large models, PP, ETP or dense TP' in agent-docs/training-methods/pretraining.md."
-            )
+        # Every layout draws: a route holding the whole model draws it, a sharded one (lazy EP, ETP, a PP stage) only
+        # its part, and dense TP shards the whole draw (agent-docs/training-methods/pretraining.md).
         if quantization_config is not None:
             raise ValueError("init_from_scratch is incompatible with quantization (QLoRA loads pretrained weights).")
         if pc.frozen_quantized_experts:

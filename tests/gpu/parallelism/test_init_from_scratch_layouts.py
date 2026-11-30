@@ -6,8 +6,12 @@ bit for bit, the weights :func:`build_keyed_model` draws on CPU for the same con
 same CPU draw, so every layout starts from the same weights, whatever the GPU. Then the run trains for real: four
 steps with checkpoints at 2 and 4, a resume from 2 that ends where the unbroken run ends, and a stock
 ``from_pretrained`` reload of the final checkpoint whose head and backbone moved off the init. Every run loads as the
-SFT script loads it, so the resume reads its checkpoint where the script does (EP, CP and TP) and never draws again.
-ep1 runs with its experts FSDP2-sharded and as plain tensors, and the draw has to land in both.
+SFT script loads it, so the resume reads its checkpoint where the script does (EP, CP, TP and PP) and never draws
+again. ep1 runs with its experts FSDP2-sharded and as plain tensors, and the draw has to land in both.
+
+The routes that hold the whole model draw it whole. The sharded ones draw only their part: a lazy EP rank (ep2, ep2cp2,
+ep2tp2, etp2, ep2etp2) its slice of each expert bank, a PP stage (pp2, pp2ep2) its layers. ep2_whole is ep2 drawn whole,
+and tp2_dense shards a dense model's whole draw through HF's tp_plan.
 """
 
 import argparse
@@ -17,7 +21,14 @@ import sys
 
 import torch
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM, default_data_collator
+from transformers import (
+    AutoModelForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+    Qwen3MoeConfig,
+    Qwen3MoeForCausalLM,
+    default_data_collator,
+)
 from trl import SFTConfig
 
 from halo.callbacks.balancing import configure_moe_balancing
@@ -35,23 +46,32 @@ from tests.common.checkpoint_io import save_schedule
 from tests.common.distributed import pin_deterministic_ep_dispatch, shared_output_dir
 from tests.common.harness import gpu_test_main
 from tests.common.memory import finish_phase
-from tests.common.models import TINY_QWEN3_MOE_CONFIG
+from tests.common.models import TINY_QWEN3_CONFIG, TINY_QWEN3_MOE_CONFIG
 from tests.common.pp_trainers import build_sft_rows, tiny_vocab_tokenizer
 from tests.common.rank_log import log
 from tests.common.resume_export import export_checks, final_weight_checks
 
-# name: layout. Every route that holds the whole model on a rank, a cp row on flash attention.
+# name: layout. A cp row runs on flash attention.
 MODES = {
     "fsdp": {"use_grouped_gemm": False},
     "ep1": {"ep_size": 1},
     "ep1_unsharded": {"ep_size": 1, "fsdp_shard_ep1_experts": False},
     "ep2": {"ep_size": 2},
+    "ep2_whole": {"ep_size": 2, "ep_lazy_loading": False},
     "tp2": {"tp_size": 2, "use_grouped_gemm": False},
     "cp2": {"cp_size": 2, "use_grouped_gemm": False},
     "ep2cp2": {"ep_size": 2, "cp_size": 2},
     "ep2tp2": {"ep_size": 2, "tp_size": 2},
+    "etp2": {"expert_tp_size": 2},
+    # A stage spans whole NVLink domains and two data-parallel ranks, so the PP rows run on four GPUs, one domain each.
+    "pp2": {"pp_size": 2, "gpus_per_node": 2, "nvlink_domain_size": 2},
+    "pp2ep2": {"pp_size": 2, "ep_size": 2, "gpus_per_node": 2, "nvlink_domain_size": 2},
+    "ep2etp2": {"ep_size": 2, "expert_tp_size": 2},
+    "tp2_dense": {"tp_size": 2},
 }
-WORLD_SIZE = 2
+# Rows on four GPUs; the rest run on two.
+FOUR_GPU_MODES = {"pp2", "pp2ep2", "ep2etp2"}
+DENSE_MODES = {"tp2_dense"}
 INIT_SEED = 1234
 SEQ_LEN = 64
 BATCH = 2
@@ -61,9 +81,15 @@ SAVE_EVERY = 2
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", choices=sorted(MODES), default="ep2")
 ARGS = parser.parse_args()
+WORLD_SIZE = 4 if ARGS.mode in FOUR_GPU_MODES else 2
+DENSE = ARGS.mode in DENSE_MODES
+MODEL_CLASS = Qwen3ForCausalLM if DENSE else Qwen3MoeForCausalLM
+VOCAB_SIZE = (TINY_QWEN3_CONFIG if DENSE else TINY_QWEN3_MOE_CONFIG)["vocab_size"]
 
 
-def _tiny_config() -> Qwen3MoeConfig:
+def _tiny_config() -> Qwen3Config | Qwen3MoeConfig:
+    if DENSE:
+        return Qwen3Config(**TINY_QWEN3_CONFIG, pad_token_id=0, eos_token_id=1, dtype=torch.bfloat16)
     return Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG, pad_token_id=0, eos_token_id=1, dtype=torch.bfloat16)
 
 
@@ -78,6 +104,8 @@ def _sft_args(output_dir: str, *, learning_rate: float, steps: int, resume_from:
         **save_schedule(SAVE_EVERY),
         report_to=[],
         seed=INIT_SEED,
+        # Two microbatches under PP, which the schedule needs; the same rows in two accumulation steps elsewhere.
+        gradient_accumulation_steps=2,
         bf16=True,
         max_length=SEQ_LEN,
         dataloader_num_workers=0,
@@ -87,7 +115,7 @@ def _sft_args(output_dir: str, *, learning_rate: float, steps: int, resume_from:
 def _train(ctx, config, source: str, output_dir: str, tokenizer, rows, *, learning_rate, steps, resume_from=None):
     """COLLECTIVE. A from-scratch run, fresh or resumed from ``resume_from``, loaded as the SFT script loads it: the
     resume resolves its weights' source as the script does, then the trainer restores its state."""
-    script_args = CommonScriptArguments(moe_balancing="aux_loss")
+    script_args = CommonScriptArguments(moe_balancing="none" if DENSE else "aux_loss")
     args = _sft_args(output_dir, learning_rate=learning_rate, steps=steps, resume_from=resume_from)
     model_config = ModelArguments(model_name_or_path=source)
     checkpoint, weights_source = prepare_distributed_resume(args, model_config, config, overwrite_output_dir=True)
@@ -134,9 +162,7 @@ def _restore_tiny_token_ids(ctx, checkpoint: str) -> None:
 def _init_checks(checkpoint: str) -> dict[str, bool]:
     """Rank 0: the checkpoint against the keyed CPU draw, tensor by tensor, in the checkpoint's own layout."""
     saved = load_full_state_dict(checkpoint) or {}
-    drawn = build_keyed_model(
-        Qwen3MoeForCausalLM, _tiny_config(), torch.bfloat16, seed=INIT_SEED, trust_remote_code=False
-    )
+    drawn = build_keyed_model(MODEL_CLASS, _tiny_config(), torch.bfloat16, seed=INIT_SEED, trust_remote_code=False)
     # In the layout the save writes (per-expert keys), so the expert banks are compared too.
     reference = normalize_gathered_state_dict(drawn, drawn.state_dict(), keep_live_dtype=True)
     missing = sorted(set(reference) - set(saved))
@@ -159,7 +185,7 @@ def run(ctx):
         pin_deterministic_ep_dispatch()
     root = shared_output_dir(ctx)
     tokenizer = tiny_vocab_tokenizer()
-    rows = build_sft_rows(TINY_QWEN3_MOE_CONFIG["vocab_size"], n_rows=64, seq_len=SEQ_LEN)
+    rows = build_sft_rows(VOCAB_SIZE, n_rows=64, seq_len=SEQ_LEN)
     source = f"{root}/source"
     if ctx.rank == 0:
         _tiny_config().save_pretrained(source)

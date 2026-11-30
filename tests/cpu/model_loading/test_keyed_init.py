@@ -1,6 +1,6 @@
 """The keyed random init a from-scratch run draws, on tiny models of every family on CPU: what it draws against
-``from_config``, its independence from the global random state and the layout, its key scheme, and its round trip
-through the EP patch and the gathered save."""
+``from_config``, its independence from the global random state and the layout, its key scheme, the slice of a bank a
+sharded loader draws, and its round trip through the EP patch and the gathered save."""
 
 from __future__ import annotations
 
@@ -17,7 +17,13 @@ from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.model_loading.parallel.keyed_init import build_keyed_model, fused_expert_banks, init_key
+from halo.model_loading.parallel.keyed_init import (
+    build_keyed_model,
+    draw_module,
+    fused_expert_banks,
+    init_key,
+    init_order,
+)
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.whole_model import load_whole_model
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
@@ -206,6 +212,61 @@ def test_a_token_indexed_routing_table_holds_distinct_experts_per_token():
         assert not torch.equal(first, second), "two hash layers drew the same table"
     other = dict(_keyed("deepseek_v4", seed=SEED + 1).named_buffers())
     assert not any(torch.equal(table, other[name]) for name, table in tables.items()), "the table ignores the seed"
+
+
+@pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
+def test_a_bank_holding_a_slice_draws_its_experts_as_the_whole_draw(name):
+    """The draw a rank holding the upper half of every bank makes (ep2's rank 1): its bank tensors hold only those
+    experts' rows, each drawn keyed by its global index, the generator stepping past the experts it does not hold."""
+    model = _keyed(name)
+    banks = _banks_or_skip(model)
+    order = {module_name: (module, init_fn) for module_name, module, init_fn in init_order(model)}
+    for bank, num_experts in banks.items():
+        module, init_fn = order[bank]
+        whole = {n: p.detach().clone() for n, p in module.named_parameters(recurse=False)}
+        upper = range(num_experts // 2, num_experts)
+        banked = [n for n, p in whole.items() if p.dim() > 0 and p.shape[0] == num_experts]
+        for param_name in banked:
+            slice_ = torch.full_like(whole[param_name][upper.start :], float("nan"))
+            setattr(module, param_name, nn.Parameter(slice_, requires_grad=False))
+        with torch.no_grad():
+            draw_module(
+                module,
+                init_fn,
+                seed=SEED,
+                name=bank,
+                num_experts=num_experts,
+                sliced=dict.fromkeys(banked, upper),
+            )
+        for param_name in banked:
+            held = getattr(module, param_name)
+            assert held.shape[0] == len(upper), f"{bank}.{param_name}: the draw resized the slice"
+            assert torch.equal(held, whole[param_name][upper.start :]), f"{bank}.{param_name}"
+
+
+class _BankWithAScale(nn.Module):
+    """A fused bank that also owns a tensor without an expert axis, which no tiny family's bank does."""
+
+    def __init__(self, rows: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(rows, 3, 2))
+        self.scale = nn.Parameter(torch.empty(5))
+
+
+def _init_bank_then_scale(module: nn.Module) -> None:
+    nn.init.normal_(module.weight)
+    nn.init.normal_(module.scale)
+
+
+def test_a_tensor_without_an_expert_axis_draws_alike_beside_a_slice():
+    """Drawn once, keyed on the module, after the init has drawn the experts' rows: beside a slice of the bank it must
+    step the generator past every expert's rows, or it starts where a smaller draw left off."""
+    whole, half = _BankWithAScale(4), _BankWithAScale(2)
+    with torch.no_grad():
+        draw_module(whole, _init_bank_then_scale, seed=SEED, name="bank", num_experts=4)
+        draw_module(half, _init_bank_then_scale, seed=SEED, name="bank", num_experts=4, sliced={"weight": range(2, 4)})
+    assert torch.equal(half.weight, whole.weight[2:])
+    assert torch.equal(half.scale, whole.scale)
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
