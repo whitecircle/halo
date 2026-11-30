@@ -86,7 +86,7 @@ rewards:
 rollout_actor_budget: 96   # per node, 16 actors per rank: each actor is a process with its own sandbox gate, so the launch sets
                            # HALO_SANDBOX_MAX_CONCURRENCY=1 and the host runs at most 96 jails (jail setup serializes on the
                            # kernel's mount-namespace lock: a test waits about jails in flight / 350 s)
-max_concurrent_rollouts: 96  # two rounds of the per-rank batch (48) under prefetch_depth 2, and >= eval_rollout_batch_size (34)
+max_concurrent_rollouts: 96  # per round, each round in flight holding its own: above a train round's 48 rows and eval_rollout_batch_size (34), so each runs in one wave
 
 # --- vLLM Servers ---
 # One engine per serving GPU: a second engine on the same GPU only time-slices it.
