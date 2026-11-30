@@ -24,15 +24,13 @@ Column types and per-script defaults: [Dataset Formats](../data/dataset-formats.
 
 ## Vision-language support
 
-SFT, DPO, KTO, SMPO, both off-policy distillation scripts and reward modeling (on families with a sequence-classification head) take images, PaliGemma only through SFT and distillation; classification, embedding and the GRPO family are text-only. One script serves both modalities — the model class follows the checkpoint and the data path follows the run, so a text-only dataset on a multimodal checkpoint trains through the text pipeline.
+SFT, DPO, KTO, SMPO, both off-policy distillation scripts and reward modeling (on families with a sequence-classification head) take images, PaliGemma only through SFT and distillation; classification, embedding and the GRPO family are text-only. One script serves both modalities, and a text-only dataset on a multimodal checkpoint trains through the text pipeline.
 
 Per-method rules: [Modality support](../reference/trainer-architecture.md#modality-support). `text_only_model: true` loads a multimodal checkpoint through its text-only sibling ([field reference](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags)).
 
 ## Parallelism support
 
-No trainer refuses EP, TP or ETP ([Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility)). Context parallelism is declare-to-enable per trainer (`SUPPORTS_CP`): SFT, SMPO and offline GRPO full fine-tuning support it; online and environment GRPO do not.
-
-Pipeline parallelism is declare-to-enable the same way (`PP_REFUSAL = None`): SFT, SMPO, DPO and KTO (precompute-only), offline GRPO, reward and classification support it ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md)).
+No trainer refuses EP, TP or ETP. CP and PP are declare-to-enable per trainer (`SUPPORTS_CP`, `PP_REFUSAL`); [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility) tables which trainers admit each and their limits.
 
 ## Experiment tracking
 

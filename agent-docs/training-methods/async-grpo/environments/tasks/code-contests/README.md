@@ -2,7 +2,7 @@
 
 `CodeContestsEnvironment` (`halo/environments/tasks/coding/code_contests.py`) trains competitive
 programming. The model tries a solution in a scratchpad tool and submits it with `submit_solution`, which runs it
-against the hidden tests in a [sandbox](../../sandbox.md). The reward's `environment` term pays 1 when the
+against the hidden tests in a [sandbox](../../sandbox.md). The reward's `environment` term scores 1 when the
 submission passes every hidden test, else 0.
 
 Two registry names share the class: `code_contests` (`output_comparison: exact`) and `codeforces` (token
@@ -60,7 +60,7 @@ grader run on. A backend that does not confine the program, `local` included, wa
 and `reasoning_price` are the [reasoning length terms](../../../reasoning.md#reasoning-length-reward), and the chat
 template states the level alone ([Effort templates](../../../reasoning.md#effort-templates)).
 
-Two profile keys make a higher level buy iteration, not only reasoning: `max_submissions` (int ≥ 1, graded
+Two profile keys give a higher level more iteration as well as more reasoning: `max_submissions` (int ≥ 1, graded
 `submit_solution` calls) and `max_test_calls` (int ≥ 0, scratchpad runs).
 
 - Both are bound at reset and enforced per call; where the level is undetermined at reset, the constructor's
@@ -94,8 +94,9 @@ a [notes SFT checkpoint](#notes-sft-checkpoint). It has no length terms: the pro
 `max_test_calls`, and there is no floor, price cap or answer room. `rollout_max_tokens` is 16384 and
 `rollout_max_episode_tokens` 98304, all of it visible output; the [audit judge](reward.md#audit-judge) reads
 `notes-no-thinking.txt` as its context. Shaping and check prices are the thinking curriculum's, except
-`resubmission_penalty` 0.1 and the judge's −0.9 over 9 units, `unexplained_program` adding 2: a failure there has no free stop, so spending every submission left must cost less than
-running out ([Economy invariants](reward.md#economy-invariants)).
+`resubmission_penalty` 0.1 and the judge's −0.9 over 9 units, `unexplained_program` adding 2. A failure there has no
+free stop, so using every submission left must cost less than running out
+([Economy invariants](reward.md#economy-invariants)).
 
 `qwen3.6-35b-a3b-code-contests-notes-full-ep1-codeforces.yaml` runs the stage-1 pool with the notes harness and the
 reasoning step on, from the base. It keeps the thinking curriculum's caps and length terms, with the notes recipes'
@@ -105,21 +106,24 @@ earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what lat
 the empty think block (`preserve_thinking: false`, [RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)),
 and the judge reads `notes-thinking.txt` as its context.
 
-Every notes recipe grades with `stop_on_first_failure: true`. Each test runs in a fresh sandbox jail, so grading a wrong
-program to the end would spend the [grading budget](grading.md#grading-budget) on tests already decided; the budget is
-`max_grading_seconds: 300`, which a slow but correct Python program on a large pool needs. Stages 2 and 3 give medium and
-high effort 10 and 12 runs (stage 1 gives both 8).
+Every notes recipe grades with `stop_on_first_failure: true`, since grading a wrong program to the end would use the
+[grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`, which a
+slow but correct Python program on a large pool needs. Stages 2 and 3 of the no-thinking curriculum give medium and high
+effort 10 and 12 test runs (stage 1 gives both 8) and raise `max_turns` to 22.
+
 Every stage of the no-thinking curriculum samples at `rollout_temperature: 0.7`: a notes-SFT policy sampled at 1.0
-derails programs mid-line, and so does a policy trained at 0.7. Every stage, and the thinking notes recipe, runs 288 episodes a step with
-`prefetch_depth: 2` on 96 Ray actors. Each actor is a process with its own sandbox gate, so the launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host
-runs at most 96 jails ([Concurrency and sizing](../../sandbox.md#concurrency-and-sizing)).
+derails programs mid-line, and so does a policy trained at 0.7. Every stage, and the thinking notes recipe, runs 288
+episodes a step with `prefetch_depth: 2` on 96 Ray actors. Each actor is a process with its own sandbox gate, so the
+launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host runs at most 96 jails
+([Concurrency and sizing](../../sandbox.md#concurrency-and-sizing)).
 
 ### Notes SFT checkpoint
 
-The model fine-tuned on teacher episodes of the notes harness, rendered with the recipe's chat template, one row per
-assistant turn. The episodes must come from the current harness, status-line messages and notes read from the model's
-own calls included: a model trained under an earlier reply rule writes its working in the visible message, which
-`reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. Its last checkpoint, a `text_only_model` export, goes through
+The no-thinking curriculum starts from a model fine-tuned on teacher episodes of the notes harness, rendered with the
+recipe's chat template, one row per assistant turn. The episodes must come from the current harness, status-line
+messages and notes read from the model's own calls included. A model trained under another reply rule writes its working
+in the visible message, which `reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. The SFT
+run's last checkpoint, a `text_only_model` export, goes through
 `scripts/after_training/reattach_vision_tower.py` ([Post-training scripts](../../../../../reference/scripts-reference.md#post-training-scripts)),
 which restores the composite layout and MTP head the servers load, since the weight sync forwards parameter names
 verbatim. Stage 1's `model_name_or_path` is a placeholder for it.

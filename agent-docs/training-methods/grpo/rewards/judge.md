@@ -28,7 +28,16 @@ Shared term fields, `on_error` and the launch probe: [Reward Terms](README.md).
 
 ## What a judge reads
 
-The grading prompt wraps each part in its own tag, in this order: `<setting>` (the term's `context`), `<policy_instructions>` (system turns), `<task>` (user turns), `<policy_tools>` (each tool as the policy read it), `<reference_answer>`, the view (`<final_answer>`, `<transcript>` or `<transcript_digest>`), then the rubric and reply shape.
+The grading prompt wraps each part in its own tag, in this order:
+
+1. `<setting>`: the term's `context`.
+2. `<policy_instructions>`: the system turns.
+3. `<task>`: the user turns.
+4. `<policy_tools>`: each tool as the policy read it.
+5. `<reference_answer>`.
+6. The view: `<final_answer>`, `<transcript>` or `<transcript_digest>`.
+
+The rubric and the reply shape follow, untagged.
 
 - The parts are tagged, not headed, so a task's markdown heading or a program's comment never reads as a section of the prompt.
 - Every part but `<setting>`, the term's own text, is escaped: the `<` of any of these tags or of `<reasoning>` that the quoted text spells, in any case, is written `&lt;`. Policy text, a tool result or a task can neither close its part nor forge a reasoning block.
@@ -44,14 +53,18 @@ The grading prompt wraps each part in its own tag, in this order: `<setting>` (t
 
 A turn header (`full` and `digest`) notes a reasoning cap hit, an engine cut, an empty turn, or calls all unknown or refused.
 
-A turn cut mid-call shows the call as `→ name (call id; cut by the engine before the turn closed; never run)`, its arguments the policy's own text where the rollout decodes it (vLLM with thinking off, or under a reasoning cap whose close marker is one token, in training and in the eval alike; [Cut tool calls](../../async-grpo/monitoring.md#cut-tool-calls)) and the parser's salvage elsewhere. A veto may quote it. A call the environment refused unrun (past its budget, malformed, a mislabelled program, an unknown tool) shows as `→ name (call id; refused unrun; never run)`; a disabled tool's call is not marked refused. Its arguments stay quotable, as a cut call's are, and a check's own wording says whether a refused call counts. An environment's own note on a call (`Message.call_notes`, by call id) follows these marks: code contests marks where the [scratchpad budget ran out](../../async-grpo/environments/tasks/code-contests/reward.md#audit-judge).
+A turn cut mid-call shows the call as `→ name (call id; cut by the engine before the turn closed; never run)`, its arguments the policy's own text where the rollout decodes it (vLLM with thinking off, or under a reasoning cap whose close marker is one token, in training and in the eval alike; [Cut tool calls](../../async-grpo/monitoring.md#cut-tool-calls)) and the parser's salvage elsewhere. A veto may quote it.
+
+A call the environment refused unrun (past its budget, malformed, a mislabelled program, an unknown tool) shows as `→ name (call id; refused unrun; never run)`; a disabled tool's call is not marked refused. Its arguments stay quotable, as a cut call's are, and a check's own wording says whether a refused call counts.
+
+An environment's own note on a call (`Message.call_notes`, by call id) follows these marks. Code contests notes where the [scratchpad budget ran out](../../async-grpo/environments/tasks/code-contests/reward.md#audit-judge).
 
 ### The length cut
 
 A view over `max_view_chars` is cut in two stages:
 
 1. In the `full` view, reasoning goes first: each turn's is cut to head and tail within an even share of the room the rest leaves, so no call, result or text is cut for a thought.
-2. The view keeps two thirds of the budget from its head and one third from its tail, with a marker between, so the final answer survives.
+2. The view keeps two thirds of the budget from its head and one third from its tail, with a marker between, so the final answer is kept.
 
 The reference is cut the same way. Renderers: `halo/rewards/samples.py`.
 
@@ -80,7 +93,7 @@ rewards:
 
 ### Environment checks
 
-`checks: environment` takes the rubric the environment declares (`JUDGE_CHECKS`): code contests declares its audit, its scratchpad's name filled in, so a recipe carries only the judge's model, view, price and `context`. An environment that declares none refuses the term at construction, and the RLVR arm refuses it as any veto judge.
+`checks: environment` takes the rubric the environment declares (`JUDGE_CHECKS`): code contests declares its audit, its scratchpad's name filled in, so a recipe carries only the judge's model, view, `weight` and `context`. An environment that declares none refuses the term at construction, and the RLVR arm refuses it as any veto judge.
 
 ### Evidence
 

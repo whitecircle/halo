@@ -28,7 +28,7 @@ rendered prompt exceeds it, and `max_train_row_tokens` bounds a training row's m
 
 - A turn's `max_tokens` is the smaller of its own cap and what the episode has left. Its reasoning cap shrinks by as
   much, so the turn keeps its [answer room](reasoning.md#answer-room).
-- An episode left with less than that room ends truncated, priced like a `max_turns` overflow. Watch
+- An episode left with less than that room ends truncated, settled like a `max_turns` overflow. Watch
   `episode/output_budget_exhausted`.
 - It travels as `max_tokens`, so it holds on both engines.
 
@@ -42,7 +42,7 @@ that preamble fails the run at startup.
 
 An episode that grows past the served window closes on what it earned, as in an [eval](evaluation.md), so the longest
 failures keep their row and reward; `episode/context_overflow` counts them. Such an episode is never sent to an
-external reward term: each prices 0 for it, and that alone never takes it out of the group
+external reward term: each scores 0 for it, and that alone never takes it out of the group
 ([Settlement](../grpo/rewards/README.md#settlement)). SGLang refuses any request whose prompt plus `max_tokens` passes
 the window where vLLM clamps `max_tokens`, so there such an episode ends up to `rollout_max_tokens` earlier. Under
 `train_on_sampled_tokens: false` its whole render can pass the window, ending on a tool result no engine served, and
@@ -89,7 +89,7 @@ A turn is unproductive when it is:
 What follows:
 
 - A cut or empty turn is nudged and retried within `max_turns` and `max_length_cutoff_recoveries` (`null` = no cap
-  beyond `max_turns`), a cap the two kinds share. A rejected turn is answered with the refusals and spends a turn, not
+  beyond `max_turns`), a cap the two kinds share. A rejected turn is answered with the refusals and uses up a turn, not
   the cap.
 - A nudge names the reasoning (a call written inside it is not run) only when the turn it answers carried some; a
   turn with none gets the same fact without it.
@@ -99,11 +99,11 @@ What follows:
 - The native protocol charges `length_cutoff_penalty` (default `0`) per recovered cut or empty turn
   ([Native tool-use](environments/protocols/native-tool-use.md#reward)).
 - A turn past the cap, on the episode's last turn, or on the last turn the output budget affords ends the episode
-  truncated, priced like a `max_turns` overflow.
+  truncated, settled like a `max_turns` overflow.
 - Their rows train only under a negative advantage ([Untrainable turns](objective.md#untrainable-turns)).
 
 The next turn runs under the same caps as any other. Under [carried reasoning](#carried-reasoning) a retry thinks on
-from where the cut stopped, so a per-turn cap binds only once cuts are priced.
+from where the cut stopped, so a per-turn cap binds only once `length_cutoff_penalty` charges cuts.
 
 ### Engine aborts
 
@@ -119,7 +119,7 @@ that thought. Earlier turns stay visible text, so a request grows by at most one
 - A step whose turns carry no reasoning while carried reasoning or a reasoning term is on warns once: the server most
   likely runs without a reasoning parser.
 - The template decides where a carried thought renders. The stock Qwen3.6 template renders it only on turns after
-  the last user message, so a recovery nudge hides it, unless `rollout_chat_template_kwargs: {preserve_thinking: true}`
+  the last user message, so a recovery nudge leaves it unrendered, unless `rollout_chat_template_kwargs: {preserve_thinking: true}`
   is set; the stock Qwen3.5 template has no such variable. The shipped Qwen3.6 effort template always renders it,
   and, with thinking on, renders no block for a turn without reasoning under `preserve_thinking: false`
   ([RL chat template](../../models/qwen3_5.md#rl-chat-template)).
@@ -136,7 +136,9 @@ Two safe setups:
 
 Rows train on the engine's prompt ids, so a mismatch shows in no loss. The startup probe asks each server for its render
 of a no-tool prompt under two of the run's contracts: a server whose prompt does not move with the level, where the
-trainer's does, is refused, as the reasoning terms would charge for a contract the model never read. Any other
+trainer's does, is refused, as the reasoning terms would charge for a contract the model never read.
+
+Any other
 difference in the first contract warns with the first differing token, since an engine also derives a thinking toggle
 the trainer's render lacks. With [thinking off](reasoning.md#thinking-off) the request carries that toggle, so a
 difference at any probed level refuses, as do a probe the server does not answer and a reply without prompt ids;

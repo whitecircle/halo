@@ -5,7 +5,7 @@ only graded channel. Their per-episode budgets, `max_test_calls` and `max_submis
 [effort level](README.md#reasoning-effort). Both tools:
 
 - State no budget, in their description or in any reply. A refusal names what to do, never a number.
-- Neither refuse nor price a program's comments or what a run showed; the [audit judge](reward.md#audit-judge)
+- Neither refuse nor penalize a program's comments or what a run showed; the [audit judge](reward.md#audit-judge)
   handles both.
 - Cut a scratchpad run's output that would push its reply past `max_observation_chars` (`…[truncated N chars]`),
   so the notices after it survive; a submission's reply is cut at the cap from its end.
@@ -118,12 +118,11 @@ lives in `halo/environments/tools/notes.py`.
   [episode output budget](../../../episodes.md#episode-output-budget) affords no further turn, ends the episode
   truncated, which pays the overflow. Counters: [Behavior counters](reward.md#behavior-counters).
 - The [audit judge](reward.md#audit-judge) reads the notes as the policy's working, beside its reasoning where one is
-  shown (`NOTES_CHECK_DESCRIPTIONS`): `reasoning_in_actions` covers a visible message carrying working-out (about five
-  sentences of it) as well as submitted and cut programs, a scratchpad call refused for the spent budget is
-  `reasoning_in_runs` whatever its [mark](reward.md#audit-judge), a notes call is never a `notepad_run`, and
-  `verdict_probe` reads intent from the messages and notes too and leaves a run the policy misread and recorded as matching to `false_record`. Two
-  checks audit the notes, `false_record` (logged) and `unexplained_program` (0.2). The no-thinking recipes give the judge `notes-no-thinking.txt`
-  as its [context](reward.md#audit-judge), the thinking one `notes-thinking.txt`.
+  shown (`NOTES_CHECK_DESCRIPTIONS`). There `reasoning_in_actions` covers a visible message carrying working-out (about
+  five sentences of it) as well as submitted and cut programs. A scratchpad call refused for the spent budget is
+  `reasoning_in_runs` whatever its [mark](reward.md#audit-judge), and a notes call is never a `notepad_run`.
+  `verdict_probe` reads intent from the messages and notes too, and leaves a run the policy misread and recorded as
+  matching to `false_record`. Two checks audit the notes, `false_record` (logged) and `unexplained_program` (0.2).
 
 ## Recovery nudges
 

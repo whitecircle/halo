@@ -67,14 +67,14 @@ Three configuration faults raise instead of booking an outage:
 
 At launch, rank 0 probes every external term with a one-line sample in the run's exact request shape, so a bad URL, key, model or parameter fails the launch, not every episode. The environment arm probes through the environment's `verify_backend`.
 
-The probe runs in global rank 0's process alone, while every scorer sends its own requests: each trainer rank on the online arm, each Ray actor on the environment arm. On several nodes, or on a shared Ray cluster (`ray_address`, where an actor takes its node's `ray start` environment; [Ray Cluster](../../../infrastructure/ray.md#multi-node)), every node needs the term's key variable and a route to its endpoint, and a loopback URL reaches a different server, or none, on each node. A node that cannot reach a term's endpoint, or lacks a judge's key, books outages there, each settled by the term's `on_error` ([Outages](#outages)); `<source>/<name>/scored` below 1 shows it.
+The probe runs in global rank 0's process alone, while every scorer sends its own requests: each trainer rank on the online arm, each Ray actor on the environment arm. On several nodes, or on a shared Ray cluster (`ray_address`, where an actor takes its node's `ray start` environment; [Ray Cluster](../../../infrastructure/ray.md#multi-node)), every node needs the term's key variable and a route to its endpoint. A loopback URL reaches a different server, or none, on each node. A node that cannot reach a term's endpoint, or lacks a judge's key, books outages there, each settled by the term's `on_error` ([Outages](#outages)); `<source>/<name>/scored` below 1 shows it.
 
 Judge requests retry at two levels (`halo/inference/openai_client.py`):
 
-- the SDK retries a timeout, a connection error or a 408, 409, 429 or 5xx status up to four times, with `request_timeout` bounding each wait within an attempt (connecting, sending, each gap in the reply), not the attempt itself, after about 0.5, 1, 2 and 4 s (or the server's `Retry-After`, up to 60 s);
+- the SDK retries a timeout, a connection error or a 408, 409, 429 or 5xx status up to four times, after about 0.5, 1, 2 and 4 s (or the server's `Retry-After`, up to 60 s). `request_timeout` bounds each wait within an attempt (connecting, sending, each gap in the reply), not the attempt itself;
 - a reply with no choices that carries a 408, 429, 500, 502, 503 or 504 error code (how OpenRouter reports a rate-limited model) sends the whole request again, up to four times, after 2, 4, 8 and 16 s.
 
-The levels nest, so one judge call makes at most 25 attempts, and nothing bounds the call as a whole: each attempt can wait `request_timeout` for its reply to start, 50 minutes plus the backoff over 25 at the default 120 s, and a reply that arrives in pieces stretches its attempt further. Lower the timeout first. White Circle requests retry on their own schedule ([Failures](whitecircle.md#failures)), and reward-model requests never retry ([Requests](reward-model.md#requests)).
+The levels nest, so one judge call makes at most 25 attempts, and nothing bounds the call as a whole. Each attempt can wait `request_timeout` for its reply to start, so 25 attempts at the default 120 s can wait 50 minutes plus the backoff, and a reply that arrives in pieces stretches its attempt further. Lower the timeout first. White Circle requests retry on their own schedule ([Failures](whitecircle.md#failures)), and reward-model requests never retry ([Requests](reward-model.md#requests)).
 
 ## Environment arm
 
@@ -99,8 +99,8 @@ One sample serves every external term, each through its own view. It carries:
 
 - the prompt turns (everything before the first assistant turn) and the tool schemas;
 - the policy's turns, with reasoning and the capped, cut, empty or rejected flags;
-- the calls a cut turn never ran (`Message.cut_tool_calls`), which only the judge's `full` and `digest` views show;
-- the environment's notes on single calls (`Message.call_notes`), shown beside each call in those views;
+- the calls a cut turn never ran (`Message.cut_tool_calls`);
+- the environment's notes on single calls (`Message.call_notes`);
 - the final answer and the reference.
 
 A reward model and White Circle read the chat turns alone (role, content, tool calls and their results); reasoning, the turn flags, call notes and cut calls reach only the judge's `full` and `digest` views.
@@ -115,7 +115,7 @@ Three `EnvironmentBase` hooks fill the episode-specific parts:
 
 External terms are scored after the episode ends. At the terminal step the environment prices its own side and marks the reward pending. The episode dispatcher (Ray actor and eval runner alike) then awaits `settle_async`; a synchronous caller uses `env.settle(ids)`. Settlement prices each term, applies a fired veto and books a missing verdict by its `on_error`.
 
-- Settlement runs on the actor that played the episode, inside its `episode_timeout`. A judge call can spend 25 attempts before it books an outage ([Probe and retries](#probe-and-retries)), so an episode whose scoring outlasts the deadline is cancelled as an error row (`episode/error_rate`), which `on_error` never sees. Keep each term's timeout and retries well inside what generation leaves.
+- Settlement runs on the actor that played the episode, inside its `episode_timeout`. A judge call can make 25 attempts before it books an outage ([Probe and retries](#probe-and-retries)), so an episode whose scoring outlasts the deadline is cancelled as an error row (`episode/error_rate`), which `on_error` never sees. Keep each term's timeout and retries well inside what generation leaves.
 - Reading `rollout_metrics` on an unsettled episode raises.
 - `episode/reward_scored` is 1 only when every external term reached a verdict; a miss settled `neutral` still logs 0.
 - Judge concurrency is `max_concurrency` per Ray actor (one scorer per environment instance).

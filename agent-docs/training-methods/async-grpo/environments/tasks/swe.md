@@ -26,13 +26,13 @@ environment_kwargs:
 
 ## Tools
 
-- `run_code` — compiles if needed and runs a program in the workspace; stdout is the output.
-- `run_bash_command` — runs one `bash` command in the workspace under the same `code_timeout`.
-    - A zero exit returns **stdout only**; empty output reads `Code executed successfully (no output)`. Diagnostics need an explicit `2>&1`.
-    - A non-zero exit leads with `Error:` and the killing signal or the tail of stderr, then stdout. It is an observation, not a tool error.
-- `write_file` — writes a file later turns and `run_code` see.
-- `read_file` — reads one back; a missing file is a message, not a tool error.
-- `list_files` — lists the workspace, optionally filtered by a path prefix.
+- `run_code` compiles the program if needed and runs it in the workspace; stdout is the output.
+- `run_bash_command` runs one `bash` command in the workspace under the same `code_timeout`.
+    - A zero exit returns stdout only; empty output reads `Code executed successfully (no output)`. Diagnostics need an explicit `2>&1`.
+    - A non-zero exit leads with `Error:` and the killing signal or the tail of stderr, then stdout. It is an ordinary observation, not a tool error.
+- `write_file` writes a file that later turns and `run_code` see.
+- `read_file` reads one back. A missing file returns a message and counts as a successful call.
+- `list_files` lists the workspace, optionally filtered by a path prefix.
 
 A sandbox fault on any tool ends the episode ([Sandbox faults](../sandbox.md#sandbox-faults)).
 
@@ -90,5 +90,5 @@ env = SweEnvironment(language="python", test_function=my_test_fn, extra_tools=my
 
 ## Related pages
 
-- [Code Execution Sandboxes](../sandbox.md) — backends, languages, limits.
-- [Code Contests](code-contests/README.md) — hidden-test grading.
+- [Code Execution Sandboxes](../sandbox.md) covers backends, languages and limits.
+- [Code Contests](code-contests/README.md) covers hidden-test grading.

@@ -28,23 +28,23 @@ class GuessEnvironment(EnvironmentBase):
 
 Rules that bite:
 
-- **Grade, do not price.** `_grade_episode` returns an `EpisodeGrade`; a class that defines `_compute_reward` is refused at construction ([Environment arm](../../grpo/rewards/README.md#environment-arm)).
-    - `objective` is the task grade in `[0, 1]`, priced by the reward's `environment` term (`reward/objective`).
+- `_grade_episode` returns an `EpisodeGrade`; a class that defines `_compute_reward` is refused at construction ([Environment arm](../../grpo/rewards/README.md#environment-arm)).
+    - `objective` is the task grade in `[0, 1]`, weighted by the reward's `environment` term (`reward/objective`).
     - `shaping` maps episode-level terms to values (`{"submission": 0.25}`), each added as `reward/<name>`. Declare the names in `SHAPING_COMPONENTS`, or the first [settled](../../grpo/rewards/README.md#settlement) episode fails. `objective` and `turn_shaping` are reserved, and no reward term may reuse a declared name.
     - Protocol-level shaping goes in `_episode_shaping(trajectory) -> dict`.
     - An episode whose grade carries no signal (a grader outage, a null `answer` cell) sets `trajectory.info[EPISODE_INVALID_KEY] = True`, its cause under `EPISODE_INVALID_REASON_KEY`, and grades 0, so it leaves the group baseline.
-- **Hand a scorer what to read.** Override `_final_answer`, `_scoring_reference` and `_episode_facts` (with `EPISODE_FACTS`) for `judge` and `reward_model` terms ([What a scorer reads](../../grpo/rewards/README.md#what-a-scorer-reads)).
-- **Forward `**kwargs` to `super().__init__`.** The base binds `rewards` (as `reward_terms`), `max_turns` and the [common knobs](README.md#common-knobs); a keyword no constructor binds raises `TypeError` at construction.
-- **Declare differing defaults on the class** (`DEFAULT_MAX_TURNS`, `DEFAULT_TOOL_SUCCESS_REWARD`, `DEFAULT_TOOL_ERROR_PENALTY`, `requires_answer`), not in the factory, so a YAML `max_turns` still wins.
-- **Build through `self._init_trajectory(...)`**, so the system turn, the task turn and the context land where the base expects them.
-- **Route an unproductive turn, never grade it** ([Unproductive turns](../episodes.md#unproductive-turns)).
+- Override `_final_answer`, `_scoring_reference` and `_episode_facts` (with `EPISODE_FACTS`) to hand `judge` and `reward_model` terms what to read ([What a scorer reads](../../grpo/rewards/README.md#what-a-scorer-reads)).
+- Forward `**kwargs` to `super().__init__`. The base binds `rewards` (as `reward_terms`), `max_turns` and the [common knobs](README.md#common-knobs); a keyword no constructor binds raises `TypeError` at construction.
+- Declare differing defaults on the class (`DEFAULT_MAX_TURNS`, `DEFAULT_TOOL_SUCCESS_REWARD`, `DEFAULT_TOOL_ERROR_PENALTY`, `requires_answer`), not in the factory, so a YAML `max_turns` still wins.
+- Build through `self._init_trajectory(...)`, so the system turn, the task turn and the context land where the base expects them.
+- Route an unproductive turn, never grade it ([Unproductive turns](../episodes.md#unproductive-turns)).
     - An engine cut arrives with `context["finish_reason"] in ENGINE_CUT_FINISH_REASONS` (`halo/inference/response.py`): call `self._recover_length_cutoff(trajectory)`. A turn with neither visible content nor a tool call: call `self._recover_empty_turn(trajectory)`. Both nudge and retry within `max_turns` and the shared `max_length_cutoff_recoveries` cap.
     - Declare `LENGTH_CUTOFF_NUDGE` and `EMPTY_TURN_NUDGE`, or the base raises `NotImplementedError` on the first such turn. A nudge that names the reasoning declares its `<NAME>_NO_REASONING` wording in the same class (a parent's is never taken), sent after a turn that carried none.
     - A token-cap cut's unfinished tool calls arrive under `context[CUT_TOOL_CALLS_KEY]`, not `context["tool_calls"]`; never execute them. Pass `in_tool_call=bool(context.get(CUT_TOOL_CALLS_KEY))` to `_recover_length_cutoff` so the turn counts under `episode/length_cutoff_in_call_turns` and gets `LENGTH_CUTOFF_IN_CALL_NUDGE` (the plain nudge if unset).
     - A native-protocol environment with no tools sends the `TOOLLESS_*` nudges, which ask for the final answer. A subclass with its own wording declares those too.
-- **Without reasoning**: an environment that needs more of a `rollout_thinking: false` run than the base checks extends `reject_settings_without_thinking` ([Thinking off](../reasoning.md#thinking-off)).
-- **For I/O-bound steps** subclass `AsyncEnvironmentBase` and override `_reset_single_async` / `_step_single_async`; free per-episode resources in `_release_episode`, which `cleanup` calls after every episode, error and timeout paths included.
-- **Probe your own backend.** Extend `verify_backend` and call `super()`, so a bad URL fails the launch instead of every episode.
+- An environment that needs more of a `rollout_thinking: false` run than the base checks extends `reject_settings_without_thinking` ([Thinking off](../reasoning.md#thinking-off)).
+- For I/O-bound steps, subclass `AsyncEnvironmentBase` and override `_reset_single_async` / `_step_single_async`; free per-episode resources in `_release_episode`, which `cleanup` calls after every episode, error and timeout paths included.
+- Extend `verify_backend` to probe your own backend, and call `super()`, so a bad URL fails the launch instead of every episode.
 
 ## Register it
 
@@ -84,7 +84,7 @@ registry = NativeToolRegistry().register(NativeTool(
 
 Pass the registry as `NativeToolUseEnvironment(tool_registry=registry, ...)`.
 
-- Calls are bound against the declared parameters before the handler runs; a refused call is a tool error that spends no tool budget ([Argument binding](protocols/native-tool-use.md#argument-binding)). A tool with no declared parameters takes its arguments as given.
+- Calls are bound against the declared parameters before the handler runs; a refused call is a tool error that does not count against the tool budget ([Argument binding](protocols/native-tool-use.md#argument-binding)). A tool with no declared parameters takes its arguments as given.
 - A handler that raises fails the call and charges `tool_error_penalty`. Return a string for a legitimate negative answer.
 - A sandbox-backed handler raises its sandbox fault instead ([Sandbox faults](sandbox.md#sandbox-faults)).
 
@@ -92,11 +92,11 @@ Pass the registry as `NativeToolUseEnvironment(tool_registry=registry, ...)`.
 
 The trainer builds one row per assistant turn from the engine's sampled ids ([Training rows](../objective.md#training-rows)). Five rules keep that possible:
 
-- **Let `step()` append the assistant turn.** Only it carries the sampled ids, logprobs and reasoning. One hand-appended assistant message sends the whole trajectory to a re-tokenization fallback that trains text the policy never emitted.
-- **Give every advertised tool call a result message.** Set `max_tool_calls_per_turn` when the environment executes fewer calls than the model may request.
-- **Return tool output as a message**: `Message.tool(content, tool_call_id, name)`, or an `Observation: …` user turn for a text protocol. The loss mask comes from spans, not roles.
-- **Keep `tool_calls` renderable.** A trajectory the chat template cannot render, or whose turn spans cannot be located, is dropped as a masked row, not trained on a guess.
-- **Rewrite earlier turns only in `observation_view`, and say so.** The engine's prompt and the trainer's per-turn render both read it; one that rewrites earlier turns sets `rewrites_history_in_view = True` with it ([Single-row fallback](../objective.md#single-row-fallback)).
+- Let `step()` append the assistant turn. Only it carries the sampled ids, logprobs and reasoning. One hand-appended assistant message sends the whole trajectory to a re-tokenization fallback that trains text the policy never emitted.
+- Give every advertised tool call a result message. Set `max_tool_calls_per_turn` when the environment executes fewer calls than the model may request.
+- Return tool output as a message: `Message.tool(content, tool_call_id, name)`, or an `Observation: …` user turn for a text protocol. The loss mask comes from spans, not roles.
+- Keep `tool_calls` renderable. A trajectory the chat template cannot render, or whose turn spans cannot be located, is dropped as a masked row.
+- Rewrite earlier turns only in `observation_view`, and say so. The engine's prompt and the trainer's per-turn render both read it; one that rewrites earlier turns sets `rewrites_history_in_view = True` with it ([Single-row fallback](../objective.md#single-row-fallback)).
 
 To log per-episode diagnostics, override `rollout_metrics(trajectory) -> dict[str, float]` and merge `super().rollout_metrics(trajectory)`; keys log under their full paths (`outcome/*`, `episode/*`). A string stamped under a slice name in `trajectory.info["slices"]` (`{"language": "cpp"}`) splits the `episode/*` keys as `<slice>/<value>/*` ([Logged metrics](../monitoring.md#logged-metrics)).
 
@@ -108,7 +108,7 @@ To log per-episode diagnostics, override `rollout_metrics(trajectory) -> dict[st
 
 - `answer` and the columns named in the script's `context_fields` reach `reset()` / `step()` in `context`; other columns are dropped. A `context_fields` entry (or a renamed `answer_field`) that names no column raises at startup.
 - `requires_answer = True` makes the trainer refuse a dataset without `answer` (default `False`; per-run override in `environment_kwargs`).
-- A list-valued prompt reaches the environment as its **last `user` message** only, so put framing in the environment's system prompt (`system_prompt` on the protocol classes; `_init_trajectory(system_prompt=...)` on your own).
+- A list-valued prompt reaches the environment as its last `user` message only, so put framing in the environment's system prompt (`system_prompt` on the protocol classes; `_init_trajectory(system_prompt=...)` on your own).
 
 ## Test it
 
@@ -149,6 +149,6 @@ The script resolves `--env_type` through the same registry, so call its `main()`
 
 ## Related pages
 
-- [Environments](README.md) — registry, common knobs, actor runtime.
-- [Native Tool-Use](protocols/native-tool-use.md) — the protocol most environments extend.
-- [Async GRPO with Environments](../README.md) — the trainer and its dataset surface.
+- [Environments](README.md) holds the registry, the common knobs and the actor runtime.
+- [Native Tool-Use](protocols/native-tool-use.md) is the protocol most environments extend.
+- [Async GRPO with Environments](../README.md) covers the trainer and its dataset surface.
