@@ -31,6 +31,20 @@ def reversed_order_round(ctx, row_tokens: list[int], vocab: int) -> dict:
     return with_world_normalizer(ragged_round(halves, completions, vocab=vocab, seed=ctx.rank, device=ctx.device))
 
 
+def short_rank_round(ctx, row_tokens: list[int], vocab: int, real_rows: int) -> tuple[dict, int]:
+    """``(round, real rows)``: even ranks hold every row, odd ranks the ``real_rows`` longest and then the dummy rows
+    that pad a round across ranks (one attended prompt token, a masked completion), so an odd rank has fewer rows than
+    the world has bins."""
+    if ctx.rank % 2 == 0:
+        return reversed_order_round(ctx, row_tokens, vocab), len(row_tokens)
+    lengths = row_tokens[-real_rows:]
+    dummies = len(row_tokens) - real_rows
+    halves = [n // 2 for n in lengths] + [1] * dummies
+    completions = [n - n // 2 for n in lengths] + [0] * dummies
+    batch = ragged_round(halves, completions, vocab=vocab, seed=ctx.rank, device=ctx.device)
+    return with_world_normalizer(batch), real_rows
+
+
 def row_tokens(batch: dict) -> torch.Tensor:
     return batch["prompt_mask"].sum(dim=1) + batch["completion_mask"].sum(dim=1)
 

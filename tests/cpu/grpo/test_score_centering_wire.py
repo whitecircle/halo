@@ -174,7 +174,7 @@ def test_permuting_rows_moves_each_rows_candidates_with_its_completion():
     assert torch.equal(permuted["completion_ids"][0, :3], torch.arange(10, 13))
 
 
-def test_a_packed_slots_inert_row_holds_unused_candidates():
+def test_a_packed_slots_filler_rows_hold_unused_candidates():
     host = object.__new__(PackedMicrobatchMixin)
     host.pad_token_id = 9
     host.args = types.SimpleNamespace(steps_per_generation=2)
@@ -194,10 +194,9 @@ def test_a_packed_slots_inert_row_holds_unused_candidates():
         SLOT_ACTIVE_KEY: torch.tensor([1, 1]),
         "num_items_in_batch": torch.tensor(2),
     }
-    assert torch.equal(host._build_slot_view(slot)[TOPK_IDS_KEY], step.topk_ids[1:]), "the row keeps its candidates"
-    inert = host._build_slot_view(slot | {SLOT_ROWS_KEY: torch.tensor([-1, -1])})
-    assert (inert[TOPK_IDS_KEY] == NO_CANDIDATE_ID).all() and torch.isneginf(inert[TOPK_LOGPS_KEY]).all()
-    assert inert[TOPK_IDS_KEY].shape == step.topk_ids[:1].shape
+    view = host._build_slot_view(slot)
+    assert torch.equal(view[TOPK_IDS_KEY][0], step.topk_ids[1]), "the real row keeps its own candidates"
+    assert (view[TOPK_IDS_KEY][1] == NO_CANDIDATE_ID).all() and torch.isneginf(view[TOPK_LOGPS_KEY][1]).all()
 
 
 if __name__ == "__main__":

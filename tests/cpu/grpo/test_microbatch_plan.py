@@ -19,6 +19,7 @@ from halo.trainers.grpo.rounds.microbatch_plan import (
     partition_rows,
 )
 from halo.trainers.grpo.rounds.packed_rounds import (
+    BIN_ROWS_KEY,
     SLOT_ACTIVE_KEY,
     SLOT_IS_ACTIVE_KEY,
     SLOT_ROWS_KEY,
@@ -154,27 +155,41 @@ def _slot_chunks(rows: list[int], active: list[int], plan: MicrobatchPlan):
     return [(rows[i * width : (i + 1) * width], active[i * width : (i + 1) * width]) for i in range(plan.slots)]
 
 
+class _TokenCount:
+    """Stands in for the packed scorer: records the attended tokens of the rows it is handed."""
+
+    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+        self.carried.append(int(attention_mask.sum()))
+        return attention_mask.new_ones(input_ids.size(0), logits_to_keep, dtype=torch.float32), None
+
+
+class _SlotHost(PackedRoundMixin, _TokenCount):
+    pass
+
+
 @pytest.mark.parametrize(("slots", "budget"), [(2, 8192), (4, 4096), (8, 2048)])
-def test_a_slot_packs_its_bins_rows_only_so_a_row_at_the_ceiling_fits(slots, budget, monkeypatch):
-    """One rank's row fills the ceiling (MoK's buffers) while the world's widest bin holds more rows: padded to that
-    width with 2-token filler rows, the row's slot would pack more tokens than the buffers hold."""
+def test_a_slot_forwards_its_bins_rows_only_so_a_row_at_the_ceiling_fits(slots, budget, monkeypatch):
+    """One rank's row fills the ceiling (MoK's buffers) while the world's widest bin holds more rows: forwarded with
+    the 2-token filler rows that pad its slot to that width, the row would pack more tokens than the buffers hold."""
     ceiling, lengths = 8192, [8192, 1000, 1000, 1000]
     monkeypatch.setattr(plan_module, "rank_max", _World([lengths, [500, 500]], budget, ceiling, slots).rank_max)
     plan = agree_microbatch_geometry(lengths, budget, slots=slots, ceiling=ceiling, round_rows=len(lengths))
     assert (0,) in plan.bins and plan.rows_per_bin > 1
-    host = object.__new__(PackedRoundMixin)
+    host = object.__new__(_SlotHost)
     host.pad_token_id, host.loss_type, host.args = 0, "grpo", types.SimpleNamespace(steps_per_generation=slots)
-    host._round_store = {
-        "advantages": torch.zeros(len(lengths)),
-        "prompt_mask": torch.arange(max(lengths))[None] < torch.tensor(lengths)[:, None],
-    }
-    packed = []
+    host.carried, host._armed_candidate_ids = [], None
+    mask = torch.arange(max(lengths))[None] < torch.tensor(lengths)[:, None]
+    host._round_store = {"advantages": torch.zeros(len(lengths)), "prompt_mask": mask}
     for rows, active in _slot_chunks(*build_slot_layout(plan), plan):
         slot = {SLOT_ROWS_KEY: torch.tensor(rows), SLOT_ACTIVE_KEY: torch.tensor(active), "num_items_in_batch": 1}
         view = host._build_slot_view(slot)
-        if view[SLOT_IS_ACTIVE_KEY]:
-            packed.append(int(view["prompt_mask"].sum()))
-    assert packed == [sum(lengths[row] for row in rows) for rows in plan.bins] and max(packed) == ceiling
+        if not view[SLOT_IS_ACTIVE_KEY]:
+            continue
+        assert view["prompt_mask"].size(0) == plan.rows_per_bin, "TRL gathers per-row tensors of one length"
+        host._slot_rows = (view[BIN_ROWS_KEY], plan.rows_per_bin)
+        logps, _ = host._packed_logps(None, view["prompt_mask"].long(), view["prompt_mask"], 1, False, None)
+        assert logps[:, 0].tolist() == [1.0] * view[BIN_ROWS_KEY] + [0.0] * (plan.rows_per_bin - view[BIN_ROWS_KEY])
+    assert host.carried == [sum(lengths[row] for row in rows) for rows in plan.bins] and max(host.carried) == ceiling
 
 
 def _assert_last_slot_is_real(active: list[int], width: int) -> None:
