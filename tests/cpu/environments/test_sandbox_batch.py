@@ -222,17 +222,30 @@ def test_tests_of_one_jail_see_nothing_an_earlier_one_left(batch):
     assert batch.jails["batch"] == 1
 
 
+# Spins or sleeps past its limit, the sleeper beside a descendant of its own; otherwise prints its word and the
+# processes it sees besides itself and the init.
+_OUTLIVING = """import os, subprocess, sys, time
+word = input()
+if word == "spin":
+    while True:
+        pass
+if word == "sleep":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(100)"], start_new_session=True)
+    time.sleep(100)
+print(word, [pid for pid in os.listdir("/proc") if pid.isdigit() and int(pid) not in (1, os.getpid())])
+"""
+
+
 def test_a_time_limit_kills_only_its_own_test(batch):
-    """A program asleep past its limit is killed at the limit, as one spinning is: no CPU limit ends it first."""
-    program = "import time\nword = input()\nif word == 'spin':\n    while True:\n        pass\n"
-    program += "if word == 'sleep':\n    time.sleep(100)\nprint(word)"
+    """A program asleep past its limit is killed at the limit, as one spinning is: no CPU limit ends it first. What
+    it started goes with it, and the jail serves the next test."""
     with batch.open_session() as session:
         start = time.monotonic()
-        results = list(session.run_batch(program, ["a", "spin", "sleep", "b"], timeout=1.0))
-    expected = [("a\n", False), ("", True), ("", True), ("b\n", False)]
+        results = list(session.run_batch(_OUTLIVING, ["a", "spin", "sleep", "b"], timeout=1.0))
+    expected = [("a []\n", False), ("", True), ("", True), ("b []\n", False)]
     assert [(result.stdout, result.timed_out) for result in results] == expected
     assert time.monotonic() - start < 10.0
-    assert batch.jails["batch"] == 1, "the jail serves the tests after a time limit"
+    assert batch.jails == Counter({"batch": 1}), batch.jails
 
 
 @pytest.mark.parametrize(
@@ -381,6 +394,29 @@ def test_a_lost_jail_sends_the_rest_of_its_session_to_jails_of_their_own(batch, 
     assert batch.jails == Counter({"batch": 1, "one-shot": 3}), batch.jails
 
 
+def test_a_failed_reset_after_a_lost_jail_starts_no_later_test(batch, monkeypatch):
+    """The tests a lost jail leaves run one after another in the session's own directory, so a reset that fails
+    there leaves its files to the next: no later test runs."""
+    _lose_jail_on(monkeypatch, "lost")
+    ran = []
+    run = LocalSession.run
+
+    def counted(session, code, **kwargs):
+        ran.append(kwargs["stdin"])
+        return run(session, code, **kwargs)
+
+    def failing(session):
+        raise OSError(errno.EIO, "reset failed")
+
+    monkeypatch.setattr(LocalSession, "run", counted)
+    monkeypatch.setattr(LocalSession, "reset_to_prepared", failing)
+    with batch.open_session() as session:
+        results = list(session.run_batch(_PYTHON_VERDICTS, ["a", "lost", "b", "c"], timeout=5.0))
+    assert results[0].stdout == "a\n" and results[0].error is None, results[0]
+    assert [result.error for result in results[1:]] == ["sandbox reset failure: OSError: [Errno 5] reset failed"] * 3
+    assert ran == ["lost"], ran
+
+
 def _process_state(pid: str) -> str:
     """``R``, ``S``, ``Z``..., or ``gone``."""
     try:
@@ -470,6 +506,46 @@ def test_a_jail_its_init_reports_unclean_serves_no_further_test(batch, monkeypat
     assert batch.jails == Counter({"batch": 3}), batch.jails
 
 
+# Stands in for a program that, killed in uninterruptible sleep, does not die: once it made ``stuck``, the init's wait
+# on it never returns, a bounded one only at its timeout.
+_UNDYING_PROGRAM = """
+_wait = subprocess.Popen.wait
+
+
+def _undying(self, timeout=None):
+    if os.path.exists("/sandbox/stuck"):
+        if timeout is None:
+            time.sleep(3600)
+        raise subprocess.TimeoutExpired(self.args, timeout)
+    return _wait(self, timeout)
+
+
+subprocess.Popen.wait = _undying
+
+
+"""
+
+
+def test_a_program_that_outlasts_its_kill_ends_its_jail_with_a_time_limit(batch, monkeypatch):
+    """By the teardown deadline the init reports a time limit and ends its jail, rather than block on the program until
+    the host gives the jail up and reruns the test."""
+    guard = 'if __name__ == "__main__":'
+    monkeypatch.setattr(
+        _bubblewrap, "_SUPERVISOR_SOURCE", _bubblewrap._SUPERVISOR_SOURCE.replace(guard, _UNDYING_PROGRAM + guard)
+    )
+    program = "import time\nword = input()\nif word == 'stuck':\n    open('stuck', 'w').close()\n    time.sleep(100)\n"
+    program += "print(word)"
+    with batch.open_session() as session:
+        start = time.monotonic()
+        results = list(session.run_batch(program, ["stuck", "b"], timeout=1.0))
+    assert [(result.stdout, result.timed_out, result.error) for result in results] == [
+        ("", True, None),
+        ("b\n", False, None),
+    ]
+    assert time.monotonic() - start < 15.0
+    assert batch.jails == Counter({"batch": 2}), batch.jails
+
+
 def test_the_init_holds_no_descriptor_of_a_finished_run(batch, monkeypatch):
     """Each run's stdin, stdout and stderr (up to 64 MiB each) are closed in the init once the run is answered."""
     run = _bubblewrap._BatchJail.run
@@ -498,12 +574,15 @@ def test_a_batch_runs_its_program_in_a_one_shot_runs_environment(batch, per_test
     assert environments[0][0].endswith(" True\n"), environments
 
 
-# Asks for the session keyring's id through the native keyctl syscall and, on x86_64, through the i386 one (int 0x80).
+# Adds a key to, requests one from and asks for the id of the session keyring through the native syscalls
+# (<asm/unistd.h>) and, on x86_64, asks for the id through the i386 one (int 0x80).
 _KEYRING_PROBE = r"""
 import ctypes, mmap, platform
 libc = ctypes.CDLL(None, use_errno=True)
-native = {"x86_64": 250, "aarch64": 219}[platform.machine()]
-print("keyctl", libc.syscall(native, 0, -3, 0), ctypes.get_errno())
+add_key, request_key, keyctl = {"x86_64": (248, 249, 250), "aarch64": (217, 218, 219)}[platform.machine()]
+print("add_key", libc.syscall(add_key, b"user", b"probe", b"x", 1, -3), ctypes.get_errno())
+print("request_key", libc.syscall(request_key, b"user", b"probe", None, 0), ctypes.get_errno())
+print("keyctl", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())
 if platform.machine() == "x86_64":
     code = bytes.fromhex("53b820010000bb00000000b9fdffffff31d2cd805bc3")
     page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
@@ -521,8 +600,10 @@ def test_no_jail_reaches_a_keyring(batch, path):
     else:
         with batch.open_session() as session:
             (result,) = session.run_batch(_KEYRING_PROBE, [""], timeout=5.0)
-    expected = [f"keyctl -1 {errno.ENOSYS}"] + ([f"int80 -{errno.ENOSYS}"] if platform.machine() == "x86_64" else [])
+    expected = [f"{call} -1 {errno.ENOSYS}" for call in ("add_key", "request_key", "keyctl")]
+    expected += [f"int80 -{errno.ENOSYS}"] if platform.machine() == "x86_64" else []
     assert result.stdout.splitlines() == expected, result
+    assert batch.jails == Counter({path: 1}), batch.jails
 
 
 def _filter_verdict(program: bytes, arch: int, number: int) -> int:

@@ -383,14 +383,19 @@ class BubblewrapSession(LocalSession):
         self, code: str, stdins: Iterable[str], *, timeout: float = SANDBOX_DEFAULT_TIMEOUT, language: str = "python"
     ) -> Iterator[SandboxResult]:
         jail: _BatchJail | None = None
+        pending = iter(stdins)
         try:
-            for stdin in stdins:
-                result = None
+            for stdin in pending:
                 if not self._batch_lost:
                     jail, result = self._batched_run(jail, code, stdin, timeout, language)
-                if result is None:
-                    result = next(super().run_batch(code, [stdin], timeout=timeout, language=language))
-                yield result
+                    if result is not None:
+                        yield result
+                        continue
+                # One base batch for this test and the rest, so a failed reset stops every later run.
+                yield from super().run_batch(
+                    code, itertools.chain([stdin], pending), timeout=timeout, language=language
+                )
+                return
         finally:
             if jail is not None:
                 jail.close()

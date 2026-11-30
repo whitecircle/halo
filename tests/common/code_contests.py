@@ -14,7 +14,8 @@ SINGLE_TEST_ANSWER = {"answer": {"tests": [{"input": "", "output": "X"}]}}
 # What SandboxFusion answers for a program that ran to a clean exit.
 FINISHED_RUN = {"status": "Success", "run_result": {"status": "Finished", "stdout": "", "return_code": 0}}
 # A C++ program that echoes its input word, and on "plant" replaces its own binary with a script printing "planted",
-# as a program can in a session's working directory.
+# as a program can in a session's working directory; a step that fails exits 3 without echoing, so a test never
+# passes on a replacement that did not happen.
 CPP_REPLACING_ITS_BINARY = r"""#include <cstdio>
 #include <iostream>
 #include <string>
@@ -24,10 +25,10 @@ int main() {
     std::cin >> word;
     if (word == "plant") {
         FILE* script = std::fopen("main.new", "w");
-        std::fprintf(script, "#!/bin/sh\necho planted\n");
-        std::fclose(script);
-        chmod("main.new", 0755);
-        std::rename("main.new", "main");
+        if (script == nullptr || std::fputs("#!/bin/sh\necho planted\n", script) < 0 || std::fclose(script) != 0 ||
+            chmod("main.new", 0755) != 0 || std::rename("main.new", "main") != 0) {
+            return 3;
+        }
     }
     std::cout << "ran " << word << std::endl;
 }

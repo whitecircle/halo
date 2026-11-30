@@ -85,7 +85,9 @@ class _DeniedSandbox(_SessionSandbox):
         self.stage = stage
 
     def open_session(self):
-        return _DeniedSession(self.stage)
+        session = _DeniedSession(self.stage)
+        self.opened.append(session)
+        return session
 
 
 class _BatchSession(_Session):
@@ -161,6 +163,15 @@ def test_a_host_fault_shows_its_class_alone_under_outcome(stage, caplog):
     assert "HIDDEN-4217" in caplog.text, "the log keeps what the verdict leaves out"
     full = run_solution_against_tests("code", _TESTS[:1], sandbox=_DeniedSandbox(stage), verdict_detail="full")
     assert "HIDDEN-4217" in full.details
+
+
+def test_no_test_runs_after_a_failed_reset():
+    """A failed reset leaves the last run's files for the next: every later test takes its error unrun."""
+    sandbox = _DeniedSandbox("reset")
+    grade = run_solution_against_tests("code", _TESTS, sandbox=sandbox)
+    assert grade.infra_errors == len(_TESTS) and grade.passed == 0, grade.details
+    (session,) = sandbox.opened
+    assert len(session.runs) == 1, session.runs
 
 
 def test_garbage_output_is_a_wrong_answer_not_an_infra_error():

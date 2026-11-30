@@ -87,10 +87,18 @@ def _signal_every_process() -> None:
         os.kill(-1, signal.SIGKILL)
 
 
-def _kill_every_process() -> bool:
-    """Kill and reap every process of the program's uid; whether that took less than :data:`TEARDOWN_SECONDS`. As
-    PID 1 this process adopts every orphan, so the reap meets each of them."""
-    deadline = time.monotonic() + TEARDOWN_SECONDS
+def _reap_leader(proc: subprocess.Popen, deadline: float) -> int | None:
+    """The program's exit status once reaped by ``deadline``; None if it has not died by then, as a killed process
+    in uninterruptible sleep does not. Before the reap of the rest, which would take the status from it."""
+    try:
+        return proc.wait(timeout=max(deadline - time.monotonic(), 0))
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _kill_every_process(deadline: float) -> bool:
+    """Kill and reap every process of the program's uid; whether that took until ``deadline`` at most. As PID 1 this
+    process adopts every orphan, so the reap meets each of them."""
     while True:
         _signal_every_process()
         try:
@@ -123,7 +131,8 @@ def _run(config: dict, stdio: list[int]) -> dict:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         with _acting_as(config["uid"]):
-            return {"launch_error": f"{type(exc).__name__}: {exc}", "clean": _kill_every_process()}
+            clean = _kill_every_process(time.monotonic() + TEARDOWN_SECONDS)
+        return {"launch_error": f"{type(exc).__name__}: {exc}", "clean": clean}
     pidfd = os.pidfd_open(proc.pid)
     try:
         poller = select.poll()
@@ -131,11 +140,14 @@ def _run(config: dict, stdio: list[int]) -> dict:
         timed_out = not poller.poll(math.ceil(config["timeout"] * 1000))
     finally:
         os.close(pidfd)
+    deadline = time.monotonic() + TEARDOWN_SECONDS
     with _acting_as(config["uid"]):
         _signal_every_process()
-        proc.wait()  # before the reap below, which would take the status from it
-        clean = _kill_every_process() and _clear_ipc()
-    return {"returncode": proc.returncode, "timed_out": timed_out, "clean": clean}
+        returncode = _reap_leader(proc, deadline)
+        if returncode is None:  # killed past its limit and not dead by the deadline: a time limit in an unclean jail
+            return {"returncode": None, "timed_out": True, "clean": False}
+        clean = _kill_every_process(deadline) and _clear_ipc()
+    return {"returncode": returncode, "timed_out": timed_out, "clean": clean}
 
 
 def main() -> None:
