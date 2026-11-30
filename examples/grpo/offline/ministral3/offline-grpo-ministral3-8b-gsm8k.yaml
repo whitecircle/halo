@@ -1,6 +1,4 @@
 # Offline GRPO — Ministral 3 8B on GSM8K (pre-computed completions + rewards), FSDP2 on one 8-GPU node.
-# Measured on 8x H200 (hopper-1.3.0rc2, 20 steps): 32.3 GiB reserved on rank 0 and 33-35 GiB in use across the GPUs on
-# GSM8K rows the release sampled.
 # Dataset rows need prompt/completions/rewards — generate via
 # scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo (the default is preference).
 # See agent-docs/models/ministral3.md and agent-docs/training-methods/grpo/offline.md.
