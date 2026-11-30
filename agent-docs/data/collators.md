@@ -173,7 +173,7 @@ The on-policy GRPO trainers' packed micro-batches (`packed_microbatch_tokens`) f
 
 | Family | Attention layers | Other layers |
 |---|---|---|
-| Qwen3 (dense + MoE), GLM-4 MoE Lite, Laguna, Gemma 4, and dense Llama, Qwen2, Mistral, Mixtral, OLMo3, Cohere2, Gemma 1, 2 and 3, and PaliGemma | isolated on their supported backends | — |
+| Qwen3 (dense + MoE), GLM-4 MoE Lite, Laguna, Gemma 4, and dense Llama, Qwen2, Mistral, Ministral 3, Mixtral, OLMo3, Cohere2, Gemma 1, 2 and 3, and PaliGemma | isolated on their supported backends | — |
 | Inkling | isolated | four depthwise causal convs per layer **cross by construction** — the modeling reads `seq_idx` but its call sites never forward kwargs, so no emission can reach them; `packing` and `padding_free` are **refused** unless `allow_cross_document_linear_attention` |
 | Inkling 2 | isolated — `inkling2_relative_flex` reads the documents off `position_ids`; `padding_free` is refused (no varlen flash kernel) | the four depthwise causal convs per layer are isolated by the family's patches, which stop each tap at its document's start |
 | Mistral4 | isolated — flash reads the `position_ids` the attention hands its interface; dense clean to grouped-GEMM reduction noise | — |
@@ -374,10 +374,10 @@ offline text bake), the text self-distillation collator's student and teacher br
 (the runtime collators, their over-length filter and the offline VLM bake) append it to the text
 (`render_vlm_training_text`, `halo/data/vlm_render.py`), probed on the processor's template, since a
 processor tokenizes and pads in one call; on a prefix LM it lands ahead of the newline the processor appends.
-SMPO (text and VLM) and offline-GRPO completions append the tokenizer's eos through `_close_completions`
-(`halo/data/pipeline/prompt_completion.py`) where they end on no token from the same set. DPO's text
-completions reach TRL rendered, and TRL appends the tokenizer's `eos_token` to each one not ending in it,
-whatever the set; the async-GRPO re-render appends nothing to the template's own render.
+SMPO (text and VLM), DPO text and offline-GRPO completions append the tokenizer's eos through `_close_completions`
+(`halo/data/pipeline/prompt_completion.py`) where they end on no token from the same set; DPO message rows
+keep TRL's path ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)). The async-GRPO
+re-render appends nothing to the template's own render.
 
 A turn the template terminates stays as rendered, and a row ending on a user or tool turn, like a
 generation prompt, takes nothing. A tool-call turn ends at its stop: gpt-oss's `…<|call|>` and Gemma 4's

@@ -5,7 +5,7 @@ A NaN passes every ordered comparison and a bool is an int, so the guards refuse
 
 import math
 from dataclasses import MISSING, fields
-from typing import Any
+from typing import Any, ClassVar
 
 
 def present(**values: Any) -> dict[str, Any]:
@@ -69,16 +69,35 @@ def require_text(owner: str, **values: Any) -> None:
             raise ValueError(f"{owner}: {key} must be a non-blank string, got {value!r}")
 
 
+def is_retired_choice(config_class: type, name: str, value: Any) -> bool:
+    """Whether ``config_class.RETIRED_CHOICES`` lists ``value`` for field ``name``; a class without the table lists
+    none."""
+    return isinstance(value, str) and value in getattr(config_class, "RETIRED_CHOICES", {}).get(name, {})
+
+
 class ValidatedConfig:
-    """Base for guarded configs: ``__post_init__`` runs the cooperative :meth:`_validate_fields` chain, then the next
-    ``__post_init__`` in the MRO. The parser builds each dataclass once from merged YAML and CLI values, so guards see
-    CLI overrides. A class that normalizes a field first overrides ``__post_init__``, ending in ``super()``."""
+    """Base for guarded configs: ``__post_init__`` refuses a retired choice, runs the cooperative
+    :meth:`_validate_fields` chain, then the next ``__post_init__`` in the MRO. The parser builds each dataclass once
+    from merged YAML and CLI values, so guards see CLI overrides. A class that normalizes a field first overrides
+    ``__post_init__``, ending in ``super()``."""
+
+    # Field -> {value: remedy} for a value whose meaning changed, refused with the remedy rather than read anew.
+    RETIRED_CHOICES: ClassVar[dict[str, dict[str, str]]] = {}
 
     def __post_init__(self) -> None:
+        self._reject_retired_choices()
         self._validate_fields()
         next_hook = getattr(super(), "__post_init__", None)
         if next_hook is not None:
             next_hook()
+
+    def _reject_retired_choices(self) -> None:
+        for name, retired in self.RETIRED_CHOICES.items():
+            value = getattr(self, name)
+            if is_retired_choice(type(self), name, value):
+                raise ValueError(
+                    f"Value {value!r} for field '{name}' of {type(self).__name__} is retired: {retired[value]}"
+                )
 
     def _validate_fields(self) -> None:
         """No-op terminator for the cooperative chain."""

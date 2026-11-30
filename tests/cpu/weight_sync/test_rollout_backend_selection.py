@@ -10,6 +10,7 @@ import pytest
 
 import halo.environments.rollouts.engine_wire as engine_wire
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.environments.registry import resolve_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.engine_wire import capture_generation_tokens, turn_from_chat_completion
 from halo.environments.rollouts.ray_actors import EnvironmentActor
@@ -162,7 +163,7 @@ def test_rollout_backend_defaults_to_vllm():
 def _build_payload(backend: str, reasoning_effort: str | None = None, **rollout_kwargs) -> dict:
     cls = EnvironmentActor.__ray_metadata__.modified_class
     actor = cls.__new__(cls)
-    actor.__init__(actor_id=0, env_type="native_math", env_config={"max_turns": 3})
+    actor.__init__(actor_id=0, env_type=resolve_environment("native_math"), env_config={"max_turns": 3})
     return actor._build_payload(
         [{"role": "user", "content": "2+2?"}],
         RolloutConfig(backend=backend, **rollout_kwargs),

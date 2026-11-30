@@ -15,7 +15,7 @@ from transformers import PreTrainedModel
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
-from halo.env import env_flag
+from halo.env import env_flag, env_pinned
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.introspection.config_access import drop_toolkit_stamps
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
@@ -93,28 +93,29 @@ def full_weights_on_every_rank() -> Iterator[None]:
     the checkpoint's tensors on every rank, but leaves a key the checkpoint lacks (a task head on a base checkpoint) on
     the meta device off each node's local rank 0 and marks it initialized; only a broadcast from rank 0 would fill
     it."""
-    previous = os.environ.get(_FSDP_CPU_RAM_EFFICIENT_LOADING)
-    os.environ[_FSDP_CPU_RAM_EFFICIENT_LOADING] = "false"
-    try:
+    with env_pinned(_FSDP_CPU_RAM_EFFICIENT_LOADING, "false"):
         yield
-    finally:
-        if previous is None:
-            os.environ.pop(_FSDP_CPU_RAM_EFFICIENT_LOADING, None)
-        else:
-            os.environ[_FSDP_CPU_RAM_EFFICIENT_LOADING] = previous
 
 
 def reject_adapter_directory(model_name_or_path: str) -> None:
-    """transformers' own adapter load imports a module the pinned PEFT lacks, an error that names neither the adapter
-    nor what to do."""
-    if os.path.isfile(os.path.join(model_name_or_path, ADAPTER_CONFIG_FILE)) and not os.path.isfile(
-        os.path.join(model_name_or_path, CONFIG_NAME)
-    ):
+    """Refuse a local directory holding a PEFT adapter: transformers applies it to the model beside it, else to the
+    base it names, and returns only the adapter load's report, so the coverage gate would pass every base tensor the
+    checkpoint lacks."""
+    if not os.path.isfile(os.path.join(model_name_or_path, ADAPTER_CONFIG_FILE)):
+        return
+    if not os.path.isfile(os.path.join(model_name_or_path, CONFIG_NAME)):
         raise ValueError(
             f"{model_name_or_path} holds a PEFT adapter and no {CONFIG_NAME}, so there is no model to load from it. "
             f"Load it onto its base with PeftModel.from_pretrained(base, path), or merge it first with "
             f"scripts/after_training/merge_peft_adapters.py."
         )
+    raise ValueError(
+        f"{model_name_or_path} holds a PEFT adapter ({ADAPTER_CONFIG_FILE}) beside a model's {CONFIG_NAME}: "
+        f"transformers would apply the adapter to those weights and report only the adapter's loading info, so a base "
+        f"tensor the checkpoint lacks would load as random init without an error. Move the adapter files to a "
+        f"directory of their own, from which scripts/after_training/merge_peft_adapters.py folds them into this "
+        f"checkpoint."
+    )
 
 
 def from_pretrained_verified(

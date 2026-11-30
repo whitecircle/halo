@@ -163,7 +163,7 @@ def export_engine_adapter(
 
     loaded = load_base_for_adapter(adapter_dir, base_path, build_base, excuse_task_head=True, log=logger.info)
     base = loaded.model
-    if (dense := dense_tower_refusal(base.config)) is not None:
+    if (dense := dense_tower_refusal(base.config, adapter_sync=True)) is not None:
         raise ValueError(
             f"{dense} A run under rollout_adapter_sync refuses it too, so no engine directory is written for it. "
             f"Serve it merged instead: {_MERGE_REMEDY}."

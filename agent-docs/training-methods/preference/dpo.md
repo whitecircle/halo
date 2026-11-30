@@ -27,6 +27,14 @@ output_dir: checkpoints/dpo-qwen3.5-9b
 
 No training-side prompt cap exists, so an over-long prompt eats its own completion: filter those rows in the dataset ([sequence length](../../reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets)).
 
+## Text rows
+
+The script renders each row through the chat template to `prompt` / `chosen` / `rejected` strings, and the trainer tokenizes them as SMPO does (`tokenize_preference_row`), not on TRL's string path. The template alone writes special tokens, so one that writes its own BOS (Gemma 3, LFM2, ZAYA1) starts the prompt with one, and a completion takes the tokenizer's eos only where it ends on no terminator of the [resolved set](../../data/collators.md#eos-pad-and-the-response-template). TRL's path tokenizes with special tokens on, a second BOS on those families, and appends `eos_token` to every completion whose text does not end with it: a second terminator after `<|im_end|>\n` (Qwen3, Qwen3.5, LFM2), Gemma 3's `<end_of_turn>\n` or Gemma 4's `<turn|>\n`, two more on ZAYA1.
+
+Message rows handed to the trainer directly keep TRL's path. A text row needs a `prompt` column, which marks where its completions start, and a split without one is refused. A policy handed to the trainer as a model id takes the terminator set from that checkpoint's config and generation config. An iterable split tokenizes as a map-style one, lazily, and a split already holding `prompt_ids` / `chosen_ids` / `rejected_ids` is used as it is.
+
+A `reference_logps.pt` saved from TRL's ids carries their digests, so on those families every saved split is a [token-id mismatch](#resuming-a-precompute-run) on resume. A resume that builds the policy from the checkpoint, with no separate reference, raises: regenerate the file with the one-step run there. An adapter or merge-on-save resume, or one beside a frozen reference copy, sweeps the reference again. Reference columns a dataset carries are checked against no ids, so compute them on the ids this trainer tokenizes.
+
 ## Log-prob precision
 
 The trainer sums sequence log-probs in fp32. TRL's own `selective_log_softmax` keeps the per-token log-probs of bf16 logits in bf16, and sums them in bf16. At `|logp|` in [8192, 16384) that grid is 64 nats, so a long completion's margin carries tens of nats of rounding.

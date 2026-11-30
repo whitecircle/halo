@@ -38,7 +38,7 @@ model_name_or_path: Qwen/Qwen3.6-35B-A3B
 dataset:
   - path/to/gsm8k_<model>_offline_grpo.jsonl
 advantage_method: quantile_norm
-loss_type: bnpo
+loss_type: dapo
 kl_beta: 0.0
 initial_min_log_prob: -0.5
 max_prompt_length: 512
@@ -69,11 +69,18 @@ Rewards map to advantages per group at preprocessing, then clip to `[-10, 10]`.
 
 ### Loss types
 
-All three weight each example by `1/group_size`, so every group counts equally.
+Each row carries the weight `w = 1/group_size`, and the loss divides by one denominator over every row of the optimizer step: all accumulation micro-batches on every data-parallel rank, a shorter last window included. How `per_device_train_batch_size`, `gradient_accumulation_steps` and the data-parallel ranks split the step's rows changes no row's weight. With `T` a row's supervised tokens and the sums over the step's rows:
 
-- `bnpo` (default): global token average over the micro-batch's group-weighted token sum.
-- `grpo`: per-sequence average, then a weighted mean across groups. Use when completion length varies.
-- `dr_grpo`: divides by effective group count × `max_completion_length`, a constant that removes length bias; a `null` cap raises at init.
+| `loss_type` | Row weight in the step | Use |
+|---|---|---|
+| `dapo` (default) | `w·T / Σ w·T`: every token of the step at its row's `w` | the token-level form, TRL's `dapo` without importance ratios |
+| `grpo` | `w / Σ w`, over the row's mean token loss | completions of very different lengths, each counting alike |
+| `dr_grpo` | `w·T / (Σ w × max_completion_length)` | no length bias from the denominator; a `null` cap raises at init |
+
+- A group counts equally only approximately. The sampler deals a group's rows across steps, and each step divides by the weights of the rows it holds, so a group's share follows how many of its rows share a step. With group sizes 4 to 16, a simulation put the largest groups about 27% above the smallest at 8 rows per step and about 3% at 64.
+- `loss_type: bnpo` raises when the config is built, from a YAML, a CLI flag or Python, and names the two forms to choose from: `dapo`, the step-wide token mean, and `grpo`, every completion alike whatever its length.
+- A step whose rows hold no supervised token divides its zero `dapo` numerator by 1; a weighted token count below 1 is a real denominator.
+- Evaluation keeps per-batch normalization: each evaluation batch divides by its own rows, so `eval_loss` depends on `per_device_eval_batch_size` and is not the estimator the train loss is.
 
 ### Row positions
 

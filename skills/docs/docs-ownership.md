@@ -97,7 +97,7 @@ changes.
 | `halo/checkpoint/parallel/writing.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/data-parallelism.md` |
 | `halo/models/introspection/unwrapping.py`, `halo/models/introspection/param_roles.py`, `halo/models/introspection/model_classes.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/optimization/peft.md` |
 | `halo/models/introspection/module_tree.py` | `agent-docs/parallelism/data-parallelism.md` |
-| `halo/models/peft_adapters.py`, `halo/distributed/lora_fold.py` | `agent-docs/optimization/peft.md` |
+| `halo/models/peft_adapters.py`, `halo/models/peft_targets.py`, `halo/distributed/lora_fold.py` | `agent-docs/optimization/peft.md` |
 | `halo/models/head_transform.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/parallelism/pipeline-parallelism.md` |
 | `halo/trainers/full_logits_memory.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md` |
 | `halo/trainers/head_projection.py`, `halo/trainers/hidden_state_forward.py` | `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md`, `agent-docs/training-methods/async-grpo/performance.md` |
@@ -268,6 +268,7 @@ changes.
 | DeepEP install / NVSHMEM / CDMC notes | `agent-docs/infrastructure/deepep.md` |
 | multi-node / SkyPilot / RunPod / Nomad launch | `agent-docs/parallelism/multi-node.md`, `agent-docs/infrastructure/{skypilot,runpod,nomad}.md` |
 | `launcher-configs/**` | `agent-docs/infrastructure/{skypilot,nomad}.md`, `human-docs/clusters.md` |
+| `packages/whitehalo/**` | `human-docs/whitehalo.md` |
 | `.github/workflows/**`, `.github/scripts/**`, `Makefile` test targets, `tests/common/hub_seed.py` | `agent-docs/infrastructure/ci.md`; tier composition lives in `agent-docs/contributing/README.md` |
 | `scripts/docs/**` | `agent-docs/infrastructure/ci.md`, `skills/docs/SKILL.md` |
 | `agent-docs/assets/**/*.html` figure pages, `skills/visuals/kit/**` | the page embedding the figure (every embedding page, for a kit change); re-render in the same commit (`make diagrams`, [Contributing → Docs](../../agent-docs/contributing/README.md#docs)) |
@@ -323,6 +324,7 @@ what a user sets, runs or can combine there, update the page with its owner. A n
 | `human-docs/training-methods/rewards.md` | `halo/rewards/`, `scripts/before_training/{create_whitecircle_policies,score_offline_grpo}.py`; `agent-docs/training-methods/grpo/rewards/` |
 | `human-docs/ai-tooling.md` | `skills/` |
 | `human-docs/contributing.md` | `CONTRIBUTING.md`, `agent-docs/contributing/` |
+| `human-docs/whitehalo.md` | `packages/whitehalo/` |
 
 ## When in doubt
 

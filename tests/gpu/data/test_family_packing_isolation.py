@@ -31,6 +31,7 @@ from tests.common.tiny_models import (
     TINY_DENSE_ATTENTION_FAMILIES,
     TINY_DENSE_FAMILIES,
     TINY_LAGUNA_REMOTE_FAMILY,
+    TINY_MINISTRAL3_VLM_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_MOE_VLM_FAMILIES,
     TinyFamily,
@@ -126,6 +127,9 @@ FAMILIES = {
         {"qk_nope_head_dim": 32, "qk_rope_head_dim": 32, "qk_head_dim": 64, "v_head_dim": 64},
     ),
     "mistral": _FamilyRow(TINY_DENSE_ATTENTION_FAMILIES["mistral"], {**SHORT_WINDOW, "head_dim": 64}),
+    # What the Ministral 3 recipes load: the dense tower through the composite's forward. Both documents run past the
+    # llama-4 scale's window, so a packed row that scaled queries by row index would move doc B.
+    "ministral3": _FamilyRow(TINY_MINISTRAL3_VLM_FAMILY, {"head_dim": 64}),
     "qwen2": _FamilyRow(
         TINY_DENSE_ATTENTION_FAMILIES["qwen2"],
         {**SHORT_WINDOW, "hidden_size": 256, "use_sliding_window": True, "max_window_layers": 0},

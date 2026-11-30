@@ -211,12 +211,12 @@ def run(ctx):
 
     if USE_GC:
         # One call per layer per microbatch forward, plus torch's one-time shape sweep; a shortfall means GC silently
-        # skipped.
+        # skipped. The stages hold different layer counts, so each rank judges its own floor.
         floor = fused["n_layers"] * n_microbatches
         log_all(f"[rank {ctx.rank}] gc_calls fused={fused['gc_calls']} unfused={unfused['gc_calls']} floor={floor}")
-        engaged = torch.tensor([float(min(fused["gc_calls"], unfused["gc_calls"]))], device=device)
+        engaged = torch.tensor([float(min(fused["gc_calls"], unfused["gc_calls"]) >= floor)], device=device)
         dist.all_reduce(engaged, op=dist.ReduceOp.MIN)
-        checks["gc_engaged_on_both_paths"] = engaged.item() >= floor
+        checks["gc_engaged_on_both_paths"] = bool(engaged.item())
 
     peaks = torch.zeros(2, device=device)
     if config.is_last_pp_stage:

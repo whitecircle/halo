@@ -187,6 +187,9 @@ The toolkit configures no other Ray ports; upstream defaults apply. What must ho
   `exam_qa`; `npx`/`uvx` for `mcp`. The per-env list:
   [Environments](../training-methods/async-grpo/environments/README.md).
 
+- Every module a custom environment's factory reaches must import on each actor node
+  ([Register it](../training-methods/async-grpo/environments/custom.md#register-it)).
+
 - **Actor processes inherit the `ray start` daemon's environment, not the trainer's.** Export `TMPDIR`,
   search/MCP keys (`SERPER_API_KEY` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `KEENABLE_API_KEY`), the
   reward terms' keys (a judge's `OPENROUTER_API_KEY`, `OPENAI_API_KEY` or `api_key_env`,

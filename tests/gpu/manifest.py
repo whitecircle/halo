@@ -263,13 +263,24 @@ _PUSH_EXACT_REACH_ROWS = tuple(
         ("qwen4_exp_text", "sglang"),
     )
 )
-_PUSH_EXACT_DENSE_ROWS = tuple(
-    Row(
-        f"--family qwen3 --backend {backend}{layout}",
-        markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
-    )
-    for backend in ("vllm", "sglang")
-    for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+_PUSH_EXACT_DENSE_ROWS = (
+    *(
+        Row(
+            f"--family qwen3 --backend {backend}{layout}",
+            markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+    ),
+    # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
+    *(
+        Row(
+            f"--family mistral3 --backend {backend}{reach}",
+            markers=("gpu", "full", "2gpu", "vlm", "ministral3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for reach in ("", " --reach")
+    ),
 )
 
 _ENV_GRPO_4GPU_ROWS = (
@@ -380,6 +391,10 @@ MANIFEST: dict[str, TestSpec] = {
                 for family in _PACKED_DEFAULT_FAMILIES
             ),
             Row("--family qwen3", markers=("gpu", "core", "1gpu", "qwen3")),
+            *(
+                Row(f"--family ministral3{attn}", markers=("gpu", "core", "1gpu", "vlm", "ministral3"))
+                for attn in ("", " --attn flash_attention_2", " --attn sdpa")
+            ),
             Row("--family qwen3_5", markers=("gpu", "core", "1gpu", "qwen3")),
             Row("--family qwen3_5_moe", markers=("gpu", "core", "1gpu", "moe", "qwen3")),
             Row("--family gemma4", markers=("gpu", "core", "1gpu", "moe", "gemma4")),
@@ -556,6 +571,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_attention_warmup_per_layer_heads.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "laguna"), timeout=900
     ),
+    # 900s: three cold FA4 warm-ups, about 100 s together on a B300, then the steps diffed after them.
+    "kernels/test_fa4_warmup_variants.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "gptoss"), timeout=900
+    ),
     "kernels/test_flex_masked_layers.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
@@ -594,8 +613,11 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
+            "--precision mxfp4 --native --checkpointing",
             "--precision fp8 --native --backward fp8",
+            "--precision mxfp4 --native --backward fp8",
             "--precision fp8 --native --backward fp8 --ep-size 1",
+            "--precision mxfp4 --native --backward fp8 --ep-size 1",
         ),
         timeout=900,
     ),
@@ -1704,7 +1726,7 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=("", Row("--hsdp", nproc=4, markers=("gpu", "full", "4gpu", "hsdp", "qwen3"))),
         timeout=600,
     ),
-    "trainers/grpo/test_offline_grpo_bnpo.py": TestSpec(
+    "trainers/grpo/test_offline_grpo_dapo.py": TestSpec(
         # FSDP then TP=2 in one process; 900s covers the one-time FA2 compile + both modes + evals.
         nproc=2,
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
@@ -3012,6 +3034,7 @@ ALL_MARKERS = (
     "glm4",
     "gemma4",
     "mistral4",
+    "ministral3",
     "nemotron",
     "bailing",
     "lfm2",

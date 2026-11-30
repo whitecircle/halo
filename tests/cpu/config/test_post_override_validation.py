@@ -105,6 +105,41 @@ def test_in_range_cli_override_still_parses(config_cls, flag, value, tmp_path):
     assert str(getattr(parsed, flag)) == value
 
 
+def _parse_flags(dataclass_type, tmp_path, *flags: str):
+    """A flags-only command line, which goes through argparse's own ``choices``."""
+    parser = HaloArgumentParser((dataclass_type,))
+    cpu = ["--bf16", "false", "--use_cpu", "true"]
+    (parsed,) = parser.parse_dict(parser.load_values(["--output_dir", str(tmp_path / "out"), *cpu, *flags]))
+    return parsed
+
+
+_BNPO_SOURCES = {
+    "yaml": lambda tmp_path: _parse(OfflineGRPOConfig, tmp_path, [], "loss_type: bnpo\n"),
+    "yaml_override": lambda tmp_path: _parse(OfflineGRPOConfig, tmp_path, ["--loss_type=bnpo"]),
+    "flags_only": lambda tmp_path: _parse_flags(OfflineGRPOConfig, tmp_path, "--loss_type=bnpo"),
+    "flags_only_spaced": lambda tmp_path: _parse_flags(OfflineGRPOConfig, tmp_path, "--loss_type", "bnpo"),
+    "python": lambda tmp_path: OfflineGRPOConfig(
+        output_dir=str(tmp_path / "out"), bf16=False, use_cpu=True, loss_type="bnpo"
+    ),
+}
+
+
+@pytest.mark.parametrize("source", _BNPO_SOURCES)
+def test_offline_bnpo_is_refused_with_its_remedy_from_every_source(source, tmp_path):
+    with pytest.raises(ValueError, match="'bnpo' for field 'loss_type' of OfflineGRPOConfig is retired") as raised:
+        _BNPO_SOURCES[source](tmp_path)
+    assert str(raised.value).endswith(OfflineGRPOConfig.RETIRED_CHOICES["loss_type"]["bnpo"])
+    assert "'dapo'" in str(raised.value) and "'grpo'" in str(raised.value)
+
+
+def test_flags_only_loss_type_keeps_argparse_choices(tmp_path, capsys):
+    """Only the retired value passes argparse's ``choices``: a live one parses, any other is still a usage error."""
+    assert _parse_flags(OfflineGRPOConfig, tmp_path, "--loss_type=dapo").loss_type == "dapo"
+    with pytest.raises(SystemExit):
+        _parse_flags(OfflineGRPOConfig, tmp_path, "--loss_type=banana")
+    assert "invalid choice: 'banana'" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("config_cls", "flag", "yaml_body", "value"),
     _EMPTIED_REQUIRED_FIELDS,

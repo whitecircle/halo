@@ -75,7 +75,8 @@ module-tree walk it hands to `_apply_ep_aware_dp_fsdp2`.
 
 `TRLDatasetPrepMixin` (`trl_dataset_prep.py`) is mixed in directly by DPO, KTO and the
 reward trainer, ahead of TRL: it runs TRL's dataset preparation once per filesystem scope
-([Filesystem handling](../data/filesystem-handling.md)).
+([Filesystem handling](../data/filesystem-handling.md)). DPO takes that path for message rows only and
+tokenizes its rendered text rows itself ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
 
 `ReferenceLogpsMixin` (`reference_logps.py`) is mixed in by DPO/KTO precompute and offline GRPO. It
 owns reference identity checks, resume attachment and atomic sidecar persistence; each trainer owns

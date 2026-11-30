@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Offline GRPO with BNPO on production-like hyperparameters and GenerateExamplesCallback, under FSDP then TP=2 in one
+"""Offline GRPO with DAPO on production-like hyperparameters and GenerateExamplesCallback, under FSDP then TP=2 in one
 process."""
 
 import argparse
@@ -78,7 +78,7 @@ def run_training(
     mode_label = "TP=2" if is_tp else "FSDP"
 
     log(f"\n{'=' * 70}")
-    log(f"  Offline GRPO BNPO — {mode_label}")
+    log(f"  Offline GRPO DAPO — {mode_label}")
     log(f"{'=' * 70}")
 
     if is_tp:
@@ -122,7 +122,7 @@ def run_training(
         gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="adamw_torch_fused",
         use_liger_kernel=not is_tp,
-        loss_type="bnpo",
+        loss_type="dapo",
         kl_beta=0.0,
         initial_min_log_prob=-0.2,
         best_completion_emphasis=1.5,
@@ -194,16 +194,16 @@ def run(ctx) -> dict:
     args, _ = parser.parse_known_args()
 
     log(f"\n{'#' * 70}")
-    log("  Offline GRPO BNPO Test (Production Hyperparameters)")
+    log("  Offline GRPO DAPO Test (Production Hyperparameters)")
     log(f"  Model: {MODEL_NAME}")
     log(f"  World: {ctx.world_size}, GPU: {torch.cuda.get_device_name(ctx.local_rank)}")
     log(f"  Mode: {args.mode}")
     log(f"  Config: bs={BATCH_SIZE}, grad_accum={GRAD_ACCUM}, lr={LEARNING_RATE}")
-    log("  GRPO: loss=bnpo, bce=1.5, init_min_log_prob=-0.2")
+    log("  GRPO: loss=dapo, bce=1.5, init_min_log_prob=-0.2")
     log(f"{'#' * 70}")
 
     # ctx.output_dir is per-rank.
-    output_dir = shared_scratch_dir("offline_grpo_bnpo")
+    output_dir = shared_scratch_dir("offline_grpo_dapo")
     ctx.on_teardown(lambda: cleanup_dirs(output_dir))
 
     log("\nLoading tokenizer...")
@@ -249,7 +249,7 @@ def run(ctx) -> dict:
     return {"checks": checks, "metrics": metrics}
 
 
-main = gpu_test_main(min_world_size=2, prefix="offline_grpo_bnpo")(run)
+main = gpu_test_main(min_world_size=2, prefix="offline_grpo_dapo")(run)
 
 if __name__ == "__main__":
     main()

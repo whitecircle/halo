@@ -84,6 +84,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.context_window import resolve_model_context_window
 from halo.models.moe.config_fields import has_routed_experts
+from halo.models.moe.family_specs import llama_4_query_scale_start
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
@@ -175,6 +176,7 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
         patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
+        llama_4_scale_start=llama_4_query_scale_start(model.config),
     )
 
 
