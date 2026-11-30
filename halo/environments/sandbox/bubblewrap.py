@@ -330,7 +330,7 @@ class _BatchJail:
         """Empty the three directories and copy ``workdir`` in. Their times go back too: a program cannot set them, but
         when it last changed an entry would still reach the next run."""
         for path in self._dirs:
-            Workspace(path).keep_only(set())
+            Workspace(path).clear()
             if os.listdir(path):
                 raise SandboxInfraError(f"a batch jail's directory {path} could not be emptied between runs")
         _copy_tree(workdir, self._dirs.workdir, self._program_ids)

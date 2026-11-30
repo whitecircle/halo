@@ -25,13 +25,14 @@ from halo.environments.sandbox.runner_messages import (
     ReadFile,
     Reply,
     Request,
+    Reset,
     RunProgram,
     SourceFile,
     Tampered,
     WriteFile,
     decode,
 )
-from halo.environments.sandbox.workspace import Entry, SessionPathError
+from halo.environments.sandbox.workspace import PreparedEntry, SessionPathError
 
 # Seconds a call may take beyond the program's own time limits: transport and the runner's start.
 EXCHANGE_OVERHEAD_SECONDS = 30.0
@@ -75,7 +76,9 @@ class RunnerSession(SandboxSession):
         self.limits = limits
         self.interpreter = interpreter
         self._build: Build | None = None
-        self._prepared: list[Entry] | None = None
+        self._prepared: list[PreparedEntry] | None = None
+        # write_file's inputs by path, which a reset writes again: no prepare does.
+        self._inputs: dict[str, str] = {}
         self._reset_pending = False
         self._wrote_files = False
         self._lost_files = False
@@ -137,10 +140,12 @@ class RunnerSession(SandboxSession):
     def write_file(self, path: str, content: str) -> None:
         self.reject_unsafe_path(path)
         self._build = None
-        result = self._send(WriteFile(SourceFile(path, utf8_encodable(content))))
+        content = utf8_encodable(content)
+        result = self._send(WriteFile(SourceFile(path, content)))
         self._prepared = None
         if isinstance(result, Tampered):
             raise SessionPathError(result.reason)
+        self._inputs[path] = content
         self._wrote_files = True
 
     def read_file(self, path: str) -> str | None:
@@ -164,15 +169,14 @@ class RunnerSession(SandboxSession):
 
     def _send(self, operation, *, deadline: float = EXCHANGE_OVERHEAD_SECONDS):
         self.raise_if_files_lost()
-        request = Request(
-            workdir=self.workdir,
-            uid=self.uid,
-            closed_workdirs=[],
-            keep_only=self._prepared if self._reset_pending else None,
-            operation=operation,
-        )
+        reset = None
+        if self._reset_pending:
+            reset = Reset(self._prepared, [SourceFile(path, content) for path, content in self._inputs.items()])
+        request = Request(workdir=self.workdir, uid=self.uid, closed_workdirs=[], reset=reset, operation=operation)
         reply = self.exchange(request, deadline=deadline)
         self._reset_pending = False
+        if reply.reset_changed:
+            self._build = None
         if reply.new_workspace:
             self.directory_lost()
             self.raise_if_files_lost()
@@ -193,7 +197,7 @@ class RunnerSession(SandboxSession):
             if build_verdict is not None:
                 return build_verdict
         if ran.build is not None or not spec.is_compiled:
-            self._prepared = ran.entries
+            self._prepared = ran.prepared
         return SandboxResult(
             stdout=ran.run.stdout,
             stderr=ran.run.stderr,

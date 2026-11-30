@@ -39,7 +39,7 @@ from halo.environments.sandbox.results import (
     compile_failure_verdict,
     compile_limit_verdict,
 )
-from halo.environments.sandbox.workspace import Owner, SessionPathError, Stamp, Workspace
+from halo.environments.sandbox.workspace import Owner, PreparedEntry, SessionPathError, Workspace
 from halo.hardware import available_cpu_count
 
 PYTHON_INTERPRETER = sys.executable or "python"
@@ -346,9 +346,10 @@ class LocalSession(SandboxSession):
         self._executor = executor
         # Build key and compile verdict (None = built, runnable).
         self._build: tuple[_BuildKey, SandboxResult | None] | None = None
-        # What reset_to_prepared keeps, every entry stamped so one the program swapped for a link or rewrote, nested in
-        # a prepared directory too, is dropped.
-        self._prepared_stamps: dict[str, Stamp] | None = None
+        # What reset_to_prepared returns the working directory to.
+        self._prepared: list[PreparedEntry] | None = None
+        # write_file's inputs by path, which a reset writes again: no prepare does.
+        self._inputs: dict[str, str] = {}
 
     @property
     def workdir(self) -> str:
@@ -389,7 +390,7 @@ class LocalSession(SandboxSession):
             os.makedirs(self.workdir, mode=0o700, exist_ok=True)
             self.workspace.hand_over()
             self._build = None
-            self._prepared_stamps = None
+            self._prepared = None
             return None
         if stat.S_ISDIR(mode):
             return None
@@ -418,25 +419,28 @@ class LocalSession(SandboxSession):
             self._build = (key, failure)
         else:
             failure = None
-        self._prepared_stamps = self.workspace.stamps()
+        self._prepared = self.workspace.record()
         return failure
 
     def reset_to_prepared(self) -> None:
-        """What the last run added goes, and so does a prepared entry it changed (a replaced ``./main``, a source or a
-        nested file rewritten in place), with its top-level entry and the build: the next run writes and builds again
-        rather than run what the last one left."""
+        """Return the working directory to what the last prepare left (:meth:`Workspace.reset_to`). A prepared entry
+        the run changed (a replaced ``./main``, a source rewritten in place or given an extended attribute) drops the
+        build, so the next prepare writes the source and files and builds afresh; a :meth:`write_file` input it changed
+        is written again from what was written."""
         # A replaced working directory lists whatever it now points at; the next run reports the fault.
-        if self._ensure_workspace() is not None or self._prepared_stamps is None:
+        if self._ensure_workspace() is not None or self._prepared is None:
             return
-        if self.workspace.keep_unchanged(self._prepared_stamps):
+        if self.workspace.reset_to(self._prepared, self._inputs):
             self._build = None
 
     def write_file(self, path: str, content: str) -> None:
         self.reject_unsafe_path(path)
         self._require_intact()
         self._build = None
-        self._prepared_stamps = None
-        self.workspace.write(path, utf8_encodable(content))
+        self._prepared = None
+        content = utf8_encodable(content)
+        self.workspace.write(path, content)
+        self._inputs[path] = content
 
     def read_file(self, path: str) -> str | None:
         """The file's text, or ``None`` when ``path`` is not a regular file, so a planted link never carries a host

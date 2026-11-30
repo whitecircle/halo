@@ -138,6 +138,7 @@ Each session runs as its own user in a directory only that user can enter.
 - It cannot signal another session's programs or the process that supervises it.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
+- It cannot leave a file, a replaced build or an extended attribute to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 World-writable directories of the image, such as `/tmp`, stay shared between sessions. The image must run as root.
 
@@ -204,6 +205,7 @@ The program runs as a different user from the process that supervises it.
 - It cannot signal that process or replace its files.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
+- It cannot leave a file, a replaced build or an extended attribute to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 **Images**
 
@@ -282,7 +284,14 @@ with sandbox.open_session() as session:
 
 `close()` deletes the working directory (`remote`: drops the written files), is idempotent and never raises; the context manager calls it.
 
-`session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed reset no further run of the batch starts: each takes the reset's error. On `local` and `bubblewrap`, `reset_to_prepared()` removes what the run added, and any prepared entry it changed, nested ones included (by type, inode and change time), together with the build, so the next run writes and builds it again. `modal` and `baseten` remove the top-level entries the run added or whose type it changed, and keep a prepared file it rewrote in place.
+`session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed reset no further run of the batch starts: each takes the reset's error.
+
+On `local`, `bubblewrap`, `modal` and `baseten`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal` and `baseten` apply it in the sandbox before the next call):
+
+- what the run added goes, at any depth of the prepared tree;
+- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input it changed is written again by the reset from what was written;
+- an unchanged entry stays, and each prepared directory, the working one included, gets its mode, extended attributes and times back;
+- an entry that cannot be examined counts as changed, and nothing under a changed entry is looked at, so nothing a run leaves makes the reset fail.
 
 `environment_kwargs` carries `sandbox_backend`, `sandbox_url` and `sandbox_options`, the executor's constructor arguments (`memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb`, bubblewrap's `allow_network` / `extra_ro_binds`, Modal's and Baseten's options). From Python they also go through `sandbox=`:
 

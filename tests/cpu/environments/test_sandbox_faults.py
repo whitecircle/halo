@@ -4,6 +4,7 @@ voids the episode; a sandbox the program broke (:class:`SandboxAgentFault`) is t
 baseline; nothing the program controls may read as infra."""
 
 import asyncio
+import dataclasses
 import errno
 import json
 import logging
@@ -670,33 +671,21 @@ def _nested_workspace(root: pathlib.Path) -> Workspace:
 
 
 @pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])
-def test_a_stamp_that_differs_in_any_field_marks_its_entry_changed(tmp_path, field):
+def test_a_prepared_entry_whose_stamp_differs_in_any_field_goes_with_the_reset(tmp_path, field):
     """Type, inode and change time each count: where timestamps are coarse, a replacement can keep the change time.
-    The changed entry's top-level directory goes; an unchanged tree keeps everything."""
+    The entry goes and the rest stays; an unchanged tree keeps everything."""
     workspace = _nested_workspace(tmp_path)
     info = os.lstat(tmp_path / "sub" / "data.txt")
-    stamps = workspace.stamps()
-    assert stamps["sub/data.txt"] == (stat.S_IFREG, info.st_ino, info.st_ctime_ns)
-    assert not workspace.keep_unchanged(stamps)
-    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"]
-    stamps["sub/data.txt"] = stamps["sub/data.txt"]._replace(**{field: -1})
-    assert workspace.keep_unchanged(stamps)
-    assert os.listdir(tmp_path) == ["kept.txt"]
-
-
-@pytest.mark.parametrize("plant", ["file", "loop"])
-def test_a_stamped_path_the_reset_cannot_stat_counts_as_changed(tmp_path, plant):
-    """A directory swapped after the reset compared it (an escaped process racing it) leaves the paths under it
-    unreadable, not a directory or a link loop: each counts as changed, never an error."""
-    workspace = _nested_workspace(tmp_path)
-    nested = {"sub/data.txt": workspace.stamps()["sub/data.txt"], "kept.txt": workspace.stamps()["kept.txt"]}
-    shutil.rmtree(tmp_path / "sub")
-    if plant == "file":
-        (tmp_path / "sub").write_text("")
-    else:
-        (tmp_path / "sub").symlink_to("sub")
-    assert workspace.keep_unchanged(nested)
-    assert os.listdir(tmp_path) == ["kept.txt"]
+    prepared = workspace.record()
+    recorded = {entry.path: entry for entry in prepared}
+    assert recorded["sub/data.txt"].stamp == (stat.S_IFREG, info.st_ino, info.st_ctime_ns)
+    assert not workspace.reset_to(prepared, {})
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"] and os.listdir(tmp_path / "sub") == ["data.txt"]
+    changed = [
+        dataclasses.replace(entry, **{field: -1}) if entry.path == "sub/data.txt" else entry for entry in prepared
+    ]
+    assert workspace.reset_to(changed, {})
+    assert sorted(os.listdir(tmp_path)) == ["kept.txt", "sub"] and os.listdir(tmp_path / "sub") == []
 
 
 def test_a_fifo_where_the_host_writes_or_reads_never_blocks_it():

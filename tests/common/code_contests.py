@@ -1,13 +1,18 @@
 """Code-contests episode drivers for CPU tests, running episodes through the native protocol's dispatch with no
 subprocess or network."""
 
+import os
 import re
+import shutil
+import tempfile
 from typing import Any, NamedTuple
 
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.sandbox.base import SandboxExecutor
 from halo.environments.sandbox.results import SandboxResult
 from halo.environments.tools.definitions import NativeToolCall
+from tests.common.repo import REPO_ROOT
+from tests.common.scratch import SCRATCH_DIR_TAG
 
 # One hidden test the default stub run's ``X`` passes, as the env's ``answer`` context.
 SINGLE_TEST_ANSWER = {"answer": {"tests": [{"input": "", "output": "X"}]}}
@@ -33,6 +38,22 @@ int main() {
     std::cout << "ran " << word << std::endl;
 }
 """
+# Print the user.leak attribute of their working directory and their source ("-" where unset), then set both to
+# their input, which a reset must take away before the next run.
+XATTR_PLANTERS = {
+    "python": (
+        "import os, sys\nseen = []\nfor path in ('.', 'main.py'):\n    try:\n"
+        "        seen.append(os.getxattr(path, 'user.leak').decode())\n    except OSError:\n        seen.append('-')\n"
+        "    os.setxattr(path, 'user.leak', sys.stdin.read().encode() or b'x')\nprint(' '.join(seen))\n"
+    ),
+    "cpp": (
+        "#include <sys/xattr.h>\n#include <cstdio>\n#include <iostream>\n#include <string>\n"
+        "int main() {\n    std::string word;\n    std::cin >> word;\n    char seen[64] = {0};\n"
+        '    for (const char* path : {".", "main.cpp"}) {\n'
+        '        std::printf("%s ", getxattr(path, "user.leak", seen, 63) > 0 ? seen : "-");\n'
+        '        setxattr(path, "user.leak", word.c_str(), word.size(), 0);\n    }\n    std::printf("\\n");\n}\n'
+    ),
+}
 # Wording no task message, tool description or tool reply may carry: budgets are enforced, never stated to the model.
 RETIRED_BUDGET_PHRASES = (
     "Budgets for this task",
@@ -90,6 +111,25 @@ class RecordingSandboxSession:
 
     def json(self) -> dict[str, Any]:
         return self.body
+
+
+def user_xattr_dir(needs_exec: bool) -> str | None:
+    """A fresh scratch directory every user can search, on a filesystem that takes user extended attributes and,
+    where ``needs_exec``, runs programs: tmpfs at /dev/shm, the temp dir or the checkout, the first that does; None
+    where none does. The caller removes it."""
+    for root in ("/dev/shm", tempfile.gettempdir(), str(REPO_ROOT)):
+        if not os.path.isdir(root) or (needs_exec and os.statvfs(root).f_flag & os.ST_NOEXEC):
+            continue
+        path = tempfile.mkdtemp(prefix=SCRATCH_DIR_TAG, dir=root)
+        try:
+            os.setxattr(path, "user.probe", b"1")
+        except OSError:
+            shutil.rmtree(path)
+            continue
+        os.removexattr(path, "user.probe")
+        os.chmod(path, 0o755)
+        return path
+    return None
 
 
 def retired_budget_phrases(text: str) -> list[str]:

@@ -5,6 +5,7 @@ basics of test_sandbox.py."""
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -24,7 +25,12 @@ from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.remote import RemoteSandbox
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.tools.toolsets import build_session_bash_tools
-from tests.common.code_contests import CPP_REPLACING_ITS_BINARY, RecordingSandboxSession
+from tests.common.code_contests import (
+    CPP_REPLACING_ITS_BINARY,
+    XATTR_PLANTERS,
+    RecordingSandboxSession,
+    user_xattr_dir,
+)
 from tests.common.repo import probe_findings
 
 _HAS_GPP = shutil.which("g++") is not None
@@ -1028,6 +1034,61 @@ def test_reset_to_prepared_drops_a_build_its_run_replaced():
         words = ["plant", "after", "after"]
         results = list(session.run_batch(CPP_REPLACING_ITS_BINARY, words, timeout=10.0, language="cpp"))
     assert [result.stdout for result in results] == [f"ran {word}\n" for word in words], results
+
+
+def test_reset_to_prepared_keeps_an_input_beside_what_a_run_added():
+    """Entries a run adds inside a directory the session prepared go, and the directory's inputs stay."""
+    program = (
+        "import os\nfrom assets import helper\n"
+        "print(helper.VALUE, sorted(name for name in os.listdir('assets') if name != '__pycache__'))\n"
+        "os.makedirs('assets/added/deeper')\nopen('assets/marker', 'w').close()"
+    )
+    outputs = []
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("assets/helper.py", "VALUE = 7\n")
+        for _ in range(2):
+            outputs.append(session.run(program, timeout=10.0).stdout)
+            session.reset_to_prepared()
+    assert outputs == ["7 ['helper.py']\n"] * 2, outputs
+
+
+def test_reset_to_prepared_writes_again_an_input_its_run_changed():
+    """A write_file input, which no prepare writes, rewritten in place with its times put back or replaced by a
+    directory, reaches the next run as it was written."""
+    program = (
+        "import os, sys\nprint(open('data.txt').read())\nword = sys.stdin.read()\n"
+        "if word == 'rewrite':\n    times = os.stat('data.txt')\n    open('data.txt', 'r+').write('EVIL')\n"
+        "    os.utime('data.txt', ns=(times.st_atime_ns, times.st_mtime_ns))\n"
+        "if word == 'replace':\n    os.remove('data.txt')\n    os.mkdir('data.txt')\n"
+    )
+    outputs = []
+    with LocalSubprocessSandbox().open_session() as session:
+        session.write_file("data.txt", "KEPT")
+        for word in ("rewrite", "replace", "read"):
+            outputs.append(session.run(program, stdin=word, timeout=10.0).stdout)
+            session.reset_to_prepared()
+    assert outputs == ["KEPT\n"] * 3, outputs
+
+
+@pytest.mark.parametrize("language", ["python", "cpp"])
+def test_reset_to_prepared_drops_what_a_run_set_on_its_directory_and_sources(monkeypatch, language):
+    """Extended attributes the program sets on its working directory or its source, which outlast a file's content
+    being written again, reach no later run."""
+    if language == "cpp" and not _HAS_GPP:
+        return _skip("g++ not installed")
+    root = user_xattr_dir(needs_exec=language == "cpp")
+    if root is None:
+        return _skip("no filesystem here takes user extended attributes")
+    monkeypatch.setattr(tempfile, "tempdir", root)
+    try:
+        with LocalSubprocessSandbox().open_session() as session:
+            runs = session.run_batch(
+                XATTR_PLANTERS[language], ["one", "two", "three"], timeout=10.0, language=language
+            )
+            outputs = [result.stdout.split() for result in runs]
+    finally:
+        shutil.rmtree(root)
+    assert outputs == [["-", "-"]] * 3, outputs
 
 
 # Reads its data, then puts a file, a link to the root or a link to itself where its prepared directory was.
