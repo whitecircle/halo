@@ -191,6 +191,12 @@ For single-command managed cloud GPUs (`h200`, `h200x8`, `rtx-pro-6000`) using
 Halo's prebuilt Amazon ECR Public images, Storage Buckets, and Network Groups,
 see [Running Halo on Hugging Face Jobs](huggingface-jobs.md).
 
+## Modal
+
+For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
+`H100`) using Halo's prebuilt Amazon ECR Public images, `whitehalo`, and Modal
+Volumes v2, see [Running Halo on Modal](modal.md).
+
 ## When it hangs
 
 NCCL timeouts, rendezvous errors and stragglers are in

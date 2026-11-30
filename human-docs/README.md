@@ -71,6 +71,8 @@ mechanism.
   storage, SkyPilot, RunPod, Nomad.
 - [Hugging Face Jobs](huggingface-jobs.md): run Halo on managed HF GPUs
   (`h200`, `rtx-pro-6000`) with Storage Buckets and Network Groups.
+- [Modal](modal.md): run Halo on Modal GPUs (`B200`, `H200`, `H100`) with
+  `whitehalo`, Volumes v2, and multi-node clusters.
 - [Performance](performance.md): the throughput to expect, the levers that move
   it, and the ones that don't.
 - [Supported matrix](supported-matrix.md): model family × mode, runtime
