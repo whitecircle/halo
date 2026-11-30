@@ -1,12 +1,9 @@
 """The trainer's side of the program runner: a session that sends Requests through a backend's sandbox and reads the
 Replies as verdicts. A backend supplies :meth:`RunnerSession.exchange`."""
 
-import functools
-import re
 import signal
 from abc import abstractmethod
 from dataclasses import dataclass
-from pathlib import Path
 
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxSession
 from halo.environments.sandbox.languages import INTERPRETER_PLACEHOLDER, LanguageSpec, require_language, utf8_encodable
@@ -41,17 +38,6 @@ EXCHANGE_OVERHEAD_SECONDS = 30.0
 # The users programs run as, within the 16 bits a user-namespaced container maps.
 SESSION_UIDS = range(20_000, 60_000)
 LOST_FILES = "the sandbox was replaced and the files this session wrote are gone"
-
-_RUNNER_FILES = ("limits.py", "workspace.py", "runner_messages.py", "program_runner.py")
-_HALO_IMPORT = re.compile(r"^from halo\.[\w.]+ import (\([^)]*\)|[^\n(]*)\n", re.MULTILINE)
-
-
-@functools.cache
-def runner_source(files: tuple[str, ...] = _RUNNER_FILES) -> str:
-    """A runner, the last of ``files``, after the modules it uses, as one file: a sandbox has no ``halo`` package to
-    import them from. By default the program runner."""
-    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in files]
-    return "\n".join(_HALO_IMPORT.sub("", source) for source in sources)
 
 
 def decode_reply(text: str) -> Reply:

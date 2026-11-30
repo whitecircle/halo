@@ -25,6 +25,7 @@ from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT
+from halo.environments.sandbox.inlined_source import JAIL_SUPERVISOR_FILES, inlined_source
 from halo.environments.sandbox.jail_supervisor import (
     MESSAGE_BYTES,
     MQUEUE_DIR,
@@ -44,7 +45,6 @@ from halo.environments.sandbox.local import (
     stdio_files,
 )
 from halo.environments.sandbox.results import SandboxInfraError, SandboxResult, host_fault_result
-from halo.environments.sandbox.runner_session import runner_source
 from halo.environments.sandbox.workspace import Owner, Workspace
 
 logger = logging.getLogger(__name__)
@@ -97,7 +97,7 @@ _SECCOMP_RET_KILL_PROCESS = 0x80000000
 _FILTER_FD_PLACEHOLDER = "$SECCOMP_FD"
 
 # Run by the jail's interpreter with ``-c``: the toolkit is not inside the jail.
-_SUPERVISOR_SOURCE = runner_source(("limits.py", "jail_supervisor.py"))
+_SUPERVISOR_SOURCE = inlined_source(JAIL_SUPERVISOR_FILES)
 # Seconds a batch jail's answer may take past its run's time limit before the jail counts as lost.
 _BATCH_ANSWER_SLACK_SECONDS = TEARDOWN_SECONDS + LAUNCH_TIMEOUT_SECONDS
 # What the shell that execs a one-shot run's program adds to its environment, given a batch jail's program too.

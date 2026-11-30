@@ -23,6 +23,7 @@ from halo.environments.rollouts.ray_actors import ray_init_kwargs
 from halo.environments.sandbox import modal_sandbox as ms
 from halo.environments.sandbox import runner_session
 from halo.environments.sandbox.factory import build_sandbox
+from halo.environments.sandbox.inlined_source import PROGRAM_RUNNER_FILES, inlined_source
 from halo.environments.sandbox.languages import require_language
 from halo.environments.sandbox.limits import (
     LOCAL_FSIZE_LIMIT,
@@ -36,7 +37,7 @@ from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.modal_sandbox import ModalSandbox
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Outcome, RunProgram, decode
-from halo.environments.sandbox.runner_session import SESSION_UIDS, runner_source
+from halo.environments.sandbox.runner_session import SESSION_UIDS
 from halo.environments.tasks.coding.grading import run_solution_against_tests
 from tests.common.session_users import worker_session_uids
 
@@ -116,7 +117,7 @@ class _FakeSandbox:
         self.terminated = False
 
     def exec(self, *argv, timeout=None):
-        assert argv[:3] == ("python3", "-I", "-c") and argv[3] == runner_source()
+        assert argv[:3] == ("python3", "-I", "-c") and argv[3] == inlined_source(PROGRAM_RUNNER_FILES)
         if os.geteuid() != 0:
             pytest.skip("the runner sets each session's user, which takes root")
         self.exec_calls += 1

@@ -30,10 +30,10 @@ from halo.environments.sandbox.baseten import (
     BasetenSandbox,
 )
 from halo.environments.sandbox.factory import build_sandbox
+from halo.environments.sandbox.inlined_source import PROGRAM_RUNNER_FILES, inlined_source
 from halo.environments.sandbox.languages import require_language
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Request, RunProgram, decode
-from halo.environments.sandbox.runner_session import runner_source
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from tests.common.session_users import worker_session_uids
 
@@ -220,7 +220,7 @@ def test_request_shape_and_auth(fake):
         {"type": "TTL_IDLE", "value": "5m", "action": "DELETE"}
     ]
     (runner_put,) = fake.calls(f"/sbx-1/filesystem/%2F{RUNNER_PATH.lstrip('/')}", "PUT")
-    assert runner_put["body"] == {"content": runner_source()}
+    assert runner_put["body"] == {"content": inlined_source(PROGRAM_RUNNER_FILES)}
     (process,) = fake.calls("/sbx-1/process", "POST")
     assert process["body"] == {
         "command": f"python3 -I {RUNNER_PATH} {REQUEST_PATH}",
