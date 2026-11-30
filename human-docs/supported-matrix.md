@@ -142,8 +142,12 @@ on-policy:
 [numbers](../agent-docs/training-methods/async-grpo/objective.md#trainer-and-engine-noise) ↗.
 
 A dense checkpoint under a spelling a MoE family claims is refused on both
-engines: LFM2-VL over a dense LFM-2 tower, Mistral 3 over a dense Mistral tower,
+engines: LFM2-VL over a dense LFM-2 tower, Mistral 3 over a dense `mistral` tower,
 Gemma 4 with `enable_moe_block: false`, Command A Vision over dense Cohere2.
+Ministral 3, a `mistral3` composite over a dense `ministral3` tower, is the
+exception: both engines take its full-weight sync, SGLang from the 1.3.0 image or
+later. Train it with `rollout_adapter_sync: false`
+([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
 
 **Ran** means the code admits it and a row passed against a live server on Halo
 1.2.0, on at least one family; **Yes** means the code admits it. The Offline

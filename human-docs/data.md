@@ -69,9 +69,9 @@ Mixing sources has side effects:
 - Columns whose types differ between sources are dropped. This is the usual
   reason a field goes missing. The conversation, tools or reasoning-effort column
   your config names is refused instead.
-- A list loads fully on every rank. A sharded entry loads whole on every rank,
-  and a pre-processed dataset is detected only at a single path. Point `dataset`
-  at a single path to use either.
+- Every entry of a list loads whole on every rank, a sharded one included, and
+  a pre-processed dataset is detected only at a single path. Point `dataset` at
+  a single path to use either.
 
 ## Preprocess large corpora once
 
@@ -83,15 +83,14 @@ halo run prepare-dataset -- --help
 ```
 
 The tool tokenizes, optionally packs (`--pack_sequences`), and shards the
-corpus, and can push the result to the Hub or S3. Five rules decide whether the
-output trains:
+corpus, and can push the result to the Hub or S3. `--mode text` tokenizes raw
+text for pre-training; the default `chat` renders the conversation through the
+chat template. Four rules decide whether the output trains:
 
 - `--max_length` is stored with the data and must equal the training config's
   `max_length`, or the load raises, since rows are never re-truncated.
 - `--num_shards` above 1 must be at least your data-parallel size. The default
   `1` trains at any size.
-- `--mode text` tokenizes raw text for pre-training; the default `chat` renders
-  the conversation through the chat template.
 - The training run must end with the template the rows were rendered with, since
   the checkpoint exports the run's: after a `--chat_template` bake, set the same
   `chat_template` plus `force_chat_template: true`, or the load raises.
@@ -150,4 +149,5 @@ Pool format, build flags and bands:
 
 Full schema (multimodal content included), collators and the S3 utilities:
 [Dataset Formats](../agent-docs/data/dataset-formats.md) ↗ ·
+[Collators](../agent-docs/data/collators.md) ↗ ·
 [S3 Utilities](../agent-docs/data/s3-utilities.md) ↗.

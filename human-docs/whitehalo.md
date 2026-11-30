@@ -1,21 +1,20 @@
 # The `whitehalo` launcher and Python SDK
 
-`whitehalo` is the lightweight PyPI package for Halo. It installs in seconds on
-Python 3.12+ with zero PyTorch, Transformers, or CUDA builds on the host, and
-launches training jobs and tools inside Halo's prebuilt container images.
+`whitehalo` is the PyPI package that runs Halo's training jobs and tools inside
+its prebuilt container images. It needs Python 3.12 or newer and no PyTorch,
+Transformers or CUDA build on the host. Its one dependency is `msgspec` with its YAML extra (PyYAML), and it
+makes its HTTP calls with the standard library.
 
-- **On a host machine:** talks to Docker (local Unix socket, rootless Docker,
-  Docker Desktop, active Docker context, or remote TCP/HTTPS `DOCKER_HOST`) or
-  rootless/rootful Podman (socket or daemonless CLI), checks host readiness,
-  pulls the architecture-matched image from Amazon ECR Public, and wires all
-  required container flags (`--gpus` or Podman CDI `--device nvidia.com/gpu`,
-  `--ipc=host`, `--shm-size=128g`, ulimits, scratch mounts, `.env`).
-- **Inside a Halo container:** detects the container runtime automatically and
-  dispatches directly to `halo launch` / `halo run` without nested containers.
-- **Zero-clone or local fork:** runs built-in recipes straight from the image's
-  `/workspace` while persisting checkpoints on the host (`./checkpoints`), or
-  bind-mounts your local Halo checkout over `/workspace` when modifying Halo
-  code.
+On a host, `whitehalo` talks to Docker or Podman, checks that the host is ready
+and pulls the image that matches your GPU architecture from Amazon ECR Public.
+It writes the container flags for you: `--gpus` (CDI
+`--device nvidia.com/gpu` on Podman), `--ipc=host`, `--shm-size=128g`, the
+ulimits, the scratch mounts and `.env`. Docker can be the local or rootless
+socket, Docker Desktop, the active Docker context or a remote `DOCKER_HOST`.
+Podman can be rootless or rootful, through its socket or the daemonless CLI.
+
+Inside a Halo container, `whitehalo` runs `halo launch` or `halo run` directly,
+with no nested container.
 
 ## Install
 
@@ -39,10 +38,20 @@ whitehalo setup
 # Include vLLM or SGLang rollout server images for online/environmental GRPO
 whitehalo setup --with-vllm
 whitehalo setup --with-sglang
+# The vLLM image that serves Inkling 2
+whitehalo setup --with-vllm-inkling2
 
-# Target rootless Podman explicitly
+# Use Podman, rootless or rootful, instead of Docker
 whitehalo setup --engine podman
 ```
+
+By default `setup` pulls the tags of the release the package pins: `whitehalo`
+1.3.0 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or
+`hopper-1.3.0`. It tags each image locally twice, as `halo:blackwell-1.3.0` and
+`halo:blackwell` for example, unless you pass `--no-retag`. `--version` pulls
+another release and `--moving` the moving tags. `whitehalo images` shows which
+of these images you have, and `whitehalo jobs` lists the Halo containers that
+are running (`--all` adds stopped ones).
 
 ## Launch training, tools, and shells
 
@@ -64,10 +73,19 @@ whitehalo probe-server http://127.0.0.1:8000
 whitehalo shell
 ```
 
-When run outside a Halo git checkout, `whitehalo launch` mounts
-`./checkpoints` at `/workspace/checkpoints` (or mounts any explicit
-`--output_dir` path) so saved checkpoints survive `--rm`. Inside a cloned Halo
-repo—or with `--repo /path/to/halo`—it mounts that checkout at `/workspace`.
+`-n`, `-a`, `-p`, `--numa-binding` and `--halo-rollout-backend` work as they do
+for [`halo launch`](cli.md#halo-launch). `launch` and `shell` give the
+container every GPU, while `run` gives it none: pass `--gpus all` or
+`--gpus 0,1` to a tool that needs a GPU. Your `~/.aws` is not mounted unless
+you pass `--aws auto`, or `--aws <dir>` for another directory; it mounts
+read-only at `/root/.aws`.
+
+Outside a Halo checkout, `whitehalo launch` runs the recipes in the image's own
+`/workspace`. It mounts `./checkpoints` at `/workspace/checkpoints`, or any
+explicit `--output_dir` path, so saved checkpoints survive `--rm`. Run from the
+root of a Halo checkout (a directory with `halo/`, `scripts/training/` and
+`pyproject.toml`), or given `--repo /path/to/halo`, it mounts that checkout at
+`/workspace`.
 The image keeps its release's dependencies, so a checkout of `main` between
 releases needs an image built from it ([Installation](installation.md#2-get-the-image)).
 Build one in the checkout with `make build-blackwell` or `make build-hopper`, and
@@ -95,8 +113,9 @@ itself: one that starts with `DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`,
 Every value is stored in the container's configuration, where `docker inspect`
 shows it to anyone who can reach the daemon.
 
-`DOCKER_HOST` and `CONTAINER_HOST` take `unix://`, `tcp://`, `http://` and
-`https://`. An `ssh://` host, or a `DOCKER_CERT_PATH` that is not a directory,
+`DOCKER_HOST` takes `unix://`, `tcp://`, `http://` and `https://`. Podman's
+`CONTAINER_HOST` takes the same schemes except `https://`. An `ssh://` host, an
+`https://` host under Podman, or a `DOCKER_CERT_PATH` that is not a directory
 fails the first command that needs the engine with exit code 2. `probe-server`,
 `version`, `schema` and all commands inside a Halo container never read them.
 
@@ -173,15 +192,15 @@ with wh.HaloClient() as client:
 
 ## Agent-native CLI interface
 
-- **Structured JSON responses:** pass `--format json` (or pipe stdout, which
-  switches to JSON automatically). Progress and diagnostics go to `stderr`;
-  `stdout` carries pure `msgspec.json`.
-- **Self-describing JSON Schema:** `whitehalo schema all` (or
-  `whitehalo schema launch`) prints draft 2020-12 JSON Schema for all request,
-  response, and error structs.
-- **Structured request input:** every command accepts
-  `--request-json <json-or-@file>` validated strictly by `msgspec`.
-- **Deterministic exit codes:** `0` OK, `1` runtime failure, `2` usage/config
+- `--format json`, or a stdout that is not a terminal, prints JSON on stdout
+  and sends progress and diagnostics to stderr. `WHITEHALO_FORMAT=json` or
+  `text` sets the default.
+- `whitehalo schema all` (or `whitehalo schema launch`, one per command) prints
+  the draft 2020-12 JSON Schema of the request, response and error structs.
+- Every command but `schema` and `version` takes
+  `--request-json <json-or-@file>`, validated strictly by `msgspec`. Only
+  `--format` may go beside it.
+- Exit codes: `0` OK, `1` runtime failure, `2` usage/config
   error, `10` CLI missing, `11` engine not running, `12` socket permission
   denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image
   missing, `16` scratch unavailable, `17` rollout server unreachable, `18`
@@ -191,6 +210,8 @@ with wh.HaloClient() as client:
 
 ## See also
 
-- [Installation](installation.md) — manual Docker pull, `.env`, and scratch setup.
-- [The `halo` CLI](cli.md) — in-container `halo launch` and `halo run` flags.
-- [Rollout servers](rollout-servers.md) — serving vLLM or SGLang for online RL.
+- [Installation](installation.md) covers the manual Docker pull, `.env` and
+  scratch setup.
+- [The `halo` CLI](cli.md) lists the `halo launch` and `halo run` flags.
+- [Rollout servers](rollout-servers.md) covers serving vLLM or SGLang for
+  online RL.
