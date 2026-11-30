@@ -111,7 +111,7 @@ cat <<PLAN
         ${pink}./$dir${plain}         a clone of the private repository, on a branch "work"
 
       ${green}green${plain} is public, ${pink}pink${plain} is private. Then it asks you to install the $APP app on the two
-      repositories. Nothing existing is changed or deleted.
+      repositories. Nothing existing is deleted, and it asks before changing anything.
 PLAN
 if [ "$yes" -ne 1 ]; then
   printf '\n      Go ahead? [y/N] '
@@ -145,6 +145,12 @@ fi
 private_id=$(gh api "repos/$login/$name" --jq .id)
 
 if [ -d "$dir/.git" ]; then
+  # only a checkout this script made, or a clone of Halo, is reused: its remotes are about to change
+  origin_url=$(git -C "$dir" remote get-url origin 2>/dev/null || true)
+  case "${origin_url%.git}" in
+    "https://github.com/$login/$name"|"git@github.com:$login/$name"|"https://github.com/$UPSTREAM"|"git@github.com:$UPSTREAM") ;;
+    *) stop "./$dir is another git repository (origin: ${origin_url:-none}). Choose another folder with --dir." ;;
+  esac
   skip "./$dir"
   cd "$dir"
 else
@@ -155,6 +161,7 @@ else
   ok "cloned Halo into ${pink}./$dir${plain}"
 fi
 git remote set-url origin "https://github.com/$login/$name.git"
+git config --unset-all remote.origin.pushurl 2>/dev/null || true  # pushes go to the private repository only
 git remote get-url public >/dev/null 2>&1 || git remote add public "https://github.com/$login/halo.git"
 git remote get-url halo >/dev/null 2>&1 || git remote add halo "https://github.com/$UPSTREAM.git"
 if [ -z "$(git_gh ls-remote --heads origin main)" ]; then
@@ -173,6 +180,17 @@ if [ ! -f .halo/submission.yaml ]; then
   cp "$package/submission.yaml" .halo/submission.yaml
 fi
 if grep -q '^base_commit: ""' .halo/submission.yaml; then
+  # The bot accepts a base only if the public fork has it. An older fork does not have the latest Halo yet.
+  # gh prints GitHub's error on standard output, so a failed call counts as unknown whatever it printed
+  if in_fork=$(gh api "repos/$login/halo/compare/main...$base" --jq .status 2>/dev/null); then :; else in_fork=unknown; fi
+  if [ "$in_fork" != behind ] && [ "$in_fork" != identical ]; then
+    printf '      Your public fork %s/halo does not have Halo %s yet.\n' "$login" "$(printf %.12s "$base")"
+    confirm "Sync it with $UPSTREAM now (GitHub's Sync fork)?" \
+      || stop "base_commit is not set. Sync $login/halo with $UPSTREAM on GitHub, then run the script again."
+    gh api --method POST "repos/$login/halo/merge-upstream" -f branch=main --silent \
+      || stop "GitHub could not sync $login/halo. Press Sync fork on https://github.com/$login/halo, then run the script again."
+    ok "synced ${green}$login/halo${plain} with $UPSTREAM"
+  fi
   sed "s/^base_commit: \"\"/base_commit: \"$base\"/" .halo/submission.yaml > .halo/submission.yaml.new
   mv .halo/submission.yaml.new .halo/submission.yaml
   ok "set base_commit in .halo/submission.yaml to Halo $(printf %.12s "$base")"
@@ -196,7 +214,9 @@ read -r _
 
 cat <<DONE
 
-${green}Ready.${plain} You are in ./$dir on the branch "work".
+${green}Ready.${plain} Your private copy is checked out on the branch "work". Go there first:
+
+    cd $(printf %q "$PWD")
 
   To submit:
     1. do your work and fill .halo/submission.yaml
