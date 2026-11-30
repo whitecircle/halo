@@ -205,7 +205,8 @@ def test_numeric_match_rejects_expressions_and_hedges(predicted, expected):
         ("1008", "999"),
         ("101", "100"),
         ("2017", "2016"),
-        ("49%", "50%"),  # an integer percent caps at 0.005
+        ("49%", "50%"),
+        ("201%", "200%"),  # an integer percent caps at 0.005, inside the 1% band
     ],
 )
 def test_numeric_match_pays_an_integer_gold_no_other_integer(predicted, expected):
@@ -220,9 +221,12 @@ def test_numeric_match_pays_an_integer_gold_no_other_integer(predicted, expected
         ("902.6", "902", False),
         ("901.9999999", "902", True),  # float noise
         ("50.4%", "50%", True),
+        ("75.6%", "75%", False),  # 0.006 off, inside the 1% band and past the 0.005 cap
         ("4.0033", "4.003334361", True),  # a gold with a decimal point keeps the 1% band
         ("0.54", "0.5", False),
         ("12", "12.1", True),
+        ("895", "902.0", True),  # a decimal gold keeps the 1% band past 0.5
+        ("124.5", "123.45", True),
         ("1010", "1e3", True),  # so does one with an exponent
     ],
 )
