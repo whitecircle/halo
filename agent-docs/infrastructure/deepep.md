@@ -5,10 +5,10 @@ NCCL fallback: without DeepEP, `DeepEPDispatcher.__init__` raises an `ImportErro
 other mode runs without it. The images ship it; this page is the from-source runbook and the runtime
 reference.
 
-The images pin **DeepEP V2 at commit `af9a040`**, built with `TORCH_CUDA_ARCH_LIST=9.0+PTX` on both. That
+The images pin DeepEP V2 at commit `af9a040`, built with `TORCH_CUDA_ARCH_LIST=9.0+PTX` on both. That
 list governs only the ahead-of-time `legacy` (V1) kernels in `deep_ep._C`. The `elastic` V2
 dispatch/combine kernels ship as sources (`deep_ep/include/deep_ep/impls/*.cuh`) and JIT-compile for
-the live device, which is why the image keeps the full CUDA toolkit and the arch list needs no
+the live device, which is why the image keeps the full CUDA toolkit and the architecture list needs no
 Blackwell entry.
 
 V2 runs EP through `deep_ep.ElasticBuffer`: the **NCCL Gin** backend (GPU-Initiated Networking over
@@ -65,41 +65,46 @@ defaults are cataloged in
 
 `CUDA_DEVICE_MAX_CONNECTIONS=1` (an image `ENV`) serializes device work onto one hardware queue. It is
 the setting the EP suites are validated with, and the trainer warns at startup when it differs. No
-supported shape is known to need it: on 8 GPUs, `ep_size=2` (four 2-rank dispatch groups) and
-`ep4+etp2` (two 4-rank groups) each train 120 steps cleanly at `8` too (gpt-oss-20b, seq 4096, Halo 1.1.0). It
-costs no throughput: against `8`, `ep_size=8` reads +1.5% and `ep_size=2` +0.2% (8× B300, gpt-oss-20b, seq
-4096, batch 1, GC on, Halo 1.1.0). The driver latches it at `cuInit`, so a launch outside the image exports it
+supported shape is known to need it. On 8 GPUs, `ep_size=2` (four 2-rank dispatch groups) and `ep4+etp2` (two 4-rank
+groups) each train 120 steps cleanly at `8` too, on gpt-oss-20b at sequence length 4096 (Halo 1.1.0). It
+costs no throughput: against `8`, `ep_size=8` reads +1.5% and `ep_size=2` +0.2% (8× B300, gpt-oss-20b, sequence
+length 4096, batch 1, GC on, Halo 1.1.0). The driver latches it at `cuInit`, so a launch outside the image exports it
 before the process starts. It does not make the racy single-domain multi-group shape safe
 ([EP grouping](#ep-grouping-what-is-reliable)).
 
-**These must agree across every rank of the job**: `HALO_EP_CAPACITY_DEDUP`,
-`HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`,
-`HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK`, `HALO_GRAD_BUCKET_MB`, `HALO_CHECKPOINT_WRITE_THREADS`, `HALO_CHECKPOINT_WRITERS_PER_NODE`,
-`DIST_NCCL_TIMEOUT_MINUTES`, `DIST_STORE_TIMEOUT_HOURS`, `DIST_FS_PROBE_TIMEOUT_SECONDS`, `EP_DISABLE_GIN`,
-`FLASH_ATTENTION_DETERMINISTIC`, `HALO_FLEX_SLIDING`, `HALO_FP32_MATMUL_PRECISION`, `HALO_WEIGHT_SYNC_GATHER_AHEAD`, `HALO_WEIGHT_SYNC_PARITY_PROBE`. A divergence is a hang
-or a silent drift, not a slow run: the dedup changes how many
-collectives a rank runs, the grad-bucket size sets the chunk boundaries of the bucketed gradient
-reductions (EP, TP and QLoRA alike), the write-thread count decides whether a rank refuses a save its
-peers have entered (a negative count raises on every rank once the ranks agree), the timeouts decide
-which rank gives up on a join first (the survivors then die on the next collective and blame it) and how
-long each rank looks for the filesystem probe's file, transformers' determinism switch picks a head_dim-256 model's attention backend (FA4 or its
-fallback, [Flash Attention](../optimization/flash-attention.md#model-specific-handling)), the flex-sliding
-switch an SDPA run's backend, the matmul precision whether a rank's fp32 matmuls round through TF32, the
-writers-per-node count which ranks retain which chunks of a gathered save, the weight-sync gather-ahead the
-order in which a push issues its expert gathers, the parity probe whether a rank runs the first push's probe
-forward, and the rest are wire parameters both ends of the all-to-all share.
+These must agree across every rank of the job, because a divergence is a hang or a silent drift rather than a slow
+run:
+
+- `HALO_EP_CAPACITY_DEDUP` changes how many collectives a rank runs.
+- `HALO_GRAD_BUCKET_MB` sets the chunk boundaries of the bucketed gradient reductions (EP, TP and QLoRA alike).
+- `HALO_CHECKPOINT_WRITE_THREADS` decides whether a rank refuses a save its peers have entered; a negative count
+  raises on every rank once the ranks agree. `HALO_CHECKPOINT_WRITERS_PER_NODE` decides which ranks retain which
+  chunks of a gathered save.
+- `DIST_NCCL_TIMEOUT_MINUTES` and `DIST_STORE_TIMEOUT_HOURS` decide which rank gives up on a join first, and the
+  survivors then die on the next collective and blame it. `DIST_FS_PROBE_TIMEOUT_SECONDS` sets how long each rank
+  looks for the filesystem probe's file.
+- `FLASH_ATTENTION_DETERMINISTIC`, transformers' determinism switch, picks a head_dim-256 model's attention backend,
+  FA4 or its fallback ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)).
+  `HALO_FLEX_SLIDING` picks an SDPA run's backend, and `HALO_FP32_MATMUL_PRECISION` decides whether a rank's fp32
+  matmuls round through TF32.
+- `HALO_WEIGHT_SYNC_GATHER_AHEAD` sets the order in which a push issues its expert gathers, and
+  `HALO_WEIGHT_SYNC_PARITY_PROBE` whether a rank runs the first push's probe forward.
+- `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`, `HALO_DEEPEP_NUM_SMS`, `HALO_DEEPEP_NUM_QPS`,
+  `HALO_DEEPEP_GIN_MAX_TOKENS_PER_RANK` and `EP_DISABLE_GIN` are wire parameters both ends of the all-to-all share.
 
 `agree_rank_uniform_env` (`halo/distributed/rank_uniform_env.py`) gathers them after the device bind and
-**before the weight load**, and `load_distributed_model` repeats it as a latched backstop; a mismatch
+before the weight load, and `load_distributed_model` repeats it as a latched backstop; a mismatch
 raises `Rank-uniform toolkit environment differs across ranks` with rank 0's values. It compares the
 resolved settings, so a knob left unset and one exported at its default are the same; `EP_DISABLE_GIN`,
 which DeepEP reads as a raw string, is compared as one with a blank export reading as unset, and
 `FLASH_ATTENTION_DETERMINISTIC` by transformers' own rule (only `1` turns it on).
 
 The NCCL watchdog (`DIST_NCCL_TIMEOUT_MINUTES`) applies to every group the EP config creates. It does
-**not** bound the dispatch/combine barrier, a GPU spin-wait on DeepEP's own budget,
-`HALO_DEEPEP_GPU_TIMEOUT_SECONDS` (default 100, long enough for FA4's first-use JIT and transient host
-stalls). That budget **bounds rank skew, not idle time**: the clock starts when a rank enters the
+not bound the dispatch/combine barrier, a GPU spin-wait on DeepEP's own budget,
+`HALO_DEEPEP_GPU_TIMEOUT_SECONDS` (default 100, long enough for transient host stalls and for an FA4 kernel that a
+failed load-time warm-up leaves to compile at first use).
+
+That budget bounds rank skew, not idle time: the clock starts when a rank enters the
 barrier, so a gap between steps is invisible to it. A single-writer checkpoint can exceed it at scale,
 so every save path and the teardown fence on a host-side collective first, under the much larger
 watchdog. Raise the budget only for a legitimately skewed phase that outlasts it; a raise also delays
@@ -107,23 +112,23 @@ how fast a genuine hang surfaces.
 
 ## Buffer sizing
 
-`ElasticBuffer` is sized from the **global max** per-rank token count, so the dispatcher all-reduces
+`ElasticBuffer` is sized from the global max per-rank token count, so the dispatcher all-reduces
 that max before it builds or grows the buffer. Sizing is grow-only, and the capacity rounds up to 256
 tokens.
 
 Every MoE layer in one forward sees the same count, so with `HALO_EP_CAPACITY_DEDUP` on (the default)
 the first MoE layer all-reduces the capacity and the rest reuse it, dropping N−1 collectives and their
-`.item()` syncs per forward. A forward pre-hook on the model EP patched (or the stage PP builds) and on the
-trainer's top-level model opens each forward's scope (`capacity_scope`, a `CapacityScope` in
-`halo/distributed/expert_parallel/deepep/capacity.py`), so the first-layer miss lands on every rank
-together. The first hooked forward entered inside another shares that one's scope, so the generation advances once
-per forward whether a wrapper calls the patched model as a module (`PeftModel`, `UlyssesModel`) or through
-`.forward()`, which runs none of its hooks; a second pass through the patched model inside one forward opens its
-own. A paired forward hook marks where a hooked forward ends, also when it raises an `Exception`, and a
-gradient-checkpointing recompute reruns layers only, outside every hooked forward. A caller entering the backbone
-directly
-(the chunked log-prob path peels the hidden-state backbone off the wrapper) opens its own scope with
-`bump_forward_generation()`.
+`.item()` syncs per forward. A forward pre-hook opens each forward's scope (`capacity_scope`, a `CapacityScope` in
+`halo/distributed/expert_parallel/deepep/capacity.py`), so the first-layer miss lands on every rank together. The
+hook sits on the model EP patched, or the stage PP builds, and on the trainer's top-level model.
+
+The first hooked forward entered inside another shares that one's scope, so the generation advances once per forward
+whether a wrapper calls the patched model as a module (`PeftModel`, `UlyssesModel`) or through `.forward()`, which
+runs none of its hooks. A second pass through the patched model inside one forward opens its own scope. A paired
+forward hook marks where a hooked forward ends, also when it raises an `Exception`, and a gradient-checkpointing
+recompute reruns layers only, outside every hooked forward. A caller that enters the backbone directly opens its own
+scope with `bump_forward_generation()`, as the chunked log-prob path does when it peels the hidden-state backbone off
+the wrapper.
 
 A layer that dispatches more tokens than the cached capacity raises rather than under-size the wire
 buffer: a model whose later MoE layers dispatch more than its first (no family in the roster does), or
@@ -131,15 +136,15 @@ a forward that never opened its own scope. The check is rank-local, so the rank 
 raises while its peers wait in the dispatch for `HALO_DEEPEP_GPU_TIMEOUT_SECONDS`.
 `HALO_EP_CAPACITY_DEDUP=0` sizes every layer with its own all-reduce.
 
-**One buffer per EP group, on both backends.** Every EP layer dispatching the same shape on the same
-group shares one arena (under `HALO_EP_CAPACITY_DEDUP=0` each layer keeps its own elastic one): `_ElasticArena` is keyed on group, padded hidden, top-k, QP count and
-deterministic mode, `_LegacyArena` on group and buffer bytes. Sharing is safe because a dispatch copies
+Every EP layer that dispatches the same shape on the same group shares one arena, on both backends; under
+`HALO_EP_CAPACITY_DEDUP=0` each layer keeps its own elastic arena. `_ElasticArena` is keyed on group, padded hidden,
+top-k, QP count and deterministic mode, `_LegacyArena` on group and buffer bytes. Sharing is safe because a dispatch copies
 its results into allocator-owned tensors and the handle carries the routing layout, not buffer state,
 so a later layer leaves an earlier layer's pending backward intact (bit-exact against per-layer
-arenas: `tests/gpu/parallelism/ep/test_ep_shared_arena.py`). Unshared, V1's buffer alone is ~100 MiB per
+arenas: `tests/gpu/parallelism/ep/test_ep_shared_arena.py`). Unshared, V1's buffer alone is about 100 MiB per
 layer at `hidden=4096`/`ep4`, token-count-independent: 5.9 GiB across 60 layers.
 
-The elastic arena **grows with `ep_size`**: it is a receive-side region sized for every peer sending
+The elastic arena grows with `ep_size`: it is a receive-side region sized for every peer sending
 its whole batch.
 
 ```text
@@ -153,32 +158,34 @@ factor, sub-linearly. Treat the formula as an upper bound cross-node and as the 
 single-domain group (an NVL72 `ep64` is single-domain;
 [Large-scale scenarios](../parallelism/large-scale-scenarios.md#per-rank-memory-model)).
 
-**Budget the retained generations.** The capacity latches to the largest count any rank of the group
-has presented, so the first oversized batch, or a larger `per_device_eval_batch_size` at the first
-eval, raises it for the rest of the run. A grow *retires* the previous arena rather than freeing it (an
-in-flight microbatch's backward may still name it); the trainer frees the retired arenas once the
-optimizer step's last backward is done, on every rank of the group. Within the step that grew, the group
-holds the **sum** of the capacities it grew through (~4 GiB per generation at `ep64` with 8k
-tokens/rank), and from the next step only the live arena. A build or grow takes the tokens/rank the forward
-needs times 1.5 (`ARENA_HEADROOM`, a constant so every rank sizes alike), rounded up to 256 and held across NVLink
-domains to the largest aligned capacity the Gin ceiling allows (a group within one domain has no ceiling), so a rising
-high-water mark rebuilds the arena a few times per run, and an arena already at the Gin ceiling takes no headroom. The capacity dedup still caches the exact need, and the legacy arena is never grown. Each growth still
-rebuilds the arena: pack the corpus, or let the first forward present the run's maximum tokens per rank. The
-`DeepEP arena grew …` line (once per EP group, old and new capacity) marks each one;
-`tests/gpu/profiling/bench_ep_arena_headroom.py` times dispatch and combine at an exact and a headroomed capacity. Packed batches above batch 1 flatten to a
-row of variable width, so a later step can still set a new high-water mark, bounded by
-`per_device_train_batch_size × max_length`.
+The capacity latches to the largest count any rank of the group has presented, so the first oversized batch, or a
+larger `per_device_eval_batch_size` at the first eval, raises it for the rest of the run. A grow retires the previous
+arena rather than freeing it, since an in-flight microbatch's backward may still name it; the trainer frees the
+retired arenas once the optimizer step's last backward is done, on every rank of the group. Within the step that
+grew, the group holds the sum of the capacities it grew through (about 4 GiB per generation at `ep64` with 8k
+tokens per rank), and from the next step only the live arena.
+
+A build or grow takes the tokens per rank the forward needs times 1.5 (`ARENA_HEADROOM`, a constant so every rank
+sizes alike), rounded up to 256. Across NVLink domains it is held to the largest aligned capacity the Gin ceiling
+allows; a group within one domain has no ceiling. So a rising high-water mark rebuilds the arena a few times per run,
+and an arena already at the Gin ceiling takes no headroom. The capacity dedup still caches the exact need, and the
+legacy arena is never grown.
+
+Each growth still rebuilds the arena: pack the corpus, or let the first forward present the run's maximum tokens per
+rank. The `DeepEP arena grew …` line (once per EP group, old and new capacity) marks each one, and
+`tests/gpu/profiling/bench_ep_arena_headroom.py` times dispatch and combine at an exact and a headroomed capacity.
+Packed batches above batch 1 flatten to a row of variable width, so a later step can still set a new high-water
+mark, bounded by `per_device_train_batch_size × max_length`.
 
 **Freeing a buffer is a collective**, so it never happens from a Python finalizer: a rank that enters
 the NVLink barrier alone on its garbage collector's schedule burns the whole
 `HALO_DEEPEP_GPU_TIMEOUT_SECONDS` and aborts with `cudaErrorLaunchFailure`. A dropped dispatcher only
 relinquishes its claim. `destroy_all_dispatchers()`
 (`halo/distributed/expert_parallel/deepep/dispatcher.py`) barriers, drops every live claim and frees
-every buffer in build order, claimed or not; every other free (the `free_unclaimed_ep_buffers()` sweep,
-a layer's `destroy()` under `cleanup_ep`, a top-k or determinism change moving a layer to a new buffer)
-happens only once no rank of the buffer's group claims it
-(`tests/cpu/parallelism/test_ep_buffer_teardown_order.py`,
-`tests/gpu/parallelism/ep/test_ep_buffer_gc_safety.py`). It must run **before**
+every buffer in build order, claimed or not. Every other free happens only once no rank of the buffer's group
+claims it: the `free_unclaimed_ep_buffers()` sweep, a layer's `destroy()` under `cleanup_ep`, and a top-k or
+determinism change moving a layer to a new buffer (`tests/cpu/parallelism/test_ep_buffer_teardown_order.py`,
+`tests/gpu/parallelism/ep/test_ep_buffer_gc_safety.py`). It must run before
 `dist.destroy_process_group()`: Gin frees the symmetric heap through the group communicator, and the
 reverse order raises `cudaErrorIllegalAddress`.
 
@@ -204,12 +211,12 @@ gpt-oss-20b `ep2`). Legacy runs 9,826 tok/s/GPU against elastic's 11,896 at `ep8
 GC on, 8× B300, [1.2.0](../optimization/throughput-benchmarks.md#120-against-110));
 `tests/gpu/profiling/bench_ep_buffer_backends.py` A/Bs the two.
 
-Pick **`legacy`** for long-context `ep8` within a node: on gpt-oss-20b, elastic `ep8` at extreme tokens/rank
-(≥~64k·b1) fails at step 1, its combine barrier racing FSDP2's reduce-scatter into a deadlock, while legacy's
-CUDA-IPC buffer has no such barrier and trains `ep8` at 64k. EP+CP is the other long-context `ep8` path. Elastic `ep8`
+Pick `legacy` for long-context `ep8` within a node. On gpt-oss-20b, elastic `ep8` at 64k tokens per rank or more at
+batch 1 fails at step 1, its combine barrier racing FSDP2's reduce-scatter into a deadlock. Legacy's CUDA-IPC buffer
+has no such barrier and trains `ep8` at 64k. EP+CP is the other long-context `ep8` path. Elastic `ep8`
 ran Qwen3.6-35B at `max_length` 65,536, about 63,200 tokens per rank, with no fault over its 8 steps, at
 [8,113 tok/s/GPU](../optimization/throughput-benchmarks.md#recipes-and-real-text). That row sits just under the
-threshold, so it says nothing about elastic past ~64k tokens per rank.
+threshold, so it says nothing about elastic past about 64k tokens per rank.
 
 `legacy` is intranode-only: `ParallelismConfig` rejects it for an EP group spanning NVLink domains, for
 a dispatch group wider than 8 or than `gpus_per_node`, and for a width outside DeepEP V1's tuned rank
@@ -217,7 +224,7 @@ table (`DEEPEP_V1_CONFIG_RANKS`). The dispatcher re-applies the rules for a hand
 `gpus_per_node` bound is what refuses a node-local group spanning OS nodes (an NVL72 `ep8` over 4-GPU
 trays), since the V1 buffer is built with `num_rdma_bytes=0`.
 
-**Deterministic dispatch.** Under `full_determinism` the `elastic` buffer is built with
+Under `full_determinism` the `elastic` buffer is built with
 `deterministic=True`; a cross-domain group (hybrid kernels, no deterministic mode) is refused
 ([Expert Parallelism → Determinism](../parallelism/expert-parallelism.md#determinism)).
 
@@ -225,49 +232,52 @@ trays), since the V1 buffer is built with `num_rdma_bytes=0`.
 
 `ElasticBuffer` computes the SM count from the MoE shape (`get_theoretical_num_sms(num_experts,
 num_topk)`); when that divides by zero on an inter-node Blackwell topology the dispatcher warns and
-uses 24. `HALO_DEEPEP_NUM_SMS=<n>` pins it to A/B the comm/compute split; sweep per shape.
+uses 24. `HALO_DEEPEP_NUM_SMS=<n>` pins it to A/B the communication/compute split; sweep per shape.
 
 The pin applies to both backends: elastic passes it per call, legacy through `Buffer.set_num_sms`
-before V1 reads its per-rank `Config` tables. V1 splits SMs into send/recv channel pairs, so an **odd**
-pin is rejected at buffer creation. `HALO_DEEPEP_NUM_QPS` is elastic-only (legacy warns): the pin is
-allocated on the buffer and passed to every dispatch **and** combine, since dispatch asserts
-`num_qps <= num_allocated_qps` (17 automatic, 65/129 in hybrid mode) and a combine inherits only
+before V1 reads its per-rank `Config` tables. V1 splits SMs into send/recv channel pairs, so an odd
+pin is rejected at buffer creation. `HALO_DEEPEP_NUM_QPS` is elastic-only, and legacy warns on it. The pin is
+allocated on the buffer and passed to every dispatch and combine: dispatch asserts
+`num_qps <= num_allocated_qps` (17 automatic, 65/129 in hybrid mode), and a combine inherits only
 `num_sms` from the handle.
 
 ## Dispatch cost
 
-The **dispatch** computes the routing layout and exchanges per-expert receive counts across the group. The
+The dispatch computes the routing layout and exchanges per-expert receive counts across the group. The
 combine reuses that layout through the `handle`. The count exchange earns its cost: the local GEMM processes only
 real tokens instead of a capacity-padded buffer. Within one NVLink domain and on uniform token ids the dispatch is
 9–13% of the EP phases (8× B300, forward and recompute), and at `ep8` the combine's larger share is mostly the wait for
-the busiest rank ([measured split](../optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)). Levers:
-`HALO_EP_SHARED_OVERLAP=1` hides part of the dispatch behind the shared-expert MLP (+2.1–2.5% on Qwen3.5-35B-A3B and
-Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients; it cost 4.6% on Qwen3.5-122B-A10B
-`ep8` with activation offload at 64k), and
-`HALO_DEEPEP_NUM_SMS` tunes the split.
+the busiest rank ([measured split](../optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
+
+`HALO_EP_SHARED_OVERLAP=1` hides part of the dispatch behind the shared-expert MLP. It gained 2.1–2.5% on
+Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
+Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
 
 ## Dispatch token ceiling
 
 A dispatch within one NVLink domain has no token ceiling: `ElasticBuffer` addresses its wire buffer with 64-bit
 offsets, and the legacy buffer streams any length through a fixed-size chunked pipeline. The only ceiling is
-cross-node Gin at ~8k tokens/rank ([EFA](#expert-parallelism-over-aws-efa)). What bounds a long single-domain
+cross-node Gin at about 8k tokens per rank ([EFA](#expert-parallelism-over-aws-efa)). What bounds a long single-domain
 sequence is memory and, for elastic `ep8`, the combine-barrier deadlock under
 [Transport backend](#transport-backend).
 
-The Gin ceiling is also applied before any weight is read: `reject_unsupported_model` sizes the run's
-declared budget (`per_device_train_batch_size` × the row length, doubled for the trainers that forward
-chosen and rejected together) through the dispatcher's own
-capacity alignment and refuses it, naming the budget, the capacity and the EP group. The row length is
-`max_length`; unbounded, `max_prompt_length + max_completion_length` where the config bounds both, else
-the model's context window. Online GRPO takes `max_prompt_length` (script argument) plus `max_completion_length`;
-async GRPO takes `max_train_row_tokens` alone, as the turn and episode budgets bound what is sampled, not the tool
-and observation tokens a multi-turn row carries. Both also size `per_device_eval_batch_size` rows when an evaluation
-runs. SDPG adds the byte length of its hint template's literal text (a bound on its tokens) to that row, since its teacher forwards prompt, hint and completion; the answer a template names has no config bound and is not counted. A row with no such bound is judged against the context window on a group spanning NVLink domains only, so
-cross-node EP needs `max_prompt_length` or `max_train_row_tokens` at or under 8,192 tokens per row, while a
-node-local run with no bound declares nothing. The dispatcher's check stays the backstop for the batch in hand.
-`packed_microbatch_tokens` (either trainer) is a per-rank budget checked the same way at construction, and its planner
-caps every bin at the same Gin ceiling. Whether the Gin ceiling applies is
-decided by the NVLink **domain**: a rack-wide NVL72 group is not bound by it.
+The Gin ceiling is also applied before any weight is read. `reject_unsupported_model` sizes the run's declared
+budget through the dispatcher's own capacity alignment and refuses it, naming the budget, the capacity and the EP
+group. The budget is `per_device_train_batch_size` × the row length, doubled for the trainers that forward chosen and
+rejected together. The row length is `max_length`; unbounded, `max_prompt_length + max_completion_length` where the
+config bounds both, else the model's context window. The dispatcher's check stays the backstop for the batch in hand.
+
+Online GRPO takes `max_prompt_length` (script argument) plus `max_completion_length`. Async GRPO takes
+`max_train_row_tokens` alone, as the turn and episode budgets bound what is sampled, not the tool and observation
+tokens a multi-turn row carries. Both also size `per_device_eval_batch_size` rows when an evaluation runs.
+
+With a non-zero `sdpg_beta_base`, SDPG adds the byte length of its hint template's literal text, a bound on its tokens, to
+that row, since its teacher forwards prompt, hint and completion; the answer a template names has no config bound and
+is not counted. A row with no such bound is judged against the context window on a group spanning NVLink domains
+only. So cross-node EP needs `max_prompt_length` or `max_train_row_tokens` at or under 8,192 tokens per row, while a
+node-local run with no bound declares nothing. `packed_microbatch_tokens` (either trainer) is a per-rank budget
+checked the same way at construction, and its planner caps every bin at the same Gin ceiling. Whether the Gin ceiling
+applies is decided by the NVLink domain: a rack-wide NVL72 group is not bound by it.
 
 There is no lower "symmetric-window" ceiling. What carries long-context `ep8` is the int64 program offset
 in the fused GptOss SwiGLU kernel (`halo/kernels/fused_glu.py`): a skewed router piling >745k tokens
@@ -278,7 +288,7 @@ an OOM, not the all-to-all.
 
 ## How the toolkit drives it
 
-The toolkit drives `DeepEPDispatcher` (`halo/distributed/expert_parallel/deepep/dispatcher.py`), not the
+Halo drives `DeepEPDispatcher` (`halo/distributed/expert_parallel/deepep/dispatcher.py`), not the
 raw buffer: it claims a shared buffer through its backend, which picks the Gin or non-Gin path from the
 topology and sizes it lazily. `dispatch` / `combine` are autograd-aware: the dispatch backward is a
 combine, and the combine backward is a dispatch reusing the cached layout through the `handle`. Under
@@ -304,10 +314,11 @@ hand them on as `recv_counts`, the (token, expert) slots each local expert recei
 with the dispatch. On the grouped path their sum sizes the routing sort's outputs, and its counting sort
 takes the group offsets from its own histogram, so no count is copied to the device
 ([Grouped GEMM](../optimization/grouped-gemm.md)). The per-expert loop (`use_grouped_gemm: false`) selects
-each local expert's slots with a `nonzero_static` of that expert's count. Counts that disagree with the
-received ids where a path reads them (the sum on the grouped path, each count on the loop) trip a
-device-side assert (`torch._assert_async`, checked before any slot is placed): on CUDA it surfaces as a
-`device-side assert triggered` at the rank's next synchronizing call, and its peers then wait out DeepEP's
+each local expert's slots with a `nonzero_static` of that expert's count.
+
+Counts that disagree with the received ids where a path reads them, the sum on the grouped path and each count on
+the loop, trip a device-side assert (`torch._assert_async`, checked before any slot is placed). On CUDA it surfaces as
+a `device-side assert triggered` at the rank's next synchronizing call, and its peers then wait out DeepEP's
 timeout. Besides each dispatch's own wait, the EP layer code reads back only the first MoE layer's capacity
 all-reduce (`cap.item()`, once per forward; per layer under `HALO_EP_CAPACITY_DEDUP=0`) and, at
 `ep_size == 1` (`ep1`, pure ETP), where no dispatch counts exist, the loop's `torch.where` per local expert.
@@ -315,20 +326,20 @@ all-reduce (`cap.item()`, once per forward; per layer under `HALO_EP_CAPACITY_DE
 ### Hidden padding (`hidden % 256`)
 
 V2's TMA-vectorized combine kernel requires `hidden % 256 == 0`. The elastic backend zero-pads the
-feature dim to the next multiple of 256 on the wire (GPT-OSS 2880 → 3072) and slices it back as a
-row-strided view before results re-enter autograd, symmetrically in forward and backward, so gradients
-are exact and the MoE layer sees the real hidden. The view keeps its padded buffer alive, so the GC
-replay cache pins received tensors at the padded width, `padded/hidden − 1` more (≈6.7% on GPT-OSS,
-≈+0.5 GiB peak on gpt-oss-20b `ep8`; more on Gemma 4, 2816 → 3072), with the same extra transport
-bandwidth. Conforming models (Qwen3 MoE) and the legacy backend need no padding.
+feature dimension to the next multiple of 256 on the wire, from 2880 to 3072 on GPT-OSS. It slices the result back as
+a row-strided view before it re-enters autograd, symmetrically in forward and backward, so gradients are exact and
+the MoE layer sees the real hidden. The view keeps its padded buffer alive, so the GC
+replay cache pins received tensors at the padded width, `padded/hidden − 1` more: about 6.7% on GPT-OSS, about
+0.5 GiB more peak on gpt-oss-20b `ep8`, and more on Gemma 4, padded from 2816 to 3072. The transport carries the same
+extra bandwidth. Conforming models (Qwen3 MoE) and the legacy backend need no padding.
 
 ## Expert parallelism over AWS EFA
 
 Inter-node EP runs the Gin backend over RDMA, and DeepEP asserts `props.ginType != NCCL_GIN_TYPE_NONE`
 at the first dispatch. NCCL sources Gin from a plugin, a `libnccl-gin.so` exporting
 `ncclGinPlugin_v<N>` (the image builds `v13`). On Mellanox IB, Gin can be device-initiated (IBGDA);
-**AWS EFA has no IBGDA**, so it uses host-driven **proxy Gin** (`NCCL_GIN_TYPE=2`), copying completions
-to GPU memory through **GDRCopy**.
+AWS EFA has no IBGDA, so it uses host-driven **proxy Gin** (`NCCL_GIN_TYPE=2`), copying completions
+to GPU memory through GDRCopy.
 
 | Need | Provided by | Detail |
 |------|-------------|--------|
@@ -340,13 +351,13 @@ Without these, NCCL reports `globalGinSupport 0` / `GIN/Plugin: Failed to initia
 and DeepEP aborts with `NCCL GIN is unavailable`; `Failed to initialize GDRCopy` means the host lacks
 `/dev/gdrdrv`.
 
-Cross-node EP over EFA is bound by **proxy-Gin per-operation latency, not bandwidth**: the dispatch's
-layout exchange round-trips through a CPU proxy, and the cost scales with the number of cross-node
-operations (on two 8-GPU B300 nodes an NCCL all-to-all reaches about 173 GB/s of NCCL bus bandwidth, yet a measured per-step
-dispatch sits about 100× over what that bandwidth predicts). Three consequences:
+Cross-node EP over EFA is bound by proxy-Gin per-operation latency, not bandwidth. The dispatch's layout exchange
+round-trips through a CPU proxy, and the cost scales with the number of cross-node operations. On two 8-GPU B300
+nodes an NCCL all-to-all reaches about 173 GB/s of NCCL bus bandwidth, yet a measured per-step dispatch sits about
+100× over what that bandwidth predicts. Three consequences follow:
 
-- **Fewer cross-node partners per rank is faster.** On 2-node 8× B300 EFA, gpt-oss-20b at **`ep2`
-  global** (1 cross-node partner, 16 experts/GPU) ran ~2.4× the throughput of `ep16` (8 partners), at a
+- **Fewer cross-node partners per rank is faster.** On 2-node 8× B300 EFA, gpt-oss-20b at `ep2`
+  global (1 cross-node partner, 16 experts/GPU) ran about 2.4× the throughput of `ep16` (8 partners), at a
   batch shape the run did not record. `gptoss-20b-multinode-ep.yaml` at `ep16` (one 8,192-token row
   per rank, `gradient_accumulation_steps: 4`, loop path, `aux_loss`, no gradient checkpointing) runs
   3,636 tok/s/GPU at 8.97 s/step and a 55.4 GiB rank-0 allocated peak. The PP recipe's 15,715 is not
@@ -355,8 +366,8 @@ dispatch sits about 100× over what that bandwidth predicts). Three consequences
   `expert_tp_size` to shard those experts back down
   ([Expert Tensor Parallelism](../parallelism/expert-tensor-parallelism.md#process-groups-epetp-combo));
   the ETP partners share one batch, so tok/s/GPU falls as the ETP width grows.
-- **At most ~8k tokens/rank per dispatch.** Above that a proxy-Gin dispatch **wedges instead of
-  erroring**: on 2× 8× B300, 8,192 tokens/rank trains and 16,384 hangs, at `ep8` and `ep16`, `num_sms` 24
+- **At most about 8k tokens per rank per dispatch.** Above that a proxy-Gin dispatch wedges instead of
+  erroring: on 2× 8× B300, 8,192 tokens/rank trains and 16,384 hangs, at `ep8` and `ep16`, `num_sms` 24
   and 48. The receive counts never arrive, and the run dies in DeepEP's CPU wait (`Dispatch CPU wait ...
   received count 0`) or a GPU spin-wait (Xid 109 `CTX SWITCH TIMEOUT`, cascading into Xid 43 and an
   async `unspecified launch failure`). The dispatcher refuses a larger cross-node dispatch at buffer
@@ -386,7 +397,7 @@ nvcc needs ninja and the host compiler on `PATH`; use the full `PATH` export abo
 | `CUDA error: an illegal memory access` (Xid 31) at a large `num_max_tokens_per_rank` | An oversized dispatch faulting in the kernel on-stream; the DeepEP wire offsets are 64-bit, so check the activation kernels and memory first ([Dispatch token ceiling](#dispatch-token-ceiling)) → `per_device_train_batch_size: 1` for long trajectories, or shorten them |
 
 Under EP+ETP the EP group splits into `expert_tp_size` dispatch groups coupled by the strided expert-TP
-all-reduce, which must stay in **token space** (`SumGradAcrossGroup` before dispatch,
+all-reduce, which must stay in token space (`SumGradAcrossGroup` before dispatch,
 `SumAcrossGroup` after combine): a cross-group all-reduce between dispatch and combine deadlocks the
 coupled groups under FSDP2's multi-stream execution
 ([Expert-Tensor Parallelism](../parallelism/expert-tensor-parallelism.md)).
