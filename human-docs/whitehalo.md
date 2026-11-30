@@ -68,6 +68,10 @@ When run outside a Halo git checkout, `whitehalo launch` mounts
 `./checkpoints` at `/workspace/checkpoints` (or mounts any explicit
 `--output_dir` path) so saved checkpoints survive `--rm`. Inside a cloned Halo
 repo—or with `--repo /path/to/halo`—it mounts that checkout at `/workspace`.
+The image keeps its release's dependencies, so a checkout of `main` between
+releases needs an image built from it ([Installation](installation.md#2-get-the-image)).
+Build one in the checkout with `make build-blackwell` or `make build-hopper`, and
+pass it to `whitehalo launch` as `--image halo:blackwell` or `--image halo:hopper`.
 
 A config file outside a Halo checkout is mounted alone, read-only, at its own
 path. A dataset or template the config names beside it is missing in the
@@ -182,7 +186,8 @@ with wh.HaloClient() as client:
   denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image
   missing, `16` scratch unavailable, `17` rollout server unreachable, `18`
   unsupported host CPU architecture, `19` NVIDIA driver below R580, `20`
-  NVIDIA toolkit / Podman CDI missing, `21` low container storage.
+  NVIDIA toolkit / Podman CDI missing, `21` low container storage, `130`
+  interrupted.
 
 ## See also
 
