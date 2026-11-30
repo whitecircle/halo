@@ -94,6 +94,8 @@ class ServerFlags(NamedTuple):
     queued_request_cap: int | None = None
     # The engine's prefill/decode disaggregation role; "null" where it serves both.
     disaggregation_mode: str | None = None
+    # Whether the engine applies a text tower's llama-4 query scale (``llama_4_scaling_beta``), as the trainer does.
+    scales_llama_4_queries: bool | None = None
     # The engine's own launch facts (parallel sizes, batch caps, attention and graph modes), logged and never compared.
     extras: Mapping[str, object] = MappingProxyType({})
 
@@ -170,6 +172,12 @@ class WeightSyncClientBase(UpdateStream, ABC):
     UNSERVABLE_MODEL_TYPES: Mapping[str, str] = {}
     # ``model_type`` → the image patch (a name in ``ServerFlags.patches``) an update of the family needs.
     REQUIRED_PATCHES: Mapping[str, str] = {}
+    # Patch → what an update does on an image without it and what serves one with it, quoted in the refusal. A patch
+    # not listed leaves part of a push unapplied.
+    MISSING_PATCH_EFFECTS: Mapping[str, str] = {}
+    # The position the engine starts a text tower's llama-4 query scale from whatever the tower's config holds, as it
+    # reads no start off it, ``None`` where it reads the config's own.
+    FIXED_LLAMA_4_SCALE_START: int | None = None
     # Families whose exported router balancing bias the engine's loader drops at serve time.
     DROPPED_BALANCING_BIAS_MODEL_TYPES: frozenset[str] = frozenset()
     # ``model_type`` → why the engine accepts a thinking budget for the family that it can never enforce.
@@ -208,6 +216,7 @@ class WeightSyncClientBase(UpdateStream, ABC):
     # The launch flags a preflight refusal names as the remedy.
     IMAGE_REMEDY: str
     MOE_BACKEND_FLAG: str
+    CONTEXT_WINDOW_FLAG: str
     REASONING_PARSER_FLAG: str
     TOOL_PARSER_FLAG: str
     CHAT_TEMPLATE_FLAG: str

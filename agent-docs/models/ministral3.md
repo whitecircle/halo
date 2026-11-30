@@ -8,12 +8,12 @@ Per-axis support: the Ministral 3 row of the [compatibility matrix](README.md#co
 
 The releases load whole as `Mistral3ForConditionalGeneration` and train on the generic dense path under FSDP2. `text_only_model: true` is refused for `mistral3`, so every recipe loads the vision tower too. Text rows never reach it: its parameters keep `grad is None`, and a full fine-tune saves the tower and projector as they shipped ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
 
-Online and environmental GRPO refuse these releases before the load ([Rollout Servers → Construction gates](../infrastructure/rollout-servers.md#construction-gates)). How the Mistral 4 family's `mistral3` spelling resolves for a dense tower is on [Mistral4](mistral4.md).
+Online and environmental GRPO take a full-weight sync of these releases on both engines and refuse `rollout_adapter_sync` ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). How the Mistral 4 family's `mistral3` spelling resolves for a dense tower is on [Mistral4](mistral4.md).
 
 ## Recipe settings
 
 - **LoRA targets the language model by regex.** A name list (`q_proj`, …, `down_proj`) also matches Pixtral's attention and feed-forward, 168 more modules on both releases, and `all-linear` reaches the tower and the projector too. The LoRA recipe matches `.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))`.
-- **No packing.** The recipes keep `packing: false` until a flash isolation row shows packed documents stay apart on GPU (issue #225).
+- **Packing off in the recipes.** The recipes keep `packing: false`, as they were measured. Packed documents stay apart on a `ministral3` tower (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`), so a text run can turn packing on.
 - **`use_liger_kernel: false`.** Liger has no applier for this class, and a run with it on only warns.
 - **Completion marker `[/INST]`.** It immediately precedes the assistant content, and the span ends at `</s>`. The hub template adds its default system prompt to every conversation that has none, UltraChat's and Tulu-3's included, and that prompt states the day's date, so the same row renders differently on another day. The template refuses an empty assistant turn, and the preference trainers drop a pair with an empty reply before any template maps it ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so the preference recipes read the Tulu-3 mixture as published.
 

@@ -263,13 +263,24 @@ _PUSH_EXACT_REACH_ROWS = tuple(
         ("qwen4_exp_text", "sglang"),
     )
 )
-_PUSH_EXACT_DENSE_ROWS = tuple(
-    Row(
-        f"--family qwen3 --backend {backend}{layout}",
-        markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
-    )
-    for backend in ("vllm", "sglang")
-    for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+_PUSH_EXACT_DENSE_ROWS = (
+    *(
+        Row(
+            f"--family qwen3 --backend {backend}{layout}",
+            markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+    ),
+    # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
+    *(
+        Row(
+            f"--family mistral3 --backend {backend}{reach}",
+            markers=("gpu", "full", "2gpu", "vlm", "ministral3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for reach in ("", " --reach")
+    ),
 )
 
 _ENV_GRPO_4GPU_ROWS = (
@@ -380,6 +391,10 @@ MANIFEST: dict[str, TestSpec] = {
                 for family in _PACKED_DEFAULT_FAMILIES
             ),
             Row("--family qwen3", markers=("gpu", "core", "1gpu", "qwen3")),
+            *(
+                Row(f"--family ministral3{attn}", markers=("gpu", "core", "1gpu", "vlm", "ministral3"))
+                for attn in ("", " --attn flash_attention_2", " --attn sdpa")
+            ),
             Row("--family qwen3_5", markers=("gpu", "core", "1gpu", "qwen3")),
             Row("--family qwen3_5_moe", markers=("gpu", "core", "1gpu", "moe", "qwen3")),
             Row("--family gemma4", markers=("gpu", "core", "1gpu", "moe", "gemma4")),
@@ -3019,6 +3034,7 @@ ALL_MARKERS = (
     "glm4",
     "gemma4",
     "mistral4",
+    "ministral3",
     "nemotron",
     "bailing",
     "lfm2",

@@ -77,6 +77,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "Serve from the toolkit's vLLM image (make build-vllm), and keep its PYTHONPATH, which loads the patches."
     )
     MOE_BACKEND_FLAG = "--moe-backend triton (VLLM_MOE_BACKEND)"
+    CONTEXT_WINDOW_FLAG = "--max-model-len"
     REASONING_PARSER_FLAG = "--reasoning-parser (VLLM_REASONING_PARSER)"
     ADAPTER_LOADED_LIMIT_FLAG = "--max-cpu-loras"
     ADAPTER_BATCH_LIMIT_FLAG = "--max-loras"
@@ -208,6 +209,9 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             quantization=(model["quantization"] or "") if "quantization" in model else None,
             instance_id=config.get("instance_id"),
             pipeline_stages=config.get("parallel_config", {}).get("pipeline_parallel_size"),
+            # The scale is read off config.llama_4_scaling, which only the params.json (Mistral-format) config sets.
+            # The reply names the launch flag, not the format ``auto`` resolved to, so only ``mistral`` is known scaled.
+            scales_llama_4_queries=model["config_format"] == "mistral" if "config_format" in model else None,
             extras={
                 **pick_launch_facts(config, self.LAUNCH_FACTS),
                 "enable_lora": bool(config.get("lora_config")),

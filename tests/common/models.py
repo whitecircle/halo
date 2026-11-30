@@ -30,6 +30,8 @@ GEMMA4_26B_A4B = "google/gemma-4-26B-A4B-it"
 LAGUNA_S_2_1 = "poolside/Laguna-S-2.1"
 LAGUNA_XS_2_1 = "poolside/Laguna-XS-2.1"
 MISTRAL3_119B_MOE = "mistralai/Mistral-Small-4-119B-2603"
+# Dense: ``mistral3`` over a ``ministral3`` text tower.
+MINISTRAL_3_3B = "mistralai/Ministral-3-3B-Instruct-2512-BF16"
 COMMAND_A_PLUS = "CohereLabs/command-a-plus-05-2026-bf16"
 ZAYA_8B = "Zyphra/ZAYA1-8B"
 STEP3P7_FLASH = "stepfun-ai/Step-3.7-Flash"

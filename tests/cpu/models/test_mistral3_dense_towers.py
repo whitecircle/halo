@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """A dense text tower under the ``mistral3`` composite is no Mistral 4: Ministral 3 and Devstral Small 2 wrap
-``ministral3``, Mistral Small 3.1 wraps ``mistral``. Online GRPO refuses one before the load with a remedy that exists,
-the post-load gate and the adapter export say the same with the remedy that fits each, a llama-4 query scale counts as
-reading row positions, and packing isolation is the tower's own."""
+``ministral3``, Mistral Small 3.1 wraps ``mistral``. The family resolves through the tower, so neither has an EP layer.
+A full-weight sync takes ``ministral3``, the tower both engines were measured on; online GRPO refuses the rest before
+the load with a remedy that exists, the post-load gate and the adapter export say the same with the remedy that fits
+each, and adapter sync refuses both. A llama-4 query scale counts as reading row positions, a vLLM server that skips it
+is held to the scale's window, and packing isolation is the tower's own."""
 
 from __future__ import annotations
 
@@ -22,21 +24,26 @@ from transformers import (
 )
 
 from halo.checkpoint.tools.adapter_merge import merge_peft_adapter
+from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
+from halo.distributed.expert_parallel.families.roster import ep_layer_classes_for_config
 from halo.entrypoints.engine_adapter_export import export_engine_adapter
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import (
     MISTRAL4,
     attention_reads_row_positions,
-    find_moe_family_spec_for_tower,
+    find_moe_family_spec_for_config,
+    llama_4_query_scale_start,
     llama_4_scaling_beta,
 )
 from halo.models.segment_markers import packing_isolation_is_measured
+from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, _llama_4_scale_refusal
 from halo.trainers.grpo.rollout.weight_push import (
     dense_tower_refusal,
     reject_unsyncable_config,
     reject_unsyncable_model,
 )
-from halo.weight_sync.registry import rollout_backends
+from halo.weight_sync.clients.base import ServerFlags
+from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG, TINY_MISTRAL4_CONFIG, TINY_PIXTRAL_VISION_CONFIG
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
@@ -99,14 +106,37 @@ def _links_resolve(message: str) -> None:
 
 
 @pytest.mark.parametrize("backend", rollout_backends())
-@pytest.mark.parametrize("tower", sorted(_DENSE_COMPOSITES))
-def test_a_dense_tower_under_the_mistral3_spelling_is_refused_before_the_load(tower, backend):
-    with pytest.raises(ValueError, match=f"no routed experts: its {tower} text tower is dense") as refusal:
-        reject_unsyncable_config(_DENSE_COMPOSITES[tower](), backend)
-    message = str(refusal.value)
+def test_a_full_weight_sync_takes_the_measured_ministral3_tower(backend):
+    reject_unsyncable_config(_ministral3_composite(), backend)
+    assert dense_tower_refusal(_ministral3_composite()) is None
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_an_unmeasured_dense_tower_under_the_mistral3_spelling_is_refused_before_the_load(backend):
+    """Mistral Small 3.x: no engine row has run a sync into its ``mistral`` tower under the composite."""
+    with pytest.raises(
+        ValueError, match="no routed experts: its mistral text tower is dense, and no weight sync"
+    ) as e:
+        reject_unsyncable_config(_mistral_composite(), backend)
+    message = str(e.value)
     assert "Train it offline" in message and "dense text checkpoint" not in message, (
         "the remedy must be one that exists"
     )
+    _links_resolve(message)
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("tower", sorted(_DENSE_COMPOSITES))
+def test_adapter_sync_refuses_a_dense_tower_under_the_mistral3_spelling(tower, backend):
+    """No engine row has served an adapter on either tower; the measured one names the full-weight sync instead."""
+    with pytest.raises(ValueError, match=f"no routed experts: its {tower} text tower is dense") as refusal:
+        reject_unsyncable_config(_DENSE_COMPOSITES[tower](), backend, adapter_sync=True)
+    message = str(refusal.value)
+    if tower == "ministral3":
+        assert "no rollout_adapter_sync into" in message and "Set rollout_adapter_sync: false" in message, message
+        assert "Train it offline" not in message, message
+    else:
+        assert "no weight sync into" in message and "Train it offline" in message, message
     _links_resolve(message)
 
 
@@ -120,15 +150,21 @@ def test_a_bare_dense_tower_under_a_family_spelling_is_not_called_wrapped():
 
 
 @pytest.mark.parametrize("backend", rollout_backends())
-def test_a_loaded_dense_tower_with_no_ep_layer_is_refused_with_the_same_remedy(backend):
+@pytest.mark.parametrize("tower", sorted(_DENSE_COMPOSITES))
+def test_the_loaded_model_is_gated_as_its_config_was(tower, backend):
     """The gate at the trainer's construction, for a caller that never ran the config gate."""
     torch.manual_seed(0)
-    model = Mistral3ForConditionalGeneration(_ministral3_composite())
-    with pytest.raises(ValueError, match="no routed experts: its ministral3 text tower is dense") as refusal:
-        reject_unsyncable_model(model, backend)
-    message = str(refusal.value)
-    assert "Train it offline" in message and "dense text checkpoint" not in message, message
-    _links_resolve(message)
+    model = Mistral3ForConditionalGeneration(_DENSE_COMPOSITES[tower]())
+    for adapter_sync in (False, True):
+        try:
+            reject_unsyncable_config(model.config, backend, adapter_sync=adapter_sync)
+        except ValueError as config_refusal:
+            with pytest.raises(ValueError) as refusal:
+                reject_unsyncable_model(model, backend, adapter_sync=adapter_sync)
+            assert str(refusal.value) == str(config_refusal), (adapter_sync, str(refusal.value))
+            _links_resolve(str(refusal.value))
+        else:
+            reject_unsyncable_model(model, backend, adapter_sync=adapter_sync)
 
 
 _TOWER_Q = r".*language_model\.layers\.\d+\.self_attn\.q_proj"
@@ -194,8 +230,9 @@ def test_the_plain_ministral3_tower_passes_and_the_mistral4_composite_is_not_cal
     ],
     ids=["ministral3-composite", "mistral-composite", "ministral3", "mistral4-composite"],
 )
-def test_the_tower_alone_names_the_family(config, family):
-    assert find_moe_family_spec_for_tower(config()) is family
+def test_the_tower_names_the_family_and_its_ep_layer(config, family):
+    assert find_moe_family_spec_for_config(config()) is family
+    assert ep_layer_classes_for_config(config()) == ([EPMistral4MoELayer] if family else [])
 
 
 @pytest.mark.parametrize(
@@ -252,12 +289,70 @@ def test_a_document_shifted_past_the_window_scores_differently_under_the_scale(b
 
 
 @pytest.mark.parametrize(
+    ("config", "start"),
+    [
+        (_ministral3, _WINDOW),
+        (lambda: _ministral3(0.0), None),
+        (_ministral3_composite, _WINDOW),
+        (_mistral_composite, None),
+    ],
+    ids=["ministral3", "ministral3-beta-0", "ministral3-composite", "mistral-composite"],
+)
+def test_the_scale_starts_at_the_original_window(config, start):
+    assert llama_4_query_scale_start(config()) == start
+
+
+def _flags(**served) -> ServerFlags:
+    return ServerFlags(toolkit_image=True, engine_build="0.32.0", **served)
+
+
+@pytest.mark.parametrize(
+    ("scaled", "window", "refused"),
+    [
+        (False, 262144, True),
+        (False, None, True),
+        (False, _WINDOW, False),
+        (False, _WINDOW + 1, True),
+        (True, 262144, False),
+        (None, 262144, False),
+    ],
+    ids=[
+        "unscaled-past-the-window",
+        "unscaled-unread-window",
+        "unscaled-capped",
+        "unscaled-one-past",
+        "scaled",
+        "unread",
+    ],
+)
+def test_a_server_that_skips_the_scale_is_held_to_its_window(scaled, window, refused):
+    """vLLM on a Ministral 3 config.json applies no llama-4 query scale, so the trainer and it part from the window on."""
+    client_cls = resolve_weight_sync_client("vllm")
+    flags = _flags(scales_llama_4_queries=scaled)
+    found = _llama_4_scale_refusal(
+        client_cls, flags, ServerRequirements(is_moe=False, llama_4_scale_start=_WINDOW), window
+    )
+    assert (found is not None) is refused, found
+    if refused:
+        assert f"--max-model-len {_WINDOW}" in found and "--config-format mistral" in found, found
+    assert _llama_4_scale_refusal(client_cls, flags, ServerRequirements(is_moe=False), window) is None
+
+
+def test_a_scale_with_no_start_in_the_rope_parameters_is_refused_by_name():
+    """The tower's attention reads the start from ``rope_parameters`` alone, so nothing else may stand in for it."""
+    config = _ministral3()
+    del config.rope_parameters["original_max_position_embeddings"]
+    with pytest.raises(ValueError, match="no original_max_position_embeddings in rope_parameters"):
+        llama_4_query_scale_start(config)
+
+
+@pytest.mark.parametrize(
     ("config", "measured"),
-    [(_ministral3_composite, False), (_ministral3, False), (_mistral_composite, True), (_mistral4_composite, True)],
+    [(_ministral3_composite, True), (_ministral3, True), (_mistral_composite, True), (_mistral4_composite, True)],
     ids=["ministral3-composite", "ministral3", "mistral-composite", "mistral4-composite"],
 )
-def test_packing_isolation_counts_only_a_measured_tower(config, measured):
-    """A wrapped ``ministral3`` counted as measured through the Mistral 4 spelling while a bare one did not."""
+def test_packing_isolation_counts_a_measured_tower(config, measured):
+    """``ministral3`` counts once its own row ran (tests/gpu/data/test_family_packing_isolation.py), wrapped or bare."""
     assert packing_isolation_is_measured(config()) is measured
 
 

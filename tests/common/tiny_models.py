@@ -783,6 +783,32 @@ TINY_DENSE_ATTENTION_FAMILIES: dict[str, TinyFamily] = {
 }
 # Past that roster: no window, no softcap, and a head width of its own that the FA4 parity row sets.
 TINY_GEMMA_FAMILY = TinyFamily(_causal(GemmaConfig, GemmaForCausalLM, TINY_QWEN3_CONFIG))
+# Ministral 3 and Devstral Small 2: a dense ``ministral3`` tower under the ``mistral3`` composite, its yarn rope and
+# llama-4 query scale as released but from a 16-position window, which a tiny packed row crosses.
+TINY_MINISTRAL3_VLM_FAMILY = TinyFamily(
+    _composite(
+        Mistral3Config,
+        Mistral3ForConditionalGeneration,
+        {
+            **TINY_QWEN3_CONFIG,
+            "model_type": "ministral3",
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1000000.0,
+                "factor": 16.0,
+                "original_max_position_embeddings": 16,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "llama_4_scaling_beta": 0.1,
+            },
+        },
+        TINY_PIXTRAL_VISION_CONFIG,
+        spatial_merge_size=2,
+    ),
+    load_class=AutoModelForImageTextToText,
+)
 
 
 def randomized_weights(after: Callable[[PreTrainedModel], None] | None = None) -> Callable[[PreTrainedModel], None]:
