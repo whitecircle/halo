@@ -103,6 +103,8 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
         "_pp_batch_transform",
         "_record_sign_metrics",
         "_pp_normalizer",
+        "_pp_step_normalizer",
+        "_pp_eval_normalizer",
         "_pp_token_loss",
     ):
         setattr(me, name, types.MethodType(getattr(OfflineGRPOTrainer, name), me))
@@ -125,7 +127,7 @@ def _pp_loss(me, policy, batch) -> torch.Tensor:
         (MIN_LOG_PROB, "reinforce", "grpo"),
         (None, "prob_weighted", "grpo"),
         (MIN_LOG_PROB, "prob_weighted", "grpo"),
-        (MIN_LOG_PROB, "reinforce", "bnpo"),
+        (MIN_LOG_PROB, "reinforce", "dapo"),
         (None, "prob_weighted", "dr_grpo"),
     ],
 )

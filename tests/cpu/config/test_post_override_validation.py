@@ -106,6 +106,16 @@ def test_in_range_cli_override_still_parses(config_cls, flag, value, tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("overrides", "yaml_body"), [([], "loss_type: bnpo\n"), (["--loss_type=bnpo"], "")], ids=["yaml", "cli"]
+)
+def test_offline_bnpo_is_refused_naming_dapo_and_grpo(overrides, yaml_body, tmp_path):
+    with pytest.raises(ValueError, match="'bnpo' for field 'loss_type' of OfflineGRPOConfig is retired") as raised:
+        _parse(OfflineGRPOConfig, tmp_path, overrides, yaml_body)
+    assert "'dapo'" in str(raised.value) and "'grpo'" in str(raised.value)
+    assert _parse(OfflineGRPOConfig, tmp_path, ["--loss_type=dapo"]).loss_type == "dapo"
+
+
+@pytest.mark.parametrize(
     ("config_cls", "flag", "yaml_body", "value"),
     _EMPTIED_REQUIRED_FIELDS,
     ids=[f"{c.__name__}.{f}={v!r}" for c, f, _, v in _EMPTIED_REQUIRED_FIELDS],

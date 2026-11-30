@@ -134,6 +134,14 @@ def _reject_retired_keys(keys) -> None:
         raise ValueError("; ".join(f"'{key}' is retired: {remedy}" for key, remedy in retired.items()))
 
 
+def _reject_retired_choice(dataclass_type, name: str, value: Any) -> None:
+    retired = getattr(dataclass_type, "RETIRED_CHOICES", {}).get(name, {})
+    if isinstance(value, str) and value in retired:
+        raise ValueError(
+            f"Value {value!r} for field '{name}' of {dataclass_type.__name__} is retired: {retired[value]}"
+        )
+
+
 def _init_field_names(dataclass_type) -> set[str]:
     return {f.name for f in dataclasses.fields(dataclass_type) if f.init}
 
@@ -202,9 +210,10 @@ class HaloArgumentParser(HfArgumentParser):
         return self.parse_dict(_load_yaml(yaml_file), allow_extra_keys=allow_extra_keys)
 
     def parse_dict(self, values: dict[str, Any], allow_extra_keys: bool = False):
-        """Refuse a raw value its field's annotation rules out, then build: ``HfArgumentParser.parse_dict`` runs
-        neither argparse ``choices`` nor a type cast. Annotations come from the class: ``HfArgumentParser.__init__``
-        rewrites ``Field.type`` in place, where ``Optional[Literal[...]]`` loses its ``None``."""
+        """Refuse a raw value its field's annotation rules out, or the class's ``RETIRED_CHOICES`` names for it with
+        a remedy, then build: ``HfArgumentParser.parse_dict`` runs neither argparse ``choices`` nor a type cast.
+        Annotations come from the class: ``HfArgumentParser.__init__`` rewrites ``Field.type`` in place, where
+        ``Optional[Literal[...]]`` loses its ``None``."""
         _reject_retired_keys(values)
         for dataclass_type in self.dataclass_types:
             annotations = get_type_hints(dataclass_type)
@@ -212,6 +221,7 @@ class HaloArgumentParser(HfArgumentParser):
                 if not field.init or field.name not in values:
                     continue
                 value = values[field.name]
+                _reject_retired_choice(dataclass_type, field.name, value)
                 annotation = annotations[field.name]
                 choices = _literal_choices(annotation)
                 if choices is not None and value not in choices:
@@ -259,6 +269,8 @@ class HaloArgumentParser(HfArgumentParser):
                 f"CLI override --{name}: {[dt.__name__ for dt in declarers]} declare it with different types, "
                 f"so one string cannot be cast for all of them. Set '{name}' in the YAML config instead."
             )
+        for dataclass_type in declarers:
+            _reject_retired_choice(dataclass_type, name, raw)
         declared = declarers[0].__dataclass_fields__[name]
         literal_choices = _literal_choices(annotation)
         if literal_choices is not None:
