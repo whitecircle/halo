@@ -360,7 +360,8 @@ def _draw_stage(
     dtype = resolve_load_dtype(dtype, config)
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    with fs_aware_main_first("pp_stage_random_init_meta"):
+    # The global CPU generator is left as it was, as build_keyed_model leaves it (some constructors draw on CPU).
+    with fs_aware_main_first("pp_stage_random_init_meta"), torch.random.fork_rng(devices=[]):
         shell = _instantiate_untied_on_meta(
             model_path,
             model_class or AutoModelForCausalLM,

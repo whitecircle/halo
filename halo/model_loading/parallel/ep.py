@@ -8,6 +8,7 @@ import logging
 from collections import Counter
 from functools import partial
 
+import torch
 import torch.nn as nn
 from transformers import AutoModelForCausalLM
 
@@ -219,8 +220,9 @@ def load_ep_model_random_init(
     dtype = resolve_load_dtype(kwargs.get("dtype"), config)
     if ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    # A store rendezvous: remote code resolves once per filesystem.
-    with fs_aware_main_first("ep_random_init_meta"):
+    # A store rendezvous: remote code resolves once per filesystem. Some constructors draw on CPU before the shell takes
+    # their tensors, and the global generator is left as it was, as build_keyed_model leaves it.
+    with fs_aware_main_first("ep_random_init_meta"), torch.random.fork_rng(devices=[]):
         shell = build_config_meta_shell(
             model_class or AutoModelForCausalLM,
             config,
