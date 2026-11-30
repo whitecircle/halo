@@ -1,6 +1,7 @@
 # DPO — Ministral 3 8B on the Tulu-3 preference mixture, FSDP2 on one 8-GPU node (reference model auto-loaded from
 # model_name_or_path).
-# Measured on 8x H200 (hopper-1.3.0rc2, 20 steps): 52.6 GiB reserved on rank 0 and 54-55 GiB in use across the GPUs.
+# Measured on 8x H200 (the 1.3.0rc2 Hopper image, 20 steps): 52.6 GiB reserved on rank 0 and 54-55 GiB in use across
+# the GPUs.
 # See agent-docs/models/ministral3.md.
 # Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/preference/dpo.py <this config>
 
