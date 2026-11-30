@@ -65,6 +65,15 @@ def test_an_append_of_what_a_section_already_ends_with_adds_no_copy():
     }
 
 
+def test_an_append_compares_whole_lines_indentation_kept_and_adds_no_blank_body():
+    """A resent indented line adds no copy; a line equal to the section's last one only once its indentation is
+    stripped is new text; a body of whitespace alone adds nothing."""
+    indented = {"tests": "case 3:\n    edge ok"}
+    assert notes_after_call(indented, "## tests (append)\n    edge ok", None) == indented
+    assert notes_after_call({"tests": "x"}, "## tests (append)\n   x", None) == {"tests": "x\n   x"}
+    assert notes_after_call({"tests": "x"}, "## tests (append)\n   \n", None) == {"tests": "x"}
+
+
 def test_a_long_section_name_is_a_header_not_body_text():
     name = "observations about the constraints and the bound on k"
     assert notes_after_call({}, f"## {name}\nk <= n", None) == {name: "k <= n"}

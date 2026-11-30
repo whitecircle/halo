@@ -101,9 +101,10 @@ lives in `halo/environments/tools/notes.py`.
 - The notes are named sections: one call's `text` holds any number of sections, each a line `## <name>` and its text
   (text before the first header is section `main`). `mode: replace` (the default) sets each given section and deletes
   one given empty; `append` extends each. A header `## <name> (append)` or `## <name> (replace)` gives its section that
-  mode whatever the call's. Sections left out stay. An append of the lines its section already ends with changes
-  nothing. The reply names the sections the notes hold (`Notes saved; sections: idea, tests.`); a call with no section
-  is [refused](#refused-calls) and changes nothing.
+  mode whatever the call's. Sections left out stay. An append changes nothing when its text is whitespace alone or its
+  lines are the ones its section already ends with, compared whole with their indentation and without trailing
+  whitespace. The reply names the sections the notes hold (`Notes saved; sections: idea, tests.`); a call with no
+  section is [refused](#refused-calls) and changes nothing.
 - The notes calls stay in the conversation as written and are the model's one copy of its notes: no turn shows them
   otherwise, and each prompt is the conversation itself. A family whose turn ends at its first tool call (gpt-oss, at
   `<|call|>`) writes its notes in a turn of their own.

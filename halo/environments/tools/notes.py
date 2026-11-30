@@ -61,8 +61,8 @@ def _sections(text: str) -> list[tuple[str, str | None, str]]:
 
 def notes_after_call(notes: Notes, text: str, mode: str | None) -> Notes:
     """The notes one call leaves, ``notes`` unchanged; ``mode`` is one the tool's binding admitted, and applies to each
-    section whose header names none, and an append of the lines its section already ends with changes nothing. A call
-    with no section (empty text) is refused."""
+    section whose header names none. An append of whitespace alone, or of the lines its section already ends with
+    (compared whole, trailing whitespace aside), changes nothing. A call with no section (empty text) is refused."""
     mode = mode or "replace"
     sections = _sections(text)
     if not sections:
@@ -72,9 +72,10 @@ def notes_after_call(notes: Notes, text: str, mode: str | None) -> Notes:
     updated = dict(notes)
     for name, section_mode, body in sections:
         if (section_mode or mode) == "append":
-            current, new = updated.get(name, "").rstrip(), body.strip()
+            current = [line.rstrip() for line in updated.get(name, "").rstrip().splitlines()]
+            new = [line.rstrip() for line in body.rstrip().splitlines()]
             # Lines the section already ends with, resent with the rest of a call, would only add a copy.
-            if not new or not (current == new or current.endswith("\n" + new)):
+            if new and current[-len(new) :] != new:
                 updated[name] = "\n".join(part for part in (updated.get(name, ""), body) if part)
         elif body.strip():
             updated[name] = body
