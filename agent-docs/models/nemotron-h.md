@@ -8,7 +8,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 
 ## Status
 
-The release has trained through the toolkit at `ep8` on 8× B300, with real weights and text, reentrant checkpointing and FA4. `models/test_nemotron_h_real_checkpoint.py` and the shipped recipes ran these:
+The release has trained in Halo at `ep8` on 8× B300, with real weights and text, reentrant checkpointing and FA4. `models/test_nemotron_h_real_checkpoint.py`, the shipped recipes and the variants [Memory](#memory) lists ran these:
 
 - **Recipes:** full fine-tune at 8,192 tokens (20 steps) and 32,000 (5), frozen experts at 50,000 (5), LoRA at 16,384 (10), SMPO (5), offline GRPO (5) and images on the composite (5), also with half the rows text-only (5). [Memory](#memory) has their figures.
 - **Load:** the lazy route, at a peak host RSS of about 10 GiB per rank on the release cut to 9 layers. The EP loss at that cut lands within 4e-4 of one rank's.
@@ -33,9 +33,9 @@ The family's layers, balancing and refused modes below apply, and these differ:
 - **Load:** natively, with its keys at the root and no `text_only_model` to set. Upstream's ignore list drops the 270 `mtp.*` keys. On a tiny copy of the layout, each rank's lazy load holds what `from_pretrained` does.
 - **Rows:** text only, as the release has no vision tower.
 - **Size:** 63 GB gathered and about 40 GB static per GPU for a full fine-tune at `ep8`, by arithmetic. So FSDP2 alone is not held back by size as it is on Super VL, though it has not run on these weights, and the figures under [EP layer](#ep-layer), [Memory](#memory) and HSDP below are Super VL's.
-- **Time-step limit:** the config declares none, so the class default (0, inf) applies, which both engines apply too. A stock reload keeps upstream's floor ([Mamba layers](#mamba-layers)).
+- **Time-step limit:** the config declares none ([Mamba layers](#mamba-layers)).
 - **Recipes:** the full fine-tune `examples/sft/nemotron_h/nemotron-3.5-lightning-ep8-full.yaml` and LoRA SFT `nemotron-3.5-lightning-ep8-lora.yaml` beside it, SMPO and DPO in `examples/preference/nemotron_h/`, and offline GRPO in `examples/grpo/offline/nemotron_h/`. DPO is a full fine-tune with `precompute_ref_log_probs`, and the LoRA recipe folds its expert adapters at every save (`merge_expert_lora_on_save`).
-- **Export:** the release's own `config.json` with this run's changes, its `auto_map` absent, so there are no modules to copy ([Exported `config.json`](../reference/checkpoints.md#exported-configjson)). `layers_block_type` keeps `mamba` and `attention`, the spellings SGLang's config class requires, and no `time_step_limit` reaches the file, so it holds no JSON float tag. vLLM's and SGLang's config readers parse the file; SGLang's refuses transformers' `linear_attention` and `full_attention`. Stock `from_pretrained` reloads a tiny copy's export to the release's tensors and logits. A depth cut writes its layer list in transformers' spelling, which SGLang refuses, so serve a full-depth export.
+- **Export:** the release's own `config.json` with this run's changes, its `auto_map` absent, so there are no modules to copy ([Exported `config.json`](../reference/checkpoints.md#exported-configjson)). `layers_block_type` keeps `mamba` and `attention`, the spellings SGLang's config class requires, and no `time_step_limit` reaches the file, so it holds no JSON float tag. vLLM's and SGLang's config readers parse the file; SGLang's rejects transformers' `linear_attention` and `full_attention`. Stock `from_pretrained` reloads a tiny copy's export to the release's tensors and logits. A depth cut writes its layer list in transformers' spelling, which SGLang rejects, so serve a full-depth export.
 - **Head:** a run with no `mtp_loss_weight` exports no `mtp.*`, and `reattach_vision_tower.py` cannot restore one, as it needs a composite base. A run training the [head](#mtp-head) writes the release's 270 keys.
 
 On the real weights:
@@ -45,7 +45,7 @@ On the real weights:
 - **Resume:** exact at a 9-layer cut: loss difference 0.0, final weights rel L2 0.0.
 - **Throughput per block kind:** forward and backward at 8,192 tokens run 10,694 tok/s per rank at `ep8`: Mamba 58.0%, MoE 36.2%, attention 3.2%, head 2.6%.
 - **Recipe, memory and tok/s:** 20 steps at `ep8` and `max_length` 8,192 run 9,986 tok/s per rank with the optimizer and reduce, at 6.53 s a step, 47.4–47.9 GiB peak allocated and 55–60 GB reserved.
-- **Serving:** vLLM and SGLang each start an untrained export with the cookbook's flags and answered one text prompt. SGLang refuses transformers' native `config.json` at start. Online weight sync stays refused, as for the family.
+- **Serving:** vLLM and SGLang each start an untrained export with the cookbook's flags and answered one text prompt.
 
 On 8× H200 (the 1.3.0rc2 Hopper image), the LoRA, SMPO, DPO and offline GRPO recipes each ran 20 steps at `ep8`. SFT resolves to FA3, and the preference and offline GRPO scripts to SDPA, which the load runs without its cuDNN backend: the image's cuDNN 9.19 predates the fix for Hopper's NaN query gradient, and the start log says `cuDNN SDPA is off` ([cuDNN SDPA guard](../optimization/flash-attention.md#known-issues)). The LoRA run read the first 24,000 UltraChat rows, SMPO the first 4,096 Tulu-3 rows and DPO the first 2,048. Offline GRPO read 1,400 GSM8K prompts with four completions each, sampled from the release on vLLM and scored with the `accuracy` term. Peak allocated and reserved are rank 0's (`enable_efficiency_metrics`), and the last column is what `nvidia-smi` showed in use across the eight GPUs:
 
@@ -109,7 +109,7 @@ At 8,192 the Mamba layers take 64.8% of that step, MoE 32.6%, attention 1.6% and
 
 - **Wire.** The latent travels between ranks, so `fc1_latent_proj` and `fc2_latent_proj` stay replicated around the dispatch. Routing reads the hidden state, in fp32 from the router's bf16 weight.
 - **Experts.** `up_proj` and `down_proj` with no gate, on the grouped kernel: two calls per layer. Autocast is off around `relu2`, which it would return in fp32 where `grouped_mm` casts nothing back. Keep `use_grouped_gemm` on: the stock per-expert loop's backward takes 2.0–2.2 s per layer at every length, against 14 ms grouped at 8,192.
-- **Layouts.** `ep8` is the production shape on 8 GPUs, 64 experts per rank. `ep4` on 8 GPUs is rejected by the [single-domain rule](../parallelism/README.md#supported-combinations). By arithmetic `ep2` fits LoRA only. A dispatch tops out at 8,192 tokens per rank across domains and has no ceiling within one. Pure ETP and EP+ETP (`up_proj` split on its intermediate axis) run on tiny models; on one node EP+ETP's expert share equals `ep8`'s.
+- **Layouts.** `ep8` is the production shape on 8 GPUs, 64 experts per rank. `ep4` on 8 GPUs is rejected by the [single-domain rule](../parallelism/README.md#supported-combinations). By arithmetic `ep2` fits LoRA only. A dispatch across NVLink domains is bounded by the [DeepEP token ceiling](../infrastructure/deepep.md#dispatch-token-ceiling). Pure ETP and EP+ETP (`up_proj` split on its intermediate axis) run on tiny models; on one node EP+ETP's expert share equals `ep8`'s.
 
 FSDP2 alone, at its default ZeRO-2 analog, cannot hold the model: about 241 GB gathered plus 93 GB of sharded gradients and moments per GPU.
 
@@ -143,7 +143,7 @@ The tower's forward and backward alone, with frozen experts and no optimizer sta
 
 Computed, with no row behind them: 150 GB static per GPU for a full fine-tune at `ep8`, 65 GB with frozen experts and 51 GB for LoRA at r=32; on 4 GPUs at `ep4`, 84 GB static for LoRA and 269 GB for a full fine-tune, which does not fit. Without checkpointing a token holds about 66 MB, or about 1,650 tokens per rank. A full fine-tune at `ep8` needs more memory than an H100 or H200 has.
 
-On disk the text-only export takes 241 GB, the composite one 244 GB, the reattached one 249 GB, the LoRA recipe's folded save 251 GB with its adapter state and a plain adapter save 115 MB. A full resume checkpoint comes to about 725 GB by arithmetic. The eager load holds about 249 GB of host RAM per rank, so stay on the lazy path, the default under EP (`ep_lazy_loading`).
+On disk the text-only export takes 241 GB, the composite one 244 GB, the reattached one 249 GB, the LoRA recipe's folded save 251 GB with its adapter state and a plain adapter save 115 MB. A full resume checkpoint comes to about 725 GB by arithmetic. The eager load holds about 249 GB of host RAM per rank, so stay on the lazy path (`ep_lazy_loading`).
 
 ## Rows
 
@@ -162,7 +162,7 @@ The composite takes images through the VLM path, with `image_grid_hw` in the bak
 `mtp_loss_weight` [trains the release's head](../optimization/mtp-heads.md#families) at its own keys: `mtp.layers.0` an attention block, `mtp.layers.1` a MoE block, under `language_model.mtp` on the composite route. Super VL's latent applies to its head, and Lightning has none. Its expert bank stores per expert, and its router bias stays fp32.
 
 - **Axes:** EP, pure ETP, EP+ETP and FSDP2, as the trunk's. The head's MoE block takes `EPNemotronHMoELayer`, and its attention takes the backend the run selects.
-- **Refused:** the [list every family shares](../optimization/mtp-heads.md#refusals), which covers the family's refused axes. `save_sharded_ep` stays refused, as for any run here, and images are refused as the head trains on text rows. A depth cut with no attention or no MoE layer refuses before the load.
+- **Refused:** the [list every family shares](../optimization/mtp-heads.md#refusals), which covers the family's refused axes. `save_sharded_ep` stays refused, as for any run here, and images are refused as the head trains on text rows.
 - **Recipe:** `examples/sft/nemotron_h/nemotron-3.5-lightning-mtp-head-only.yaml`.
 - **Memory:** by arithmetic, as no row isolates the head. At `ep8` a rank holds 218M of the head's parameters on Lightning and 476M on Super VL: 0.41 and 0.89 GiB of bf16 weights, 1.2 and 2.7 GiB with `AdamWBF16`'s state. Whole, the head's weights are 2.5 and 5.5 GiB. Its dispatch shares the trunk's DeepEP arena, and its blocks' activations are not measured here.
 - **Real rows:** an untrained export holds the release's head byte for byte on both releases (270 and 1,040 tensors). A fit moves only `mtp.*`, and its acceptance is in [Hard and soft](../optimization/mtp-heads.md#hard-and-soft). Both engines draft with the head at about 0.83 to 0.84 on Lightning and on a reattached Super VL ([Serving](../optimization/mtp-heads.md#serving)), which shows the layout matches and no served gain. The Lightning recipe ran 6 steps at 9,075 tok/s per rank, at 14.1–14.5 GiB peak allocated, too few to show a fit.
@@ -173,7 +173,7 @@ The weight sync carries no head and refuses the family, so a server drafts with 
 
 `lora_target_modules` for the recipes: `q_proj`, `k_proj`, `v_proj`, `o_proj` on the attention layers, `in_proj`, `out_proj` on the Mamba layers, and `up_proj`, `down_proj`, which peel to the native expert adapters.
 
-- `lora_r` must be a multiple of 8 for the expert adapters, which are refused at `expert_tp_size > 1`.
+- The expert adapters take the [rank rule of expert LoRA](../optimization/peft.md#moe-models--expert-targets-and-full-trained-modules) and are refused at `expert_tp_size > 1`.
 - `conv1d` takes no adapter, as the mixer reads its weight directly: PEFT refuses one at the wrap, and on the composite, whose model type PEFT's check does not read, the mixer raises at the first forward.
 - PEFT refuses `out_proj` on every Mamba model type, since a fused scan reads its weight past the adapter. `apply_nemotron_h_patches` pins that scan off and lets `out_proj` through for `nemotron_h`, and raises on a PEFT release that dropped the check or changed its signature; `merge_peft_adapters.py` applies the family patches before PEFT loads an adapter, and outside Halo PEFT refuses the adapter ([peft#4254](https://github.com/huggingface/peft/issues/4254) asks for an opt-out).
 - The latent projections and shared experts have no route.
@@ -186,10 +186,10 @@ The weight sync carries no head and refuses the family, so a server drafts with 
 
 ## Checkpoints and serving
 
-The release is plain bf16 with no conversion step. Load it natively, `trust_remote_code: false`. Training the composite through the hub's modeling file is refused at the load (`remote_composite_refusal`): its forward hands the text tower no `seq_idx` and reads no `image_grid_hw`. That file also replaces the conversion mapping for the whole process, so a native load after a remote one is refused: load the family one way per process, a teacher beside a policy included.
+The release is plain bf16 with no conversion step. Load it natively, `trust_remote_code: false`. Training the composite through the hub's modeling file is refused at the load (`remote_composite_refusal`): its forward hands the text tower no `seq_idx`, reads no `image_grid_hw`, and trains Radio's layer scale, which no engine reads. That file also replaces the conversion mapping for the whole process, so a native load after a remote one is refused: load the family one way per process, a teacher beside a policy included.
 
 - **Text-only export:** `backbone.*` and `lm_head.weight` under transformers' `nemotron_h` schema. It reloads in stock transformers through `AutoModelForCausalLM`, whose forward keeps upstream's time-step floor ([above](#mamba-layers)), so a stock reload smoke-tests the export but does not compute what the run trained.
-- **Composite export:** the hub's spellings, per expert, under the release's own `config.json` and modules (`exports_source_config_schema`). It carries `language_model.mtp.*` where the run trained a [head](#mtp-head), and otherwise none, which no tool restores onto it. Stock transformers reads it whole with `trust_remote_code=True`; its native class, without this toolkit's conversion entries, leaves the vision norm at identity.
+- **Composite export:** the hub's spellings, per expert, under the release's own `config.json` and modules (`exports_source_config_schema`). It carries `language_model.mtp.*` where the run trained a [head](#mtp-head), and otherwise none, which no tool restores onto it. Stock transformers reads it whole, through its native class or with `trust_remote_code=True`.
 - **`reattach_vision_tower.py`:** turns a text-only export into the composite, streaming the vision tower and connector back from the base byte for byte. An export that trained a [head](#mtp-head) writes it at `language_model.mtp.*` over the base's. Otherwise the base's 5.48 GiB head streams back at the release's weights, with a warning giving its tensor count and offering a `head_only` fit.
 - **Refused:** `save_sharded_ep` and `merge_ep_shards.py`, since the merge cannot respell `backbone.*` and the vision norm. `unfuse_moe_experts.py` copies a checkpoint through, as the layout stores per expert already. Gathered saves stream one 5.25 GiB layer at a time.
 
@@ -202,7 +202,7 @@ Serve a composite with the release's flags. Both engines boot an untrained reatt
 
 Online and async GRPO are refused on both engines by the spec's `weight_sync_refusal`, off the checkpoint's config before the scripts read a dataset or load the model, and again at trainer construction. Both engines serve the release, and no online update into either is validated end to end.
 
-**What runs today.** Train offline: serve an export ([above](#checkpoints-and-serving)), collect and score completions from it (`scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo`), and train them with `examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml`, which needs no server ([Offline GRPO](../training-methods/grpo/offline.md)).
+**What runs instead.** Train offline: serve an export ([above](#checkpoints-and-serving)), collect and score completions from it (`scripts/inference/reward_model/rejection_sample.py --output_format offline_grpo`), and train them with `examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml`, which needs no server ([Offline GRPO](../training-methods/grpo/offline.md)).
 
 **What lifts the refusal.** Both engines passing `trainers/grpo/test_weight_push_exact.py` on the release at the serving `--tp-size 2`, its `--reach` rows included, which starts with a `CHECKPOINTS` entry for the family. vLLM's admission also takes a config-parity fixture under `docker/vllm/parity/fixtures/` ([Config-schema parity](../infrastructure/rollout-servers.md#config-schema-parity)), and either engine's a place in `_SYNC_EXACTNESS_SWEEP_FAMILIES` (`tests/gpu/manifest.py`). The run has to push the composite's names: vLLM's loader drops a name without `language_model.`, which is why these trainers refuse `text_only_model`. The router's `gate.e_score_correction_bias` is a buffer on the trainer and a parameter of vLLM's `GateLinear`, so the push has to carry it (`engine_loaded_buffers`), or the partly loaded gate rebuilds from uninitialized storage ([Partly loaded layers](../infrastructure/rollout-servers.md#partly-loaded-layers)).
 

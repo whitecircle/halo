@@ -1,24 +1,22 @@
 # Mistral4 (text backbone of Mistral Small 4)
 
-`Mistral4ForCausalLM` is the text side of `Mistral3ForConditionalGeneration` — the LM in `mistralai/Mistral-Small-4-*` and any other `mistral3` VLM with a `mistral4` text tower. It is a DeepSeek-V3 clone: softmax + group-topk routing with an always-on shared expert, MLA (multi-head latent attention) with llama-4 logarithmic position scaling, and YARN RoPE.
+`Mistral4ForCausalLM` is the text side of `Mistral3ForConditionalGeneration`, the language model in `mistralai/Mistral-Small-4-*` and in any other `mistral3` VLM with a `mistral4` text tower. It follows DeepSeek-V3: softmax + group-topk routing with an always-on shared expert, MLA (multi-head latent attention) with the llama-4 logarithmic query scale, and YaRN RoPE.
 
 A `mistral3` checkpoint whose tower is dense is no Mistral 4: [Ministral 3](ministral3.md) and Devstral Small 2 wrap `ministral3`, Mistral Small 3.x wraps `mistral`. `find_moe_family_spec_for_config` and `ep_layer_classes_for_config` resolve the family through the text tower, so such a tower gets no family and no EP layer, and `quantize_to_lowp` exports it as dense. The `mistral3` spelling stays on this spec for the lookups that read a checkpoint's root type alone (the sharded EP save, `merge_ep_shards`, the expert-adapter streaming merge), which Mistral Small 4 needs.
 
-Online and environmental GRPO take a full-weight sync of the `ministral3` tower on both engines (`synced_dense_towers` on this spec), measured on Ministral 3 and admitted by type for Devstral Small 2 ([Rollout Servers → Dense mistral3 towers](../infrastructure/rollout-servers.md#dense-mistral3-towers)). They refuse a `mistral` tower before the load, as no engine row has run one, and refuse `rollout_adapter_sync` on either ([Construction gates](../infrastructure/rollout-servers.md#construction-gates)). A `ministral3` tower applies the same llama-4 query scale as Mistral 4, so `attention_reads_row_positions` holds for both, read off a nonzero `llama_4_scaling_beta` in `rope_parameters` (Devstral 2 123B's is 0). `ministral3` is a packing-measured dense type (`tests/gpu/data/test_family_packing_isolation.py --family ministral3`).
+Online and environmental GRPO take a full-weight sync of the `ministral3` tower on both engines (`synced_dense_towers` on this spec). They refuse a `mistral` tower and `rollout_adapter_sync` on either before the load ([Rollout Servers → Construction gates](../infrastructure/rollout-servers.md#construction-gates)).
 
-Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). The Mistral4 suite runs EP+ETP as `ep_size=2, expert_tp_size=4`; the legal sibling `ep4+etp2` is not in it. EP+CP is a valid shape whose only GPU test on this model is a tiny-model LoRA row: `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family mistral4 --cp-size 2` (ep2+cp2).
-
-Coverage: `tests/gpu/parallelism/test_moe_all_parallelism.py --family mistral4` (one node per single-node mode under `pytest -m "gpu and mistral4"`; the single-node EP+CP coverage lives in the script's Cohere2 MoE rows); `tests/cpu/parallelism/test_mistral4_registries.py` pins the EP/CP/TP registry claims.
+Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). `tests/gpu/parallelism/test_moe_all_parallelism.py --family mistral4` runs EP8, CP8, TP8, EP8+TP2 and EP+ETP as `ep_size=2, expert_tp_size=4`; the legal sibling `ep4+etp2` is not in it. EP+CP (ep2+cp2) is tested on this model only in the tiny-model LoRA row `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family mistral4 --cp-size 2`. `tests/cpu/parallelism/test_mistral4_registries.py` pins the EP/CP/TP registry claims.
 
 ## EP layer
 
 `EPMistral4MoELayer` (`halo/distributed/expert_parallel/families/mistral4.py`) replaces `Mistral4MoE`.
 
-- Routing: the EP layer calls `Mistral4TopkRouter` and keeps only its logits (the router also returns weights and indices, which balancing and routing replay have to recompute); `route_tokens_to_experts` then does softmax + group-topk inline, mirroring the router's own arithmetic. No `e_score_correction_bias` (unlike GLM-4); `norm_topk_prob` and `routed_scaling_factor` are honored.
-- Load balancing: Mistral4 has **no bias slot** (a plain softmax router, no correction-bias tensor), so `moe_balancing: bias_update` **raises** and the explicit `bias_update_transient` is the trainer-only opt-in ([balancing modes](../training-methods/callbacks.md#moe-balancing-modes)). `Mistral4ForCausalLM.forward` declares no `output_router_logits` parameter either, so `aux_loss` cannot work and `auto` resolves to `none` with a warning naming the transient opt-in.
+- Routing: the EP layer calls `Mistral4TopkRouter` and keeps only its logits, since balancing and routing replay recompute the weights and indices. `route_tokens_to_experts` then runs the router's softmax and group-limited top-k itself. There is no `e_score_correction_bias`; `norm_topk_prob` and `routed_scaling_factor` are honored.
+- Load balancing: Mistral4 has no bias slot, so `moe_balancing: bias_update` raises and the explicit `bias_update_transient` is the trainer-only opt-in ([balancing modes](../training-methods/callbacks.md#moe-balancing-modes)). `Mistral4ForCausalLM.forward` declares no `output_router_logits` parameter either, so `aux_loss` cannot work and `auto` resolves to `none` with a warning naming the transient opt-in.
 - Routed experts: `Mistral4Experts`, fused `gate_up_proj [E, 2M, H]` (F.linear convention; matmul-internal form `[E, H, 2M]`) and `down_proj [E, H, M]`. Same layout as Qwen3.5 / GLM-4, so the shared `EPMoELayerBase` fused-GLU helpers cover compute (Grouped GEMM on SM90+).
 - Shared expert: `Mistral4MLP`, replicated per rank, summed after DeepEP combine. Intermediate size = `moe_intermediate_size * n_shared_experts`, as wide as a routed expert. The shipped config launches with `HALO_EP_SHARED_OVERLAP=1`, which computes it on a side stream during the dispatch all-to-all; whether that shortens the step depends on the shape ([DeepEP](../infrastructure/deepep.md#dispatch-cost)).
-- Checkpoints: weights stored in matmul convention internally; the export's `FUSED` expert layout transposes back to F.linear convention at save so `from_pretrained` reloads as-is. The public `mistralai/Mistral-Small-4-119B-*` checkpoint ships every language-model weight in FP8 — dequantize once with `scripts/before_training/convert_mistral4_bf16.py` (streams shard-by-shard, handles scalar and per-expert `_scale_inv` layouts) before training.
+- Checkpoints: weights stored in matmul convention internally; the export's `FUSED` expert layout transposes back to F.linear convention at save so `from_pretrained` reloads as-is. The public `mistralai/Mistral-Small-4-119B-*` checkpoint ships every language-model weight in FP8. Dequantize it once with `scripts/before_training/convert_mistral4_bf16.py`, which streams shard by shard and handles scalar and per-expert `_scale_inv` layouts, before training.
 - Activation: the routed-expert SwiGLU runs through the fused Triton kernel (`halo/kernels/fused_glu.py`) when the gate is a genuine SiLU, logged as `glu_combine=silu`.
 
 ## Packing
@@ -29,54 +27,50 @@ and is clean to grouped-GEMM reduction noise.
 
 ## CP wrapper
 
-`Mistral4Attention` → `Mistral4UlyssesAttention` (`halo/distributed/context_parallel/families.py`), on the shared `MLAUlyssesAttention`.
+`Mistral4UlyssesAttention` (`halo/distributed/context_parallel/families.py`) replaces `Mistral4Attention`, on the shared `MLAUlyssesAttention`. It handles three MLA specifics:
 
-Three MLA-specific bits the wrapper handles:
-
-- **Mismatched head dims** — `qk_head_dim` (nope + rope) and `v_head_dim` can differ. Flash-attn's native GQA wants one head_dim, so V is padded to `qk_head_dim` before the kernel and the output cropped back.
-- **Shared rope head** — `kv_a_proj_with_mqa` produces one rotary K vector broadcast to all heads. The broadcast is materialized *before* the Ulysses all-to-all so the head-dim scatter has a contiguous tensor.
-- **Llama-4 position scale** — transformers' own `get_llama_4_attn_scale` multiplies Q after RoPE, in `_apply_rotary` on the local chunk before the all-to-all, read off the `position_ids` the decoder hands the attention (this chunk's slice of the sequence's positions).
-
-    A `rope_parameters` without `llama_4_scaling_beta` / `original_max_position_embeddings` is refused at construction rather than trained unscaled.
+- Mismatched head dims. `qk_head_dim` (nope + rope) and `v_head_dim` can differ, and the flash kernel takes one head dim across Q, K and V, so V is padded to `qk_head_dim` before the kernel and the output cropped back.
+- The shared rope head. `kv_a_proj_with_mqa` produces one rotary K vector broadcast to all heads. The broadcast is materialized before the Ulysses all-to-all so the head-dim scatter has a contiguous tensor.
+- The llama-4 position scale. transformers' own `get_llama_4_attn_scale` multiplies Q after RoPE, in `_apply_rotary` on the local chunk before the all-to-all, read off the `position_ids` the decoder hands the attention. A `rope_parameters` without `llama_4_scaling_beta` or `original_max_position_embeddings` is refused at construction rather than trained unscaled.
 
 RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`).
 
 ## TP
 
-Selective TP via `apply_tp_to_attention_only()` — `Mistral4Attention` is in `TP_SHARDABLE_ATTENTION_CLASSES` (`halo/distributed/tensor_parallel/parallelize_attention.py`). MLA reuses GLM-4's compress/expand layout, so the plan applies verbatim:
+Selective TP runs through `apply_tp_to_attention_only()`, as `Mistral4Attention` is in `TP_SHARDABLE_ATTENTION_CLASSES` (`halo/distributed/tensor_parallel/parallelize_attention.py`). MLA reuses GLM-4's compress/expand layout, so the plan applies verbatim:
 
-- **Sharded** (colwise): `q_b_proj`, `kv_b_proj` (head-dim expansions).
-- **Replicated**: `q_a_proj`, `kv_a_proj_with_mqa`, `q_a_layernorm`, `kv_a_layernorm` — low-rank compressions where sharding produces degenerate per-rank shapes.
-- **Sharded** (rowwise): `o_proj`.
+- Sharded colwise: `q_b_proj`, `kv_b_proj` (head-dim expansions).
+- Replicated: `q_a_proj`, `kv_a_proj_with_mqa`, `q_a_layernorm`, `kv_a_layernorm`, the low-rank compressions, where sharding produces degenerate per-rank shapes.
+- Sharded rowwise: `o_proj`.
 
-MoE blocks (`Mistral4MoE`, `Mistral4Experts`, `Mistral4MLP`) are skipped — they belong to EP, not TP.
+TP skips the MoE blocks (`Mistral4MoE`, `Mistral4Experts`, `Mistral4MLP`), which EP owns.
 
 ## ETP
 
 Mistral4's expert layout matches GLM-4 / LFM-2 (contiguous halves `[gate(M) | up(M)]` in matmul-convention `gate_up_proj [E, H, 2M]`), so ETP works automatically via `EPMoELayerBase._init_fused_glu_params`: with `expert_tp_size > 1` the helper splits halves before sharding and stores `gate_proj` / `up_proj` / `down_proj` separately on each ETP rank (intermediate slice `[rank*M/tp : (rank+1)*M/tp]`).
 
-On save, gate/up shards are all-gathered, concatenated back into contiguous halves, transposed to F.linear convention. The shared expert (`Mistral4MLP`) stays replicated. See [Expert Tensor Parallelism → Compatibility](../parallelism/expert-tensor-parallelism.md#limitations).
+On save, gate/up shards are all-gathered, concatenated back into contiguous halves, transposed to F.linear convention. The shared expert (`Mistral4MLP`) stays replicated. See [Expert Tensor Parallelism → Limitations](../parallelism/expert-tensor-parallelism.md#limitations).
 
 ## Liger kernel
 
-Liger upstream ships no `mistral4` applier; the toolkit covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
+Liger upstream ships no `mistral4` applier; Halo covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
 
-With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm, `Mistral4MLP` for the toolkit's fused SwiGLU (the shared expert's `(config, intermediate_size=None)` constructor is inherited, not restated), routes cross-entropy through Liger, and offers the fused loss on `Mistral4ForCausalLM` for text-only checkpoints (off by default).
+With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm and `Mistral4MLP` for Halo's fused SwiGLU, routes cross-entropy through Liger, and offers the fused loss on `Mistral4ForCausalLM` for text-only checkpoints (off by default).
 
 `mistral3` checkpoints load as `Mistral3ForConditionalGeneration`, whose own head runs, so the Liger dispatch forces the fused loss off for them and keeps CE ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
-RoPE stays unfused — Mistral4 combines YARN with the llama-4 logarithmic scale, which Liger's `liger_rotary_pos_emb` doesn't model. The spec declares `rope=False`, and the Liger dispatch honors an applier's own `rope` default over its generic default-on, so `rope` stays off unless the user explicitly pins `rope: true` in `liger_kernel_config` — which the applier then refuses with `NotImplementedError`.
+RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
 
 ## Model loading
 
-Both `Mistral3ForConditionalGeneration` and `Mistral4ForCausalLM` are registered upstream under `AutoModelForImageTextToText`, not `AutoModelForCausalLM`. The loaders resolve the class via `resolve_auto_model_class()` — any `model_type` in transformers' `MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES` loads through `AutoModelForImageTextToText`, everything else falls back to `AutoModelForCausalLM`. That keeps the `*ForConditionalGeneration` wrapper intact, so saved checkpoints carry the right `architectures` entry and never drop the vision tower.
+Both `Mistral3ForConditionalGeneration` and `Mistral4ForCausalLM` are registered upstream under `AutoModelForImageTextToText`, not `AutoModelForCausalLM`. The loaders resolve the class with `resolve_auto_model_class()`: any `model_type` in transformers' `MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES` loads through `AutoModelForImageTextToText`, and everything else through `AutoModelForCausalLM`. That keeps the `*ForConditionalGeneration` wrapper intact, so saved checkpoints carry the right `architectures` entry and never drop the vision tower.
 
 | `model_type` | Class |
 |---|---|
 | `mistral3` | `Mistral3ForConditionalGeneration` (Pixtral vision + Mistral4 text, or a dense `ministral3` text tower: [Ministral 3](ministral3.md)) |
-| `mistral4` | `Mistral4ForCausalLM` (text only — `mistral4` *is* the Mistral text decoder, so nothing is lost) |
+| `mistral4` | `Mistral4ForCausalLM` (text only; `mistral4` is the text decoder itself) |
 
-Pass `model_class=` to override; the same resolver backs `scripts/before_training/patch_vocab.py`.
+`auto_load_model(model_class=...)` pins another class.
 
 Inside the multimodal wrapper the text backbone is at `model.model.language_model`. The EP / CP / TP / FSDP plumbing checks that path first (then its `.layers`), falling back to `model.model.layers` for the standalone causal LM, so VLM checkpoints get the same selective TP / FSDP2 treatment.
 
@@ -86,12 +80,12 @@ Mistral-Small-4-119B (`mistralai/Mistral-Small-4-119B-2603`) trains under EP at 
 
 ## Serving
 
-vLLM 0.32.0 knows nothing of this family: `mistral4` appears in neither its architecture registry nor any `model_type` mapping. The composite `Mistral3ForConditionalGeneration` **is** registered, but it builds its text tower through `init_vllm_registered_model` off `text_config`, whose `mistral4` spelling resolves to no class.
+vLLM 0.32.0 registers no Mistral 4 class: `mistral4` appears in neither its architecture registry nor any `model_type` mapping. The composite `Mistral3ForConditionalGeneration` is registered, but it builds its text tower through `init_vllm_registered_model` off `text_config`, whose `mistral4` spelling resolves to no class.
 
-The public `mistralai/Mistral-Small-4-*` repo serves only because vLLM detects its Mistral-native `params.json` layout and routes the whole model to `PixtralForConditionalGeneration`; a toolkit export is plain HF-format and has no such path. vLLM's generic transformers backend (`--model-impl transformers`) is the one remaining route, neither pinned nor verified here.
+The public `mistralai/Mistral-Small-4-*` repo serves only because vLLM detects its Mistral-native `params.json` layout and routes the whole model to `PixtralForConditionalGeneration`; a Halo export is plain HF-format and has no such path. vLLM's generic transformers backend (`--model-impl transformers`) is the one remaining route, neither pinned nor verified here.
 
-**RL weight sync is refused at construction** on both engines, off each client's `UNSERVABLE_MODEL_TYPES`: the sync forwards hub-spelled tensors into the server's own loader, and neither vLLM 0.32.0 nor SGLang 0.5.22 registers a Mistral4 class.
+Online and environmental GRPO refuse Mistral4 on both engines right after the script reads the config, off each client's `UNSERVABLE_MODEL_TYPES` ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)): the sync forwards hub-spelled tensors into the server's own loader, and neither vLLM 0.32.0 nor SGLang 0.5.22 registers a Mistral4 class. SFT, preference and offline methods never touch a rollout engine.
 
 A vLLM thinking budget is refused too, by the trainer and by an eval reading a training config: vLLM serves the family with its `mistral_common` tokenizer, whose `[THINK]`/`[/THINK]` markers encode as plain text while the model writes control tokens, so the budget never counts.
 
-Online and async GRPO on Mistral4 raise at trainer build rather than sync into a server that cannot hold the model ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). SFT, preference and offline methods are unaffected; they never touch a rollout engine. Offline GRPO always scores through the per-row chunked path, since the query scale steps at a position a left pad would move ([Row positions](../training-methods/grpo/offline.md#row-positions)).
+Offline GRPO always scores through the per-row chunked path, since the query scale steps at a position a left pad would move ([Row positions](../training-methods/grpo/offline.md#row-positions)).
