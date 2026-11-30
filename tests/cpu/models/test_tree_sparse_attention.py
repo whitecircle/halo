@@ -516,6 +516,14 @@ def test_what_the_fold_would_skip_is_refused_at_the_first_tree_batch(tree, monke
         _forward(model, columns, plan)
 
 
+def test_a_moved_upstream_attention_fails_where_the_replacement_is_built():
+    def moved(self, hidden_states, attention_mask, past_key_values=None, prev_topk_indices=None, **kwargs):
+        raise AssertionError("never called")
+
+    with pytest.raises(RuntimeError, match="re-derive it"):
+        tree_sparse.tree_sparse_forward(moved)
+
+
 def test_a_sparse_plan_is_refused_at_a_flash_interface(tree):
     """A sparse family's plan carries no flash parts, so a flash layer reading it would run the row as one sequence."""
     _, _, columns = tree

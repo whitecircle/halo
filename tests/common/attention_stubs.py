@@ -4,6 +4,7 @@ call to SDPA; and FA4's module, recording what its JIT cache would compile."""
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 from functools import partial
@@ -11,6 +12,8 @@ from typing import NamedTuple
 
 import torch
 from transformers import modeling_flash_attention_utils as flash_utils
+
+from halo.models.attention.backend_setup import FA4_BWD_PACK_GQA_ENV
 
 
 def causal_attention(
@@ -59,18 +62,30 @@ class KernelKey(NamedTuple):
     lse: bool  # FA4's forward allocates the log-sum-exp only when its inputs require grad
     backward: bool
     deterministic: bool  # read by the backward's key alone
+    # Read by the backward's key alone: a backward that packs the query heads of each KV head keys on the KV head count
+    # (FA4's preprocess), one that does not on 0; the preprocess on whether the LSE took a gradient; the kernel on
+    # whether the longest row fits one 128-row tile.
+    packed_kv_heads: int
+    dlse: bool
+    single_block: bool
+
+
+# The stub packs a backward of this many query rows or more, a shape the warm-up's rows stay below; FA4's heuristic
+# weighs batch, heads, lengths and SM count.
+PACKED_ROWS = 2048
 
 
 class _RecordedBackward(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, record):
+    def forward(ctx, q, k, v, lse, record):
         ctx.record = record
-        return q * 1.0
+        ctx.set_materialize_grads(False)
+        return q * 1.0, lse.clone()
 
     @staticmethod
-    def backward(ctx, grad):
-        ctx.record()
-        return grad, None, None, None
+    def backward(ctx, grad, grad_lse):
+        ctx.record(dlse=grad_lse is not None)
+        return grad, None, None, None, None
 
 
 class CompileCountingCute(types.ModuleType):
@@ -91,9 +106,20 @@ class CompileCountingCute(types.ModuleType):
             learnable_sink=None,
             softcap=0.0,
             deterministic=False,
+            return_lse=False,
         ):
             return self._run(
-                q, k, v, causal, window_size, learnable_sink, softcap, varlen=False, deterministic=deterministic
+                q,
+                k,
+                v,
+                causal,
+                window_size,
+                learnable_sink,
+                softcap,
+                varlen=False,
+                deterministic=deterministic,
+                return_lse=return_lse,
+                max_rows=q.shape[-3],
             )
 
         def flash_attn_varlen_func(
@@ -110,41 +136,70 @@ class CompileCountingCute(types.ModuleType):
             learnable_sink=None,
             softcap=0.0,
             deterministic=False,
+            return_lse=False,
         ):
             varlen = cu_seqlens_q is not None
             return self._run(
-                q, k, v, causal, window_size, learnable_sink, softcap, varlen=varlen, deterministic=deterministic
+                q,
+                k,
+                v,
+                causal,
+                window_size,
+                learnable_sink,
+                softcap,
+                varlen=varlen,
+                deterministic=deterministic,
+                return_lse=return_lse,
+                max_rows=max_seqlen_q if varlen else q.shape[-3],
             )
 
         self.flash_attn_func = flash_attn_func
         self.flash_attn_varlen_func = flash_attn_varlen_func
 
-    def _run(self, q, k, v, causal, window_size, learnable_sink, softcap, *, varlen, deterministic):
-        grad = any(t.requires_grad for t in (q, k, v))
+    def _run(
+        self, q, k, v, causal, window_size, learnable_sink, softcap, *, varlen, deterministic, return_lse, max_rows
+    ):
+        grad = any(t is not None and t.requires_grad for t in (q, k, v, learnable_sink))
         key = KernelKey(
             q.dtype,
             q.shape[-1],
             v.shape[-1],
             q.shape[-2] // k.shape[-2],
             causal,
-            window_size[0] is not None,
+            window_size[0] is not None and window_size[0] >= 0,  # FA4 reads (-1, -1) as no window
             varlen,
             learnable_sink is not None,
             bool(softcap),
-            lse=grad,
+            lse=grad or return_lse,
             backward=False,
             deterministic=False,
+            packed_kv_heads=0,
+            dlse=False,
+            single_block=False,
         )
         self.calls.append(key)
         if varlen and softcap:
             raise AssertionError("an FA4 varlen call with a softcap, which stays off those kernels")
         self.compiled.add(key)
+        # [heads, tokens] beside a varlen output, [batch, heads, seq] beside a dense one.
+        lse = torch.zeros(q.shape[-2::-1] if varlen else (q.shape[0], q.shape[2], q.shape[1]))
         if not grad:
-            return q * 1.0
-        backward_key = key._replace(backward=True, deterministic=deterministic)
-        return _RecordedBackward.apply(q, k, v, partial(self._dispatch_backward, backward_key))
+            return (q * 1.0, lse) if return_lse else q * 1.0
+        # A 128-row query tile holding whole groups, no sink, and not the head_dim-256 backward, which never packs.
+        packable = key.head_ratio > 1 and 128 % key.head_ratio == 0 and not key.sink and key.qk_dim != 256
+        # FA4 specializes on one block only for a host-int bound.
+        single_block = not torch.is_tensor(max_rows) and max_rows <= 128
+        backward_key = key._replace(backward=True, deterministic=deterministic, single_block=single_block)
+        rows = q.shape[:-2].numel() if packable else 0
+        record = partial(self._dispatch_backward, backward_key, rows, k.shape[-2])
+        out, lse = _RecordedBackward.apply(q, k, v, lse, record)
+        return (out, lse) if return_lse else out
 
-    def _dispatch_backward(self, key: KernelKey) -> None:
+    def _dispatch_backward(self, key: KernelKey, packable_rows: int, kv_heads: int, *, dlse: bool) -> None:
+        """FA4 reads its packing override at each backward call."""
+        override = os.environ.get(FA4_BWD_PACK_GQA_ENV)
+        packed = packable_rows >= PACKED_ROWS if override in (None, "", "auto") else override == "1"
+        key = key._replace(packed_kv_heads=kv_heads if packable_rows and packed else 0, dlse=dlse)
         self.calls.append(key)
         self.compiled.add(key)
 
@@ -153,6 +208,10 @@ def install_compile_counting_cute(monkeypatch) -> CompileCountingCute:
     """In place of ``flash_attn.cute``, with transformers' cached kernel dropped for the test."""
     fake = CompileCountingCute()
     monkeypatch.setitem(sys.modules, "flash_attn.cute", fake)
+    # ``import flash_attn.cute as cute`` reads the package attribute first, which an earlier real import has set.
+    if "flash_attn" in sys.modules:
+        monkeypatch.setattr(sys.modules["flash_attn"], "cute", fake, raising=False)
+    monkeypatch.delenv(FA4_BWD_PACK_GQA_ENV, raising=False)
     for name in _FLASH_CACHE_GLOBALS:
         monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
     flash_utils._loaded_implementation = None

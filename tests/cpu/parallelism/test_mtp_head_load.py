@@ -69,7 +69,6 @@ def _attach(model, path, *, ep_config=None, objective: MtpObjective | None = Non
         source=_source(path),
         dtype=torch.bfloat16,
         wraps_experts=ep_config is not None,
-        init_from_scratch=kwargs.pop("init_from_scratch", False),
         preserve_checkpoint_precision=kwargs.pop("preserve_checkpoint_precision", False),
     )
 
@@ -280,7 +279,6 @@ def _from_scratch(name, path, *, ep_config=None):
         source=dataclasses.replace(_source(path), random_init_seed=0),
         dtype=torch.float32,
         wraps_experts=ep_config is not None,
-        init_from_scratch=True,
         preserve_checkpoint_precision=False,
     )
     return model, head

@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -13,6 +14,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
+from halo.env import env_pinned
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -27,10 +29,16 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Warm-up row length: the floor keeps a kernel on a realistic tile count, the margin pushes the row past a
-# sliding window so the windowed variant is the one that compiles.
+# Warm-up row lengths: the floor keeps a kernel on a realistic tile count, the margin pushes the row past a
+# sliding window so the windowed variant is the one that compiles, and a row of one FA4 query tile keys its single-block
+# backward, which a batch whose longest row is that short dispatches.
 WARMUP_MIN_SEQ_LEN = 512
 _WARMUP_WINDOW_MARGIN = 8
+_FA4_QUERY_TILE_ROWS = 128
+
+# FA4's switch for its SM100 backward's query-head packing, read at each backward: "0" or "1" pins it, unset or "auto"
+# leaves it to a heuristic over the call's batch, heads, lengths and SM count.
+FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
@@ -218,6 +226,12 @@ def patch_flex_attention_compile(reason: str):
         logger.info(f"Patched FlexAttention: disabled torch.compile wrapper ({reason})")
 
 
+def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
+    """Both of FA4's backward packing choices, unless the run pins one."""
+    pinned = os.environ.get(FA4_BWD_PACK_GQA_ENV)
+    return (pinned,) if pinned in ("0", "1") else ("0", "1")
+
+
 def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
     """Rank-local and best-effort. A first-use JIT compile on one rank lets its peers race into the next collective, so
     the caller fences every rank around it and nothing here may gate a collective. A softcapped layer warms its dense
@@ -242,51 +256,63 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         seq_len = max(WARMUP_MIN_SEQ_LEN, longest_window + _WARMUP_WINDOW_MARGIN)
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
+        pack_choices = _fa4_bwd_pack_gqa_choices()
 
         def _warm(flash_fn, q_shape, kv_shape, *, causal=True, **kw) -> None:
-            q = torch.randn(*q_shape, device=device, dtype=dtype, requires_grad=True)
-            k = torch.randn(*kv_shape, device=device, dtype=dtype, requires_grad=True)
-            v = torch.randn(*kv_shape, device=device, dtype=dtype, requires_grad=True)
-            out = flash_fn(
-                q, k, v, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **kw
+            q, k, v = (torch.randn(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+            call = functools.partial(
+                flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **kw
             )
-            (out[0] if isinstance(out, tuple) else out).sum().backward()
+            # Inputs needing no gradient (no_grad, frozen layers, a reentrant checkpoint's first pass) key a forward
+            # that writes no log-sum-exp.
+            with torch.no_grad():
+                call(q, k, v)
+            q, k, v = (t.requires_grad_() for t in (q, k, v))
+            for choice in pack_choices:
+                with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                    out = call(q, k, v)
+                    (out[0] if isinstance(out, tuple) else out).sum().backward()
 
-        # Two documents, so the varlen kernel compiles against a real cu_seqlens.
-        cu_seqlens = torch.arange(0, 3 * seq_len, seq_len, device=device, dtype=torch.int32)
-        varlen_kwargs = {
-            "cu_seqlens_q": cu_seqlens,
-            "cu_seqlens_k": cu_seqlens,
-            "max_seqlen_q": seq_len,
-            "max_seqlen_k": seq_len,
-        }
         dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
-        # Geometry x dense/varlen x full/sliding x sink; a missed variant compiles mid-run.
+
+        def _warm_rows(heads, kv_heads, head_dim, *, varlen=True, **kw) -> int:
+            """A dense row and two varlen documents (a real ``cu_seqlens``) at each warm-up length; returns how many."""
+            calls = 0
+            for length in (seq_len, _FA4_QUERY_TILE_ROWS):
+                _warm(dense_fn, (1, length, heads, head_dim), (1, length, kv_heads, head_dim), **kw)
+                calls += 1
+                if varlen:
+                    cu_seqlens = torch.arange(0, 3 * length, length, device=device, dtype=torch.int32)
+                    bounds = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens}
+                    bounds |= {"max_seqlen_q": length, "max_seqlen_k": length}
+                    _warm(varlen_fn, (2 * length, heads, head_dim), (2 * length, kv_heads, head_dim), **bounds, **kw)
+                    calls += 1
+            return calls
+
+        # Geometry x sink x full/sliding x length x dense/varlen; a missed variant compiles mid-run. A sinks model calls
+        # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
+        # and sink-less under Ulysses: no sink, a frozen one and a trained one.
+        sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
         for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(windows.items(), key=str):
-            layer_kwargs = {"softcap": softcap} if softcap else {}
-            if sinks:
-                layer_kwargs["learnable_sink"] = torch.randn(heads, device=device, dtype=dtype)
-            for window in sorted(layer_windows, key=lambda w: w or 0):
-                kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                _warm(dense_fn, (1, seq_len, heads, head_dim), (1, seq_len, kv_heads, head_dim), **kwargs)
-                variants += 1
-                if not softcap:
-                    q_shape, kv_shape = (2 * seq_len, heads, head_dim), (2 * seq_len, kv_heads, head_dim)
-                    _warm(varlen_fn, q_shape, kv_shape, **varlen_kwargs, **kwargs)
-                    variants += 1
+            for sink_grad in sink_grads:
+                layer_kwargs = {"softcap": softcap} if softcap else {}
+                if sink_grad is not None:
+                    layer_kwargs["learnable_sink"] = torch.randn(
+                        heads, device=device, dtype=dtype, requires_grad=sink_grad
+                    )
+                for window in sorted(layer_windows, key=lambda w: w or 0):
+                    kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
+                    variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
         # One image reaches the dense call and several the varlen one, each image alone.
         for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
-            _warm(dense_fn, (1, seq_len, heads, head_dim), (1, seq_len, heads, head_dim), causal=False)
-            q_shape = (2 * seq_len, heads, head_dim)
-            _warm(varlen_fn, q_shape, q_shape, causal=False, **varlen_kwargs)
-            variants += 2
+            variants += _warm_rows(heads, heads, head_dim, causal=False)
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(
                 f"FA4 kernel warmup done ((heads, kv_heads, head_dim, softcap)={sorted(windows, key=str)}, dtype={dtype}, "
                 f"sliding_window={longest_window or None}, sinks={sinks}, deterministic={deterministic}, "
-                f"variants={variants})"
+                f"bwd_pack_gqa={pack_choices}, variants={variants})"
             )
     except Exception as e:
         # On every rank, as the skip is rank-local and a rank without the warm-up desyncs later.

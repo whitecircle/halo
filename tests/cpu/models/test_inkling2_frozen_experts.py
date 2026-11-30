@@ -283,6 +283,15 @@ def test_frozen_quantized_experts_trains_a_peft_adapter(frozen, use_peft, target
         reject_frozen_experts_without_peft_adapters(dist_args, model_config)
 
 
+def test_the_experts_alone_refusal_suggests_the_linear_inside_o_proj():
+    with pytest.raises(ValueError, match=_EXPERTS_ALONE) as refused:
+        reject_frozen_experts_without_peft_adapters(
+            SimpleNamespace(frozen_quantized_experts=True),
+            SimpleNamespace(use_peft=True, lora_target_modules=["gate_up_proj", "down_proj"]),
+        )
+    assert "lora_target_modules: [o_proj.linear, gate_up_proj, down_proj]" in str(refused.value)
+
+
 @pytest.mark.parametrize(
     ("model_config", "refused"),
     [

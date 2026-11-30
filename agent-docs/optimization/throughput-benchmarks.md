@@ -19,7 +19,7 @@ Throughput (tokens/s/GPU) and achieved-TFLOPS benchmarks on **NVIDIA B300** (GPU
 - **Release**: each section names the release that measured it. [1.2.0 against 1.1.0](#120-against-110), the
   [EP phase split](#where-the-ep-steps-time-goes), [recipes and real text](#recipes-and-real-text), the NUMA A/B and the
   [framework comparison on Halo 1.2.0 against TRL, NeMo AutoModel and Megatron Bridge](#long-context-against-trl-nemo-automodel-and-megatron-bridge) ran on 1.2.0 code and
-  [GRPO against Miles](#grpo-against-miles) on this release's; every other table ran on Halo
+  [GRPO against Miles](#grpo-against-miles) on 1.3.0rc1's; every other table ran on Halo
   1.1.0 code or earlier. Those older rows predate 1.2.0's
   MoE route sort, local-shard TP linears, two-layer FSDP2 units and single Ulysses exchange, which run most EP, TP,
   ep1 and CP rows faster, and its step clock, which counts the host time between steps and reads 1.4–2.1% lower

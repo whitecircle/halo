@@ -10,6 +10,7 @@ from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject
 from halo.env import env_str
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
+from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES
 
 
 @dataclass
@@ -300,9 +301,8 @@ class ParallelismArguments(ValidatedConfig):
         default=False,
         metadata={
             "help": "Build the model from model_name_or_path's config with freshly initialized random weights, "
-            "reusing its tokenizer, instead of loading the pretrained weights. SFT only. Data parallelism, EP, CP "
-            "and attention-only TP on a MoE draw the same keyed weights for one seed; PP, ETP and dense TP are "
-            "refused. Pair it with max_steps and a warmup-plus-decay schedule. "
+            "reusing its tokenizer, instead of loading the pretrained weights. SFT only. Every layout it runs on "
+            "draws the same keyed weights for one seed. Pair it with max_steps and a warmup-plus-decay schedule. "
             "See agent-docs/training-methods/pretraining.md#random-initialization."
         },
     )
@@ -383,7 +383,7 @@ def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None
             f"{targets!r} names none: expert targets train as native expert adapters with no PEFT model beside them, "
             "which adapter sync and the export-engine-adapter tool serve only beside an attention adapter, and no "
             "merge folds a delta into the packed experts. Add an attention target, such as the linear inside o_proj: "
-            "lora_target_modules: [o_proj.linear, gate_up_proj, down_proj]."
+            f"lora_target_modules: [{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']}, gate_up_proj, down_proj]."
         )
 
 

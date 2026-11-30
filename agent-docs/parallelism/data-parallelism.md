@@ -134,7 +134,7 @@ Two setups cannot pair those reduces, so a rank's training forward holding no im
 
 Both also take `freeze_vision_tower: true` or a dataset with no text-only rows. A run that holds an image on every rank pairs in either setup. At ZeRO-2 with no layer training, only end-of-backward groups reduce, so a tower beside a trained head pairs. A tower training alone leaves a text row's loss with no gradient, and autograd raises at that row's backward.
 
-An adapter run takes the same refusal: its embedding is frozen unless `modules_to_save` trains it, and `run_trainer` carries the hook onto the `PeftModel` the loop calls (`carry_image_refusal_above_adapters`), whose `.forward()` runs no pre-hook below it. The message names the parameter the adapter reached. Keep `lora_target_modules` off the tower, as `freeze_vision_tower` is refused there, or take a remedy above.
+An adapter run takes the same refusal: its embedding is frozen unless `modules_to_save` trains it, and `run_trainer` carries the hook onto the `PeftModel` the loop calls (`carry_image_refusal_above_adapters`), so it fires there before the hook on the model below, which cannot tell an adapter run, and its message names the parameter the adapter reached. Keep `lora_target_modules` off the tower, as `freeze_vision_tower` is refused there, or take a remedy above.
 
 With checkpointing on those adapters' reduces pair, and a tower block takes the same gradient under reentrant checkpointing as under non-reentrant ([Tower blocks under reentrant checkpointing](#tower-blocks-under-reentrant-checkpointing)).
 
@@ -468,7 +468,7 @@ MoE.
 | `use_peft` / LoRA, `packing`, `padding_free`, `torch_compile`, `gradient_checkpointing` | supported and ungated — plain DP is the mode with the widest knob surface | — |
 | `lowp_precision != "bf16"` | SFT and teacher distillation (student only) | `parallelism_config_from_args` |
 | `lowp_backend: native` | SFT only | `parallelism_config_from_args` |
-| `init_from_scratch` | SFT only; draws the same keyed weights under DP, EP, CP and attention-only TP on a MoE, and refuses QLoRA, `frozen_quantized_experts`, PP, ETP and dense TP ([Pre-training](../training-methods/pretraining.md#random-initialization)) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
+| `init_from_scratch` | SFT only; every rank draws the whole model with the keyed init, and QLoRA is refused ([Pre-training](../training-methods/pretraining.md#random-initialization)) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
 
 ## Common issues
 

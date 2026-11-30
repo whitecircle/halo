@@ -68,6 +68,47 @@ When run outside a Halo git checkout, `whitehalo launch` mounts
 `./checkpoints` at `/workspace/checkpoints` (or mounts any explicit
 `--output_dir` path) so saved checkpoints survive `--rm`. Inside a cloned Halo
 repo—or with `--repo /path/to/halo`—it mounts that checkout at `/workspace`.
+The image keeps its release's dependencies, so a checkout of `main` between
+releases needs an image built from it ([Installation](installation.md#2-get-the-image)).
+Build one in the checkout with `make build-blackwell` or `make build-hopper`, and
+pass it to `whitehalo launch` as `--image halo:blackwell` or `--image halo:hopper`.
+
+A config file outside a Halo checkout is mounted alone, read-only, at its own
+path. A dataset or template the config names beside it is missing in the
+container, and the plan warns with its name. Mount it with
+`--mount HOST:HOST:ro` and give its absolute path in the config, because a
+relative path resolves against `/workspace` in the container.
+
+## Environment values and the container host
+
+`--env NAME=VALUE` keeps the value out of the plan, the printed command and the
+process list. whitehalo passes single-line values to the CLI in a file that has
+no name on disk, as `--env-file /dev/fd/N`. A run killed by any signal leaves
+nothing in `TMPDIR`.
+
+An env file ends a value at a newline, so a multi-line value reaches the
+container as `-e NAME`, read from the docker or podman process's own
+environment. Your user and root can read it in `/proc/<pid>/environ` while that
+process runs. whitehalo refuses a multi-line value under a name the CLI reads
+itself: one that starts with `DOCKER_`, `CONTAINER_`, `CONTAINERS_`, `XDG_`,
+`LD_` or `DYLD_`, or one the CLI's environment already holds with another value.
+Every value is stored in the container's configuration, where `docker inspect`
+shows it to anyone who can reach the daemon.
+
+`DOCKER_HOST` and `CONTAINER_HOST` take `unix://`, `tcp://`, `http://` and
+`https://`. An `ssh://` host, or a `DOCKER_CERT_PATH` that is not a directory,
+fails the first command that needs the engine with exit code 2. `probe-server`,
+`version`, `schema` and all commands inside a Halo container never read them.
+
+A dry run that cannot reach the engine still prints a plan, with a warning. A
+real run asks the engine whether it needs `--runtime nvidia`, whether it is
+rootless and which image tag it holds, so its command may differ.
+
+whitehalo counts a process as inside a Halo container when it finds
+`/.dockerenv` or `/run/.containerenv` and two of `/etc/cuda_arch`,
+`/workspace/scripts/training` and `halo` on `PATH`. `HALO_IN_CONTAINER=1` or `0`
+overrides the check. In any other container it runs in Docker mode and needs a
+Docker or Podman daemon it can reach.
 
 ## Python SDK
 
@@ -145,7 +186,8 @@ with wh.HaloClient() as client:
   denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image
   missing, `16` scratch unavailable, `17` rollout server unreachable, `18`
   unsupported host CPU architecture, `19` NVIDIA driver below R580, `20`
-  NVIDIA toolkit / Podman CDI missing, `21` low container storage.
+  NVIDIA toolkit / Podman CDI missing, `21` low container storage, `130`
+  interrupted.
 
 ## See also
 

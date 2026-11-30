@@ -53,11 +53,13 @@ Pretraining runs `sft` on raw text that you tokenize offline first
 (`halo run prepare-dataset --mode text`). To train from random weights, set
 `init_from_scratch: true`.
 
-From-scratch runs support data parallelism, EP, CP and TP on MoE attention, and
-start from the same weights on every layout for one `seed`. They reject PP, ETP and
-dense TP, and every rank builds the whole model in host memory first. Past either
-limit, create the random-init checkpoint in a separate step and train from it. See
-[Pretraining](../agent-docs/training-methods/pretraining.md) ↗.
+From-scratch runs start from the same weights on every layout for one `seed`.
+Under EP and PP each rank builds only its own part of the model (with expert TP,
+its experts at full width). Under data parallelism, CP, TP and pure expert TP
+every rank builds the whole model in host memory first, and
+past that limit you create the random-init checkpoint in a separate step and train
+from it. [Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗
+lists the layouts.
 
 ## Extra infrastructure
 

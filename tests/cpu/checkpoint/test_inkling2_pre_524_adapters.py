@@ -6,6 +6,7 @@ refuses any hub spelling the base's checkpoint stores no tensor under."""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -25,11 +26,17 @@ from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.entrypoints.engine_adapter_export import export_engine_adapter
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
-from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, inkling2_pre_524_adapter_reason
+from halo.models.moe.family_specs import (
+    INKLING2_ATTENTION_LINEARS,
+    INKLING2_PRE_524_ATTENTION_NAMES,
+    inkling2_pre_524_adapter_reason,
+)
 from halo.trainers.grpo.rollout.adapter_sync import hub_spellings_absent_from_checkpoint
 from tests.common.checkpoint_io import save_context
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _RANK = EXPERT_LORA_RANK_MULTIPLE
@@ -82,6 +89,43 @@ def _saved_on_523(tmp_path: Path, recipe: str) -> Path:
     assert respelled.keys() != saved.keys(), "premise: the recipe adapts a projection 5.24 wrapped"
     save_file(respelled, str(path), metadata={"format": "pt"})
     return adapter
+
+
+def _holds_own_weight(module: torch.nn.Module) -> bool:
+    return any(name == "weight" for name, _ in module.named_parameters(recurse=False))
+
+
+def test_the_rename_map_is_the_attention_linears_nested_in_a_projection_module():
+    """Each path the map names is a linear under a decoder layer's attention holding its own weight, together exactly the
+    linears that are children of its projection modules; no 1.3.0rc2 name holds a weight there; the attention linears a
+    recipe targets are the map's ``linear`` paths."""
+    torch.manual_seed(0)
+    attentions = [layer.self_attn for layer in decoder_layers(backbone_with_layers(tiny_family_model(_INKLING2)))]
+    assert attentions
+    paths = set(INKLING2_PRE_524_ATTENTION_NAMES.values())
+    for attention in attentions:
+        children = {
+            path
+            for path, module in attention.named_modules()
+            if path.count(".") == 1 and isinstance(module, torch.nn.Linear)
+        }
+        assert children == paths
+        assert all(_holds_own_weight(attention.get_submodule(path)) for path in paths)
+        for old in INKLING2_PRE_524_ATTENTION_NAMES:
+            module = dict(attention.named_modules()).get(old)
+            assert module is None or not _holds_own_weight(module), f"{old} still holds its weight on this release"
+    assert len(set(INKLING2_ATTENTION_LINEARS)) == len(INKLING2_ATTENTION_LINEARS) == 5
+    assert set(INKLING2_ATTENTION_LINEARS) == {path for path in paths if path.rpartition(".")[2] == "linear"}
+
+
+def test_the_refusal_names_the_1_3_0rc2_images_the_docs_name():
+    """As the registry spells them, so either one pulls as written."""
+    docker = (REPO_ROOT / "agent-docs/infrastructure/docker.md").read_text(encoding="utf-8")
+    registry = re.search(r"published to Amazon ECR Public under `([^`]+)`", docker)[1]
+    image = re.compile(rf"{re.escape(registry)}:[\w.]+-1\.3\.0rc2")
+    documented = set(image.findall((REPO_ROOT / "agent-docs/models/inkling2.md").read_text(encoding="utf-8")))
+    assert len(documented) == 2, f"premise: the family page names the hopper and blackwell images, got {documented}"
+    assert set(image.findall(inkling2_pre_524_adapter_reason("inkling2", [f"{_LAYER}.r_proj"]))) == documented
 
 
 def test_the_reason_names_an_inkling2_adapter_of_the_523_layout_alone():

@@ -158,7 +158,6 @@ def _plain_model(paths: _Paths, objective: MtpObjective, dtype: torch.dtype, dev
         source=_source(paths.base),
         dtype=dtype,
         wraps_experts=False,
-        init_from_scratch=False,
         preserve_checkpoint_precision=False,
     )
     return model.train()

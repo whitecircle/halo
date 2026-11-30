@@ -226,10 +226,11 @@ def test_numeric_match_reads_the_expected_answer_like_a_prediction(predicted, ex
 )
 def test_numeric_match_parses_degenerate_input_within_budget(predicted, expected, verdict):
     """Each input parses in tens of milliseconds; a backtracking pattern takes 6-8 s, so the 1 s budget fails it in
-    seconds and does not hang the suite."""
-    start = time.monotonic()
+    seconds and does not hang the suite. The budget is the thread's CPU time: a stalled xdist worker runs the wall
+    clock past it."""
+    start = time.thread_time()
     assert numeric_match(predicted, expected) is verdict
-    assert time.monotonic() - start < 1.0
+    assert time.thread_time() - start < 1.0
 
 
 @pytest.mark.parametrize(

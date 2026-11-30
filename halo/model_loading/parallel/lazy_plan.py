@@ -99,7 +99,12 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
     except (FileNotFoundError, KeyError, OSError, ValueError):
         return None
-    return LAZY_NESTED_EXPERT_KEYS if any(_NESTED_EXPERT_KEY_PATTERN.search(k) for k in weight_map) else None
+    return LAZY_NESTED_EXPERT_KEYS if nested_expert_keys(weight_map) else None
+
+
+def nested_expert_keys(keys: Iterable[str]) -> list[str]:
+    """Keys whose expert index sits under an extra module, which the planner would read as whole tensors."""
+    return [key for key in keys if _NESTED_EXPERT_KEY_PATTERN.search(key)]
 
 
 def is_lazy_loadable(model_path: str, *, frozen_quantized_experts: bool = False) -> bool:

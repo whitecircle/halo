@@ -19,6 +19,7 @@ import halo.model_loading.parallel.peft_setup as peft_setup
 from halo.configs.script_arguments import ModelArguments
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.model_loading.parallel.peft_setup import build_peft_config, configure_adapter_training
+from halo.models.peft_targets import lora_target_paths
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_DSV4_CONFIG
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
@@ -243,7 +244,7 @@ def test_preset_exclusions_are_kept_alongside_the_found_ones():
     model = _Multimodal(_ClippableAttention())
     peft_config = LoraConfig(r=4, target_modules=ATTENTION_TARGETS, exclude_modules=["language_model.q_proj"])
 
-    peft_setup._exclude_unadaptable_lora_targets(model, peft_config)
+    peft_setup._exclude_unadaptable_lora_targets(model, peft_config, lora_target_paths(model, peft_config))
 
     assert peft_config.exclude_modules == ["language_model.q_proj", "vision_tower.o_proj", "vision_tower.q_proj"]
     assert _adapted_modules(get_peft_model(model, peft_config)) == {"base_model.model.language_model.o_proj"}

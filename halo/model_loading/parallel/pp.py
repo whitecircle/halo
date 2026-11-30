@@ -23,6 +23,7 @@ from halo.distributed.pipeline_parallel.stage import (
     slice_backbone_to_stage,
 )
 from halo.log import KEY_PREVIEW_COUNT
+from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
@@ -35,10 +36,13 @@ from halo.model_loading.parallel.lazy_plan import (
     lazy_load_prologue,
 )
 from halo.model_loading.parallel.model_source import ModelSource
+from halo.model_loading.parallel.sharded_init import draw_planned_weights, random_init_blocker, random_init_plan
+from halo.model_loading.parallel.whole_model import cast_loaded_parameters, move_model_to_local_device
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, built_level_path, tie_flag_configs
 from halo.models.introspection.module_tree import split_layer_path
-from halo.models.moe.config_fields import resolve_expert_count
+from halo.models.moe.config_fields import require_expert_count, resolve_expert_count
 from halo.runtime.consensus import reject_across_ranks
+from halo.runtime.filesystem import fs_aware_main_first
 from halo.runtime.load_coordination import timed_global_load
 from halo.runtime.ranks import get_global_rank
 
@@ -334,6 +338,65 @@ def _load_stage_lazy(
     return model
 
 
+def _draw_stage(
+    model_path: str,
+    pp_rank: int,
+    pp_size: int,
+    *,
+    seed: int,
+    config,
+    pp_split: list[int] | None = None,
+    ep_config: EPConfig | None = None,
+    dtype: torch.dtype | None = None,
+    trust_remote_code: bool = True,
+    model_class=None,
+    keep_fp32_params: bool = False,
+    **model_kwargs,
+) -> nn.Module:
+    """COLLECTIVE: :func:`_load_stage_lazy` for a random init. The stage is planned and sliced as a checkpoint's is,
+    then only its tensors are drawn, each keyed on its name in the unsplit model, so the stages together hold the
+    whole-model draw."""
+    rank = get_global_rank()
+    dtype = resolve_load_dtype(dtype, config)
+    if ep_config is not None and ep_config.num_experts is None:
+        ep_config.finalize_expert_assignment(require_expert_count(config))
+    with fs_aware_main_first("pp_stage_random_init_meta"):
+        shell = _instantiate_untied_on_meta(
+            model_path,
+            model_class or AutoModelForCausalLM,
+            config,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            config_only=True,
+            **model_kwargs,
+        )
+    base = random_init_plan(shell, ep_config, dtype)
+    plans, _dropped, _fusion, partition, stage_filter = _plan_stage(base, model_path, pp_rank, pp_size, pp_split, None)
+    model = base.model
+    lo, hi = partition[pp_rank]
+    logger.info(f"[Rank {rank}] PP stage {pp_rank}/{pp_size}: keyed random init of layers [{lo}, {hi})")
+    # A stage-local raise would strand the other stages, so every verdict below is joined.
+    reason, weights_already_sharded = None, False
+    try:
+        weights_already_sharded = draw_planned_weights(
+            model, plans, seed=seed, what=type(model).__name__, name_in_model=stage_filter.model_key
+        )
+        cast_loaded_parameters(model, dtype, keep_fp32=keep_fp32_params, ep_wrapped=ep_config is not None)
+    except Exception as e:  # a stage-local verdict, joined below
+        reason = f"Random init failed on pipeline stage {pp_rank}: {type(e).__name__}: {e}"
+    reject_across_ranks(reason, _PP_LOAD_LABEL)
+    if ep_config is not None:
+        try:
+            apply_ep_layers(model, ep_config, weights_already_sharded=weights_already_sharded)
+        except Exception as e:  # a stage-local verdict, joined below
+            reason = f"EP patching failed on pipeline stage {pp_rank}: {type(e).__name__}: {e}"
+        reject_across_ranks(reason, _PP_LOAD_LABEL)
+    reject_across_ranks(_unmaterialized_reason(model, model_path, pp_rank, lo, hi), _PP_LOAD_LABEL)
+    model = move_model_to_local_device(model)
+    finalize_loaded_model(model, checkpoint_name=stage_filter.model_key)
+    return model
+
+
 def load_pp_stage_model(
     source: ModelSource,
     pc: ParallelismConfig,
@@ -344,9 +407,33 @@ def load_pp_stage_model(
     wraps_experts: bool,
 ) -> nn.Module:
     """COLLECTIVE: this pipeline stage's decoder layers only, streamed per rank from safetensors, MoE stages
-    already EP- or grouped-GEMM-wrapped (``wraps_experts``); ``build_pipeline_stage`` finishes the split."""
+    already EP- or grouped-GEMM-wrapped (``wraps_experts``); ``build_pipeline_stage`` finishes the split. A random
+    init draws only the stage's tensors."""
     # Before the lazy gate: ep_config() issues new_group on every rank, which no per-rank file probe may precede.
     ep_config = pc.ep_config() if wraps_experts else None
+    if source.random_init_seed is not None:
+        blocker = random_init_blocker(from_pretrained_kwargs["config"])
+        if blocker is not None:
+            raise ValueError(
+                f"init_from_scratch under pipeline parallelism draws each stage's layers through the stage-aware "
+                f"loader, which this family has not been validated on ({blocker}), so the model cannot use PP "
+                f"(see agent-docs/parallelism/pipeline-parallelism.md)."
+            )
+        return timed_global_load(
+            "PP",
+            "pp_stage_random_init",
+            lambda: _draw_stage(
+                source.local_dir,
+                pc.pp_rank,
+                pc.pp_size,
+                seed=source.random_init_seed,
+                pp_split=pc.pp_split,
+                ep_config=ep_config,
+                model_class=model_class,
+                keep_fp32_params=pc.fp32_non_ep_params,
+                **from_pretrained_kwargs,
+            ),
+        )
     if not agree_lazy_load(source):
         raise ValueError(
             f"Pipeline parallelism needs a safetensors checkpoint the stage-aware loader can read, "
