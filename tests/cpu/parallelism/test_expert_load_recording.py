@@ -14,6 +14,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, nam
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.introspection.loops import module_calls
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer
@@ -161,8 +162,11 @@ def test_one_forward_counts_each_selection_once_on_every_family(family):
     model.train()
     input_ids, _ = random_token_batch(model.get_input_embeddings().num_embeddings, _BATCH, _SEQ, "cpu")
     model(input_ids=input_ids)
+    # A looped layer (Inkling-2-Mini) routes the batch once per pass.
+    calls = module_calls(model)
     for layer in layers:
-        assert layer.expert_load_counter.sum().item() == _BATCH * _SEQ * layer.top_k, family
+        expected = _BATCH * _SEQ * layer.top_k * calls.get(id(layer), 1)
+        assert layer.expert_load_counter.sum().item() == expected, family
 
 
 if __name__ == "__main__":

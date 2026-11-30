@@ -22,6 +22,7 @@ from halo.models.introspection.config_access import (
     get_config_field,
     set_config_field_run_scoped,
 )
+from halo.models.introspection.loops import module_calls
 from halo.models.moe.balancing import resolve_expert_load_weights
 from halo.models.moe.router_logits import ROUTER_LOGITS_KEY, DeclaredRouter, declared_routers, router_logits_forced_off
 from halo.runtime.collectives import combine_across_ranks
@@ -176,6 +177,15 @@ class MoELoadMetricsBase(TrainerCallback):
         self._run_counts: list[torch.Tensor | None] = []
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
+        # Each counted layer's calls per forward where a looped model calls one more than once, else None.
+        self._layer_passes: list[int] | None = None
+
+    def _record_layer_passes(self, model, modules) -> None:
+        """A looped layer's router runs once per pass and its counts add every pass, so the record names the passes
+        beside them (``passes_per_layer``) rather than divide them out."""
+        calls = module_calls(model)
+        passes = [calls.get(id(module), 1) for module in modules]
+        self._layer_passes = passes if any(count > 1 for count in passes) else None
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if logs is not None and self._pending:
@@ -231,7 +241,7 @@ class MoELoadMetricsBase(TrainerCallback):
         if not layers:
             return None
         first_step = self._resumed["first_step"] if self._resumed is not None else self._first_counted_step
-        return {
+        record = {
             "format_version": RUN_COUNTS_FORMAT,
             "first_step": first_step,
             "last_step": int(global_step),
@@ -239,6 +249,10 @@ class MoELoadMetricsBase(TrainerCallback):
             "discard_slot_last": self.exclude_last_slot,
             "counts": layers,
         }
+        if self._layer_passes is not None and len(self._layer_passes) == len(layers):
+            # A looped layer's row holds tokens x top_k x its passes.
+            record["passes_per_layer"] = list(self._layer_passes)
+        return record
 
     def restore_run_counts(self, record: dict | None) -> None:
         """Continue from a resumed checkpoint's record, as :func:`read_run_counts` checked it, or, where it holds none,
@@ -309,6 +323,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         routers = declared_routers(model)
         if routers:
             self._counters = [None] * len(routers)
+            self._record_layer_passes(model, [router.module for router in routers])
             self._hook_handles = [
                 router.module.register_forward_hook(partial(self._router_hook, position, router))
                 for position, router in enumerate(routers)

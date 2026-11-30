@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = "LicenseRef-Halo"
 license-files = ["LICENSE", "APACHE-2.0.txt"]
 authors = [
-    { name = "White Circle", email = "hello@whitecircle.com" },
+    { name = "White Circle", email = "halo@whitecircle.ai" },
 ]
 keywords = [
     "halo",

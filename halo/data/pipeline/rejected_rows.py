@@ -39,7 +39,7 @@ def blank_conversation(messages: list[dict[str, Any]] | None = None) -> list[dic
     return [{**message, "content": _blank_text(message.get("content"))} for message in messages]
 
 
-def _is_content_bearing(value: Any) -> bool:
+def is_content_bearing(value: Any) -> bool:
     """Not ``None``, a blank string or an empty list; a message or text-part list only when some text is non-blank."""
     if value is None:
         return False
@@ -49,15 +49,15 @@ def _is_content_bearing(value: Any) -> bool:
         if not value:
             return False
         if all(isinstance(item, dict) and ("role" in item or "content" in item) for item in value):
-            return any(_is_content_bearing(item.get("content")) for item in value)
+            return any(is_content_bearing(item.get("content")) for item in value)
         if all(isinstance(item, dict) and item.get("type") == "text" for item in value):
-            return any(_is_content_bearing(item.get("text")) for item in value)
+            return any(is_content_bearing(item.get("text")) for item in value)
     return True
 
 
 def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bool:
     """A content-bearing ``filter_field`` and an ``attention_mask``, where present, that is not all zero."""
-    if not _is_content_bearing(row.get(filter_field)):
+    if not is_content_bearing(row.get(filter_field)):
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)

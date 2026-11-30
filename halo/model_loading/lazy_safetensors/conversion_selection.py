@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import torch.nn as nn
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 from transformers.core_model_loading import PrefixChange, WeightConverter
@@ -13,11 +15,34 @@ from halo.model_loading.checkpoint_keys import build_key_plan, resolve_model_con
 from halo.model_loading.dtype import is_packed_4bit_parameter
 from halo.model_loading.lazy_safetensors.conversion import (
     ConvertTargets,
+    dequantizes_loop_experts,
     lazy_key_mapping,
     mxfp4_dequantize_conversions,
 )
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import find_moe_family_spec
+
+
+def _keep_packed_loop_experts(conversions: list) -> list:
+    """transformers dequantizes Inkling-2-Mini's NVFP4/MXFP8 experts to bf16 inside ``from_pretrained``
+    (``Inkling2LoopDequantizeExperts``, four sources into one weight). The lazy loaders read them under Inkling 2's own
+    entries instead, which keep the packed weight and its block scales apart for ``frozen_quantized_experts`` and read
+    a bf16 checkpoint's experts, stored under the same keys, as Inkling 2's."""
+    if not any(dequantizes_loop_experts(entry) for entry in conversions):
+        return conversions
+    packed = [
+        copy.deepcopy(entry)
+        for entry in get_checkpoint_conversion_mapping("inkling2_text")
+        if getattr(entry, "_original_source_patterns", entry.source_patterns)[0].startswith(r"mlp\.experts\.w")
+    ]
+    if not packed:
+        raise ValueError(
+            "transformers' inkling2_text mapping names no expert entry, which Inkling-2-Mini's lazy load reads its "
+            "packed experts with."
+        )
+    first = next(i for i, entry in enumerate(conversions) if dequantizes_loop_experts(entry))
+    kept = [entry for entry in conversions if not dequantizes_loop_experts(entry)]
+    return [*kept[:first], *packed, *kept[first:]]
 
 
 def _registry_conversions(model: nn.Module) -> list:
@@ -43,7 +68,7 @@ def _registry_conversions(model: nn.Module) -> list:
         # alone (Inkling): the composite's entries, then its text level dropped as ``qwen3_5_text``'s mapping does.
         text_level = PrefixChange(prefix_to_remove="language_model", model_prefix=model.base_model_prefix)
         conversions = [*declared, text_level, *conversions]
-    return conversions
+    return _keep_packed_loop_experts(conversions)
 
 
 def family_key_mapping(

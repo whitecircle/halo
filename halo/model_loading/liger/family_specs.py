@@ -287,6 +287,14 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
     ),
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    LigerFamilySpec(
+        model_types=("inkling2_loop_text", "inkling2_loop"),
+        modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
+        rms_norm=("Inkling2LoopRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_kernel="native",
+    ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a
     # hardcoded `F.silu` and no `act_fn`, which the fused-GLU forward does not address.
