@@ -441,7 +441,8 @@ layer's own expert FFN, forward and backward, at one row per local expert and at
 expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
-receive sizes ([Limitations](#limitations)).
+receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
+also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
 
 The inputs are zeros rather than a draw, and the backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.

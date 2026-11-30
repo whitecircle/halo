@@ -84,8 +84,8 @@ def main():
 
     log_model_info(model, tokenizer)
 
-    # On the VLM arm the rows pass through untouched: the trainer normalizes and chat-templates them
-    # itself, through the processor it holds as processing_class.
+    # On the VLM arm the rows reach the trainer untemplated, the empty-reply pairs dropped: the trainer
+    # normalizes and chat-templates them itself, through the processor it holds as processing_class.
     train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
         args,
         smpo_config,

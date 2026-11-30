@@ -1,5 +1,6 @@
 """Preparation of preference corpora (DPO, SMPO, reward): row normalization, chat-template maps, SMPO's tokenizers."""
 
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
@@ -9,17 +10,19 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, Processor
 
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import as_conversation, chat_template_kwargs, reject_image_content
-from halo.data.pipeline.coordinated_map import DATASET_NUM_PROC, coordinated_map
+from halo.data.pipeline.coordinated_map import DATASET_NUM_PROC, coordinated_filter, coordinated_map
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
     tokenize_completions_jointly,
     tokenize_prompt_completions,
 )
+from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected_rows
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.runtime.consensus import agree_probe_across_ranks
 
 VLM_PREFERENCE_COLUMNS = ("chosen_text", "rejected_text", "images")
 
@@ -28,6 +31,13 @@ MARGIN_COLUMN = "margin"
 
 # How many of a VLM SMPO row's last prompt tokens its completions start with; the collator drops them from the prompt.
 PROMPT_OVERLAP_COLUMN = "prompt_overlap"
+
+# The two columns a pair's replies sit in, the only ones the empty-reply filter reads.
+_REPLY_SIDES = ("chosen", "rejected")
+
+# A content chunk holding a reply's reasoning (Mistral renders it as ``[THINK]``). Like ``reasoning_content``, it is no
+# answer.
+_THINKING_CHUNK_TYPE = "thinking"
 
 # Pinned: a writer batch or map shard of text-only rows would infer ``images`` as ``List(null)``, refusing image rows.
 VLM_SMPO_FEATURES = Features(
@@ -48,6 +58,69 @@ def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]])
             break
         n += 1
     return n
+
+
+def is_empty_reply(message: Mapping[str, Any]) -> bool:
+    """An assistant turn with no tool call and no content (:func:`is_content_bearing`): ``None``, empty or blank, as a
+    string or as text chunks. A turn holding only reasoning, as ``reasoning_content`` or as ``thinking`` chunks, is
+    empty too, since its answer is."""
+    content = message.get("content")
+    if isinstance(content, list):
+        content = [
+            chunk
+            for chunk in content
+            if not (isinstance(chunk, Mapping) and chunk.get("type") == _THINKING_CHUNK_TYPE)
+        ]
+    return not message.get("tool_calls") and not is_content_bearing(content)
+
+
+def _ends_on_an_empty_reply(side: Any) -> bool:
+    last = side[-1] if isinstance(side, list) and side else None
+    return isinstance(last, Mapping) and last.get("role") == "assistant" and is_empty_reply(last)
+
+
+def _has_a_reply_on_each(*sides: Any) -> bool:
+    """False when a side's reply, its last assistant turn, is empty (:func:`is_empty_reply`). Against a real reply an
+    empty one teaches when to end the turn, not which reply is better, and a template that checks content (Mistral's)
+    refuses to render it. A side that does not end on an assistant turn passes, for
+    :func:`normalize_preference_row` to refuse by name."""
+    return not any(_ends_on_an_empty_reply(side) for side in sides)
+
+
+def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int | None = DATASET_NUM_PROC) -> Dataset:
+    """COLLECTIVE: the pairs whose chosen and rejected replies are not empty (:func:`is_empty_reply`), with the count
+    line, before any template sees them. It reads the two reply columns alone, so no image is decoded. A split the
+    filter empties raises on every rank."""
+    columns = [field for field in _REPLY_SIDES if field in (dataset.column_names or ())]
+    if not columns:
+        return dataset
+    before = len(dataset)
+    dataset = coordinated_filter(
+        dataset,
+        _has_a_reply_on_each,
+        desc=f"Dropping {split_name} preference pairs with an empty reply",
+        num_proc=num_proc,
+        input_columns=columns,
+    )
+    # A per-rank fact on a presharded corpus, agreed so the raise lands on every rank at once.
+    if agree_probe_across_ranks(
+        before > 0 and len(dataset) == 0, f"the {split_name} split", "split emptied by the empty-reply filter"
+    ):
+        raise ValueError(
+            f"The {split_name} split has no pair left on at least one data-parallel rank: each one has an empty or "
+            f"blank chosen or rejected reply. Check the dataset's chosen and rejected columns."
+        )
+    report_rejected_rows(before, len(dataset), f"the {split_name} split (an empty or blank chosen or rejected reply)")
+    return dataset
+
+
+def drop_empty_reply_pairs_from_splits(ds, num_proc: int | None) -> tuple[Dataset, Dataset | None]:
+    """COLLECTIVE: ``(train, test)`` through :func:`drop_empty_reply_pairs`, ``test`` ``None`` where ``ds`` has none."""
+    test = ds.get("test")
+    return (
+        drop_empty_reply_pairs(ds["train"], "train", num_proc),
+        None if test is None else drop_empty_reply_pairs(test, "test", num_proc),
+    )
 
 
 def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
