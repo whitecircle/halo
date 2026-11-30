@@ -29,12 +29,13 @@ from halo.environments.sandbox.limits import (
     LOCAL_NPROC_LIMIT,
     RLIMIT_CPU_SLACK_SECONDS,
     SANDBOX_DEFAULT_MEMORY_MB,
+    Limits,
     build_program_env,
 )
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.modal_sandbox import ModalSandbox
 from halo.environments.sandbox.results import SandboxInfraError
-from halo.environments.sandbox.runner_messages import Limits, Outcome, RunProgram, decode
+from halo.environments.sandbox.runner_messages import Outcome, RunProgram, decode
 from halo.environments.sandbox.runner_session import SESSION_UIDS, runner_source
 from halo.environments.tasks.coding.grading import run_solution_against_tests
 from tests.common.session_users import worker_session_uids

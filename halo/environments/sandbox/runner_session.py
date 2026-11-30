@@ -2,7 +2,6 @@
 Replies as verdicts. A backend supplies :meth:`RunnerSession.exchange`."""
 
 import functools
-import math
 import re
 import signal
 from abc import abstractmethod
@@ -11,13 +10,7 @@ from pathlib import Path
 
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxSession
 from halo.environments.sandbox.languages import INTERPRETER_PLACEHOLDER, LanguageSpec, require_language, utf8_encodable
-from halo.environments.sandbox.limits import (
-    LOCAL_FSIZE_LIMIT,
-    LOCAL_NPROC_LIMIT,
-    RLIMIT_CPU_SLACK_SECONDS,
-    TAMPERED_WORKDIR_RETURNCODE,
-    build_program_env,
-)
+from halo.environments.sandbox.limits import TAMPERED_WORKDIR_RETURNCODE, ProgramLimits, build_program_env
 from halo.environments.sandbox.results import (
     COMMAND_NOT_FOUND_RETURNCODE,
     SandboxInfraError,
@@ -29,7 +22,6 @@ from halo.environments.sandbox.runner_messages import (
     Command,
     FileContent,
     FileList,
-    Limits,
     ListFiles,
     Outcome,
     ProgramRan,
@@ -49,9 +41,8 @@ EXCHANGE_OVERHEAD_SECONDS = 30.0
 # The users programs run as, within the 16 bits a user-namespaced container maps.
 SESSION_UIDS = range(20_000, 60_000)
 LOST_FILES = "the sandbox was replaced and the files this session wrote are gone"
-MIB = 1024 * 1024
 
-_RUNNER_FILES = ("workspace.py", "runner_messages.py", "program_runner.py")
+_RUNNER_FILES = ("limits.py", "workspace.py", "runner_messages.py", "program_runner.py")
 _HALO_IMPORT = re.compile(r"^from halo\.[\w.]+ import (\([^)]*\)|[^\n(]*)\n", re.MULTILINE)
 
 
@@ -70,32 +61,6 @@ def decode_reply(text: str) -> Reply:
     if not isinstance(reply, Reply):
         raise SandboxInfraError("sandbox runner returned malformed output")
     return reply
-
-
-@dataclass(frozen=True)
-class ProgramLimits:
-    memory_limit_mb: int
-    compile_timeout: float
-    compile_memory_limit_mb: int
-
-    def for_run(self, spec: LanguageSpec, timeout: float) -> Limits:
-        memory_bytes = self.memory_limit_mb * MIB if self.memory_limit_mb else None
-        return Limits(
-            cpu_seconds=math.ceil(timeout + RLIMIT_CPU_SLACK_SECONDS),
-            file_bytes=LOCAL_FSIZE_LIMIT,
-            memory_bytes=memory_bytes,
-            stack_bytes=memory_bytes if spec.is_compiled else None,
-            processes=LOCAL_NPROC_LIMIT,
-        )
-
-    def for_build(self) -> Limits:
-        return Limits(
-            cpu_seconds=math.ceil(self.compile_timeout + RLIMIT_CPU_SLACK_SECONDS),
-            file_bytes=LOCAL_FSIZE_LIMIT,
-            memory_bytes=self.compile_memory_limit_mb * MIB if self.compile_memory_limit_mb else None,
-            stack_bytes=None,
-            processes=None,
-        )
 
 
 @dataclass(frozen=True)

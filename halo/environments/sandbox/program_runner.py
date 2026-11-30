@@ -7,19 +7,18 @@ reach another session, and every process of that user is killed when the run end
 import errno
 import functools
 import os
-import resource
 import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from halo.environments.sandbox.limits import apply_limits
 from halo.environments.sandbox.runner_messages import (
     Command,
     FileContent,
     FileList,
     FileWritten,
-    Limits,
     ListFiles,
     Outcome,
     ProgramRan,
@@ -37,24 +36,6 @@ from halo.environments.sandbox.workspace import Owner, SessionPathError, Workspa
 COMMAND_NOT_FOUND = 127
 COMMAND_NOT_EXECUTABLE = 126
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
-
-
-def set_limit(kind: int, wanted: int) -> None:
-    hard = resource.getrlimit(kind)[1]
-    value = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
-    resource.setrlimit(kind, (value, value))
-
-
-def apply_limits(limits: Limits) -> None:
-    set_limit(resource.RLIMIT_CPU, limits.cpu_seconds)
-    set_limit(resource.RLIMIT_FSIZE, limits.file_bytes)
-    set_limit(resource.RLIMIT_CORE, 0)
-    if limits.memory_bytes is not None:
-        set_limit(resource.RLIMIT_AS, limits.memory_bytes)
-    if limits.stack_bytes is not None:
-        set_limit(resource.RLIMIT_STACK, limits.stack_bytes)
-    if limits.processes is not None:
-        set_limit(resource.RLIMIT_NPROC, limits.processes)
 
 
 def kill_processes_of(uid: int) -> None:

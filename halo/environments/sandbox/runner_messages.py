@@ -4,16 +4,8 @@ runner uses this file inside the sandbox."""
 import json
 from dataclasses import dataclass, fields, is_dataclass
 
+from halo.environments.sandbox.limits import Limits
 from halo.environments.sandbox.workspace import Entry
-
-
-@dataclass(frozen=True)
-class Limits:
-    cpu_seconds: int
-    file_bytes: int
-    memory_bytes: int | None
-    stack_bytes: int | None
-    processes: int | None
 
 
 @dataclass(frozen=True)

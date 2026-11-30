@@ -18,12 +18,12 @@ from halo.environments.sandbox.limits import (
     SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     SANDBOX_DEFAULT_COMPILE_TIMEOUT,
     SANDBOX_DEFAULT_MEMORY_MB,
+    ProgramLimits,
 )
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Reply, Request, RunProgram, encode
 from halo.environments.sandbox.runner_session import (
     SESSION_UIDS,
-    ProgramLimits,
     RunnerSession,
     decode_reply,
     runner_source,

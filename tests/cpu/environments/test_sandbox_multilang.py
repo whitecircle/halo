@@ -14,6 +14,7 @@ import pytest
 
 from halo.environments.sandbox import bubblewrap as _bubblewrap
 from halo.environments.sandbox import languages as _languages
+from halo.environments.sandbox import limits as sandbox_limits
 from halo.environments.sandbox import local as local_sandbox
 from halo.environments.sandbox.bubblewrap import BubblewrapSandbox
 from halo.environments.sandbox.factory import build_sandbox
@@ -803,7 +804,7 @@ def test_bubblewrap_bounds_a_jailed_programs_process_count(monkeypatch):
     in the run's own user namespace: a fork loop is stopped at the limit."""
     if _BWRAP is None:
         return _skip("bubblewrap not usable here")
-    monkeypatch.setattr(local_sandbox, "LOCAL_NPROC_LIMIT", 32)
+    monkeypatch.setattr(sandbox_limits, "LOCAL_NPROC_LIMIT", 32)
     forks = (
         "import os, time\nn = 0\nfor _ in range(64):\n    try:\n        pid = os.fork()\n    except OSError:\n"
         "        break\n    if pid == 0:\n        time.sleep(1); os._exit(0)\n    n += 1\nprint(n)"
@@ -832,7 +833,7 @@ def test_bubblewrap_counts_each_runs_processes_alone(monkeypatch):
     more than half of it, which one count shared by the jail's uid would refuse."""
     if _BWRAP is None:
         return _skip("bubblewrap not usable here")
-    monkeypatch.setattr(local_sandbox, "LOCAL_NPROC_LIMIT", 32)
+    monkeypatch.setattr(sandbox_limits, "LOCAL_NPROC_LIMIT", 32)
     hold = (
         "import os, time\nn = 0\nfor _ in range(20):\n    try:\n        pid = os.fork()\n    except OSError:\n"
         "        break\n    if pid == 0:\n        time.sleep(3); os._exit(0)\n    n += 1\nprint(n)"

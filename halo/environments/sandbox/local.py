@@ -21,13 +21,14 @@ from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecu
 from halo.environments.sandbox.languages import INTERPRETER_PLACEHOLDER, LanguageSpec, require_language, utf8_encodable
 from halo.environments.sandbox.limits import (
     LOCAL_FSIZE_LIMIT,
-    LOCAL_NPROC_LIMIT,
-    RLIMIT_CPU_SLACK_SECONDS,
     SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     SANDBOX_DEFAULT_COMPILE_TIMEOUT,
     SANDBOX_DEFAULT_MEMORY_MB,
     TAMPERED_WORKDIR_RETURNCODE,
+    Limits,
+    ProgramLimits,
     build_program_env,
+    resolve_rlimits,
 )
 from halo.environments.sandbox.results import (
     COMMAND_NOT_FOUND_RETURNCODE,
@@ -43,6 +44,16 @@ from halo.hardware import available_cpu_count
 _PYTHON_INTERPRETER = sys.executable or "python"
 # As tool descriptions name it (``CPython 3.12``).
 _PYTHON_RUNTIME = f"{platform.python_implementation()} {sys.version_info.major}.{sys.version_info.minor}"
+# Per rlimit, its bash ``ulimit`` option and how many of the rlimit's units one of the option's holds (KiB outside
+# POSIX mode).
+_ULIMIT_OPTIONS = {
+    resource.RLIMIT_CPU: ("t", 1),
+    resource.RLIMIT_FSIZE: ("f", 1024),
+    resource.RLIMIT_CORE: ("c", 1024),
+    resource.RLIMIT_AS: ("v", 1024),
+    resource.RLIMIT_NPROC: ("u", 1),
+    resource.RLIMIT_STACK: ("s", 1024),
+}
 
 # Seconds a launch (limit shell, bubblewrap's namespaces and mounts) may take to reach the program before the run
 # is lost to the host. The program's time limit starts where the launch ends.
@@ -125,12 +136,6 @@ def _start_marker() -> Iterator[tuple[int, int]]:
         os.close(write_fd)
 
 
-def _stack_limit_kib(stack_mb: int) -> int:
-    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    kib = stack_mb * 1024
-    return kib if hard == resource.RLIM_INFINITY else min(kib, hard // 1024)
-
-
 class LocalSubprocessSandbox(SandboxExecutor):
     """Run code in a child process under POSIX resource limits, in a managed working directory.
 
@@ -152,9 +157,11 @@ class LocalSubprocessSandbox(SandboxExecutor):
         compile_timeout: float = SANDBOX_DEFAULT_COMPILE_TIMEOUT,
         compile_memory_limit_mb: int = SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     ):
-        self.memory_limit_mb = memory_limit_mb
-        self.compile_timeout = compile_timeout
-        self.compile_memory_limit_mb = compile_memory_limit_mb
+        self.limits = ProgramLimits(
+            memory_limit_mb=memory_limit_mb,
+            compile_timeout=compile_timeout,
+            compile_memory_limit_mb=compile_memory_limit_mb,
+        )
         # Every run waits through a pidfd; where refused, each run would fail as a backend error and void its episode.
         try:
             os.close(os.pidfd_open(os.getpid()))
@@ -190,23 +197,15 @@ class LocalSubprocessSandbox(SandboxExecutor):
         The local backend adopts nothing; bubblewrap overrides this."""
 
     @staticmethod
-    def _limit_wrap(
-        argv: list[str], cpu_seconds: int, memory_mb: int, nproc: int | None = None, stack_mb: int | None = None
-    ) -> list[str]:
-        """``argv`` behind a shell that applies the run's RLIMITs through ``ulimit``, then ``exec``s it.
-        A ``preexec_fn`` would force CPython's ``fork`` path, copying the parent's page tables per run; the kernel
-        carries the limits into a bwrap jail."""
-        # bash ulimit units (outside POSIX mode): -t CPU seconds; -f, -v, -s KiB; -u processes. -c 0, or the host's
-        # crash handler stores a core at its full size.
-        limits = [f"ulimit -t {cpu_seconds}", f"ulimit -f {LOCAL_FSIZE_LIMIT // 1024}", "ulimit -c 0"]
-        if memory_mb:
-            limits.append(f"ulimit -v {memory_mb * 1024}")
-        if nproc:
-            limits.append(f"ulimit -u {nproc}")
-        if stack_mb:
-            limits.append(f"ulimit -s {_stack_limit_kib(stack_mb)}")
-        script = "; ".join(limits) + '; exec "$@"'
-        return ["/bin/bash", "-c", script, "halo-sandbox", *argv]
+    def _limit_wrap(argv: list[str], limits: Limits) -> list[str]:
+        """``argv`` behind a shell that applies ``limits`` through ``ulimit``, then ``exec``s it. A ``preexec_fn`` would
+        force CPython's ``fork`` path, copying the parent's page tables per run; the kernel carries the limits into a
+        bwrap jail."""
+        settings = []
+        for kind, value in resolve_rlimits(limits).items():
+            option, unit = _ULIMIT_OPTIONS[kind]
+            settings.append(f"ulimit -{option} {value // unit}")
+        return ["/bin/bash", "-c", "; ".join(settings) + '; exec "$@"', "halo-sandbox", *argv]
 
     def _run_in_new_session(
         self,
@@ -276,19 +275,14 @@ class LocalSubprocessSandbox(SandboxExecutor):
     def _compile(self, workdir: str, spec: LanguageSpec) -> SandboxResult | None:
         """Build the written source; None on success. A rejection or a build past ``compile_timeout`` is the source's
         verdict (``compile_failed``); a missing compiler sets ``error``."""
-        compile_argv = self._wrap_command(list(spec.compile_argv), workdir)
-        compile_argv = self._limit_wrap(
-            compile_argv,
-            int(math.ceil(self.compile_timeout + RLIMIT_CPU_SLACK_SECONDS)),
-            self.compile_memory_limit_mb,
-        )
+        compile_argv = self._limit_wrap(self._wrap_command(list(spec.compile_argv), workdir), self.limits.for_build())
         with sandbox_execution_gate.slot():
             stdout, stderr, returncode, timed_out = self._run_in_new_session(
-                compile_argv, stdin="", timeout=self.compile_timeout, cwd=workdir, env=self._child_env(workdir)
+                compile_argv, stdin="", timeout=self.limits.compile_timeout, cwd=workdir, env=self._child_env(workdir)
             )
         if timed_out:
             # The compile holds an execution slot, so an overrun is the source's doing, not a starved host.
-            return compile_limit_verdict(f"compilation timed out after {self.compile_timeout:g} s")
+            return compile_limit_verdict(f"compilation timed out after {self.limits.compile_timeout:g} s")
         if returncode == COMMAND_NOT_FOUND_RETURNCODE:
             return SandboxResult(error=f"compiler not found: {spec.compile_argv[0]!r}", stderr=stderr.strip())
         if returncode != 0:
@@ -302,15 +296,7 @@ class LocalSubprocessSandbox(SandboxExecutor):
         # The marker's pipe opens inside the slot, so waiting runs hold no descriptors.
         with sandbox_execution_gate.slot(), _start_marker() as started:
             run_argv = self._wrap_command(_start_marked(run_argv, started[1]), workdir)
-            # A compiled program's stack gets the whole memory limit, as on a contest judge. An interpreter's does
-            # not: glibc sizes every thread's stack by that limit and each worker thread would take it.
-            run_argv = self._limit_wrap(
-                run_argv,
-                int(math.ceil(timeout + RLIMIT_CPU_SLACK_SECONDS)),
-                self.memory_limit_mb,
-                nproc=LOCAL_NPROC_LIMIT,
-                stack_mb=self.memory_limit_mb if spec.is_compiled else None,
-            )
+            run_argv = self._limit_wrap(run_argv, self.limits.for_run(spec, timeout))
             stdout, stderr, returncode, timed_out = self._run_in_new_session(
                 run_argv, stdin=stdin, timeout=timeout, cwd=workdir, env=self._child_env(workdir), started=started
             )
