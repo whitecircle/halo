@@ -1,0 +1,148 @@
+# Halo Competition submission: competition/submission.yaml in your PRIVATE copy of Halo.
+# competition/SUBMISSION.md goes with it: the compact description of your submission.
+#
+# One file for every track. Fill sections 1 to 3, then section 4 (optimization) or 5 (post-training) for
+# your track. Fill section 6 if you list partner_tracks. Leave the others as they are. Section 7 says which
+# submission is judged.
+#
+# You submit with a pull request from your branch into the competition branch of your private copy. Marking
+# it "ready for review" submits the commit it is at, and after that every commit you push to it is a new
+# submission. The bot ignores drafts, and you never need to merge the pull request. The bot answers there.
+#
+# The automated evaluation that replies afterwards is preliminary. It doesn't guarantee a prize or a place,
+# even when it calls a contribution substantial. The judges measure again later.
+
+schema: 1
+
+# ------------------------------------------------------------------------------------------------------------
+# 1. What this is                                                                               (every track)
+# ------------------------------------------------------------------------------------------------------------
+
+# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
+#   optimization    opt-<model>   make Halo train that model faster or with less memory
+#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
+# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf.
+track: ""
+
+# Best-use tracks this project also enters, one per partner platform you used:
+#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
+# They aren't separate projects: list every partner platform your project used. Each is judged on its own.
+partner_tracks: []
+
+# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
+title: ""
+
+# What you changed, where, and why it is better. Private until the competition closes.
+description: ""
+
+# The commit of whitecircle/halo's competition branch that your work starts from: 40 characters, as your
+# PUBLIC fork's competition branch holds it. It has to be a Halo commit, not one of your own. setup.sh fills
+# it in. Everything between it and the submitted commit is your submission.
+base_commit: ""
+
+# ------------------------------------------------------------------------------------------------------------
+# 2. How we run it                                                                              (every track)
+# ------------------------------------------------------------------------------------------------------------
+# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
+# report in section 3. Everything except retraining and evaluating a model has 30 minutes, then it is cut.
+run:
+  command: ""       # ONE command that reproduces your result
+  config: ""        # path of the configuration it uses, if any
+  gpus: 1           # GPUs it needs, 1 to 8, on one node
+  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: null     # how long the command takes on that hardware
+
+# ------------------------------------------------------------------------------------------------------------
+# 3. What you measured                                                                          (every track)
+# ------------------------------------------------------------------------------------------------------------
+# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
+# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
+# and the same data.
+result:
+  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: ""
+  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
+  value: null       # the same WITH it
+  repeats: null     # how many times you measured each side. At least 3.
+  seed: null
+  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  # Every point you measured, slowdowns included. A submission with missing points isn't judged.
+  # For SFT step time that is sequence lengths 1k, 2k, 4k, 8k, 16k and 32k, each at batch size 1 and at the
+  # largest batch that fits. Long-context work also needs 64k and 128k.
+  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+
+# ------------------------------------------------------------------------------------------------------------
+# 4. Optimization tracks                                                                         (opt-* only)
+# ------------------------------------------------------------------------------------------------------------
+optimization:
+  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
+  # You are compared with submissions of the same category. Mistral and Nemotron have no online RL in Halo
+  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
+  category: ""
+  # We recommend FineWeb to test on, with the reference config of your track and category from the
+  # participant package. Leave `dataset` and `subset` empty if you used them. If you used something else,
+  # name it here and explain why in `dataset_reason`.
+  dataset: ""
+  subset: ""
+  dataset_reason: ""
+
+# ------------------------------------------------------------------------------------------------------------
+# 5. Post-training tracks                                                                         (ft-* only)
+# ------------------------------------------------------------------------------------------------------------
+finetune:
+  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work, as long as our
+                        # bot can read it; make it public for your final submission.
+  recipe: ""            # path of the Halo config you trained with
+  command: ""           # the training command you ran. Its seed goes in result.seed.
+  dataset: ""           # where your FULL training dataset is, on HuggingFace
+  dataset_code: ""      # path of the code that generated it
+  generated_with: []    # models that generated the data, each as "<service>: <model>"
+  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+                        # about what you fine-tuned with Halo, with a link to your writeup
+
+# ------------------------------------------------------------------------------------------------------------
+# 6. Best-use tracks                                                               (anything in partner_tracks)
+# ------------------------------------------------------------------------------------------------------------
+# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
+# much, and why. A platform you don't disclose there can't count toward its partner's track.
+partner:
+  used: ""          # which partner platforms you used, and for what
+  url: ""           # where to look at what you built, for example a demo
+  video: ""
+
+# ------------------------------------------------------------------------------------------------------------
+# 7. Which submission is judged, and the rest                                                   (every track)
+# ------------------------------------------------------------------------------------------------------------
+# WHICH SUBMISSION IS JUDGED. READ THIS.
+#   - ONE submission per track is judged for places, for the whole competition.
+#   - It is the LAST one you submitted with final_review: true. To change your choice, mark a later one.
+#   - If you never mark one, your LAST submission in the track is judged, EVEN IF AN EARLIER ONE PERFORMED
+#     BETTER. Be careful with what you push last, or mark the one you want.
+#   - Marking a submission as final is itself a new submission with its own arrival time, so do it as soon as
+#     the work is done.
+#   - For it, before the cutoff: publish your writeup (below), post on X for post-training tracks
+#     (finetune.post), push your final code to your public fork, and make your HuggingFace model and datasets
+#     public. Make no commits after the cutoff, on GitHub or on HuggingFace.
+final_review: false
+# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
+# submit your trajectories, you're not in those tracks. A submission without trajectories is still recorded.
+# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
+# the sessions you used for this submission.
+#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
+#   2. Compress: tar -czf trajectories.tar.gz trajectories/
+#   3. Commit the archive and list it here, for example trajectories.tar.gz. Nothing in a submission may be
+#      bigger than 100 MB, so split it if it is larger.
+trajectories: []
+builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+writeup: ""         # public address of your writeup, on your personal website or on Lovable, open to anyone
+                    # without signing in. Required with final_review: true; the bot opens it when you submit, so keep
+                    # it online until results are out. Cover: what you did and why, method, results, how to
+                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
+                    # a "Platforms used" section.
+artifacts: []       # paths with logs, traces or profiles
+agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: ""           # free form: anything else the judges should know
+limitations: ""     # free form: where it does not help, what it costs, what you did not test
+extra: {}           # free form: any further named values, for example {warmup_steps: "200"}

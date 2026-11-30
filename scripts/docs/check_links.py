@@ -20,6 +20,7 @@ DEFAULT_PATHS = (
     "agent-docs",
     "human-docs",
     "skills",
+    "competition",
     "README.md",
     "CONTRIBUTING.md",
     "CLAUDE.md",
