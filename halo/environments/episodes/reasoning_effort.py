@@ -24,7 +24,7 @@ def resolve_reasoning_effort(effort: str | None) -> str | None:
     return effort
 
 
-def _row_reasoning_effort(context: dict[str, Any] | None) -> str | None:
+def require_row_reasoning_effort(context: dict[str, Any] | None) -> str | None:
     """The level a row's ``reasoning_effort`` cell sets, ``None`` for a null cell. Any other cell raises: ``random`` is
     the environment's setting, drawn once per generation group, and a row's draw would differ across the group."""
     level = (context or {}).get("reasoning_effort")
@@ -80,7 +80,7 @@ class EffortProfilesMixin:
 
     def effort_level_at_reset(self, context: dict[str, Any] | None) -> str | None:
         """The level when concrete at reset, else ``None``: a ``random`` draw resolves once, actor-side, later."""
-        level = _row_reasoning_effort(context) or self.reasoning_effort
+        level = require_row_reasoning_effort(context) or self.reasoning_effort
         return level if level in VALID_REASONING_EFFORTS else None
 
     def _merge_effort_profiles(
@@ -186,7 +186,7 @@ def bind_episode_effort(
     per episode) and bind the run's token caps. The engine closes reasoning at ``max_thinking_tokens``, else where only
     ``max_answer_tokens`` is left of the turn; a level's profile budget is the reward's reference, never an engine
     cap."""
-    level = resolve_reasoning_effort(_row_reasoning_effort(context) or env.reasoning_effort)
+    level = resolve_reasoning_effort(require_row_reasoning_effort(context) or env.reasoning_effort)
     thinking_cap = max_thinking_tokens
     if thinking_cap is None and max_answer_tokens is not None:
         thinking_cap = max_tokens - max_answer_tokens
@@ -210,6 +210,11 @@ def bind_episode_effort(
     )
 
 
+def drawable_levels(env: EffortProfilesMixin) -> tuple[str | None, ...]:
+    """The levels an episode can bind: every valid level under ``'random'``, else the env's own."""
+    return VALID_REASONING_EFFORTS if env.reasoning_effort == RANDOM_REASONING_EFFORT else (env.reasoning_effort,)
+
+
 def efforts_by_level(
     env: EffortProfilesMixin,
     *,
@@ -220,7 +225,7 @@ def efforts_by_level(
 ) -> dict[str | None, EpisodeEffort]:
     """Each drawable level's contract, bound before the first request so a bad level refuses the run rather than
     failing every episode."""
-    levels = VALID_REASONING_EFFORTS if env.reasoning_effort == RANDOM_REASONING_EFFORT else (env.reasoning_effort,)
+    levels = drawable_levels(env)
     return {
         level: bind_episode_effort(
             {"reasoning_effort": level},

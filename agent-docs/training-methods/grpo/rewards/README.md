@@ -109,7 +109,7 @@ Three `EnvironmentBase` hooks fill the episode-specific parts:
 
 - `_final_answer(trajectory)`: what the episode delivered (the native protocol's `final_response`, ReAct's `Final Answer`, code contests' submitted program as a fenced code block), or `None` (the base) when it delivered none.
 - `_scoring_reference(trajectory)`: the reference, `context["answer"]` by default. `exam_qa` hands the choice letter; code contests hands `None`, so the hidden tests never reach a judge.
-- `_episode_facts(trajectory)`: the episode facts the environment decides itself (declared in `EPISODE_FACTS`), which a judge check names in `unless` to stand exempt under; none in the base. Code contests establishes `failed_with_no_runs_left`.
+- `_episode_facts(trajectory)`: the episode facts the environment decides itself (declared in `EPISODE_FACTS`), which a judge check names in `unless` to stand exempt under; none in the base. Code contests establishes `failed_with_no_runs_left` and `solved_on_first_submission`.
 
 ### Settlement
 

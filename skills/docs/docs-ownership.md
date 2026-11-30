@@ -217,7 +217,18 @@ changes.
 | `halo/environments/rollouts/engine_wire.py`, `halo/environments/episodes/candidate_logprobs.py` | `agent-docs/infrastructure/rollout-servers.md`, `agent-docs/training-methods/async-grpo/{episodes,reasoning}.md` |
 | `halo/environments/rollout_config.py` | `agent-docs/reference/architecture.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `halo/environments/rollouts/eval_runner.py` | `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/reference/scripts-reference.md` |
-| `halo/environments/tools/notes.py` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md` |
+| `halo/environments/tools/notes.py` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md`, `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md` |
+| `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/{reasoning,episodes}.md` |
+| `jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`, `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/qwen3/qwen3-reasoning-effort.jinja`, `jinja-templates/qwen3/qwen3-instruct-2507-reasoning-effort.jinja` | `agent-docs/models/qwen3.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/glm/glm4.7-reasoning-effort.jinja` | `agent-docs/models/glm4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/glm/glm5.3-reasoning-effort.jinja` | `agent-docs/models/glm5-next.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` | `agent-docs/models/step3p7.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/laguna/laguna-reasoning-effort.jinja` | `agent-docs/models/laguna.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` | `agent-docs/models/lfm2.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/ling/ling-reasoning-effort.jinja` | `agent-docs/models/bailing.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `examples/grpo/environmental/code-contests-judge/` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/reward.md` |
 | `halo/environments/tools/web_search.py` | `agent-docs/training-methods/async-grpo/environments/tasks/qa-benchmarks.md`, `agent-docs/reference/configuration-reference.md` |
 
 ## Config & args

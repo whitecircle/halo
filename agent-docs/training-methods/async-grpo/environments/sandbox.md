@@ -13,7 +13,7 @@
 | Backend | Isolation | Languages | Needs |
 |---|---|---|---|
 | `local` (default) | rlimits, throwaway working dir, stripped child env, own process group; no namespaces | python, bash, cpp, c | `pidfd_open` (Linux 5.3+, checked at construction); `gcc` / `g++` for C/C++ |
-| `bubblewrap` | `local` inside a `bwrap` jail: own user, mount, PID, IPC, UTS and cgroup namespaces and, without `allow_network`, network; read-only system, only the working dir writable, no capabilities, jail root a subordinate uid | python, bash, cpp, c | What `local` needs, plus root, `bwrap`, util-linux `unshare`, `uidmap` and namespace rights ([Bubblewrap setup](#bubblewrap-setup)) |
+| `bubblewrap` | `local` inside a `bwrap` jail: own user, mount, PID, IPC, UTS and cgroup namespaces and, without `allow_network`, network; read-only system, only the working dir writable, no capabilities, no keyring calls, jail root a subordinate uid | python, bash, cpp, c | What `local` needs, plus root, `bwrap`, util-linux `unshare`, `uidmap` and namespace rights ([Bubblewrap setup](#bubblewrap-setup)) |
 | `remote` | In the service, behind a SandboxFusion-compatible `/run_code` endpoint | Whatever it exposes | Network to it |
 | `modal` | In a [Modal Sandbox](https://modal.com/docs/guide/sandbox) (gVisor, network blocked) under `local`'s rlimits, each session as its own user | python, bash, cpp, c (default image) | The `modal` extra (`pip install 'halo[modal]'`) and Modal credentials ([Modal](#modal)) |
 | `baseten` | A Baseten Sandboxes microVM per session, created on first use and deleted on close, under `local`'s rlimits | python, bash, plus cpp and c when the image has `gcc` / `g++` | `BASETEN_API_KEY`, network to `api.baseten.co` ([Baseten Sandboxes](#baseten-sandboxes)) |
@@ -59,13 +59,45 @@ docker run --gpus all --init --cap-add SYS_ADMIN --security-opt seccomp=unconfin
 
 ### Inside the jail
 
-- The jail's root is root's first subordinate uid, so the trainer must run as root.
+- The jail's root is root's first subordinate uid, so the trainer must run as root; a [batch jail](#batch-jails) also maps the next one. Root's range in `/etc/subuid` and `/etc/subgid` must hold at least two ids.
 - The program owns its working directory, mounted at `/sandbox`, and no other host file.
 - `RLIMIT_NPROC` binds per run on Linux 5.14+; an older kernel counts every jail against one uid.
 - Every directory above a bound path, `TMPDIR` included, must be searchable by other users, as `/tmp` is.
 - Keep `--init`, so the container's PID 1 reaps the processes of an actor that dies mid-run.
 - A program that exits `128 + n` reads as killed by signal `n`.
-- While a jailed run is in flight the host process is a child subreaper, so an orphan of anything else it started meanwhile is reparented to it, and only a jail's init is reaped.
+- While a jailed run is in flight, and for a [batch jail](#batch-jails)'s whole life (its iterator suspended between tests included), the host process is a child subreaper, so an orphan of anything else it started meanwhile is reparented to it, and only a jail's init is reaped.
+- `add_key`, `request_key` and `keyctl` fail with `ENOSYS` under every ABI the kernel runs (x86_64, x32 and i386; aarch64 and arm), by the seccomp filter bwrap applies: every jail inherits this process's session keyring, which a key call reaches whatever its uid. A machine without a syscall table, any other than x86_64 and aarch64, raises at construction.
+
+### Batch jails
+
+A `bubblewrap` session's `run_batch` runs every stdin in one jail (`BubblewrapSession`), so a code-contests grade costs one jail, plus one for a compiled build, instead of one per test. Jail setup serializes host-wide ([Concurrency and sizing](#concurrency-and-sizing)), so with a jail per test a grade's latency grows with every grade running beside it on the host.
+
+The jail's init is `jail_supervisor.py`: PID 1 of the jail, standard library only (with `limits.py` inlined beside it), run by the jail's interpreter as the jail's root, with `CAP_SETUID` and `CAP_SETGID` its only capabilities. Per run it:
+
+- runs the program as the jail's uid and gid 1 (the host's next subordinate ids), which holds no capability, in a session of its own, under the run's rlimits (`apply_limits`, the values the `ulimit` shell sets on a one-shot run), its time limit starting at the exec;
+- SIGKILLs and reaps every process of that uid once the program exits or times out;
+- removes the System V IPC objects and POSIX message queues left in the jail's IPC namespace.
+
+Before each run the host empties `/sandbox`, `/tmp` and `/dev/shm`, three host directories under `TMPDIR`, copies the session's working directory into `/sandbox` as the program's, and sets the three directories' access and modification times back (their change time records the reset). The directories belong to the init and are sticky and world-writable, so the program can add entries but not change a directory's mode, ACLs or extended attributes. `/` and `/dev` are read-only. Each run gets fresh stdin, stdout and stderr files, passed to the init over a socket.
+
+- Running as another uid, the program cannot signal, `prlimit`, reprioritize or trace the init, nor open its descriptors or memory.
+- A run the init cannot clean up after (a process still alive 5 s after the kill, an object it cannot remove) ends the jail, and the next run opens another. A program itself still alive then, as one in uninterruptible sleep is, reads as a time limit.
+- Once the host loses a batch jail (an init that dies, a program it cannot exec, a jail directory it cannot empty between runs, an answer missing 35 s past the time limit), that test and the session's remaining ones run each in a jail of its own, as the default `run_batch` runs them, so a failing batch path costs no verdict. A fault writing or building the source is the test's infra error, as on a one-shot run.
+- The init's parent-death signal, which `--die-with-parent` sets and each change of its effective uid clears, is set again after each, and the init exits if that fails; the host's closed socket also ends the init, at the latest after the run in progress.
+- Construction probes a batch jail and raises where it cannot run: the init needs bwrap's `--as-pid-1`, `--mqueue` and `--remount-ro`, and the kernel's System V IPC calls.
+
+A batch run's program sees what a one-shot run's does (environment, rlimits, the program's own files, exit and signal statuses, the time limit), except:
+
+- it runs as the jail's uid and gid 1, not 0, and its working directory belongs to the init, so `chmod` or `utime` on `/sandbox` itself fails with `EPERM`;
+- `/tmp` and `/dev/shm` are host directories under `TMPDIR`, not tmpfs;
+- its inheritable capability set holds `CAP_SETUID` and `CAP_SETGID`, which grant nothing under `no_new_privs`.
+
+The tests of one jail share what a jail per test does not, through which a program can carry a little state from one of its tests to the next:
+
+- the network namespace: a loopback connection's `TIME_WAIT` entry outlives its test and shows in `/proc/net/tcp`;
+- the PID and System V id counters, which a test can advance;
+- the init: its start time in `/proc/1/stat` gives the jail's age, the sum of the earlier tests' durations, and its context switches in `/proc/1/status` count them;
+- the change times of `/sandbox`, `/tmp` and `/dev/shm`, which record when the host reset them.
 
 ### Modal
 
@@ -106,6 +138,7 @@ Each session runs as its own user in a directory only that user can enter.
 - It cannot signal another session's programs or the process that supervises it.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
+- It cannot leave a file, a replaced build or an extended attribute in its working directory to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 World-writable directories of the image, such as `/tmp`, stay shared between sessions. The image must run as root.
 
@@ -172,6 +205,7 @@ The program runs as a different user from the process that supervises it.
 - It cannot signal that process or replace its files.
 - It cannot leave a process behind: every process of its user is killed when the run ends.
 - It cannot make the backend write or read through a link, directory or FIFO it put in a file's place. The next run reports a runtime error (`working directory tampered`), a file write raises `ValueError`, and a read returns `None`.
+- It cannot leave a file, a replaced build or an extended attribute in its working directory to the next test of a batch: the reset takes it away ([Using it from Python](#using-it-from-python)).
 
 **Images**
 
@@ -249,6 +283,15 @@ with sandbox.open_session() as session:
 ```
 
 `close()` deletes the working directory (`remote`: drops the written files), is idempotent and never raises; the context manager calls it.
+
+`session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed `reset_to_prepared()` no further run of the batch starts: each takes the reset's error. A `bubblewrap` batch jail whose directories cannot be emptied between runs is lost instead, and that run and the rest run one jail each ([Batch jails](#batch-jails)).
+
+On `local`, `bubblewrap`, `modal` and `baseten`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal` and `baseten` apply it in the sandbox before the next call):
+
+- what the run added goes, at any depth of the prepared tree;
+- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input it changed is written again by the reset from what was written;
+- an unchanged entry stays, and each prepared directory, the working one included, gets its mode, extended attributes and times back;
+- an entry that cannot be examined counts as changed, and nothing under a changed entry is looked at, so nothing a run leaves makes the reset fail.
 
 `environment_kwargs` carries `sandbox_backend`, `sandbox_url` and `sandbox_options`, the executor's constructor arguments (`memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb`, bubblewrap's `allow_network` / `extra_ro_binds`, Modal's and Baseten's options). From Python they also go through `sandbox=`:
 
@@ -344,10 +387,11 @@ Rlimits bound each `local` / `bubblewrap` / `modal` / `baseten` run; `remote` en
 
 ## Concurrency and sizing
 
-- Every `local` / `bubblewrap` execution takes a slot of a process-global `ExecutionGate` (`sandbox_execution_gate`) before its timeout starts. `HALO_SANDBOX_MAX_CONCURRENCY` sets the slot count (default: the CPUs the process may use, its affinity set capped by any cgroup CPU quota over the process); the rest queue.
+- Every `local` / `bubblewrap` execution takes a slot of a process-global `ExecutionGate` (`sandbox_execution_gate`) before its timeout starts. `HALO_SANDBOX_MAX_CONCURRENCY` sets the slot count (default: the CPUs the process may use, its affinity set capped by any cgroup CPU quota over the process); the rest queue. A batch jail's run holds a slot only while its program runs; the jail waits between runs without one.
 - Oversubscribed cores make a correct solution time out from starvation, and `swe` episodes hit `episode_timeout`.
 - The gate is **per process**, fixed at import: set the variable before the process starts. When several processes share a host, size the slots to **sum** to the core count.
-- Each execution writes a working directory plus stdout and stderr files of up to 64 MiB each under `TMPDIR`. Point `TMPDIR` at a large volume; a `swe` session's whole tree lives there for the episode.
+- Under Ray every environment actor is a process with its own gate, so a host runs up to actors × slots executions at once. Each jail's setup also serializes on the kernel's mount-namespace lock (about 350 jails/s on a B300 host): an execution waits about the jails in flight / 350 s, so keep actors × slots near 100.
+- Each execution writes a working directory plus stdout and stderr files of up to 64 MiB each under `TMPDIR`; a batch jail's program also writes its `/tmp` and `/dev/shm` there. Point `TMPDIR` at a large volume; a `swe` session's whole tree lives there for the episode.
 - A high slot count exhausts the default 1024-fd limit (`docker run --ulimit nofile=1048576`).
 - Under Ray the backend resolves inside each `EnvironmentActor`, so these variables must be in the *actor's* environment ([Actor runtime](README.md#actor-runtime)).
 

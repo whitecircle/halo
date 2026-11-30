@@ -84,6 +84,23 @@ The sync forwards that namespace: the same save-side revert the gathered save ru
 - The router's selection bias (`moe.router_bias`) is a buffer the sync does not ship (the family declares no `engine_loaded_buffers`): it stays at its checkpoint value on both sides, which is exact because weight-sync RL runs `moe_balancing: none` (bias-update balancing is downgraded before any bias state exists).
 - vLLM's clamped fused-MoE kernel accepts `swiglu_limits` of exactly 7 (the release value); any other clamp fails at server start, not silently.
 - SGLang is refused for the family at construction: `Step3p5ForCausalLM.load_weights` asserts full parameter coverage in each call, which the chunked online update cannot satisfy ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
+- `VLLM_REASONING_PARSER=step3p5`, beside the `step3p5` tool parser ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).
+
+## RL chat template
+
+Env-GRPO pins `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` with `force_chat_template: true` and serves the
+same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is the hub template with one
+switch added, and otherwise renders as the hub does (`tests/cpu/config/test_step3p7_effort_template.py`):
+
+- The level is the hub's own `Reasoning: <level>` line atop the system block, the wording the model was trained on,
+  not the [effort templates'](../training-methods/async-grpo/reasoning.md#effort-templates) line. The release takes
+  `low`, `medium` and `high`; any other string renders as given, and no level renders no line.
+- The generation prompt always opens `<think>`: the model has no mode without reasoning, so
+  [thinking off](../training-methods/async-grpo/reasoning.md#thinking-off) refuses the family.
+- A turn after the last user query renders its reasoning, or an empty `<think>` block when it carries none, unless
+  `preserve_thinking` is `false`: then it renders none, the hub's form before that query. A run that samples reasoning
+  and carries none sets `rollout_chat_template_kwargs: {preserve_thinking: false}`, as the
+  [Qwen3.6 recipes](qwen3_5.md#rl-chat-template) do.
 
 ## Router balancing
 

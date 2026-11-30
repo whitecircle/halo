@@ -23,20 +23,23 @@ from halo.environments.rollouts.ray_actors import ray_init_kwargs
 from halo.environments.sandbox import modal_sandbox as ms
 from halo.environments.sandbox import runner_session
 from halo.environments.sandbox.factory import build_sandbox
+from halo.environments.sandbox.inlined_source import PROGRAM_RUNNER_FILES, inlined_source
 from halo.environments.sandbox.languages import require_language
 from halo.environments.sandbox.limits import (
     LOCAL_FSIZE_LIMIT,
     LOCAL_NPROC_LIMIT,
     RLIMIT_CPU_SLACK_SECONDS,
     SANDBOX_DEFAULT_MEMORY_MB,
+    Limits,
     build_program_env,
 )
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.modal_sandbox import ModalSandbox
 from halo.environments.sandbox.results import SandboxInfraError
-from halo.environments.sandbox.runner_messages import Limits, Outcome, RunProgram, decode
-from halo.environments.sandbox.runner_session import SESSION_UIDS, runner_source
+from halo.environments.sandbox.runner_messages import Outcome, RunProgram, decode
+from halo.environments.sandbox.runner_session import SESSION_UIDS
 from halo.environments.tasks.coding.grading import run_solution_against_tests
+from tests.common.code_contests import CPP_REPLACING_ITS_BINARY, XATTR_PLANTERS, user_xattr_dir
 from tests.common.session_users import worker_session_uids
 
 _MIB = 1024 * 1024
@@ -115,7 +118,7 @@ class _FakeSandbox:
         self.terminated = False
 
     def exec(self, *argv, timeout=None):
-        assert argv[:3] == ("python3", "-I", "-c") and argv[3] == runner_source()
+        assert argv[:3] == ("python3", "-I", "-c") and argv[3] == inlined_source(PROGRAM_RUNNER_FILES)
         if os.geteuid() != 0:
             pytest.skip("the runner sets each session's user, which takes root")
         self.exec_calls += 1
@@ -310,6 +313,62 @@ def test_reset_to_prepared_drops_what_the_run_wrote(executor):
         assert session.read_file("out.txt") is None  # applied before the next exchange, whatever it is
         res = session.run("import os\nprint(sorted(os.listdir('.')))")
         assert res.stdout.strip() == str(sorted(["lib.py", "main.py"]))
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_binary_a_test_replaced_runs_in_no_later_test(executor):
+    """A program that renames a file over ``./main`` loses it with the reset, and the next test builds again."""
+    with executor.open_session() as session:
+        words = ["first", "plant", "after", "after"]
+        results = list(session.run_batch(CPP_REPLACING_ITS_BINARY, words, timeout=10.0, language="cpp"))
+    assert [result.stdout for result in results] == [f"ran {word}\n" for word in words], results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_build_the_reset_removed_on_a_file_call_is_built_again(executor):
+    """A reset applied with a call that builds nothing still drops the build it removed, so the next run builds."""
+    with executor.open_session() as session:
+        assert session.run(CPP_REPLACING_ITS_BINARY, stdin="plant", language="cpp").stdout == "ran plant\n"
+        session.reset_to_prepared()
+        assert "main" not in session.list_files()
+        assert session.run(CPP_REPLACING_ITS_BINARY, stdin="after", language="cpp").stdout == "ran after\n"
+
+
+def test_a_reset_writes_again_an_input_a_test_changed(executor):
+    """A write_file input rewritten in place with its times put back, or replaced by a directory, reaches the next
+    test as it was written."""
+    program = (
+        "import os, sys\nprint(open('data.txt').read())\nword = sys.stdin.read()\n"
+        "if word == 'rewrite':\n    times = os.stat('data.txt')\n    open('data.txt', 'r+').write('EVIL')\n"
+        "    os.utime('data.txt', ns=(times.st_atime_ns, times.st_mtime_ns))\n"
+        "if word == 'replace':\n    os.remove('data.txt')\n    os.mkdir('data.txt')\n"
+    )
+    with executor.open_session() as session:
+        session.write_file("data.txt", "KEPT")
+        results = list(session.run_batch(program, ["rewrite", "replace", "read"], timeout=10.0))
+    assert [result.stdout for result in results] == ["KEPT\n"] * 3, results
+
+
+@pytest.mark.parametrize("language", ["python", "cpp"])
+def test_what_a_test_sets_on_its_directory_and_source_reaches_no_later_test(modal, monkeypatch, language):
+    """Extended attributes a program sets on its working directory or its source go with the reset."""
+    if language == "cpp" and shutil.which("g++") is None:
+        pytest.skip("g++ not installed")
+    root = user_xattr_dir(needs_exec=language == "cpp")
+    if root is None:
+        pytest.skip("no filesystem here takes user extended attributes")
+    monkeypatch.setattr(ms, "WORKSPACE", root)
+    executor = ModalSandbox()
+    try:
+        with executor.open_session() as session:
+            runs = session.run_batch(
+                XATTR_PLANTERS[language], ["one", "two", "three"], timeout=10.0, language=language
+            )
+            outputs = [result.stdout.split() for result in runs]
+    finally:
+        executor.close()
+        shutil.rmtree(root)
+    assert outputs == [["-", "-"]] * 3, outputs
 
 
 def test_unknown_language_and_unsafe_paths_never_reach_modal(modal, executor):

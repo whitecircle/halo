@@ -66,6 +66,27 @@ Serving flags for the two engines (set through `SGLANG_EXTRA_ARGS` / `VLLM_EXTRA
 - **SGLang: `--skip-server-warmup` (optional).** For any model it advertises as image-capable, the server's startup warmup is a chat request with a 32x32 PNG, so a text-only launch still runs the vision tower once; a vision config the engine cannot run kills the scheduler there, in the prefill graph path. The tiny checkpoint's vision tower carries the release's patch, merge, image and head sizes, so the warmup passes; the flag skips it for a checkpoint whose tower is not release-sized.
 - **vLLM: `--limit-mm-per-prompt.image 0 --limit-mm-per-prompt.video 0`** (optional; the same as `--limit-mm-per-prompt '{"image":0,"video":0}'`). RL feeds the text tower only, and the flag skips the vision-encoder profiling, which fails on a vision tower whose patch size differs from the 14 px the processor cuts (`shape '[32000, -1, 2, 4, 4]'`).
 
+## RL chat template
+
+An env-GRPO run pins `jinja-templates/glm/glm5.3-reasoning-effort.jinja` with `force_chat_template: true` and serves
+the same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is the hub template with its
+effort turn (`<|system|>Reasoning Effort: …`, ahead of the tools) stating the episode's `reasoning_effort` as every
+effort template writes it ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)). The
+hub's own turn reads `low` and `high` and states `Max` for any other level, so it would rank `medium` above `high`.
+With no level this template renders no effort turn, where the hub's states `Max`. Everything else renders as the hub
+copy in `tests/common/hub_templates/` (`tests/cpu/config/test_glm53_effort_template.py`):
+
+- Thinking is always on: the hub template has no `enable_thinking` switch, so
+  [thinking off](../training-methods/async-grpo/reasoning.md#thinking-off) refuses this one.
+- `clear_thinking` keeps its hub default, `false`, so every turn renders the reasoning it carries.
+- A turn showing no reasoning renders the hub's empty `<think></think>` unless `preserve_thinking` is `false`: then it
+  renders none. A run that samples reasoning and carries none sets
+  `rollout_chat_template_kwargs: {preserve_thinking: false}`, as the
+  [Qwen3.6 recipes](qwen3_5.md#rl-chat-template) do.
+
+The tool and reasoning parsers are in [Rollout Servers](../infrastructure/rollout-servers.md#running-it), the
+family's other server flags under [RL weight sync](#rl-weight-sync).
+
 ## Router balancing
 
 The router carries a native fp32 `e_score_correction_bias` buffer — GLM-4's exact slot — and the forward honors `output_router_logits`, so `moe_balancing: auto` resolves to `aux_loss` (the Laguna case), whose switch-style aux loss softmaxes the raw router logits and so balances the unbiased routing, not the selection `e_score_correction_bias` shifts. Explicit `bias_update` adopts the native buffer instead: [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) sign-updates it, and the buffer exports with every checkpoint, so a served copy routes on it.

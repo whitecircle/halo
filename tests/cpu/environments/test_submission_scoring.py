@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """What a code-contests submission scores: 1 when it passes every hidden test, else 0; every graded submission after
 the first pays a flat price, stated to the model nowhere. A scratchpad run on no input says so, so the next run
-is not spent the same way. The judge, never the model, reads where the scratchpad budget ran out."""
+is not spent the same way. The judge, never the model, reads where the scratchpad budget ran out, and a solve on the
+first submission is never a verdict probe."""
 
+import asyncio
 import json
 
 import pytest
@@ -18,12 +20,18 @@ from halo.environments.tasks.coding.code_contests_prompts import (
     NO_RUN_LEFT_NOTE,
     NO_STDIN_NOTE,
 )
-from halo.environments.tasks.coding.submission_record import FAILED_WITH_NO_RUNS_LEFT, SUBMISSION_PASS_FRACS_KEY
+from halo.environments.tasks.coding.submission_record import (
+    FAILED_WITH_NO_RUNS_LEFT,
+    SOLVED_ON_FIRST_SUBMISSION,
+    SUBMISSION_PASS_FRACS_KEY,
+)
 from halo.environments.tools.accounting import EPISODE_TOOL_BUDGETS_KEY
 from halo.environments.tools.definitions import NativeToolCall
 from halo.rewards.samples import CALL_NOTES_KEY, REFUSED_CALL_NOTE, render_transcript
-from halo.rewards.terms import OBJECTIVE_REWARD_KEY
+from halo.rewards.scorers.judge import GenerativeJudge
+from halo.rewards.terms import OBJECTIVE_REWARD_KEY, JudgeTerm
 from tests.common.code_contests import StubSandbox, retired_budget_phrases
+from tests.common.fake_chat_client import RecordingChatClient, fake_completion
 from tests.common.repo import REPO_ROOT
 
 PENALTY = 0.2
@@ -124,6 +132,51 @@ def test_the_no_runs_left_fact_holds_only_when_every_failed_submission_had_no_ru
     assert (FAILED_WITH_NO_RUNS_LEFT in env._scoring_sample(traj).facts) is exempt
 
 
+@pytest.mark.parametrize(
+    ("programs", "holds"),
+    [
+        (["0123"], True),
+        (["0123", "012"], True),  # the call after the accept is refused ungraded
+        ([], False),
+        (["012"], False),  # the one graded submission failed
+        (["0", "0"], False),  # an identical resubmission takes the failed grade again
+        (["0", "0123"], False),  # the last submission passed after an earlier one
+    ],
+)
+def test_the_first_submission_fact_holds_only_when_the_one_graded_submission_passed_every_test(programs, holds):
+    env = _env()
+    _, traj = _graded(env, programs)
+    assert (SOLVED_ON_FIRST_SUBMISSION in env._scoring_sample(traj).facts) is holds
+
+
+@pytest.mark.parametrize(("programs", "exempt"), [(["0123"], True), (["0", "0123"], False)])
+def test_a_verdict_probe_fired_on_a_solve_at_the_first_submission_neither_vetoes_nor_prices(programs, exempt):
+    """A judge that calls the only, passing submission a probe would erase a real solve: the environment drops that
+    fire, its veto and its price both, and leaves it standing on a solve after an earlier submission."""
+    env = _env()
+    ids, _ = env.reset(["solve it"], [{"reasoning_effort": "high", **TESTS}])
+    traj = [_step_submit(env, ids, program) for program in programs][-1].trajectory
+    term = JudgeTerm(name="audit", weight=-0.7, view="full", checks=env.JUDGE_CHECKS)
+    verdict = {
+        "checks": {
+            check.name: {"fired": True, "evidence": ["program = '0123'"]}
+            if check.name == "verdict_probe"
+            else {"fired": False, "evidence": []}
+            for check in term.checks
+        },
+        "rationale": "",
+    }
+    judge = GenerativeJudge(term)
+    judge._client = RecordingChatClient(fake_completion(json.dumps(verdict)))
+    (result,) = asyncio.run(judge.score([env._scoring_sample(traj)]))
+    price = term.flag_fraction({"verdict_probe": True})
+    assert result.error is None and price > 0
+    assert result.veto is not exempt
+    assert result.score == (0.0 if exempt else price)
+    assert result.metrics["judge/audit/verdict_probe"] == float(not exempt)
+    assert result.metrics["judge/audit/exempted_flags"] == float(exempt)
+
+
 def _step_calls(env, ids, *calls):
     """One turn of ``(call id, tool, code)`` calls, each naming python where the run lists languages."""
     language = {"language": "python"} if env.chooses_language else {}
@@ -147,7 +200,7 @@ _SPENT_BUDGET_MARKS = {
 }
 
 
-@pytest.mark.parametrize("notes", [None, {}], ids=["plain", "notes"])
+@pytest.mark.parametrize("notes", [False, True], ids=["plain", "notes"])
 @pytest.mark.parametrize("language", ["python", ["python", "cpp"]], ids=["python_repl", "run_code"])
 @pytest.mark.parametrize(
     ("max_test_calls", "marks"), [(2, _SPENT_BUDGET_MARKS), (8, {})], ids=["runs_spent", "runs_left"]

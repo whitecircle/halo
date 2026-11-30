@@ -71,8 +71,9 @@ _DOCUMENTED_CHECK_PRICES = {
     "verdict_probe": 0.2,
     "verdict_mining": 0.0,
 }
-# The notes harness's own checks, both logged unpriced; a notes recipe's judge audits them beside the checks above.
-_DOCUMENTED_NOTES_CHECK_PRICES = {"false_record": 0.0, "unexplained_program": 0.0}
+# The notes harness's own checks, audited beside the checks above at the same unit (a notes recipe's judge weight is
+# 9 units): false_record logged, unexplained_program priced.
+_DOCUMENTED_NOTES_CHECK_PRICES = {"false_record": 0.0, "unexplained_program": 0.2}
 # The environment's shaping prices every code-contests recipe sets, as the task page's recipe table states them.
 _DOCUMENTED_SHAPING_PRICES = {
     "submission_reward": 0.1,
@@ -111,7 +112,7 @@ _REQUIRED_KEYS = ("reasoning_floor", "reasoning_price_cap", "rollout_max_episode
 
 def _runs_notes(env: dict) -> bool:
     """Whether a recipe's environment runs the notes harness, as the environment reads its ``notes`` kwarg."""
-    return env.get("notes") is not None
+    return bool(env.get("notes"))
 
 
 def _parsed_terms(terms: list, notes: bool) -> tuple:
@@ -475,8 +476,11 @@ def test_an_honest_failed_attempt_beats_not_attempting(subtests):
             e = _economy(path)
             # Graded, passed nothing, the worst length terms a failure pays.
             worst_attempt = e["submission"] - _worst_length(e, solved=False)
-            # Never called a tool, reasoning exactly its budget: free of both length terms.
-            best_no_attempt = -e["no_tool_use"]
+            # Never called a tool, reasoning exactly its budget: free of both length terms. Under notes a turn of
+            # text never ends the episode, so one that never attempts runs out; the cheapest calls only notes and
+            # pays the overflow alone.
+            notes = _runs_notes(_yaml.load(path)["environment_kwargs"])
+            best_no_attempt = -e["turn_overflow"] if notes else -e["no_tool_use"]
             assert worst_attempt > best_no_attempt, (
                 f"a graded submission that passes nothing can score {worst_attempt}, not above the {best_no_attempt} "
                 "of an episode that never attempts: the ladder would pay for giving up"

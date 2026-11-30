@@ -37,6 +37,7 @@ the rollout-server contract.
 
 import asyncio
 import logging
+from collections.abc import Sequence
 
 from trl import GRPOConfig
 
@@ -72,9 +73,22 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.environments.episodes.episode_keys import ANSWER_KEY
-from halo.environments.episodes.reasoning_effort import bind_episode_effort, efforts_by_level, has_thinking_cap
+from halo.environments.episodes.reasoning_effort import (
+    bind_episode_effort,
+    drawable_levels,
+    efforts_by_level,
+    has_thinking_cap,
+    require_row_reasoning_effort,
+)
 from halo.environments.registry import build_environment
-from halo.environments.rollout_config import VLLM_BACKEND, verify_template_closes_thinking
+from halo.environments.rollout_config import (
+    PRESERVE_THINKING,
+    VLLM_BACKEND,
+    verify_template_carries_reasoning,
+    verify_template_closes_thinking,
+    verify_template_reads_preserve_thinking,
+    verify_template_states_effort,
+)
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -85,7 +99,7 @@ from halo.models.introspection.config_access import config_model_types
 from halo.models.introspection.context_window import resolve_model_context_window
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import llama_4_query_scale_start
-from halo.runtime.collectives import barrier
+from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
@@ -135,9 +149,9 @@ def measure_env_prompt_overhead(environment, tokenizer, template_kwargs: dict) -
 
 def probe_template_kwargs(async_config: AsyncRolloutConfig, environment) -> dict:
     """The kwargs a rollout request carries: the run's template variables plus the level an episode binds under the
-    run's bounds (a ``'random'`` setting draws one level), as an episode's requests state it."""
+    run's bounds, the first drawable one, so every rank probes the same render."""
     effort = bind_episode_effort(
-        None,
+        {"reasoning_effort": drawable_levels(environment)[0]},
         environment,
         max_tokens=async_config.rollout_max_tokens,
         max_thinking_tokens=async_config.rollout_max_thinking_tokens,
@@ -145,6 +159,42 @@ def probe_template_kwargs(async_config: AsyncRolloutConfig, environment) -> dict
         max_answer_tokens=async_config.rollout_max_answer_tokens,
     )
     return rollout_template_kwargs(async_config.rollout_chat_template_kwargs, effort.level)
+
+
+def gather_dataset_reasoning_efforts(args: EnvironmentalGRPOScriptArguments, ds) -> tuple[str, ...]:
+    """COLLECTIVE when ``reasoning_effort`` is named in ``context_fields``: the distinct levels the rows of every rank
+    set through that cell, each refused on every rank as an episode would refuse it. A presharded load gives each rank
+    its own rows, whose levels alone would give the ranks different template verdicts."""
+    if "reasoning_effort" not in (args.context_fields or []):
+        return ()
+    cells = {
+        cell
+        for split in ds.values()
+        if "reasoning_effort" in split.column_names
+        for cell in split.unique("reasoning_effort")
+        if cell is not None
+    }
+    every_rank = combine_across_ranks(
+        cells, lambda per_rank: sorted(set().union(*per_rank), key=repr), what="the rows' reasoning_effort cells"
+    )
+    return tuple(require_row_reasoning_effort({"reasoning_effort": cell}) for cell in every_rank)
+
+
+def verify_rollout_template(
+    async_config: AsyncRolloutConfig, environment, tokenizer, row_levels: Sequence[str] = ()
+) -> None:
+    """Raise, on every rank alike given the same ``row_levels`` (:func:`gather_dataset_reasoning_efforts`), on each
+    setting the run's chat template cannot render: thinking off on a template blind to the switch, levels an episode
+    can run at (the environment's and the rows' own) that it renders alike or refuses, carried reasoning it drops, and a
+    ``preserve_thinking`` it ignores."""
+    template_kwargs = probe_template_kwargs(async_config, environment)
+    if not async_config.rollout_thinking:
+        verify_template_closes_thinking(tokenizer, template_kwargs)
+    verify_template_states_effort(tokenizer, template_kwargs, drawable_levels(environment), row_levels)
+    if environment.carry_reasoning:
+        verify_template_carries_reasoning(tokenizer, template_kwargs)
+    if PRESERVE_THINKING in template_kwargs:
+        verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
 
 
 def server_requirements(async_config: AsyncRolloutConfig, environment, model) -> ServerRequirements:
@@ -412,9 +462,8 @@ def main():
     # All ranks raise together. A single turn (prompt budget, including the env's preamble, plus per-turn generation)
     # has to fit; the multi-turn worst case is advisory.
     max_turns = probe_env.max_turns
+    verify_rollout_template(async_config, probe_env, tokenizer, gather_dataset_reasoning_efforts(args, processed_ds))
     template_kwargs = probe_template_kwargs(async_config, probe_env)
-    if not async_config.rollout_thinking:
-        verify_template_closes_thinking(tokenizer, template_kwargs)
     prompt_budget = (args.max_prompt_length or 0) + measure_env_prompt_overhead(probe_env, tokenizer, template_kwargs)
     full_trajectory_tokens = prompt_budget + worst_case_generation(async_config, max_turns)
     verify_context_window(

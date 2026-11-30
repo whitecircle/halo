@@ -46,7 +46,7 @@ rewards:
 | `stop_on_first_failure` | `false` | Stop at the first failing test. The grade is unchanged; `outcome/test_pass_frac` becomes a lower bound |
 | `max_submissions` / `max_test_calls` | 2 / 5 | Per-episode tool budgets, overridable per effort level, and set here rather than in `tool_budgets`, which raises. The tuning lever; `max_turns` (15) is a backstop |
 | [`eval_protocol`](evaluation.md#evaluation-protocols) | `harness` | `leaderboard` pins both tool budgets |
-| [`notes`](tools.md#notes) | `null` | `{}`, or `{max_chars: <int>}` for the notes' size cap (6000 characters, section names included): the notes harness, for policies that train without a reasoning step |
+| [`notes`](tools.md#notes) | `false` | `true` adds the notes harness, with the reasoning step on or off |
 
 `timeout_per_test`, `max_time_limit` and `compiled_time_limit_scale` must be finite and > 0; a non-positive
 `max_grading_seconds` raises too, at construction.
@@ -83,7 +83,7 @@ Qwen3.6 vLLM stages, `qwen3.6-35b-a3b-code-contests-full-ep1-stage{1-codeforces,
 | [`rollout_max_answer_tokens`](../../../reasoning.md#answer-room) | 8192 on vLLM, so the engine closes a turn's reasoning at 21,808 tokens (30,000 in the curriculum recipes); unset on SGLang |
 | [`rollout_max_episode_tokens`](../../../episodes.md#episode-output-budget) | 131072 over all turns; 128000 on gpt-oss, so the prompt and tool schema fit its 131072 window; 160000 in the curriculum recipes, 200000 in stage 3 |
 | [`rollout_stop_tokens`](../../../episodes.md#tool-calls) | `<\|im_start\|>` on the Qwen3.6 vLLM recipes, so a model past a forced close cannot open a chat turn whose `<think>` restarts the reasoning cap; `<\|call\|>` on the gpt-oss recipes (the harmony tool-call terminator) |
-| [`judge` term `audit`](reward.md#audit-judge) | `openai/gpt-6-luna`, `view: full`, `max_view_chars: 900000`, nine checks (six vetoes; eleven under [notes](tools.md#notes), the two added logged), `weight: -0.7`, `on_error: invalid` |
+| [`judge` term `audit`](reward.md#audit-judge) | `openai/gpt-6-luna`, `view: full`, `max_view_chars: 900000`, nine checks (six vetoes; eleven under [notes](tools.md#notes), `false_record` logged and `unexplained_program` 0.2), `weight: -0.7` (−0.9 under notes), `on_error: invalid` |
 | [Shaping](reward.md#reward-ladder) (`environment_kwargs`) | `submission_reward` 0.1, `resubmission_penalty` 0.2, `no_tool_use_penalty` 0.2, `turn_overflow_penalty` 0.35, `length_cutoff_penalty` 0.08 with `max_length_cutoff_recoveries: 2`, `tool_error_penalty` 0.05 |
 | [`language`](tools.md#languages) | `python`; `[python, cpp]` in the curriculum recipes |
 
@@ -94,23 +94,32 @@ a [notes SFT checkpoint](#notes-sft-checkpoint). It has no length terms: the pro
 `max_test_calls`, and there is no floor, price cap or answer room. `rollout_max_tokens` is 16384 and
 `rollout_max_episode_tokens` 98304, all of it visible output; the [audit judge](reward.md#audit-judge) reads
 `notes-no-thinking.txt` as its context. Shaping and check prices are the thinking curriculum's, except
-`resubmission_penalty` 0.1: a failure there has no free stop, so spending every submission left must cost less than
+`resubmission_penalty` 0.1 and the judge's −0.9 over 9 units, `unexplained_program` adding 2: a failure there has no free stop, so spending every submission left must cost less than
 running out ([Economy invariants](reward.md#economy-invariants)).
 
 `qwen3.6-35b-a3b-code-contests-notes-full-ep1-codeforces.yaml` runs the stage-1 pool with the notes harness and the
 reasoning step on, from the base. It keeps the thinking curriculum's caps and length terms, with the notes recipes'
 `resubmission_penalty` 0.1, so its `reasoning_floor` (0.15) and `reasoning_price_cap` (0.18) stay under one more failed
 submission at 0.2, and its per-level prices (0.005, 0.004, 0.003 per 1,000 tokens) fall with the cap. No turn sees an
-earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what later turns need, and the judge reads
-`notes-thinking.txt` as its context.
+earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what later turns need, past turns render without
+the empty think block (`preserve_thinking: false`, [RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)),
+and the judge reads `notes-thinking.txt` as its context.
 
 Every notes recipe grades with `stop_on_first_failure: true`. Each test runs in a fresh sandbox jail, so grading a wrong
-program to the end would spend the [grading budget](grading.md#grading-budget) on tests already decided.
+program to the end would spend the [grading budget](grading.md#grading-budget) on tests already decided; the budget is
+`max_grading_seconds: 300`, which a slow but correct Python program on a large pool needs. Stages 2 and 3 give medium and
+high effort 10 and 12 runs (stage 1 gives both 8).
+Every stage of the no-thinking curriculum samples at `rollout_temperature: 0.7`: a notes-SFT policy sampled at 1.0
+derails programs mid-line, and so does a policy trained at 0.7. Every stage, and the thinking notes recipe, runs 288 episodes a step with
+`prefetch_depth: 2` on 96 Ray actors. Each actor is a process with its own sandbox gate, so the launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host
+runs at most 96 jails ([Concurrency and sizing](../../sandbox.md#concurrency-and-sizing)).
 
 ### Notes SFT checkpoint
 
 The model fine-tuned on teacher episodes of the notes harness, rendered with the recipe's chat template, one row per
-assistant turn. Its last checkpoint, a `text_only_model` export, goes through
+assistant turn. The episodes must come from the current harness, status-line messages and notes read from the model's
+own calls included: a model trained under an earlier reply rule writes its working in the visible message, which
+`reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. Its last checkpoint, a `text_only_model` export, goes through
 `scripts/after_training/reattach_vision_tower.py` ([Post-training scripts](../../../../../reference/scripts-reference.md#post-training-scripts)),
 which restores the composite layout and MTP head the servers load, since the weight sync forwards parameter names
 verbatim. Stage 1's `model_name_or_path` is a placeholder for it.

@@ -5,14 +5,14 @@ import logging
 import textwrap
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, fields, replace
 from math import isfinite
 from typing import Any, NamedTuple
 
 from halo.config_validation import require_bool, require_int
-from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor
+from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
 from halo.environments.sandbox.factory import build_sandbox
 from halo.environments.sandbox.languages import find_language
 from halo.environments.sandbox.repl import signal_description, stderr_head, stderr_tail
@@ -110,41 +110,30 @@ class _FailureLog:
         return lines
 
 
-@contextmanager
-def _grading_runner(
-    sandbox: SandboxExecutor, code: str, *, language: str, timeout: float
-) -> Iterator[Callable[[str], SandboxResult]]:
-    """A ``run(stdin)`` over one session, so a compiled submission is built once, reset after every run so no test sees
-    an earlier one's files. An executor without sessions, or a session that fails to open, grades one-shot."""
-
-    def one_shot(stdin: str) -> SandboxResult:
-        return run_reporting_faults(sandbox.run, code, stdin=stdin, timeout=timeout, language=language)
-
+def _open_grading_session(sandbox: SandboxExecutor) -> SandboxSession | None:
+    """None for an executor without sessions, or one whose session fails to open: the grade then runs one-shot."""
     try:
-        session = sandbox.open_session()
+        return sandbox.open_session()
     except NotImplementedError:
-        yield one_shot
-        return
+        return None
     except Exception:
         logger.warning("Sandbox session failed to open for grading; running each test one-shot", exc_info=True)
-        yield one_shot
+        return None
+
+
+@contextmanager
+def _graded_runs(
+    sandbox: SandboxExecutor, code: str, stdins: list[str], *, language: str, timeout: float
+) -> Iterator[Iterator[SandboxResult]]:
+    """One result per stdin, each run only once the grade asks for it, through one session's
+    :meth:`~SandboxSession.run_batch`: a compiled submission builds once, no test sees an earlier one's files, and a
+    backend may serve every test from one launch. Leaving the block stops the runs not yet started."""
+    session = _open_grading_session(sandbox)
+    if session is None:
+        yield (run_reporting_faults(sandbox.run, code, stdin=s, timeout=timeout, language=language) for s in stdins)
         return
-
-    def in_session(stdin: str) -> SandboxResult:
-        result = run_reporting_faults(session.run, code, stdin=stdin, timeout=timeout, language=language)
-        try:
-            session.reset_to_prepared()
-        except Exception as exc:  # the next test would inherit this one's files: no credit for either
-            logger.debug(
-                "Sandbox session reset failed during grading; scoring the test as an infra error", exc_info=True
-            )
-            return SandboxResult(error=f"sandbox reset failure: {type(exc).__name__}: {exc}")
-        return result
-
-    try:
-        yield in_session
-    finally:
-        session.close()
+    with session, closing(session.run_batch(code, stdins, timeout=timeout, language=language)) as runs:
+        yield runs
 
 
 def _compile_error_note(result: SandboxResult, shown: bool) -> str:
@@ -236,9 +225,9 @@ def run_solution_against_tests(
     max_grading_seconds: float | None = None,
     verdict_detail: str = VERDICT_DETAIL_OUTCOME,
 ) -> GradeResult:
-    """One sandbox run per test. ``max_grading_seconds`` bounds the wall clock, checked between tests (at least one
-    runs), since a several-hundred-test problem would stall the rollout round; the full pool stays the denominator, so
-    size the budget to the pool."""
+    """One sandbox run per test, each started only after the previous one is judged. ``max_grading_seconds`` bounds
+    the wall clock, checked between tests (at least one runs), since a several-hundred-test problem would stall the
+    rollout round; the full pool stays the denominator, so size the budget to the pool."""
     full = require_verdict_detail(verdict_detail) == VERDICT_DETAIL_FULL
     if not test_cases:
         return GradeResult(0, 0, "No test cases provided.", 0, graded=0)
@@ -254,14 +243,14 @@ def run_solution_against_tests(
     # Built here, before any test's stdin reaches the program, so its error line can show under ``outcome``.
     build_error = host_build_error(code, language, sandbox)
     host_build_failure = SandboxResult(stderr=build_error, compile_failed=True) if build_error else None
-    with _grading_runner(sandbox, code, language=language, timeout=timeout_per_test) as run_test:
-        for test, case in enumerate(test_cases, 1):
+    # A null input is no input: the program reads end-of-file and a checker an empty input.txt.
+    stdins = [case.get("input") or "" for case in test_cases]
+    with _graded_runs(sandbox, code, stdins, language=language, timeout=timeout_per_test) as runs:
+        for test, (case, test_input) in enumerate(zip(test_cases, stdins, strict=True), 1):
             if deadline is not None and graded and time.monotonic() >= deadline:
                 budget_hit = True
                 break
-            # A null input is no input: the program reads end-of-file and a checker an empty input.txt.
-            test_input = case.get("input") or ""
-            result = host_build_failure or run_test(test_input)
+            result = host_build_failure or next(runs)
             if result.compile_failed:
                 shown = log.full or host_build_failure is not None or sandbox.COMPILES_WITHOUT_TEST_INPUT
                 log.notes.append(_compile_error_note(result, shown))

@@ -120,7 +120,9 @@ that thought. Earlier turns stay visible text, so a request grows by at most one
   likely runs without a reasoning parser.
 - The template decides where a carried thought renders. The stock Qwen3.6 template renders it only on turns after
   the last user message, so a recovery nudge hides it, unless `rollout_chat_template_kwargs: {preserve_thinking: true}`
-  is set; the stock Qwen3.5 template has no such variable. The shipped Qwen3.6 effort template always renders it.
+  is set; the stock Qwen3.5 template has no such variable. The shipped Qwen3.6 effort template always renders it,
+  and, with thinking on, renders no block for a turn without reasoning under `preserve_thinking: false`
+  ([RL chat template](../../models/qwen3_5.md#rl-chat-template)).
 
 ## Chat template
 

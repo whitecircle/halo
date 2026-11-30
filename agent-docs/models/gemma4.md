@@ -113,10 +113,18 @@ its stop, then the answer and `<turn|>`, never the reply
 
 The async GRPO recipes pin `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` with `force_chat_template: true`,
 and the servers run the same file (`VLLM_CHAT_TEMPLATE` / `SGLANG_CHAT_TEMPLATE` in the compose files). It
-is the hub template reduced to text-only tool use — the `<|think|>` marker opens every system turn, an
-assistant turn renders whatever reasoning it carries, the media placeholders and the Gemma-native
-`tool_responses` branch dropped — plus a system-turn line stating the episode's `reasoning_effort`, which the
-hub template has no variable for. The hub template keys thinking on an
-`enable_thinking` variable that the vLLM server sets from `reasoning_effort` and the trainer's renders do
-not, so the pinned template is also what keeps the two prompts identical
+is the hub template reduced to text-only tool use — an assistant turn renders whatever reasoning it carries, the
+media placeholders and the Gemma-native `tool_responses` branch dropped — plus a system-turn line stating the
+episode's `reasoning_effort`, which the hub template has no variable for
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+
+- Thinking is on unless `enable_thinking` is `false`. The hub defaults it off; the vLLM server sets it from
+  `reasoning_effort` where the request does not, and the trainer's renders set it only to turn it off, so this
+  default keeps the two prompts identical.
+- `false` renders the hub's thinking-off form: no `<|think|>` marker, a model turn opened with an empty, closed
+  `<|channel>thought\n<channel|>`, nothing after a tool response, and no system turn with nothing to say
+  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)).
+- A turn carrying no reasoning renders no thought channel, as in the hub template, so a history without carried
+  reasoning holds no empty block and `preserve_thinking` changes nothing.
+
+`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render.

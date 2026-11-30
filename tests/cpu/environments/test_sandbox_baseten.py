@@ -30,11 +30,12 @@ from halo.environments.sandbox.baseten import (
     BasetenSandbox,
 )
 from halo.environments.sandbox.factory import build_sandbox
+from halo.environments.sandbox.inlined_source import PROGRAM_RUNNER_FILES, inlined_source
 from halo.environments.sandbox.languages import require_language
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Request, RunProgram, decode
-from halo.environments.sandbox.runner_session import runner_source
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
+from tests.common.code_contests import CPP_REPLACING_ITS_BINARY
 from tests.common.session_users import worker_session_uids
 
 API_KEY = "bt-secret-key-0123456789"
@@ -220,7 +221,7 @@ def test_request_shape_and_auth(fake):
         {"type": "TTL_IDLE", "value": "5m", "action": "DELETE"}
     ]
     (runner_put,) = fake.calls(f"/sbx-1/filesystem/%2F{RUNNER_PATH.lstrip('/')}", "PUT")
-    assert runner_put["body"] == {"content": runner_source()}
+    assert runner_put["body"] == {"content": inlined_source(PROGRAM_RUNNER_FILES)}
     (process,) = fake.calls("/sbx-1/process", "POST")
     assert process["body"] == {
         "command": f"python3 -I {RUNNER_PATH} {REQUEST_PATH}",
@@ -594,6 +595,15 @@ def test_reset_after_two_runs_of_one_build_drops_what_both_wrote(fake):
         session.reset_to_prepared()
         assert session.read_file("artifact.txt") is None
         assert session.read_file("main.c") == code
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++ in the image")
+def test_a_binary_a_test_replaced_runs_in_no_later_test(fake):
+    """A program that renames a file over ``./main`` loses it with the reset, and the next test builds again."""
+    with _sandbox(fake).open_session() as session:
+        words = ["first", "plant", "after", "after"]
+        results = list(session.run_batch(CPP_REPLACING_ITS_BINARY, words, timeout=10.0, language="cpp"))
+    assert [result.stdout for result in results] == [f"ran {word}\n" for word in words], results
 
 
 def test_missing_api_key_refused_at_construction(monkeypatch):
