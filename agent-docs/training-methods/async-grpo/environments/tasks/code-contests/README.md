@@ -117,7 +117,9 @@ runs at most 96 jails ([Concurrency and sizing](../../sandbox.md#concurrency-and
 ### Notes SFT checkpoint
 
 The model fine-tuned on teacher episodes of the notes harness, rendered with the recipe's chat template, one row per
-assistant turn. Its last checkpoint, a `text_only_model` export, goes through
+assistant turn. The episodes must come from the current harness, status-line messages and notes read from the model's
+own calls included: a model trained under an earlier reply rule writes its working in the visible message, which
+`reasoning_in_actions` vetoes, so its stage 1 starts with most episodes vetoed. Its last checkpoint, a `text_only_model` export, goes through
 `scripts/after_training/reattach_vision_tower.py` ([Post-training scripts](../../../../../reference/scripts-reference.md#post-training-scripts)),
 which restores the composite layout and MTP head the servers load, since the weight sync forwards parameter names
 verbatim. Stage 1's `model_name_or_path` is a placeholder for it.

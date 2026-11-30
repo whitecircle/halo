@@ -9,9 +9,10 @@
 #   (leave VLLM_USE_V2_MODEL_RUNNER unset).
 # Launch: start 2 vLLM servers, TP=1 each, on GPUs 6 and 7 with --weight-transfer-config '{"backend":"nccl"}', then CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 DIST_NCCL_TIMEOUT_MINUTES=120 HALO_SANDBOX_MAX_CONCURRENCY=1 torchrun --nproc_per_node=6 scripts/training/grpo/environmental.py <this config>
 # --- Model ---
-# Placeholder: the notes SFT's last checkpoint-<step> (a text_only_model export) after
-# scripts/after_training/reattach_vision_tower.py --model_id Qwen/Qwen3.6-35B-A3B restores the composite layout and MTP
-# head the servers load, since the weight sync forwards parameter names verbatim.
+# Placeholder: the last checkpoint-<step> (a text_only_model export) of a notes SFT on teacher episodes of the current
+# harness (one trained under an earlier reply rule starts vetoed), after scripts/after_training/reattach_vision_tower.py
+# --model_id Qwen/Qwen3.6-35B-A3B restores the composite layout and MTP head the servers load, since the weight sync
+# forwards parameter names verbatim.
 model_name_or_path: checkpoints/qwen3.6-35b-a3b-notes-sft-composite
 model_name: Qwen/Qwen3.6-35B-A3B   # the id the rollout servers serve; unset, the path above would be sent as the model id
 chat_template: jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja  # states the episode's level and reads enable_thinking, which rollout_thinking: false sets
