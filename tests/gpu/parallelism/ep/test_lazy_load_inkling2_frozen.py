@@ -1,26 +1,59 @@
 #!/usr/bin/env python
-"""Lazy EP loading of an Inkling 2 release-layout checkpoint (NVFP4 + MXFP8 experts) with frozen_quantized_experts:
+"""Lazy EP loading of an Inkling 2 or Inkling-2-Mini (``--family inkling2_loop``) release-layout checkpoint (NVFP4 +
+MXFP8 experts) with frozen_quantized_experts:
 each rank's banks hold its expert slice of the packed release tensors and dequantize to the reference weights, every
 other tensor loads as from_pretrained loads it, the loss is the reference model's, and a backward step trains the
 expert adapters while the banks stay untouched.
 
 The reference is the same checkpoint with its experts dequantized to bf16, through from_pretrained."""
 
+import argparse
+
 import torch
 from transformers import AutoConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2ForConditionalGeneration
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
-from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer, EPInkling2MoELayer
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.ep import load_ep_model_lazy
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.models.moe.family_specs import INKLING2
 from tests.common.distributed import cleanup_dirs, shared_scratch_dir
 from tests.common.harness import gpu_test_main
-from tests.common.inkling2 import TINY_INKLING2_MXFP8_LAYERS, TINY_INKLING2_TEXT, write_tiny_inkling2_release
+from tests.common.inkling2 import (
+    TINY_INKLING2_LOOP_MXFP8_LAYERS,
+    TINY_INKLING2_LOOP_TEXT,
+    TINY_INKLING2_MXFP8_LAYERS,
+    TINY_INKLING2_TEXT,
+    write_tiny_inkling2_release,
+)
 from tests.common.memory import cleanup_memory
 from tests.common.rank_log import log
 from tests.common.tolerances import TOL
+
+# family -> (composite class, EP layer, tiny text config, MXFP8 layers, Mini's layout)
+FAMILIES = {
+    "inkling2": (
+        Inkling2ForConditionalGeneration,
+        EPInkling2MoELayer,
+        TINY_INKLING2_TEXT,
+        TINY_INKLING2_MXFP8_LAYERS,
+        False,
+    ),
+    "inkling2_loop": (
+        Inkling2LoopForConditionalGeneration,
+        EPInkling2LoopMoELayer,
+        TINY_INKLING2_LOOP_TEXT,
+        TINY_INKLING2_LOOP_MXFP8_LAYERS,
+        True,
+    ),
+}
+parser = argparse.ArgumentParser()
+parser.add_argument("--family", choices=sorted(FAMILIES), default="inkling2")
+ARGS = parser.parse_args()
+MODEL_CLASS, EP_LAYER, TEXT, MXFP8_LAYERS, LOOP = FAMILIES[ARGS.family]
 
 SEED = 42
 FROZEN_SLOTS = INKLING2.frozen_expert_slots
@@ -33,21 +66,23 @@ def _layer_index(name: str) -> int:
 
 
 def run(ctx):
+    # As every Halo load does (apply_family_patches); the lazy loader alone applies none.
+    apply_inkling2_patches()
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     device = ctx.device
     torch.cuda.set_device(device)
-    release_dir = shared_scratch_dir("inkling2_frozen_release")
-    reference_dir = shared_scratch_dir("inkling2_frozen_reference")
+    release_dir = shared_scratch_dir(f"{ARGS.family}_frozen_release")
+    reference_dir = shared_scratch_dir(f"{ARGS.family}_frozen_reference")
     if ctx.rank == 0:
         ctx.on_teardown(lambda: cleanup_dirs(release_dir, reference_dir))
-        write_tiny_inkling2_release(release_dir, reference_dir, seed=SEED)
+        write_tiny_inkling2_release(release_dir, reference_dir, seed=SEED, loop=LOOP)
     ctx.barrier()
 
     torch.manual_seed(SEED)
-    input_ids = torch.randint(0, TINY_INKLING2_TEXT["unpadded_vocab_size"], (BATCH, SEQ), device=device)
+    input_ids = torch.randint(0, TEXT["unpadded_vocab_size"], (BATCH, SEQ), device=device)
 
-    reference = Inkling2ForConditionalGeneration.from_pretrained(reference_dir, dtype=torch.bfloat16).to(device)
+    reference = MODEL_CLASS.from_pretrained(reference_dir, dtype=torch.bfloat16).to(device)
     reference.train()
     ref_loss = reference(input_ids=input_ids, labels=input_ids).loss.item()
     reference_sd = {key: value.cpu() for key, value in reference.state_dict().items()}
@@ -64,17 +99,17 @@ def run(ctx):
         pc.ep_config(),
         AutoConfig.from_pretrained(release_dir),
         dtype=torch.bfloat16,
-        model_class=Inkling2ForConditionalGeneration,
+        model_class=MODEL_CLASS,
         frozen_quantized_experts=True,
     )
-    layers = {name: m for name, m in model.named_modules() if isinstance(m, EPInkling2MoELayer)}
-    checks["every_moe_layer_patched"] = len(layers) == TINY_INKLING2_TEXT["num_hidden_layers"]
+    layers = {name: m for name, m in model.named_modules() if type(m) is EP_LAYER}
+    checks["every_moe_layer_patched"] = len(layers) == TEXT["num_hidden_layers"]
     checks["every_layer_holds_frozen_banks"] = all(m.has_frozen_banks for m in layers.values())
 
     formats_ok, banks_match = True, True
     for name, layer in layers.items():
         index = _layer_index(name)
-        expected_format = "mxfp8" if index in TINY_INKLING2_MXFP8_LAYERS else "nvfp4"
+        expected_format = "mxfp8" if index in MXFP8_LAYERS else "nvfp4"
         for slot in FROZEN_SLOTS:
             bank = layer.build_frozen_bank(slot.weight)
             formats_ok &= bank.quant_format == expected_format
@@ -122,7 +157,7 @@ def run(ctx):
     return {"checks": checks, "metrics": metrics}
 
 
-main = gpu_test_main(min_world_size=2, prefix="lazy_load_inkling2_frozen")(run)
+main = gpu_test_main(min_world_size=2, prefix=f"lazy_load_{ARGS.family}_frozen")(run)
 
 if __name__ == "__main__":
     main()

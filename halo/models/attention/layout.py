@@ -12,7 +12,8 @@ from typing import NamedTuple
 import torch
 
 from halo.models.introspection.config_access import get_config_field, text_config
-from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.loops import layer_passes
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
 from halo.models.introspection.unwrapping import unwrap_toolkit_wrappers
 
 # The key/value head split a GatedDeltaNet mixer is built from. Kimi Delta Attention also spells its layers
@@ -288,17 +289,6 @@ def _declared_layer_types(decoder) -> list[str]:
     return [_uniform_layer_type(decoder)] * int(depth)
 
 
-def _layer_index(layer: torch.nn.Module, position: int) -> int:
-    own = getattr(layer, "layer_idx", None)
-    if isinstance(own, int):
-        return own
-    for child in layer.children():
-        child_idx = getattr(child, "layer_idx", None)
-        if isinstance(child_idx, int):
-            return child_idx
-    return position
-
-
 def _layer_type_of(layer: torch.nn.Module, index: int, declared: list[str]) -> str:
     for attr in _LAYER_TYPE_ATTRS:
         value = getattr(layer, attr, None)
@@ -423,8 +413,13 @@ def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str)
     }
 
 
+def _calls(passes: tuple[int, ...], index: int) -> int:
+    return passes[index] if index < len(passes) else 1
+
+
 def attention_layout(model: torch.nn.Module) -> AttentionLayout:
-    """The decoder layers this rank holds, the full depth when the tree exposes none."""
+    """The decoder layers this rank holds, the full depth when the tree exposes none; a looped layer once per pass,
+    as each pass attends again."""
     if isinstance(model, torch.nn.Module):
         model = unwrap_toolkit_wrappers(model)
     config = getattr(model, "config", None)
@@ -436,10 +431,13 @@ def attention_layout(model: torch.nn.Module) -> AttentionLayout:
     if layers is None:
         return attention_layout_from_config(config)
     declared = _declared_layer_types(decoder)
+    passes = layer_passes(decoder)
     return AttentionLayout(
         tuple(
-            _layer_attention(decoder, _layer_type_of(layer, index, declared), index)
-            for index, layer in ((_layer_index(layer, position), layer) for position, layer in enumerate(layers))
+            attention
+            for index, layer in ((layer_module_index(layer, position), layer) for position, layer in enumerate(layers))
+            for attention in (_layer_attention(decoder, _layer_type_of(layer, index, declared), index),)
+            * _calls(passes, index)
         )
     )
 
@@ -447,8 +445,14 @@ def attention_layout(model: torch.nn.Module) -> AttentionLayout:
 def attention_layout_from_config(config) -> AttentionLayout:
     decoder = text_config(config)
     declared = _declared_layer_types(decoder)
+    passes = layer_passes(decoder)
     return AttentionLayout(
-        tuple(_layer_attention(decoder, kind, index) for index, kind in enumerate(declared)), source="config"
+        tuple(
+            attention
+            for index, kind in enumerate(declared)
+            for attention in (_layer_attention(decoder, kind, index),) * _calls(passes, index)
+        ),
+        source="config",
     )
 
 

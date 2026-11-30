@@ -68,6 +68,7 @@ _TINY_MOE_FAMILY_MARKERS = {
     "gpt_oss": "gptoss",
     "inkling_text": "inkling",
     "inkling2_text": "inkling2",
+    "inkling2_loop_text": "inkling2",
     "laguna": "laguna",
     "lfm2_moe": "lfm2",
     "mistral4": "mistral4",
@@ -581,6 +582,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fla_blackwell_autotune.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600),
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_expert_lora.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "lora", "moe"), timeout=600),
     "kernels/test_packed_broadcast_memory.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_ep_trainer.py": TestSpec(
@@ -592,6 +594,8 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
+            "--precision fp8 --native --backward fp8",
+            "--precision fp8 --native --backward fp8 --ep-size 1",
         ),
         timeout=900,
     ),
@@ -1016,7 +1020,14 @@ MANIFEST: dict[str, TestSpec] = {
                     markers=("gpu", "full", "4gpu", "ep", "etp", "moe", _TINY_MOE_FAMILY_MARKERS[family]),
                     timeout=900,
                 )
-                for family in ("gpt_oss", "inkling_text", "inkling2_text", "nemotron_h", "qwen4_exp_text")
+                for family in (
+                    "gpt_oss",
+                    "inkling_text",
+                    "inkling2_text",
+                    "inkling2_loop_text",
+                    "nemotron_h",
+                    "qwen4_exp_text",
+                )
             ),
             # No latent, the shape of Nemotron-H's Lightning release, on the wire and through the expert split.
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
@@ -1052,7 +1063,10 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "moe", "inkling"), timeout=900
     ),
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
-        nproc=2, markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"), timeout=900
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
+        args_matrix=("--family inkling2", "--family inkling2_loop"),
+        timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
     # Nemotron-H's level drop and per-expert banks.

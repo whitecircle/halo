@@ -71,7 +71,10 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
   Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
   `:vllm-0.1.dev25249-1.3.0rc2`.
 
-To build from source instead (no token or registry login):
+A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
+moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
+
+To build from source (no token or registry login):
 
 ```bash
 make build-blackwell     # or: make build-hopper
@@ -135,8 +138,12 @@ docker run --rm -it --gpus all \
     halo:blackwell bash
 ```
 
-- `--ipc=host`, `--shm-size=128g` and the two ulimits are required. NCCL and the
-  dataloaders fail without them.
+- `--ipc=host`, `--shm-size=128g` and the two ulimits serve NCCL across GPUs, a rollout
+  server in a second container and the environment sandbox. If you run one process on one
+  GPU, you need none of them, with two exceptions. Raise `--shm-size` when the batches your
+  DataLoader workers hold at once (workers × prefetch factor) outgrow docker's 64 MB
+  `/dev/shm`, and keep the stack ulimit when an environment grades compiled programs in the
+  local sandbox ([what each flag does](../agent-docs/infrastructure/docker.md#standard-training-launch) ↗).
 - `--cap-add=SYS_PTRACE` lets py-spy attach to a hung run. Without it, that works
   only on hosts where `kernel.yama.ptrace_scope` is 0.
 - For an RL run, add `--network host` so the trainer can reach a rollout server

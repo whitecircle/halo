@@ -88,6 +88,7 @@ from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
     reject_lora_under_tp,
     reject_peft_lora_in_ep_layers,
+    reject_unexportable_tied_embedding_lora,
     reject_unmergeable_expert_lora_save,
     reject_unrealized_expert_lora,
     reject_unsaved_grown_vocabulary,
@@ -201,6 +202,8 @@ class DistributedTrainerMixin(
         "loss cannot be expressed as a last-stage function of logits and labels"
     )
     SUPPORTS_LOWP_PRECISION: ClassVar[bool] = False
+    # ``lowp_backend: native``, the experts on DeepGEMM's kernels, beside ``SUPPORTS_LOWP_PRECISION``.
+    SUPPORTS_NATIVE_LOWP: ClassVar[bool] = False
     # Sequence rows one model call carries per dataset example; the EP dispatch gate multiplies by it.
     FORWARD_ROWS_PER_EXAMPLE: ClassVar[int] = 1
     # Rows come from generation, so the config has no ``max_length``: the bound is :meth:`declared_row_length`, and an
@@ -532,6 +535,8 @@ class DistributedTrainerMixin(
             if model_has_expert_lora(self.model):
                 install_ep_aware_disable_adapter(peft_model)
             install_fsdp2_safe_disable_adapter(peft_model, self.model)
+        # Ahead of the merged-save gate, whose fold refusal names no export path for this mix.
+        reject_unexportable_tied_embedding_lora(self.model)
         reject_unmergeable_expert_lora_save(
             self.model,
             merge_expert_lora_on_save=config.merge_expert_lora_on_save,

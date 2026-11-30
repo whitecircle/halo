@@ -8,7 +8,7 @@ import math
 import random
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import torch
 from datasets import Dataset, concatenate_datasets
@@ -37,10 +37,8 @@ from tests.common.memory import cleanup_memory, finish_phase
 from tests.common.models import TINY_QWEN3_MOE_CONFIG
 from tests.common.numerics import max_or_nan
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, TinyFamily
 from tests.common.tolerances import TOL
-
-if TYPE_CHECKING:
-    from tests.common.tiny_models import TinyFamily
 
 OFFLINE_WORDS = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet")
 # The offline vocabulary past its special tokens.
@@ -67,6 +65,13 @@ MISTRAL4_STEPPED_ROPE = {
     "mscale": 1.0,
     "mscale_all_dim": 1.0,
     "llama_4_scaling_beta": 0.1,
+}
+# Families whose attention reads raw row positions (DeepSeek-V4's KV-window compressors, Mistral 4's stepped query
+# scale; the published Mistral Small 4 checkpoints are the composite ``mistral3``).
+ROW_POSITION_FAMILIES = {
+    "deepseek_v4": (TINY_MOE_FAMILIES["deepseek_v4"], {}, (24, 6), "eager"),
+    "mistral4": (TINY_MOE_FAMILIES["mistral4"], {"rope_parameters": MISTRAL4_STEPPED_ROPE}, (40, 6), "sdpa"),
+    "mistral3": (TINY_MOE_VLM_FAMILIES["mistral3"], {"rope_parameters": MISTRAL4_STEPPED_ROPE}, (40, 6), "sdpa"),
 }
 EP_LOADINGS = ("lazy", "eager")
 # An exported checkpoint must score this to finite logits after a stock reload.

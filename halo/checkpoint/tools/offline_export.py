@@ -47,6 +47,7 @@ from halo.checkpoint.weights_source import config_schema_source
 from halo.checkpoint.writing import sweep_after_full_save
 from halo.hardware import available_host_ram_bytes, free_disk_bytes, nearest_existing_path
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.finalization import drop_dequantized_quantization_config
 from halo.model_loading.model_preparation import auto_load_model, sanitize_generation_config
 from halo.models.introspection.param_roles import declared_fp32_pins, fp32_pin_matches, is_normalization_module
 from halo.models.moe.balancing import is_balancing_state_key
@@ -193,10 +194,14 @@ def load_task_model(model_path: str, task: str, *, excuse_task_head: bool, text_
     elsewhere."""
     model_class = TASK_MODEL_CLASSES[task]
     if model_class is None:
-        return auto_load_model(model_path, excuse_task_head=excuse_task_head, text_only=text_only, **load_kwargs)
-    if text_only:
+        model = auto_load_model(model_path, excuse_task_head=excuse_task_head, text_only=text_only, **load_kwargs)
+    elif text_only:
         raise ValueError(f"task={task!r} loads one class; text_only applies to causal_lm only.")
-    return from_pretrained_verified(model_class, model_path, excuse_task_head=excuse_task_head, **load_kwargs)
+    else:
+        model = from_pretrained_verified(model_class, model_path, excuse_task_head=excuse_task_head, **load_kwargs)
+    # The tools' loads skip finalize_loaded_model, and a merge or export writes this config out.
+    drop_dequantized_quantization_config(model)
+    return model
 
 
 def cast_norms_to_fp32(model) -> None:

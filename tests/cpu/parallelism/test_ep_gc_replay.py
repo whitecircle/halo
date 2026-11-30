@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Gradient-checkpoint recompute replays EP's dispatch and combine through a live dispatcher. A second dispatch
-reuses the buffer the backward node names and corrupts gradients silently."""
+reuses the buffer the backward node names and corrupts gradients silently. A looped layer (Inkling-2-Mini) calls its
+block once per pass, each call its own frame, which the backward replays once."""
 
 import re
 import weakref
@@ -14,6 +15,7 @@ from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
+from halo.models.introspection.loops import module_calls
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
 from tests.common.parallelism import single_process_ep_config
@@ -80,7 +82,31 @@ def _record_passes(model: torch.nn.Module) -> dict[str, list]:
 
 # Inkling 2's attention residuals sum each layer's gradient into every earlier block; a reentrant backward runs one
 # nested backward per layer, which orders those sums differently, so its gradients agree to rounding, not bitwise.
-_ROUNDING_UNDER_REENTRANT = {"inkling2_text"}
+_ROUNDING_UNDER_REENTRANT = {"inkling2_text", "inkling2_loop_text"}
+
+
+def _calls(model: torch.nn.Module) -> dict[str, int]:
+    """Each EP layer's block calls per forward: one, or a looped layer's passes."""
+    calls = module_calls(model)
+    return {path: calls.get(id(layer), 1) for path, layer in named_ep_layers(model)}
+
+
+def _assert_replayed(ops: list, path: str, calls: int, microbatches: int = 1) -> list[str]:
+    """Every call dispatches and combines in the forward, in order, each under its own handle; the backward runs each
+    microbatch's calls whole, before the next's, each call's combine backward then its dispatch backward. Returns the
+    forward handles."""
+    total = calls * microbatches
+    forward, backward = ops[: 2 * total], ops[2 * total :]
+    handles = [handle for _, handle in forward[::2]]
+    assert forward == [op for handle in handles for op in (("dispatch_forward", handle), ("combine_forward", handle))]
+    assert len(set(handles)) == total, path
+    backward_handles = [handle for _, handle in backward[::2]]
+    assert backward == [
+        op for handle in backward_handles for op in (("combine_backward", handle), ("dispatch_backward", handle))
+    ], path
+    for start in range(0, total, calls):
+        assert sorted(backward_handles[start : start + calls]) == sorted(handles[start : start + calls]), path
+    return handles
 
 
 def _assert_same_gradients(model: torch.nn.Module, reference: torch.nn.Module, *, exact: bool = True) -> None:
@@ -108,16 +134,15 @@ def test_the_recompute_replays_the_forwards_dispatch_and_combine(name, mode):
     _loss(model, input_ids).backward()
     _loss(reference, input_ids).backward()
 
+    calls = _calls(model)
     for path, ops in _ops_by_layer(model, log).items():
-        handle = ops[0][1]
-        assert ops == [
-            ("dispatch_forward", handle),
-            ("combine_forward", handle),
-            ("combine_backward", handle),
-            ("dispatch_backward", handle),
-        ], path
-        (scope, recompute), (replay_scope, replay_recompute) = passes[path]
-        assert scope is not None and replay_scope is scope and (recompute, replay_recompute) == (False, True), path
+        _assert_replayed(ops, path, calls[path])
+        originals, replays = passes[path][: calls[path]], passes[path][calls[path] :]
+        assert all(scope is not None and not recompute for scope, recompute in originals), path
+        assert len(replays) == calls[path] and all(recompute for _, recompute in replays), path
+        # Each call's recompute runs in that call's own scope.
+        assert sorted(id(scope) for scope, _ in replays) == sorted(id(scope) for scope, _ in originals), path
+        assert len({id(scope) for scope, _ in originals}) == calls[path], path
     _assert_same_gradients(model, reference, exact=not (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant"))
 
 
@@ -136,11 +161,13 @@ def test_the_recompute_replays_the_forwards_receive_counts(name, mode, monkeypat
     monkeypatch.setattr(EPMoELayerBase, "_compute_experts", spy)
     _loss(model, _microbatch(model, seed=1)).backward()
 
+    calls = _calls(model)
     for path, layer in named_ep_layers(model):
-        (reported,) = layer.dispatcher.backend.counts
-        assert sum(reported) > 0, path
-        forward, recompute = seen[id(layer)]
-        assert forward is reported and recompute is reported, path
+        reported = layer.dispatcher.backend.counts
+        assert len(reported) == calls[path] and all(sum(counts) > 0 for counts in reported), path
+        forwards, recomputes = seen[id(layer)][: calls[path]], seen[id(layer)][calls[path] :]
+        assert all(forward is counts for forward, counts in zip(forwards, reported, strict=True)), path
+        assert sorted(map(id, recomputes)) == sorted(map(id, reported)), path
 
 
 @pytest.mark.parametrize("mode", CHECKPOINT_MODES)
@@ -156,19 +183,9 @@ def test_microbatches_in_flight_replay_their_own_frames(name, mode):
     for input_ids in microbatches:
         _loss(reference, input_ids).backward()
 
+    calls = _calls(model)
     for path, ops in _ops_by_layer(model, log).items():
-        first, second = ops[0][1], ops[2][1]
-        assert first != second, path
-        assert ops == [
-            ("dispatch_forward", first),
-            ("combine_forward", first),
-            ("dispatch_forward", second),
-            ("combine_forward", second),
-            ("combine_backward", first),
-            ("dispatch_backward", first),
-            ("combine_backward", second),
-            ("dispatch_backward", second),
-        ], path
+        _assert_replayed(ops, path, calls[path], microbatches=2)
     _assert_same_gradients(model, reference, exact=not (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant"))
 
 

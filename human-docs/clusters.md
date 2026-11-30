@@ -185,6 +185,12 @@ Nomad has no gang scheduling, so a two-node job can half-place: rank 0 holds 8
 GPUs while rank 1 waits. The spec bounds that with a rendezvous timeout but
 cannot prevent it. [Nomad](../agent-docs/infrastructure/nomad.md) ↗.
 
+## Hugging Face Jobs
+
+For single-command managed cloud GPUs (`h200`, `h200x8`, `rtx-pro-6000`) using
+Halo's prebuilt Amazon ECR Public images, Storage Buckets, and Network Groups,
+see [Running Halo on Hugging Face Jobs](huggingface-jobs.md).
+
 ## Modal
 
 For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
