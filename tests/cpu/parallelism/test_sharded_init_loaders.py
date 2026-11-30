@@ -73,13 +73,13 @@ def _differ(got: dict[str, torch.Tensor], want: dict[str, torch.Tensor]) -> list
 
 # One EPConfig per layout and rank, its groups built once: a gloo group holds threads, and a config per load would run
 # a rank out of them. Each load takes a copy, which the loader assigns its family's experts.
-_EP_CONFIGS: dict[tuple[int, int], EPConfig] = {}
+_ep_configs: dict[tuple[int, int], EPConfig] = {}
 
 
 def _ep_pc(ep_size: int, expert_tp_size: int, *, lazy: bool, fp32_non_ep: bool) -> SimpleNamespace:
     world = ep_size * expert_tp_size
-    if (ep_size, expert_tp_size) not in _EP_CONFIGS:
-        _EP_CONFIGS[ep_size, expert_tp_size] = EPConfig(
+    if (ep_size, expert_tp_size) not in _ep_configs:
+        _ep_configs[ep_size, expert_tp_size] = EPConfig(
             ep_size=ep_size,
             stage_world_size=world,
             nvlink_domain_size=world,
@@ -87,7 +87,7 @@ def _ep_pc(ep_size: int, expert_tp_size: int, *, lazy: bool, fp32_non_ep: bool) 
             experts_fsdp_managed=False,
             use_grouped_gemm=False,
         )
-    ep_config = copy.copy(_EP_CONFIGS[ep_size, expert_tp_size])
+    ep_config = copy.copy(_ep_configs[ep_size, expert_tp_size])
     return SimpleNamespace(
         ep_size=ep_size,
         tp_size=1,
