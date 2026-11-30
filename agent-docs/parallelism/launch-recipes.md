@@ -2,11 +2,11 @@
 
 Runnable launches for multi-node training: torchrun and SLURM commands, EP checkpoint save/load and filesystem setup. For the process-group layout, node-local vs cross-node scope, and the `ParallelismConfig` API, see [Multi-Node Training](multi-node.md). For SkyPilot cluster provisioning, see [SkyPilot](../infrastructure/skypilot.md).
 
-These recipes assume **N × 8-GPU nodes on an RDMA fabric** (InfiniBand/RoCE or AWS EFA — [RDMA fabrics](multi-node.md#rdma-fabrics)). Launch one `torchrun` per node (it forks the 8 per-GPU ranks); EP all-to-all uses NVLink within a node and RDMA only when `ep_scope="global"` makes the EP group span nodes. A ready-to-run example covering cross-node EP, node-local EP + DP, EP+TP, and the NVL72 variant ships at `examples/sft/gptoss/gptoss-20b-multinode-ep.yaml`; the two pipeline-parallel recipes, one stage per node, launch the same way ([Pipeline Parallelism → Launching](pipeline-parallelism.md#launching)).
+These recipes assume N × 8-GPU nodes on an RDMA fabric, InfiniBand/RoCE or AWS EFA ([RDMA fabrics](multi-node.md#rdma-fabrics)). Launch one `torchrun` per node (it forks the 8 per-GPU ranks); EP all-to-all uses NVLink within a node and RDMA only when `ep_scope="global"` makes the EP group span nodes. A ready-to-run example covering cross-node EP, node-local EP + DP, EP+TP, and the NVL72 variant ships at `examples/sft/gptoss/gptoss-20b-multinode-ep.yaml`; the two pipeline-parallel recipes, one stage per node, launch the same way ([Pipeline Parallelism → Launching](pipeline-parallelism.md#launching)).
 
 ## torchrun
 
-One `torchrun` per node, incrementing `--node_rank`. The config sets the parallelism layout — it ships `expert_parallel_size: 16` / `ep_scope: global`, cross-node EP across both nodes — and every parallelism field overrides on the command line:
+One `torchrun` per node, incrementing `--node_rank`. The config ships `expert_parallel_size: 16` with `ep_scope: global`, cross-node EP across both nodes, and every parallelism field overrides on the command line:
 
 - **Node-local EP + DP:** `--expert_parallel_size=8 --ep_scope=node --use_grouped_gemm=true`. The config pins the per-expert loop for `ep16`, and at `ep8` that loop is 28% slower (14,402 against 20,066 tok/s/GPU on one 8× B300 host).
 
@@ -30,9 +30,9 @@ The log-writing rank (global rank 0 on a shared output filesystem, each node's l
 
 ## SLURM
 
-Exactly **one** task per node — `srun` launches one `torchrun` per node, which forks the per-GPU ranks. `--ntasks-per-node=8` would launch 8 torchruns × 8 = 64 procs/node.
+Exactly one task per node: `srun` launches one `torchrun` per node, which forks the per-GPU ranks. `--ntasks-per-node=8` would launch 8 torchruns × 8 = 64 processes per node.
 
-A bare `srun --ntasks-per-node=N <script>` — one task per GPU, no `torchrun` — is refused at startup: the step declares its world through `SLURM_STEP_NUM_TASKS` but supplies no `env://` rendezvous, so `MASTER_ADDR`/`MASTER_PORT` are unset and no process group can be built. Use the recipe below, or export both identically on every task, and pass the step's `SLURM_*` variables into a container started per task. Only an `srun` step is read as a world. A `python` started once from an `sbatch` script or an `salloc` shell runs as one process, whatever task count the job asked for.
+A bare `srun --ntasks-per-node=N <script>`, one task per GPU with no `torchrun`, is refused at startup: the step declares its world through `SLURM_STEP_NUM_TASKS` but supplies no `env://` rendezvous, so `MASTER_ADDR`/`MASTER_PORT` are unset and no process group can be built. Use the recipe below, or export both identically on every task, and pass the step's `SLURM_*` variables into a container started per task. Only an `srun` step is read as a world. A `python` started once from an `sbatch` script or an `salloc` shell runs as one process, whatever task count the job asked for.
 
 Ranks must sit `gpus_per_node` per machine in rank order: every node-local EP/CP/TP/ETP group is a contiguous rank block, so `ParallelismConfig` rejects a round-robin placement (`srun --distribution=cyclic` with an exported rendezvous). One `torchrun` per node, or `--distribution=block`, satisfies it.
 
@@ -62,10 +62,10 @@ The single quotes make each task expand its own `$SLURM_NODEID`. Unquoted, the b
 There is no scheduler-specific integration. Any orchestrator (Kubernetes, Kubeflow PyTorchJob,
 Nomad, Ray, plain SSH) launches the same way: one `torchrun` per node with its `--node_rank`, all
 pointed at one rendezvous endpoint. The toolkit reads rank and topology only from the standard
-torchrun and `SLURM_*` variables, so map your scheduler's node index onto `--node_rank` — Kubernetes
-`JOB_COMPLETION_INDEX`, SkyPilot `SKYPILOT_NODE_RANK`, Nomad `NOMAD_ALLOC_INDEX` within one group (the
-shipped specs instead declare one group per rank and set `NODE_RANK` literally —
-[Nomad](../infrastructure/nomad.md)).
+torchrun and `SLURM_*` variables, so map your scheduler's node index onto `--node_rank`: Kubernetes
+`JOB_COMPLETION_INDEX`, SkyPilot `SKYPILOT_NODE_RANK`, Nomad `NOMAD_ALLOC_INDEX` within one group. The
+shipped Nomad specs instead declare one group per rank and set `NODE_RANK` literally
+([Nomad](../infrastructure/nomad.md)).
 
 Managed cloud recipes: [SkyPilot](../infrastructure/skypilot.md) (AWS EFA / Nebius IB) and
 [RunPod](../infrastructure/runpod.md) (InfiniBand pods).
@@ -75,7 +75,7 @@ Managed cloud recipes: [SkyPilot](../infrastructure/skypilot.md) (AWS EFA / Nebi
 ```bash
 export DIST_SHARED_FILESYSTEM=1      # default; "0" for per-node local storage
 export DIST_NCCL_TIMEOUT_MINUTES=60  # NCCL watchdog; toolkit default 30 (PyTorch's own is 10)
-export DIST_STORE_TIMEOUT_HOURS=4    # default; bounds c10d-store waits (main-first download, load gate, checkpoint write joins)
+export DIST_STORE_TIMEOUT_HOURS=4    # default; bounds c10d-store waits
 export NCCL_SOCKET_IFNAME=<your fast NIC>  # multi-homed node: `ib0` on IB, the ENA iface on AWS
 # The image bakes the IB/RoCE NCCL defaults and CUDA_DEVICE_MAX_CONNECTIONS=1
 # (agent-docs/infrastructure/docker.md#baked-in-environment-variables); InfiniBand/RoCE needs no fabric env.
@@ -83,24 +83,21 @@ export NCCL_SOCKET_IFNAME=<your fast NIC>  # multi-homed node: `ib0` on IB, the 
 # export NCCL_DEBUG=INFO              # optional; overrides the image's WARN
 ```
 
-The per-fabric launch env — AWS EFA's plugin variables, the proxy GIN cross-node EP needs over EFA, a rollout
-server on another node: [Multi-Node → RDMA fabrics](multi-node.md#rdma-fabrics).
+[Multi-Node → RDMA fabrics](multi-node.md#rdma-fabrics) holds the per-fabric launch environment: AWS EFA's plugin
+variables, the proxy GIN cross-node EP needs over EFA, and a rollout server on another node.
 
 `DIST_NCCL_TIMEOUT_MINUTES` is the one NCCL watchdog setting: the process group starts before the
 config is parsed, so a training config that sets `ddp_timeout` away from its default is refused. Set
 it alike on every node. `init_distributed` pins it as the default for every later
-`dist.new_group()`. EP/CP/PP subgroups pass it explicitly (`new_group` or `split_group`); the pin is what carries it onto the
-DTensor meshes, since `init_device_mesh` takes no timeout — that is the DP/HSDP/TP axes. It does
-**not** bound the DeepEP dispatch/combine kernels, which carry the `ElasticBuffer` GPU-side barrier
-rather than the PyTorch watchdog.
+`dist.new_group()`. EP/CP/PP subgroups pass it explicitly (`new_group` or `split_group`). The pin is what
+carries it onto the DTensor meshes of the DP, HSDP and TP axes, since `init_device_mesh` takes no timeout.
+It does not bound the DeepEP dispatch/combine kernels, which carry the `ElasticBuffer` GPU-side barrier
+instead of the PyTorch watchdog.
 
-Inter-node EP runs the DeepEP V2 NCCL **Gin** (RDMA) backend; intra-node EP runs the non-Gin NVLink
-path. The dispatcher sets `EP_DISABLE_GIN` from the EP topology (honoring an explicit value).
-
-`EP_SUPPRESS_NCCL_CHECK=1` is baked into both images as an `ENV` and must reach the process
-environment: DeepEP latches it at `import deep_ep`, so a Python-level write is too late. Without it
-DeepEP's duplicate-NCCL guard flags the image's HPC-X transport plugin as a second NCCL runtime and
-fails the import.
+DeepEP's own variables are cataloged in
+[Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables):
+the backend sets `EP_DISABLE_GIN` from the EP topology, and both images bake `EP_SUPPRESS_NCCL_CHECK`, which
+DeepEP reads at `import deep_ep`.
 
 ## Checkpointing with EP
 
@@ -116,13 +113,13 @@ The two modes, save-rank memory, and every `save_sharded_ep` rejection live on [
 
 Set `DIST_SHARED_FILESYSTEM=1` (default) for shared storage (NFS, Lustre, GPFS) or `0` for per-node local storage, and split the read and write sides with `DIST_INPUT_SHARED_FILESYSTEM` / `DIST_OUTPUT_SHARED_FILESYSTEM` where they differ (per-node input caches beside shared-mount checkpoints on a slow NFS export). What per-node output storage changes for a parallel run: [Multi-Node → Shared vs node-local storage](multi-node.md#shared-vs-node-local-storage); the coordination and the startup probes: [Filesystem Handling](../data/filesystem-handling.md).
 
-Weights take ~2 bytes/param in bf16 (7B MoE ≈ 14 GB, 20B ≈ 40 GB, 70B ≈ 140 GB), the size of a `save_model` export; per-rank sharded is roughly `full / ep_size`. A training checkpoint keeps fp32 masters (`fp32_router`, `fp32_experts`, `fp32_non_ep_params`) at 4 bytes per element and adds the optimizer state (4 bytes/param for AdamWBF16) unless `save_only_model: true`.
+Weights take about 2 bytes per parameter in bf16 (7B MoE ≈ 14 GB, 20B ≈ 40 GB, 70B ≈ 140 GB), the size of a `save_model` export; a per-rank sharded save is roughly `full / ep_size`. A training checkpoint keeps fp32 masters (`fp32_router`, `fp32_experts`, `fp32_non_ep_params`) at 4 bytes per element and adds the optimizer state (4 bytes per parameter for AdamWBF16) unless `save_only_model: true`.
 
 ## Preflight
 
 EP all-to-all rides NVLink inside a node, so a marginal lane silently caps throughput or hangs a run.
-`scripts/profiling/nvlink_health.py` reads `nvidia-smi` counters (no GPU allocation, safe beside a live
-job), separates hard faults from FEC-absorbed churn, and exits non-zero on an unhealthy or down link;
+`scripts/profiling/nvlink_health.py` reads `nvidia-smi` counters and allocates no GPU, so it is safe beside a
+live job. It separates hard faults from FEC-absorbed churn and exits non-zero on an unhealthy or down link;
 run it before a long launch:
 
 ```bash

@@ -5,8 +5,8 @@ applied automatically by `DistributedTrainerMixin` from the active parallelism m
 without EP/CP/TP/ETP/PP, `accelerate launch` with a pre-built config provides FSDP v2 or plain DDP
 instead.
 
-The wrap decision keys on the **wrap width** each mode passes: the rank block for plain DP, CP and
-EP, the EP group under deferred DP, and the mesh's DP dimension (`data_parallel_size`) only under TP.
+The wrap decision keys on the **wrap width** each mode passes. It is the rank block for plain DP, CP
+and EP, the EP group under deferred DP, and the mesh's DP dimension (`data_parallel_size`) only under TP.
 A CP run at `data_parallel_size == 1` is still wrapped over the whole rank block; a single GPU and
 pure TP skip the wrap. QLoRA skips FSDP2, starts every floating-point parameter from rank 0's
 copy, and averages its trainable gradients in one bucketed all-reduce sweep per optimizer step
@@ -14,8 +14,8 @@ copy, and averages its trainable gradients in one bucketed all-reduce sweep per 
 
 ## Two launchers
 
-`torchrun` uses FSDP2 exclusively and is required for any EP/CP/TP/ETP/PP run — the mixin coordinates
-FSDP2 with parallelism-specific gradient hooks ([How the mixin manages FSDP](#how-the-mixin-manages-fsdp)).
+`torchrun` uses FSDP2 exclusively and is required for any EP/CP/TP/ETP/PP run, since the mixin
+coordinates FSDP2 with each mode's gradient hooks ([How the mixin manages FSDP](#how-the-mixin-manages-fsdp)).
 
 `accelerate launch` reads an accelerate config YAML (FSDP or DDP) and is for standard multi-GPU
 without EP/CP/TP/ETP/PP; those modes raise under it (`reject_custom_parallelism_under_accelerate`). Both paths produce
@@ -36,7 +36,7 @@ over. What gets sharded varies:
 | Mode | What's sharded | Note |
 |------|----------------|------|
 | No parallelism / CP | All params | CP attention coordinates the sequence split independently |
-| EP / ETP / EP+CP / EP+TP | Non-EP params only | EP modules (router + experts) excluded via `ignored_params`; with one EP group the router syncs through the EP layer's own post-accumulation grad hooks (`halo/distributed/expert_parallel/moe_layer/grad_sync.py`) and the experts through one post-backward sweep, which at `num_ep_groups > 1`, single-node shapes included, takes the router too. **Multi-group EP across nodes** (`is_deferred_dp`) additionally shards non-EP params over the EP group; `ep_size==1` MoE stays on plain world-wide FSDP — see [Multi-Node → deferred cross-replica sync](multi-node.md#deferred-cross-replica-sync) |
+| EP / ETP / EP+CP / EP+TP | Non-EP params only | EP modules (router + experts) excluded via `ignored_params`; with one EP group the router syncs through the EP layer's own post-accumulation grad hooks (`halo/distributed/expert_parallel/moe_layer/grad_sync.py`) and the experts through one post-backward sweep, which at `num_ep_groups > 1`, single-node shapes included, takes the router too. **Multi-group EP across nodes** (`is_deferred_dp`) additionally shards non-EP params over the EP group; `ep_size==1` MoE stays on plain world-wide FSDP. See [Multi-Node → deferred cross-replica sync](multi-node.md#deferred-cross-replica-sync) |
 | TP (DP > 1) | Per [shard group](#shard-groups), 2D `(dp, tp)` mesh | DTensor-compatible grad sync across the DP dim |
 | TP (DP == 1, pure TP) | None | Nothing to sync across DP |
 | PP (alone, or with EP / pure ETP) | The stage's params, over its rank block | As the rows above, scoped to the stage; the schedule reduces once per optimizer step ([PP + EP](pipeline-parallelism.md#pp--ep-moe)) |
@@ -49,11 +49,12 @@ across NVLink domains PP's stage loader reads only each stage's layers
 ([Pipeline Parallelism → Loading](pipeline-parallelism.md#loading)).
 
 The plain-DP, CP, EP and EP+TP wraps also leave out the frozen parameters whose dtype no trainable
-parameter shares (a base under differently typed adapters), one parameter at a time, so a trainable child
-of their module stays in its shard group (`_fsdp_excluded_params` in `halo/trainers/parallelism/mode_setup.py`). A
-trainable parameter left out of every group has no reduce-scatter, and only an EP layer can leave one out;
-unless its hooks or the deferred sweep average it, trainer construction raises on every rank rather than
-let it drift across DP ranks (`reject_unsynced_trainable_params`).
+parameter shares (a base under differently typed adapters). They leave them out one parameter at a time,
+so a trainable child of their module stays in its shard group (`_fsdp_excluded_params` in
+`halo/trainers/parallelism/mode_setup.py`). A trainable parameter left out of every group has no
+reduce-scatter, and only an EP layer can leave one out. Unless its hooks or the deferred sweep average it,
+trainer construction raises on every rank rather than let it drift across DP ranks
+(`reject_unsynced_trainable_params`).
 
 FSDP2 asserts one original dtype per shard group at the first forward. A decoder layer whose trainable
 parameters mix dtypes (the fp32 router `fp32_router` keeps at `ep_group_size == 1` under
@@ -64,12 +65,13 @@ router's weight without calling the router, and FSDP2's root post-backward callb
 gradient. A module that itself owns trainable parameters of two dtypes cannot be split, and the wrap
 raises. A layer whose trainable parameters share one dtype gets no extra group.
 
-On gpt-oss-20b at `ep_size: 1` (2× B300, seq 4096, batch 1, Halo 1.1.0 or earlier) the fp32 router runs 10,647 tok/s/GPU against
-10,883 with a bf16 router, at the same 104 GiB peak. In that run set, the fp32 router over replicated
-experts (`fsdp_shard_ep1_experts: false`, which keeps the router out of FSDP2) ran 8,770–9,060 at 153 GiB.
+The fp32 router runs 10,647 tok/s/GPU against 10,883 with a bf16 router, at the same 104 GiB peak, on
+gpt-oss-20b at `ep_size: 1` (2× B300, sequence length 4096, batch 1, Halo 1.1.0 or earlier). In that run
+set, the fp32 router over replicated experts (`fsdp_shard_ep1_experts: false`, which keeps the router out
+of FSDP2) ran 8,770–9,060 at 153 GiB.
 
-FSDP2 shards params, gradients, and optimizer states across the DP ranks, so per-rank optimizer-state
-memory is ~`dp_size` smaller than DDP's full per-rank replication. Setup lives in
+FSDP2 shards parameters, gradients and optimizer states across the DP ranks, so per-rank optimizer-state
+memory is about `dp_size` times smaller than DDP's full per-rank replication. Setup lives in
 `halo/distributed/fsdp.py`; `IdentityParamSet` backs `ignored_params` with `id()`-based
 membership, because a plain set's membership test triggers tensor `__eq__` on a hash collision and
 raises when comparing EP's fused 3D expert weights against standard 2D weights.
@@ -80,65 +82,77 @@ Under ZeRO-2 (the default) each shard group is one unit of two consecutive decod
 `halo/distributed/fsdp.py`), beside one group for the module that embeds the input ids and one for the root. A
 unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues half the
 collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
-host-bound step. A unit ends early where the layers run out (a pipeline stage's odd count included) or where the
-next layer's trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on
-its own, so state-dict keys, shapes and placements, the saved weights and optimizer shards, and the weight sync
-are the same at any unit size, and a run resumes across unit sizes, a switch between ZeRO-2 and ZeRO-3 included.
-Against one-layer groups on 8× B300 at s4096 (1.2.0, three rounds): gpt-oss-20b ep1 **+11.3%**, Qwen3-8B CP2 +8.2%,
-gpt-oss-20b ep4 × etp2 +3.2%, Qwen3-8B TP2 +2.1%, gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
+host-bound step.
+
+A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
+trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so
+state-dict keys, shapes and placements, the saved weights and optimizer shards, and the weight sync are the same
+at any unit size. A run resumes across unit sizes, a switch between ZeRO-2 and ZeRO-3 included.
+
+The throughput change of units of two against one-layer groups on 8× B300 at sequence length 4096 (Halo 1.2.0,
+three rounds) is gpt-oss-20b ep1 +11.3%, Qwen3-8B CP2 +8.2%, gpt-oss-20b ep4 × etp2 +3.2%, Qwen3-8B TP2 +2.1%,
+gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
-gradient memory: until its first layer's backward ends it holds its later layer's unreduced gradients and
-gathered parameters, which a one-layer group would have reduced and freed, and its reduce-scatter buffer, in the
-reduce dtype, spans both layers, which adds 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at s4096, about
-one decoder layer of bf16 weights. ZeRO-3 (`fsdp_reshard_after_forward: true`) keeps one decoder layer per group:
-FSDP2 holds the running group and the one its prefetch gathers, so units of two would gather four layers at the
-backward's peak instead of two, the memory ZeRO-3 is chosen to save.
+gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and
+gathered parameters, which a one-layer group would have reduced and freed. Its reduce-scatter buffer, in the
+reduce dtype, spans both layers. That adds 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at sequence
+length 4096, about one decoder layer of bf16 weights.
+
+ZeRO-3 (`fsdp_reshard_after_forward: true`) keeps one decoder layer per group. FSDP2 holds the running group and
+the one its prefetch gathers, so units of two would gather four layers at the backward's peak instead of two, the
+memory ZeRO-3 is chosen to save.
 
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
-`halo/distributed/fsdp.py`): the first layer's pre-forward and the last layer's post-forward bracket the unit's
+`halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's
 forward, and each later layer casts its inputs as its own group would. transformers' `GradientCheckpointingLayer`
-checkpoints `forward`, inside these hooks, so a recompute runs none of them. A decoder loop that checkpoints the
-layer's `__call__` instead (the Bailing/Ling remote code) runs them in the recompute. There torch's hooks would
-start the group at the unit's last layer, which a per-layer reentrant checkpoint recomputes first, and reduce and
-reshard the unit before its other layers ran their backward. The unit hooks instead register the post-backward
+checkpoints `forward`, inside these hooks, so a recompute runs none of them.
+
+A decoder loop that checkpoints the layer's `__call__` instead (the Bailing/Ling remote code) runs the hooks in
+the recompute. There torch's hooks would
+start the group at the unit's last layer, which a per-layer reentrant checkpoint recomputes first, and would reduce
+and reshard the unit before its other layers ran their backward. The unit hooks instead register the post-backward
 hook in the first layer's recompute, which a reentrant forward under `no_grad` could not, and each later layer
-re-gathers what a reshard after forward freed. Under either placement a unit reduces from its post-backward hook
-inside the backward as a one-layer group does, with checkpointing off, non-reentrant or reentrant, on every layer
-or every `every_n_layers`. `tests/cpu/parallelism/test_fsdp2_layer_units.py` holds unit sizes 2 and 3 bit for bit
-to one-layer groups across those shapes and both placements, several forwards per backward, both ZeRO modes, LoRA,
-ep1 EP layers, a pipeline stage, HSDP and TP, and pins the FSDP2 members the hooks drive. One combination is equal
-only to rounding: under the `__call__` placement, with some layers checkpointed and several forwards per backward,
-a unit reduces each forward's gradients inside the backward where a one-layer group folds the later ones into one
-reduce after it, the same sum added in another order.
+re-gathers what a reshard after forward freed.
+
+Under either placement a unit reduces from its post-backward hook inside the backward, as a one-layer group does.
+That holds with checkpointing off, non-reentrant or reentrant, on every layer or every `every_n_layers`.
+`tests/cpu/parallelism/test_fsdp2_layer_units.py` holds unit sizes 2 and 3 bit for bit to one-layer groups across
+those shapes and both placements. It covers several forwards per backward, both ZeRO modes, LoRA, ep1 EP layers, a
+pipeline stage, HSDP and TP, and pins the FSDP2 members the hooks drive.
+
+One combination is equal only to rounding. Under the `__call__` placement, with some layers checkpointed and several forwards per backward, a unit reduces
+each forward's gradients inside the backward. A one-layer group folds the later ones into one reduce after it, so
+the same sum is added in another order.
 
 `fully_shard` unshards a group from a forward pre-hook, so `embed_tokens` has to sit in a group whose
-`__call__` runs before the lookup: on a multimodal wrapper that is the composite `model.model`, which
+`__call__` runs before the lookup. On a multimodal wrapper that is the composite `model.model`, which
 builds `inputs_embeds` itself before handing them to the decoder backbone below it
 (`input_embedding_backbone`, `halo/models/introspection/module_tree.py`). A composite with no `.model` that holds
-`language_model` itself (Llama 4) embeds at its root, so the group holding the embedding is the wrap's root,
-the module whose `__call__` a wrapper above the composite cannot bypass. The rule is ancestry — `model.model` is
-taken whenever the layer backbone sits under it, however the text stack is spelled — and the probe
-reads the plain transformers tree under every wrapper: a `PeftModel`'s attribute forwarding answers
-with the head module, whose `__call__` the adapter's tuner bypasses, and the CP wrapper's `.model` is
-the head too. A tied embedding is reserved for the root group and does not depend on any of this; a
-classification head (no `lm_head`), a `modules_to_save` copy or a second embedding table (Gemma 4's
-per-layer inputs) is untied and does.
+`language_model` itself (Llama 4) embeds at its root. There the group holding the embedding is the wrap's root,
+the module whose `__call__` a wrapper above the composite cannot bypass.
+
+The rule is ancestry: `model.model` is taken whenever the layer backbone sits under it, however the text stack is
+spelled. The probe reads the plain transformers tree under every wrapper, because a `PeftModel`'s attribute
+forwarding answers with the head module, whose `__call__` the adapter's tuner bypasses, and the CP wrapper's
+`.model` is the head too. A tied embedding is reserved for the root group and does not depend on any of this. A
+classification head (no `lm_head`), a `modules_to_save` copy or a second embedding table (Gemma 4's per-layer
+inputs) is untied and does.
 
 On a composite the embedding and root groups also hold what only an image row reaches, so a rank whose batch has no image would enter their reduce-scatter with a shorter list than its peers'. Before reducing, those groups agree across their process groups which parameters any rank holds a gradient for and zero-fill the rest (`_agree_unsharded_grad_presence`); what no rank reached keeps `grad is None`, so a text-only run never writes its tower. That costs one small all-reduce per group and backward, two under HSDP. Mixed image and text rows therefore train under `torchrun` without `freeze_vision_tower`.
 
-Two setups cannot pair those reduces, so a rank's training forward holding no image raises at a data-parallel size above 1, where the step would otherwise hang to the collective timeout (`_refuse_a_batch_holding_no_image`, `halo/entrypoints/data_setup.py`):
+Two setups cannot pair those reduces. In them, a rank whose training forward holds no image raises at a data-parallel size above 1, where the step would otherwise hang until the collective timeout (`_refuse_a_batch_holding_no_image`, `halo/entrypoints/data_setup.py`):
 
 - Accelerate-managed FSDP2, which takes no such wrap. Launch with `torchrun`.
-- A frozen input embedding beside a trainable tower with gradient checkpointing off, once a decoder layer trains too or under ZeRO-3 (`unfreeze_layers_patterns` matching the tower but not the embedding). A text row's first trained layer gets no gradient-carrying input, so that layer's group reduces at the end of the backward on a text rank and in order on an image rank, and under ZeRO-3 the tower's group re-gathers at its backward on an image rank alone. Checkpointing's input-grad hook gives the embedding's output a gradient on every row, so the same setup pairs with checkpointing on. Train the embedding or turn checkpointing on.
+- A frozen input embedding beside a trainable tower with gradient checkpointing off, once a decoder layer trains too or under ZeRO-3 (`unfreeze_layers_patterns` matching the tower but not the embedding). A text row's first trained layer gets no gradient-carrying input, so that layer's group reduces at the end of the backward on a text rank and in order on an image rank. Under ZeRO-3 the tower's group also re-gathers at its backward on an image rank alone. Checkpointing's input-grad hook gives the embedding's output a gradient on every row, so the same setup pairs with checkpointing on. Train the embedding or turn checkpointing on.
 
 Both also take `freeze_vision_tower: true` or a dataset with no text-only rows. A run that holds an image on every rank pairs in either setup. At ZeRO-2 with no layer training, only end-of-backward groups reduce, so a tower beside a trained head pairs. A tower training alone leaves a text row's loss with no gradient, and autograd raises at that row's backward.
 
-An adapter run takes the same refusal: its embedding is frozen unless `modules_to_save` trains it, and `run_trainer` carries the hook onto the `PeftModel` the loop calls (`carry_image_refusal_above_adapters`), so it fires there before the hook on the model below, which cannot tell an adapter run, and its message names the parameter the adapter reached. Keep `lora_target_modules` off the tower, as `freeze_vision_tower` is refused there, or take a remedy above.
+An adapter run takes the same refusal, since its embedding is frozen unless `modules_to_save` trains it. `run_trainer` carries the hook onto the `PeftModel` the loop calls (`carry_image_refusal_above_adapters`). It fires there before the hook on the model below, which cannot tell an adapter run, and its message names the parameter the adapter reached. Keep `lora_target_modules` off the tower, as `freeze_vision_tower` is refused there, or take a remedy above.
 
 With checkpointing on those adapters' reduces pair, and a tower block takes the same gradient under reentrant checkpointing as under non-reentrant ([Tower blocks under reentrant checkpointing](#tower-blocks-under-reentrant-checkpointing)).
 
-Two setups **raise** rather than wrap:
+Two setups raise rather than wrap:
 
 - Parameters on multiple devices (e.g. `device_map="auto"` under `torchrun`), on the DP and TP paths
   alike. Use `device_map=None` (or `load_distributed_model()`).
@@ -146,7 +160,7 @@ Two setups **raise** rather than wrap:
     The check cannot skip: it is rank-local while the mesh construction after it is collective, so
     one rank bailing out would hang its peers and train unsharded with no gradient sync at all.
 
-- A generative decoder whose layer list the backbone probe cannot reach (`DECODER_LAYER_LIST_ATTRS` —
+- A generative decoder whose layer list the backbone probe cannot reach (`DECODER_LAYER_LIST_ATTRS`:
   `.layers`, `.h`, `.layer`); the message names the class. The fix for a decoder is to add its spelling to
   `DECODER_LAYER_LIST_ATTRS` (`halo/models/introspection/module_tree.py`).
 
@@ -160,34 +174,33 @@ Two setups **raise** rather than wrap:
 `fsdp_reshard_after_forward` chooses how FSDP2 holds parameters between forward and backward; both
 modes shard gradients and optimizer states across the DP ranks.
 
-- **`false` (default) — ZeRO-2 analog (SHARD_GRAD_OP):** params stay gathered after the forward, so backward skips a re-gather. Faster, higher peak memory.
-- **`true` — ZeRO-3 analog (FULL_SHARD):** params reshard after the forward and re-gather in backward. Lower peak memory, one extra all-gather per layer, each decoder layer its own [shard group](#shard-groups).
+- `false` (default), the ZeRO-2 analog (SHARD_GRAD_OP): parameters stay gathered after the forward, so the backward skips a re-gather. It runs faster at a higher peak memory.
+- `true`, the ZeRO-3 analog (FULL_SHARD): parameters reshard after the forward and re-gather in the backward. It lowers peak memory for one extra all-gather per layer, and each decoder layer is its own [shard group](#shard-groups).
 
-Set it with `--fsdp_reshard_after_forward`. **Allowed only where the backward re-gather is a plain
-all-gather**: pure DP, CP, TP at `data_parallel_size==1`, and an `ep_group_size==1` MoE (its no-op
+Set it with `--fsdp_reshard_after_forward`. It is allowed only where the backward re-gather is a plain
+all-gather: pure DP, CP, TP at `data_parallel_size==1`, and an `ep_group_size==1` MoE (its no-op
 EP issues no collectives, so the re-gather races nothing).
 
 `ParallelismConfig` rejects it whenever `has_ep_group` (`ep_group_size>1`), because the re-gather can
-race the DeepEP combine (real EP) or the Expert-TP reduce (pure ETP). **TP with
-`data_parallel_size>1` is also rejected** (a plain all-gather on TP-sharded DTensor params has no
-registered sharding strategy). Lower peak
-memory there with activation checkpointing instead.
+race the DeepEP combine (real EP) or the Expert-TP reduce (pure ETP). TP with `data_parallel_size>1` is
+also rejected, since a plain all-gather on TP-sharded DTensor parameters has no registered sharding
+strategy. Lower peak memory there with activation checkpointing instead.
 
-`fsdp_reshard_after_backward: false` additionally keeps parameters **unsharded across a
-gradient-accumulation window's microsteps** (torch `set_reshard_after_backward`). Even under
+`fsdp_reshard_after_backward: false` additionally keeps parameters unsharded across a
+gradient-accumulation window's microsteps (torch `set_reshard_after_backward`). Even under
 SHARD_GRAD_OP, FSDP2 reshards each module after its backward and re-all-gathers it on the next
-microstep's forward: one full param re-gather per grad-accum microstep for weights that did not
-change in between.
+microstep's forward. That is one full parameter re-gather per accumulation microstep for weights that did
+not change in between.
 
-Over NVLink, turning the re-gathers off gains about 4–10% throughput (Halo 1.1.0 or earlier): on 8× B300, dense Qwen3-8B SFT
-runs +3.7% (packed `sft.py`, batch 2, `gradient_accumulation_steps: 8`) to +9.7% (4k tokens, batch 1,
-GA 8) faster with `false`, and gpt-oss-20b EP8 +3.6%. Under the default ZeRO-2 wrap
-(`reshard_after_forward=False`) the parameters are already unsharded through each forward and backward,
-so the measured peak is unchanged. With the trainer's NCCL on TCP sockets (the no-fabric compose recipe,
-`NCCL_NET=Socket`) it measures ~15 s per re-gather at gpt-oss-20b scale, ~6 minutes of every optimizer
-step at `gradient_accumulation_steps: 24`.
+Over NVLink, turning the re-gathers off gains about 4–10% throughput (Halo 1.1.0 or earlier). On 8× B300,
+dense Qwen3-8B SFT runs +3.7% (packed `sft.py`, batch 2, `gradient_accumulation_steps: 8`) to +9.7% (4k
+tokens, batch 1, accumulation 8) faster with `false`, and gpt-oss-20b EP8 +3.6%. Under the default ZeRO-2
+wrap (`reshard_after_forward=False`) the parameters are already unsharded through each forward and
+backward, so the measured peak is unchanged. With the trainer's NCCL on TCP sockets (the no-fabric
+compose recipe, `NCCL_NET=Socket`) it measures about 15 s per re-gather at gpt-oss-20b scale, about 6
+minutes of every optimizer step at `gradient_accumulation_steps: 24`.
 
-The window's **last** backward still reshards: the trainer arms the flag per microstep from
+The window's last backward still reshards: the trainer arms the flag per microstep from
 `accelerator.sync_gradients` (`_set_window_end`, `halo/trainers/parallelism/grad_sync.py`). That leaves one
 re-gather per optimizer step instead of one per microstep, so the saving scales with
 `gradient_accumulation_steps` and is nil at 1.
@@ -197,11 +210,11 @@ before reduce-scattering onto the sharded DTensors, so a module left unsharded
 hands `model.parameters()` grad-less tensors the optimizer never captured (grad norm 0, nothing
 clipped) while `unshard()` no-ops on it, hiding the optimizer's update from the next forward.
 
-The cost is one unsharded param copy per GPU (at the FSDP param dtype), held between a window's
-microsteps and freed at its last backward; under ZeRO-2 each forward/backward already holds it, so
-peak memory is unchanged. Plain-DP/CP/EP torchrun path only; rejected with
-`fsdp_reshard_after_forward: true` (contradicts FULL_SHARD's purpose), TP or PP (whose schedule already
-pins each stage unsharded).
+The cost is one unsharded parameter copy per GPU (at the FSDP parameter dtype), held between a window's
+microsteps and freed at its last backward. Under ZeRO-2 each forward and backward already holds it, so
+peak memory is unchanged. The flag applies on the plain-DP, CP and EP torchrun paths only. It is rejected
+with `fsdp_reshard_after_forward: true`, which it contradicts, under TP, and under PP, whose schedule
+already pins each stage unsharded.
 
 ### Deferred gradient reduce (`fsdp_defer_grad_sync`)
 
@@ -210,15 +223,18 @@ cross-domain all-reduce), so a window pays `gradient_accumulation_steps` full-gr
 `fsdp_defer_grad_sync: true` turns them off for microsteps 1..n-1 (torch
 `set_requires_gradient_sync`, toggled from `accelerator.sync_gradients` alongside the backward
 reshard): autograd accumulates the unsharded gradients locally and the window's last backward
-reduces them once. The sum is the same, taken in a different order (microsteps before ranks), so
-bf16 runs match the default to rounding: across the DP, HSDP, TP+DP, CP+DP and MoE (ep1, EP,
-multi-group EP) rows of `tests/gpu/trainers/sft/test_sft_fsdp_defer_grad_sync.py`, per-step loss
-stays within about 4e-4 of the default and the final weights within about 2% of their movement,
-under the 1.2e-3 loss spread between DP and HSDP (both correct) on the same data.
+reduces them once.
 
-Measured on Halo 1.1.0 or earlier with packed `sft.py` (4k tokens, batch 2, gradient checkpointing, B300; tok/s/GPU,
-peak allocated in GiB). The two GA 4 rows on one 8-GPU node are single runs from a separate run set, whose tok/s the trainer logs to
-four significant figures; the other rows are the mean of 3 runs unless noted:
+The sum is the same, taken in a different order (microsteps before ranks), so bf16 runs match the
+default to rounding. Across the DP, HSDP, TP+DP, CP+DP and MoE (ep1, EP, multi-group EP) rows of
+`tests/gpu/trainers/sft/test_sft_fsdp_defer_grad_sync.py`, per-step loss stays within about 4e-4 of the
+default and the final weights within about 2% of their movement. That loss gap is under the 1.2e-3
+spread between DP and HSDP, both correct, on the same data.
+
+Measured on Halo 1.1.0 or earlier with packed `sft.py` (4k tokens, batch 2, gradient checkpointing, B300;
+tok/s/GPU, peak allocated in GiB). The two rows at `gradient_accumulation_steps: 4` on one 8-GPU node
+are single runs from a separate run set, whose tok/s the trainer logs to four significant figures. The
+other rows are the mean of 3 runs unless noted:
 
 | Run | GA | default | `fsdp_defer_grad_sync` | + `fsdp_reshard_after_backward: false` | peak allocated |
 |---|---|---|---|---|---|
@@ -231,27 +247,29 @@ four significant figures; the other rows are the mean of 3 runs unless noted:
 
 Over NVLink the dense reduce-scatters mostly overlap the backward, so the gain is a few percent; it
 grows with the gradient bytes per token (an `ep_size==1` MoE reduces every expert for 3B active
-params) and with the fabric's cost, and it pairs with `fsdp_reshard_after_backward: false`, which
+parameters) and with the fabric's cost. It pairs with `fsdp_reshard_after_backward: false`, which
 removes the matching per-microstep all-gathers. The three-run spread stays within 2.4% of the mean
 (1.3% on one node).
 
 The cost is one unsharded gradient copy per GPU held across the window, at the reduce dtype: 2
 B/param, or 4 B/param when the reduce runs in fp32 (`fp32_grad_reduce`, `fp32_non_ep_params` or
 `bf16: false`; FSDP2 upcasts the accumulator). The default holds the sharded gradient anyway, so at
-equal dtypes the peak rises by (1 − 1/shard width) of that copy: the table's peaks grow by 7/8 of the
+equal dtypes the peak rises by (1 − 1/shard width) of that copy. The table's peaks grow by 7/8 of the
 bf16 gradient on 8 GPUs, 3/4 on 2 × 2, and 1/2 under `use_hsdp`, whose shard width is the 2-GPU node.
-An `ep_size==1` MoE pays it for every expert, since FSDP2 owns them; at `ep_size>1` the experts are
-FSDP-ignored and only the non-expert params pay it. It saves nothing at
+
+An `ep_size==1` MoE holds the copy for every expert, since FSDP2 owns them; at `ep_size>1` the experts are
+FSDP-ignored and only the non-expert parameters hold it. It saves nothing at
 `gradient_accumulation_steps: 1`. Use it when the reduction is a visible share of the step (large DP
 width, slow inter-node fabric, small microbatches) and the memory is there.
 
-The in-backward EP router hooks gate on the same `sync_gradients`, and the deferred EP sweep, the TP
+The in-backward EP router hooks gate on the same `sync_gradients`. The deferred EP sweep, the TP
 replicated-gradient sweep and the gradient clip run after the window's last backward, so all of them
-read the same reduced gradients as with the flag off. Rejected under PP (the schedule
-already reduces once per step), TP at `data_parallel_size==1` (no FSDP2 wrap to defer), QLoRA (no
-wrap; its sweep already runs once per step) and `fsdp_reshard_after_forward: true` (the held unsharded
-gradient is the state ZeRO-3 exists to shard; defer under ZeRO-2 instead). Under `accelerate launch`
-it is warned and ignored: accelerate's `no_sync` already skips the reduce on non-final microsteps.
+read the same reduced gradients as with the flag off. The flag is rejected under PP, whose schedule
+already reduces once per step, and under TP at `data_parallel_size==1`, which has no FSDP2 wrap to defer.
+It is also rejected under QLoRA, which has no wrap and whose sweep already runs once per step, and with
+`fsdp_reshard_after_forward: true`, since the held unsharded gradient is the state ZeRO-3 exists to
+shard. Under `accelerate launch` it is warned and ignored, because accelerate's `no_sync` already skips
+the reduce on non-final microsteps.
 
 ### EP1 expert sharding
 
@@ -261,9 +279,9 @@ reduce-scatter as their sole gradient sync: grad-equivalent, freeing memory that
 faster than replicated experts on gpt-oss-20b at batch 1 and 4
 ([Throughput Benchmarks](../optimization/throughput-benchmarks.md#ep-only-batch-scaling)).
 
-Set it `false` to keep a full replicated copy on every DP rank (EP modules become FSDP
-`ignored_params`) — what `fp32_non_ep_params` and `fp32_experts` need at ep1 (the first raises on a
-MoE at `true`, the second is skipped with a warning). No effect when `ep_group_size>1`. The wrap
+Set it `false` to keep a full replicated copy on every DP rank, with the EP modules as FSDP
+`ignored_params`. `fp32_non_ep_params` and `fp32_experts` need that at ep1: the first raises on a MoE at
+`true`, and the second is skipped with a warning. The flag has no effect when `ep_group_size>1`. The wrap
 broadcasts those copies, the router and native expert LoRA adapters included, from DP rank 0, so
 adapters each rank drew from its own RNG stream start identical.
 
@@ -290,10 +308,9 @@ broadcast hangs.
 
 ## HSDP (Hybrid Sharded Data Parallel)
 
-**1D full-shard works on multi-node and is the default — HSDP is a bandwidth optimization, not a
-requirement.** The default DP path 1D-full-shards non-expert params across **every** DP rank, so on
-a multi-node job every shard group's all-gather and reduce-scatter crosses the inter-node fabric, an
-order of magnitude below NVLink
+The default DP path, 1D full-shard, works on multi-node, and HSDP is a bandwidth optimization on top of
+it. 1D full-shard shards non-expert parameters across every DP rank, so on a multi-node job every shard
+group's all-gather and reduce-scatter crosses the inter-node fabric, an order of magnitude below NVLink
 ([link rates per GPU](../reference/gpu-training-theory.md#the-wires)).
 
 HSDP shards within each NVLink domain and **replicates** across domains, keeping the bandwidth-heavy
@@ -301,8 +318,8 @@ collectives on NVLink. Only the all-reduce of each rank's gradient shard across 
 It runs once per shard group in every backward, or only in a window's last backward with
 [`fsdp_defer_grad_sync`](#deferred-gradient-reduce-fsdp_defer_grad_sync).
 
-Enable with `--use_hsdp`. The layout is derived from topology — no shard-size knob: shard width =
-`nvlink_domain_size`, replica count = `num_nvlink_domains`. `apply_fsdp2_for_dp()` applies FSDP2 over
+Enable with `--use_hsdp`. The layout comes from the topology, with no shard-size knob: the shard width
+is `nvlink_domain_size` and the replica count is `num_nvlink_domains`. `apply_fsdp2_for_dp()` applies FSDP2 over
 the 2D `(dp_replicate, dp_shard)` mesh built by `build_dp_mesh` (`halo/distributed/mesh.py`);
 grad-norm sums shard norms over the `dp_shard` sub-group only.
 
@@ -314,13 +331,13 @@ and the replicas share only their gradient average, so anything a rank drew from
 replica for the whole run while every loss looks normal.
 
 - **Scope:** pure DP and CP only; every other mode rejects `use_hsdp` at config time
-  (`parallelism_rules._reject_hsdp`).
+  (`halo/distributed/parallelism_rules.py`).
 
     TP and EP+TP shard on their own `(dp, tp)` mesh, and an Expert-TP run keeps its non-expert parameters on the EP path's 1-D FSDP.
     Multi-group EP already shards over the EP group, and a single global EP group must keep 1D FSDP
     so its backward collectives share the DeepEP combine's membership.
 
-- **Trade-off:** one param replica per domain, so it costs memory vs 1D full-shard. Use it when
+- **Trade-off:** one parameter replica per domain, so it costs memory against 1D full-shard. Use it when
   inter-node DP bandwidth, not per-GPU memory, is the bottleneck.
 - **Single domain:** a no-op; `is_hsdp` stays False and the mesh falls back to 1D.
 
@@ -340,7 +357,7 @@ For standard multi-GPU without EP/CP/TP/ETP/PP. Only the FSDP v2 configs shard; 
 |-------------|----------|----------|
 | `fsdp2_gradop_config.yaml` | FSDP2, `reshard_after_forward=false` | **Recommended default** — same FSDP2 as the torchrun path; shards optimizer states + gradients |
 | `fsdp2_full_config.yaml` | FSDP2, `reshard_after_forward=true` | Full param sharding (ZeRO-3) for lower steady-state memory, multi-node included; the model must still fit on one GPU at load ([above](#fsdp2-strategy-by-mode)) |
-| `multigpu_dp_config.yaml` | DDP (`MULTI_GPU`) | Standard DDP, full replication, no memory savings. `mixed_precision: 'no'` — the toolkit's `bf16: true` still applies |
+| `multigpu_dp_config.yaml` | DDP (`MULTI_GPU`) | Standard DDP, full replication, no memory savings. `mixed_precision: 'no'`; Halo's `bf16: true` still applies |
 
 ```bash
 accelerate launch \
@@ -349,12 +366,12 @@ accelerate launch \
     examples/sft/qwen3/qwen3-4b-ultrachat.yaml
 ```
 
-The two FSDP v2 configs differ in `fsdp_reshard_after_forward`; the full config also sets
-`fsdp_cpu_ram_efficient_loading: true`; every rank still loads the full weights and buffers, so a frozen reference
-or teacher computes the same before and after `accelerator.prepare`. Under that flag transformers leaves a tensor the
-checkpoint lacks (a classification or reward head on a base checkpoint) on the meta device off each node's local
-rank 0, so the toolkit's loads turn it off for the load (`full_weights_on_every_rank` in
-`halo/model_loading/checkpoint_coverage.py`) and every rank initializes the head.
+The two FSDP v2 configs differ in `fsdp_reshard_after_forward`. The full config also sets
+`fsdp_cpu_ram_efficient_loading: true`, and every rank still loads the full weights and buffers, so a frozen
+reference or teacher computes the same before and after `accelerator.prepare`. Under that flag transformers
+leaves a tensor the checkpoint lacks (a classification or reward head on a base checkpoint) on the meta device
+off each node's local rank 0. Halo's loads therefore turn the flag off for the load (`full_weights_on_every_rank`
+in `halo/model_loading/checkpoint_coverage.py`), and every rank initializes the head.
 
 Neither config has a hybrid-shard option; for that use `torchrun` FSDP2 with
 [`--use_hsdp`](#hsdp-hybrid-sharded-data-parallel).
@@ -382,12 +399,17 @@ trainer's config.
 Accelerate's DDP wrapping is skipped whenever the mixin syncs gradients
 (`AcceleratorMixin._inner_training_loop`).
 
-Anything that reads parameters outside a forward — the optimizer build (`create_optimizer`), every
-checkpoint writer, `save_model`, RL weight sync — calls `reshard_fsdp2_modules` (`halo/distributed/fsdp.py`)
-first. A forward leaves the transient unsharded params registered (`reshard_after_forward=False`; the root
-never reshards after its forward), so a read would see objects the optimizer never steps: param groups
-built over them update orphans, a writer saves state one step stale, and the PEFT save's DTensor probe
-mis-routes.
+Anything that reads parameters outside a forward calls `reshard_fsdp2_modules` (`halo/distributed/fsdp.py`)
+first: the optimizer build (`create_optimizer`), every checkpoint writer, `save_model` and RL weight sync. A
+forward leaves the transient unsharded parameters registered (`reshard_after_forward=False`; the root never
+reshards after its forward), so a read would see objects the optimizer never steps. Parameter groups built
+over them update orphans, a writer saves state one step stale, and the PEFT save's DTensor probe mis-routes.
+
+The trainer hands the compute dtype (`bf16` / `fp16`) and `fp32_grad_reduce` to the FSDP2 entry points,
+which build the mixed-precision policy (`mixed_precision_policy`, `halo/distributed/fsdp.py`). The policy
+all-gathers and computes in the compute dtype, so fp32 parameters under `fp32_non_ep_params` still gather in
+bf16, and it reduces in fp32 under `fp32_grad_reduce` or `fp32_non_ep_params`. The two options and their memory are on
+[BF16 Optimizer](../optimization/bf16-optimizer.md#master-weight-and-grad-reduce-options).
 
 ### Tower blocks under reentrant checkpointing
 
@@ -409,40 +431,31 @@ reduce-scattered inside the backward: one reduce-scatter per forward per layer g
 backward, or one per window under `fsdp_defer_grad_sync`.
 
 A group whose hooks run inside a reentrant checkpoint, a nested dtype group inside a checkpointed layer
-or a module whose call the checkpoint wraps, is hooked in only the first recompute the backward reaches. The others find the group mid-backward, re-gather its parameters and
-accumulate into their unsharded gradients, and the root's final callback skips a one-layer group as
-already reduced. So after every microstep's backward, `training_step` runs `complete_fsdp2_post_backward`
-(`halo/distributed/fsdp.py`) over every shard group: FSDP2's own `post_backward` on each group left
-gathered or holding an unsharded gradient, then the compute stream waits on the reductions it issued,
+or a module whose call the checkpoint wraps, is hooked in only the first recompute the backward reaches.
+The others find the group mid-backward, re-gather its parameters and accumulate into their unsharded
+gradients, and the root's final callback skips a one-layer group as already reduced.
+
+So after every microstep's backward, `training_step` runs `complete_fsdp2_post_backward`
+(`halo/distributed/fsdp.py`) over every shard group. It runs FSDP2's own `post_backward` on each group left
+gathered or holding an unsharded gradient, then makes the compute stream wait on the reductions it issued,
 as the root's final callback does. It reads each group's window flags: a `fsdp_defer_grad_sync`
 microstep folds the leftovers into the deferred accumulator with no collective, and a
 `fsdp_reshard_after_backward: false` microstep keeps the group gathered. Where every forward was hooked
-it finds nothing, and the step is bit-identical. `reject_unfinished_fsdp2_backward` then raises
-if a group whose reduce is armed still holds an unsharded gradient, or one whose reshard is armed is
-still gathered. Which groups reduce is read off each rank's own gradients, so every rank must run each
-layer the same number of times per backward (env-GRPO pads its row count across ranks).
+it finds nothing, and the step is bit-identical.
+
+`reject_unfinished_fsdp2_backward` then raises if a group whose reduce is armed still holds an unsharded
+gradient, or one whose reshard is armed is still gathered. Which groups reduce is read off each rank's own
+gradients, so every rank must run each layer the same number of times per backward (env-GRPO pads its row
+count across ranks).
 
 The completion reads FSDP2 internals (`FSDPParamGroup`); `tests/cpu/parallelism/test_fsdp2_post_backward_internals.py`
 pins every member it touches, and the defect, against the installed torch.
 `tests/cpu/parallelism/test_fsdp2_reentrant_recompute.py` holds K-forward steps of transformers layers to
 an unsharded reference and pins their per-forward reduce-scatter count.
 
-`use_grouped_gemm` does not count as custom parallelism; it only activates for MoE models during
-loading, and an MoE under `accelerate launch` is rejected at load ([Two launchers](#two-launchers)).
-
-The trainer resolves the compute dtype from the training args (`bf16` / `fp16`) and hands it, with
-`fp32_grad_reduce`, to the FSDP2 entry points, which build the policy (`mixed_precision_policy`,
-`halo/distributed/fsdp.py`). With `fp32_non_ep_params: true`, non-expert params are
-stored fp32 while compute and the param all-gather run in bf16 and gradients reduce in fp32 — an
-alternative to `AdamWBF16` when exact fp32 updates beat stochastic rounding (12 vs 6 B/param). The
-lighter `fp32_grad_reduce` sets `reduce_dtype=fp32` **without** moving storage, keeping BF16 masters
-while summing grads in fp32; this matters as world size grows.
-See [BF16 Optimizer](../optimization/bf16-optimizer.md#master-weight-and-grad-reduce-options).
-
 ## Limitations
 
-**Trainers.** All of them — plain DP is the fallback every trainer runs on, and no trainer declares
-a DP restriction.
+**Trainers.** Every trainer runs on plain DP, the fallback mode, and none declares a DP restriction.
 
 **Models.** All of them, dense and MoE. The MoE-only rejections are the table rows below that name a
 MoE.
@@ -465,15 +478,15 @@ MoE.
 | accelerate FSDP v1 at `SHARD_GRAD_OP` / `FULL_SHARD` | warned — a known PyTorch bug can corrupt model state after a save. Use the FSDP2 configs or DDP | `halo/trainers/parallelism/mode_setup.py` |
 | `use_hsdp` on a single NVLink domain | warned — no-op; the replica axis engages once the job spans domains | `_reject_hsdp` |
 | QLoRA / `load_in_4bit` | supported on a **dense** model. On a MoE the grouped-GEMM loader takes over and rejects a quantized base (`use_grouped_gemm` is on by default) — set `use_grouped_gemm: false`, under either launcher. QLoRA skips FSDP2, so `use_hsdp`, `fsdp_reshard_after_forward`, `fsdp_reshard_after_backward` and `fsdp_defer_grad_sync` raise under it | `model_loading/parallel/load_rules.py`, `reject_fsdp_knobs_under_qlora` |
-| `use_peft` / LoRA, `packing`, `padding_free`, `torch_compile`, `gradient_checkpointing` | supported and ungated — plain DP is the mode with the widest knob surface | — |
+| `use_peft` / LoRA, `packing`, `padding_free`, `torch_compile`, `gradient_checkpointing` | supported and ungated | — |
 | `lowp_precision != "bf16"` | SFT and teacher distillation (student only) | `parallelism_config_from_args` |
 | `lowp_backend: native` | SFT only | `parallelism_config_from_args` |
-| `init_from_scratch` | SFT only; every rank draws the whole model with the keyed init, and QLoRA is refused ([Pre-training](../training-methods/pretraining.md#random-initialization)) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
+| `init_from_scratch` | SFT only ([Pre-training](../training-methods/pretraining.md#random-initialization) says what each rank draws and which loads refuse it) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
 
 ## Common issues
 
 - **HuggingFace FSDP fields in the training YAML** (`fsdp`, `fsdp_config`) do nothing for a
-  multi-GPU `torchrun` run: the training scripts blank `fsdp`, and the mixin's own accelerator
+  multi-GPU `torchrun` run: the trainer blanks `fsdp` at construction, and the mixin's own accelerator
   carries no HF FSDP plugin. Leave them out and use the knobs on this page.
 - **Gradient checkpointing with EP, CP or a MoE** goes reentrant even when the config sets
   `use_reentrant: false` (several example configs do); the rule and its PP exception:

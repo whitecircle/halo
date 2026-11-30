@@ -1,6 +1,6 @@
 # Tensor Parallelism (TP)
 
-TP shards large weight matrices across GPUs. Use it when a dense model does not fit on one GPU: its
+TP shards large weight matrices across GPUs. Use it when a dense model does not fit on one GPU. Its
 HF-native load places each rank's shard as it reads, while plain FSDP2 and DDP load the whole model
 onto every GPU first ([Data Parallelism](data-parallelism.md#fsdp2-strategy-by-mode)).
 `data_parallel_size = world_size / tp_size`; all ranks participate in gradient sync
@@ -19,18 +19,19 @@ NVLink: [GPU Training Theory → Tensor parallelism](../reference/gpu-training-t
 > gathers. The useful MoE shapes are **EP**, **EP+ETP** (expert memory), and **EP+TP** (only when attention
 > itself is the bottleneck).
 
-Two sharding mechanisms are in play — HF-native TP (`tp_plan="auto"`, dense models) and the
-toolkit's selective attention TP — and both place their sharded params as **DTensors** on the TP
-mesh, so one `full_tensor()` walk reconstructs either. The exception is the params sliced by hand
-(GptOss `sinks`), which stay plain tensors and are load-bearing for gradients and checkpoints. See
-[Gradient sync](#gradient-sync-and-the-grad-norm). Both run their linears on the local shards
-rather than through DTensor dispatch: [Local-shard linears](#local-shard-linears).
+Halo shards through two mechanisms, HF-native TP (`tp_plan="auto"`, dense models) and its own
+selective attention TP. Both place their sharded parameters as **DTensors** on the TP mesh, so one
+`full_tensor()` walk reconstructs either. The exception is a parameter sliced by hand (GptOss `sinks`),
+which stays a plain tensor and needs its own gradient and checkpoint handling
+([Gradient sync](#gradient-sync-and-the-grad-norm)). Both run their linears on the local shards rather
+than through DTensor dispatch ([Local-shard linears](#local-shard-linears)).
 
 ## Supported models
 
-**Native HF TP** (dense models with `base_model_tp_plan`, via `tp_plan="auto"` — shards attention,
-MLP, and the head's vocab dim, with the embedding's when the [pair is tied](#tied-embeddings-under-hf-native-tp)): Llama,
-Mistral, Qwen3, Qwen3.5/3.6 dense, any dense HF model declaring the plan.
+**Native HF TP** covers the dense models that declare `base_model_tp_plan`: Llama, Mistral, Qwen3,
+Qwen3.5/3.6 dense and any other dense HF model declaring the plan. `tp_plan="auto"` shards attention, the
+MLP and the head's vocabulary dimension, and the embedding's too when the
+[pair is tied](#tied-embeddings-under-hf-native-tp).
 
 **Selective TP** (attention only, `apply_tp_to_attention_only()`; MoE handled by EP,
 embedding/lm_head replicated):
@@ -51,7 +52,7 @@ HF's auto plan wrongly shards MoE expert biases. Supported attention classes:
 
 **Not supported:** every family absent from the table above. Their attention class is in no
 registry, so a `tp_size > 1` run shards zero layers and raises rather than leaving every weight
-replicated; a dense checkpoint shipping no `base_model_tp_plan` (Qwen3-VL) raises at the HF-native
+replicated. A dense checkpoint whose plan shards no decoder layer (Qwen3-VL) raises at the HF-native
 load. Per family, with the reason on its page:
 [Compatibility matrix](../models/README.md#compatibility-matrix).
 
@@ -65,53 +66,50 @@ Three paths in `load_distributed_model` (`halo/model_loading/parallel/loader.py`
 | `load_tp_moe_model` | Pure TP, MoE, `ep_size=1` | `apply_tp_to_attention_only()`; experts replicated |
 | `load_ep_tp_model` | EP+TP | the EP loader slices each rank's experts, lazy or eager, then `apply_tp_to_attention_only()` |
 
-The HF-native path validates the load's materialization, not just its plan (`finish_hf_tp_load`): a plan
-that shards zero parameters raises (the run would be `tp_size` replicas), and a plan-sharded param that materialized
-as a **plain** tensor raises too (`reject_plan_sharded_plain_params`,
-`halo/distributed/tensor_parallel/hf_plan.py`) — such a bare slice is indistinguishable from a
-replica downstream, and the replicated-grad AVG would mix disjoint slices across the TP group.
-Hand-sliced params (`register_hand_sliced`, `halo/distributed/tensor_parallel/plain_params.py`) are exempt.
+The HF-native path checks what the load materialized against its plan (`finish_hf_tp_load`). A plan
+that shards no decoder parameter raises, since the run would be `tp_size` replicas. A plan-sharded
+parameter that materialized as a plain tensor raises too (`reject_plan_sharded_plain_params`,
+`halo/distributed/tensor_parallel/hf_plan.py`): downstream such a slice looks like a replica, and the
+replicated-gradient average would mix disjoint slices across the TP group. Hand-sliced parameters
+(`register_hand_sliced`, `halo/distributed/tensor_parallel/plain_params.py`) are exempt.
 
 ### Tied embeddings under HF-native TP
 
-`load_tp_model` shards a tied embedding/head pair as **one vocab-parallel weight**. transformers
+`load_tp_model` shards a tied embedding/head pair as one vocabulary-parallel weight. transformers
 plans a backbone's `embed_tokens` as `embedding_rowwise` whenever the backbone carries a TP plan that does
-not name it, the ForCausalLM's
-`lm_head: colwise_gather_output` agrees with it on `Shard(0)` of the vocab dim, and transformers
-shards module by module and ties *afterwards* — so both ends land on the same DTensor: one weight,
-one gradient, one exported key, and half the embedding + head memory per rank at `tp_size=2`.
+not name it, and the ForCausalLM's `lm_head: colwise_gather_output` agrees with it on `Shard(0)` of the
+vocabulary dimension. transformers shards module by module and ties afterwards, so both ends land on the
+same DTensor: one weight, one gradient, one exported key, and half the embedding and head memory per rank
+at `tp_size=2`.
 
 Sharding the pair makes the vocabulary a TP dimension: `colwise_gather_output` refuses a
 `vocab_size` that `tp_size` does not divide (transformers' `ColwiseParallel.validate_param`, loud at
-load, naming the layer), where a replicated pair did not care. Every tied dense model in the roster divides
-evenly (Qwen3 151936, Qwen3.5 248320); a vocab-patched checkpoint that does not must drop `tp_size`
-to a divisor.
+load, naming the layer). Every tied dense model in the roster divides evenly (Qwen3 151936, Qwen3.5
+248320); a vocabulary-patched checkpoint that does not must drop `tp_size` to a divisor.
 
 An architecture planning only **one** end of the pair (a multimodal wrapper class declaring no
 `lm_head` entry; a backbone shipping no `base_model_tp_plan`) cannot do that: the tie would hand the
 unplanned end a weight of the other kind and the first forward dies on mixed plain/DTensor operands.
 
 `toolkit_tp_plan` (`halo/distributed/tensor_parallel/hf_plan.py`) drops that lone entry for
-the load so the pair stays replicated, warning that those weights cost a full copy per rank. It also
-names an untied `embed_tokens` under the no-op `replicate` style whenever the backbone plan leaves it
-out: transformers would otherwise vocab-shard it, and DTensor's embedding backward returns a replicated
-gradient beside the shard, which AdamWBF16 refuses and the norm clip counts `tp_size` times. A tied
-pair keeps both ends sharded, since its head use returns the gradient sharded. An untied `embed_tokens`
-is whole on every TP rank at any `tp_size`: `vocab_size × hidden_size × 2` bytes in bf16 (1.16 GiB for a
-151,936 × 4,096 table), plus a gradient and each of AdamWBF16's two moments at the same size.
-`validate_tied_pair_consistent` then fails the
-load loud if the loaded pair is untied, or if its sharding disagrees with the applied plan.
+the load so the pair stays replicated, and the load warns that those weights cost a full copy per rank.
+It also names an untied `embed_tokens` under the no-op `replicate` style whenever the backbone plan
+leaves it out. transformers would otherwise vocabulary-shard it, and DTensor's embedding backward
+returns a replicated gradient beside the shard, which AdamWBF16 refuses and the norm clip counts
+`tp_size` times. A tied pair keeps both ends sharded, since its head use returns the gradient sharded.
+An untied `embed_tokens` is whole on every TP rank at any `tp_size`: `vocab_size × hidden_size × 2`
+bytes in bf16 (1.16 GiB for a 151,936 × 4,096 table), plus a gradient and each of AdamWBF16's two
+moments at the same size. `validate_tied_pair_consistent` then fails the load if the loaded pair is
+untied, or if its sharding disagrees with the applied plan.
 
-For a checkpoint carrying **both** tied keys on disk (the Qwen3-0.6B/1.7B export shape) transformers
-compares them before tying, which on two DTensors is an **all-reduce on the default process group**:
-every rank must reach it.
-
-`load_tp_model` therefore does not throttle the load with `max_concurrent_loading`. A
+For a checkpoint carrying both tied keys on disk (the Qwen3-0.6B/1.7B export shape) transformers
+compares them before tying, which on two DTensors is an all-reduce on the default process group that
+every rank must reach. So `load_tp_model` does not throttle the load with `max_concurrent_loading`: a
 rank-serialized load blocks the loading rank inside that collective while its peers wait their turn,
 and the job hangs until the NCCL watchdog fires.
 
-Nothing is lost: transformers streams the checkpoint key by key and places each rank's shard
-straight on its GPU, so host RAM never holds the model. The FP32-master restore that follows
+The unthrottled checkpoint load never holds the model in host RAM, because transformers streams the
+checkpoint key by key and places each rank's shard straight on its GPU. The FP32-master restore that follows
 (`fp32_non_ep_params`) stages each full FP32 tensor in host memory, so it does take the throttle
 ([Multi-Node → Model loading](multi-node.md#model-loading)).
 
@@ -132,12 +130,12 @@ distributed into DTensor placements):
 
 Head divisibility is validated before sharding: `num_attention_heads % tp_size == 0` always, and
 `num_key_value_heads % tp_size == 0` for standard GQA. The colwise split of Q/K/V knows nothing of
-heads, so an indivisible count would split *within* a head; the guard raises instead.
-MLA models skip the KV-head check — they shard by query head and keep the KV compression replicated.
+heads, so an indivisible count would split within a head; the guard raises instead.
+MLA models skip the KV-head check, since they shard by query head and keep the KV compression replicated.
 
-**Per-head norm gradients.** A norm applied *after* a colwise projection is a replicated
+**Per-head norm gradients.** A norm applied after a colwise projection is a replicated
 `(head_dim,)` parameter shared across heads. A colwise projection returns this rank's heads only, so
-each rank's gradient covers only its own heads: the true gradient is the **SUM** over the TP group,
+each rank's gradient covers only its own heads: the true gradient is the SUM over the TP group,
 not the average a replica gets.
 
 `apply_tp_to_attention_only` finds those norms structurally (any unplanned attention child with
@@ -145,15 +143,15 @@ trainable parameters, never a name list), records their names through `register_
 and `_sync_tp_replicated_grads` sums them once per optimizer step. A name missing from that set is
 AVG-reduced as a plain replica, i.e. `1/tp_size` of its true gradient.
 
-MLA families are exempt: their `q_a`/`kv_a` norms sit *before* the colwise expansion, whose input
+MLA families are exempt: their `q_a`/`kv_a` norms sit before the colwise expansion, whose input
 gradient is already summed over the TP group. The rope half of their `kv_a_proj_with_mqa`
 output bypasses `kv_b_proj`, so a forward hook (`register_mla_rope_grad_reduction`) sums its
 gradient over the TP group.
 
-Transformers' own `ReplicatedWithGradAllReduce` is deliberately **not** used: its forward wrapper
-registers a post-accumulate-grad hook that re-reduces whatever sits in `.grad` on every backward, so
-under gradient accumulation each earlier micro-batch's contribution is multiplied by `tp_size` again
-per micro-step. On the HF-native `tp_plan="auto"` path `retarget_hf_replicated_grad_hooks` removes
+Halo does not use transformers' own `ReplicatedWithGradAllReduce`. Its forward wrapper registers a
+post-accumulate-grad hook that re-reduces whatever sits in `.grad` on every backward, so under gradient
+accumulation each earlier micro-batch's contribution is multiplied by `tp_size` again per micro-step.
+On the HF-native `tp_plan="auto"` path `retarget_hf_replicated_grad_hooks` removes
 that wrapper before the first forward and registers the norms for the same step-time SUM; it raises if
 the plan asks for that reduction and no wrapper is found. Guarded by `tests/gpu/parallelism/tp/test_tp_attention_norm_grad.py`.
 
@@ -162,18 +160,18 @@ replicated.
 
 ### Identical-input requirement
 
-Every TP rank must call `model.forward` with **identical** `input_ids` / `attention_mask` shapes
-*and* values — column/row-parallel collectives assume each rank computes a partial result for the
-same hidden states. Mismatched inputs do not error. Inputs of different shapes stop the job at the
+Every TP rank must call `model.forward` with identical `input_ids` / `attention_mask` shapes and
+values, because the column- and row-parallel collectives assume each rank computes a partial result for
+the same hidden states. Mismatched inputs do not error. Inputs of different shapes stop the job at the
 first all-reduce of the forward until the NCCL watchdog ends it (visible in py-spy as ranks stuck at
-different sub-modules of one forward); inputs of the same shape complete every all-reduce and sum partial
-results of different inputs, so the run is wrong with no error.
+different sub-modules of one forward). Inputs of the same shape complete every all-reduce and sum
+partial results of different inputs, so the run is wrong with no error.
 
 This affects trainers pulling per-rank data from an external service. `DistributedOnlineGRPOTrainer`
 overrides `_generate_single_turn` to broadcast the vLLM rollout tuple from the TP-group leader. For
-custom trainers, add an `assert_rank_uniform` call (`halo.runtime.consensus`; pass
-`tuple(t.shape)` to compare a shape, `strict=True` to raise instead of warn) at the suspect tensor —
-the toolkit ships no call sites.
+custom trainers, add an `assert_rank_uniform` call (`halo.runtime.consensus`) at the suspect tensor:
+pass `tuple(t.shape)` to compare a shape, and `strict=True` to raise instead of warn. Halo itself
+calls it nowhere.
 
 ## Local-shard linears
 
@@ -194,10 +192,10 @@ layout. Each style runs the collectives its DTensor redistributes ran, on the sa
 The HF-native load installs this forward on every planned `nn.Linear` at the load finish
 (`install_planned_local_forwards`, called from `finish_hf_tp_load`); the selective plan shards and installs
 it in one step, and `apply_lowp_compute` re-installs it around the dense MLP projections `lowp_precision`
-retypes, computing their fake-quant matmul on the local shards. Embeddings (`embedding_rowwise`), the MoE
+retypes, so their fake-quant matmul runs on the local shards. Embeddings (`embedding_rowwise`), the MoE
 and activation styles, and a Linear subclass with a forward of its own keep transformers' forward. A
 projection called outside its FSDP unit's forward, with FSDP2's `(dp, tp)` shard still registered, raises
-rather than computing part of its output.
+instead of computing part of its output.
 
 The results are bit-identical to DTensor dispatch with one exception: a rowwise bias is added once after
 the SUM, in the matmul's dtype, where DTensor added `bias / tp_size` to each rank's partial, so GPT-OSS's
@@ -216,14 +214,14 @@ torchrun --nproc_per_node=4 scripts/training/sft.py \
     --tensor_parallel_size=4
 ```
 
-`--tensor_parallel_size` defaults to 1 (TP off) and is the only TP flag — there is no
-`--tensor_parallel_plan`. Dense TP always passes `distributed_config=DistributedConfig(tp_plan="auto")`;
+`--tensor_parallel_size` is the only TP flag; there is no `--tensor_parallel_plan`. Dense TP always
+passes `distributed_config=DistributedConfig(tp_plan="auto")`;
 `tp_plan` and `device_map` are mutually exclusive, so do not set `device_map`.
 
 ## TP + data parallelism
 
 2D `(dp, tp)` mesh: TP within a node, FSDP2 across replicas. DTensor gradients cannot be reduced
-with plain `dist.all_reduce` or DDP — FSDP2's `fully_shard` understands DTensor semantics. The
+with plain `dist.all_reduce` or DDP, while FSDP2's `fully_shard` understands DTensor semantics. The
 loader builds the mesh and attaches it to the model; the trainer wraps over the DP dimension via
 `apply_fsdp2_for_tp` (`halo/distributed/fsdp.py`), reusing that mesh. EP+TP takes the same entry
 point with its EP modules as `ignored_params`. Pure TP (DP=1)
@@ -233,7 +231,7 @@ number of replicas ([GPU Training Theory → Tensor parallelism](../reference/gp
 ## Gradient sync and the grad norm
 
 A TP run holds four kinds of parameter, and each needs a different reduction. Getting the kind
-wrong is silent — the loss stays finite and the objective is just different:
+wrong raises nothing: the loss stays finite and the objective changes.
 
 | Kind | Produced by | Grad sync | Grad-norm bucket |
 |---|---|---|---|
@@ -273,7 +271,7 @@ the attention reductions feeding the router, which flips a handful of near-tied 
 and moves whole-expert mass. Gradient scale and direction still match; this is bf16 reduction
 order, not a sync bug.
 
-Measured **0.060** loss offset on gpt-oss-20b (top-4-of-32, before 1.2.0), so the correctness gate uses
+Measured 0.060 loss offset on gpt-oss-20b (top-4-of-32, before 1.2.0), so the correctness gate uses
 `TOL.router_pick_flip_loss_abs` (0.1, shared with the EP+ETP gate) instead of the generic
 parallel-vs-baseline bound.
 
@@ -285,21 +283,19 @@ parallel-vs-baseline bound.
 
 **Models.** There is no per-family "supports TP" flag. Selective TP shards exactly the attention
 classes in `TP_SHARDABLE_ATTENTION_CLASSES` (`halo/distributed/tensor_parallel/parallelize_attention.py`), and
-a `tp_size > 1` run that shards **zero** layers raises, naming the model's attention classes; that
+a `tp_size > 1` run that shards zero layers raises, naming the model's attention classes; that
 is how the [unsupported families](#supported-models) are rejected. The check runs on a meta-device shell
 before any weight is read (`reject_unsupported_structure`), and again when the plan is applied.
 
-A run that shards *some* layers (hybrid stacks — Qwen3.5/3.6 `GatedDeltaNet`, LFM-2 short-conv)
-only **warns**: numerics stay correct, but the unsharded layers keep a full replica per rank, so
-per-rank memory falls by far less than `1/tp_size`.
+A run that shards some layers but not all (hybrid stacks such as Qwen3.5/3.6 `GatedDeltaNet` and
+LFM-2 short-conv) only warns: numerics stay correct, but the unsharded layers keep a full replica per
+rank, so per-rank memory falls by far less than `1/tp_size`.
 
-Head divisibility is checked first: `num_attention_heads % tp_size == 0` always,
-`num_key_value_heads % tp_size == 0` for non-MLA GQA. The dense HF-native `tp_plan="auto"` path gets
-the same gate: `reject_unsupported_model` runs `validate_tp_head_divisibility`
-on every load path, off `config.json` before any weight is read.
-
-Transformers validates no head count of its own, so without it the run dies on the first forward's
-reshape, after the whole checkpoint has been pulled and placed on every rank.
+The head-divisibility check of [the selective plan](#the-selective-tp-plan) covers the dense HF-native
+`tp_plan="auto"` path too: `reject_unsupported_model` runs `validate_tp_head_divisibility` on every load
+path, off `config.json` before any weight is read. transformers validates no head count of its own, so
+without it the run dies on the first forward's reshape, after the whole checkpoint is placed on every
+rank.
 
 **Axis combinations.** TP composes with EP only; the allowlist and the EP+TP topology rules:
 [Supported combinations](README.md#supported-combinations).
@@ -308,7 +304,7 @@ reshape, after the whole checkpoint has been pulled and placed on every rank.
 
 | Knob | Under TP | Gate |
 |---|---|---|
-| `use_peft` / LoRA (incl. EP+TP) | rejected — PEFT adapters are plain tensors outside the TP graph, so the replicated half diverges and the sharded half is corrupted by the replicated-grad sync. Use LoRA with FSDP/DP, CP, or pure ETP | `reject_lora_under_tp` |
+| `use_peft` / LoRA, EP+TP included | rejected — PEFT adapters are plain tensors outside the TP graph, so the replicated half diverges and the sharded half is corrupted by the replicated-grad sync. Use LoRA with FSDP/DP, CP, or pure ETP | `reject_lora_under_tp` |
 | native EP expert LoRA | rejected — the grouped expert adapters ride the EP-distributed expert weights, which both TP gates skip by param identity, so no adapter shape under EP+TP is gradient- or save/merge-covered. Train expert LoRA under EP without TP | same |
 | QLoRA / `load_in_4bit` | rejected — the TP loaders materialize plain de-quantized weights | `model_loading/parallel/load_rules.py` |
 | `fsdp_reshard_after_forward` | rejected at `data_parallel_size > 1` — a plain all-gather on TP-sharded DTensor params has no registered sharding strategy | `_reject_fsdp_settings` |
@@ -348,30 +344,22 @@ gathers: all TP ranks reconstruct full tensors and one save rank writes a standa
 through `normalize_gathered_state_dict` (hub expert layout, save dtype) like the FSDP2 and CP
 writers. There is no per-rank TP save. The write streams through `stream_gathered_checkpoint`, so
 the save rank's host RAM is bounded by one chunk plus the shards it is filling and writing
-([Checkpoints](../reference/checkpoints.md)) rather than the whole model.
+([Checkpoints](../reference/checkpoints.md)).
 
-`chunked_saveable_tensors` reconstructs every sharded param with `DTensor.full_tensor()` — one walk
-covers both mechanisms — and `gather_hand_sliced_params` (`halo/checkpoint/parallel/writing.py`)
-all-gathers the hand-sliced GptOss `sinks` after it. Both are **collective**: every TP-mesh rank
-must drive them or the gather hangs.
+`chunked_saveable_tensors` reconstructs every sharded parameter of either mechanism with
+`DTensor.full_tensor()`, and `gather_hand_sliced_params` (`halo/checkpoint/parallel/writing.py`)
+all-gathers the hand-sliced GptOss `sinks` after it. Both are collective: every TP-mesh rank must
+drive them or the gather hangs.
 
-On resume every TP shape is Path B: the training scripts repoint `model_name_or_path` at the
-checkpoint, so the weights load at construction and `load_resume_weights` skips the re-read.
-Where it does read (a best-model reload, or a model built from elsewhere), each rank streams the
-checkpoint's full tensors and `distribute_tensor`s them into the live DTensor placements.
-
-Configured FP32 masters are restored at construction, before the DP wrap
-([Load precision](../models/README.md#load-precision)), so the constructed-from-checkpoint skip keeps
-their precision without a reload into a 2-D packed FSDP2 layout.
-
-TP+DP is the exception: FSDP2 over TP stacks a strided `dp` shard on the `tp` shard, a 2-D placement
-`distribute_tensor` does not invert for packed projections, so it refuses every reload but the
-constructed-from-checkpoint skip. See
-[Checkpoints](../reference/checkpoints.md#resume-by-parallelism-mode).
+On resume every TP shape loads the trained weights at construction (Path B), configured FP32 masters
+included ([Load precision](../models/README.md#load-precision)). TP+DP refuses any other reload, since
+FSDP2 over TP stacks a strided `dp` shard on the `tp` shard, a 2-D placement `distribute_tensor` does
+not invert for packed projections ([Checkpoints](../reference/checkpoints.md#resume-by-parallelism-mode)).
 
 ## Troubleshooting
 
-- **"tp_plan and device_map are mutually exclusive"** — drop `device_map`.
-- **Quiet non-main ranks** — expected: transformers drops to ERROR off the main rank, and the script logger follows `log_level_replica` (HF default `warning`).
-- **DTensor all_reduce error with DDP** — DTensors cannot be used with DDP; use FSDP2.
-- **OOM with TP + FSDP** — enable gradient checkpointing.
+- "tp_plan and device_map are mutually exclusive" means `device_map` is set; drop it.
+- Quiet non-main ranks are expected: transformers drops to ERROR off the main rank, and the script
+  logger follows `log_level_replica`.
+- A DTensor `all_reduce` error under DDP means DDP met TP's DTensors, which it cannot reduce; use FSDP2.
+- An OOM under TP with FSDP2 calls for gradient checkpointing.

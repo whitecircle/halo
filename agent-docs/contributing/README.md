@@ -1,22 +1,23 @@
 # Contributing
 
-Every command goes through `make`: contributors, CI and the agent skills call the same targets, and
-the Docker invocation lives once in the `Makefile` (`make help` lists them).
+Every command has a `make` target, and the Docker invocation lives once in the `Makefile` (`make help`
+lists the targets). The CI test tiers call the same targets.
 
 ## Ground rules
 
 - **The host has no usable Python.** PyTorch, DeepEP and Flash Attention live only in the images, so
   anything that runs, runs inside one, where `python`, `torchrun`, `pytest` and `ruff` are on `PATH`
   (uv installs into the system interpreter; no venv).
-- **`make lint`, `make format`, `make precommit` and `make docs` are the host-runnable gates.** ruff runs
+- `make lint`, `make format`, `make precommit` and `make docs` are the host-runnable gates. ruff runs
   through `uvx ruff@$(RUFF_VERSION)` at `uv.lock`'s pin (else the `ruff` on `PATH`); the docs target
   needs stdlib Python 3.12. Tests and benchmarks run in the image.
-- **Credentials live in the repo-root `.env`** (`cp .env.example .env`): the GPU `make` targets pass it
-  with `--env-file` and fail without the file.
-- **Markdown lives in `agent-docs/`, `human-docs/` and `skills/`**, plain GitHub markdown; the root files
+- Credentials live in the repo-root `.env` (`cp .env.example .env`): the GPU `make` targets pass it
+  with `--env-file` and fail without the file
+  ([Development Environment → Environment variables](development-environment.md#environment-variables)).
+- Markdown lives in `agent-docs/`, `human-docs/` and `skills/`, plain GitHub markdown; the root files
   (`README`, `CONTRIBUTING`, `SECURITY`, `CODE_OF_CONDUCT`, `AGENTS.md`, `CLAUDE.md`, `.github/*`) are
   the exception, and scratch markdown goes to `/tmp`.
-- **Large outputs go to a verified large volume.** The `make` targets put the caches and `TMPDIR` under
+- Large outputs go to a verified large volume. The `make` targets put the caches and `TMPDIR` under
   `HALO_SCRATCH`, which resolves to the local mount other than `/` with the most free space when unset;
   confirm it with `findmnt` / `df -h` or export it
   ([Docker → Standard training launch](../infrastructure/docker.md#standard-training-launch)).
@@ -34,7 +35,7 @@ the workflow mechanics in [Continuous Integration](../infrastructure/ci.md#contr
 git clone https://github.com/<your-handle>/halo.git   # maintainers: whitecircle/halo
 cd halo
 
-cp .env.example .env          # the GPU make targets pass it with --env-file and fail without it
+cp .env.example .env
 # Build the image under the name the make targets use: B200 (SM100) / B300 (SM103); build-hopper for H100/H200 (SM90).
 # A checkout of main needs an image built from it. A published image runs the checkout of its own release tag, so
 # after git checkout v<version> you can pull it instead:
@@ -46,9 +47,9 @@ make seed-hf-cache            # configs + tokenizers the CPU tests read into HF_
 make test-cpu                 # sanity check; needs Docker, not a GPU
 ```
 
-The CPU tier needs the image's Triton build: on the PyPI `triton==3.6.0` a bare `uv.lock` install gets, the
-interpreted tests of kernels with a runtime loop bound fail, and `tests/cpu/kernels/test_triton_interpreter.py`
-names the cause in one failure.
+The CPU tier needs the image's Triton build. On the PyPI `triton==3.6.0` a bare `uv.lock` install gets,
+the interpreted tests of kernels with a runtime loop bound fail;
+`tests/cpu/kernels/test_triton_interpreter.py` names the cause in one failure.
 
 Point any run target at another image with `IMAGE=` (`make test-cpu IMAGE=halo:hopper`); the `build-*`
 and `push-*` targets name their own tags. What each image carries and how it builds:
@@ -76,26 +77,31 @@ and `push-*` targets name their own tags. What each image carries and how it bui
 | Docs links, anchors and code references | `make docs` | host (`scripts/docs/check_links.sh`) |
 
 The server tiers need their compose server already serving on a GPU outside `TRAINER_CUDA_DEVICES`
-(default `0,1,2,3,4,5,6`, which the target pins as the trainer's `CUDA_VISIBLE_DEVICES`): weight sync is
-an NCCL broadcast, and a rank cannot broadcast to itself. Without `EFA=1` the targets force the
-no-fabric recipe both compose bases default to; `EFA=1` passes `/dev/infiniband` and the fabric
+(default `0,1,2,3,4,5,6`), which the target pins as the trainer's `CUDA_VISIBLE_DEVICES`. Weight sync is
+an NCCL broadcast, and a rank cannot broadcast to itself.
+
+Without `EFA=1` the targets force the no-fabric recipe both compose bases default to; `EFA=1` passes `/dev/infiniband` and the fabric
 variables instead, matching a server started with its EFA overlay
 ([Rollout Servers → Servers on other nodes](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)).
 The SGLang server needs only cuMem parity on top, the compose default
 ([NCCL transport](../infrastructure/rollout-servers.md#nccl-transport-sglang)).
 
-Each server tier runs **one pass per served model**: the tests broadcast the trainer's own weights into
+Each server tier runs one pass per served model: the tests broadcast the trainer's own weights into
 the served model and assert the served policy moved, so server and trainer hold the same checkpoint.
-`SERVER_TIER` defaults to `not moe and not untied_dense` (serve `Qwen/Qwen3-0.6B`); the MoE passes restart the vLLM server on
-`Qwen/Qwen3-30B-A3B-Instruct-2507` for `SERVER_TIER='moe and not gptoss'` and on
-`unsloth/gpt-oss-20b-BF16` for `SERVER_TIER='moe and gptoss'`, while SGLang's MoE pass serves gpt-oss alone
-(`SERVER_TIER=moe`). The vLLM `SERVER_TIER=untied_dense` pass serves `Qwen/Qwen3-8B` for the two dense `lora_head_fsdp_zero3` rows, whose LoRA adapter on `lm_head` needs a head not tied to the input embedding. On either engine the `moe` marker also selects the per-family rows of
+`SERVER_TIER` defaults to `not moe and not untied_dense` (serve `Qwen/Qwen3-0.6B`). The MoE passes
+restart the vLLM server on `Qwen/Qwen3-30B-A3B-Instruct-2507` for `SERVER_TIER='moe and not gptoss'` and
+on `unsloth/gpt-oss-20b-BF16` for `SERVER_TIER='moe and gptoss'`; SGLang's MoE pass serves gpt-oss alone
+(`SERVER_TIER=moe`). The vLLM `SERVER_TIER=untied_dense` pass serves `Qwen/Qwen3-8B` for the two dense
+`lora_head_fsdp_zero3` rows, whose LoRA adapter on `lm_head` needs a head not tied to the input
+embedding. On either engine the `moe` marker also selects the per-family rows of
 `trainers/grpo/test_weight_push_exact.py`, which skip unless `HALO_TEST_PUSH_EXACT_FRESH` is set and the
-server serves the row's checkpoint. The vLLM server needs `VLLM_REASONING_PARSER=qwen3`: the benchmarks send a
-per-effort CoT budget, which draws a 400 without a reasoning parser (the target's health guard prints
-the compose line). The env-GRPO rows on `Qwen/Qwen3-30B-A3B-Instruct-2507` need a server launched without
-it: that checkpoint does not think, and on vLLM 0.32.0 the `qwen3` parser returns its plain answer after a
-tool result as reasoning, so the turn comes back empty and `test_env_grpo_e2e.py` fails on tied rewards.
+server serves the row's checkpoint.
+
+The vLLM server needs `VLLM_REASONING_PARSER=qwen3`: the benchmarks send a per-effort CoT budget, which
+draws a 400 without a reasoning parser (the target's health guard prints the compose line). The env-GRPO
+rows on `Qwen/Qwen3-30B-A3B-Instruct-2507` need a server launched without it. That checkpoint does not
+think, and on vLLM 0.32.0 the `qwen3` parser returns its plain answer after a tool result as reasoning,
+so the turn comes back empty and `test_env_grpo_e2e.py` fails on tied rewards.
 
 The env-GRPO rows train on a native tool call, so the vLLM server also needs the served family's tool
 parser ([Tool parsers are per family](../infrastructure/rollout-servers.md#running-it)). The compose
@@ -103,8 +109,9 @@ default, `hermes`, reads JSON `<tool_call>` calls only. The gpt-oss pass serves 
 plugins instead (the Makefile's `VLLM_GPTOSS_PARSERS`, which the health guard prints into its gpt-oss
 compose line), and they replace the `qwen3` reasoning parser. A per-family pass
 (`HALO_TEST_ENV_GRPO_MODEL`) takes its family's row of that table. Under a wrong parser every call stays
-text, so each env-GRPO row on the draw task (all but the one-process `react_math` rows, which send no tool schema)
-raises by its second round.
+text, so each env-GRPO row on the draw task (all but the one-process `react_math` rows, which send no
+tool schema) raises by its second round.
+
 SGLang's default parser (`auto`) reads it off the chat template where it can and disables it elsewhere: a per-family
 Qwen3-30B pass (`HALO_TEST_ENV_GRPO_SGLANG_MODEL`) needs `SGLANG_TOOL_PARSER=qwen25`
 ([Tool parsers on SGLang](../infrastructure/rollout-servers.md#tool-parsers-on-sglang)).
@@ -131,7 +138,7 @@ leaves `checkpoints/`, where every example writes its run.
   docstring on one line, no padding inside the quotes, no blank line after a function's docstring, never
   empty.
 - **No commented-out code** (`ERA001`); a note that merely parses as Python (`# Default: n * 4`) is
-  reworded as prose. **No stray `print()` in `halo/`** (`T20`); `tests/**` relaxes `E402`, `T20`,
+  reworded as prose. No stray `print()` in `halo/` (`T20`); `tests/**` relaxes `E402`, `T20`,
   `E741`, `B007`, `B023` and `SIM117`, `scripts/**` relaxes `T20`.
 - **Reuse over re-implementation.** New trainers extend `DistributedTrainerMixin`; new parallelism layers
   reuse the EP-layer base hooks ([Trainer Architecture](../reference/trainer-architecture.md)).
@@ -155,20 +162,20 @@ each row under `torchrun`, or as one process that starts its own ranks for a `la
 (a `halo launch` driver, such as `trainers/other/test_entry_scripts.py`). Most of the conventions below
 are enforced by `tests/cpu/conventions/`.
 
-- **Test behavior, not implementation.** Assert loss finiteness, loss decrease, output shapes and the
+- Test behavior, not implementation. Assert loss finiteness, loss decrease, output shapes and the
   rejection of unsupported configs, never private internals.
-- **A CPU test file is a plain pytest module** ending in
+- A CPU test file is a plain pytest module ending in
   `if __name__ == "__main__": raise SystemExit(pytest.main([__file__, "-v"]))`, so a standalone run
   executes exactly what `pytest` collects; `tests/cpu/conventions/test_test_conventions.py` refuses any
   other entry, a hand-listed runner or a printed pass/fail summary.
-- **The `cpu` marker is applied by path.** `tests/conftest.py` marks every item under `tests/cpu/`, so no
+- The `cpu` marker is applied by path. `tests/conftest.py` marks every item under `tests/cpu/`, so no
   file re-declares it in `pytestmark`.
-- **A sweep over files, recipes or registry rows is one test.** It loops over the rows and wraps each one in
+- A sweep over files, recipes or registry rows is one test. It loops over the rows and wraps each one in
   `subtests.test(<row id>)`, pytest's built-in fixture, so a failing row is reported by its id with its
   assertion and the other rows still run. Assert that the row list is not empty, in the sweep or in one guard
   test of the module that reads the same row source: an empty loop passes. One parametrized case per row is
   for rows that build a model, run a step or start a process.
-- **Imports resolve from the image, not from `sys.path` surgery.** `PYTHONPATH=/workspace` is baked in
+- Imports resolve from the image, not from `sys.path` surgery. `PYTHONPATH=/workspace` is baked in
   and `tests/conftest.py` puts the repo root on the path, so `from halo...` / `from tests.common...` work
   under `pytest` and a standalone `torchrun`. A tool's driver lives in `halo/` and a test imports it from
   there (`from halo.checkpoint.tools.model_merge import merge_models`); `scripts/` is a namespace package, so a
@@ -176,7 +183,7 @@ are enforced by `tests/cpu/conventions/`.
   (`from scripts.environments.inference.eval_code_contests import parse_args`), and
   `tests.common.repo.load_script_module` loads a file by path where a test needs its own module object or
   the file sits outside the packages (`docker/`).
-- **Every first-party reference resolves without running.**
+- Every first-party reference resolves without running.
   `tests/cpu/conventions/test_references_resolve.py` statically resolves each first-party import,
   `patch` / `monkeypatch` target, attribute chain on an imported module or class, dotted name and
   repo-root path in the Python and text files under `halo/`, `scripts/`, `tests/`, `docker/` and
@@ -184,84 +191,87 @@ are enforced by `tests/cpu/conventions/`.
   and the recipes, so a moved module or a dead patch target fails the CPU tier even where only a GPU
   script names it. An attribute a third-party base supplies (`Function.apply`) is listed per base in
   `_EXTERNAL_BASE_ATTRIBUTES` (`scripts/docs/references.py`); text that only reads as a reference is
-  exempted per file in the test's `_NOT_REFERENCES`. The sweep also holds each reference to the binding
-  it means: an import names the module that defines what it takes (a re-binding module is a second path
+  exempted per file in the test's `_NOT_REFERENCES`.
+
+  The sweep also holds each reference to the binding it means: an import names the module that defines what it takes (a re-binding module is a second path
   that keeps a moved symbol reachable), and a patch of a module's own top-level name must target a name
   some function reads when it runs, or it intercepts nothing.
-- **A message names symbols, not source paths.** `tests/cpu/conventions/test_messages_name_symbols.py`
+- A message names symbols, not source paths. `tests/cpu/conventions/test_messages_name_symbols.py`
   fails a string in `halo/` or `scripts/` that names a package file by path: an error, warning or field
   help names the function, class or constant its reader acts on. Docstrings are exempt, and a `scripts/`
   tool a user runs keeps its path.
-- **A move rewrites every reference in the same change**: the imports (a `from` line split per
+- A move rewrites every reference in the same change: the imports (a `from` line split per
   destination), the `patch` / `monkeypatch` / `caplog` / `sys.modules` / `import_module` strings and the
   repo-root paths, leaving no re-export. Splice the source text at the AST nodes' offsets, or use libcst
   in a throwaway environment (`uv run --no-project --with libcst <script>`, which leaves `uv.lock` alone);
   never regenerate a file with `ast.unparse`, which drops its comments. `make verify-move BASE=<sha>`
   proves the move changed no code ([Move kit](#move-kit)).
-- **The import layering is read off the import graph.** `tests/cpu/conventions/test_import_layering.py`
+- The import layering is read off the import graph. `tests/cpu/conventions/test_import_layering.py`
   holds the layer table (`_LAYERS`: a unit imports only units of lower rows, `cli` imports nothing from
   the package, the tool-safe units reach no process group, parallelism or rollout sync, one lazy
   `deep_ep` importer, no module cycle), refuses a raw toolkit env read, and asserts `_LAYERS` equals the
   table [Architecture](../reference/architecture.md#layer-table) renders. `TYPE_CHECKING` imports are exempt.
-- **Convention tests also run on the hosted runner.** The `conventions` job in `.github/workflows/lint.yml`
+- Convention tests also run on the hosted runner. The `conventions` job in `.github/workflows/lint.yml`
   runs the files it lists on the standard library and pytest alone, so such a test reads the source with
   `ast` and takes repo helpers from `tests.common.repo`; a listed test that runs a probe script names the
   files the probe collects in `_PROBE_COLLECTS` (`tests/cpu/conventions/test_hosted_conventions_are_stdlib.py`).
-- **Remote code loads into the test process's own module cache.** `tests/cpu/conftest.py` points
+- Remote code loads into the test process's own module cache. `tests/cpu/conftest.py` points
   `HF_MODULES_CACHE` at a scratch dir per process before transformers is imported. Do not redirect the
   cache inside a test around a `trust_remote_code` load: transformers puts each cache it copies into on
   `sys.path` and never removes it, so the `transformers_modules` package can stay bound to the test's
   temp dir and break every later local remote-code load in that worker.
-- **A gloo group a test destroys is freed in the test's own process.** `tests/cpu/conftest.py` collects garbage
+- A gloo group a test destroys is freed in the test's own process. `tests/cpu/conftest.py` collects garbage
   after any test that leaves more gloo work-loop threads than it started with: a forked `datasets` map worker that
   freed such a group would hang in its destructor.
-- **An oracle a test loads itself is finalized as production loads are.** `finalize_loaded_model` runs once its
+- An oracle a test loads itself is finalized as production loads are. `finalize_loaded_model` runs once its
   weights sit on their device: transformers 5 leaves a remote-code family's rotary table as uninitialized memory,
   and a bare oracle reads that noise as the parallel run's error. `tests/cpu/model_loading/test_load_finalization.py`
   fails a load by a family's own `trust_remote_code` in a module that runs a forward without it.
-- **A bf16 MoE oracle compares only rows whose routing outlasts kernel noise.** Where a router's top-k
+- A bf16 MoE oracle compares only rows whose routing outlasts kernel noise. Where a router's top-k
   margin sits inside bf16 noise, the trainer and the oracle can pick different experts, and later layers
-  then move far past any tolerance. `routing_clear_rows` (`tests/common/offline_grpo.py`) clears a row
-  where a bf16 oracle holds fp32's choices and every router's fp32 margin beats twice the largest
-  bf16-vs-fp32 logit difference at each position a scored log-prob reads. That bar covers only the
-  oracle's own kernels, and the trainer's go unmeasured, so a comparison takes only rows whose margin is
-  also `ROUTING_HEADROOM` times that difference. The KL batch takes two of them: rows with twice that
-  headroom first, then the most completion tokens. Scan the policy the check compares: doubling a tied head moves the routers. The
+  then move far past any tolerance.
+
+  `routing_clear_rows` (`tests/common/offline_grpo.py`) clears a row where a bf16 oracle holds fp32's
+  choices and every router's fp32 margin beats twice the largest bf16-vs-fp32 logit difference at each
+  position a scored log-prob reads. That bar covers only the oracle's own kernels, and the trainer's go
+  unmeasured, so a comparison takes only rows whose margin is also `ROUTING_HEADROOM` times that
+  difference. The KL batch takes two of them: rows with twice that headroom first, then the most
+  completion tokens. Scan the policy the check compares: doubling a tied head moves the routers. The
   offline-GRPO KL suites train beside a random-word pool so enough rows qualify, and fail
   `kl_rows_clear_routing_noise` (the KL batch) or `reference_rows_clear_routing_noise` (the CP suite's
   unsharded reference rows) when too few do.
-- **Deterministic, seeded data.** GPU tests generate synthetic problems from a fixed seed; only rank 0
+- Deterministic, seeded data. GPU tests generate synthetic problems from a fixed seed; only rank 0
   prints. A seed alone does not fix a chat-templated batch, because `strftime_now` stamps the live date
   (gpt-oss's harmony system message), so build fixed batches through
   `tests.common.ep_reference.fixed_chat_batch`, which pins `CHAT_TEMPLATE_NOW`.
-- **GPU tests register in the manifest.** Drop the script under `tests/gpu/` and add one `TestSpec`
+- GPU tests register in the manifest. Drop the script under `tests/gpu/` and add one `TestSpec`
   ([fields](../../skills/write-tests/harness.md#register-in-the-manifest-testsgpumanifestpy)); a script
   missing from the manifest fails collection, as does a `bench*.py` in neither the manifest nor
   `_UNMANIFESTED_BENCHMARKS`.
-- **Run GPU tests through pytest**: `make test-gpu-core`, or a marker expression over the directory
+- Run GPU tests through pytest: `make test-gpu-core`, or a marker expression over the directory
   (`pytest -m "gpu and ep" tests/gpu`). Only the launcher entry points (`LAUNCHER_ENTRYPOINTS`) are
   collected under `tests/gpu/`, so no collection imports a GPU script, and no CPU test or `tests/common`
   helper reaches one (a fixture both tiers need lives in `tests/common/`). The launcher allocates a free
   `--master_port` per launch from `tests/common/ports.py` (a pool from 20000 to the kernel's ephemeral
   floor, one slice per xdist worker) and points `TMPDIR` at a per-run dir under pytest's basetemp; never
   hardcode either.
-- **Scratch goes through the launcher's `TMPDIR`**: `setup_cache_dirs` for per-rank dirs,
+- Scratch goes through the launcher's `TMPDIR`: `setup_cache_dirs` for per-rank dirs,
   `shared_scratch_dir` (`tests/common/distributed.py`) for a checkpoint rank 0 writes and the peers read.
   Tagged dirs (`SCRATCH_DIR_TAG`) older than 6 h are removed at session start; checkpoint locations
   belong in `tests/common/models.py`, never a literal `/mnt/...`.
-- **Use the `gpu_test_main` harness** (`tests/common/harness.py`) and build checks from the shared helpers;
+- Use the `gpu_test_main` harness (`tests/common/harness.py`) and build checks from the shared helpers;
   return `ctx.metrics(trainer)` so the result line carries tokens/s/GPU and peak memory
   ([`skills/write-tests/harness.md`](../../skills/write-tests/harness.md)). A script whose lifecycle the
   harness cannot express is listed in `_OWN_LIFECYCLE`
   (`tests/cpu/conventions/test_gpu_harness_conventions.py`) with its reason. Shared helpers in
   `tests/common/` keep one concern per module, with no grab-bag word in a module name
   (`tests/cpu/conventions/test_module_names.py`).
-- **Cover the matrix and the rejections.** Markers select the tier (`core` or `full`), the world size
+- Cover the matrix and the rejections. Markers select the tier (`core` or `full`), the world size
   (`1gpu 2gpu 4gpu 8gpu`, matching the row's `nproc`) and capabilities (`ep cp tp etp pp hsdp vlm lora
   moe` plus the model family); `vllm_server` / `sglang_server` need a live container and are always
   `full`, and a server row's markers pick its `SERVER_TIER` pass: neither `moe` nor `untied_dense` for the
   dense pass, `moe` for a MoE pass (with `gptoss` on a gpt-oss row), `untied_dense` for the untied-dense
-  one. A new parallelism mode needs a correctness test per supported combination *and* a test that the
+  one. A new parallelism mode needs a correctness test per supported combination and a test that the
   unsupported ones are rejected.
 
 ### Test knobs
@@ -272,7 +282,7 @@ The GPU launcher (`tests/gpu/conftest.py`) reads its knobs with raw `os.environ`
 | Var | Meaning |
 |---|---|
 | `VLLM_SERVER_URL` / `SGLANG_SERVER_URL` | The live server the `vllm_server` / `sglang_server` tiers drive (default `http://localhost:8000` / `:30000`); set by the shipped infrastructure (`Makefile`, `docker-compose.vllm.yml`), hence no `HALO_TEST_` prefix |
-| `HALO_TEST_LAUNCH_ID` | Set **by** the launcher on every launch so the orphan sweep finds surviving workers in `/proc`; do not export it |
+| `HALO_TEST_LAUNCH_ID` | Set by the launcher on every launch so the orphan sweep finds surviving workers in `/proc`; do not export it |
 | `HALO_TEST_NPROC` | Set by the launcher for a `launcher="python"` row: the rank count its script starts (`halo launch -n`) |
 | `HALO_TEST_REQUIRE_SERVER` | The engine name (`vllm` / `sglang`, set by the `make` server tiers) whose tests must not skip: an unreachable endpoint raises a `UsageError` instead |
 
@@ -283,7 +293,7 @@ cannot collide with them (the one exception is the server-side `VLLM_MODEL` belo
 |---|---|
 | `HALO_TEST_MODEL` | Checkpoint of the suites that sweep architectures: the expert-LoRA, router `modules_to_save`, mixed merged-save and expert-LoRA reference suites (default gpt-oss-20b) and the dense self-distillation text suite (default Qwen3-0.6B) |
 | `HALO_TEST_EP` / `HALO_TEST_CP` / `HALO_TEST_TP` / `HALO_TEST_ETP` | Parallel size a sweep-capable suite builds its `ParallelismConfig` with (unset: the suite's default); the suffix spells the axis as the config does (`ep_size` / `cp_size` / `tp_size` / `expert_tp_size`) |
-| `HALO_TEST_ATTN` / `HALO_TEST_GC` / `HALO_TEST_REVISION` | Attention implementation, gradient checkpointing (default **on**) and hub revision for the suites that sweep them |
+| `HALO_TEST_ATTN` / `HALO_TEST_GC` / `HALO_TEST_REVISION` | Attention implementation, gradient checkpointing (default on) and hub revision for the suites that sweep them |
 | `HALO_TEST_REQUIRE_HUB_CACHE` | A CPU test whose Hub repo is missing from the local cache fails instead of skipping ([Hub seed](../infrastructure/ci.md#hub-seed)); gated repos and local paths still skip. Load through the `tests/common/tokenizers.py` helpers and name the repo in `tests/common/models.py` |
 | `HALO_TEST_OFFGRPO_PARALLEL` | `tp` (default, dense Qwen3) or `ep` (gpt-oss MoE) leg of `trainers/grpo/test_offline_grpo_tp_resume.py` |
 | `HALO_TEST_MAX_STEPS`, `HALO_TEST_BATCH_SIZE`, `HALO_TEST_GRAD_ACCUM`, `HALO_TEST_NUM_GENERATIONS`, `HALO_TEST_NUM_WORKERS`, `HALO_TEST_MAX_CONCURRENT`, `HALO_TEST_ROLLOUT_MAX_TOKENS`, `HALO_TEST_MAX_COMPLETION` | Step count and rollout sizing of `trainers/grpo/test_environmental_grpo_benchmarks.py`, sized for one vLLM server |
@@ -291,7 +301,7 @@ cannot collide with them (the one exception is the server-side `VLLM_MODEL` belo
 | `HALO_TEST_VLLM_GROUP_PORT` / `HALO_TEST_SGLANG_GROUP_PORT` | Pin the trainer-side group port the rollout e2e suites bind; unset, each run draws one with `free_port()` below the ephemeral range. The online-GRPO rows offset a pinned port by the row's index, a resume row rebinds for phase 2, and the re-init suite every cycle |
 | `HALO_TEST_SGLANG_SERVER_URLS` / `HALO_TEST_SYNC_SERVER_CONTROL` | The SGLang servers of the `single_group` weight-sync rows (`trainers/grpo/test_single_group_sync.py`, `--backend sglang --servers N`; the vLLM rows read `HALO_TEST_VLLM_SERVER_URLS`), each serving Qwen3-0.6B; a row skips with fewer URLs than `--servers`. `trainers/grpo/test_single_group_failure.py` also needs an executable in `HALO_TEST_SYNC_SERVER_CONTROL`, called `<it> kill <index>`, `<it> restart <index>` or `<it> restart-all` and returning once the servers it touched serve again; it skips without one |
 | `HALO_TEST_VLLM_SERVER_URLS` | Comma-separated vLLM endpoints of the one-process (`*_world1`) rows of `trainers/grpo/test_online_grpo_vllm_e2e.py`, each serving the same checkpoint on its own GPU (default: `HALO_TEST_VLLM_DENSE_SERVER_URL`). An `--trainer environmental` row pushes through a `WeightSyncPool` over the first `--servers` of them and asserts the policy moved on every one; `--servers 2` skips with fewer URLs. The two-rank `--servers` row of `trainers/grpo/test_env_grpo_e2e.py` reads the same list (default: `VLLM_SERVER_URL`), each URL serving that row's checkpoint |
-| `VLLM_MODEL` | Checkpoint the running vLLM server serves, read by the rollout benchmark and **not** forwarded by the `make` tiers (put it in `.env` or `EXTRA_DOCKER_ENV`). It must be the model the test trains: unset, the benchmark falls back to Qwen3-0.6B |
+| `VLLM_MODEL` | Checkpoint the running vLLM server serves, read by the rollout benchmark and not forwarded by the `make` tiers (put it in `.env` or `EXTRA_DOCKER_ENV`). It must be the model the test trains: unset, the benchmark falls back to Qwen3-0.6B |
 
 Suites that pin one family or one phase add `HALO_TEST_<SUITE>_*` knobs, named by the manifest entry and
 the script:
@@ -332,11 +342,13 @@ python scripts/before_training/patch_vocab.py --model_id unsloth/gpt-oss-20b-BF1
 
 ### Manifest rows and tiers
 
-A spec launches its `args_matrix` entries under its `nproc`, `markers`, `timeout` and `flaky`; a `Row`
-entry sets its own launch values, so one script runs at several widths, tiers or engines, each row
-holding `gpu`, one tier and the `Ngpu` tag of its own `nproc`
-(`tests/cpu/conventions/test_gpu_harness_conventions.py`). A leg the script can name becomes a CLI flag
-with one row per leg, so each gets its own pytest node and verdict (`--trainer` / `--mode` on
+A spec launches its `args_matrix` entries under its `nproc`, `markers`, `timeout` and `flaky`. A `Row`
+entry sets its own launch values, so one script runs at several widths, tiers or engines. Each row
+holds `gpu`, one tier and the `Ngpu` tag of its own `nproc`
+(`tests/cpu/conventions/test_gpu_harness_conventions.py`).
+
+A leg the script can name becomes a CLI flag with one row per leg, so each gets its own pytest node and
+verdict (`--trainer` / `--mode` on
 `trainers/grpo/test_online_grpo_vllm_e2e.py`; `--backend vllm` / `sglang` on
 `trainers/grpo/test_env_grpo_e2e.py`; one `--mode` per parallel shape on `trainers/sft/test_sft_families.py`
 and `trainers/sft/test_sft_gptoss_modes.py`; `--ep-loading lazy` / `eager` on
@@ -347,13 +359,15 @@ checkpoint stays an env override (`HALO_TEST_<SUITE>_MODEL`): a per-family pass 
 the override set.
 
 `core` is the pre-merge gate, and small-and-fast (≤2 GPUs, tiny model) is its intent; size the host from
-the manifest, not from that intent. Most manifest entries carry a `core` row; within the tier some rows
-need 4 GPUs, many declare 1500–2400 s timeouts, and a large minority load a real multi-billion-parameter
+the manifest, not from that intent. Most manifest entries carry a `core` row. Within the tier some rows
+need 4 GPUs and many declare 1500–2400 s timeouts. A large minority load a real multi-billion-parameter
 checkpoint (gpt-oss-20b, ZAYA1-8B, Qwen3-30B-A3B, Qwen3.5-2B, Qwen3-VL-2B and three Ling/Ring
 checkpoints), so the summed worst-case timeouts pass 100 hours. The manifest is the only place
-exact counts live. A big-checkpoint entry stays `core` only as a *correctness gate*, a comparison
-against an independent reference (`parallelism/ep/test_ep_modes_vs_reference.py`: gpt-oss and Qwen3-MoE
-parallel modes vs the dense reference); smokes on the same checkpoint (`trainers/sft/test_sft_gptoss_modes.py`,
+exact counts live.
+
+A big-checkpoint entry stays `core` only as a correctness gate, a comparison against an independent
+reference (`parallelism/ep/test_ep_modes_vs_reference.py`: gpt-oss and Qwen3-MoE parallel modes vs the
+dense reference). Smokes on the same checkpoint (`trainers/sft/test_sft_gptoss_modes.py`,
 `trainers/lora/test_lora_mixed_merged_save.py`) are `full`.
 
 Run `make test-gpu-core` deliberately, not as a quick check, and mark a new heavy or many-GPU test
@@ -361,7 +375,7 @@ Run `make test-gpu-core` deliberately, not as a quick check, and mark a new heav
 
 ### A test must not be AI-slop
 
-A test earns its place only if it **fails when the behavior breaks**: mutate the function under test
+A test earns its place only if it fails when the behavior breaks: mutate the function under test
 (flip a sign, drop a clause, return the input) and a real test goes red. These stay green:
 
 | Anti-pattern | What to do instead |
@@ -417,8 +431,8 @@ measured with, and the metrics of at least five repeats. `make bench BAND=1` hol
   an A/B of that commit and HEAD on the machine that missed.
 
 `make bench RECORD=1` runs the rows five times on a clean tree and writes the baselines only when no
-repeat is outlying (a rate or duration outside the other repeats' band widened to four times their
-spread, a peak only above its upper edge), removing any baseline the run did not measure; commit the
+repeat is outlying: a rate or duration outside the other repeats' band widened to four times their
+spread, or a peak above its upper edge. It removes any baseline the run did not measure; commit the
 files it writes. The negative control,
 `make bench BAND=1 EXTRA_DOCKER_ENV="-e HALO_TEST_EP_FORWARD_DELAY_MS=2"`, must fail every EP row's
 `tokens_per_second` and pass the dense rows and the save. EP4 runs with ETP2 because pure `ep_size > 2`
@@ -449,7 +463,7 @@ python -m tests.common.goldens.<name> --regen  # rewrites it from today's code
 
 The grid (`tests/common/goldens/shape_grid.py`) is every shape `ParallelismConfig` accepts with a pipeline
 stage of at most 32 ranks, at every NVLink domain dividing the stage, plus the same sweep at 64, 72, 128,
-144 and 256 ranks on 8-GPU nodes and 72-GPU NVL72 racks; each grid golden (a `GridGolden`) holds a digest
+144 and 256 ranks on 8-GPU nodes and 72-GPU NVL72 racks. Each grid golden (a `GridGolden`) holds a digest
 per shape plus the full record of a readable subset, so a failure reads as a diff. Notes per golden:
 
 - **`ep_group_order`.** Recorded on a gloo default group, where every group is a `new_group` call (an NCCL group
@@ -517,8 +531,8 @@ as `RENAMES=`:
 ```
 
 `added` names the definitions a carve adds, `goldens` the golden files the change regenerates on purpose;
-a declaration the trees contradict fails. `MOVE_ARGS` passes further flags: `--require` names the checks a
-carve's proof rests on (one that extracts new functions fails `definitions` by design),
+a declaration the trees contradict fails. `MOVE_ARGS` passes further flags. `--require` names the checks a
+carve's proof rests on (one that extracts new functions fails `definitions` by design).
 `--min-similarity` lowers the bar for a rename that carries edits, and `--ignore-docstrings` compares a
 prose-only change:
 
@@ -532,15 +546,17 @@ the caller's. `tests/cpu/conventions/test_move_kit.py` seeds each kind of change
 
 ### Comparison harnesses
 
-The checkpoint, EP, CP and efficiency harnesses share one contract: each runs its own module in `BASE`
-and in `HEAD_REF` with that tree's code (so `BASE` must already carry it) and writes
+The checkpoint, EP, CP and efficiency harnesses share one contract. Each runs its own module in `BASE`
+and in `HEAD_REF` with that tree's code (so `BASE` must already carry it). It writes
 `evidence/<harness>-<head sha>.json` (git-ignored) with every delta keyed by its path in the output.
 `ACCEPT="<case> ..."` names the cases whose deltas a flagged change declares, each a case path or a
-prefix of one (`ACCEPT=cpu/qwen3_moe` covers every EP record of that family); their deltas stay in the
+prefix of one (`ACCEPT=cpu/qwen3_moe` covers every EP record of that family). Their deltas stay in the
 evidence under `accepted` without failing the verdict, and `FAMILIES=` limits a run to some tiny
-families. The checkpoint and EP harnesses run only the families both trees' `FAMILIES` rosters hold, so
-a change that adds, drops or renames a family still compares the rest against its base; each family left
-out is logged by the tree whose roster lacks it and listed under `skipped`
+families.
+
+The checkpoint and EP harnesses run only the families both trees' `FAMILIES` rosters hold, so a change
+that adds, drops or renames a family still compares the rest against its base. Each family left out is
+logged by the tree whose roster lacks it and listed under `skipped`
 (`tests/cpu/conventions/test_harness_family_rosters.py`). Every verdict also fails on an unexpected raise.
 The EP, CP and efficiency harnesses run a negative control: the head tree reruns one case with a
 planted perturbation, and the verdict fails when that record matches its base or raised.
@@ -551,7 +567,9 @@ planted perturbation, and the verdict fails when that record matches its base or
   checkpoint: the FSDP2 gathered stream, CP over plain parameters and over FSDP2, the TP saver, EP with
   FSDP2-managed experts (`ep_size == 1`) and with FSDP-ignored EP layers, native expert LoRA as an
   adapter and merged, and attention LoRA through the PEFT saver; a full-weight training checkpoint adds
-  the optimizer shard and its meta after one AdamW step. It compares file by file: the file set and
+  the optimizer shard and its meta after one AdamW step.
+
+  It compares file by file: the file set and
   permission bits, each safetensors header and tensor digest, each JSON by value, each torch file by key
   and tensor. Both producers run under one string hash seed, since a set's order reaches
   `adapter_config.json`. The per-rank EP save, the PP stage save and every multi-rank gather need more
@@ -561,10 +579,11 @@ planted perturbation, and the verdict fails when that record matches its base or
   records bit for bit: per forward case the loss, logits, every parameter gradient, the routing each EP
   layer dispatched and the expert-load counts; per case the ordered parameters, state-dict keys,
   weight-decay groups and each parameter's gradient hooks, recorded by what they do to a gradient of
-  ones (each all-reduce with its op, dtype and group ranks, and the scale left). `TIER=cpu` (the default)
-  runs the per-expert loop on one process (defaults, an fp32 router on FSDP-ignored experts, native
-  expert LoRA with dropout, an armed routing-replay mask, bias-update balancing) and builds every rank of
-  a few layouts on stubbed groups; `TIER=gpu` runs the grouped-GEMM path in bf16 under `full_determinism`
+  ones (each all-reduce with its op, dtype and group ranks, and the scale left).
+
+  `TIER=cpu` (the default) runs the per-expert loop on one process (defaults, an fp32 router on
+  FSDP-ignored experts, native expert LoRA with dropout, an armed routing-replay mask, bias-update
+  balancing) and builds every rank of a few layouts on stubbed groups. `TIER=gpu` runs the grouped-GEMM path in bf16 under `full_determinism`
   (DeepEP's deterministic dispatch included) on one rank, `ep2` (2 GPUs) and `ep2+etp2` (4 GPUs), each
   with `HALO_EP_SHARED_OVERLAP` off and on. Records outside `KNOWN_RAISING` must not raise; the negative
   control rotates every expert bank by one expert (`tests/cpu/parallelism/test_ep_bitwise_harness.py`). Both
@@ -575,8 +594,9 @@ planted perturbation, and the verdict fails when that record matches its base or
   group in each tree on the CP roster, tiny models covering every Ulysses wrapper class (the Qwen3 wrapper on
   its dense, MoE and VL classes), at two levels: the first attention layer on fixed hidden states, and the
   model under `UlyssesModel` through its loss. A family the base tree's roster lacks has nothing to compare
-  with: it is skipped and listed under `skipped`. The base tree runs twice
-  and must repeat bit for bit; a record whose base does not repeat is compared forward bit for bit with
+  with: it is skipped and listed under `skipped`.
+
+  The base tree runs twice and must repeat bit for bit; a record whose base does not repeat is compared forward bit for bit with
   each gradient inside its base-vs-base envelope (listed under `enveloped`). `TIER=gpu` runs bf16 under
   `full_determinism` with the flash kernel CP picks per family (FA4 on Blackwell where the family allows
   it, FA2 otherwise, FA3 on Hopper); the CPU tier runs fp32 on gloo with a plain torch attention under the
@@ -586,7 +606,9 @@ planted perturbation, and the verdict fails when that record matches its base or
   tree's `EfficiencyCallback` through the same scripted steps and compares every logs dict it fills,
   every record logged under the package, and the `snapshot_efficiency` row. CUDA answers as a scripted
   B300 and the clock, token counter and document source follow a fixed schedule, so every figure is a
-  function of the code. The cases cover every family on one rank and under EP with FSDP2, three families
+  function of the code.
+
+  The cases cover every family on one rank and under EP with FSDP2, three families
   on every parallel shape (pipeline stages included) built with the real wraps on torch's fake process
   group, and the edge scenarios (an unknown GPU, fp8 / fp32 / tf32, a frozen LoRA base, an estimate that
   raises, no layer list, no parameters); a case only one tree has is listed under `new` or `dropped`. The
@@ -597,14 +619,14 @@ planted perturbation, and the verdict fails when that record matches its base or
 Update the owning doc page in the same PR when you change `halo/` (`skills/docs/docs-ownership.md` is the
 map), following the style charter of the `docs` skill (`skills/docs/style.md`). `make docs` runs the
 link, anchor and code-reference check that blocks a merge
-([Continuous Integration → Hosted tier](../infrastructure/ci.md#hosted-tier)). Each figure under
-`agent-docs/assets/` is rendered from the HTML page beside it, which holds its data and draws it in the
-`visuals` skill's style (`skills/visuals/SKILL.md`). Every page links the skill's shared kit
-(`skills/visuals/kit/`: the color tokens, type scale and page skeleton, and the element, arrow and axis
-helpers), so a change there reaches every figure on the next render. Edit the page or the kit, run
-`make diagrams` on a host with Chrome, the skill's fonts and OptiPNG, and commit the page, the PNG,
-`agent-docs/assets/figures.sha256` and any alt-text change together. Every render is optimized
-losslessly with OptiPNG. CI does not re-render the figures, since the fonts are licensed and stay off
+([Continuous Integration → Hosted tier](../infrastructure/ci.md#hosted-tier)).
+
+Each figure under `agent-docs/assets/` is rendered from the HTML page beside it, which holds its data
+and draws it in the `visuals` skill's style (`skills/visuals/SKILL.md`). Every page links the skill's
+shared kit (`skills/visuals/kit/`: the color tokens, type scale and page skeleton, and the element,
+arrow and axis helpers), so a change there reaches every figure on the next render. Edit the page or
+the kit, run `make diagrams` on a host with Chrome, the skill's fonts and OptiPNG, and commit the page,
+the PNG, `agent-docs/assets/figures.sha256` and any alt-text change together. CI does not re-render the figures, since the fonts are licensed and stay off
 the runners; it fails a figure left stale against what it is rendered from
 ([Continuous Integration → Hosted tier](../infrastructure/ci.md#hosted-tier)).
 
@@ -612,9 +634,9 @@ the runners; it fails a figure left stale against what it is rendered from
 
 | Change type | What to show |
 |-------------|--------------|
-| No-op / refactor | Loss is **bitwise-identical** to `main` at a fixed seed, and the original checkpoint still loads |
+| No-op / refactor | Loss is bitwise-identical to `main` at a fixed seed, and the original checkpoint still loads |
 | Behavior change | An end-to-end test demonstrating the new behavior or convergence |
-| Performance | Before/after **tokens/s/GPU** and **peak memory** (utilization is a diagnostic, not the headline) |
+| Performance | Before/after tokens/s/GPU and peak memory (utilization is a diagnostic, not the headline) |
 
 State the GPU, model and sequence/batch shape with any number. Report a measured net-slower result
 too, with the reason.
