@@ -272,8 +272,7 @@ _PUSH_EXACT_DENSE_ROWS = (
         for backend in ("vllm", "sglang")
         for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
     ),
-    # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3`` (Mistral3ForConditionalGeneration on both
-    # engines); the reach rows push each forwarded name in turn.
+    # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
     *(
         Row(
             f"--family mistral3 --backend {backend}{reach}",

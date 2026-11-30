@@ -730,8 +730,8 @@ Five SGLang 0.5.22 loader facts shape its image and client:
 
 #### Dense mistral3 towers
 
-Ministral 3 (`mistral3` over a dense `ministral3` tower) syncs into `Mistral3ForConditionalGeneration` on both
-engines. `tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3` runs Ministral 3 3B: the unchanged push,
+Ministral 3 (`mistral3` over a dense `ministral3` tower) takes the full-weight sync on both engines, into the class
+each one serves it as. `tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3` runs Ministral 3 3B: the unchanged push,
 the scaled control, the push after a real step and, with `--reach`, a push of each forwarded name. Devstral Small 2 is
 the same composite and tower, admitted by type: it ships FP8 weights only, and no row has run on it. The tower scales
 queries by position from `original_max_position_embeddings` in `rope_parameters` (16,384 on Ministral 3, 8,192 on
