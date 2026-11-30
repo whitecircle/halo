@@ -518,11 +518,13 @@ def test_the_fused_head_forwards_the_router_flag_where_the_head_adds_no_aux_loss
     calls = []
 
     class _Backbone:
-        def __call__(self, **kwargs):
+        def forward(self, cache=None, **kwargs):
             calls.append(kwargs)
             return types.SimpleNamespace(
-                last_hidden_state=torch.zeros(1, 2, 4), past_key_values=None, hidden_states=None, attentions=None
+                last_hidden_state=torch.zeros(1, 2, 4), cache=cache, hidden_states=None, attentions=None
             )
+
+        __call__ = forward
 
     head = types.SimpleNamespace(
         config=types.SimpleNamespace(output_router_logits=False),

@@ -217,7 +217,7 @@ def reject_fa4_varlen_request(
     if fa4_varlen_refusal(checkpoint_config) is None:
         return
     resolved = resolve_policy_attn_implementation(
-        checkpoint_config, attn_request, dtype, sinks_policy=sinks_policy, init_from_scratch=init_from_scratch
+        checkpoint_config, attn_request, dtype, sinks_policy=sinks_policy, sinks_drawn=init_from_scratch
     )
     reject_fa4_varlen_training(checkpoint_config, varlen_rows=varlen_rows, attn_impl=resolved)
 
@@ -353,7 +353,7 @@ def load_model_and_tokenizer(
         train_sinks=args.train_sinks,
         init_from_scratch=draw_from_scratch,
         init_seed=training_config.seed if draw_from_scratch else None,
-        resumed_from_scratch=init_from_scratch and not draw_from_scratch,
+        sinks_drawn=init_from_scratch,
         revision=model_config.model_revision,
         text_only_model=args.text_only_model,
         preserve_checkpoint_precision=context.policy_from_checkpoint,

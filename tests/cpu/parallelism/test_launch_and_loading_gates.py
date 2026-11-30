@@ -470,6 +470,7 @@ def test_the_family_gate_is_wired_into_the_loader_right_after_the_config_read():
 
 _FP8 = LowpSpec(precision="fp8")
 _QUANTIZED = SimpleNamespace(load_in_4bit=True)
+_MOE_CONFIG = Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG)
 _LOAD_REFUSALS = {
     "qlora_under_ep": ({"ep_size": 2}, {"quantization_config": _QUANTIZED}, ValueError, "Quantized loading"),
     "qlora_under_tp": ({"tp_size": 2}, {"quantization_config": _QUANTIZED}, ValueError, "Quantized loading"),
@@ -519,20 +520,20 @@ def test_every_load_refusal_fires_before_attention_the_tokenizer_and_the_weight_
 def test_qlora_passes_plain_data_parallelism_and_is_refused_under_the_expert_wrappers():
     load_rules.reject_unsupported_load(
         _pc(),
+        _MOE_CONFIG,
         torch.bfloat16,
         quantization_config=_QUANTIZED,
         init_from_scratch=False,
         wraps_experts=False,
-        dense_tp=False,
     )
     with pytest.raises(ValueError, match="grouped-GEMM MoE loaders"):
         load_rules.reject_unsupported_load(
             _pc(),
+            _MOE_CONFIG,
             torch.bfloat16,
             quantization_config=_QUANTIZED,
             init_from_scratch=False,
             wraps_experts=True,
-            dense_tp=False,
         )
 
 
@@ -643,7 +644,7 @@ def test_a_from_scratch_build_under_a_sharded_loader_is_refused(pc, axis):
     """PP stages and ETP slices read only their own part of a checkpoint, and have no random-init route yet."""
     with pytest.raises(NotImplementedError, match=f"not supported under {axis}"):
         load_rules.reject_unsupported_load(
-            pc, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True, dense_tp=False
+            pc, _MOE_CONFIG, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True
         )
 
 
@@ -653,32 +654,42 @@ def test_a_from_scratch_build_over_frozen_quantized_experts_is_refused():
     pc = _pc(ep_size=2, frozen_quantized_experts=True)
     with pytest.raises(ValueError, match="incompatible with frozen_quantized_experts"):
         load_rules.reject_unsupported_load(
-            pc, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True, dense_tp=False
+            pc, _MOE_CONFIG, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True
         )
     load_rules.reject_unsupported_load(
-        pc, torch.bfloat16, quantization_config=None, init_from_scratch=False, wraps_experts=True, dense_tp=False
+        pc, _MOE_CONFIG, torch.bfloat16, quantization_config=None, init_from_scratch=False, wraps_experts=True
     )
 
 
 def test_scratch_and_lowp_pass_where_each_is_supported():
     """Anti-vacuity: both are production shapes. A from-scratch build passes on every route that holds the whole
-    model on a rank: data parallelism, EP, CP and attention-only TP."""
+    model on a rank: data parallelism, EP, CP and attention-only TP. tp2 shards attention alone on a MoE and takes
+    the dense tp_plan load on a dense model, which is refused."""
     for pc_fields in ({}, {"ep_size": 2}, {"cp_size": 2}, {"tp_size": 2}):
         load_rules.reject_unsupported_load(
             _pc(**pc_fields),
+            _MOE_CONFIG,
             torch.bfloat16,
             quantization_config=None,
             init_from_scratch=True,
             wraps_experts=True,
-            dense_tp=False,
+        )
+    with pytest.raises(NotImplementedError, match="not supported under dense TP"):
+        load_rules.reject_unsupported_load(
+            _pc(tp_size=2),
+            Qwen3Config(),
+            torch.bfloat16,
+            quantization_config=None,
+            init_from_scratch=True,
+            wraps_experts=False,
         )
     load_rules.reject_unsupported_load(
         _pc(lowp=_FP8),
+        _MOE_CONFIG,
         torch.bfloat16,
         quantization_config=None,
         init_from_scratch=False,
         wraps_experts=False,
-        dense_tp=False,
     )
 
 

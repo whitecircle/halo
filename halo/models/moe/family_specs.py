@@ -299,7 +299,6 @@ INKLING2_PRE_524_ATTENTION_NAMES = {
     "o_proj": "o_proj.linear",
     "gate_proj": "o_proj.gate_proj",
 }
-_INKLING2_PRE_524_IMAGES = "public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 or blackwell-1.3.0rc2"
 # A whole decoder-layer attention path (PEFT's ``base_model.model.`` prefix optional), under the composite's
 # ``language_model`` or the text class's ``model``: the vision tower's ``self_attn.{q,k,v}_proj`` stay plain linears
 # on 5.24.
@@ -325,8 +324,8 @@ def inkling2_pre_524_adapter_reason(model_type: str | None, module_paths: Iterab
         f"it was saved on Halo 1.3.0rc2, which shipped transformers 5.23 and kept Inkling 2's attention projections as "
         f"plain linears (e.g. {old[0]}). transformers 5.24 moved each inside a projection module ({renames}), so "
         f"its keys name no linear on this release. Load, merge or export it on the 1.3.0rc2 image "
-        f"({_INKLING2_PRE_524_IMAGES}), or train it again here with the attention targets "
-        f"{', '.join(INKLING2_ATTENTION_LINEARS)}"
+        f"(public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 or public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2), "
+        f"or train it again here with the attention targets {', '.join(INKLING2_ATTENTION_LINEARS)}"
     )
 
 

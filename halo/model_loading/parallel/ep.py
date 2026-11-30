@@ -169,7 +169,8 @@ def _load_ep_model_huggingface(
     config = kwargs["config"]
     num_experts = require_expert_count(config)
     if is_global_main_process():
-        logger.info(f"[Rank 0] Loading model for EP: {source.name}")
+        if source.random_init_seed is None:
+            logger.info(f"[Rank 0] Loading model for EP: {source.name}")
         logger.info(f"[Rank 0] Model has {num_experts} experts")
         logger.info("[Rank 0] Waiting for the per-node model load throttle...")
     if ep_config.num_experts is None:

@@ -22,13 +22,14 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.lazy_safetensors.materialization import materialize_empty_like
 from halo.model_loading.lazy_safetensors.meta_shell import build_config_meta_shell
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-InitWeights = Callable[[nn.Module], None]
-
 # torch's CPU generator takes any 64-bit seed. 63 bits keeps the key a non-negative int.
 _KEY_MASK = (1 << 63) - 1
+
+InitWeights = Callable[[nn.Module], None]
 
 
 def init_key(seed: int, module_name: str, expert: int | None = None) -> int:
@@ -92,21 +93,13 @@ def _parameters_swapped(module: nn.Module, tensors: dict[str, torch.Tensor]) -> 
 
 
 def draw_module(
-    module: nn.Module,
-    init_weights: InitWeights,
-    *,
-    seed: int,
-    name: str,
-    num_experts: int | None = None,
-    experts: range | None = None,
+    module: nn.Module, init_weights: InitWeights, *, seed: int, name: str, num_experts: int | None = None
 ) -> None:
     """Draw ``module``'s own tensors in place.
 
     A fused bank (``num_experts`` set) is drawn expert by expert, each through a one-expert view keyed on its global
-    index, so ``experts`` (default: all) can be any slice of the bank and each expert still gets the values the whole
-    draw gives it. The bank's tensors without an expert axis are drawn once, keyed on the module alone. In each draw
-    the other kind stands in as scratch of its full size, so every draw consumes the generator as the whole call
-    would."""
+    index. The bank's tensors without an expert axis are drawn once, keyed on the module alone. In each draw the other
+    kind stands in as scratch of its full size, so every draw consumes the generator as the whole call would."""
     if num_experts is None:
         with _cpu_stream(init_key(seed, name)):
             init_weights(module)
@@ -124,10 +117,15 @@ def draw_module(
         with _parameters_swapped(module, scratch), _cpu_stream(init_key(seed, name)):
             init_weights(module)
     unbanked_scratch = {n: torch.empty_like(p) for n, p in unbanked.items()}
-    for expert in experts if experts is not None else range(num_experts):
+    for expert in range(num_experts):
         views = {n: p.data[expert : expert + 1] for n, p in banked.items()}
         with _parameters_swapped(module, {**views, **unbanked_scratch}), _cpu_stream(init_key(seed, name, expert)):
             init_weights(module)
+
+
+def _is_undrawn(param: torch.Tensor) -> bool:
+    """A float tensor still holding the NaN fill."""
+    return param.is_floating_point() and bool(torch.isnan(param).any())
 
 
 def _fallback_init(module: nn.Module, init_fn: InitWeights, *, seed: int, name: str) -> None:
@@ -136,7 +134,7 @@ def _fallback_init(module: nn.Module, init_fn: InitWeights, *, seed: int, name: 
     default ``_init_weights`` (a remote-code norm whose constructor writes ones). Keyed as the module's own draw; what
     the family's init drew is kept."""
     own = dict(module.named_parameters(recurse=False))
-    undrawn = {n for n, p in own.items() if p.is_floating_point() and bool(torch.isnan(p).any())}
+    undrawn = {n for n, p in own.items() if _is_undrawn(p)}
     owner = getattr(init_fn, "__self__", None)
     reset = getattr(module, "reset_parameters", None)
     if not undrawn or not (callable(reset) or isinstance(owner, PreTrainedModel)):
@@ -191,11 +189,7 @@ def draw_token_indexed_tables_(model: nn.Module, seed: int, *, prefix: str = "")
 
 def undrawn_parameters(model: nn.Module) -> list[str]:
     """Float parameters still holding the NaN fill."""
-    return [
-        name
-        for name, param in model.named_parameters()
-        if param.is_floating_point() and bool(torch.isnan(param).any())
-    ]
+    return [name for name, param in model.named_parameters() if _is_undrawn(param)]
 
 
 def draw_from_scratch_(
@@ -221,57 +215,38 @@ def draw_from_scratch_(
 def build_keyed_model(
     model_class,
     config,
-    dtype: torch.dtype,
+    dtype: torch.dtype | None,
     *,
     seed: int,
     trust_remote_code: bool,
     attn_implementation: str | None = None,
     revision: str | None = None,
 ) -> nn.Module:
-    """A random-init ``model_class`` on CPU: the config-only meta shell (fp32 pins kept, remote code at ``revision``),
-    every parameter given NaN-filled storage, tied pairs re-tied, then :func:`keyed_init_`. A parameter the family's
-    ``_init_weights`` leaves undrawn is still NaN, and is refused by name. The global CPU generator is left as it was,
-    so a from-scratch load shifts none of the run's later draws (shuffles, dropout)."""
+    """A random-init ``model_class`` on CPU: the config-only meta shell at ``dtype`` (``None``: the config's, else
+    bf16; fp32 pins kept, remote code at ``revision``), every parameter given NaN-filled storage, tied pairs re-tied,
+    then :func:`keyed_init_`. A parameter the family's ``_init_weights`` leaves undrawn is still NaN, and is refused by
+    name. The global CPU generator is left as it was, by a constructor that draws on CPU before the meta shell takes
+    its tensors too, so a from-scratch load shifts none of the run's later draws (shuffles, dropout)."""
     with torch.random.fork_rng(devices=[]):
-        return _build_keyed_model(
+        model = build_config_meta_shell(
             model_class,
             config,
             dtype,
-            seed=seed,
             trust_remote_code=trust_remote_code,
-            attn_implementation=attn_implementation,
             revision=revision,
+            attn_implementation=attn_implementation,
         )
-
-
-def _build_keyed_model(
-    model_class,
-    config,
-    dtype: torch.dtype,
-    *,
-    seed: int,
-    trust_remote_code: bool,
-    attn_implementation: str | None,
-    revision: str | None,
-) -> nn.Module:
-    model = build_config_meta_shell(
-        model_class,
-        config,
-        dtype,
-        trust_remote_code=trust_remote_code,
-        revision=revision,
-        attn_implementation=attn_implementation,
-    )
-    # named_parameters yields a tied tensor once, and tie_weights then points its alias at the materialized one.
-    for name, _ in list(model.named_parameters()):
-        materialize_empty_like(model, name, "cpu", None)
-    if hasattr(model, "tie_weights"):
-        model.tie_weights()
-    on_meta = [name for name, param in model.named_parameters() if param.is_meta]
-    if on_meta:
-        raise RuntimeError(
-            f"Random init of {type(model).__name__} left parameters on meta: {on_meta[:KEY_PREVIEW_COUNT]}"
-        )
-    draw_from_scratch_(model, seed, what=type(model).__name__)
-    logger.info(f"Keyed random init of {type(model).__name__} with seed {seed}")
+        # named_parameters yields a tied tensor once, and tie_weights then points its alias at the materialized one.
+        for name, _ in list(model.named_parameters()):
+            materialize_empty_like(model, name, "cpu", None)
+        if hasattr(model, "tie_weights"):
+            model.tie_weights()
+        on_meta = [name for name, param in model.named_parameters() if param.is_meta]
+        if on_meta:
+            raise RuntimeError(
+                f"Random init of {type(model).__name__} left parameters on meta: {on_meta[:KEY_PREVIEW_COUNT]}"
+            )
+        draw_from_scratch_(model, seed, what=type(model).__name__)
+    if is_global_main_process():
+        logger.info(f"Keyed random init of {type(model).__name__} with seed {seed}")
     return model

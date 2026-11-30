@@ -1,5 +1,6 @@
-"""Inkling 2's block attention residual patch: the upstream SDPA residual's outputs and input gradients, from one block
-state to the full stack and for one and three queries, as plain matmuls; ``apply_inkling2_patches`` installs it."""
+"""Inkling 2's block attention residual patch: upstream's residual's outputs and input gradients under the eager
+attention, from one block state to the full stack and for one and three queries, as plain matmuls;
+``apply_inkling2_patches`` installs it."""
 
 from types import SimpleNamespace
 

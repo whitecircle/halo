@@ -81,7 +81,7 @@ def _holds_weight_in_child(module: torch.nn.Module) -> bool:
 def _reject_wrapper_targets(model: PreTrainedModel, adapter_dir: str) -> None:
     """A LoRA key on a module that holds its weight in a child was saved against another layout of the base: PEFT
     refuses the wrapper by class, and an export would respell it to a name the base's checkpoint lacks. Inkling 2's
-    attention projections became such wrappers in transformers 5.24."""
+    attention projections are such wrappers."""
     paths = {
         key.removeprefix(PEFT_BASE_MODEL_PREFIX).partition(".lora_")[0]
         for key in read_adapter_keys(adapter_dir)

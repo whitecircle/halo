@@ -23,7 +23,7 @@ A resumed run restores its checkpoint. Where the policy loads from the checkpoin
 
 Six refusals:
 
-- **PP, ETP or dense TP** raise `NotImplementedError`: those loaders read only their own part of a checkpoint and have no random-init route yet.
+- **PP, ETP or dense TP** raise `NotImplementedError`: those loaders read only their own part of a checkpoint and have no random-init route.
 - **Quantization** raises — QLoRA loads pretrained weights.
 - **`frozen_quantized_experts`** raises: the random-init route builds bf16 experts and never reaches the lazy loader that installs the release's packed banks, so the adapters would train over random experts.
 - **A multimodal checkpoint** raises at the VLM load; `text_only_model: true` routes it to the text-only sibling, which does random-init.

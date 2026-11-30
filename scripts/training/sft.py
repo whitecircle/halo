@@ -344,7 +344,7 @@ def main():
                 attn_default,
                 resolve_training_dtype(sft_config),
                 sinks_policy=sinks_policy,
-                init_from_scratch=dist_args.init_from_scratch,
+                sinks_drawn=dist_args.init_from_scratch,
             )
         if not args.tree_packing:
             # The collator factory refuses the same rows, but only after the model load and the packing pass; the

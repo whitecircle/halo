@@ -468,7 +468,7 @@ MoE.
 | `use_peft` / LoRA, `packing`, `padding_free`, `torch_compile`, `gradient_checkpointing` | supported and ungated — plain DP is the mode with the widest knob surface | — |
 | `lowp_precision != "bf16"` | SFT and teacher distillation (student only) | `parallelism_config_from_args` |
 | `lowp_backend: native` | SFT only | `parallelism_config_from_args` |
-| `init_from_scratch` | SFT only; draws the same keyed weights under DP, EP, CP and attention-only TP on a MoE, and refuses QLoRA, `frozen_quantized_experts`, PP, ETP and dense TP ([Pre-training](../training-methods/pretraining.md#random-initialization)) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
+| `init_from_scratch` | SFT only; every rank draws the whole model with the keyed init, and QLoRA is refused ([Pre-training](../training-methods/pretraining.md#random-initialization)) | `parallelism_config_from_args`, `model_loading/parallel/load_rules.py` |
 
 ## Common issues
 

@@ -222,14 +222,15 @@ def reject_remote_composite(model_config) -> None:
 
 def reject_unsupported_load(
     pc: ParallelismConfig,
+    model_config,
     dtype: torch.dtype,
     *,
     quantization_config,
     init_from_scratch: bool,
     wraps_experts: bool,
-    dense_tp: bool,
 ) -> None:
-    """Refuse a QLoRA, from-scratch or low-precision load ``pc`` and ``dtype`` cannot take, before any weight read."""
+    """Refuse a QLoRA, from-scratch or low-precision load ``pc``, ``model_config`` and ``dtype`` cannot take, before any
+    weight read."""
     if quantization_config is not None and (pc.has_ep_group or pc.is_tp_mode or pc.is_pp_mode or wraps_experts):
         # Also gated on MoE: a dense QLoRA run routing to DDP (or to CP, which keeps Params4bit) must pass.
         raise ValueError(
@@ -243,13 +244,14 @@ def reject_unsupported_load(
         )
     if init_from_scratch:
         # The keyed draw runs on every route that holds the whole model on a rank. A PP stage, an ETP slice and HF's
-        # dense tp_plan load each read a part of a checkpoint, and have no random-init route yet.
+        # dense tp_plan load each read a part of a checkpoint, and have no random-init route.
+        dense_tp = pc.is_tp_mode and not uses_attention_only_tp(pc, model_config)
         unsupported = [
             axis for axis, on in (("PP", pc.is_pp_mode), ("ETP", pc.is_expert_tp_mode), ("dense TP", dense_tp)) if on
         ]
         if unsupported:
             raise NotImplementedError(
-                f"init_from_scratch is not supported under {', '.join(unsupported)} yet: those loaders read only "
+                f"init_from_scratch is not supported under {', '.join(unsupported)}: those loaders read only "
                 "their own part of a checkpoint and have no random-init route. Data parallelism, EP, CP and "
                 "attention-only TP on a MoE are supported. To train from scratch under these axes, draw the model "
                 "once outside the job (halo.model_loading.parallel.keyed_init.build_keyed_model under the run's "
@@ -276,6 +278,13 @@ def reject_unsupported_load(
                 "lowp_precision requires bf16/fp32 master weights, but dtype=float16. "
                 "Set bf16 (the toolkit default) — low precision affects only the GEMM operands."
             )
+    if init_from_scratch and pc.is_cp_mode and uses_gpt_oss_sinks(model_config):
+        # Reached only with reset_sinks: true: reject_unsupported_model refuses live sinks under CP.
+        raise ValueError(
+            "init_from_scratch draws GptOss's attention sinks at random and trains them, so reset_sinks cannot "
+            "neutralize them, and the Ulysses attention kernels under Context Parallelism never receive the sink "
+            "column. Train a from-scratch GptOss without CP, or from a checkpoint with reset_sinks: true."
+        )
 
 
 def reject_random_init_tables(model_config, *, init_from_scratch: bool) -> None:

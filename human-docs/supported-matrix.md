@@ -26,7 +26,7 @@ truth; where a recipe disagrees with this page, this page wins.
 | NVIDIA H100 / H200 | `halo:hopper` | supported |
 | NVIDIA GB200 / GB300 NVL72 | none | Grace hosts are aarch64; both images are x86_64-only |
 | NVIDIA A100, RTX 3090 / 4090 | `halo:blackwell` | single-GPU LoRA/QLoRA only (torch, FA2 and bitsandbytes carry sm_80–sm_89 kernels; DeepEP, FA3 and FA4 do not run); not validated |
-| RTX 50-series (compute capability 12.x) | `halo:blackwell` | set `attn_implementation: flash_attention_2` or `sdpa`, since the auto-selected FA4 does not run on compute capability 12.x; not validated |
+| RTX 50-series, RTX PRO 6000 Blackwell (compute capability 12.x) | `halo:blackwell` | set `attn_implementation: flash_attention_2` or `sdpa`, since the auto-selected FA4 does not run on compute capability 12.x; not validated |
 
 Pull the prebuilt images or build them from source:
 [Installation](installation.md).
@@ -41,7 +41,8 @@ which no FlashAttention build runs on), except:
 | --- | --- |
 | Qwen3.5/3.6, Qwen3-Next | FA4 on Blackwell, FA3 on Hopper; on Blackwell, packed SFT rows take FA2 unless you pin FA4, and `full_determinism` takes SDPA (FA2 on packed rows) |
 | GLM-4 MoE Lite | FA2 on Blackwell, FA3 on Hopper |
-| Gemma 2 / Gemma 3 | FA2 on Blackwell at head_dim 256; Gemma 2 27B takes FA4 at one unpadded row per batch and FA2 otherwise; a softcapped model never runs SDPA |
+| Gemma 2 / Gemma 3 1B | FA2 on Blackwell at head_dim 256; Gemma 2 27B takes FA4 at one unpadded row per batch and FA2 otherwise; a softcapped model never runs SDPA |
+| Gemma 3 4B / 12B / 27B (multimodal) | SDPA, with FlexAttention on sliding-window layers; a pinned flash label falls back with a warning, and `padding_free` is refused |
 | Gemma 4 | SDPA, with FlexAttention on sliding-window layers; no flash path |
 | PaliGemma / PaliGemma 2 | SDPA / `flex_attention`; a pinned flash label falls back with a warning |
 | GLM-5 Next, Step-3.7 Flash, Inkling | SDPA, chosen automatically |

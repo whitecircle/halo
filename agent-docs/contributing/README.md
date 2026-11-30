@@ -210,6 +210,9 @@ are enforced by `tests/cpu/conventions/`.
   cache inside a test around a `trust_remote_code` load: transformers puts each cache it copies into on
   `sys.path` and never removes it, so the `transformers_modules` package can stay bound to the test's
   temp dir and break every later local remote-code load in that worker.
+- **A gloo group a test destroys is freed in the test's own process.** `tests/cpu/conftest.py` collects garbage
+  after any test that leaves more gloo work-loop threads than it started with: a forked `datasets` map worker that
+  freed such a group would hang in its destructor.
 - **An oracle a test loads itself is finalized as production loads are.** `finalize_loaded_model` runs once its
   weights sit on their device: transformers 5 leaves a remote-code family's rotary table as uninitialized memory,
   and a bare oracle reads that noise as the parallel run's error. `tests/cpu/model_loading/test_load_finalization.py`
