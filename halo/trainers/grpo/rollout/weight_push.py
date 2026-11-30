@@ -49,8 +49,6 @@ logger = logging.getLogger(__name__)
 
 # The rank the push sends from: accelerate's main process, which `sync_weights_to_client` takes as the forwarding rank.
 FORWARDING_RANK = 0
-# The way forward for a model no rollout engine takes a weight update for.
-_TRAIN_OFFLINE = "Train it offline: offline GRPO needs no server (agent-docs/training-methods/grpo/offline.md)."
 
 
 class WeightSyncSender(Protocol):
@@ -150,13 +148,13 @@ def _engine_loaded_buffer(layer: EPMoELayerBase, attr: str) -> torch.Tensor:
     return buffer
 
 
-def dense_tower_refusal(config) -> str | None:
-    """Why no weight sync takes ``config``, read off the config alone: a dense model under a spelling a MoE family
-    claims (Ministral 3 and Devstral Small 2, ``mistral3`` over ``ministral3``). ``None`` for any other config. The
-    caller adds the remedy that fits it."""
-    family_layers = sorted({cls.__name__ for cls in ep_layer_classes_for_config(config)})
-    if not family_layers or has_routed_experts(config):
-        return None
+_TRAIN_OFFLINE = (
+    "Online and environmental GRPO cannot train it. Train it offline: offline GRPO needs no server "
+    "(agent-docs/training-methods/grpo/offline.md)."
+)
+
+
+def _dense_tower_reason(config, family_layers: list[str]) -> str:
     tower = text_config(config)
     dense = f"its {getattr(tower, 'model_type', None)} text tower is dense" if tower is not config else "it is dense"
     return (
@@ -166,10 +164,20 @@ def dense_tower_refusal(config) -> str | None:
     )
 
 
+def dense_tower_refusal(config) -> str | None:
+    """Why no weight sync takes ``config``, read off the config alone: a dense model under a spelling a MoE family
+    claims (Ministral 3 and Devstral Small 2, ``mistral3`` over ``ministral3``). ``None`` for any other config. The
+    caller adds the remedy that fits it."""
+    family_layers = sorted({cls.__name__ for cls in ep_layer_classes_for_config(config)})
+    if not family_layers or has_routed_experts(config):
+        return None
+    return _dense_tower_reason(config, family_layers)
+
+
 def _reject_dense_tower_of_a_family_spelling(config) -> None:
-    """Off the config alone, so before the load and at construction alike."""
+    """Ahead of the load :func:`_reject_stock_tree` would refuse after."""
     if (reason := dense_tower_refusal(config)) is not None:
-        raise ValueError(f"{reason} Online and environmental GRPO cannot train it. {_TRAIN_OFFLINE}")
+        raise ValueError(f"{reason} {_TRAIN_OFFLINE}")
 
 
 def _reject_stock_tree(config, family_layers: list[str], client_cls) -> None:
@@ -187,14 +195,15 @@ def _reject_stock_tree(config, family_layers: list[str], client_cls) -> None:
             f"weights. Set use_grouped_gemm: true (the torchrun default), which installs the EP layers at "
             f"expert_parallel_size 1 too."
         )
-    _reject_dense_tower_of_a_family_spelling(config)
+    if family_layers:
+        raise ValueError(f"{_dense_tower_reason(config, family_layers)} {_TRAIN_OFFLINE}")
     if routed:
         raise ValueError(
             f"model_type {model_types} is a MoE with no Halo EP family, so no expert layout has been validated against "
             f"{client_cls.ENGINE_RELEASE}: SGLang's loaders drop the stock tree's fused experts with no error, vLLM takes "
             f"them only where the checkpoint spells gate_proj/up_proj and drops w1/w3 names, and no sync into such a "
-            f"family has run, so experts could keep serving launch weights while the rest syncs. {_TRAIN_OFFLINE} To "
-            f"sync it, add the family (agent-docs/models/adding-a-model.md)."
+            f"family has run, so experts could keep serving launch weights while the rest syncs. Train it offline "
+            f"(offline GRPO needs no server), or add the family (agent-docs/models/adding-a-model.md)."
         )
 
 
@@ -229,7 +238,8 @@ def _reject_refused_families(
         raise ValueError(
             f"{cls.__name__} (at {where!r}) does not support weight sync, which feeds "
             f"{client_cls.ENGINE_RELEASE}'s model.load_weights directly: {cls.FAMILY.weight_sync_refusal}."
-            f"{adapter_route} Online and environmental GRPO cannot train this model otherwise. {_TRAIN_OFFLINE}"
+            f"{adapter_route} Online and environmental GRPO cannot train this model otherwise. Train it offline: "
+            f"offline GRPO needs no server (agent-docs/training-methods/grpo/offline.md)."
         )
 
 

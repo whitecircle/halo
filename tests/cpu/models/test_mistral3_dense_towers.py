@@ -6,6 +6,7 @@ reading row positions, and packing isolation is the tower's own."""
 
 from __future__ import annotations
 
+import re
 import types
 from pathlib import Path
 
@@ -36,8 +37,8 @@ from halo.trainers.grpo.rollout.weight_push import (
     reject_unsyncable_model,
 )
 from halo.weight_sync.registry import rollout_backends
-from tests.common.doc_links import require_doc_links
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG, TINY_MISTRAL4_CONFIG, TINY_PIXTRAL_VISION_CONFIG
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
 
 # Where the llama-4 query scale starts: Ministral 3's original window, shrunk.
@@ -51,6 +52,7 @@ _DIMS = {
     "num_key_value_heads": 1,
     "head_dim": 16,
 }
+_DOC_LINK = re.compile(r"(agent-docs/[\w./-]+\.md)(?:#([\w-]+))?")
 
 
 def _ministral3(beta: float = 0.1) -> Ministral3Config:
@@ -82,6 +84,20 @@ def _mistral4_composite() -> Mistral3Config:
 _DENSE_COMPOSITES = {"ministral3": _ministral3_composite, "mistral": _mistral_composite}
 
 
+def _links_resolve(message: str) -> None:
+    links = _DOC_LINK.findall(message)
+    assert links, "the refusal names no page"
+    for path, anchor in links:
+        page = Path(REPO_ROOT, path).read_text(encoding="utf-8")
+        if anchor:
+            headings = {
+                line.lstrip("#").strip().lower().replace(" ", "-")
+                for line in page.splitlines()
+                if line.startswith("#")
+            }
+            assert anchor in headings, f"{path} has no section #{anchor}"
+
+
 @pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize("tower", sorted(_DENSE_COMPOSITES))
 def test_a_dense_tower_under_the_mistral3_spelling_is_refused_before_the_load(tower, backend):
@@ -91,7 +107,7 @@ def test_a_dense_tower_under_the_mistral3_spelling_is_refused_before_the_load(to
     assert "Train it offline" in message and "dense text checkpoint" not in message, (
         "the remedy must be one that exists"
     )
-    require_doc_links(message)
+    _links_resolve(message)
 
 
 def test_a_bare_dense_tower_under_a_family_spelling_is_not_called_wrapped():
@@ -112,7 +128,7 @@ def test_a_loaded_dense_tower_with_no_ep_layer_is_refused_with_the_same_remedy(b
         reject_unsyncable_model(model, backend)
     message = str(refusal.value)
     assert "Train it offline" in message and "dense text checkpoint" not in message, message
-    require_doc_links(message)
+    _links_resolve(message)
 
 
 _TOWER_Q = r".*language_model\.layers\.\d+\.self_attn\.q_proj"
