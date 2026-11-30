@@ -35,6 +35,7 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_policy,
 )
+from halo.models.introspection.loops import is_looped
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -248,6 +249,7 @@ def build_plan_context(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
+        looped_layers=is_looped(model.config),
     )
 
 

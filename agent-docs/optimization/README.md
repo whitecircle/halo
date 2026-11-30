@@ -37,7 +37,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 
 ## Levers that do not help at these shapes
 
-None of these has shown a whole-step gain on B300; each page holds the shapes.
+None of these has shown a whole-step gain above 1% on B300; each page holds the shapes.
 
 - Halo's simulated fp8/fp4 path serves quantization-aware training and its export, and bf16 stays the default. Its whole steps at ep8 ran at 0.10–0.45× bf16 on B300 with the eager activation round trip, and simulated mxfp4 with the fused one runs at 0.93–0.99× on H200 ([Why bf16 is the default](low-precision-moe-kernels.md#why-bf16-is-the-default)).
 - The DeepGEMM adapter runs one MoE layer at 0.70–1.24× DeepEP bf16 at EP 4, ahead only on wide experts from 8k tokens per GPU, and its whole step is unmeasured ([DeepGEMM](low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path)).
