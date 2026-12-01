@@ -29,8 +29,9 @@ Good bug reports, well-argued proposals, and code you understand are all welcome
 ## Halo Competition
 
 The gate applies as usual during the [Halo Competition](https://whitecircle.com/halo/competition), so an
-optimization you want merged into Halo starts as a Feature request / proposal issue. Competition
-submissions go through the competition platform, in the format your track's rules set
+optimization you want merged into Halo starts as a Feature request / proposal issue. A pull request
+here is not a competition submission: you submit by pushing your final code to your own public fork, as
+the [`competition` branch](https://github.com/whitecircle/halo/tree/competition#submit) says
 ([Terms](https://whitecircle.com/halo/competition/terms), section 4.1).
 
 - A Halo bug or a question about Halo goes in an issue here. Tick the Halo Competition box at the top of
