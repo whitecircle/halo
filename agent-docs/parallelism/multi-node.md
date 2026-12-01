@@ -306,6 +306,7 @@ The weight load itself depends on the loader:
 | Loader | Ranks reading at once | A failure on one rank |
 |---|---|---|
 | Lazy EP (`ep_lazy_loading`) | all; each streams its own slice to its GPU, one tensor in host memory at a time | fenced: every rank raises the real reason |
+| Lazy EP under `init_from_scratch` (each rank draws its slice on CPU) | `max_concurrent_loading` per OS node | joined over the store: the failing rank re-raises its own error, every peer names it |
 | Eager `from_pretrained` (`load_whole_model`: DDP/FSDP2, CP, TP on a MoE, the EP fallback; the default embedding backbone) | `max_concurrent_loading` per OS node | joined over the store: the failing rank re-raises its own error, every peer names it; an FP32-master restore failure raises on every rank |
 | Native dense TP (`tp_plan`) | all; each places its own shards (its FP32-master restore: `max_concurrent_loading` per OS node, joined) | not fenced: the load runs DTensor collectives |
 | Frozen reference / teacher, a trainer's model id | all | joined over the store |

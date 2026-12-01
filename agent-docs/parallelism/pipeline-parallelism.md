@@ -487,7 +487,7 @@ the EP lazy loader's random-init policy ([EP → Model loading](expert-paralleli
 
 The stage loader reads configured FP32 masters (`fp32_non_ep_params`, `fp32_router`, `fp32_experts`)
 at FP32 ([Load precision](../models/README.md#load-precision)). PP **requires a safetensors
-checkpoint**, except under `init_from_scratch`, where each stage draws only its own layers, keyed on their names in the unsplit model ([Pre-training](../training-methods/pretraining.md#random-initialization)). QLoRA loading and `lowp_precision != bf16` are rejected. The stage
+checkpoint**, except under `init_from_scratch` ([Pre-training](../training-methods/pretraining.md#random-initialization)). QLoRA loading and `lowp_precision != bf16` are rejected. The stage
 load runs on every rank at once; `max_concurrent_loading` does not apply
 ([Multi-Node → Model loading](multi-node.md#model-loading)).
 

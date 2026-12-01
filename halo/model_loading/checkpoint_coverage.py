@@ -119,12 +119,14 @@ def reject_adapter_directory(model_name_or_path: str) -> None:
 
 
 def from_pretrained_verified(
-    model_class, model_name_or_path: str, *, excuse_task_head: bool = True, **kwargs
+    model_class, model_name_or_path: str | None, *, excuse_task_head: bool = True, source: str | None = None, **kwargs
 ) -> PreTrainedModel:
     """``from_pretrained`` with its missing-key report gated, inside :func:`full_weights_on_every_rank`. A passed
     ``config`` carries this run's stamps and is kept; one read from the checkpoint takes
-    :func:`drop_toolkit_stamps`."""
-    reject_adapter_directory(model_name_or_path)
+    :func:`drop_toolkit_stamps`. ``model_name_or_path`` ``None`` loads the ``state_dict`` keyword in place of a
+    checkpoint (a keyed random init), which ``source`` names in the coverage report."""
+    if model_name_or_path is not None:
+        reject_adapter_directory(model_name_or_path)
     with full_weights_on_every_rank():
         model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
     if kwargs.get("config") is None:
@@ -133,6 +135,6 @@ def from_pretrained_verified(
     # Ahead of the coverage gate, which would blame the checkpoint for the keys a replaced mapping misplaced.
     verify_conversion_overrides_intact(model)
     verify_checkpoint_coverage(
-        model, loading_info["missing_keys"], source=model_name_or_path, excuse_task_head=excuse_task_head
+        model, loading_info["missing_keys"], source=source or model_name_or_path, excuse_task_head=excuse_task_head
     )
     return model

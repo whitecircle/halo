@@ -8,6 +8,7 @@ import logging
 from collections import Counter
 from functools import partial
 
+import torch
 import torch.nn as nn
 from transformers import AutoModelForCausalLM
 
@@ -17,7 +18,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
+from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan, stranded_on_meta
 from halo.model_loading.lazy_safetensors.meta_shell import build_config_meta_shell, instantiate_on_meta
 from halo.model_loading.parallel.expert_fuser import ExpertFuser
 from halo.model_loading.parallel.frozen_experts import apply_frozen_bank_slots
@@ -33,10 +34,9 @@ from halo.model_loading.parallel.lazy_plan import (
 )
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
 from halo.model_loading.parallel.sharded_init import (
-    draw_planned_weights,
+    build_random_init_plan,
+    draw_planned_weights_,
     random_init_blocker,
-    random_init_plan,
-    stranded_on_meta,
 )
 from halo.model_loading.parallel.whole_model import (
     cast_loaded_parameters,
@@ -44,9 +44,8 @@ from halo.model_loading.parallel.whole_model import (
     move_model_to_local_device,
 )
 from halo.models.moe.config_fields import require_expert_count
-from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.filesystem import fs_aware_main_first
-from halo.runtime.load_coordination import timed_global_load
+from halo.runtime.load_coordination import joined_node_load, timed_global_load
 from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -220,8 +219,9 @@ def load_ep_model_random_init(
     dtype = resolve_load_dtype(kwargs.get("dtype"), config)
     if ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    # A store rendezvous: remote code resolves once per filesystem.
-    with fs_aware_main_first("ep_random_init_meta"):
+    # A store rendezvous: remote code resolves once per filesystem. Some constructors draw on CPU before the shell takes
+    # their tensors, and the global generator is left as it was, as build_keyed_model leaves it.
+    with fs_aware_main_first("ep_random_init_meta"), torch.random.fork_rng(devices=[]):
         shell = build_config_meta_shell(
             model_class or AutoModelForCausalLM,
             config,
@@ -230,21 +230,26 @@ def load_ep_model_random_init(
             revision=kwargs.get("revision"),
             attn_implementation=kwargs.get("attn_implementation"),
         )
-    base = random_init_plan(shell, ep_config, dtype)
+    base = build_random_init_plan(shell, ep_config, dtype)
     counts = Counter(plan.action for plan in base.plans)
     logger.info(
         f"[Rank {rank}] Keyed random init of experts [{ep_config.expert_start_idx}, {ep_config.expert_end_idx}): "
         f"{counts[WeightAction.EXPERT_SHARD]} expert-sharded, {counts[WeightAction.REPLICATE]} whole, "
         f"{counts[WeightAction.IGNORE]} other ranks'"
     )
-    weights_already_sharded = draw_planned_weights(
-        shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
-    )
-    # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.
-    cast_loaded_parameters(shell, dtype, keep_fp32=pc.fp32_non_ep_params, ep_wrapped=True)
-    model = apply_ep_layers(shell, ep_config, weights_already_sharded=weights_already_sharded)
-    reject_across_ranks(stranded_on_meta(model, f"EP random init (rank {rank})"), "EP random init")
-    model = move_model_to_local_device(model)
+    # Node-throttled as load_whole_model's draw is: a rank holds its CPU copy until the move, so a node's ranks draw a
+    # batch at a time. The region is collective-free, and its exit raises a rank's failure on every rank.
+    with joined_node_load(f"Keyed random init of {type(shell).__name__}", pc.max_concurrent_loading):
+        weights_already_sharded = draw_planned_weights_(
+            shell, base.plans, seed=source.random_init_seed, what=type(shell).__name__
+        )
+        # The cast the whole-model draw takes, so both routes hold the same values at the same dtypes.
+        cast_loaded_parameters(shell, dtype, keep_fp32=pc.fp32_non_ep_params, ep_wrapped=True)
+        model = apply_ep_layers(shell, ep_config, weights_already_sharded=weights_already_sharded)
+        stranded = stranded_on_meta(model, f"EP random init (rank {rank})")
+        if stranded is not None:
+            raise RuntimeError(stranded)
+        model = move_model_to_local_device(model)
     finalize_loaded_model(model, weights_dir=None)
     logger.info(f"[Rank {rank}] EP random init complete")
     return model

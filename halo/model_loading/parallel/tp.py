@@ -15,11 +15,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.tensor_parallel.hf_plan import finish_hf_tp_load, toolkit_tp_plan
 from halo.distributed.tensor_parallel.parallelize_attention import apply_tp_to_attention_only
 from halo.hardware import current_device
-from halo.model_loading.checkpoint_coverage import (
-    from_pretrained_verified,
-    full_weights_on_every_rank,
-    verify_checkpoint_coverage,
-)
+from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.parallel.ep import load_ep_model
@@ -98,18 +94,18 @@ def _keyed_draw_state_dict(
 def _tp_load_from_keyed_draw(
     source: ModelSource, pc: ParallelismConfig, model_class, from_pretrained_kwargs: dict, **tp_kwargs
 ) -> PreTrainedModel:
-    """``from_pretrained`` of the keyed draw's state dict in place of a checkpoint, its coverage gated alike."""
+    """:func:`from_pretrained_verified` of the keyed draw's state dict in place of a checkpoint, gated alike."""
     load_class, state_dict = _keyed_draw_state_dict(source, pc, model_class, from_pretrained_kwargs)
     # The arguments that name a checkpoint go: there is none to read.
     kwargs = {key: value for key, value in from_pretrained_kwargs.items() if key != "revision"}
-    with full_weights_on_every_rank():
-        model, loading_info = load_class.from_pretrained(
-            None, state_dict=state_dict, output_loading_info=True, **kwargs, **tp_kwargs
-        )
-    verify_checkpoint_coverage(
-        model, loading_info["missing_keys"], source=f"the keyed random init of {load_class.__name__}"
+    return from_pretrained_verified(
+        load_class,
+        None,
+        source=f"the keyed random init of {load_class.__name__}",
+        state_dict=state_dict,
+        **kwargs,
+        **tp_kwargs,
     )
-    return model
 
 
 def load_tp_model(
