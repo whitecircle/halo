@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  Dec 1–10 · $400k in cash prizes · $5M in compute and API credits
+  Dec 1–10 · $400k in prizes ($250k in cash) · $5M in compute and API credits
 </p>
 
 <p align="center">
