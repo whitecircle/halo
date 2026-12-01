@@ -85,6 +85,8 @@ optimization:
   dataset: ""
   subset: ""
   dataset_reason: ""
+  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+                    # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
 # 5. Post-training tracks                                                                         (ft-* only)

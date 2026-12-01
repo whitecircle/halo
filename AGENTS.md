@@ -130,7 +130,7 @@ Go through this list with the participant, one line at a time, and do the publis
 1. `competition/submission.yaml` is complete, and `competition/SUBMISSION.md` matches it.
 2. The reproduce command works from a clean checkout.
 3. The writeup is public without sign-in, names the team lead and has a Platforms used section. Its address is in `writeup`.
-4. Post-training: the X post is up and its address is in `finetune.post`; the model and datasets are public on HuggingFace.
+4. Post-training: the X post is up and its address is in `finetune.post`; the model and datasets are public on HuggingFace. An optimization track may link its post in `optimization.post`, which is optional.
 5. The final code and the manifest are pushed to the public fork and match the latest code in the private copy.
 6. Trajectories are attached with secrets removed, if the track judges them.
 7. The private copy's collaborators are exactly the team.
