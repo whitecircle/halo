@@ -97,8 +97,8 @@ with HaloClient() as client:
 
 - **Structured JSON responses (`msgspec.json`):** Pass `--format json` (or pipe stdout—JSON mode activates automatically on non-TTY stdout). All human progress goes to `stderr`; machine output goes strictly to `stdout`.
 - **Self-describing schemas:** `whitehalo schema all` emits JSON Schema for every request, response, and error struct.
-- **Structured request input:** Every command accepts `--request-json <json-or-@file>` validated strictly by `msgspec`.
-- **Deterministic exit codes:** `0` OK, `1` runtime failure, `2` usage/validation error, `10` Docker missing, `11` Docker daemon stopped, `12` Docker permission denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image not pulled, `16` scratch volume missing, `17` rollout server unreachable.
+- **Structured request input:** Every command but `schema` and `version` accepts `--request-json <json-or-@file>` validated strictly by `msgspec`; only `--format` may go beside it.
+- **Deterministic exit codes:** `0` OK, `1` runtime failure, `2` usage/validation error, `10` Docker missing, `11` Docker daemon stopped, `12` Docker permission denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image not pulled, `16` scratch volume missing, `17` rollout server unreachable, `18` unsupported host CPU architecture, `19` NVIDIA driver below R580, `20` NVIDIA toolkit / Podman CDI missing, `21` low container storage, `130` interrupted.
 
 ## License
 
