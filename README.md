@@ -8,7 +8,6 @@
 </p>
 
 <p align="center">
-  <a href="https://app.notion.com/p/426c3dbe979081339184c8e3efef870d"><strong>Participant Guide</strong></a> ·
   <a href="https://whitecircle.com/halo/competition/terms.md"><strong>Terms</strong></a> ·
   <a href="https://whitecircle.com/halo/docs"><strong>Halo docs</strong></a> ·
   <a href="https://pypi.org/project/whitehalo/"><strong>PyPI (<code>whitehalo</code>)</strong></a> ·
@@ -17,39 +16,44 @@
 
 <br/>
 
-The `competition` branch of [Halo](https://github.com/whitecircle/halo) is the starting point for every Halo Competition participant. It is Halo's `main` plus the `competition/` folder: the setup script, the submission manifest and the description that goes with it. Every branch you work on or submit from has to descend from this branch.
+The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest and a one-page description of your submission.
 
-The [Participant Guide](https://app.notion.com/p/426c3dbe979081339184c8e3efef870d) and the [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules. This page is the short version for working in the repository.
+This page tells you how to set up, how your work is recorded and how to submit. The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
-## First steps
+## Dates
 
-1. Star [whitecircle/halo](https://github.com/whitecircle/halo).
-2. Join the competition Discord with the invite from your acceptance email, and turn on notifications for `#announcements`.
-3. Run the setup script below and install the GitHub App on both repositories it creates.
-4. Claim your credits and pick your tracks. The guide has a page for each.
-5. Sort out your GPUs: Halo runs on Hopper and Blackwell cards, on [Modal](human-docs/modal.md) and [HuggingFace Jobs](human-docs/huggingface-jobs.md) with your credits.
-6. Read [How to submit](https://app.notion.com/p/426c3dbe979081f7af37c3387c946dd8) and the Terms before you write code.
+| When | What |
+|---|---|
+| Dec 1 | The competition opens |
+| Dec 8, 00:00 CET | Your public fork has to exist by now (see [Set up](#set-up)) |
+| Dec 10, 11:59 PM CET | Cutoff. Your final code is in your public fork before this |
+| Dec 11–17 | We rerun and judge every submission |
+| Dec 18 | Winners are announced |
+
+You do not have to be around for all ten days. What counts is that your final code is in your public fork, and runs, before the cutoff.
 
 ## Set up
 
-You need `git`. The script installs the GitHub CLI and signs you in if needed, and it asks before it changes anything:
+You need `git`. The script installs the GitHub CLI if it is missing, signs you in, and asks before it creates anything:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/whitecircle/halo/competition/competition/setup.sh -o setup.sh
 bash setup.sh
 ```
 
-It creates:
+It gives you:
 
-- a **public fork** of Halo, `<you>/halo`, which you submit through
-- a **private copy**, `<you>/halo-private`, where you work
-- a local clone of the private copy on a branch `work` that starts from `competition`, with `base_commit` filled in `competition/submission.yaml`
+- a **private copy**, `<you>/halo-private`, where you work. Nobody else can see it;
+- a local clone of it on a branch `work` that starts from `competition`, with `base_commit` filled in `competition/submission.yaml`;
+- a **public fork**, `<you>/halo`, which is how you hand in your final code. You can skip it at first and run the script again later. It has to exist, with the GitHub App on it, by Dec 8.
 
-Then it opens the install page of the `halo-competition` GitHub App with both repositories selected. Install it on both. The script is safe to run again. On a team, the team lead runs it and adds the teammates as collaborators on the private copy.
+Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
+
+The script is safe to run again. On a team, the team lead runs it and adds the teammates as collaborators on the private copy.
 
 ## Run Halo
 
-Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX 6000 PRO) GPUs on an x86_64 Linux machine, so it does not run on a laptop. You write code and configs in your private copy and launch on a GPU machine, your own or one from Modal or HuggingFace Jobs.
+Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX 6000 PRO) GPUs on an x86_64 Linux machine, so it does not run on a laptop. You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md).
 
 Install `whitehalo`, not `halo`: `pip install halo` is an unrelated package. `whitehalo` pulls the Halo image for your GPUs and runs Halo inside it, so nothing is compiled on your machine.
 
@@ -65,52 +69,71 @@ whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -n 1 -- --r
 
 ## Tracks
 
-A track ID names the kind of project and the model. The [Prizes](https://app.notion.com/p/426c3dbe979081ed92a7f92aee02db6a) page of the guide lists every track with its partner.
+A project is one of two kinds, and its track ID names the kind and the model.
 
-| Kind | Track IDs | What you do |
+| Track IDs | Partner | Model |
 |---|---|---|
-| Optimization | `opt-gpt-oss`, `opt-gemma`, `opt-mistral`, `opt-inkling`, `opt-nemotron`, `opt-hf` | Make Halo train the track's model faster or with less memory. We rerun your measurement from a clean checkout. |
-| Post-training | `ft-gpt-oss`, `ft-gemma`, `ft-mistral`, `ft-inkling`, `ft-nemotron`, `ft-hf` | Post-train a model with Halo so it gets measurably better at something useful. Code, data and model are open by your final submission. |
+| `opt-gpt-oss`, `ft-gpt-oss` | OpenAI | gpt-oss |
+| `opt-gemma`, `ft-gemma` | Google DeepMind | Gemma |
+| `opt-mistral`, `ft-mistral` | Mistral | Mistral |
+| `opt-inkling`, `ft-inkling` | Thinking Machines | Inkling |
+| `opt-meta`, `ft-meta` | Meta | Muse |
+| `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
+| `opt-hf`, `ft-hf` | HuggingFace | any other model on the Hub |
 
-Best-use prizes come on top of either kind: use Modal, Baseten, Nebius Token Factory, OpenRouter, Firecrawl, Lovable or White Circle inside your project and list them in the manifest and in your writeup. A submission that does not use Halo cannot win.
+- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory. You measure your change against the base commit, and we rerun your measurement from a clean checkout.
+- **Post-training (`ft-*`):** post-train a model with Halo so it gets measurably better at something useful. Your code, data and model are open by the final submission.
 
-## Work and submit
+Best-use prizes come on top of either kind. If your project uses Modal, Baseten, Nebius Token Factory, OpenRouter, Firecrawl, Lovable or White Circle, list them in `partner_tracks` in the manifest (`modal`, `baseten`, `nebius`, `openrouter`, `firecrawl`, `lovable`, `white-circle`) and in your writeup. A submission that does not use Halo cannot win.
 
-1. Work in your private copy, on `work` or any branch that descends from `competition`. Commit as you go: the bot logs every branch every 90 minutes, and those logs decide who had a method first.
-2. Fill `competition/submission.yaml` and describe the submission in one page in `competition/SUBMISSION.md`. Keep the two in step.
-3. Open a pull request in your private copy from your branch into `competition`. The bot answers there. It ignores a draft, and every push to a pull request that is ready for review is a new submission.
-4. Before the cutoff, push your final code with the filled manifest to your public fork, publish your writeup, and for a post-training track make your HuggingFace model and datasets public and post on X. The public fork has to match the latest code in your private copy.
+## How your work is recorded
 
-The cutoff is **Dec 10, 11:59 PM CET** (10:59 PM UTC). Nothing committed after it counts, on GitHub or on HuggingFace. We rerun and judge Dec 11–17 and announce the winners on Dec 18.
+The GitHub App copies every branch you have pushed to your private copy about every 30 minutes, and notes when it first saw each one. That record is what shows who had a method first, so push as you go. A commit that sits only on your machine is not recorded.
+
+The App sends you nothing: no comment, no status, no receipt. Silence after a push is normal.
+
+Three things keep the record complete:
+
+- Work on `work`, or on any branch that starts from `competition`.
+- Keep the repository small. A file over 10 MB is left out of the copy, and the files you change should stay under 100 MB together. Link checkpoints and datasets; do not commit them.
+- Keep it to 20 branches at most. Past that, only the 20 with the newest commits are copied.
+
+## Submit
+
+Your submission is your final code in your public fork, with two files filled in:
+
+1. `competition/submission.yaml`, the manifest. The comments in the file say what goes in each field. Add no fields of your own: a key the file does not have makes the whole manifest unreadable.
+2. `competition/SUBMISSION.md`, one page that says in words what you did, what you measured and how to reproduce it. It also names the branch of your public fork that holds the final code.
+
+Before the cutoff:
+
+1. Push the branch with your final code to your public fork (`git push public <branch>`). If you skipped the fork at setup, run the setup script again first.
+2. Publish your writeup at an address that opens without signing in, and put the address in `writeup`.
+3. For a post-training track, make your HuggingFace model and datasets public and post about the project on X.
+
+Push well before 11:59 PM CET on Dec 10. What counts is when the App first sees the commit in your fork, not the date written in the commit.
+
+Nothing checks the manifest for you while the competition runs. Read it once more before the cutoff: a misspelled track ID or a field of the wrong type is found only when we judge.
 
 ## Rules in short
 
-- Keep your private copy private until results are out, and add only your team as collaborators. A team is one to four accepted participants.
-- Nothing bigger than 100 MB in the repository, and no symlink that points outside it. Link checkpoints and datasets.
+- Keep your private copy private until the results are out, and add only your team as collaborators. A team is one to four accepted participants.
 - No secrets in the repository or its history.
 - Credit other people's published work in `builds_on`. You are scored on what you add.
 - Share code inside your team only. Discussing ideas in public is fine.
-- Found a loophole in a benchmark or a rule? Do not use it. Report it privately to an organizer or to halo@whitecircle.ai.
-- Any attempt to prompt-inject or manipulate the reviewer agents disqualifies the participant, with no appeal.
+- Found a loophole in a benchmark or a rule? Do not use it. Report it privately to halo@whitecircle.ai.
+- Any attempt to prompt-inject or manipulate the reviewers, human or automated, disqualifies the participant, with no appeal.
 - Public code and a public writeup are conditions for a prize.
 
 ## Coding agents
 
-Agents and your own harnesses are welcome. Make your agent read [AGENTS.md](AGENTS.md) first: it checks your setup, asks you to confirm the rules, keeps the manifest and `competition/SUBMISSION.md` true and refuses what would disqualify you. [CLAUDE.md](CLAUDE.md) is the rulebook for working in Halo's code.
+Agents and your own harnesses are welcome. Make your agent read [AGENTS.md](AGENTS.md) first: it checks your setup, asks you to confirm the rules, shows the agent around Halo, keeps the manifest and `competition/SUBMISSION.md` true, and refuses what would disqualify you. [CLAUDE.md](CLAUDE.md) is the rulebook for working in Halo's code.
 
 Some tracks judge how you worked with agents. Keep your session files: they are your trajectories, and the manifest's `trajectories` field says how to attach them with secrets removed.
 
 ## Help
 
-| Question | Where on Discord |
-|---|---|
-| A bug in Halo, an install or image problem | `#halo` |
-| Rules, tracks, the setup script, the GitHub App, the bot, teams | `#support` |
-| Claiming credits | `#support-credits` |
-| A partner's platform or credits | `#support-<partner>`, for example `#support-modal` |
-| Finding teammates | `#team-matchmaking` |
-
-A Halo bug can also go in an [issue](https://github.com/whitecircle/halo/issues/new/choose) on `whitecircle/halo`: tick the Halo Competition box at the top.
+A bug in Halo, or a question about how Halo works, goes in an [issue](https://github.com/whitecircle/halo/issues/new/choose) on `whitecircle/halo`: tick the Halo Competition box at the top, and include the Halo commit, the GPU, the exact command, the config and `<output_dir>/log/run.log`. Questions about the rules go to halo@whitecircle.ai.
 
 ## Halo
 

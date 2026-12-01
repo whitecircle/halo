@@ -9,6 +9,7 @@ file in the same commit as the manifest, and state no number here that the manif
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: <!-- @github-handle -->
+- Branch of the public fork that holds the final code: <!-- for example work -->
 
 ## What changed and why
 
@@ -37,7 +38,6 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Participant Guide, its How to submit page and the
-Competition Terms, and joining the competition Discord. -->
+<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->

@@ -1,16 +1,17 @@
-# Halo Competition submission: competition/submission.yaml in your PRIVATE copy of Halo.
-# competition/SUBMISSION.md goes with it: the compact description of your submission.
+# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
+# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
+# of your submission.
 #
 # One file for every track. Fill sections 1 to 3, then section 4 (optimization) or 5 (post-training) for
 # your track. Fill section 6 if you list partner_tracks. Leave the others as they are. Section 7 says which
 # submission is judged.
 #
-# You submit with a pull request from your branch into the competition branch of your private copy. Marking
-# it "ready for review" submits the commit it is at, and after that every commit you push to it is a new
-# submission. The bot ignores drafts, and you never need to merge the pull request. The bot answers there.
+# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
+# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# rerun and measure your submission after the cutoff.
 #
-# The automated evaluation that replies afterwards is preliminary. It doesn't guarantee a prize or a place,
-# even when it calls a contribution substantial. The judges measure again later.
+# Nothing checks this file before then. Keep to the fields below: a key this file does not have makes the
+# whole file unreadable.
 
 schema: 1
 
@@ -21,7 +22,7 @@ schema: 1
 # Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf.
+# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
 track: ""
 
 # Best-use tracks this project also enters, one per partner platform you used:
@@ -44,7 +45,9 @@ base_commit: ""
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 # We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Everything except retraining and evaluating a model has 30 minutes, then it is cut.
+# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
+# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
+# The same command runs on the base commit, so use only scripts and settings that exist there.
 run:
   command: ""       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
@@ -92,8 +95,8 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work, as long as our
-                        # bot can read it; make it public for your final submission.
+  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+                        # make it public for your final submission.
   recipe: ""            # path of the Halo config you trained with
   command: ""           # the training command you ran. Its seed goes in result.seed.
   dataset: ""           # where your FULL training dataset is, on HuggingFace
@@ -119,28 +122,30 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # WHICH SUBMISSION IS JUDGED. READ THIS.
 #   - ONE submission per track is judged for places, for the whole competition.
-#   - It is the LAST one you submitted with final_review: true. To change your choice, mark a later one.
-#   - If you never mark one, your LAST submission in the track is judged, EVEN IF AN EARLIER ONE PERFORMED
-#     BETTER. Be careful with what you push last, or mark the one you want.
-#   - Marking a submission as final is itself a new submission with its own arrival time, so do it as soon as
-#     the work is done.
+#   - It is the code your public fork holds at the cutoff, on the branch competition/SUBMISSION.md names,
+#     with final_review: true in this file.
+#   - If you never set final_review: true, the last version of that branch before the cutoff is judged, EVEN
+#     IF AN EARLIER ONE PERFORMED BETTER. Be careful with what you push last.
+#   - The bot keeps the time it first sees each commit you push, so push your final version as soon as the
+#     work is done.
 #   - For it, before the cutoff: publish your writeup (below), post on X for post-training tracks
 #     (finetune.post), push your final code to your public fork, and make your HuggingFace model and datasets
 #     public. Make no commits after the cutoff, on GitHub or on HuggingFace.
 final_review: false
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still recorded.
+# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
 # the sessions you used for this submission.
 #   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
 #   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Commit the archive and list it here, for example trajectories.tar.gz. Nothing in a submission may be
-#      bigger than 100 MB, so split it if it is larger.
+#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
+#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
+#      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # public address of your writeup, on your personal website or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true; the bot opens it when you submit, so keep
-                    # it online until results are out. Cover: what you did and why, method, results, how to
+                    # without signing in. Required with final_review: true. Keep it online until results
+                    # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
