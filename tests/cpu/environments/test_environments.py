@@ -484,9 +484,11 @@ def test_parse_react_output_runs_the_first_of_two_actions_with_its_own_arguments
     assert (step.action, step.action_args) == ("calculate", {"expression": "1+1"})
 
 
-def test_parse_react_output_keeps_a_code_line_that_starts_with_action():
-    step = parse_react_output("Thought: t\nAction: python(code='''x = 1\naction = x + 1\nprint(action)''')")
-    assert step.action_args == {"code": "x = 1\naction = x + 1\nprint(action)"}
+@pytest.mark.parametrize("line", ["action = x + 1", "action: int = x + 1"], ids=["assignment", "annotation"])
+def test_parse_react_output_keeps_a_code_line_that_starts_with_action(line):
+    code = f"x = 1\n{line}\nprint(action)"
+    step = parse_react_output(f"Thought: t\nAction: python(code='''{code}''')")
+    assert step.action_args == {"code": code}
 
 
 def test_parse_react_output_numeric_args():
