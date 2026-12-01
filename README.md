@@ -186,7 +186,6 @@ Nothing checks the manifest for you while the competition runs. Read it once mor
 - Credit other people's published work in `builds_on`. You are scored on what you add.
 - Share code inside your team only. Discussing ideas in public is fine.
 - Found a loophole in a benchmark or a rule? Do not use it. Report it privately to halo@whitecircle.ai.
-- A result counts only on the real workload. Code that detects the benchmark's inputs, shapes or timers, or caches outputs, does not count, and the final standings include runs on data you have not seen.
 - Any attempt to prompt-inject or manipulate the reviewers, human or automated, disqualifies the participant, with no appeal.
 - Public code and a public writeup are conditions for a prize.
 
