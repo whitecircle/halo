@@ -2,9 +2,9 @@
 
 The model writes a `Thought:`, then an `Action:` or a `Final Answer:`, and the environment parses the action out of the plain text ([ReAct](https://arxiv.org/abs/2210.03629), `halo/environments/protocols/react.py`).
 
-Serve the model **without** a tool-call parser: one would lift the call out of the text, leaving no `Action:` line to parse.
+Serve the model **without** a tool-call parser, since one would lift the call out of the text and leave no `Action:` line to parse.
 
-Registry names, each with a fixed system prompt: `react_math` (`calculate`, `python`) and `react_search` (`web_search`). Shipped config: `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml`.
+Registry names, each with a fixed system prompt: `react_math` (`calculate`, `python`) and `react_search` (`web_search`). Shipped configs: `qwen3.6-35b-a3b-react-math-full-ep4.yaml` and `qwen3.6-35b-a3b-aime-full-ep4.yaml` (AIME 2024), both `react_math` in `examples/grpo/environmental/qwen3_5/vllm/`.
 
 ```text
 Thought: I need 25 * 4 first.
@@ -35,9 +35,9 @@ The [common knobs](../README.md#common-knobs) apply too. The native protocol's `
 
 ## Tools
 
-- `calculate` — restricted arithmetic and math functions, one `expression`.
-- `python` — the in-process restricted REPL, imports blocked; with `HALO_SANDBOX_REPL=1`, which `--halo-rollout-backend modal` sets, it runs on the [sandbox](../sandbox.md#modal) backend instead.
-- `web_search` — `query` and optional `max_results` (default 5).
+- `calculate` evaluates one `expression` of restricted arithmetic and math functions.
+- `python` is the in-process restricted REPL, with imports blocked. With `HALO_SANDBOX_REPL=1`, which `--halo-rollout-backend modal` sets, it runs on the [sandbox](../sandbox.md#modal) backend instead.
+- `web_search` takes a `query` and an optional `max_results` (default 5).
 
 ## Reward
 

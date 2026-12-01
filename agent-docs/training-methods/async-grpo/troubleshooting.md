@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Symptom → cause → fix for Async GRPO runs. Distributed-training failures (NCCL hangs, OOM) and the weight-sync errors both GRPO arms share (group address, port bind, transport mismatch, SGLang cuMem) are on the toolkit's [Troubleshooting](../../reference/troubleshooting.md) page.
+Symptoms, causes and fixes for Async GRPO runs. Distributed-training failures (NCCL hangs, OOM) and the weight-sync errors both GRPO arms share (group address, port bind, transport mismatch, SGLang cuMem) are on Halo's [Troubleshooting](../../reference/troubleshooting.md) page.
 
 ## Training dynamics
 
@@ -12,7 +12,7 @@ Symptom → cause → fix for Async GRPO runs. Distributed-training failures (NC
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Rollout server … cannot serve this run: …` | The server is off the toolkit's image or lacks a launch flag the run reads; the message names each | Serve as it says ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)) |
+| `Rollout server … cannot serve this run: …` | The server is off Halo's images or lacks a launch flag the run reads; the message names each | Serve as it says ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)) |
 | `server unreachable at …`, or a stall in `init_communicator()` | The server is down, or never joins the NCCL group (an unroutable advertised master, or trainer and server on one GPU) | Verify `/health`; set `VLLM_GROUP_HOST` / `SGLANG_GROUP_HOST` to a routable NIC; give them different `CUDA_VISIBLE_DEVICES` ([Rollout Servers](../../infrastructure/rollout-servers.md#troubleshooting)) |
 | `GENERATION is paused or wedged (no response … to a 1-token probe)` | A trainer was killed while attached to the weight-sync routes; SGLang, which has no pause route, shows a pause this way | `POST /resume` (vLLM) or `/continue_generation` (SGLang), or restart the server if that sync had streamed part of the model |
 | `vLLM server … is PAUSED for a weight update` | A trainer died without lifting its `/pause` | `POST /resume`, or restart the server if that sync had opened its update session, which unloads the model: `/resume` then takes the engine down |
@@ -24,12 +24,12 @@ Symptom → cause → fix for Async GRPO runs. Distributed-training failures (NC
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `DeadlineExpired: request exceeded its …s deadline` | Server overloaded or wedged (sync pauses are excluded); actors retry with backoff (`request_timeout` 120 s, `max_retries` 3, `retry_base_wait` 1 s) | Check server health first; 4xx are terminal except 408, 429 and vLLM's `not JSON compliant` 400 |
-| Episodes booked into `episode/error_rate` near `episode_timeout` | The episode (generation, tools, grading) passed its deadline (default 1200 s) | Raise `DIST_NCCL_TIMEOUT_MINUTES` first, then `episode_timeout` ([bounds](performance.md#sizing-a-run)) |
+| `DeadlineExpired: request exceeded its …s deadline` | Server overloaded or wedged (sync pauses are excluded); actors retry with backoff (`request_timeout`, `max_retries`, `retry_base_wait`) | Check server health first; 4xx are terminal except 408, 429 and vLLM's `not JSON compliant` 400 |
+| Episodes booked into `episode/error_rate` near `episode_timeout` | The episode (generation, tools, grading) passed its deadline | Raise `DIST_NCCL_TIMEOUT_MINUTES` first, then `episode_timeout` ([bounds](performance.md#sizing-a-run)) |
 | `500 "Already borrowed"` | A vLLM fast-tokenizer race that scales with concurrency | Harmless unless `gave up after N tries` appears; then raise `max_retries` or `retry_base_wait` |
 | `consecutive steps produced no valid episode anywhere in the world` | Two steps in a row had nothing to train on; the message ends with the cause. `reward term '<name>' scored nothing` is a judge or reward-model outage under `on_error: invalid`; a rollout error points at the server or the sandbox | Fix the scorer's key or endpoint, or the server, and resume ([Batch construction](objective.md#batch-construction)) |
 | `… rounds hold …, how this model writes a tool call, in their text, and the server parsed no call` | The server's tool parser does not read this model's format, so calls stay text and every episode ties | Serve the family's parser ([Tool calls](episodes.md#tool-calls)). If the parser is right and the calls are malformed or prose, raise `tool_parser_watch_rounds` or set it to `null` |
-| `… of this train round's episodes errored or timed out, over episode_error_rate_limit=…` | Most episodes of three train rounds in a row failed, so the batch is the fast survivors or the rollout path is down. The message gives one rank's error; a timeout means turns outran `request_timeout` at `rollout_max_tokens` | Fix the server or sandbox, or raise `request_timeout` / lower `rollout_max_tokens`; `episode_error_rate_limit: null` trains through it ([Halts](monitoring.md#halts)) |
+| `… of this train round's episodes errored or timed out, over episode_error_rate_limit=…` | More than `episode_error_rate_limit` of the episodes failed in `episode_error_round_limit` train rounds in a row, so the batch is the fast survivors or the rollout path is down. The message gives one rank's error; a timeout means turns outran `request_timeout` at `rollout_max_tokens` | Fix the server or sandbox, or raise `request_timeout` / lower `rollout_max_tokens`; `episode_error_rate_limit: null` trains through it ([Halts](monitoring.md#halts)) |
 | `No token carried a policy gradient in … train round(s) in a row` | Every group tied or dropped; the message gives the shares and this rank's tool-call count. Tied with no tool calls usually means a parser problem, tied with calls an environment that scores every attempt alike | Fix that. It stops a run that has not trained yet at `zero_gradient_round_limit` rounds in a row: raise that for a very sparse reward, or set it to `null` ([`zero_gradient_round`](monitoring.md#group-and-entropy-diagnostics)) |
 | `ray.exceptions.RayActorError` | The episode returns as an errored, masked-out row and the actor restarts (`max_restarts=-1`) | Check `ray logs` and per-node memory ([Ray Cluster](../../infrastructure/ray.md#monitoring)) |
 

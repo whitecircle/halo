@@ -32,7 +32,7 @@ Halo is an open-source framework built by [White Circle](https://whitecircle.com
 
 The same codebase runs on one GPU or across multiple nodes, with expert, context, tensor, expert-tensor and pipeline parallelism (EP, CP, TP, ETP, PP), FSDP2, fused kernels, BF16 training, and distributed rollouts.
 
-Halo trains Hugging Face models directly. Checkpoints still load with `from_pretrained`, and the EP layer a MoE family adds is under 90 lines for every family but Inkling 2, at 117, and GPT-OSS, at 168 ([Model Integration Cost](human-docs/model-integration-cost.md)).
+Halo trains Hugging Face models directly. Checkpoints still load with `from_pretrained`, and the EP layer a MoE family adds is under 90 lines for every family but Inkling 2, at 127, and GPT-OSS, at 168 ([Model Integration Cost](human-docs/model-integration-cost.md)).
 
 On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.10–1.12× Megatron Bridge, 1.47× TRL 1.17.1 and 1.9–2.0× NeMo AutoModel 0.7.0, and Qwen3.5-122B-A10B at 1.50× TRL and 1.7–1.9× NeMo; it trails a tuned Megatron by 11.5% on dense Qwen3.5-9B at 64k ([Benchmarks](#benchmarks)). It runs 1.11–2.07× as fast as Halo 1.1.0 on the twelve shapes benchmarked against it.
 
@@ -79,7 +79,7 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-11-30 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
+- **2026-12-01 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
   takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
   ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
   [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).

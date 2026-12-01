@@ -1,21 +1,21 @@
 # GLM-5 Next
 
-`Glm5NextForConditionalGeneration` (`zai-org/GLM-5.3-Flash`) — 321B total / 18B active composite VLM, native in transformers (`model_type` `glm5_next`, text tower `glm5_next_text`; no remote code). 45 text layers mix KDA linear attention with DeepSeek sparse attention, hyper-connections widen the cross-layer residual 4×, and a 288-expert sigmoid-routed MoE carries most of the parameters.
+`Glm5NextForConditionalGeneration` (`zai-org/GLM-5.3-Flash`) is a composite VLM with 321B total and 18B active parameters, native in transformers (`model_type` `glm5_next`, text tower `glm5_next_text`; no remote code). 45 text layers mix KDA linear attention with DeepSeek sparse attention, hyper-connections widen the cross-layer residual 4×, and a 288-expert sigmoid-routed MoE carries most of the parameters.
 
-Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). Pipeline parallelism takes the text tower only (`GLM5_NEXT_PP`): a text-only run of the composite is admitted and re-emits the vision tower in every checkpoint, image data is refused, and no stage may begin on a `shared` DSA indexer layer ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
+Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). Pipeline parallelism takes the text tower only (`GLM5_NEXT_PP`), and no stage may begin on a `shared` DSA indexer layer ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
 ## Architecture
 
-- **Attention interleave** — 34 `Glm5NextTextLinearAttention` layers (KDA: depthwise conv1d k=4 + delta-rule scan) and 11 `Glm5NextTextAttention` layers (`indexed_attention`: MLA with `q_lora_rank` 1536 / `kv_lora_rank` 512, qk 256 **NoPE**), 1-in-4 from index 3.
+- **Attention interleave.** 34 `Glm5NextTextLinearAttention` layers (KDA: depthwise conv1d k=4 and a delta-rule scan) and 11 `Glm5NextTextAttention` layers (`indexed_attention`: MLA with `q_lora_rank` 1536 / `kv_lora_rank` 512, qk 256 NoPE) interleave, a DSA layer every fourth from index 3.
 
-    No text layer applies a position encoding: the config refuses a non-zero `qk_rope_head_dim`, and the top-2048 `Glm5NextTextIndexer` applies no rotary either, so position reaches a DSA layer only through the indexer's pool boundaries. `layer_types` spells `"linear_attention"`, which is what the CP gate reads.
+    No text layer applies a position encoding: the config refuses a non-zero `qk_rope_head_dim`, and the top-2048 `Glm5NextTextIndexer` applies no rotary either, so position reaches a DSA layer only through the indexer's pool boundaries. The CP gate reads `layer_types`, which spells `"linear_attention"`.
 
-- **Hyper-connections** (`hc_mult: 4`, `hc_sinkhorn_iters: 20`, `hc_eps: 1e-6`) — per-layer `hc_attn_*` / `hc_ffn_*` tensors route a 4×-widened residual state across layers; the mHC mapping (Sinkhorn-projected combine matrix) computes in fp32 by upcasting its inputs and `fn` inside the forward, and the model declares `_is_stateful = True`. On CUDA the mapping and the mix run on the [hyper-connection kernels](../optimization/hyper-connection-kernels.md), and together they take about a sixth of their time on upstream's forwards ([Throughput](#throughput)).
-- **MoE** — 288 routed experts, sigmoid top-8 `noaux_tc` (`n_group` 1 → plain top-k), `norm_topk_prob: true`, `routed_scaling_factor: 2.5`, 1 shared expert, `moe_intermediate_size` 2048; the first 3 layers are dense.
+- **Hyper-connections** (`hc_mult: 4`, `hc_sinkhorn_iters: 20`, `hc_eps: 1e-6`). Per-layer `hc_attn_*` / `hc_ffn_*` tensors route a 4×-widened residual state across layers. The mHC mapping (a Sinkhorn-projected combine matrix) computes in fp32 by upcasting its inputs and `fn` inside the forward, and the model declares `_is_stateful = True`. On CUDA the mapping and the mix run on the [hyper-connection kernels](../optimization/hyper-connection-kernels.md), and together they take about a sixth of their time on upstream's forwards ([Throughput](#throughput)).
+- **MoE.** 288 routed experts, sigmoid top-8 `noaux_tc` (`n_group` 1, so plain top-k), `norm_topk_prob: true`, `routed_scaling_factor: 2.5`, 1 shared expert, `moe_intermediate_size` 2048; the first 3 layers are dense.
 
     `swiglu_limit: 10.0` clamps the GLU; the EP layer runs its own fused Triton clamped SwiGLU (`GluCombine.clamped_silu`, bound as a runtime kernel argument), latched into the generic fused-GLU seam the same way DeepSeek-V4 does ([GLM-4 → Fused SwiGLU](glm4.md#fused-swiglu)).
 
-- **MTP** — the checkpoint ships one MTP layer (index 45); transformers drops it on load (`_keys_to_ignore_on_load_unexpected`), so every export ships without it. `mtp_loss_weight` [refuses the family](../optimization/mtp-heads.md): its decoder class builds `attn_hc` and `ffn_hc` layers the release's tail lacks, and the release stores the tail in fp8.
+- **MTP.** The checkpoint ships one MTP layer (index 45); transformers drops it on load (`_keys_to_ignore_on_load_unexpected`), so every export ships without it. `mtp_loss_weight` [refuses the family](../optimization/mtp-heads.md): its decoder class builds `attn_hc` and `ffn_hc` layers the release's tail lacks, and the release stores the tail in fp8.
 
 ## Checkpoint conversion
 
@@ -27,38 +27,39 @@ HF_HOME=$D/hf python scripts/before_training/convert_glm5_bf16.py \
     --model_id zai-org/GLM-5.3-Flash --output_dir $D/models/GLM-5.3-Flash-BF16
 ```
 
-Budget ~330 GB download cache + ~650 GB output; the conversion streams shard-by-shard, so host RAM stays bounded by `--max_shard_size`. Unquantized tensors keep their stored dtype, and the emitted `config.json` drops its `quantization_config`.
+Budget about 330 GB of download cache and 650 GB of output. The conversion streams shard by shard, so host RAM stays bounded by `--max_shard_size`. Unquantized tensors keep their stored dtype, and the emitted `config.json` drops its `quantization_config`.
 
-The family's fp32 pins are transformers' `_keep_in_fp32_modules_strict`: `e_score_correction_bias`, `conv1d`, `dt_bias`, `A_log`, and each hyper-connection's `base` and `scale` (`attn_hc.*` and `ffn_hc.*`, the hub's `hc_attn_*` and `hc_ffn_*`). The hyper-connections' `fn` matrices are not among them. Every training loader casts the pinned parameters to the run dtype unless `fp32_non_ep_params` keeps them as fp32 masters ([Load precision](README.md#load-precision)), while the `e_score_correction_bias` buffer stays fp32, and every toolkit save keeps each at its trained dtype (`save_dtype_caster`).
+The family's fp32 pins are transformers' `_keep_in_fp32_modules_strict`: `e_score_correction_bias`, the router's `gate.weight`, `conv1d`, `dt_bias`, `A_log`, and each hyper-connection's `base` and `scale` (`attn_hc.*` and `ffn_hc.*`, the hub's `hc_attn_*` and `hc_ffn_*`). The hyper-connections' `fn` matrices are not among them. Every training loader casts the pinned parameters to the run dtype unless `fp32_non_ep_params` keeps them as fp32 masters ([Load precision](README.md#load-precision)). The `e_score_correction_bias` buffer stays fp32, and every Halo save keeps each at its trained dtype (`save_dtype_caster`).
 
 ## Model loading
 
-The checkpoint is a composite VLM with **no text-only CausalLM sibling** in transformers, so `text_only_model` is refused for this family. The composite class loads through the shared VLM path; a text-only dataset still takes the text data path ([SFT — VLMs](../training-methods/sft.md#vision-language-models)).
+The checkpoint is a composite VLM with no text-only CausalLM sibling in transformers, so `text_only_model` is refused for this family. The composite class loads through the shared VLM path; a text-only dataset still takes the text data path ([SFT — VLMs](../training-methods/sft.md#vision-language-models)).
 
 ## EP layer
 
 `EPGlm5NextMoELayer` (`halo/distributed/expert_parallel/families/glm5_next.py`) replaces `Glm5NextTextMoE`.
 
-- Routing: sigmoid scores plus the fp32 `gate.e_score_correction_bias` on **selection only** (the routed weight comes from the unbiased scores), top-8, `norm_topk_prob`, then `routed_scaling_factor` — fp32 top-k weights, expert load recorded for balancing.
+- Routing: sigmoid scores plus the fp32 `gate.e_score_correction_bias` on selection only (the routed weight comes from the unbiased scores), top-8, `norm_topk_prob`, then `routed_scaling_factor`. The top-k weights are fp32, and the expert load is recorded for balancing.
 - Experts: fused `Glm5NextTextExperts.gate_up_proj [E, 2M, H]` / `down_proj [E, H, M]` in-module. The hub spells them per-expert (`experts.{i}.gate_proj/up_proj/down_proj`); transformers' weight converter restores the fused layout on load and, on a `save_pretrained` with no EP layer, the per-expert spelling on save.
 
-    An EP-gathered save writes the hub's vendor namespace (`hc_attn_*`, the KDA `f_a_proj`/`A_log` family, the split `q/k/v_conv1d`) and the experts per expert (`FUSED_SPLIT_PER_EXPERT`), the hub checkpoint's own layout, so no un-fuse step follows. A checkpoint saved before that carries the fused pair: `unfuse_moe_experts.py` still converts it, and the lazy loaders and `from_pretrained` read either layout.
+    An EP-gathered save writes the hub's vendor namespace (`hc_attn_*`, the KDA `f_a_proj`/`A_log` family, the split `q/k/v_conv1d`) and the experts per expert (`FUSED_SPLIT_PER_EXPERT`), the hub checkpoint's own layout, so no un-fuse step follows. `unfuse_moe_experts.py` converts a checkpoint that carries the fused pair, and the lazy loaders and `from_pretrained` read either layout.
 
 - Shared expert: one `Glm5NextTextMLP`, replicated per rank, added after DeepEP combine.
-- The 3 dense leading layers keep their plain MLP — EP swaps MoE blocks only.
+- The 3 dense leading layers keep their plain MLP, since EP swaps MoE blocks only.
 
 ETP uses the shared fused-GLU helper: at `expert_tp_size > 1` the gate/up halves store as separate shards ([ETP](../parallelism/expert-tensor-parallelism.md#limitations)).
 
-EP loads take the lazy safetensors path. The hub checkpoint keeps a vendor namespace (hc tensors, the KDA `forget_gate` family, a three-source `q/k/v_conv1d → conv1d` merge, per-expert projections), and the lazy loaders plan their keys on transformers' `glm5_next` conversion, as `from_pretrained` does, while fusing only this rank's experts, bit-exact against `from_pretrained` (`tests/gpu/parallelism/ep/test_lazy_load_converted.py`).
+EP loads take the lazy safetensors path. The hub checkpoint keeps a vendor namespace (hc tensors, the KDA `forget_gate` family, a three-source `q/k/v_conv1d → conv1d` merge, per-expert projections). The lazy loaders plan their keys on transformers' `glm5_next` conversion, as `from_pretrained` does, and fuse only this rank's experts, bit-exact against `from_pretrained` (`tests/gpu/parallelism/ep/test_lazy_load_converted.py`).
 
-There is no full-model host residency at 321B ([host RAM under the lazy path](../parallelism/large-scale-scenarios.md#other-300b-class-checkpoints)): ~628 GB of page cache node-wide at ep8 (the bf16 conversion minus the MTP tail, shared by the 8 ranks), a 73–75 GiB host RSS peak per rank while its shard handles are open, and 2.3 GiB after. The per-expert gate+up fusion's 2× transient (~1.2 GB per layer) is on the GPU.
-
+There is no full-model host residency at 321B ([host RAM under the lazy path](../parallelism/large-scale-scenarios.md#other-300b-class-checkpoints)): about 628 GB of page cache node-wide at ep8 (the bf16 conversion minus the MTP tail, shared by the 8 ranks), a 73–75 GiB host RSS peak per rank while its shard handles are open, and 2.3 GiB after. The per-expert gate+up fusion's 2× transient (about 1.2 GB per layer) is on the GPU.
 
 ## RL weight sync
 
 Online and environmental GRPO sync the family into both pinned engines (vLLM 0.32.0 `Glm5NextForConditionalGeneration`, SGLang 0.5.22 `Glm5NextForConditionalGeneration`). The push sends the hub spelling: per-expert `gate_proj`/`up_proj`/`down_proj` and the shared expert, the KDA `q`/`k`/`v` projections, `b`/`f_a`/`g_a`/`f_b`/`g_b`, the split `q_conv1d`/`k_conv1d`/`v_conv1d` that the reverse of transformers' `conv1d` merge produces, the DSA indexer, the `hc_attn_*`/`hc_ffn_*` tensors, the router weight and the vision tower. `gate.e_score_correction_bias` stays out while `moe_balancing: none`: vLLM skips it on reload and SGLang keeps the launch value. `tests/cpu/grpo/test_glm5_next_engine_loader_names.py` holds the push to the names both loaders map, recorded from the images.
 
-SGLang's hyper-connection path reads `hc_attn_fn`/`hc_ffn_fn` live on every forward (`hc_norm_weight=None`), so it has no cached padded copy of the mix weight to go stale, unlike [Qwen3.8-Flash-Next](qwen4_exp.md#rl-weight-sync). The rows of `tests/gpu/trainers/grpo/test_weight_push_exact.py --family glm5_next` serve a tiny random checkpoint written by `--write-checkpoint` (its config carries the release keys both engines read and transformers' class does not declare, such as `mhc` and `index_kpool_compress`, and the release's attention, indexer and KDA head dims, which the engines' sparse-MLA and indexer kernels gate, and the release's vision patch, merge, image and head sizes, which the engines' processors and vision rotary gate; layers, experts, hidden size, vision depth and vocabulary stay tiny) and hold it to a bit-identical unchanged push, a scaled control, and one real optimizer step; none has run against a live server yet. The name-for-name `--reach` rows leave the family out, since scaling an indexer weight cannot move the log-probs.
+SGLang's hyper-connection path reads `hc_attn_fn`/`hc_ffn_fn` live on every forward (`hc_norm_weight=None`), so it has no cached padded copy of the mix weight to go stale, unlike [Qwen3.8-Flash-Next](qwen4_exp.md#rl-weight-sync).
+
+The rows of `tests/gpu/trainers/grpo/test_weight_push_exact.py --family glm5_next` serve a tiny random checkpoint written by `--write-checkpoint`. They hold it to a bit-identical unchanged push, a scaled control and one real optimizer step; none has run against a live server. Its config carries the release keys both engines read and transformers' class does not declare, such as `mhc` and `index_kpool_compress`. It also carries the release's attention, indexer and KDA head dims, which the engines' sparse-MLA and indexer kernels gate, and the release's vision patch, merge, image and head sizes, which the engines' processors and vision rotary gate. Layers, experts, hidden size, vision depth and vocabulary stay tiny. The name-for-name `--reach` rows leave the family out, since scaling an indexer weight cannot move the log-probs.
 
 Serving flags for the two engines (set through `SGLANG_EXTRA_ARGS` / `VLLM_EXTRA_ARGS` in [Rollout Servers](../infrastructure/rollout-servers.md)):
 
@@ -70,7 +71,7 @@ Serving flags for the two engines (set through `SGLANG_EXTRA_ARGS` / `VLLM_EXTRA
 
 An env-GRPO run pins `jinja-templates/glm/glm5.3-reasoning-effort.jinja` with `force_chat_template: true` and serves
 the same file ([Chat template](../training-methods/async-grpo/episodes.md#chat-template)). It is the hub template with its
-effort turn (`<|system|>Reasoning Effort: …`, ahead of the tools) stating the episode's `reasoning_effort` as every
+effort turn (`<|system|>Reasoning effort: <level>.`, ahead of the tools) stating the episode's `reasoning_effort` as every
 effort template writes it ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)). The
 hub's own turn reads `low` and `high` and states `Max` for any other level, so it would rank `medium` above `high`.
 With no level this template renders no effort turn, where the hub's states `Max`. Everything else renders as the hub
@@ -89,13 +90,13 @@ family's other server flags under [RL weight sync](#rl-weight-sync).
 
 ## Router balancing
 
-The router carries a native fp32 `e_score_correction_bias` buffer — GLM-4's exact slot — and the forward honors `output_router_logits`, so `moe_balancing: auto` resolves to `aux_loss` (the Laguna case), whose switch-style aux loss softmaxes the raw router logits and so balances the unbiased routing, not the selection `e_score_correction_bias` shifts. Explicit `bias_update` adopts the native buffer instead: [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) sign-updates it, and the buffer exports with every checkpoint, so a served copy routes on it.
+The router carries a native fp32 `e_score_correction_bias` buffer, the slot GLM-4 has, and the forward honors `output_router_logits`, so `moe_balancing: auto` resolves to `aux_loss` (the Laguna case). Its switch-style aux loss softmaxes the raw router logits, so it balances the unbiased routing, not the selection `e_score_correction_bias` shifts. Explicit `bias_update` adopts the native buffer instead: [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback) sign-updates it, and the buffer exports with every checkpoint, so a served copy routes on it.
 
 ## Attention
 
-Upstream declares `_supports_flash_attn = False`; SDPA is the only fast backend — pin `attn_implementation: sdpa` (the resolver diverts any flash request there itself). The KDA layers run their own linear-attention kernels regardless of the backend choice, and their autotune picks can move a run's logits across fresh caches ([Docker](../infrastructure/docker.md#baked-in-environment-variables)); they reach `fla` through the hub-kernel funnel the toolkit repairs, and on Blackwell share the delta-rule state kernel, which fla autotunes only over its `num_warps=2` configs there ([Qwen3.5 → Linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) — without the repair the funnel silently captures the torch scan.
+Upstream declares `_supports_flash_attn = False`, so SDPA is the only fast backend: pin `attn_implementation: sdpa` (the resolver diverts any flash request there itself). The KDA layers run their own linear-attention kernels regardless of the backend choice, and their autotune picks can move a run's logits across fresh caches ([Docker](../infrastructure/docker.md#baked-in-environment-variables)); They reach `fla` through the hub-kernel funnel Halo repairs, without which the funnel silently captures the torch scan. On Blackwell they share the delta-rule state kernel, which fla autotunes only over its `num_warps=2` configs there ([Qwen3.5 → Linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)).
 
-The 11 DSA layers keep `config._attn_implementation == "sdpa"` and its boolean `[B, 1, S, S]` mask, but on Blackwell the `sdpa` slot of `modeling_glm5_next` holds `masked_matmul_attention` (`halo/models/attention/masked_matmul.py`, [how it works](../optimization/flash-attention.md#masked-matmul-attention)). Any call it does not serve goes to the library's SDPA. `HALO_DSA_MATMUL` defaults off on other GPUs, and `0` keeps stock SDPA throughout. On Hopper under a cuDNN before 9.26, stock SDPA runs these layers on the mem-efficient kernel, as the cuDNN SDPA guard turns cuDNN off, which makes their backward about 4.7 times slower than cuDNN's on H200; `HALO_DSA_MATMUL=1` runs the masked matmul kernel there ([timings](../optimization/flash-attention.md#masked-matmul-attention)). A [tree](#tree-packing) forward carrying a plan attends in its own forward and never reaches this slot.
+The 11 DSA layers keep `config._attn_implementation == "sdpa"` and its boolean `[B, 1, S, S]` mask, but on Blackwell the `sdpa` slot of `modeling_glm5_next` holds `masked_matmul_attention` (`halo/models/attention/masked_matmul.py`, [how it works](../optimization/flash-attention.md#masked-matmul-attention)). Any call it does not serve goes to the library's SDPA. `HALO_DSA_MATMUL` switches it ([Configuration Reference](../reference/configuration-reference.md#environment-variables)), and `0` keeps stock SDPA throughout. On Hopper under a cuDNN before 9.26, stock SDPA runs these layers on the mem-efficient kernel, as the cuDNN SDPA guard turns cuDNN off, which makes their backward about 4.7 times slower than cuDNN's on H200; `HALO_DSA_MATMUL=1` runs the masked matmul kernel there ([timings](../optimization/flash-attention.md#masked-matmul-attention)). A [tree](#tree-packing) forward carrying a plan attends in its own forward and never reaches this slot.
 
 A DSA query reads about 1,900 keys, at most 2,051, under a mask as wide as the row. Torch's mem-efficient kernel is a general one: it scores every key of the row, and its backward costs about 7.4× its forward. The matmul kernel runs a forward, its recompute and a backward 4.95× faster at 8k and 5.13× at 16k ([numbers](../optimization/flash-attention.md#masked-matmul-attention)).
 
@@ -123,15 +124,15 @@ Both kernels on, with torch's general kernel and upstream's hyper-connections in
 - Raising `max_length` still costs tok/s, 16% from 8k to 16k against 30% on the general kernels: a query's keys are capped at 2,051, while each tile's forward still scores its crop up to its last selected key.
 - MFU charges a DSA layer `index_topk`, 2,048 keys, plus the pooled indexer.
 
-![One LoRA step at EP8 and 8,192 tokens by part, sorted by what each takes now: DSA attention 21.91 s to 4.63 s, MoE compute 4.50 s on both, MoE router, dispatch and combine 3.99 s to 3.67 s, KDA conv, projections, gate and output 3.28 s to 3.27 s, KDA scan 3.06 s on both, DSA projections, indexer and mask 1.84 s to 1.83 s, everything else 1.97 s to 1.78 s, hyper-connection weights 7.17 s to 1.31 s, hyper-connection mix 3.39 s to 0.44 s](../assets/benchmarks/glm_step_split.png)
+![One LoRA step at EP8 and 8,192 tokens by part, sorted by what each takes with both kernels on: DSA attention 21.91 s to 4.63 s, MoE compute 4.50 s on both, MoE router, dispatch and combine 3.99 s to 3.67 s, KDA conv, projections, gate and output 3.28 s to 3.27 s, KDA scan 3.06 s on both, DSA projections, indexer and mask 1.84 s to 1.83 s, everything else 1.97 s to 1.78 s, hyper-connection weights 7.17 s to 1.31 s, hyper-connection mix 3.39 s to 0.44 s](../assets/benchmarks/glm_step_split.png)
 
 On a per-part clock, which adds about 2.6 s, that step takes 24.5 s against 51.1. DSA attention (18.9%) and MoE compute (18.4%) are its largest parts, then MoE router, dispatch and combine (15.0%), KDA conv, projections, gate and output (13.4%) and the KDA scan (12.5%). Every expert call runs grouped GEMM, with no per-expert loop.
 
 ## Limitations
 
-- **CP** — 34 of 45 layers are a KDA linear recurrence over the sequence axis; validation rejects both the `Glm5NextTextLinearAttention` module and any `layer_types` containing `"linear_attention"` ([Context Parallelism](../parallelism/context-parallelism.md#supported-model-architectures)).
-- **TP** — no shard plan: the DSA indexer and the KDA projections have no sound sharding, so a `tensor_parallel_size > 1` run is rejected (zero shardable layers).
-- **Packing** — flat packing isolates neither layer type: both receive only the 2D padding mask, so the DSA layers attend across the documents of a packed row and the KDA conv/scan carries state across them ([Collators](../data/collators.md#document-isolation-under-packing)). The family runs no varlen backend, so `dense_packing_leaks` on its spec refuses flat `packing` whatever `allow_cross_document_linear_attention` says, and `padding_free` is refused on SDPA as well; so is packing under pipeline parallelism ([PP packing](../parallelism/pipeline-parallelism.md#packing)). [Tree packing](#tree-packing) isolates both layer types; otherwise train on padded rows.
+- **CP.** 34 of 45 layers are a KDA linear recurrence over the sequence axis; validation rejects both the `Glm5NextTextLinearAttention` module and any `layer_types` containing `"linear_attention"` ([Context Parallelism](../parallelism/context-parallelism.md#supported-model-architectures)).
+- **TP.** No shard plan: the DSA indexer and the KDA projections have no sound sharding, so a `tensor_parallel_size > 1` run is rejected (zero shardable layers).
+- **Packing.** Flat packing isolates neither layer type: both receive only the 2D padding mask, so the DSA layers attend across the documents of a packed row and the KDA conv/scan carries state across them ([Collators](../data/collators.md#document-isolation-under-packing)). The family runs no varlen backend, so `dense_packing_leaks` on its spec refuses flat `packing` whatever `allow_cross_document_linear_attention` says, and `padding_free` is refused on SDPA as well; so is packing under pipeline parallelism ([PP packing](../parallelism/pipeline-parallelism.md#packing)). [Tree packing](#tree-packing) isolates both layer types; otherwise train on padded rows.
 
 ## Tree packing
 
@@ -163,4 +164,4 @@ it keeps the `Reasoning Effort` line and each turn's `<think>` block as served, 
 own, and the row maps close the last assistant turn it leaves open with the role marker the template writes after
 such a turn ([Collators](../data/collators.md#eos-pad-and-the-response-template)).
 
-The config points `model_name_or_path` at the BF16 conversion output above. Full fine-tuning takes two 8-GPU machines ([rates](#throughput)), through `pp2 × ep8` on padded rows or cross-node EP (`ep_scope: global`, e.g. EP=16 across 2×8), where the Gin dispatch ceiling caps `per_device_train_batch_size × max_length` at 8192 tokens/rank ([DeepEP](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)).
+The config points `model_name_or_path` at the BF16 conversion output above. Full fine-tuning takes two 8-GPU machines ([rates](#throughput)), through `pp2 × ep8` on padded rows or cross-node EP (`ep_scope: global`, such as EP=16 across two machines), where the Gin dispatch ceiling caps `per_device_train_batch_size × max_length` at 8192 tokens/rank ([DeepEP](../infrastructure/deepep.md#expert-parallelism-over-aws-efa)).

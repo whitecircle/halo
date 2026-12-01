@@ -3,8 +3,7 @@
 Multi-node training spans DP, EP and PP across machines connected by an RDMA network (InfiniBand, RoCE or AWS EFA), with TP, CP
 and ETP kept inside each NVLink domain. `ParallelismConfig` (`halo/distributed/parallelism_config.py`)
 validates every combination against the [supported-axis allowlist](README.md#supported-combinations)
-and the refusals in `halo/distributed/parallelism_rules.py`; this page adds the locality rules, the
-storage split and what has run on real machines.
+and the refusals in `halo/distributed/parallelism_rules.py`.
 
 Runnable launches, SLURM, and troubleshooting live in [Launch Recipes](launch-recipes.md).
 
@@ -19,13 +18,13 @@ Runnable launches, SLURM, and troubleshooting live in [Launch Recipes](launch-re
 | PP | cross-domain (the only axis meant to be) | stage boundaries fall on domain boundaries, so `pp_size` divides the domain count ([Pipeline Parallelism](pipeline-parallelism.md)) |
 | DP | automatic | what the other axes leave ([Stacking the dimensions](README.md#stacking-the-dimensions)) |
 
-EP is **orthogonal** to DP — it routes tokens to experts and returns them to their originating
-ranks, so EP never reduces DP.
+EP is orthogonal to DP: it routes tokens to experts and returns them to their originating ranks, so
+EP never reduces DP.
 
 **NVLink domain vs OS node:** on a standard cluster the NVLink domain is the OS node (≤8 GPUs), so
 `nvlink_domain_size == gpus_per_node` and "node-local" means the OS node. On GB200/GB300 NVL72 the
-fabric spans the rack (72 GPUs across 18 OS nodes); set `NVLINK_DOMAIN_SIZE` to run
-NVLink-wide TP/CP/EP — see [NVL72](#gb200gb300-nvl72-multi-node-nvlink).
+fabric spans the rack (72 GPUs across 18 OS nodes); set `NVLINK_DOMAIN_SIZE` to run NVLink-wide
+TP/CP/EP ([NVL72](#gb200gb300-nvl72-multi-node-nvlink)).
 
 | Term | Definition |
 |------|------------|
@@ -33,9 +32,6 @@ NVLink-wide TP/CP/EP — see [NVL72](#gb200gb300-nvl72-multi-node-nvlink).
 | `ep_group_size` | Full EP process group = `ep_size * expert_tp_size` (auto-computed) |
 | `data_parallel_size` | Distinct batches per step (the DP row above); drives DataLoader sharding |
 | `nvlink_domain_size` | GPUs reachable over NVLink (= `gpus_per_node`, or `NVLINK_DOMAIN_SIZE` on NVL72) |
-
-Gradient-sync scope follows the mode — the world or the EP group
-([below](#gradient-synchronization)).
 
 ## Node-local vs cross-node EP
 
@@ -46,7 +42,7 @@ Gradient-sync scope follows the mode — the world or the EP group
 
 Cross-node EP uses the **column-block** layout (`CrossNodeLayout`, `halo/distributed/group_layout.py`): each group spans
 every domain with a contiguous device block per domain, and the group-relative rank is
-`rdma_rank * members_per_domain + nvl_rank` — what DeepEP's internode transport expects. Contiguity
+`rdma_rank * members_per_domain + nvl_rank`, the order DeepEP's internode transport expects. Contiguity
 is mandatory because DeepEP's intranode P2P kernel addresses CUDA IPC peers by device offset.
 
 ```text
@@ -71,14 +67,14 @@ on such a group is refused before the load ([Determinism](expert-parallelism.md#
 
 ### Deferred cross-replica sync
 
-**Every multi-EP-group topology defers**, single-node ones included, and so does every PP run.
+Every multi-EP-group topology defers, single-node ones included, and so does every PP run.
 `EPConfig.sweep_reduces_across_replicas` is `num_ep_groups > 1` or `pp_size > 1`, minus the FSDP-managed-expert
 case: `fsdp_shard_ep1_experts` at `ep_group_size == 1`, where FSDP2's reduce-scatter over the DTensor
 experts is already the sole sync and deferring on top would double-sync it.
 
 It carries no node-count term: single-domain `ep2` (four groups on 8 GPUs) and `ep2+tp2` defer
-exactly as node-local `ep8×2` does. Under a deferred topology **no in-backward EP grad hook registers
-at all**, expert and router alike, and every average runs in one post-backward sweep
+exactly as node-local `ep8×2` does. Under a deferred topology no in-backward EP grad hook registers,
+expert or router, and every average runs in one post-backward sweep
 (`DistributedTrainerMixin._run_deferred_grad_sweep`).
 
 Two things keep the hooks out of it. A post-accumulate hook fires only where a grad accumulated, so a
@@ -86,17 +82,17 @@ rank whose dispatch delivered no tokens for a layer never enters the collective 
 already waiting in. And an in-backward all-reduce of different membership races each group's
 intra-group DeepEP combine: rank-inconsistent collective order deadlocks.
 
-The sweep agrees each bucket's membership over that bucket's reduce group instead: a param some rank
+The sweep agrees each bucket's membership over that bucket's reduce group instead: a parameter some rank
 of the group touched is zero-filled where absent, and one no rank touched keeps no gradient, so the
 optimizer applies no weight decay to it. The TP and QLoRA sweeps agree theirs the same way. A
 single-group EP run keeps its router hooks, and the same sweep runs only its expert leg there
 (`EPConfig.runs_post_backward_sweep`): a divide by `world_size / expert_tp_size` with no collective.
 
-`EPConfig.is_deferred_dp` is narrower and **multi-domain only** — `num_ep_groups > 1`,
-`ep_group_size > 1`, more than one NVLink domain, no expert-TP. (Attention TP needs no term of its
-own: `ParallelismConfig` rejects multi-domain multi-group EP+TP at config time.) It does not gate the
-sweep. It decides that FSDP shards the non-expert params over `process_group` (the EP group) instead
-of the DP world, which is what adds the third leg below.
+`EPConfig.is_deferred_dp` is narrower and holds on several domains only: `num_ep_groups > 1`,
+`ep_group_size > 1`, more than one NVLink domain, no expert-TP. Attention TP needs no term of its
+own, since `ParallelismConfig` refuses multi-domain multi-group EP+TP at config time. It does not gate
+the sweep. It makes FSDP shard the non-expert parameters over `process_group` (the EP group) instead
+of the DP world, which adds the third leg below.
 
 The sweep lands every grad at the `/world_size` DP average over the whole job (over the stage
 under PP, whose ranks then stand for `world_size`):
@@ -108,21 +104,21 @@ under PP, whose ranks then stand for `world_size`):
     same batch, so they are not DP replicas; at `expert_tp_size == 1` the divisor is just
     `world_size`.
 
-- router, replicated EP submodules and plain non-EP params: `all_reduce(AVG)` over the world.
-- non-expert FSDP shards, **`is_deferred_dp` only**: `all_reduce(AVG)` over the replica group, since
+- router, replicated EP submodules and plain non-EP parameters: `all_reduce(AVG)` over the world.
+- non-expert FSDP shards, under `is_deferred_dp` only: `all_reduce(AVG)` over the replica group, since
   the reduce-scatter averaged them within the EP group alone. Everywhere else it already spanned the
   full DP scope, so they are left untouched.
 
-`ep_group_size`-way FSDP × `num_ep_groups`-way replica average = `world_size`-way DP. The sweep is
-enforced once per optimizer step — its expert `SUM / world_size` leg is not idempotent, so a second
-pass raises rather than halving every expert gradient.
+`ep_group_size`-way FSDP × `num_ep_groups`-way replica average = `world_size`-way DP. The sweep runs
+once per optimizer step. Its expert `SUM / world_size` leg is not idempotent, so a second pass raises
+rather than halving every expert gradient.
 
 Deferral does not rescue single-domain multi-group EP wider than 2 ranks, which is refused instead
 ([why](expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)).
 
 ## Configuration matrix
 
-**2 nodes × 8 GPUs (16 total)** (single-node DP sizes follow [Stacking the dimensions](README.md#stacking-the-dimensions)):
+These layouts run on 2 nodes × 8 GPUs (16 total); DP follows [Stacking the dimensions](README.md#stacking-the-dimensions).
 
 | Config | EP | CP | TP | ETP | EP scope | DP |
 |--------|----|----|----|-----|----------|----|
@@ -138,49 +134,48 @@ Which other EP+TP, EP+CP and cross-domain EP+ETP layouts pass the config-time ch
 
 ## Gradient synchronization
 
-FSDP2 (`fully_shard`) syncs non-expert gradients; EP params go in `ignored_params`.
+FSDP2 (`fully_shard`) syncs non-expert gradients; EP parameters go in `ignored_params`.
 
 | Mode | Non-expert FSDP group | Expert gradients |
 |------|----------------------|------------------|
 | DP / CP / single-group EP / single-domain EP+CP | All ranks (1D, `world_size`) | The DeepEP combine already sums the group; the post-backward sweep only rescales |
-| Multi-group EP (no TP) — across domains (node-local EP, EP+CP) **or within one** (`ep_size=2`) | The **EP group** above one domain (`is_deferred_dp`), all ranks otherwise | One post-backward cross-replica sweep |
-| EP+TP (DP>1) | `(dp, tp)` mesh — per-TP-position DP groups | The combine, plus the sweep once the world holds several EP groups |
+| Multi-group EP (no TP), across domains (node-local EP, EP+CP) or within one (`ep_size=2`) | The EP group above one domain (`is_deferred_dp`), all ranks otherwise | One post-backward cross-replica sweep |
+| EP+TP (DP>1) | `(dp, tp)` mesh: per-TP-position DP groups | The combine, plus the sweep once the world holds several EP groups |
 
-**EP+TP groups:** TP params are DTensors with different shards per TP rank, so the world group would
+**EP+TP groups:** TP parameters are DTensors with different shards per TP rank, so the world group would
 mix gradient slices from different weight positions. Ranks sharing a TP position form a DP group:
 `[0,8], [1,9], …` for 2 nodes × 8 GPUs at TP=8.
 
-**CP:** syncs across all ranks whenever `cp_size > 1`, even at `data_parallel_size == 1` — each rank
-holds partial gradients from its sequence chunk. The CP loss carries a `cp_size` factor that cancels
-FSDP2's `1/world_size` average ([Context Parallelism → Loss computation](context-parallelism.md#loss-computation)).
+**CP:** syncs across all ranks whenever `cp_size > 1`, even at `data_parallel_size == 1`, because each
+rank holds partial gradients from its sequence chunk. The CP loss carries a `cp_size` factor that cancels
+the CP ranks' share of FSDP2's gradient average ([Context Parallelism → Loss computation](context-parallelism.md#loss-computation)).
 
-**HSDP (`--use_hsdp`):** the default 1D full-shard path sends every shard collective over RDMA. `--use_hsdp`
-switches to a 2D `(dp_replicate, dp_shard)` mesh that shards within each NVLink domain and
-replicates across domains, so only one gradient all-reduce crosses RDMA per backward (per step with
-[`fsdp_defer_grad_sync`](data-parallelism.md#deferred-gradient-reduce-fsdp_defer_grad_sync)). See
-[Data Parallelism → HSDP](data-parallelism.md#hsdp-hybrid-sharded-data-parallel). Rejected with EP,
-TP, EP+TP, and Expert-TP.
+**HSDP (`--use_hsdp`):** the default 1D full-shard path sends every shard collective over RDMA. HSDP
+shards within each NVLink domain and replicates across domains, so only one gradient all-reduce crosses
+RDMA per backward (per step with
+[`fsdp_defer_grad_sync`](data-parallelism.md#deferred-gradient-reduce-fsdp_defer_grad_sync)). Its mesh:
+[Data Parallelism → HSDP](data-parallelism.md#hsdp-hybrid-sharded-data-parallel). Refused with EP, TP
+or Expert-TP.
 
 **Multi-EP-group expert grad norm:** with `num_ep_groups > 1`, expert grad norms sum within each EP
 group only. The clip runs the deferred sweep first, so every replica already holds the same averaged
-expert grads and no `expert_replica_group` reduce runs. Non-expert DTensor shards (TP) and
+expert gradients and no `expert_replica_group` reduce runs. Non-expert DTensor shards (TP) and
 full-world FSDP shards are reduced over their own tiling group and counted once. The global norm is
 `sqrt(expert² + non_expert²)`, computed in `_compute_global_grad_norm`
 (`halo/trainers/parallelism/grad_clipping.py`).
 
 ## EP+TP mode
 
-TP (DTensor) shards attention within each NVLink domain; EP (DeepEP) distributes experts; FSDP2
-syncs DP across domains. Attention TP leaves `ep_group_size` at `ep_size`, so it adds no expert
+TP shards attention as DTensors within each NVLink domain, EP distributes experts through DeepEP, and
+FSDP2 syncs DP across domains. Attention TP leaves `ep_group_size` at `ep_size`, so it adds no expert
 sharding. DP = `world_size / tp_size`. Its rules: [Topology rules → EP+TP](README.md#topology-rules).
 
 Mechanism and load path: [tensor-parallelism.md](tensor-parallelism.md#eptp-mode).
 
 ![EP + TP on two nodes: each node runs a node-local TP group over NVLink while all 16 ranks form one global EP group whose DeepEP all-to-all crosses RDMA, and FSDP2 shards the non-expert parameters over the dp-2 per-TP-position pairs](../assets/diagrams/ep_multi_node_layout.png)
 
-Valid shapes: single node — `ep8/tp8` (DP 1), `ep8/tp4` (DP 2, one 8-rank EP group spanning two TP
-groups), `ep8/tp2` (DP 4) or `ep2/tp2` (DP 4); 2×8 — `ep16` global with `tp8` (DP 2), `tp4` (DP 4)
-or `tp2` (DP 8). At DP=1 there is no inter-node FSDP sync.
+Valid shapes on one node are `ep8/tp8` (DP 1), `ep8/tp4` (DP 2), `ep8/tp2` (DP 4) and `ep2/tp2`
+(DP 4). On 2 × 8 the EP group is one global `ep16`, with `tp8` (DP 2), `tp4` (DP 4) or `tp2` (DP 8).
 
 ## ParallelismConfig
 
@@ -193,35 +188,36 @@ config = ParallelismConfig(ep_size=8, tp_size=8, ep_scope="node")
 Fields, defaults and their `ParallelismArguments` spellings: [Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig).
 
 A hand-built config takes the same defaults as a YAML-built one. Derived fields: `data_parallel_size`,
-`stage_world_size`, `num_ep_groups` (per stage), `requires_rdma` (True only when the EP group spans more
-than one NVLink domain). `ep_config()` / `cp_config()` build the process groups.
+`stage_world_size`, `num_ep_groups` per stage, and `requires_rdma`, True only when the EP group spans
+more than one NVLink domain. `ep_config()` / `cp_config()` build the process groups.
 
 ## DeepEP inter-node communication
 
 `DeepEPDispatcher` (`halo/distributed/expert_parallel/deepep/dispatcher.py`) shares one lazily built
-`deep_ep.ElasticBuffer` across every MoE layer on an EP group (`HALO_EP_CAPACITY_DEDUP=0` gives each
-layer its own) and selects the transport from the EP topology: within one NVLink domain it uses the
-NVLink (non-Gin) path; across domains (`requires_rdma=True`, `EPConfig.spans_domains`) the NCCL Gin
-backend (GPU-Initiated Networking / RDMA, e.g. AWS EFA). The backend sets `EP_DISABLE_GIN` (`0`
-across domains, `1` within one) before its first buffer build; an explicit env value is honored.
+`deep_ep.ElasticBuffer` across every MoE layer on an EP group; `HALO_EP_CAPACITY_DEDUP=0` gives each
+layer its own. Within one NVLink domain it dispatches over the NVLink (non-Gin) path. Across domains,
+where `requires_rdma` and `EPConfig.spans_domains` hold, it uses the NCCL Gin backend (GPU-Initiated
+Networking over RDMA, e.g. AWS EFA). Before its first buffer build the backend sets `EP_DISABLE_GIN`
+(`0` across domains, `1` within one) unless the environment already sets it.
 
-NVLink carries the all-to-all several times faster than the network: a 4 GiB NCCL all-to-all
+NVLink carries the all-to-all several times faster than the network. A 4 GiB NCCL all-to-all
 reached 444 GB/s bus bandwidth on 2 and 608 GB/s on 4 GPUs of one B300 node
 ([GPU Training Theory → Small messages and large ones](../reference/gpu-training-theory.md#small-messages-and-large-ones)),
-and an NCCL all-to-all across two 8-GPU B300 nodes over EFA reaches about 173 GB/s
-([GPU Training Theory → Across nodes](../reference/gpu-training-theory.md#across-nodes)), so prefer `ep_scope="node"`
-unless you need maximum expert distribution. Cross-node EP holds fewer experts per GPU (GPT-OSS 20B on
+and one across two 8-GPU B300 nodes over EFA reaches about 173 GB/s
+([GPU Training Theory → Across nodes](../reference/gpu-training-theory.md#across-nodes)). Prefer
+`ep_scope="node"` unless you need maximum expert distribution. Cross-node EP holds fewer experts per GPU (GPT-OSS 20B on
 2 nodes × 8 B300: `ep16` global holds 2 experts per GPU against `ep8` node-local's 4).
 
 ## RDMA fabrics
 
-Cross-node EP and inter-node FSDP gradient sync ride the node's RDMA NIC. The toolkit sets **no**
-fabric env vars in code: NCCL (and libfabric, on EFA) read them from the process environment, so
-they belong in the launcher.
+Cross-node EP and inter-node FSDP gradient sync ride the node's RDMA NIC. Halo sets no fabric env
+vars in code: NCCL (and libfabric, on EFA) read them from the process environment, so they belong in
+the launcher.
 
-Every Halo image carries the `aws-ofi-nccl` plugin under NCCL's default plugin name, so it is tried
-on every host and yields to NCCL's built-in transports (IB, sockets) where libfabric finds no
-provider. The image also bakes `NCCL_IB_HCA=mlx5`.
+Every Halo image, the vLLM and SGLang servers included, carries one pinned GIN-capable `aws-ofi-nccl`
+build ([Docker → RDMA](../infrastructure/docker.md#rdma-networking-infiniband-and-efa)) under NCCL's
+default plugin name. NCCL tries it on every host, and it yields to the built-in transports (IB,
+sockets) where libfabric finds no provider. The image also bakes `NCCL_IB_HCA=mlx5`.
 
 The NGC base's `/etc/shinit_v2` sets `NCCL_NET_PLUGIN=ofi` when it detects EFA hardware, but only
 for a shell that sources it. An EFA job therefore sets the variable itself, and `NCCL_NET=Libfabric`
@@ -233,51 +229,48 @@ with it so a missing plugin fails instead of falling back to sockets; that is wh
 | InfiniBand / RoCE (Mellanox) | `ibstat` → `State: Active` | none; set `NCCL_IB_HCA` only for a non-default HCA |
 | AWS EFA | `fi_info -p efa` | `NCCL_NET_PLUGIN=ofi`, `NCCL_NET=Libfabric` |
 
-- **InfiniBand and RoCE** share the NCCL IB path and run on the baked defaults.
 - **AWS EFA is libfabric, not Mellanox.** On p6 instances the `mlx5` devices are no cross-node NCCL
-  path (NCCL falls back to TCP sockets). Every Halo image, the vLLM and SGLang servers included,
-  carries one pinned GIN-capable `aws-ofi-nccl` build ([Docker → RDMA](../infrastructure/docker.md#rdma-networking-infiniband-and-efa)).
-  `FI_PROVIDER=efa` and `FI_EFA_USE_DEVICE_RDMA=1` are the plugin's and libfabric's defaults.
+  path (NCCL falls back to TCP sockets). `FI_PROVIDER=efa` and `FI_EFA_USE_DEVICE_RDMA=1` are the
+  plugin's and libfabric's defaults.
 
     `NCCL_PROTO=simple` is optional; if set, set it on every rank of a communicator, a rollout
     server joining a weight-sync group included
-    ([why](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)). The **host** supplies
-    the EFA kernel driver and `/dev/infiniband`; pass them into the container (`--device`, not a
-    bind mount).
+    ([why](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)). The host supplies
+    the EFA kernel driver and `/dev/infiniband`; pass them into the container with `--device`, not a
+    bind mount.
 
-- **Rollout server on another node** — the server container takes the same fabric env through its
+- **Rollout server on another node:** the server container takes the same fabric env through its
   compose EFA overlay (`docker-compose.vllm.efa.yml` / `docker-compose.sglang.efa.yml`), the trainer
-  through `make ... EFA=1`; recipe, preflight and measured rates:
+  through `make ... EFA=1`. Recipe, preflight and measured rates:
   [Rollout Servers → Servers on other nodes](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa).
 
-- **Cross-node EP over EFA** additionally needs proxy GIN: `NCCL_GIN_TYPE=2` plus
-  `--device /dev/gdrdrv`. It is bound by proxy-GIN per-operation latency, not bandwidth, so a
+- **Cross-node EP over EFA** needs proxy GIN as well: `NCCL_GIN_TYPE=2` plus
+  `--device /dev/gdrdrv`. Proxy GIN's per-operation latency bounds it more than bandwidth does, so a
   narrower dispatch group beats a wider one; use it for MoE too large for one node.
 
     Measured EFA collective ceilings and the full GIN prerequisites:
     [DeepEP → AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa).
 
-- **Multi-homed nodes** — set `NCCL_SOCKET_IFNAME` to the fast NIC (the ENA interface on AWS, `ib0`
+- **Multi-homed nodes:** set `NCCL_SOCKET_IFNAME` to the fast NIC (the ENA interface on AWS, `ib0`
   on IB clusters) when the default route is the management network.
 
 ## Model loading
 
 Every rank reads the checkpoint itself, so every rank must find the same one. Before the first weight
-read, the policy load (the embedding backbone and the model-id load of SMPO, offline GRPO and the
-teacher-distillation student included) and every frozen reference or teacher load run
+read, every policy, frozen reference and teacher load, a trainer's own model-id load included, runs
 `resolve_model_source` (`halo/model_loading/parallel/model_source.py`):
 
 - The fetch runs main-rank-first under the input-filesystem scope: global rank 0 on a shared input
   filesystem, each node's local rank 0 under `DIST_INPUT_SHARED_FILESYSTEM=0`. It takes the
   repository's top-level files at the revision, where a model's config, tokenizer, weights and remote
   code sit, so the weight formats a repo also ships in subfolders (gpt-oss's `original/` and `metal/`)
-  stay on the Hub. The default
-  embedding backbone is the exception: a sentence-transformers pipeline keeps its modules in
-  subfolders, so it takes the whole repository, `onnx/` and `openvino/` exports included.
-  Offline (`HF_HUB_OFFLINE`) the fetching rank reads its cache like every other rank, so a pinned revision resolves from a complete cached snapshot.
+  stay on the Hub. The default embedding backbone is the exception: a sentence-transformers pipeline
+  keeps its modules in subfolders, so it takes the whole repository, `onnx/` and `openvino/` exports
+  included. Under `HF_HUB_OFFLINE` the fetching rank reads its cache like every other rank, so a pinned
+  revision resolves from a complete cached snapshot.
 - Every rank then resolves the source on its own node: the local directory, or the snapshot in its
-  Hub cache (`HF_HUB_CACHE`, under `HF_HOME` by default). The verdicts join over the c10d store, so per-node fetch skew
-  waits under `DIST_STORE_TIMEOUT_HOURS`, not the NCCL watchdog.
+  Hub cache (`HF_HUB_CACHE`, under `HF_HOME` by default). The verdicts join over the c10d store, so
+  per-node fetch skew waits under `DIST_STORE_TIMEOUT_HOURS`, not the NCCL watchdog.
 - A source some ranks cannot see raises on every rank and names them. The usual cause is a local
   checkpoint present on some nodes only; a shared input declaration over node-local `HF_HOME` is
   refused earlier, by the startup cache probe ([storage](#shared-vs-node-local-storage)).
@@ -324,8 +317,8 @@ so ranks sharing that cache never import a half-written module.
 ## Shared vs node-local storage
 
 Nodes either share one filesystem (NFS, Lustre, GPFS) or keep their own. `DIST_SHARED_FILESYSTEM`
-(default shared) declares it, and `DIST_INPUT_SHARED_FILESYSTEM` (model and dataset caches) and
-`DIST_OUTPUT_SHARED_FILESYSTEM` (checkpoints, `run.log`) split the read and write sides. A multi-node
+declares it, shared by default. `DIST_INPUT_SHARED_FILESYSTEM` overrides it for the read side (model
+and dataset caches) and `DIST_OUTPUT_SHARED_FILESYSTEM` for the write side (checkpoints, `run.log`). A multi-node
 run checks both declarations against the filesystem at startup and refuses a contradiction
 ([Filesystem Handling](../data/filesystem-handling.md)). On per-node output storage:
 
@@ -339,10 +332,11 @@ run checks both declarations against the filesystem at startup and refuses a con
 
 ## Verified topologies
 
-What has run on real machines. One-host simulations (a `ParallelismConfig` built with `gpus_per_node` /
-`nvlink_domain_size` below the world, so the domain-crossing branches execute over NVLink) cover the other
-rules on this page, simulated NVL72 domain sizes included; they prove the rank math and the gradient
-algebra, not the fabric. The 1.2.0 two-machine rows used per-node storage, not a shared filesystem.
+The table lists runs on real machines. One-host simulations cover the other rules on this page,
+simulated NVL72 domain sizes included: they build a `ParallelismConfig` with `gpus_per_node` /
+`nvlink_domain_size` below the world, so the domain-crossing branches execute over NVLink. They prove
+the rank math and the gradient algebra, not the fabric. The 1.2.0 two-machine rows used per-node
+storage.
 
 | Shape | Evidence |
 |---|---|
@@ -358,31 +352,31 @@ algebra, not the fabric. The 1.2.0 two-machine rows used per-node storage, not a
 
 ## GB200/GB300 NVL72 (multi-node NVLink)
 
-An NVL72 rack spans the NVLink/NVSwitch fabric across 72 GPUs on 18 OS nodes (4 GPUs each) as
-a single NVLink domain with direct GPU-to-GPU P2P across OS-node boundaries (MNNVL; NVIDIA's
-130 TB/s adds both directions over all 72 GPUs, 0.9 TB/s per GPU per direction). TP, EP, and CP can run NVLink-wide with no RDMA. The rack's Grace hosts are aarch64, and
-the published images are x86_64-only ([Docker](../infrastructure/docker.md)).
+An NVL72 rack is one NVLink domain of 72 GPUs on 18 OS nodes (4 GPUs each): its NVLink/NVSwitch
+fabric gives direct GPU-to-GPU P2P across OS-node boundaries (MNNVL). NVIDIA's 130 TB/s adds both
+directions over all 72 GPUs, 0.9 TB/s per GPU per direction. TP, EP and CP can run NVLink-wide with no
+RDMA. The rack's Grace hosts are aarch64, and the published images are x86_64-only
+([Docker](../infrastructure/docker.md)).
 
 Here the NVLink domain exceeds the OS node, so the two units diverge: `gpus_per_node`
 (`LOCAL_WORLD_SIZE`, 4) keys filesystem coordination, while `nvlink_domain_size` keys node-local
-TP/CP/EP/ETP grouping, EP's locality unit and `requires_rdma`. Set it to the NVLink partition size
-(72 for a full rack, or the clique size; on Kubernetes the `nvidia.com/gpu.clique` partition):
+TP/CP/EP/ETP grouping, EP's locality unit and `requires_rdma`. Set `NVLINK_DOMAIN_SIZE` to the NVLink
+partition size: 72 for a full rack, or the clique size (on Kubernetes the `nvidia.com/gpu.clique`
+partition).
 
 ```bash
 export NVLINK_DOMAIN_SIZE=72
 ```
 
-The toolkit then builds node-local EP/CP groups as contiguous blocks across the domain and sets
+Halo then builds node-local EP/CP groups as contiguous blocks across the domain and sets
 `requires_rdma=False` for EP within the domain. Leaving it unset caps node-local TP/CP/EP at
 `gpus_per_node=4`, and warns if it detects an NVLink fabric anyway. `requested_nvlink_domain_size`
 (`halo/distributed/nvlink.py`) is the variable's one reader: a malformed value warns, a non-positive
 one warns once, and either reads as unset.
 
-**The domain is the tiling unit, so every node-local width must divide it.** `tp_size`, `cp_size`,
-`expert_tp_size` and a node-scope `ep_group_size` are each required to divide `nvlink_domain_size`
-exactly (`_reject_tp`, `_reject_cp_locality`, `_reject_expert_tp`, `_reject_ep_group`). Groups
-are contiguous rank blocks, and a non-dividing width straddles a domain boundary while
-`requires_rdma` still reports False.
+The domain is the tiling unit: `tp_size`, `cp_size`, `expert_tp_size` and a node-scope
+`ep_group_size` must each divide `nvlink_domain_size` exactly. Groups are contiguous rank blocks, and a
+non-dividing width would straddle a domain boundary while `requires_rdma` still reports False.
 
 At `NVLINK_DOMAIN_SIZE=72` the legal widths are the divisors of 72
 (1, 2, 3, 4, 6, 8, 9, 12, 18, 24, 36, 72); 16, 32 and 64 are rejected at config time. Pure EP is
@@ -393,25 +387,24 @@ On a rack whose GPU count is not a power of two, declare the largest power-of-tw
 can use (`NVLINK_DOMAIN_SIZE=64` over 16 of the rack's 18 compute trays) and leave the remainder
 idle.
 
-Ranks disagreeing on `NVLINK_DOMAIN_SIZE` (a per-node drift builds different groups on different
-ranks) are rejected by `ParallelismConfig` itself, before any fabric read.
-`validate_nvlink_domain_against_fabric` (`halo/distributed/nvlink.py`) then cross-checks
-the declaration against hardware at config time.
+`ParallelismConfig` refuses ranks that disagree on `NVLINK_DOMAIN_SIZE` (a per-node drift builds
+different groups on different ranks) before any fabric read. `validate_nvlink_domain_against_fabric`
+(`halo/distributed/nvlink.py`) then cross-checks the declaration against hardware at config time.
 
-Both verdicts are per **domain**, taken from the gathered clique ids and node widths so every rank
-reaches the same one. A domain block spanning more than one fabric clique **raises**.
+Both verdicts are per domain, taken from the gathered clique ids and node widths so every rank
+reaches the same one. A domain block spanning more than one fabric clique raises.
 
-So does a block whose ranks all report no fabric while the declared domain exceeds their node: the
-case no clique comparison can see, since every fabric-less GPU reports the same sentinel (a mixed
-job, an NVL72 rack beside plain NVL8 trays, has both kinds).
+So does a block whose ranks all report no fabric while the declared domain exceeds their node. No
+clique comparison can see that case, since every fabric-less GPU reports the same sentinel; a mixed
+job, an NVL72 rack beside plain NVL8 trays, has both kinds.
 
-A clique wider than the declared domain **warns**: node-local parallelism is capped below the
-available NVLink width. If any rank cannot read its clique the check no-ops, keeping it rank-uniform.
+A clique wider than the declared domain warns: node-local parallelism is capped below the available
+NVLink width. If any rank cannot read its clique the check no-ops, keeping it rank-uniform.
 
 Each rank reads its clique id out of process through `nvidia-smi -q -i <pci_bus_id>`, never through
-NVML's Python binding — the binding's versioned out-param struct segfaults inside the C call on a
-driver mismatch, killing every rank inside `ParallelismConfig.__post_init__`. Keying on the PCI bus
-id rather than the device index keeps `CUDA_VISIBLE_DEVICES` masking from making a rank read another
+NVML's Python binding. On a driver mismatch the binding's versioned out-param struct segfaults inside
+the C call, killing every rank inside `ParallelismConfig.__post_init__`. Keying on the PCI bus id
+rather than the device index keeps `CUDA_VISIBLE_DEVICES` masking from making a rank read another
 GPU's clique.
 
 **Prerequisites (must already run on the rack):**
@@ -420,13 +413,13 @@ GPU's clique.
 |-----------|-----|
 | NVIDIA Fabric Manager | NVSwitch routing / NVLink partition |
 | IMEX service + channels (`/dev/nvidia-caps-imex-channels/`) | GPU-memory export/import for cross-OS-image NVLink P2P; jobs fail without it |
-| NCCL ≥ 2.25.2 | MNNVL support; leave `NCCL_MNNVL_ENABLE` at its default (on). A domain-local EP group is classified intranode, so the dispatcher sets `EP_DISABLE_GIN=1` even when the domain spans OS nodes — export `EP_DISABLE_GIN=0` to A/B the Gin backend over MNNVL |
-| NVSHMEM (`nvidia-nvshmem-cu13`) | DeepEP device linking only — not the V2 transport |
+| NCCL ≥ 2.25.2 | MNNVL support; leave `NCCL_MNNVL_ENABLE` at its default (on). A domain-local EP group is classified intranode, so the DeepEP backend sets `EP_DISABLE_GIN=1` even when the domain spans OS nodes; export `EP_DISABLE_GIN=0` to A/B the Gin backend over MNNVL |
+| NVSHMEM (`nvidia-nvshmem-cu13`) | DeepEP device linking only, not the V2 transport |
 
-The first two are **enforced, not advisory**. Whenever `nvlink_domain_size > gpus_per_node`, every
-rank of a live multi-rank job runs `verify_mnnvl_prerequisites`, and the job raises (`ValueError`,
-naming the first failing rank) if any rank has no IMEX channels, reports an NVLink fabric
-registration other than `COMPLETED` (`nvidia-smi` "Fabric State"), or sees no fabric clique at all.
+Halo enforces the first two. Whenever `nvlink_domain_size > gpus_per_node`, every rank of a live
+multi-rank job runs `verify_mnnvl_prerequisites`. The job raises (`ValueError`, naming the first
+failing rank) if any rank has no IMEX channels, reports an NVLink fabric registration other than
+`COMPLETED` (`nvidia-smi` "Fabric State"), or sees no fabric clique at all.
 
 Without them the declaration promises cross-OS-node NVLink P2P that fails deep inside the first
 collective instead. At or below the threshold only the unset-`NVLINK_DOMAIN_SIZE` warning runs;
@@ -444,7 +437,7 @@ keep a job in one rack.
 
 | Goal | Layout |
 |------|--------|
-| Large MoE | Wide node-scope EP at a divisor of the declared domain — `ep_size=72` at `NVLINK_DOMAIN_SIZE=72`, or `ep_size=64` at `NVLINK_DOMAIN_SIZE=64` when the expert count is a power of two |
+| Large MoE | Wide node-scope EP at a divisor of the declared domain: `ep_size=72` at `NVLINK_DOMAIN_SIZE=72`, or `ep_size=64` at `NVLINK_DOMAIN_SIZE=64` when the expert count is a power of two |
 | Long sequences | CP up to the domain width, at a divisor of it |
-| Dense / attention-heavy | TP at a divisor of the domain — 8, 9, 12, 18, 24 or 36 at domain 72; `tp_size=16` is rejected |
+| Dense / attention-heavy | TP at a divisor of the domain (8, 9, 12, 18, 24 or 36 at domain 72); `tp_size=16` is refused |
 | Multi-rack | TP/EP inside each rack, DP across racks; [PP](pipeline-parallelism.md) is the one axis meant to cross racks |

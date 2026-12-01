@@ -2,7 +2,7 @@
 
 DPO fits the policy to pairwise preferences against a frozen reference model, with no reward model. Use it on `prompt` / `chosen` / `rejected` rows when a reference fits the budget; for the same data without one use [SMPO](smpo.md), for unpaired thumbs-up/down rows [KTO](kto.md).
 
-Trainer `DistributedDPOTrainer`, script `scripts/training/preference/dpo.py` (text or VLM). EP, TP, ETP and [PP](#pipeline-parallelism) apply; CP does not — TRL's loss path is not CP-aware ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
+Trainer `DistributedDPOTrainer`, script `scripts/training/preference/dpo.py` (text or VLM). EP, TP, ETP and [PP](#pipeline-parallelism) apply. CP does not, because TRL's loss path is not CP-aware ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
 
 ## Configuration
 
@@ -25,15 +25,15 @@ output_dir: checkpoints/dpo-qwen3.5-9b
 
 `loss_type` takes TRL's losses ([values](../../reference/configuration-reference.md#trl-trainer-configs)), and a list combines several under `loss_weights` (unset: `1.0` each), so `[sigmoid, sft]` adds an SFT anchor to the preference term.
 
-No training-side prompt cap exists, so an over-long prompt eats its own completion: filter those rows in the dataset ([sequence length](../../reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets)).
+No training-side prompt cap exists, so a long prompt leaves its completion fewer tokens of `max_length`. Under `keep_start` a text row whose prompt fills `max_length` is dropped (a map-style split logs how many), and a shorter one trains on whatever completion is left, so filter long prompts in the dataset ([sequence length](../../reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets)).
 
 ## Text rows
 
-The script renders each row through the chat template to `prompt` / `chosen` / `rejected` strings, and the trainer tokenizes them as SMPO does (`tokenize_preference_row`), not on TRL's string path. The template alone writes special tokens, so one that writes its own BOS (Gemma 3, LFM2, ZAYA1) starts the prompt with one, and a completion takes the tokenizer's eos only where it ends on no terminator of the [resolved set](../../data/collators.md#eos-pad-and-the-response-template). TRL's path tokenizes with special tokens on, a second BOS on those families, and appends `eos_token` to every completion whose text does not end with it: a second terminator after `<|im_end|>\n` (Qwen3, Qwen3.5, LFM2), Gemma 3's `<end_of_turn>\n` or Gemma 4's `<turn|>\n`, two more on ZAYA1.
+The script renders each row through the chat template to `prompt` / `chosen` / `rejected` strings, and the trainer tokenizes them as SMPO does (`tokenize_preference_row`) instead of on TRL's string path. Only the template writes special tokens, so a template that writes its own BOS (Gemma 3, LFM2, ZAYA1) starts the prompt with one. A completion takes the tokenizer's eos only where it ends on no terminator of the [resolved set](../../data/collators.md#eos-pad-and-the-response-template). TRL's path tokenizes with special tokens on, which writes a second BOS on those families. It also appends `eos_token` to every completion whose text does not end with it: a second terminator after `<|im_end|>\n` (Qwen3, Qwen3.5, LFM2), Gemma 3's `<end_of_turn>\n` or Gemma 4's `<turn|>\n`, and two more on ZAYA1.
 
 Message rows handed to the trainer directly keep TRL's path. A text row needs a `prompt` column, which marks where its completions start, and a split without one is refused. A policy handed to the trainer as a model id takes the terminator set from that checkpoint's config and generation config. An iterable split tokenizes as a map-style one, lazily, and a split already holding `prompt_ids` / `chosen_ids` / `rejected_ids` is used as it is.
 
-A `reference_logps.pt` saved from TRL's ids carries their digests, so on those families every saved split is a [token-id mismatch](#resuming-a-precompute-run) on resume. A resume that builds the policy from the checkpoint, with no separate reference, raises: regenerate the file with the one-step run there. An adapter or merge-on-save resume, or one beside a frozen reference copy, sweeps the reference again. Reference columns a dataset carries are checked against no ids, so compute them on the ids this trainer tokenizes.
+A `reference_logps.pt` saved from TRL's ids carries their digests, so on those families every saved split is a token-id mismatch on resume, handled as [Resuming a precompute run](#resuming-a-precompute-run) describes. Reference columns a dataset carries are checked against no ids, so compute them on the ids this trainer tokenizes.
 
 ## Log-prob precision
 
@@ -53,9 +53,9 @@ Every run takes the fp32 path. The trainer turns TRL's `use_liger_kernel` off at
 
 Three shapes, decided by `load_reference_model_for_preference` (`halo/model_loading/parallel/frozen_models.py`):
 
-- **PEFT** (`use_peft: true`) — no second model: the script passes a LoRA config, so the reference is the base with the adapter disabled. A trainer built by hand around an already-wrapped `PeftModel` gets a frozen `ref` adapter copy instead.
-- **EP / TP with `precompute_ref_log_probs: true`** — no reference is loaded either. Log-probs come from the untrained policy before step 1, and a resume restores them from the checkpoint ([below](#resuming-a-precompute-run)).
-- **A frozen copy** — every other shape, precompute on plain data parallelism included. It mirrors the policy load (same revision, attention validator, sink policy) and stays resident for the run.
+- **PEFT** (`use_peft: true`) loads no second model. The script passes a LoRA config, so the reference is the base with the adapter disabled. A trainer built by hand around an already-wrapped `PeftModel` gets a frozen `ref` adapter copy instead.
+- **EP / TP with `precompute_ref_log_probs: true`** loads no reference either. Log-probs come from the untrained policy before step 1, and a resume restores them from the checkpoint ([below](#resuming-a-precompute-run)).
+- **A frozen copy** serves every other shape, precompute on plain data parallelism included. It mirrors the policy load (same revision, attention validator, sink policy) and stays resident for the run.
 
 The frozen copy is never parallelized. Under EP or TP that makes it a whole dense replica on every rank, experts included, run through the model's own MoE forward. Its log-probs match the policy's up to kernel numerics, so it loads, with a warning about its memory: precompute scores the same reference once and is both exact and cheaper, and PEFT avoids it too. TP rejects PEFT, leaving precompute or the frozen copy. Expert-only native EP LoRA needs precompute: with no `PeftModel` nothing switches the adapters off. A mixed attention + expert adapter keeps the implicit reference, since `disable_adapter()` drops the expert adapters too.
 
@@ -63,7 +63,9 @@ A reference model whose attention sinks differ from the policy's is refused in e
 
 ### Resuming a precompute run
 
-TRL's constructor only records each split, and the sweep runs at the end of the trainer's `__init__`, after the parallel-mode wrap. It then computes at the training forward's dtype: unwrapped, fp32 masters would reach DeepEP's combine as fp32. It scores the policy when no separate reference exists, and every rank attaches the gathered columns in memory, so per-node storage needs no shared cache file. A [Path-B resume](../../reference/checkpoints.md#resuming-training) builds the policy from the checkpoint before that, so a sweep there would score the trained weights and zero every log-ratio. Every checkpoint of a sweeping run therefore carries the columns in `reference_logps.pt`: one entry per split (`train`, then each eval dataset by name) with its row count, a digest of each token-id column the reference read, and the settings that shape the values (`max_length` and the [log-prob precision](#log-prob-precision), plus `truncation_mode` and `ld_alpha` for DPO). The script hands the trainer the resume checkpoint, and the shared lifecycle attaches the saved columns instead of sweeping (`halo/trainers/reference_logps.py`).
+TRL's constructor only records each split, and the sweep runs at the end of the trainer's `__init__`, after the parallel-mode wrap. It then computes at the training forward's dtype: unwrapped, fp32 masters would reach DeepEP's combine as fp32. It scores the policy when no separate reference exists, and every rank attaches the gathered columns in memory, so per-node storage needs no shared cache file.
+
+A [Path-B resume](../../reference/checkpoints.md#resuming-training) builds the policy from the checkpoint before that, so a sweep there would score the trained weights and zero every log-ratio. Every checkpoint of a sweeping run therefore carries the columns in `reference_logps.pt`: one entry per split (`train`, then each eval dataset by name) with its row count, a digest of each token-id column the reference read, and the settings that shape the values (`max_length` and the [log-prob precision](#log-prob-precision), plus `truncation_mode` and `ld_alpha` for DPO). The script hands the trainer the resume checkpoint, and the shared lifecycle attaches the saved columns instead of sweeping (`halo/trainers/reference_logps.py`).
 
 - When the policy was built from the checkpoint's weights and no separate reference exists, a split with no saved entry raises, and so does one whose row count, token ids, settings or columns (a KL column the run's KTO loss needs) differ from the run's. Any other resume (an adapter or merge-on-save checkpoint builds the policy from the base; a frozen reference copy) sweeps untrained weights for such a split and proceeds.
 - A split whose settings record another log-prob precision, or none, is such a mismatch: its values carry that precision's rounding. The refusal names the one-step regeneration below.
@@ -83,7 +85,7 @@ torchrun --nproc_per_node=8 scripts/training/preference/dpo.py \
     examples/preference/gptoss/dpo-gptoss-20b-tulu3-prefmix-ep.yaml --expert_parallel_size=8
 ```
 
-`halo launch dpo <config> --nproc 8` builds the same line; any field is overridable (`--beta=0.05`). `accelerate launch` serves plain DP only — EP/CP/TP reject it.
+`halo launch dpo <config> --nproc 8` builds the same line; any field is overridable (`--beta=0.05`). `accelerate launch` serves plain data parallelism only, and EP, CP and TP reject it.
 
 ## Pipeline parallelism
 
@@ -93,9 +95,9 @@ Under `pipeline_parallel_size > 1` DPO is precompute-only and text-only: no stag
 
 `dpo.py` trains a VLM checkpoint on image+text pairs. The model class follows the checkpoint, the data path follows the **dataset**: text-only pairs on a natively multimodal model take the text pipeline, hub-shape normalization included.
 
-An `images`/`image` column puts TRL in vision mode with `DataCollatorForVisionPreference`, except on a family declaring `refuses_trl_image_rows` (Nemotron-H), refused before the load. Those rows must already be contract-shaped — prompt a message list, chosen/rejected continuation-only — since TRL normalizes no hub shapes. `tools_field` and `reasoning_effort_field` are refused: the vision render passes no `tools=` and reads a level only from TRL's own `chat_template_kwargs` column. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)); train it on images with SFT or distillation.
+An `images`/`image` column puts TRL in vision mode with `DataCollatorForVisionPreference`, except on a family declaring `refuses_trl_image_rows` (Nemotron-H), refused before the load. Those rows must already be contract-shaped, with `prompt` a message list and `chosen` / `rejected` continuation-only, since TRL normalizes no hub shapes. `tools_field` and `reasoning_effort_field` are refused: the vision render passes no `tools=` and reads a level only from TRL's own `chat_template_kwargs` column. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)); train it on images with SFT or distillation.
 
-Set `images_field: <column>` when the dataset stores images under another name — it is renamed to `images` before the dispatch, the spelling TRL probes for. A name the splits do not carry raises at dataset preparation, after the policy and the reference have loaded.
+Set `images_field: <column>` when the dataset stores images under another name. The script renames it to `images`, the spelling TRL probes for, before the dispatch. A name the splits do not carry raises at dataset preparation, after the policy and the reference have loaded.
 
 TRL rejects `precompute_ref_log_probs` on vision datasets, so under EP the vision reference is standard PEFT adapters or a frozen copy, and under TP, where PEFT is rejected, a frozen copy.
 
@@ -123,8 +125,8 @@ Covering tests:
 
 Failure signatures:
 
-- A reference-model raise on a live-sinks policy — `use_peft: true`, or precompute under EP/TP. `beta: 0` does not help: it changes the loss, not whether a reference loads.
-- A host OOM while the frozen reference loads, or a CUDA OOM when the trainer places it, under EP or TP — the dense replica does not fit beside the sharded policy; set `precompute_ref_log_probs: true` (or `use_peft: true` under EP; TP rejects PEFT).
-- "Cannot resume precompute_ref_log_probs" — the checkpoint's `reference_logps.pt` is missing or lacks that split. Recover it with the one-step run [above](#resuming-a-precompute-run), or put the reference columns (computed on the base model) in the dataset.
-- "does not belong to this '`<split>`' dataset" on resume — the resumed data or reference settings differ from the saving run's (dataset, split, chat template, tokenizer, `max_length`, `truncation_mode`, `ld_alpha`). Resume with the saving run's data and settings, or regenerate the file with the one-step run [above](#resuming-a-precompute-run).
-- "Regenerate the '`<split>`' reference log-probs for this run" on resume — the saved split was summed at another [log-prob precision](#log-prob-precision), which no setting selects. Run the one-step regeneration the message names.
+- A reference-model raise on a live-sinks policy: set `use_peft: true`, or precompute under EP/TP. `beta: 0` does not help, since it changes the loss and not whether a reference loads.
+- A host OOM while the frozen reference loads, or a CUDA OOM when the trainer places it, under EP or TP: the dense replica does not fit beside the sharded policy. Set `precompute_ref_log_probs: true`, or `use_peft: true` under EP (TP rejects PEFT).
+- "Cannot resume precompute_ref_log_probs" means the checkpoint's `reference_logps.pt` is missing or lacks that split. Recover it with the one-step run [above](#resuming-a-precompute-run), or put the reference columns (computed on the base model) in the dataset.
+- "does not belong to this '`<split>`' dataset" on resume means the resumed data or reference settings differ from the saving run's (dataset, split, chat template, tokenizer, `max_length`, `truncation_mode`, `ld_alpha`). Resume with the saving run's data and settings, or regenerate the file with the one-step run [above](#resuming-a-precompute-run).
+- "Regenerate the '`<split>`' reference log-probs for this run" on resume means the saved split was summed at another [log-prob precision](#log-prob-precision), which no setting selects. Run the one-step regeneration the message names.

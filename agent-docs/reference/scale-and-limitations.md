@@ -1,13 +1,13 @@
 # Capabilities & Limitations at Scale
 
-What the toolkit can and cannot do for very large models, long sequences, multi-week runs, huge
+What Halo can and cannot do for very large models, long sequences, multi-week runs, huge
 corpora, and many nodes. Multi-node mechanics: [Multi-Node Training](../parallelism/multi-node.md).
 Debugging: [Debugging & Profiling](debugging.md). What has run on real machines:
 [Verified topologies](../parallelism/multi-node.md#verified-topologies) and
 [Release validation](../infrastructure/ci.md#release-validation).
 
-Which axis combinations may run at all is an **allowlist**
-([Supported combinations](../parallelism/README.md#supported-combinations)); anything else is
+Which axis combinations may run is an allowlist
+([Supported combinations](../parallelism/README.md#supported-combinations)); any other is
 rejected at config time, before any rank math.
 
 ## What works at scale
@@ -48,24 +48,24 @@ rank per node (`HALO_CHECKPOINT_WRITERS_PER_NODE`), so a multi-node shared-files
 the node count; the FSDP2, CP and TP saves keep one writer. `HALO_CHECKPOINT_WRITE_THREADS` (opt-in) overlaps the save
 rank's part writes with the next chunk's gather inside that pause ([Checkpoints](checkpoints.md)).
 
-The parallel-write escape hatch covers the flagship pure-EP layouts only. `save_sharded_ep` requires
-a single EP group spanning all ranks (`ep_group_size == world_size`, exactly what
+The parallel-write mode covers the pure-EP layouts only. `save_sharded_ep` requires
+a single EP group spanning all ranks (`ep_group_size == world_size`, the shape
 `ep16`/`ep32`/`ep64 --ep_scope=global` run) and a shared output filesystem on multi-node.
 `reject_unmergeable_ep_sharded_save` refuses replicated-EP layouts (multiple EP groups), ETP, CP and expert
-LoRA. Dense, FSDP2, CP and TP have no parallel-write mode at all.
+LoRA. Dense, FSDP2, CP and TP have no parallel-write mode.
 
 `merge_ep_shards.py` reassembles the artifact, streaming group by group: peak host RAM is one merged
 MoE layer plus the output shard being filled and one per write thread, not the model.
 `--delete_input_shards` frees the per-rank shards once the merged checkpoint is complete.
 
 Optimizer state escapes the funnel (per-rank shards), but each rank's state passes through host RAM:
-~60 GB/rank at 120B/EP8 with AdamWBF16. A save holds its copy from the `cpu_offload` to the end of its
-shard write, inside the node's `max_concurrent_loading` throttle: ~240 GB per 8-GPU node at the default
-4, ~480 GB at `0`. A resume reads under the same throttle, but every rank keeps its copy until the
-collective apply, so a node holds all of them at any setting: ~480 GB. Preflight free host RAM for the
+about 60 GB per rank at 120B/EP8 with AdamWBF16. A save holds its copy from the `cpu_offload` to the end of its
+shard write, inside the node's `max_concurrent_loading` throttle: about 240 GB per 8-GPU node at the default
+4, about 480 GB at `0`. A resume reads under the same throttle, but every rank keeps its copy until the
+collective apply, so a node holds all of them at any setting: about 480 GB. Preflight free host RAM for the
 resume.
 
-Where `save_sharded_ep` does not qualify, tune `save_steps`. At 400B a gathered save writes ~800 GB per
+Where `save_sharded_ep` does not qualify, tune `save_steps`. At 400B a gathered save writes about 800 GB per
 checkpoint through the writers above, so budget it against your write bandwidth. `save_only_model: true`
 drops the optimizer shards but not the funnel.
 
@@ -86,7 +86,7 @@ drops the optimizer shards but not the funnel.
 | **Context-parallel trainer and model limits** | CP runs only under SFT, SMPO and offline GRPO full fine-tuning; every other trainer refuses it, as do families with sequence-mixing layers or no CP wrapper. | Requirements, including the head-count rule, in [Context Parallelism](../parallelism/context-parallelism.md#requirements). |
 | **Full logits at long context** | GRPO without chunked log-probs, and SFT without fused linear cross-entropy (off by default on most families), materialize the full `[B, T, vocab]` logits, which EP does not shard. | `use_chunked_grpo_logprobs` ([The logits plane](../training-methods/async-grpo/performance.md#the-logits-plane)); `fused_linear_cross_entropy: true` for SFT where it is not forced off ([Liger configuration](../optimization/liger-kernels.md#configuration)). |
 | **Async GRPO trajectories are never truncated** | A trajectory grows across turns up to the context window; a row over it raises on every rank and ends the run. | Budget the episode under the served `max_model_len`: [Context budget](../training-methods/async-grpo/performance.md#context-budget); the rule: [Trajectory length](../training-methods/async-grpo/episodes.md#trajectory-length). |
-| **Vision-language runs** | An image-bearing run refuses CP and cannot pack. The toolkit's VLM collators do not truncate: a runtime batch over `max_length` raises, and offline preparation drops over-length rows. DPO's and KTO's TRL collators truncate. GRPO, classification and embedding have no vision path. PaliGemma trains on images through SFT and the distillation scripts only, never on a flash kernel, and every row of its image run carries an image. | [SFT — VLMs](../training-methods/sft.md#vision-language-models), [Pre-Processing](../data/dataset-preparation.md) and [Modality support](trainer-architecture.md#modality-support). |
+| **Vision-language runs** | An image-bearing run refuses CP and cannot pack. Halo's VLM collators do not truncate: a runtime batch over `max_length` raises, and offline preparation drops over-length rows. DPO's and KTO's TRL collators truncate. GRPO, classification and embedding have no vision path. PaliGemma trains on images through SFT and the distillation scripts only, never on a flash kernel, and every row of its image run carries an image. | [SFT — VLMs](../training-methods/sft.md#vision-language-models), [Pre-Processing](../data/dataset-preparation.md) and [Modality support](trainer-architecture.md#modality-support). |
 
 ## Choosing a large-scale layout
 

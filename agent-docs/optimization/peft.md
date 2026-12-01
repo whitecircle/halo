@@ -3,7 +3,7 @@
 LoRA trains small rank-decomposed adapter matrices while the base model stays frozen, eliminating optimizer
 states for frozen parameters.
 
-It runs under DDP/FSDP, EP, attention-only CP and pure ETP; **TP**, **EP+TP** and **PP** reject it, and QLoRA runs only
+It runs under DDP/FSDP, EP, attention-only CP and pure ETP; TP, EP+TP and PP reject it, and QLoRA runs only
 under DDP/FSDP and attention-only CP on dense models (full matrix and reasons: [Parallelism compatibility](#parallelism-compatibility)).
 Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft)).
 Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
@@ -40,10 +40,11 @@ lora_task_type: CAUSAL_LM     # CAUSAL_LM | SEQ_CLS | FEATURE_EXTRACTION
 lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 ```
 
-`lora_target_modules` is tri-state: unset (`None`) falls to PEFT's own per-architecture table, which
-has no entry for any MoE or multimodal family here (PEFT raises `Please specify target_modules`) and
-adapts only `q_proj`/`v_proj` on the dense ones it lists (Qwen3, Llama, Mistral), unscanned by the
-exclusion below — so name the modules; a populated list selects those modules. Expert-LoRA-only means listing **only** expert projections — the peel then empties
+`lora_target_modules` is tri-state. Unset (`None`) falls to PEFT's own per-architecture table, unscanned by the
+exclusion below. That table adapts only `q_proj`/`v_proj` on most families it lists (Qwen3, Llama, Mistral), the
+language model's `q_proj`/`v_proj` on Gemma 4 and the four attention projections on Nemotron-H, and PEFT raises
+`Please specify target_modules` on a family it does not list, so name the modules. A populated list selects those
+modules. Expert-LoRA-only means listing only expert projections: the peel then empties
 the list, which is what disables attention PEFT. Writing `lora_target_modules: []` yourself names nothing
 at all and is rejected: with no adapter to create, the run would full-finetune at the LoRA learning rate.
 
@@ -68,9 +69,9 @@ output, which leaves two module shapes out of its reach:
 | A wrapper holding its weight in a child module | Gemma 4's `Gemma4ClippableLinear`, the vision and audio towers' projections; Inkling 2's decoder attention projections (`Inkling2QueryProjection`, `Inkling2KeyValueProjection`, `Inkling2GatedOutputProjection`), which keep it in `linear` | injection raises `Target module ... is not supported` |
 | A layer subclass computing something other than its base layer's affine map | DeepSeek-V4's grouped `o_a_proj`, whose block-diagonal output is one group wide | the delta has the wrong width and the first forward raises |
 
-Both are reachable by an ordinary target list — target names are matched by suffix over the whole
-module tree, so a multimodal tower is matched by the language model's `q_proj`…`o_proj` spelling — and
-by `all-linear`, which reaches every `nn.Linear` subclass a family defines.
+Both are reachable by an ordinary target list, since target names are matched by suffix over the whole module tree
+and a multimodal tower is matched by the language model's `q_proj`…`o_proj` spelling. `all-linear` reaches the
+second, as it covers every `nn.Linear` subclass a family defines, and adapts a wrapper's inner `linear` directly.
 
 `build_peft_config` (`halo/model_loading/parallel/peft_setup.py`) scans the live model with PEFT's own
 matcher and puts those modules in the `LoraConfig`'s `exclude_modules` by full path (PEFT also honors
@@ -78,7 +79,7 @@ an entry as a dotted suffix), so an identically named leaf elsewhere keeps its a
 the count and one example path per reason, and for a wrapper the child to target when that child is `linear`
 or the wrapper's only weight holder (`o_proj.linear` on Inkling 2). A container of several projections, such
 as `mlp`, names none. If it leaves no adaptable target at all, the run is rejected
-rather than trained with nothing — or, when native expert adapters are live, with the attention half
+rather than trained with nothing or, when native expert adapters are live, with the attention half
 missing. The verdict is agreed across ranks: a rank whose probe faulted would otherwise adapt a
 different parameter set and surface only as a hang.
 
@@ -89,7 +90,7 @@ and keep their adapters. A module of a type PEFT has no adapter layer for at all
 `rel_logits_proj`) is matched by no recipe's names and still raises PEFT's own
 `Target module ... is not supported` when named. The exclusion is saved into `adapter_config.json`,
 so reloading the adapter onto the same base loaded through the same class reproduces the same
-injection; resume rebuilds it from the live model instead and never reads that file. The merge tools
+injection; resume rebuilds it from the live model and reads that file only for its scaling check. The merge tools
 pick that class off the adapter's keys ([Merging adapters](#merging-adapters)). An exclusion found on
 the context-parallel wrapped tree is written in the plain module spelling, as the adapter's tensor keys
 already are, so a plain reload and the merge tool honor it; the live config keeps the wrapper's spelling
@@ -102,12 +103,12 @@ either checkpointing mode, at the cost of recomputing the tower in the backward
 ([Tower blocks](../parallelism/data-parallelism.md#tower-blocks-under-reentrant-checkpointing)).
 
 One consequence for a mistyped target: a name that matches a container rather than a leaf (`mlp` on
-Qwen3) drops out of the injection with that warning, so the run trains the targets that did match. Read the excluded count — it is the tell.
+Qwen3) drops out of the injection with that warning, so the run trains the targets that did match. The excluded count in that warning shows it.
 
 ### Hyperparameters
 
 - **Rank (`lora_r`):** 8–32 for 1B–3B, 32–96 for 7B–14B, 64–384 for 27B+. With a tuned learning rate,
-  performance is largely rank-independent; rank matters most when the LR is suboptimal.
+  performance is largely rank-independent; rank matters most when the learning rate is off.
 - **Alpha:** `alpha = rank` (conservative) or `2 * rank` (aggressive). For rank ≥ 64, prefer `use_rslora`.
 - **Target modules:** all-linear on a dense model or on stock experts (`use_grouped_gemm: false`). On EP layers it
   runs on GPT-OSS, Qwen3 MoE, Gemma 4, Inkling and LFM-2, without reaching the fused expert tensors. Every other EP
@@ -116,9 +117,10 @@ Qwen3) drops out of the injection with that warning, so the run trains the targe
 - **Learning rate:** higher than the same run's full fine-tune on SFT and GRPO. The shipped SFT recipes start at `1e-4`, and the
   code-contests recipes run `3e-6` against `2e-7`.
 - **Dropout:** honored on SFT. The preference, reward and offline-GRPO trainers run TRL's
-  `disable_dropout_in_model` after the adapter wrap (`disable_dropout` defaults to `True`), zeroing PEFT's
+  `disable_dropout_in_model` after the adapter wrap under `disable_dropout`, zeroing PEFT's
   `lora_dropout` along with the model's own for reference-vs-policy determinism. A warning fires when a
-  configured dropout was zeroed; `disable_dropout: false` keeps it. Leaving `lora_dropout` out keeps TRL's
+  configured dropout was zeroed; `disable_dropout: false` keeps it. Online and async GRPO zero dropout,
+  `lora_dropout` included, whatever `disable_dropout` says. Leaving `lora_dropout` out keeps TRL's
   0.05 default, so `lora_dropout: 0.0` is the setting that states no dropout.
 
 | Trainer | Full-FT band | LoRA start |
@@ -149,7 +151,7 @@ routes them to native grouped-LoRA built inside each EP layer (`_init_expert_lor
 | `gate_up_proj` | the fused gate+up projection |
 | `experts` / `mlp.experts` | all three expert projections |
 
-Requests are **logical**; what gets built follows the family's storage. One adapter is created per stored
+Requests are logical; what gets built follows the family's storage. One adapter is created per stored
 3-D expert tensor that any requested projection touches.
 
 On a family that stores the fused `gate_up_proj` — every family except Qwen3, Bailing, Nemotron-H and
@@ -168,25 +170,25 @@ GptOss picks its layout at runtime: with grouped-GEMM (SM90+, the default) it st
 `gate_proj_gmm`/`up_proj_gmm` separately, without it a fused interleaved tensor. The same YAML therefore
 yields a different adapter, and resume across that switch is refused.
 
-The peel is **name-based, not module-based**. `gate_proj`/`up_proj`/`down_proj` also spell the plain
-`nn.Linear` MLPs of a hybrid MoE — dense prefix layers (`first_k_dense_replace`) and shared experts — and
+The peel is name-based, not module-based. `gate_proj`/`up_proj`/`down_proj` also spell the plain
+`nn.Linear` MLPs of a hybrid MoE, its dense prefix layers (`first_k_dense_replace`) and shared experts, and
 those are adapted by neither half once the name is peeled. A warning names what moved.
 
 Shared-expert LoRA has no supported route under EP: named generically it is peeled; named explicitly
 (`shared_experts.down_proj`) PEFT wraps a Linear inside the EP layer and `reject_peft_lora_in_ep_layers`
 rejects it.
 
-Do not reach for TRL's `lora_target_parameters` on an MoE model — it is **rejected** on any model carrying
+Do not reach for TRL's `lora_target_parameters` on an MoE model: it is rejected on any model carrying
 EP layers (`ep_size > 1`, or the default `use_grouped_gemm`), whatever it targets, so an attention-only run
 is rejected too. It is PEFT's own mechanism for fused `nn.Parameter` experts, and it wraps the module
-*owning* the parameter, which sits above the EP layer and so escapes both EP validators.
+owning the parameter, which sits above the EP layer and so escapes both EP validators.
 
 PEFT also adds such parameters on its own. On a family whose checkpoints transformers v5 converts (Qwen3 MoE,
 Qwen3-Next, GLM-4 MoE Lite and Cohere2 MoE in the roster), its wrap turns a regex or `all-linear` target into
 `target_parameters` on the fused experts and the router, and resolves a regex to bare leaf names, which reach every
 layer. `build_peft_config` runs that rewrite on a copy, and where it would change what the target adapts, hands PEFT
-the module paths the target matches as written (`resolve_lora_target_modules`): the wrap adapts the modules it
-adapted before the rewrite existed and no parameter. A list naming one projection of a fused pair (`gate_proj` without
+the module paths the target matches as written (`resolve_lora_target_modules`), so the wrap adapts the modules
+the target names and no parameter. A list naming one projection of a fused pair (`gate_proj` without
 `up_proj`), which PEFT refuses, adapts the modules it names the same way, and one naming no module at all, the fused
 experts alone, is refused with the routes that train them. A target that names the router or a fused-expert module
 itself, which PEFT turns into a parameter even as a path, is refused: train the router through `lora_modules_to_save`
@@ -195,7 +197,7 @@ wrapped around an EP layer.
 
 PEFT condenses a list of 20 or more targets to the shortest suffixes no other module shares, so on a full-size model
 the saved `adapter_config.json` holds leaf names again. PEFT's own load (`PeftModel.from_pretrained`) rewrites those,
-and a pattern an earlier release saved: where a shared expert's or dense layer's `gate_proj`, `up_proj` or `down_proj`
+and a saved pattern: where a shared expert's or dense layer's `gate_proj`, `up_proj` or `down_proj`
 is among them (Qwen3-Next, GLM-4 MoE Lite, Cohere2 MoE), it raises for `gate_proj` or `up_proj` named alone, else
 also wraps the fused experts at zero ([peft#4253](https://github.com/huggingface/peft/issues/4253)), and it widens a
 pattern to its leaf names. Halo's merges and a resume load only the adapters the run trained
@@ -204,12 +206,12 @@ pattern to its leaf names. Halo's merges and a resume load only the adapters the
 Weights PEFT can't LoRA are **full-trained** (a trainable copy, not a low-rank adapter) via
 `lora_modules_to_save`: `embed_tokens` (an `nn.Embedding`), `lm_head` (excluded by `all-linear`), and the
 MoE `router` / `gate`. PEFT matches each entry against whole module names, so `gate` takes the router alone: on
-Qwen3-Next, Qwen3.5 MoE and Qwen3.8-Flash-Next list `shared_expert_gate` as well to train it. An adapter an earlier
-PEFT saved with `gate`, matching by suffix, holds both, so its `shared_expert_gate` copies refuse a resume (the
+Qwen3-Next, Qwen3.5 MoE and Qwen3.8-Flash-Next list `shared_expert_gate` as well to train it. An adapter whose saved
+`gate` entry also caught `shared_expert_gate` by suffix holds both, so its `shared_expert_gate` copies refuse a resume (the
 layout check) until the run names `shared_expert_gate` too, and the in-memory merge until `adapter_config.json`
 does ([Merging adapters](#merging-adapters)).
-An **expert-only** run builds no `PeftModel`, so `lora_modules_to_save` raises there
-rather than leaving those modules silently frozen — add an attention target, or drop the field.
+An expert-only run builds no `PeftModel`, so `lora_modules_to_save` raises there
+rather than leaving those modules frozen without a word: add an attention target, or drop the field.
 `unfreeze_layers_patterns` / `freeze_layers_patterns` (`halo/model_loading/parallel/freeze_patterns.py`) are
 refused on any adapter run (attention LoRA or native expert LoRA): it freezes every base parameter and trains
 only the adapters, so a pattern would select nothing. Use `lora_modules_to_save` for a fully trained module.
@@ -218,16 +220,16 @@ only the adapters, so a pattern would select nothing. Use `lora_modules_to_save`
 
 The router/gate is absorbed into the EP module for every family but Gemma4, whose router is a sibling module
 the wrapper never owns. EP modules are FSDP-ignored, so their gradients are DP-averaged by a hook the EP
-layer registers at construction on the *original* router param, one that never sees the trainable copy
+layer registers at construction on the original router parameter, one that never sees the trainable copy
 `modules_to_save` creates.
 
 `EPMoELayerBase.reattach_dp_average_grad_hooks` re-attaches it to the live copy automatically, so `router` in
 `lora_modules_to_save` stays DP-consistent in every EP mode; the ep1 FSDP-sharded path
 (`fsdp_shard_ep1_experts`) and the multi-node deferred sweep already cover it.
 
-`modules_to_save` on any **other** EP-internal submodule is unsupported:
-`reject_unsynced_trainable_params` raises naming any trainable param left inside an EP module with
-no gradient sync — it would otherwise silently drift across DP ranks. Its sibling
+`modules_to_save` on any other EP-internal submodule is unsupported:
+`reject_unsynced_trainable_params` raises naming any trainable parameter left inside an EP module with
+no gradient sync, which would otherwise drift across DP ranks. Its sibling
 `reject_peft_lora_in_ep_layers` (`halo/trainers/parallelism/adapter_rules.py`) rejects stock-PEFT LoRA layers placed
 inside EP modules.
 
@@ -250,9 +252,9 @@ lora_modules_to_save:           # full-trained (PEFT can't LoRA these)
 `examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep4.yaml` is a full
 Environmental-GRPO version, with the router left frozen.
 
-**Adapter dtype under FSDP:** `get_peft_model` upcasts adapters (and `modules_to_save` copies) to fp32, but
+Under FSDP, `get_peft_model` upcasts adapters (and `modules_to_save` copies) to fp32, but
 FSDP2 requires a uniform dtype per shard group. `_cast_peft_params_to_compute_dtype` casts trainable fp32
-PEFT params to the compute dtype before wrapping (to fp32 instead under `fp32_non_ep_params`). EP params are
+PEFT parameters to the compute dtype before wrapping (to fp32 instead under `fp32_non_ep_params`). EP parameters are
 excluded by identity, before the dtype test: downcasting a deliberately-fp32 router or expert would negate
 `fp32_router` / `fp32_experts`. They are FSDP-ignored unless FSDP2 manages the ep1 experts
 (`fsdp_shard_ep1_experts` at `ep_group_size == 1`); there an fp32 router copy takes a shard group of its
@@ -265,13 +267,13 @@ own ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mod
 | DDP / FSDP | Yes | Yes | None | Standard path; QLoRA on a MoE needs `use_grouped_gemm: false` ([QLoRA](#quantized-training-qlora)) |
 | HSDP | Yes | No | None | Pure DP or CP only, so expert adapters train at `ep_size: 1`; every replica starts from the first one's adapters ([HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)). QLoRA rejected: `use_hsdp` is refused under QLoRA, which skips FSDP2 ([QLoRA](#quantized-training-qlora)) |
 | EP | Yes | No | Attention + experts | Attention via PEFT; expert FFNs via native grouped adapters. QLoRA rejected: EP loaders materialize plain de-quantized weights, losing `Params4bit` |
-| CP | Yes* | Yes* | None | *Attention-only CP supports adapters; [dense Qwen3.5/3.6 hybrid CP2 SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) rejects both LoRA and QLoRA. CP shards the sequence, not the weights — supported adapters stay replicated; standard `from_pretrained` preserves `Params4bit`. QLoRA is only for attention-only CP on a **dense** model: an MoE takes the grouped-GEMM loader, which rejects a quantized base |
-| TP | **No** | No | — | Rejected — adapters are plain tensors outside the TP graph |
+| CP | Yes* | Yes* | None | *Attention-only CP supports adapters; [dense Qwen3.5/3.6 hybrid CP2 SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) rejects both LoRA and QLoRA. CP shards the sequence, not the weights, so supported adapters stay replicated; standard `from_pretrained` preserves `Params4bit`. QLoRA is only for attention-only CP on a **dense** model: an MoE takes the grouped-GEMM loader, which rejects a quantized base |
+| TP | **No** | No | — | Rejected: adapters are plain tensors outside the TP graph |
 | EP+CP | Yes | No | Attention + experts | Both active |
 | EP+TP | **No** | No | — | Both adapter kinds rejected: attention LoRA as under TP, native expert LoRA by the gate's `model_has_expert_lora` arm |
 | ETP | Yes | No | Attention only | Expert adapters rejected at config time by `ParallelismConfig` (`expert_tp_size > 1` gives the replicated adapter half a partial, never-synced gradient) |
 | EP+ETP | Yes | No | Attention only | Expert adapters rejected at config time, as under ETP |
-| PP | **No** | No | — | Rejected, as a `peft_config` or an already PEFT-wrapped model — the adapter save and resume are not stage-aware ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)) |
+| PP | **No** | No | — | Rejected, as a `peft_config` or an already PEFT-wrapped model, since the adapter save and resume are not stage-aware ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)) |
 
 **EP.** The expert names [above](#moe-models--expert-targets-and-full-trained-modules) route to **native grouped
 LoRA** — grouped `[E_local, K, r]`/`[E_local, r, N]` adapters stored alongside each expert weight, applied in
@@ -289,10 +291,27 @@ rank-inconsistent and will not reload onto a non-TP model. Use FSDP/DP, CP, or p
 
 The gate is `reject_lora_under_tp` (`halo/trainers/parallelism/adapter_rules.py`) and it refuses both
 adapter kinds: a `PeftModel` or any PEFT tuner layer injected in place (read off the tuner layers, so a
-backbone's own `lora_*` weights stay base weights), and — checked first, via `model_has_expert_lora` — the native
-grouped expert adapters, which are no tuner layer and which the TP replicated-grad sweep skips by param
+backbone's own `lora_*` weights stay base weights), and the native grouped expert adapters, checked first via
+`model_has_expert_lora`, which are no tuner layer and which the TP replicated-grad sweep skips by parameter
 identity. `expert_tp_size > 1` rejects expert LoRA earlier still, at config time in `ParallelismConfig`,
 before the checkpoint downloads.
+
+### Adapters must train
+
+Trainer construction runs `verify_adapters_trainable` (`halo/model_loading/parallel/peft_setup.py`)
+on the PEFT wrap before any mode wraps the model, so the check covers every mode alike. It raises when a tuner layer
+holds no trainable parameter for an adapter meant to train: an active adapter whose config is not `inference_mode`,
+counting every tensor in the layer's `adapter_layer_names` (`lora_A`/`lora_B`, `lora_embedding_*`,
+`lora_magnitude_vector`, other tuners' own). It reads live `requires_grad` and holds no collective; every rank builds
+the same wrap and raises alike.
+
+PEFT's wrap keeps trainable only the parameters whose `named_parameters()` name
+lies under a tuner layer's `named_modules()` name. `UlyssesModel`'s names omit the `original_attention` level, so
+under CP the wrap leaves every adapter frozen ([peft#4181](https://github.com/huggingface/peft/issues/4181)), and the
+native expert adapters sit in no tuner layer, so a mixed run's wrap freezes them. Before the check, construction marks
+the native expert adapters trainable again (`apply_expert_lora_trainability`) and, under `UlyssesModel`, every tensor
+an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
+(`apply_cp_adapter_trainability`).
 
 ## Measured cost
 
@@ -307,13 +326,13 @@ Dense — 1× B300 (SM103), `DistributedSFTTrainer`, AdamWBF16, Liger, FA4, Qwen
 | LoRA r=64, all linear | 175M (2.1%) | 16,203 | 35.0 GiB |
 | QLoRA r=64, all linear (NF4 base) | 175M (2.1%) | 15,410 | 25.3 GiB |
 
-Attention-only runs 18% faster than full fine-tuning (15,966) at about half its memory; all-linear is ~14%
-slower than attention-only, since adapter matmuls run on every MLP layer. Throughput is **rank-invariant**
-within a variant (attn-only ~18.8k, all-linear ~16.0k across r=16/64/128): the frozen base forward/backward
+Attention-only runs 18% faster than full fine-tuning (15,966) at about half its memory; all-linear is about 14%
+slower than attention-only, since adapter matmuls run on every MLP layer. Throughput does not change with rank
+within a variant (attention-only about 18.8k, all-linear about 16.0k across r=16/64/128): the frozen base forward/backward
 dominates the step, and only memory grows with rank.
 
-QLoRA saves ~10 GiB more than bf16 all-linear LoRA at ~5% lower throughput. It is the path onto a smaller
-GPU, since plain LoRA needs ~34 GiB at this shape even at the minimum rank.
+QLoRA saves about 10 GiB more than bf16 all-linear LoRA at about 5% lower throughput. It is the path onto a smaller
+GPU, since plain LoRA needs about 34 GiB at this shape even at the minimum rank.
 
 MoE — same setup on 8× B300, `gpt-oss-20b` (32 experts, top_k=4) at `ep2`, seq 4096, r=64 (full
 fine-tuning at this shape, Halo 1.1.0: [Throughput Benchmarks → 1.2.0 against 1.1.0](throughput-benchmarks.md#120-against-110)):
@@ -324,7 +343,7 @@ fine-tuning at this shape, Halo 1.1.0: [Throughput Benchmarks → 1.2.0 against 
 | LoRA r=64, experts only (grouped) | 425M (3.60%) | 17,002 | 31.9 GiB |
 | LoRA r=64, attn + experts | 457M (3.86%) | 14,316 | 32.0 GiB |
 
-**LoRA under EP is far leaner than full fine-tuning.** The frozen base carries no gradients or optimizer
+LoRA under EP needs far less memory than full fine-tuning. The frozen base carries no gradients or optimizer
 state, so every variant peaks at 30–32 GiB against full fine-tuning's 79.0 GiB at this shape (batch 1), and
 every variant runs faster than its 12,121 tok/s/GPU. Experts-only is 5% faster than attention-only, since
 the grouped expert adapters fold into the grouped-GEMM compute; attn + experts is slower than either alone.
@@ -341,9 +360,9 @@ reference for both adapter halves; the patch also covers TRL's `use_adapter(None
 
 PEFT clears `requires_grad` on the adapters when `disable_adapter()` enters and sets it again at exit. A
 reference pass that is the first forward after an FSDP2 reshard (online GRPO at `beta > 0` with no old-logps
-recompute) enters on the sharded params and exits on the unsharded copies the forward registered. PEFT compares
-the registered params across the context and, where they changed, reshards every FSDP2 module inside the
-`PeftModel` and enables the adapters again, so the flags land on the sharded params (huggingface/peft#3839,
+recompute) enters on the sharded parameters and exits on the unsharded copies the forward registered. PEFT compares
+the registered parameters across the context and, where they changed, reshards every FSDP2 module inside the
+`PeftModel` and enables the adapters again, so the flags land on the sharded parameters (huggingface/peft#3839,
 #3938). The trainer shards the `PeftModel` itself as the FSDP2 root, so that reaches every group. A wrapper applied
 above the `PeftModel` becomes the root instead, which PEFT does not reshard and ZeRO-2 leaves gathered after a
 forward, so construction refuses that layout under ZeRO-2 when an adapter tensor sits in the root group: a LoRA or
@@ -359,8 +378,8 @@ adapter disabled, or precomputed reference log-probs, avoids it. An expert-only 
 offline GRPO loads a frozen base `ref_model`. Per trainer: [DPO → Reference model](../training-methods/preference/dpo.md#reference-model),
 [Offline GRPO → Reference model](../training-methods/grpo/offline.md#reference-model). SMPO is reference-free.
 
-On online / async GRPO, where no adapter wraps the model — a full fine-tune, or an expert-only LoRA
-run, which builds no `PeftModel` — `beta != 0` holds a frozen reference: the script loads the base the
+On online / async GRPO, where no adapter wraps the model (a full fine-tune, or an expert-only LoRA
+run, which builds no `PeftModel`), `beta != 0` holds a frozen reference: the script loads the base the
 way the policy loads and the trainer hands it to TRL in place of the fp32 copy TRL would build
 ([Online GRPO](../training-methods/grpo/online.md#grpo-objective-for-verifiable-rewards)). It is an
 unparallelized replica per rank, refused before it loads when it exceeds half the free GPU memory or 80% of the node's
@@ -369,12 +388,12 @@ model, and the disabled adapter is the reference) or set `beta: 0` to hold none.
 
 ## Online RL — rollout-server weight sync
 
-Online and Async GRPO with Environments generate rollouts from a separate rollout server — vLLM or SGLang
-([Rollout Servers](../infrastructure/rollout-servers.md#weight-sync)) — which loads **no adapter** unless
+Online and Async GRPO with Environments generate rollouts from a separate rollout server, vLLM or SGLang
+([Rollout Servers](../infrastructure/rollout-servers.md#weight-sync)), which loads no adapter unless
 `rollout_adapter_sync` serves the policy as one, on SGLang or, for Inkling 2, on vLLM ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)).
 
-Otherwise each NCCL weight sync forwards every base weight with its adapter folded in, under base-model param names
-(PEFT prefixes stripped, `lora_*` params skipped). Without the fold, the server would generate from the
+Otherwise each NCCL weight sync forwards every base weight with its adapter folded in, under base-model parameter
+names (PEFT prefixes stripped, `lora_*` parameters skipped). Without the fold, the server would generate from the
 un-adapted base.
 
 The fold is out of place, one tensor at a time as the sync sends it (`lora_folded` in
@@ -447,14 +466,14 @@ The embedding trainer injects LoRA into its backbone in place, on data paralleli
 QLoRA combines LoRA with 4-bit/8-bit base quantization under DDP/FSDP (a MoE base whose family has an EP layer
 class also needs `use_grouped_gemm: false`), and under CP on a dense model. CP keeps the standard `from_pretrained` loader,
 which preserves `Params4bit`. GPU rows train dense Qwen3-0.6B, and gpt-oss-20b with stock experts through a save and
-reload. AdamWBF16 optimizes only the bf16 adapter params; the frozen quantized base is skipped.
+reload. AdamWBF16 optimizes only the bf16 adapter parameters; the frozen quantized base is skipped.
 
-`load_distributed_model` raises for EP, TP, and the grouped-GEMM MoE loader — pure ETP included, since
+`load_distributed_model` raises for EP, TP, PP and the grouped-GEMM MoE loader — pure ETP included, since
 the gate reads `ep_group_size = ep_size × expert_tp_size`. Those loaders materialize plain de-quantized
 weights, so `Params4bit` are lost and PEFT's 4-bit adapter dispatch fails.
 
-The 4-bit **compute** dtype follows the run's own precision (`bf16`/`fp16` on the training config), not
-TRL's `ModelConfig.dtype` — whose `"float32"` default nothing else here reads, and which would otherwise
+The 4-bit compute dtype follows the run's own precision (`bf16`/`fp16` on the training config), not
+TRL's `ModelConfig.dtype`, whose `"float32"` default nothing else here reads and which would
 dequantize and compute every 4-bit matmul in fp32.
 
 QLoRA is SFT/offline territory, but offline GRPO rejects it under CP. The online and async GRPO trainers reject a quantized base at
@@ -486,7 +505,7 @@ SFT-only and disables entropy logging.
 
 ## Checkpoint saving
 
-`save_model()` saves only adapter weights (~MB). Which saver writes them, from which rank and with which
+`save_model()` saves only adapter weights, a few MB, unless `merge_expert_lora_on_save` writes the merged checkpoint. Which saver writes them, from which rank and with which
 collective under each mode: [Checkpoints](../reference/checkpoints.md#peft-lora-saving). Two layouts are
 specific to LoRA:
 
@@ -501,7 +520,7 @@ specific to LoRA:
   base to match ([Merging adapters](#merging-adapters)).
 - Under **CP** the adapter keys drop the wrapper's path segments (`.original_attention.`, extra `.model.`) so
   they load onto a non-CP model. The module paths in the written `adapter_config.json` (`exclude_modules`,
-  and `target_modules` once `all-linear` made PEFT rewrite it to full paths) are respelled the same way,
+  and `target_modules` wherever it holds module paths) are respelled the same way,
   while the live config keeps the wrapper's spelling.
 
 **Reloading elsewhere.** Attention adapters carry standard PEFT keys and load onto a stock
@@ -526,20 +545,12 @@ to a tensor-key scan when the config is absent or carries a stock `peft_type`, s
 holding `.experts.<attr>.lora_{A,B}` keys is refused too; `merge_peft_adapters.py` routes such an adapter to the
 [streaming merge](#streaming-merge).
 
-**Resume:** EP/CP rebuild the base with zero-initialized adapters at init, so trained adapters are restored
-from the checkpoint's `adapter_model.safetensors` (a merged checkpoint's `resume_adapter/`; not from the base reload) by
-`restore_adapters` (`halo/checkpoint/parallel/adapters.py`), which `load_resume_weights` calls; a single-process
-or DDP run's adapter-only checkpoint takes it too, keeping the adapters at their live dtype where PEFT's
-`load_adapter` would recast bf16 adapters to fp32. Before any copy, every rank matches the file to the tensors a
-save of the live model writes, key for key at the saved shape (PEFT's own selection for the attention adapters,
-`modules_to_save` and their buffers; the gathered layout for the expert adapters), and the verdict is joined: a
-missing, unexpected or reshaped tensor raises on every rank with nothing written. That covers resuming expert
-adapters into a run that does not build them (EP off, `use_grouped_gemm: false`, or the expert projections
-dropped from `lora_target_modules`), a run that builds them from a file without them, and a changed `lora_r`.
-A changed LoRA scaling raises too: resume compares the scaling inputs the saved `adapter_config.json` records
-(`lora_alpha`, `use_rslora`, `use_dora`, `alpha_pattern`, and the expert half's `lora_alpha` and
-`use_rslora`) with the live run's, since names and shapes would still match and the delta would silently
-rescale. A missing `adapter_config.json` raises too.
+**Resume:** `restore_adapters` (`halo/checkpoint/parallel/adapters.py`) restores the trained adapters onto the
+rebuilt base after every rank has matched the file to the live adapters key for key and shape
+([Checkpoints → Resume by parallelism mode](../reference/checkpoints.md#resume-by-parallelism-mode)). A changed LoRA
+scaling raises too, since names and shapes would still match and the delta would rescale: resume compares the
+scaling inputs the saved `adapter_config.json` records (`lora_alpha`, `use_rslora`, `use_dora`, `alpha_pattern`,
+and the expert half's `lora_alpha` and `use_rslora`) with the live run's, and raises when that file is missing.
 
 Under CP `remap_adapter_keys_to_live` maps the saved, normalized keys back onto the live wrapper
 spelling, read off the same PEFT selection the save made, so every adapter-name spelling PEFT writes
@@ -566,7 +577,7 @@ the working directory, which from `/` is the base's own file. `--streaming` merg
 
 The base loads through the class the adapter's tensor keys address: an adapter from a `text_only_model: true`
 run (keys under `model.layers`) loads the text-only `*ForCausalLM`, not the multimodal wrapper, and keys
-naming no module of either class are refused — applied to the wrong class, PEFT matches nothing, warns, and
+naming no module of either class are refused: applied to the wrong class, PEFT matches nothing, warns, and
 the tool would write the bare base as a finished model.
 `--fp32_norms` writes every normalization leaf in fp32, the layout `convert_to_bf16.py` writes.
 
@@ -581,7 +592,7 @@ into paths no module has (Laguna's `shared_experts`, Inkling 2's `*_sconv.weight
 whose value accelerate's offload hook holds: it is read and repaired there, which is what PEFT's merge onloads. A
 tensor the wrap builds nothing for, or builds at another shape, raises before
 anything is written, since the merged model would go without it: `adapter_config.json` resolves to other modules on
-this base than the file holds (a `modules_to_save: [gate]` adapter an earlier PEFT saved), and `--streaming` folds
+this base than the file holds (a saved `shared_expert_gate` copy the config does not name), and `--streaming` folds
 the file by its saved names (`apply_adapter`, `halo/checkpoint/tools/adapter_merge.py`). `convert_to_bf16.py
 --check_inference` loads an adapter the same way.
 
@@ -598,7 +609,7 @@ A run whose `added_special_tokens` outgrew the checkpoint's embedding trained on
 run's own rule before PEFT loads the adapter, which carries those rows ([Checkpoint saving](#checkpoint-saving)): only
 when that tokenizer has more ids than the base has rows, and the base's own tokenizer fits them (a checkpoint whose
 tokenizer already outruns its rows loads unchanged). The added rows start as NaN, so none is served from
-uninitialized memory: an adapter saved before adapter saves carried them leaves some unset (the input embedding's,
+uninitialized memory: an adapter without those rows leaves some unset (the input embedding's,
 or an untied head's), and those are rebuilt with a warning as the mean of the checkpoint's rows. The run drew them by
 transformers' mean resizing and an adapter run keeps them frozen, so the rebuilt rows match the run's to within that
 draw (`apply_adapter`, `halo/checkpoint/tools/adapter_merge.py`).
@@ -608,7 +619,7 @@ the GptOss sinks policy recorded in `training_provenance.json`, and `router_bala
 family's native routing-bias slots at fp32, so the merged model routes on the trained bias. A router whose family has
 no slot trained a transient bias no checkpoint carries, which the merge drops, naming those routers in its log.
 
-The in-memory merge **refuses native EP expert-LoRA adapters** (`peft_type` of `EXPERT_LORA` or
+The in-memory merge refuses native EP expert-LoRA adapters (`peft_type` of `EXPERT_LORA` or
 `LORA_WITH_EP_EXPERT_LORA`, or tensor keys ending at `.experts.<attr>.lora_{A,B}`), because
 `PeftModel.merge_and_unload` silently drops the grouped expert deltas; `convert_to_bf16.py --peft` shares that
 refusal. A stock PEFT adapter on a per-expert `nn.Linear` MoE keys as `.experts.<i>.<proj>.lora_A.default.weight`
@@ -617,7 +628,10 @@ and merges normally; only the grouped namespace is refused.
 `merge_peft_adapters.py` routes such an adapter, expert-only or mixed, to its [streaming merge](#streaming-merge),
 which folds both halves and the balancing sidecar except on the families and adapters it refuses.
 `merge_expert_lora_on_save: true` produces the merged servable checkpoint at training time instead, for expert-only
-**and** mixed runs alike, and is the only fold for an expert adapter the stream refuses. Each merged training
+and mixed runs alike, and is the only fold for an expert adapter the stream refuses. A run under
+`frozen_quantized_experts` refuses `merge_expert_lora_on_save`, and `halo run export-engine-adapter` writes its saved
+adapter as the one vLLM loads ([Inkling 2 → Serving a saved adapter](../models/inkling2.md#serving-a-saved-adapter)).
+An Inkling 2 adapter saved on 1.3.0rc2 is refused by name ([Inkling 2 → LoRA](../models/inkling2.md#lora)). Each merged training
 checkpoint also keeps the unmerged adapter in `resume_adapter/`, which resume restores onto the
 base, so the run continues from its trained adapters rather than the fold
 ([Merge-on-save checkpoints](../reference/checkpoints.md#merge-on-save-checkpoints)).
@@ -679,23 +693,10 @@ A dense adapter it refuses merges in memory; one holding expert LoRA folds only 
 `merge_expert_lora_on_save: true`. The base's `config.json` and tokenizer files are copied, the adapter's tokenizer
 replaces them, and the adapter config lands in `original_adapter_config/`.
 
-**Adapters must train.** Trainer construction runs `verify_adapters_trainable` (`halo/model_loading/parallel/peft_setup.py`)
-on the PEFT wrap before any mode wraps the model, so the check covers every mode alike. It raises when a tuner layer
-holds no trainable parameter for an adapter meant to train: an active adapter whose config is not `inference_mode`,
-counting every tensor in the layer's `adapter_layer_names` (`lora_A`/`lora_B`, `lora_embedding_*`,
-`lora_magnitude_vector`, other tuners' own). It reads live `requires_grad` and holds no collective; every rank builds
-the same wrap and raises alike. PEFT's wrap keeps trainable only the parameters whose `named_parameters()` name
-lies under a tuner layer's `named_modules()` name. `UlyssesModel`'s names omit the `original_attention` level, so
-under CP the wrap leaves every adapter frozen ([peft#4181](https://github.com/huggingface/peft/issues/4181)), and the
-native expert adapters sit in no tuner layer, so a mixed run's wrap freezes them. Before the check, construction marks
-the native expert adapters trainable again (`apply_expert_lora_trainability`) and, under `UlyssesModel`, every tensor
-an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
-(`apply_cp_adapter_trainability`).
-
 ## Tests and benchmarks
 
 ```bash
-# LoRA SFT under one shape (ep / ep_cp / etp / cp / fsdp, --qlora for a 4-bit base), the save
+# LoRA SFT under one shape (ep / ep_cp / etp / cp / fsdp / dp_stock_experts, --qlora for a 4-bit base), the save
 # reloaded on a fresh base; LoRA under TP is refused at construction (tests/cpu/trainers/test_expert_lora_tp_gate.py),
 # adapters that left the wrap frozen likewise (tests/cpu/peft/test_adapters_trainable_check.py)
 torchrun --nproc_per_node=2 tests/gpu/trainers/lora/test_lora_sft_modes.py --model gpt_oss_20b --mode ep --save-reload
@@ -729,7 +730,6 @@ Omit `--lora_all_linear` for attention-only; on the EP benchmark it means attent
 
 ## Related pages
 
-- [Configuration Reference](../reference/configuration-reference.md) — full `lora_*` / `use_peft` parameters
 - [Expert Parallelism](../parallelism/expert-parallelism.md) · [Tensor Parallelism](../parallelism/tensor-parallelism.md)
-- [BF16 Optimizer](bf16-optimizer.md) — composes with LoRA
+- [BF16 Optimizer](bf16-optimizer.md), which composes with LoRA
 - [LoRA](https://arxiv.org/abs/2106.09685) · [QLoRA](https://arxiv.org/abs/2305.14314) · [DoRA](https://arxiv.org/abs/2402.09353)

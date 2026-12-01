@@ -4,7 +4,7 @@
 NVLink-local groups, cutting per-rank expert memory without touching attention. Two shapes:
 
 - **Pure ETP** (`ep_size=1, expert_tp_size>1`): each expert's FFN is sharded `expert_tp_size`-way;
-  experts are *replicated*, not distributed.
+  experts are replicated, not distributed.
 - **EP+ETP** (`ep_size>1` AND `expert_tp_size>1`, experimental): experts distributed `ep_size`-way
   **and** each expert's FFN sharded `expert_tp_size`-way (`ep_group_size = ep_size · expert_tp_size`).
   The EP group splits into `expert_tp_size` DeepEP dispatch groups coupled by a strided expert-TP
@@ -14,8 +14,8 @@ Pure ETP also runs inside each pipeline stage ([PP + ETP](pipeline-parallelism.m
 does not compose with PP.
 
 Use ETP when expert weights don't fit per rank after EP distribution and attention fits on one GPU.
-Per-rank expert memory drops ~`expert_tp_size`×; ranks in the same ETP group share a batch, reducing
-DP.
+Per-rank expert memory drops by about a factor of `expert_tp_size`, and ranks in the same ETP group
+share a batch, which reduces DP.
 
 `expert_tp_size` excludes attention TP and CP
 ([why](README.md#supported-combinations)).
@@ -36,11 +36,12 @@ tokens, routing weights → SumGradAcrossGroup (identity fwd, all-reduce bwd)
        → SumAcrossGroup (all-reduce SUM fwd, identity bwd) → output
 ```
 
-Expert compute is one grouped GEMM over the local shards on every family. On gpt-oss-20b against its per-expert
-loop (8× B300, s4096, 1.2.0, three rounds, peaks equal): ep4 × etp2 **+68.6%**, pure etp8 3.17×.
+Under `use_grouped_gemm: true` expert compute is one grouped GEMM over the local shards on every
+family. On gpt-oss-20b against its per-expert loop (8× B300, s4096, 1.2.0, three rounds, peaks equal):
+ep4 × etp2 **+68.6%**, pure etp8 3.17×.
 
 The expert-TP all-reduce sits at the layer boundary (token space), **outside** the DeepEP
-dispatch→combine span (`EPMoELayerBase._dispatch_compute_combine`). This is exact because the
+dispatch-to-combine span (`EPMoELayerBase._dispatch_compute_combine`). The placement is exact because the
 combine is linear in the expert outputs, so summing per-shard partials in token space equals summing
 them in recv space (`combine(Σ) = Σ combine`).
 
@@ -48,22 +49,25 @@ It **must** stay outside: an all-reduce between dispatch and combine couples the
 inside DeepEP's intranode combine barrier, and under FSDP2 multi-stream drift they form a circular
 wait and the barrier times out.
 
-The Megatron-LM scatter-gather pattern, a matched autograd pair from `halo/distributed/grad_reduce.py`, both
-shared with TP — the scatter half `SumGradAcrossGroup`, the gather half `SumAcrossGroup`:
+The two all-reduces are the Megatron-LM scatter-gather pattern, a matched autograd pair in
+`halo/distributed/grad_reduce.py` that TP shares:
 
-- **`SumGradAcrossGroup`** — identity forward; `all_reduce(SUM)` backward over `expert_tp_group`. It is
-  applied to **both** the layer input tokens **and** the routing weights.
+- `SumGradAcrossGroup`, the scatter half, is the identity forward and an `all_reduce(SUM)` backward
+  over `expert_tp_group`. It is applied to both the layer input tokens and the routing weights.
 
-    The gate multiply happens on this rank's *partial* expert output, so `d(loss)/d(weights)` here
+    The gate multiply happens on this rank's partial expert output, so `d(loss)/d(weights)` here
     is a partial whose true value is the sum over the group. Without the second application the
     router, and every upstream tensor reached through it, trains on a gradient scaled by
     `1/expert_tp_size`, silently.
 
-- **`SumAcrossGroup`** — `all_reduce(SUM)` forward on the combined output to sum the partial
-  expert outputs; identity backward, correct because `SumGradAcrossGroup` owns the input-gradient
-  reduction and each shard's weight gradient is independently correct.
+- `SumAcrossGroup`, the gather half, sums the partial expert outputs with an `all_reduce(SUM)`
+  forward on the combined output, and is the identity backward. That backward is correct because
+  `SumGradAcrossGroup` owns the input-gradient reduction and each shard's weight gradient is correct
+  on its own.
 
-Gradient divisors (the trainer's expert sweep, `_run_deferred_grad_sweep` in `halo/trainers/parallelism/grad_sync.py`, and `build_dp_average_grad_hook` in `halo/distributed/expert_parallel/moe_layer/grad_sync.py`):
+The trainer's expert sweep (`_run_deferred_grad_sweep`, `halo/trainers/parallelism/grad_sync.py`) and the
+router hook (`build_dp_average_grad_hook`, `halo/distributed/expert_parallel/moe_layer/grad_sync.py`) divide
+the gradients by these counts:
 
 | Parameter | Divisor | Rationale |
 |---|---|---|
@@ -96,36 +100,35 @@ Enforced in `halo/distributed/parallelism_rules.py` before model loading:
 - `expert_tp_size` must divide the NVLink domain (= `gpus_per_node` on a standard node, the rack on
   NVL72).
 - `ep_group_size` must divide the NVLink domain (`ep_scope=node`). Under `ep_scope=global` it must
-  tile the world as equal contiguous per-domain blocks — divisibility
-  alone is not sufficient ([Multi-Node](multi-node.md#node-local-vs-cross-node-ep)).
+  tile the world as equal contiguous per-domain blocks, which divisibility alone does not ensure
+  ([Multi-Node](multi-node.md#node-local-vs-cross-node-ep)).
 - Cross-node EP (`ep_scope=global`) + ETP is supported as **one ETP group per NVLink domain** only:
   `expert_tp_size == EP members per domain` and `ep_size == domains spanned`. A finer split that
-  would straddle a domain boundary is rejected — the ETP all-reduce must stay on NVLink.
-- Multi-domain multi-group EP+ETP is rejected — expert-TP keeps the deferred cross-replica DP path
+  would straddle a domain boundary is rejected, since the ETP all-reduce must stay on NVLink.
+- Multi-domain multi-group EP+ETP is rejected. Expert TP keeps the deferred cross-replica DP path
   (`is_deferred_dp`) off, so FSDP2's DP-wide reduce-scatter would race the narrower DeepEP combine
   across domains.
 
-    This rule, not the one above, is what refuses `ep2+etp4` and `ep4+etp2` on 2×8 (both leave
-    `ep_group_size=8` under a 16-rank world), at either scope; `ep2+etp8` is the working shape.
+    This rule, not the one above, refuses `ep2+etp4` and `ep4+etp2` on 2×8 at either scope, since
+    both leave `ep_group_size=8` under a 16-rank world; `ep2+etp8` is the working shape.
 
-- On a single NVLink domain the EP rule keys on `ep_group_size`: `ep4+etp2` on 8 GPUs fills the
+- On a single NVLink domain the EP rule keys on `ep_group_size`. `ep4+etp2` on 8 GPUs fills the
   domain and passes, while `ep_size > 2` with `ep_group_size` short of the domain is refused like bare
   `ep4` (`ep3+etp2` on 12; [single-domain rule](expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)).
   `ep2+etp2` on 8 passes: its dispatch groups are 2 ranks wide. `make bench` measures `ep4+etp2`; the GPU
   test matrix runs `ep2+etp4` (the 8-GPU Mistral4 and Cohere2 MoE matrices, `tests/gpu/manifest.py`): the
   same 8-way split through 2-rank dispatch groups, at DP 2 instead of 4.
 
-ETP reduces data parallelism — within a stage it counts toward the max of TP, CP and ETP
-([Stacking the dimensions](README.md#stacking-the-dimensions)). On 8 GPUs
-(`ep_group_size = 8` throughout): EP-only `ep8` → DP 8; `ep4+etp2` → DP 4; `ep2+etp4` → DP 2; pure
-ETP `etp8` → DP 1.
+ETP reduces data parallelism, since within a stage it counts toward the max of TP, CP and ETP
+([Stacking the dimensions](README.md#stacking-the-dimensions)). On 8 GPUs at `ep_group_size = 8`,
+EP-only `ep8` runs at DP 8, `ep4+etp2` at DP 4, `ep2+etp4` at DP 2 and pure ETP `etp8` at DP 1.
 
 ## Process groups (EP+ETP combo)
 
 `EPConfig._build_expert_tp_groups` builds one of two layouts by EP scope, both keeping the ETP
 all-reduce on NVLink.
 
-**Node-local EP (`ep_scope=node`)** — the whole EP group is in one domain, so the DeepEP dispatch
+Under node-local EP (`ep_scope=node`) the whole EP group is in one domain, so the DeepEP dispatch
 takes the contiguous part: `dispatch_ep_rank = ep_rank % ep_size`, `expert_tp_rank = ep_rank //
 ep_size`. Dispatch groups are contiguous `ep_size`-rank chunks (DeepEP requires contiguous P2P
 buffers); ETP groups are strided, one rank per chunk. On 8 GPUs with `ep_size=4, expert_tp_size=2`:
@@ -136,7 +139,7 @@ Sub-EP (dispatch):  [0,1,2,3]  [4,5,6,7]          ← DeepEP, size = ep_size = 4
 ETP groups:         [0,4] [1,5] [2,6] [3,7]       ← NCCL all-reduce of FFN shards
 ```
 
-**Cross-node EP (`ep_scope=global`)** — the layout mirrors: each domain's contiguous block **is** one
+Under cross-node EP (`ep_scope=global`) the layout mirrors. Each domain's contiguous block is one
 ETP group, and the dispatch group strides across domains over the internode Gin path.
 `expert_tp_rank = ep_rank % expert_tp_size`, `dispatch_ep_rank = ep_rank // expert_tp_size`. On 16
 GPUs (2×8) with `ep_size=2, expert_tp_size=8`:
@@ -147,30 +150,28 @@ ETP groups:         [0-7]  [8-15]                 ← node-local NCCL all-reduce
 Sub-EP (dispatch):  [0,8] [1,9] ... [7,15]        ← cross-node DeepEP, size = ep_size = 2
 ```
 
-This is the memory-lean cross-node MoE shape: per-rank expert memory matches a much larger pure-EP
-group. On two 8-GPU B300 nodes over RDMA (before 1.2.0), gpt-oss-20b at `ep_size=2, expert_tp_size=8`
-holds ~18 GB per rank, the footprint of EP=16. Its eight ETP partners share one batch, so it buys expert
-memory, not throughput. Validate convergence on your own config before a long run.
+This cross-node shape gives each rank the expert memory of a much larger pure-EP group. On two 8-GPU
+B300 nodes over RDMA (before 1.2.0), gpt-oss-20b at `ep_size=2, expert_tp_size=8` holds about 18 GB per
+rank, the footprint of EP=16. Its eight ETP partners share one batch, so the shape saves expert memory
+and adds no throughput. Validate convergence on your own config before a long run.
 
 ## Weight sharding
 
 ETP shards the intermediate dimension `M` of expert FFN weights; the recipe is keyed on the model's
 expert layout (`halo/distributed/expert_parallel/moe_layer/compute.py` + `families/`).
 
-- **GptOss (fused interleaved GLU)** — `gate_up_proj [E, H, 2M]` is `[g0,u0,g1,u1,…]`. De-interleave
-  (`gate = [...,::2]`, `up = [...,1::2]`), shard each along dim 2 to `[E, H, M/tp]`; shard
-  `down_proj [E, M, H]` dim 1.
-- **Fused-GLU contiguous halves (every family whose block stores a fused `gate_up_proj`, through the
-  base `_init_fused_glu_params`)** — `gate_up_proj [E, H, 2M]` is `[gate(M) | up(M)]`.
-
-    Slicing the fused tensor along dim 2 would mismatch the gate/up pairing, so ETP splits the halves
-    first and stores separate `gate_proj`/`up_proj`/`down_proj` params.
-
-- **Qwen3 / Bailing (separate GLU projections)** — the base `_store_separate_glu_params` shards `M`
+- GptOss fuses an interleaved GLU: `gate_up_proj [E, H, 2M]` is `[g0,u0,g1,u1,…]`. ETP
+  de-interleaves it (`gate = [...,::2]`, `up = [...,1::2]`), shards each half along dim 2 to
+  `[E, H, M/tp]` and shards `down_proj [E, M, H]` along dim 1.
+- Every other family whose block stores a fused `gate_up_proj` holds contiguous halves,
+  `[gate(M) | up(M)]`, sharded through the base `_init_fused_glu_params`. Slicing the fused tensor
+  along dim 2 would mismatch the gate/up pairing, so ETP splits the halves first and stores separate
+  `gate_proj`/`up_proj`/`down_proj` parameters.
+- Qwen3 and Bailing keep separate GLU projections: the base `_store_separate_glu_params` shards `M`
   and stores matmul-convention `gate_proj`/`up_proj [E, H, M/tp]`, `down_proj [E, M/tp, H]` for
   [Grouped GEMM](../optimization/grouped-gemm.md).
-- **Nemotron-H (no gate, on a latent)** — `up_proj [E, L, M/tp]`, `down_proj [E, M/tp, L]`, with the
-  expert-TP sums inside the latent projections.
+- Nemotron-H has no gate and runs its experts on a latent: `up_proj [E, L, M/tp]`,
+  `down_proj [E, M/tp, L]`, with the expert-TP sums inside the latent projections.
 
 ## Checkpoints
 
@@ -186,8 +187,8 @@ runtime tensors; the family's `ExpertLayout` then writes them as it would withou
 - Qwen3/Bailing (`SEPARATE_GLU`) write per-expert `experts.{i}.{gate,up,down}_proj.weight`.
 - Nemotron-H (`SEPARATE_MLP`) writes per-expert `experts.{i}.{up,down}_proj.weight`.
 
-The result is a standard HuggingFace checkpoint; ETP sharding is re-applied automatically at model
-patching when `expert_tp_size > 1`. Per-rank sharded EP save is rejected — see below.
+The result is a standard HuggingFace checkpoint; ETP sharding is re-applied at model patching when
+`expert_tp_size > 1`.
 
 ## Limitations
 
@@ -205,9 +206,6 @@ including Zaya). A dense model raises at load: pure ETP has `ep_group_size > 1`,
 would be dropped silently. `reject_unsupported_model` checks it off
 `config.json` at the top of the model load, through `resolve_expert_ffn_width`.
 
-That helper is the one home for "what does ETP actually shard", so the config-time gate and the
-layer that does the split cannot disagree on which config spelling carries the per-expert width.
-
 **Axis combinations.** Pure ETP, EP+ETP, and pure ETP inside PP stages
 ([allowlist](README.md#supported-combinations)).
 
@@ -217,7 +215,7 @@ layer that does the split cannot disagree on which config spelling carries the p
 
 | Knob | Under ETP | Gate |
 |---|---|---|
-| expert LoRA | rejected at config time — the replicated adapter half would receive partial gradients and drift across ranks. Every `merge_lora=True` gather (weight sync, merge-on-save) guards it once more, unreachably | `ParallelismConfig` |
+| expert LoRA | rejected at config time — the replicated adapter half would receive partial gradients and drift across ranks | `ParallelismConfig` |
 | `save_sharded_ep` | rejected — the merge script cannot reconstruct TP-sharded expert weights | `reject_unmergeable_ep_sharded_save` |
 | `use_hsdp` | rejected — an ETP run keeps its non-expert parameters on the EP path's 1-D FSDP | `_reject_hsdp` |
 | `init_from_scratch` | accepted ([Pre-training](../training-methods/pretraining.md#random-initialization) says what each rank draws) | `model_loading/parallel/sharded_init.py` |
@@ -225,19 +223,19 @@ layer that does the split cannot disagree on which config spelling carries the p
 | `use_peft` / attention LoRA | supported — pure ETP leaves attention unsharded, so the adapter is a genuine replica | — |
 | online GRPO `rollout_func` | rejected, as under TP — it replaces the generation that hands every ETP partner its leader's completions, so partners would feed different tokens into the expert-TP all-reduce | `reject_unshared_rollout_func` |
 
-The same-token invariant ETP depends on — partners must hold identical batches, since
-`SumAcrossGroup` sums element-wise in token space — is maintained by the rank layout, the
-DP-rank-sharded dataloader, and the ETP-leader rollout broadcast. **It is never asserted at
-runtime**: a custom data path that bypasses those would sum unrelated tokens with no error.
+ETP partners must hold identical batches, since `SumAcrossGroup` sums element-wise in token space.
+The rank layout, the DP-rank-sharded dataloader and the ETP-leader rollout broadcast keep them
+identical. **Nothing asserts this at runtime**: a custom data path that bypasses those would sum
+unrelated tokens with no error.
 
 ## Troubleshooting
 
-- **"Node-local EP group size (N) cannot exceed the NVLink domain (M)"** — `ep_size * expert_tp_size`
+- "Node-local EP group size (N) cannot exceed the NVLink domain (M)": `ep_size * expert_tp_size`
   must fit one domain under `ep_scope=node`. Reduce either, or use `ep_scope=global`.
-- **"Cross-node EP+ETP supports one ETP group per NVLink domain only"** — set `expert_tensor_parallel_size`
-  to the EP members per domain and `expert_parallel_size` to the domain count (both quoted in the
-  message), or use `ep_scope=node`.
-- **"Sharded EP save (save_sharded_ep=True) is not supported with expert_tensor_parallel_size=N"** — use the
-  default gathered save.
-- **OOM** — raise `expert_tp_size`, or switch to EP+TP if attention is also a bottleneck (the two
-  are mutually exclusive).
+- "Cross-node EP+ETP supports one ETP group per NVLink domain only": set
+  `expert_tensor_parallel_size` to the EP members per domain and `expert_parallel_size` to the domain
+  count, both quoted in the message, or use `ep_scope=node`.
+- "Sharded EP save (save_sharded_ep=True) is not supported with expert_tensor_parallel_size=N": use
+  the default gathered save.
+- On an OOM, raise `expert_tp_size`, or switch to EP+TP if attention is also a bottleneck; the two
+  are mutually exclusive.

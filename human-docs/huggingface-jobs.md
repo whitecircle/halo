@@ -1,13 +1,13 @@
 # Running Halo on Hugging Face Jobs
 
-Run Halo training jobs directly on **Hugging Face Jobs** (`hf jobs` or
-`huggingface_hub.run_job`) using Halo's prebuilt **Amazon ECR Public** container
-images (`public.ecr.aws/whitecircle/halo:*`) — no local GPU, no Docker build,
-and no manual cluster setup.
+You can run Halo on Hugging Face Jobs with Halo's prebuilt images from Amazon
+ECR Public, from the `hf jobs` CLI or from Python with
+`huggingface_hub.run_job`. You need no local GPU and no image build.
 
 ## Prerequisites
 
-1. **Install `huggingface_hub >= 1.8.0` (minimum version required for `-v hf://...` and `Volume`):**
+1. Install `huggingface_hub` 1.8.0 or newer, the first version with
+   `-v hf://...` and `Volume`:
 
    ```bash
    # Install into your Python environment (provides both the Python SDK and the `hf` CLI):
@@ -19,50 +19,48 @@ and no manual cluster setup.
    uv tool install "huggingface_hub>=1.8.0"
    ```
 
-2. **Authenticate with a token that includes `job.write` (and `repo.write` to push checkpoints):**
+2. Log in with a token that has `job.write`, and `repo.write` if you push
+   checkpoints to the Hub:
 
    ```bash
    hf auth login
    hf auth whoami
    ```
 
-   Hugging Face Jobs requires a Pro, Team, or Enterprise plan with compute
-   billing enabled. Fine-grained tokens without Jobs permissions return
+   Hugging Face Jobs needs a Pro, Team or Enterprise plan with compute billing
+   on. A fine-grained token without the Jobs permission gets
    `403 Forbidden ... missing permissions: job.write`.
 
-3. **Create a private persistent Storage Bucket (recommended):**
-
-   Job container disks are ephemeral and discarded when the job exits. Personal
-   buckets default to public visibility, so pass `--private` when storing
-   checkpoints or caches (for an existing bucket, switch visibility with
-   `hf buckets settings /halo-runs --private`):
+3. Create a private Storage Bucket for checkpoints and caches:
 
    ```bash
    hf buckets create halo-runs --private
    ```
 
-## Matching HF Jobs hardware flavors to Halo images
+   A job's container disk is deleted when the job exits, so keep anything you
+   need in the bucket. Personal buckets are public by default; an existing
+   one turns private with `hf buckets settings /halo-runs --private`.
 
-Halo publishes architecture-specific images (`:hopper-*` for SM90 and
-`:blackwell-*` for SM100/SM103) with no floating `:latest` tag. Pin a release
-tag such as `1.3.0` for reproducible jobs.
+## Hardware flavors and Halo images
 
-| HF Jobs `--flavor` | GPUs & VRAM | Local storage | Halo image | Notes |
-| --- | --- | --- | --- | --- |
-| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` | Validated SM90 (FlashAttention-3 + DeepEP) |
-| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` | Validated multi-GPU SM90 (`--nproc 2/4/8`) |
-| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` | Workstation Blackwell SM120 — pass `--attn_implementation=sdpa` |
+Pin a release tag such as `1.3.0` so your jobs are reproducible. The tags Halo
+publishes, all of them pullable without a login, are listed in
+[Installation](installation.md#2-get-the-image).
 
-Run `hf jobs hardware` to see current pricing and availability for your account.
-All `public.ecr.aws/whitecircle/halo:*` images are publicly pullable with no
-registry login; inside every Halo trainer image, `WORKDIR` is `/workspace` and
-`halo`, `hf`, and `uv` are on `PATH`.
+| HF Jobs `--flavor` | GPUs and memory | Local storage | Halo image |
+| --- | --- | --- | --- |
+| `h200` | 1× H200 (141 GB) | 3 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
+| `h200x2` / `h200x4` / `h200x8` | 2–8× H200 (282–1128 GB) | 6–24 TB | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
+| `rtx-pro-6000` (`x2`/`x4`/`x8`) | 1–8× RTX PRO 6000 (96–768 GB) | 475 GB–3.8 TB | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` |
 
-## Recipe 1: Python SDK quickstart (`huggingface_hub.run_job`)
+Run `hf jobs hardware` to see current pricing and availability for your
+account. In every Halo training image the working directory is `/workspace`,
+and `halo`, `hf` and `uv` are on `PATH`.
 
-Launch Qwen3-4B LoRA SFT on 1× H200 from Python, persist checkpoints to a
-Hugging Face Storage Bucket, and push the trained LoRA adapter directly to the
-Hub:
+## SFT from Python
+
+This job runs Qwen3-4B LoRA SFT on one H200, keeps checkpoints in your bucket
+and pushes the trained adapter to the Hub:
 
 ```python
 import os
@@ -101,13 +99,13 @@ job = run_job(
 print(f"Submitted HF Job: {job.id} ({job.url})")
 ```
 
-### Using the `whitehalo` CLI inside a Job
+### whitehalo inside a job
 
-If you want `whitehalo`'s strict `--request-json`, structured JSON output, or
-typed `InlineConfig` staging inside the container, invoke
-`uvx whitehalo==1.3.0` (zero `torch` reinstall; installs from PyPI in ~0.1s,
-auto-detects that it is already inside a Halo container, and runs directly
-without Docker):
+To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or
+its JSON output, run it with `uvx whitehalo==1.3.0`. It depends only on
+`msgspec` and PyYAML, so it leaves the image's `torch` alone. Inside a Halo image it runs
+Halo directly, not through Docker; if it tries to reach a Docker daemon, add
+`HALO_IN_CONTAINER=1` to the job's environment.
 
 ```python
 import os
@@ -147,9 +145,9 @@ job = run_job(
 print(f"Submitted HF Job: {job.id} ({job.url})")
 ```
 
-## Recipe 2: CLI quickstart (`hf jobs run`)
+## SFT from the CLI
 
-Preview the resolved Job spec first with `--dry-run` (free, does not submit):
+Preview the job spec with `--dry-run`, which submits nothing and costs nothing:
 
 ```bash
 hf jobs run --dry-run \
@@ -168,8 +166,8 @@ hf jobs run --dry-run \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
-Remove `--dry-run` and pass `--detach` to submit (you can also replace
-`uvx whitehalo==1.3.0 launch` with `halo launch` to use the baked-in CLI directly):
+To submit, replace `--dry-run` with `--detach`. `halo launch`, the CLI the
+image ships, works in place of `uvx whitehalo==1.3.0 launch`.
 
 ```bash
 export HF_TOKEN=hf_...
@@ -191,12 +189,13 @@ hf jobs run --detach \
     --hub_model_id=<YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
-## Recipe 3: Custom YAML config and dataset
+## Your own config and dataset
 
-Halo's config parser refuses `--dataset=...` as a CLI override because `dataset`
-accepts `str | list[str]`. Put `dataset` in a local YAML file and mount your
-config directory with `-v ./configs:/configs:ro` (`hf jobs run` automatically
-syncs local directories to a bucket and mounts them read-only).
+`dataset` cannot be set on the command line
+([Overriding on the command line](configuration.md#overriding-on-the-command-line)),
+so put it in a YAML file of your own. Mount its directory with
+`-v ./configs:/configs:ro`, and `hf jobs run` uploads the directory to a bucket
+and mounts it read-only.
 
 Save `./configs/sft-custom.yaml`:
 
@@ -251,12 +250,12 @@ hf jobs run --detach \
   uvx whitehalo==1.3.0 launch sft /configs/sft-custom.yaml
 ```
 
-You can also mount a Hub dataset repository read-only without copying it into
-container storage: `-v hf://datasets/<org>/<dataset>:/data:ro`.
+A Hub dataset repository mounts read-only the same way, without a copy on the
+container's disk: `-v hf://datasets/<org>/<dataset>:/data:ro`.
 
-## Recipe 4: Multi-GPU training (8× H200)
+## Eight H200 GPUs
 
-Pass `--nproc 8` so Halo invokes `torchrun` across all eight GPUs:
+Pass `--nproc 8`, and Halo starts `torchrun` over all eight GPUs:
 
 ```bash
 hf jobs run --detach \
@@ -273,11 +272,11 @@ hf jobs run --detach \
     --output_dir=/outputs/qwen3-4b-full
 ```
 
-## Recipe 5: Workstation Blackwell (`rtx-pro-6000`)
+## RTX PRO 6000
 
-RTX PRO 6000 (96 GB) is workstation Blackwell (SM120), which lacks datacenter
-SM100 `tcgen05` / FlashAttention-4 kernels. Use the Blackwell image with
-`--attn_implementation=sdpa`:
+The auto-selected FlashAttention-4 does not run on the RTX PRO 6000
+([Supported hardware](supported-matrix.md#runtime)), so use the Blackwell image
+with `--attn_implementation=sdpa`:
 
 ```bash
 hf jobs run --detach \
@@ -295,15 +294,13 @@ hf jobs run --detach \
     --report_to=none
 ```
 
-## Recipe 6: Online GRPO with Network Groups
+## Online GRPO in a network group
 
-HF Jobs network groups (`--network-group` and `--network-alias`) let Halo's
-vLLM rollout server and GRPO trainer run as sibling GPU jobs reachable over any
-port. Because HF Jobs executes the command directly (bypassing the image's
-default `CMD`), pass Halo's rollout server flags (`--weight-transfer-config`,
-`--return-tokens-as-token-ids`, `--logprobs-mode processed_logprobs`) explicitly
-and invoke `vllm serve` (the vLLM base image does not provide a bare `python`
-binary):
+Jobs in one network group (`--network-group`, `--network-alias`) reach each
+other on any port, so Halo's vLLM rollout server and the GRPO trainer run as
+two jobs side by side. The job runs your command in place of the image's
+default `CMD`, so pass the server flags the trainer needs yourself and start it with `vllm serve`, since the image has no bare `python`
+([Rollout servers](rollout-servers.md#start-a-vllm-server)):
 
 ```bash
 # 1. Start the pinned vLLM rollout server in network group "halo-grpo"
@@ -354,12 +351,13 @@ hf jobs wait <job_id>       # wait for completion
 hf jobs cancel <job_id>     # stop a running job
 ```
 
-- **Interactive debugging:** pass `--ssh` on `hf jobs run` (after registering an
-  SSH public key on Hugging Face) and connect via `hf jobs ssh <job_id>`.
-- **Shared memory:** if a smaller flavor triggers DataLoader `SIGBUS` / `Bus error`
-  crashes, pass `--dataloader_num_workers=0` as a Halo override.
-- **Checkpoints:** setting `save_strategy: "no"` writes no weights; use
-  `save_strategy: steps` with `save_only_model: true` and/or `--push_to_hub=true`.
-- **Related docs:** [Installation](installation.md), [The `whitehalo` launcher & SDK](whitehalo.md),
-  [The `halo` CLI](cli.md), [Clusters and Multi-Node](clusters.md),
-  [Checkpoints](checkpoints.md).
+- To debug in a shell, register an SSH public key on Hugging Face, pass
+  `--ssh` to `hf jobs run` and connect with `hf jobs ssh <job_id>`.
+- If DataLoader workers crash with `SIGBUS` or `Bus error` on a smaller
+  flavor, pass `--dataloader_num_workers=0`.
+- `save_strategy: "no"` writes no weights. Use `save_strategy: steps` with
+  `save_only_model: true`, `--push_to_hub=true`, or both.
+
+See also [Installation](installation.md), [whitehalo](whitehalo.md),
+[The `halo` CLI](cli.md), [Clusters and multi-node](clusters.md) and
+[Checkpoints](checkpoints.md).

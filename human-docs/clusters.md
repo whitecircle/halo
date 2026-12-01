@@ -152,12 +152,14 @@ retargets them to the other shipped models at launch:
 ```bash
 pip install "skypilot-nightly[aws]"   # or [nebius]
 sky launch -c oss-120b launcher-configs/skypilot/aws/crossnode-ep.yaml \
-    --secret HF_TOKEN --secret WANDB_API_KEY
+    --env HALO_BUCKET=<your-bucket> --secret HF_TOKEN --secret WANDB_API_KEY
 sky logs oss-120b --follow
 ```
 
 Each YAML ships `resources.image_id` commented out, naming the prebuilt image
-for its GPUs. Uncomment it (or pass `--image-id`) before launching. A
+for its GPUs. Uncomment it (or pass `--image-id`) before launching.
+`HALO_BUCKET` names the S3 bucket mounted at `/data`, where the caches and
+checkpoints go; the shipped value is a placeholder. A
 multi-node `nodelocal-ep` launch needs `--network-tier best`: on Nebius, without
 it the cross-node gradient sync runs over TCP with no error
 ([SkyPilot](../agent-docs/infrastructure/skypilot.md) ↗).

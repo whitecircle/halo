@@ -30,7 +30,7 @@ halo launch sft examples/sft/cohere2_moe/command-a-plus-ultrachat-ep.yaml -n 8 \
 
 ### Other layouts
 
-These have been tested only on a tiny model. Add one of them to the full fine-tune command:
+Add one of these to the full fine-tune command:
 
 - EP8 + CP2, for long sequences: `--context_parallel_size=2` (the recipe already turns packing off)
 - EP8 + TP2, when attention memory is the limit: `--tensor_parallel_size=2`

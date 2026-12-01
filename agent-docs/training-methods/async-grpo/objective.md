@@ -2,11 +2,11 @@
 
 The loss is TRL's GRPO objective ([Online GRPO](../grpo/online.md#grpo-objective-for-verifiable-rewards)) at TRL's default `loss_type: dapo`: a token-sum loss divided by the step's loss-token count (the DAPO normalizer). Its `epsilon` clip (`0.2`; no recipe sets `epsilon_high`) is inert at `num_iterations: 1` and the default `steps_per_generation`.
 
-Rollouts differ from the trainer's policy by the engine↔trainer [numerics gap](#trainer-and-engine-noise), plus a weight lag: up to `prefetch_depth` rounds under prefetch (one round per optimizer step at the default `steps_per_generation`), and up to `sync_weights_every_n_steps − 1` more between syncs. An importance ratio corrects that; the trust region is masks on the ratio, not a KL term.
+Rollouts differ from the trainer's policy by the [numerics gap](#trainer-and-engine-noise) between engine and trainer, plus a weight lag. The lag is up to `prefetch_depth` rounds under prefetch (one round per optimizer step at the default `steps_per_generation`), and up to `sync_weights_every_n_steps − 1` more between syncs. An importance ratio corrects that; the trust region is masks on the ratio, not a KL term.
 
 ## Training rows
 
-`train_on_sampled_tokens` (default on) trains on the ids the model sampled, which removes every re-tokenization mismatch (tool-call rendering, argument whitespace, reasoning re-render). Each assistant turn is its own row (the engine's rendered prompt ids, then the turn's sampled ids), sharing the trajectory's advantage.
+`train_on_sampled_tokens` trains on the ids the model sampled, which removes every re-tokenization mismatch (tool-call rendering, argument whitespace, reasoning re-render). Each assistant turn is its own row, the engine's rendered prompt ids followed by the turn's sampled ids, and shares the trajectory's advantage.
 
 vLLM returns the ids under `--return-tokens-as-token-ids` (SGLang needs no flag); the [importance-sampling correction](#importance-sampling-correction) also needs `--logprobs-mode processed_logprobs`.
 
@@ -30,7 +30,7 @@ A tagged row needs the turn's sampled ids; without them, or on the single-row pa
 
 The single-row path locates every assistant span inside one full-conversation render, because chat templates are not prefix-monotone (harmony rewrites an archived turn's terminator and drops its reasoning; Qwen3 drops reasoning once a later user message arrives). A boundary is a prefix render verified to be an exact prefix, or the block's own length, measured by re-rendering with the message duplicated. The trained span starts where the engine's generation prompt stops agreeing with the render. No boundary carries across turns, since BPE merges a role header with each turn's first token differently.
 
-`train_on_sampled_tokens: false` forces the single-row path and disables the importance-sampling correction (batches train uncorrected, with a warning), so it is refused wherever [forced reasoning closes](#forced-reasoning-closes) need the correction, and under an environment whose view rewrites earlier turns (at construction, and by the script before the model load).
+`train_on_sampled_tokens: false` forces the single-row path and disables the importance-sampling correction, so batches train uncorrected, with a warning. It is refused wherever [forced reasoning closes](#forced-reasoning-closes) need the correction, and under an environment whose view rewrites earlier turns, at construction and by the script before the model load.
 
 ## Importance sampling correction
 
@@ -73,11 +73,11 @@ TRL's `off_policy_mask_threshold` is refused: this trainer never emits the batch
 
 `skip_update_masked_frac` (`(0, 1]`, off by default) needs at least one stage. It trips when `sampling/is_masked_traj_frac` or `sampling/is_masked_token_frac` passes it. A tripped round zeroes its advantages and drops its gradients (`sampling/update_skipped`).
 
-Past a high masked fraction the survivors are a selection-biased sample, the rows where the drifted policy still agrees with the rollout, so training on them amplifies the drift; skipping holds the policy still until the next weight sync re-anchors the rollouts. `0.3`–`0.5` is a sane range.
+Past a high masked fraction the survivors are a selection-biased sample, the rows where the drifted policy still agrees with the rollout, so training on them amplifies the drift. Skipping holds the policy still until the next weight sync re-anchors the rollouts. `0.3`–`0.5` is a sane range.
 
 ### Engine reference
 
-`isr_engine_reference: true` (off in the recipes) takes the trainer↔engine floor out of the stages: each training round the engine re-scores every train row that carries sampling log-probs, under the weights it last received, and the stages read that log-ratio. The engine's own decode-vs-prefill gap stays in it, so the band still needs room: read `sampling/engine_logratio_mean` on your serving shape (`sampling/numerics_logratio_mean` logs the trainer-vs-engine part it leaves out, `sampling/engine_rescore_coverage` the corrected tokens re-scored).
+`isr_engine_reference: true` (off in the recipes) takes the floor between trainer and engine out of the stages. Each training round the engine re-scores every train row that carries sampling log-probs, under the weights it last received, and the stages read that log-ratio. The engine's own decode-vs-prefill gap stays in it, so the band still needs room: read `sampling/engine_logratio_mean` on your serving shape. `sampling/numerics_logratio_mean` logs the trainer-vs-engine part it leaves out, and `sampling/engine_rescore_coverage` the corrected tokens re-scored.
 
 It needs `rollout_temperature` and `rollout_top_p` of `1.0`, with `rollout_top_k`, `rollout_min_p` and `rollout_repetition_penalty` off, and costs one prefill per row, for which a vLLM server needs memory headroom ([Throughput](../../infrastructure/rollout-servers.md#throughput)). `isr_engine_rescore_per_server` (default 128) bounds the prefills in flight on each server across all ranks; a row whose re-score misses its deadline reads the trainer's log-ratio, counted in `sampling/engine_rescore_miss_frac`. A startup probe refuses a server whose prompt log-probs differ between an eager prefill and CUDA-graph prefills of its prefixes at the positions the model scores above −1.0 log-prob (bf16 noise alone reaches several nats at low-probability ones), as vLLM's V1 runner's do under MTP speculative decoding; the image's Model Runner V2 passes ([vLLM server patches](../../infrastructure/rollout-servers.md#vllm-server-patches)).
 
@@ -104,11 +104,13 @@ A trajectory's advantage is its total reward minus the mean over its group's val
 
 `scale_rewards_std_floor` (default `0`, `0.2` in the code-contests recipes) divides by `max(std, floor)`, so a degenerate batch cannot inflate its noise into full-scale advantages. Set it below the healthy batch std. A floor above `0` under `scale_rewards: none` is refused.
 
-`use_maxrl` (default off) divides by the group's valid mean instead, MaxRL's estimator ([arXiv:2602.02710](https://arxiv.org/abs/2602.02710)): `A = (r − r̂) / r̂`, and `A = 0` for a group whose mean `r̂` is 0. On a pass/fail reward its gradient is an unbiased estimate of the truncated maximum-likelihood objective `−Σ_{k<N} (1−p)^k / k` for group size `N` and per-prompt success rate `p`, which weighs hard prompts up: one success in 16 gets advantage 15, where mean-centering gives 0.94. The rewards must be non-negative, checked every step on every rank together. It is refused beside `scale_rewards` other than `none`, a std floor, RLRR, and here the [reasoning price or floor](reasoning.md#reasoning-length-reward), which subtract from the reward. `drop_degenerate_groups` and the token-mass balance compose with it. `sampling/maxrl_zero_mean_group_frac` is the share of groups with no success, which get no gradient. Online GRPO takes the same knob.
+`use_maxrl` (default off) divides by the group's valid mean instead, MaxRL's estimator ([arXiv:2602.02710](https://arxiv.org/abs/2602.02710)): `A = (r − r̂) / r̂`, and `A = 0` for a group whose mean `r̂` is 0. On a pass/fail reward its gradient is an unbiased estimate of the truncated maximum-likelihood objective `−Σ_{k<N} (1−p)^k / k` for group size `N` and per-prompt success rate `p`, which weighs hard prompts up: one success in 16 gets advantage 15, where mean-centering gives 0.94.
+
+MaxRL's rewards must be non-negative, checked every step on every rank together. MaxRL is refused beside `scale_rewards` other than `none`, a std floor, RLRR, and here the [reasoning price or floor](reasoning.md#reasoning-length-reward), which subtract from the reward. `drop_degenerate_groups` and the token-mass balance compose with it. `sampling/maxrl_zero_mean_group_frac` is the share of groups whose valid members' mean reward is 0, which get no gradient (on a pass/fail reward, the groups with no success). Online GRPO takes the same knob.
 
 A non-finite reward or advantage fails the step on every rank.
 
-`drop_degenerate_groups` defaults **on** here (off for online GRPO): it drops a group whose members all settled the same environment reward, which would only inflate the DAPO normalizer (`sampling/degenerate_group_frac`), the cheap half of DAPO's dynamic sampling (drop, without resampling replacements). The trainer's [reasoning floor and price](reasoning.md#reasoning-length-reward) are left out of that comparison, so reasoning length alone never breaks a tie.
+`drop_degenerate_groups` defaults **on** here (off for online GRPO). It drops a group whose members all settled the same environment reward, which would only inflate the DAPO normalizer (`sampling/degenerate_group_frac`). Dropping without resampling replacements is the cheap half of DAPO's dynamic sampling. The trainer's [reasoning floor and price](reasoning.md#reasoning-length-reward) are left out of that comparison, so reasoning length alone never breaks a tie.
 
 `mask_truncated_completions` is enforced here, not in TRL's generation path; the recipes leave it off.
 
@@ -151,9 +153,11 @@ A non-finite mass raises on every rank, knob on or off. The balance raises unles
 - `recompute` (R2) captures the mask in the trainer's no-grad log-prob pass and replays it in the update. Both passes are the trainer's, so it leaves the trainer-versus-engine gap where it was. It needs a config that runs that pass: the IS correction, a nonzero `beta`, `num_iterations > 1`, or misaligned gradient accumulation. It keeps the pass: `loss_forward_importance_weights` is a blocker for it, as with one forward there is no pass to pin the update to.
 - `rollout` (R3, experimental) replays the engine's own selection through the update and, where it runs, the no-grad pass, so it can narrow that gap. It needs `train_on_sampled_tokens` and a capture-capable server. Positions the engine did not cover (prefix-cache hits) keep natural routing, so check the capture coverage on your serving shape before a long run.
 
-Both need MoE EP layers; Gemma 4 and Zaya are rejected at construction. The mask costs 2 bytes per token per MoE layer per top-k slot. Under both modes the host holds each row's covered positions only, ragged, for the whole train round (`recompute` copies each row's captured tokens off the device when the no-grad pass ends); every gradient micro-batch pads just the rows it forwards, on the device, and frees them with its forward. The batch carries row ids in place of a dense mask, which follow the rows through TRL's shuffle and the length-ordered deal, so no tensor of the whole round's width ever exists, on the host or the device. Under `rollout` the no-grad pass scores `per_device_train_batch_size` rows per call (one call per bin under packed micro-batches) and pads just those, so a call's padded routing never exceeds that. `routing/replay_flip_rate` is the share of (token, layer) pairs on which the live top-k would have flipped a selection.
+Both need MoE EP layers; Gemma 4, Inkling-2-Mini and Zaya are rejected at construction. The mask costs 2 bytes per token per MoE layer per top-k slot. `routing/replay_flip_rate` is the share of (token, layer) pairs on which the live top-k would have flipped a selection.
 
-To run R3, set `routing_replay: rollout` and serve with `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` ([R3 flags](../../infrastructure/rollout-servers.md)). Capture and replay pass in two-step rows on GPT-OSS, Qwen3 MoE, Qwen3.5/3.6, GLM-4 MoE Lite, LFM-2 and Ling 2.0 on both engines and on Laguna on vLLM ([Coverage](../../infrastructure/rollout-servers.md#coverage)). Only the gpt-oss `-ep1` recipes ship it: no long run compares it with `none`.
+Under both modes the host holds only each row's covered positions, ragged, for the whole train round; `recompute` copies each row's captured tokens off the device when the no-grad pass ends. Every gradient micro-batch pads just the rows it forwards, on the device, and frees them with its forward. The batch carries row ids in place of a dense mask, and the ids follow the rows through TRL's shuffle and the length-ordered deal, so no tensor of the whole round's width ever exists on the host or the device. Under `rollout` the no-grad pass scores `per_device_train_batch_size` rows per call (one call per bin under packed micro-batches) and pads just those.
+
+To run R3, set `routing_replay: rollout` and serve with `VLLM_ENABLE_R3=1` or `SGLANG_ENABLE_R3=1` ([R3 flags](../../infrastructure/rollout-servers.md)). [Coverage](../../infrastructure/rollout-servers.md#coverage) lists the families whose capture and replay pass on each engine. Only the gpt-oss `-ep1` recipes ship it: no long run compares it with `none`.
 
 The gradient forward replays only the positions it attends, and the flip rate counts only those, in both modes and on every loss path. Padding routes naturally, and so does the completion of a row dropped from the loss (a degenerate group, an invalid episode, a masked truncation): it rides the forward as attention padding, in a context other than the one its mask was recorded in.
 
@@ -196,7 +200,7 @@ TRL's `RepeatSampler` delivers each prompt `num_generations` consecutive times, 
 
 ![Batch construction: each rank's round is 3 prompts × 8 rows, six ranks make a 144-row step](../../assets/diagrams/batch_prompt_expansion.png)
 
-A rollout with no learning signal (a raised episode, an `episode_timeout` cancellation, an invalid one) enters as a zero-masked row outside its group's baseline (`sampling/invalid_episode_frac`). A step where no episode survived warns once, then **halts the run on the second consecutive one**.
+A rollout with no learning signal (a raised episode, an `episode_timeout` cancellation, an invalid one) enters as a zero-masked row outside its group's baseline (`sampling/invalid_episode_frac`). A step where no episode survived warns once, and the second in a row [halts the run](monitoring.md#halts).
 
 Rows carry two masks, and the loss and the DAPO normalizer use their intersection: `completion_mask` covers every real completion token (tool results and generation-prompt headers included), `tool_mask` only the assistant spans. The batch is never packed into shared rows unless `packed_microbatch_tokens` is set ([Packed micro-batches](performance.md#packed-micro-batches)). A round's rows reach its micro-batches dealt by length rather than shuffled where only the order changes ([Length-ordered micro-batches](performance.md#length-ordered-micro-batches)).
 
@@ -204,10 +208,10 @@ Rows carry two masks, and the loss and the DAPO normalizer use their intersectio
 
 | Knob | Sets | Sizing rule |
 |---|---|---|
-| `num_generations` | GRPO group size | 8 in most recipes, 12 in curriculum stages 2–3, 4 in the template and the Qwen3.6 and Inkling 2 exam-QA recipes. Trades unique prompts for samples each. |
+| `num_generations` | GRPO group size | 8 in most recipes, 12 in curriculum stages 2–3, 16 in the notes recipes' first stage (`*-notes-*codeforces.yaml`), 4 in the template and the Qwen3.6 and Inkling 2 exam-QA recipes. Trades unique prompts for samples each. |
 | `max_concurrent_rollouts` | Per-rank cap on one round's rollouts in flight | Defaults to the larger of a train and an eval round's rows, one wave; above the round's count it never binds. |
 | `rollout_actor_budget` | Ray actor budget per node (cluster-wide with `ray_address`), split over the rollout ranks | The environment's blocking per-episode cost ([Pool sizing](../../infrastructure/ray.md#pool-sizing)). |
 
 ## Learning rate
 
-Learning rates sit near the SFT floor: `2e-7` on the code-contests full fine-tunes, `3e-6` on their LoRA siblings, `1e-6` on the lighter single-answer full fine-tunes, `2e-5` on the Inkling 2 exam-QA LoRA runs, `5e-6` on the template. The code-contests recipes cap their cosine at `max_steps: 300`, the run's useful length; curriculum stage 1, the notes recipe, the single-answer tasks and the template run it over `num_train_epochs`; stages 2 and 3 use `constant_with_warmup` ([SFT](../sft.md#learning-rate-and-global-batch-size)).
+Learning rates sit near the SFT floor: `2e-7` on the code-contests full fine-tunes, `3e-6` on their LoRA siblings, `1e-6` on the lighter single-answer full fine-tunes, `2e-5` on the Inkling 2 exam-QA LoRA runs, `5e-6` on the template. The code-contests recipes cap their cosine at `max_steps: 300`, the run's useful length. Curriculum stage 1 and the notes recipes' first stage, the single-answer tasks and the template run it over `num_train_epochs`. Stages 2 and 3, notes or not, use `constant_with_warmup` ([SFT](../sft.md#learning-rate-and-global-batch-size)).

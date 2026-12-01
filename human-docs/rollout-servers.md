@@ -1,7 +1,7 @@
 # Rollout Servers
 
 On-policy RL generates with the model while it trains. Halo runs generation in a
-**separate inference container**, vLLM or SGLang. The trainer sends it requests
+separate inference container, vLLM or SGLang. The trainer sends it requests
 over HTTP and pushes fresh weights into it over NCCL. The training process never
 imports either engine, so you start, stop and scale the server yourself.
 
@@ -18,7 +18,7 @@ sides; an overlap fails group formation at its 120 s deadline.
 Build the image from `Dockerfile.vllm`, or pull it:
 
 ```bash
-make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0 and set VLLM_IMAGE to it
+make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 and set VLLM_IMAGE to it
 
 VLLM_MODEL=Qwen/Qwen3-30B-A3B VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 \
     docker compose -f docker-compose.vllm.yml up -d vllm-server
@@ -42,6 +42,11 @@ the compose file mounts under `/jinja-templates/`.
 Every variable and its default:
 [Rollout Servers → vLLM](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗.
 
+To serve a Ministral 3 Hub release, add `--config-format mistral` through
+`VLLM_EXTRA_ARGS`, which applies the tower's llama-4 query scale. Without it the
+trainer refuses a window past position 16,384, so cap it with `--max-model-len 16384`
+([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
+
 ### Tool parsers
 
 A wrong tool parser leaves tool calls as plain text, so no tool runs and every
@@ -63,8 +68,8 @@ The reasoning parsers and attention backends a few families need are in the
 
 ### Serve bf16 weights
 
-Serve bf16 weights, not a quantized checkpoint: a weight update cannot reach the
-transformed tensors a quantized engine stores. For GPT-OSS that means a bf16
+A weight update cannot reach the transformed tensors a quantized engine stores,
+so serve bf16 weights. For GPT-OSS that means a bf16
 conversion of the release, since the stock checkpoint is MXFP4.
 
 The one exception is `rollout_weight_precision: fp8_block`, for a validated family.
@@ -84,13 +89,14 @@ Async GRPO can use SGLang with `rollout_backend: sglang`. Online GRPO is
 vLLM-only.
 
 ```bash
-make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22 and set SGLANG_IMAGE to it
+make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.0 and set SGLANG_IMAGE to it
 SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUDA_DEVICES=7 \
     docker compose -f docker-compose.sglang.yml up -d
 ```
 
 For a Mistral 3 model (Ministral 3, Devstral Small 2), use an SGLang image from Halo 1.3.0 or
-later, or build one with `make build-sglang`: earlier images lack the patch its weight updates need.
+later, or build one with `make build-sglang`. The trainer refuses an earlier image, which lacks the
+patch its weight updates need.
 
 The variables mirror vLLM's (`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_CUDA_DEVICES`,
 `SGLANG_TP`, `SGLANG_GPU_MEM`), with two differences:
@@ -107,7 +113,7 @@ The compose file also sets `NCCL_CUMEM_ENABLE=1`; a container you start by hand
 needs it too
 ([Rollout Servers → SGLang](../agent-docs/infrastructure/rollout-servers.md#sglang) ↗).
 
-Weight sync needs **this repo's** SGLang image, and the trainer refuses any other.
+Weight sync needs this repo's SGLang image, and the trainer refuses any other.
 It matches NCCL with the training image and patches the Gemma 4 router so a synced
 router weight takes effect.
 
@@ -141,8 +147,8 @@ actors can run on GPU-less nodes joined to the same Ray cluster.
 
 ### Across nodes
 
-Put the sync on the fabric, not on TCP. On EFA hosts, add the overlay after the
-base compose file and start the trainer with `make ... EFA=1`:
+The compose files default to TCP sockets for the sync, so put it on the fabric. On EFA hosts, add the
+overlay after the base compose file and start the trainer with `make ... EFA=1`:
 
 ```bash
 docker compose -f docker-compose.vllm.yml -f docker-compose.vllm.efa.yml up -d vllm-server
@@ -161,24 +167,25 @@ halo run weight-sync-transport --server_url http://<server>:8000 --backend vllm 
 Async GRPO names one server with `rollout_server_url`, or several with
 `rollout_server_configs` (a list of `{url, group_port}`; two or more turn prefetch
 on by default). Online GRPO dials `vllm_server_host` / `vllm_server_port`. The
-weight-sync port binds on the **trainer** host: `rollout_group_port` for async
+weight-sync port binds on the trainer host: `rollout_group_port` for async
 GRPO (a server entry without its own `group_port` takes it plus the entry's
 index) and `vllm_group_port` for online GRPO
 ([fields and defaults](../agent-docs/reference/configuration-reference.md#asyncrolloutconfig) ↗).
 
-- **Group ports are unique across servers**, even on different hosts, because
-  all of them bind on the trainer. `rollout_sync_topology: single_group` instead
-  forms one group over every server, sends each chunk once, and takes the one
+- Give every server its own group port, even on different hosts, because all of
+  them bind on the trainer. `rollout_sync_topology: single_group` instead forms
+  one group over every server, sends each chunk once, and takes the one
   `rollout_group_port`
   ([how it fails](../agent-docs/infrastructure/rollout-servers.md#one-group-over-every-server) ↗).
-- **Name the trainer's address** when the server cannot dial back to the one on
-  the route to it (asymmetric routing on a multi-homed host): `VLLM_GROUP_HOST`
-  (or `SGLANG_GROUP_HOST`) in the trainer's environment, or a `group_host` entry
-  per server. The trainer must be able to bind it.
-- **Keep the group port private.** It accepts unauthenticated connections until
-  the trainer closes its communicator, so only trusted hosts should reach it.
-- **NAT or a port mapping is refused.** `HALO_WEIGHT_SYNC_BIND_ALL=1` listens on
-  every interface instead; set it only where no untrusted host can reach the port.
+- Name the trainer's address when the server cannot dial back to the one on the
+  route to it (asymmetric routing on a multi-homed host): set `VLLM_GROUP_HOST` or
+  `SGLANG_GROUP_HOST` in the trainer's environment, or a `group_host` entry per
+  server. The trainer must be able to bind it.
+- The group port accepts unauthenticated connections until the trainer closes its
+  communicator, so keep it reachable from trusted hosts only.
+- The trainer refuses a group address behind NAT or a port mapping.
+  `HALO_WEIGHT_SYNC_BIND_ALL=1` listens on every interface instead; set it only
+  where no untrusted host can reach the port.
 
 ## What weight sync does
 
@@ -211,6 +218,7 @@ layout with no error. The trainer refuses a server that reports one of them.
 | `… the server parsed no call` by the second round | Wrong tool-call parser on a tool-using environment; the calls came back as text. A missing parser is refused at startup. If the parser is right and the model only writes malformed calls so far, raise `tool_parser_watch_rounds` or set it to `null`. |
 | `No token carried a policy gradient …` | Every group tied or dropped: read the shares in the message. A run that has not trained yet stops at `zero_gradient_round_limit` rounds in a row, so raise it for a very sparse reward; past its first trained round a streak only warns. |
 | `… does not report the toolkit's image`, or another `cannot serve this run` at startup | A hand-run or upstream server, an earlier release's vLLM image, or the vLLM tag of another family. Build or pull this release's image of the tag the message names, and restate the flags it names. |
+| `… renders this prompt differently from the trainer`, or `… renders the same prompt whatever the episode's reasoning effort` | The server's chat template is not the trainer's. Serve the file the run's `chat_template:` names with `VLLM_CHAT_TEMPLATE` or `SGLANG_CHAT_TEMPLATE`. |
 | `Could not bind the weight-transfer group port` | Another process holds the port, two servers share one, or an outbound connection took it. Give each server its own `group_port`, reserve it or pick one outside `32768–60999`, and remove stale containers. |
 | `/health` is 200 but nothing generates | A trainer died mid-sync and left the engine paused. Resume it, or restart the container if the push had started. |
 | A server restarted during the run | Between syncs the trainer reconnects, warns and pushes the current weights. A server that fails mid-push stays paused and logs `RESTART the … server`: restart the container. |

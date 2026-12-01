@@ -37,8 +37,8 @@ trainer-side mechanics (prefetch and its staleness, sync cadence, trajectory len
 
 Both engines fill a sampling field a request omits from the model's `generation_config.json` (vLLM
 `--generation-config auto`, SGLang `--sampling-defaults model`), so every request states `top_k`,
-`min_p` and `repetition_penalty`: async GRPO and its evals send `rollout_top_k`, `rollout_min_p` and
-`rollout_repetition_penalty` (off by default; SGLang refuses a `top_k` of `0`), online GRPO TRL's own.
+`min_p` and `repetition_penalty`. Async GRPO and its evals send `rollout_top_k`, `rollout_min_p` and
+`rollout_repetition_penalty`, and online GRPO sends TRL's own; SGLang refuses a `top_k` of `0`.
 A model default such as Qwen3.6's `top_k: 20` then never filters the distribution the trainer scores.
 
 Use vLLM unless a run needs SGLang specifically.
@@ -51,8 +51,8 @@ moves 41.8 GB.
 Re-assembling the sharded weights is a collective every rank joins.
 
 One rank owns the clients and sends: the **forwarding rank** (global main; TP rank 0 under TP). A
-failure there (an engine 500, a refused tensor, a host OOM on the snapshot, a failed receive while it holds earlier
-experts, which it then drops) is recorded rather than raised, so the rank stays in every remaining collective and the
+failure there is recorded rather than raised: an engine 500, a refused tensor, a host OOM on the snapshot, or a failed
+receive while it holds earlier experts, which it then drops. The rank stays in every remaining collective, and the
 whole world raises together at the end of the sync, naming the failing rank and its cause. A receive that fails with
 nothing to drop is the peers' own footprint: it raises on that rank and the peers wait for the NCCL watchdog, as under
 any collective a rank never enters.
@@ -66,23 +66,21 @@ temporaries at a time ([PEFT](../optimization/peft.md#online-rl--rollout-server-
 
 Each client hosts its group's rendezvous on the trainer: a TCP store on `group_port` that the engine's
 workers dial at the advertised group address to fetch the NCCL bootstrap. The store takes
-unauthenticated connections until the client closes its communicator, and vLLM's workers unpickle what
-they read from it, so a host that reaches the port while a group forms can run code in the server
-(SGLang's c10d reads raw bytes under the same trust assumption). **The group port must be reachable
+unauthenticated connections until the client closes its communicator. vLLM's workers unpickle what
+they read from it, so a host that reaches the port while a group forms can run code in the server;
+SGLang's c10d reads raw bytes under the same trust assumption. **The group port must be reachable
 only by trusted hosts.**
 
 The store listens on the advertised address alone: `group_host` / `VLLM_GROUP_HOST` /
 `SGLANG_GROUP_HOST` when set; else loopback when this host binds the server's address itself; else
-this host's address on the route to the server (the interface the kernel would send from; a server no
-route reaches is refused). A name is resolved once to IPv4 and the engine is sent that address. An
-address this host cannot bind (a NAT or port-mapped address, `0.0.0.0`, a name resolving to loopback
-for a remote server) or one with no IPv4 address raises before the engine is asked to join; IPv6 is
-unsupported.
+this host's address on the route to the server, the interface the kernel would send from. A server no route reaches
+is refused. A name is resolved once to IPv4 and the engine is sent that address. An address this host cannot bind
+raises before the engine is asked to join: a NAT or port-mapped address, `0.0.0.0`, or a name resolving to loopback
+for a remote server. So does a name with no IPv4 address; IPv6 is unsupported.
 
-The client binds the listener on `group_port` (a kernel-assigned port at `0`, which is the one the
-engine is sent) before the join request and hands it to torch's `TCPStore` (`master_listen_fd`), so a
-port another socket holds fails with `Could not bind the weight-transfer group port` and no server is
-left waiting on a group that cannot form.
+The client binds the listener on `group_port` before the join request and hands it to torch's `TCPStore`
+(`master_listen_fd`); at `0` the kernel assigns the port, and the engine is sent that one. A port another socket holds
+fails with `Could not bind the weight-transfer group port`, and no server is left waiting on a group that cannot form.
 
 `HALO_WEIGHT_SYNC_BIND_ALL=1` listens on every interface and advertises the configured address
 unresolved, for a trainer the server reaches through NAT or a port mapping. The mapping must keep the
@@ -103,33 +101,33 @@ measured on SGLang 0.5.17).
 
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
 (`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
-assembles a layer (a ring reduce moves about as many bytes per link as an all-gather; the gain is the absent
-assembly on peers, the skipped repeat in other EP groups and the overlap with the send). Under deferred DP the EP groups that do not hold the forwarding rank join no expert collective, and
-expert-TP shards still gather across their group. Layer k+1's gather is issued on a side stream before layer k is
-forwarded (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default, 0 for strictly in turn), in the same collective order on
-every rank; each layer ahead keeps one more assembled layer on the forwarding GPU. Gathered checkpoint saves keep the
-all-rank gather.
+assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly
+on peers, the skipped repeat in other EP groups and the overlap with the send. Under deferred DP the EP groups that do
+not hold the forwarding rank join no expert collective, and expert-TP shards still gather across their group. Layer
+k+1's gather is issued on a side stream before layer k is forwarded (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default, 0
+for strictly in turn), in the same collective order on every rank. Each layer ahead keeps one more assembled layer on
+the forwarding GPU. Gathered checkpoint saves keep the all-rank gather.
 
-The forwarding rank's peak during a sync is the assembled EP layer being sent (~13 GB for one 397B
-layer, and the same again for the layer issued ahead), plus the snapshot of the chunk being sent and the engine path's staged copy of it, each the size of that
-chunk: SGLang's arena, grown to the largest chunk, or vLLM's packed buffers, so 12.9 + 12.9 + 8.6 + 8.6 GB at 397B
-with the default one layer ahead (calculated from the fused bank's 8.6 GB; 12.9 GB less at `HALO_WEIGHT_SYNC_GATHER_AHEAD=0`).
-vLLM stages a whole chunk before broadcasting it, so a single server also holds one chunk's packed copy, where it held
-two fixed buffers before; lower `HALO_WEIGHT_SYNC_CHUNK_MB` to bound it. The staging is made once per chunk and every server's client broadcasts
+The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB for one 397B
+layer, and the same again for the layer issued ahead), plus the snapshot of the chunk being sent and the engine path's
+staged copy of it. Each of the last two is the size of that chunk: SGLang's arena, grown to the largest chunk, or
+vLLM's packed buffers. At 397B with the default one layer ahead that is 12.9 + 12.9 + 8.6 + 8.6 GB, calculated from
+the fused bank's 8.6 GB, and 12.9 GB less at `HALO_WEIGHT_SYNC_GATHER_AHEAD=0`.
+vLLM stages a whole chunk before broadcasting it, so a single server also holds one chunk's packed copy; lower
+`HALO_WEIGHT_SYNC_CHUNK_MB` to bound it. The staging is made once per chunk and every server's client broadcasts
 from that one read-only buffer, in `per_server` and `single_group` alike, so the figure does not grow with the number
 of servers (`halo/weight_sync/staging.py`). A family whose hub split is a reverse converter (Step-3.7) also holds the
 split copies beside the layer.
 
 With several servers (`rollout_server_configs`) one snapshot per parameter is shared and released once every
-server has it. Under `per_server` each chunk goes to every server on concurrent threads over a group of its own; the
+server has it. Under `per_server` each chunk goes to every server on concurrent threads over a group of its own. The
 threads share the forwarding rank's GPU, NICs and process, so that fan-out costs the sum, not the max: two servers
 each push at half of one server's rate. `rollout_sync_topology: single_group` sends each chunk once
 ([below](#one-group-over-every-server)), and `auto` picks it for a homogeneous fleet.
 
 **The quiesce spans the streaming.** It opens with the first full chunk and closes when the last
-lands, so a server stops serving for as long as the gather runs (minutes at 397B), and every push
-pauses all servers together
-([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
+lands, so a server stops serving for as long as the gather runs (minutes at 397B). Every push pauses all servers
+together ([single vs multi-server](../training-methods/async-grpo/setup.md#multiple-servers-and-prefetch)).
 
 - **vLLM** is paused with `/pause?mode=keep`: in-flight generations (the prefetched rounds) freeze and
   resume under the new weights, the staleness the sampling-logprob IS ratio corrects. vLLM's
@@ -143,10 +141,10 @@ pauses all servers together
 
 The paused window is charged to neither the episode nor the request: every rank credits the push to
 its in-flight episodes' `episode_timeout` and, through the Ray actors' clock, to their requests'
-`request_timeout`; `async/requests_expired_in_sync` counts the ones that overran anyway.
+`request_timeout`. `async/requests_expired_in_sync` counts the ones that overran anyway.
 
 A chunk cannot be replayed. A server that fails before any chunk went out (an engine restarted between
-syncs) is recovered by a reconnect and re-flush; one that fails **after** its first chunk, the close of the update
+syncs) is recovered by a reconnect and re-flush. One that fails **after** its first chunk, the close of the update
 included, holds neither the old policy nor the new, and vLLM's layerwise reload materializes any layer straddling the
 boundary from *uninitialized* storage. The abort therefore leaves that engine **paused**, refuses every later
 sync on that client and logs `RESTART the … server`: restart the container. A resume that fails after a good push is
@@ -157,22 +155,24 @@ Forming one group is bounded by `HALO_WEIGHT_SYNC_FORMATION_TIMEOUT_SECONDS` (12
 trainer's rendezvous. It does not reach the SGLang process group, whose watchdog uses the chunk deadline below.
 Each chunk runs under one 600 s deadline on both engines (`HALO_NCCL_SYNC_TIMEOUT_SECONDS`): the
 update request that declares it and the drain of its sends. A failed chunk drains the stream under a
-30 s deadline, and on expiry the group is aborted instead of parking the trainer. Closing an SGLang group is bounded
-the same way: a server that does not answer `/health` is aborted outright, and a destroy still blocked after 30 s, as
-under a wedged engine that never enters its half, is aborted too, so the failure that brought the close raises. An
-abort runs on its own thread and the close returns after 30 s even when torch's abort does not, as it waits on a
-communicator another thread may be destroying; a group left that way is not released.
-SGLang's `/health` generates through the scheduler, so the client asks it before the destroy occupies the scheduler,
-for longer than the 20 s the server allows a step. It waits for a server on `/v1/models`, which a pause does not hold
-and which answers ahead of the warm-up generate, then through `/health`'s 503s until that generate ends, as its first
-forward can outlast the 60 s generation probe on a cold kernel cache.
+30 s deadline, and on expiry the group is aborted instead of parking the trainer.
+
+Closing an SGLang group is bounded the same way. A server that does not answer `/health` is aborted outright. A
+destroy still blocked after 30 s, as under a wedged engine that never enters its half, is aborted too, so the failure
+that brought the close raises. An abort runs on its own thread, and the close returns after 30 s even when torch's
+abort does not, as that abort waits on a communicator another thread may be destroying; a group left that way is not
+released. SGLang's `/health` generates through the scheduler, so the client asks it before the destroy occupies the
+scheduler for longer than the 20 s the server allows a step. The client waits for a server on `/v1/models`, which a
+pause does not hold and which answers ahead of the warm-up generate. It then waits through `/health`'s 503s until that
+generate ends, as its first forward can outlast the 60 s generation probe on a cold kernel cache.
+
 vLLM unloads the model when an update session opens, and a failed chunk ends the session with it, so the client reads
 `instance_id` off `/server_info` before each open. A restart between syncs then reconnects and re-sends instead of
 opening a session on an engine with no group; a session no close can end leaves the server paused, to be restarted.
 
 Both clients send from their own CUDA streams and allocate their buffers on the caller's stream,
-recorded for the send stream, so a reconnect strands no allocator pool; `HALO_WEIGHT_SYNC_MEM_LOG=1`
-brackets each sync with a per-rank `[mem rankNN] weight-sync pre/post` line, and `reserved` far above
+recorded for the send stream, so a reconnect strands no allocator pool. `HALO_WEIGHT_SYNC_MEM_LOG=1`
+brackets each sync with a per-rank `[mem rankNN] weight-sync pre/post` line; `reserved` far above
 `peak_alloc` on the forwarding rank means stranded pools
 ([Debugging](../reference/debugging.md#3-gpu-memory-profiling)).
 
@@ -180,7 +180,7 @@ brackets each sync with a per-rank `[mem rankNN] weight-sync pre/post` line, and
 
 `rollout_sync_topology: single_group` forms one NCCL group of the trainer (rank 0) and every server's workers, so
 each chunk is broadcast once. It belongs to environmental GRPO, which drives several servers; online GRPO talks to
-one server and has no such field. The default `per_server` is unchanged. Both engines take the join's `rank_offset` and
+one server and has no such field. Both engines take the join's `rank_offset` and
 `world_size` as given, so no engine patch is involved: SGLang ranks a worker `rank_offset + tp_rank`, vLLM
 `rank_offset + dp_index * (TP * PP) + rank_in_dp`, and each server takes the next block after the one before it.
 
@@ -192,9 +192,9 @@ one server and has no such field. The default `per_server` is unchanged. Both en
   node's servers are one contiguous rank block and a ring over the group crosses each node's links once. Two labels
   resolving to one address raise; an IP and a DNS name of one node are such labels, so give them one `node`. Neither
   engine reports its host, and a server whose TP spans nodes cannot be placed: the label is a requirement.
-- **`auto` resolves.** `rollout_sync_topology: auto` (opt-in; the default is `per_server`) is `single_group` for two or more servers whose
-  `/server_info` report one served model and one value of every flag `verify_group_servers` compares, and `per_server`
-  for one server and for any fleet that does not qualify: a mixed fleet, a server that does not answer, a
+- **`auto` resolves.** `rollout_sync_topology: auto` is `single_group` for two or more servers whose `/server_info`
+  report one served model and one value of every flag `verify_group_servers` compares. It is `per_server` for one
+  server and for any fleet that does not qualify: a mixed fleet, a server that does not answer, a
   pipeline-parallel server, local servers beside remote ones with no `group_host`, a node split across labels, a
   per-entry `group_port` or differing `group_host` values. The pool reads the servers when it forms the groups
   (`resolve_sync_topology`, `halo/weight_sync/group_eligibility.py`), logs `Weight-sync topology <name>: <why>` once, and
@@ -218,33 +218,34 @@ one server and has no such field. The default `per_server` is unchanged. Both en
   refuses formation, as its restart could not be told from a live group.
 - **A sync.** Each server is probed (vLLM's `instance_id`), then all are paused with their sessions opened together; the
   log names each server's pause and how long the first chunk waited on the slowest. SGLang then takes a membership
-  probe, an empty declare that a server holding the group answers as a no-op. A server found restarted by either check
-  re-forms the group once, with every server paused, reading the layout and launch of the servers that lost the group
-  again (one that kept it is still the engine it formed with, and a scheduler parked behind the lost member's destroy
-  would stall the read), and the sync replays; a second miss closes the sessions, resumes every server and raises. A
-  re-form aborts the trainer's half before any server destroys its own, as a lost member never enters a graceful
-  destroy; the wait is bounded, logs its expiry, and a survivor that stays parked is not freed by it. An SGLang join
-  whose session close gets no answer in 30 s raises naming the server, which then needs a restart. Every bounded wait of
-  a re-form or teardown (a layout read, a group destroy, an abort, a session close) logs its server, purpose and bound
-  once when it starts, and once more when the bound expires. A wait expires when its call is still running after the
-  join or ended in a request timeout. A survivor's destroy during a re-form is waited out to its bound, since SGLang has no route
-  to abort a server's half. Its scheduler runs `destroy_process_group` on the old group inline and serves no other
-  request until it returns, about 60 s after a peer died, so an SGLang re-form after a server restart takes about 60 s. An SGLang release stops the
-  rendezvous socket listening itself, so a destroy or abort left parked, which keeps the store alive through its group, does not hold the group
-  port. Each chunk is declared on every server and sent once, paced by the slowest server; new weights go live per
-  server at its own close.
+  probe, an empty declare that a server holding the group answers as a no-op. Each chunk is declared on every server
+  and sent once, paced by the slowest server; new weights go live per server at its own close.
+- **A re-form.** A server found restarted by either check re-forms the group once, with every server paused, and the
+  sync replays; a second miss closes the sessions, resumes every server and raises. The re-form reads the layout and
+  launch again only of the servers that lost the group: one that kept it is still the engine it formed with, and a
+  scheduler parked behind the lost member's destroy would stall the read. It aborts the trainer's half before any
+  server destroys its own, as a lost member never enters a graceful destroy; the wait is bounded, logs its expiry, and
+  a survivor that stays parked is not freed by it. An SGLang join whose session close gets no answer in 30 s raises
+  naming the server, which then needs a restart.
+- **Bounded waits.** Every bounded wait of a re-form or teardown (a layout read, a group destroy, an abort, a session
+  close) logs its server, purpose and bound once when it starts, and once more when the bound expires. A wait expires
+  when its call is still running after the join or ended in a request timeout. A survivor's destroy during a re-form is
+  waited out to its bound, since SGLang has no route to abort a server's half. Its scheduler runs
+  `destroy_process_group` on the old group inline and serves no other request until it returns, about 60 s after a
+  peer died, so an SGLang re-form after a server restart takes about 60 s. An SGLang release stops the rendezvous
+  socket listening itself, so a destroy or abort left parked does not hold the group port, though it keeps the store
+  alive through its group.
 - **A failure after the first declare is global.** A server that refuses its declare after peers accepted theirs
   leaves them parked in a receive no trainer-side call frees, so the group aborts the trainer's half, marks **every**
   server unusable and leaves it paused, and raises `RESTART the … servers:` with the failed one first. The pause stays
   until all are restarted; chunk 0 is not replayed. A resume that fails after a good push is retried three times, per
   server.
 - **Not covered.** An engine-side bounded receive, a dedicated SGLang membership route and the engines' reporting of
-  host and NCCL environment need image changes. SGLang `single_group` rests on the probe: the GPU row
-  `trainers/grpo/test_sglang_membership_probe.py` decides whether it stays. The measured gain over `per_server` waits on the GPU rows of `test_single_group_sync.py` and `test_sync_topology_auto.py` (1, 2, 4 and 8
-  servers per engine, cross-node and colocated containers). The `single_group` row bounds the second push of a group,
-  which follows process and communicator warm-up, and reports the first beside it. It bounds the transfer (the push
-  less a one-tensor push's fixed cost) at 1.5× one server's, and the fixed cost, the pause, begin and end calls and
-  chunk declares each server answers concurrently, at 20 ms per extra server.
+  host and NCCL environment need image changes, so SGLang `single_group` rests on the membership probe
+  (`trainers/grpo/test_sglang_membership_probe.py`). No gain over `per_server` is measured. The GPU rows of
+  `test_single_group_sync.py` and `test_sync_topology_auto.py` run 1, 2, 4 and 8 servers per engine, cross-node and in
+  colocated containers. The `single_group` row bounds the second push of a group, after process and communicator warm-up, and reports the first beside it: its transfer
+  (the push less a one-tensor push's fixed cost) at 1.5× one server's, and its fixed cost at 20 ms per extra server.
 
 ### Adapter sync
 
@@ -265,13 +266,15 @@ lists no backend, so no engine serves it.
 - **Each later sync.** The adapter is gathered whole on the forwarding rank, B is multiplied by `lora_alpha / r` (or
   `/ sqrt(r)` under rsLoRA) in fp32 and rounded to bf16 once, and the adapter loads under a new name with
   `lora_alpha = r`, so the engine's own scaling is exactly 1. No pause and no session: rounds in flight keep running.
-- **Transport.** `/load_lora_adapter_from_tensors` with a plain pickle inline in the JSON body, one copy per tensor
-  parallel rank. The route's own `ForkingPickler` form hands CPU tensors over by file descriptor and CUDA tensors by
-  IPC handle, which works on one host only. A per-version directory needs the same mount in the trainer and every
-  engine and cannot be used where containers forbid bind mounts. A path load of a 7 to 27 MB adapter took 0.03 to
-  0.04 s on Qwen3.5-35B-A3B; the tensors route is timed by the GPU row. With `rollout_adapter_dir` set, rank 0 writes
-  each version there as a PEFT directory (staged beside it as `.<version>.<random>`, then renamed; readable by every user) and the servers load it by path:
-  `/load_lora_adapter` on SGLang, `/v1/load_lora_adapter` on vLLM, which needs `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`: the preflight refuses a vLLM server that reports the variable off, whose load route would answer 404.
+- **Transport.** SGLang takes `/load_lora_adapter_from_tensors` with a plain pickle inline in the JSON body, one copy
+  per tensor parallel rank. The route's own `ForkingPickler` form hands CPU tensors over by file descriptor and CUDA
+  tensors by IPC handle, which works on one host only. A per-version directory needs the same mount in the trainer and
+  every engine and cannot be used where containers forbid bind mounts. A path load of a 7 to 27 MB adapter took 0.03 to
+  0.04 s on Qwen3.5-35B-A3B. With `rollout_adapter_dir` set, rank 0 writes each version there as a PEFT directory,
+  readable by every user (staged beside it as `.<version>.<random>`, then renamed), and the servers load it by path:
+  `/load_lora_adapter` on SGLang, `/v1/load_lora_adapter` on vLLM. The vLLM route needs
+  `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`, so the preflight refuses a vLLM server that reports the variable off, whose
+  load route would answer 404.
   A version's directory is removed when the version leaves the servers: at its retirement, when a load fails on any
   server, and at the first sync of a `train()` (**First sync**). A load a server refuses names
   `rollout_adapter_dir` and the mount beside the engine's answer.
@@ -292,25 +295,26 @@ lists no backend, so no engine serves it.
   evicts it. SGLang loads an
   unregistered name back from its recorded path when a request names it, which is how an adapter evicted past
   `--max-loaded-loras` returns; upstream 0.5.22 does so for an explicitly unloaded adapter too and serves it again.
-  The toolkit's image forgets the name on an explicit unload (`lora_unload_forgets_name` on `/server_info`), so such
+  Halo's image forgets the name on an explicit unload (`lora_unload_forgets_name` on `/server_info`), so such
   a request answers 400 "never been loaded". On either image a retired version has no directory to load from, and a
   tensors-route version no path.
 - **Restart.** Every step that is not a sync probes each server's `/v1/models` (a refused connection is retried for
   about a second and logged once per outage). A server that lacks the newest version has restarted, and an episode is
   routed only to servers that hold the version it leased: one that lacks it is skipped, and one that answers "not
-  loaded" is excluded for that version and the episode replayed on another. If the restarted server launched with the
-  trainer's base (its served model name equals the `model_name` its requests name, and its model path
-  names the same hub-cache snapshot, repo and commit, as the trainer's hub id resolved through its cache at the commit
-  the trainer loaded, or the same real path; SGLang reports both on `/server_info` as `served_model_name` and `model_path`, vLLM the name on
-  `/v1/models` and the path as `model_config.model` on `/server_info`; a reported `revision` must equal the commit; no grown vocabulary), the newest version loads on it
-  at once, with no base push. Any other restarted server stays out of routing until the next sync pushes the base and
-  the adapter again, after its weight-sync client reconnects (its old communicator has no peer, and a push into it
-  would wait out the broadcast deadline). The old client is dropped without a destroy, probe or request to the vanished
-  peer. That base push retires a predecessor's versions and directories as the first sync does and spares this run's:
-  a server that kept its adapters keeps each version an episode still leases until the first sync after the episode
-  ends. Under `single_group` the group re-forms itself. A server that is
-  down at a sync fails it with the server named. A hub model needs `--revision <commit>` on the engine for the match; an engine without
-  it takes the full push.
+  loaded" is excluded for that version and the episode replayed on another. A restarted server that launched with the
+  trainer's base loads the newest version at once, with no base push. It matches when its served model name equals the
+  `model_name` its requests name, its model path names the same hub-cache snapshot (repo and commit) as the trainer's
+  hub id resolved through its cache at the commit the trainer loaded, or the same real path, a reported `revision`
+  equals that commit, and the run grew no vocabulary. SGLang reports the name and path on `/server_info` as
+  `served_model_name` and `model_path`; vLLM reports the name on `/v1/models` and the path as `model_config.model` on
+  `/server_info`. A hub model needs `--revision <commit>` on the engine for the match; an engine without it takes the
+  full push.
+  Any other restarted server stays out of routing until the next sync pushes the base and the adapter again, after its
+  weight-sync client reconnects: its old communicator has no peer, and a push into it would wait out the broadcast
+  deadline. The old client is dropped without a destroy, probe or request to the vanished peer. That base push retires
+  a predecessor's versions and directories as the first sync does and spares this run's: a server that kept its
+  adapters keeps each version an episode still leases until the first sync after the episode ends. Under
+  `single_group` the group re-forms itself. A server that is down at a sync fails it with the server named.
 - **Launch flags.** `SGLANG_LORA_MAX_RANK` turns the compose flags on ([variables](#sglang)). On vLLM the server needs `--enable-lora`,
   `--max-lora-rank` of at least `lora_r`, `--max-loras` of at least 2, `--max-cpu-loras` of at least `prefetch_depth` + 2
   and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` (set in the Inkling 2 image). The startup preflight refuses a server whose rank, module list or loaded
@@ -327,20 +331,23 @@ lists no backend, so no engine serves it.
   base, and 3.0 to 4.6% slower with an adapter selected; vLLM missed the 5% bar, so it serves an adapter only where
   no merged push exists (Inkling 2).
 
-Refused at construction, with the reason in the message: vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without
-`rollout_adapter_dir`, a `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`,
-`routing_replay: rollout`, a
-`model_name` that is unset or holds a colon, QLoRA, TP, PP and CP, native expert LoRA (served on Inkling 2's experts
-alone, by `halo:vllm-0.1.dev25249`, at the attention adapters' rank and scaling:
-[Inkling 2](../models/inkling2.md#rollouts)), a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags
-as one), `lora_bias`,
-`modules_to_save`, `rank_pattern` and `alpha_pattern`, a grown vocabulary, any trainable parameter that is not an
-adapter, adapters not in bf16, an adapted module other than the attention and dense-MLP linears
-(`ADAPTER_SERVABLE_MODULES`), and one whose hub name a converter fuses or splits. Router bias-update balancing is
-already refused by every weight sync. `tests/gpu/trainers/grpo/test_adapter_sync_e2e.py` runs the SGLang path on
-the pinned 0.5.22, Qwen3-0.6B, on a server that already holds someone else's adapter and a dead trainer's version: over
-four runs the served adapter's log-probs sat 0.0001 to 0.0007 nats (mean) from the trainer's, the served base 0.03 from
-the trainer's base, and a merged push 0.0004 to 0.04 from the served adapter.
+Refused at construction, with the reason in the message:
+
+- vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
+  `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
+- `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
+- native expert LoRA, which only `halo:vllm-0.1.dev25249` serves, on Inkling 2's experts at the attention adapters'
+  rank and scaling ([Inkling 2](../models/inkling2.md#rollouts))
+- a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags as one), `lora_bias`, `modules_to_save`,
+  `rank_pattern` and `alpha_pattern`
+- a grown vocabulary, any trainable parameter that is not an adapter, and adapters not in bf16
+- an adapted module other than the attention and dense-MLP linears (`ADAPTER_SERVABLE_MODULES`), and one whose hub
+  name a converter fuses or splits
+
+Router bias-update balancing is refused by every weight sync. `tests/gpu/trainers/grpo/test_adapter_sync_e2e.py` runs
+the SGLang path on the pinned 0.5.22 with Qwen3-0.6B, on a server that already holds someone else's adapter and a dead
+trainer's version. Over four runs the served adapter's mean log-probs sat 0.0001 to 0.0007 nats from the trainer's, the
+served base 0.03 from the trainer's base, and a merged push 0.0004 to 0.04 from the served adapter.
 
 A saved adapter takes the same form offline: `export_engine_adapter.py` writes the version directory a sync would
 publish for it and refuses what the engine cannot serve ([Scripts](../reference/scripts-reference.md#post-training-scripts)).
@@ -391,9 +398,9 @@ quantization method (`fp8`) is read: the block size and activation scheme come f
 `config.json` and are not verified by the trainer. A pushed policy served from a bf16 checkpoint booted with online
 `--quantization fp8` also reads `fp8`, so serve the exported checkpoint. vLLM reports the format it resolved from the
 checkpoint. SGLang's `/server_info` reports its `--quantization` argument, which the checkpoint's own
-`quantization_config` fills for a few architectures only, so with none the client reads that config off the
-checkpoint at the server's `model_path`, from that directory or from the same hub snapshot in the trainer's own
-cache, as the compose file's same-path mounts allow. Where the trainer cannot read it, a bf16 run passes unchecked
+`quantization_config` fills for a few architectures only. With none, the client reads that config off the checkpoint
+at the server's `model_path`, from that directory or from the same hub snapshot in the trainer's own cache, as the
+compose file's same-path mounts allow. Where the trainer cannot read it, a bf16 run passes unchecked
 and an `fp8_block` run is refused until the server is launched with `--quantization fp8` (`SGLANG_EXTRA_ARGS`), which
 keeps the checkpoint's block layout.
 
@@ -407,23 +414,26 @@ importance-sampling correction or score centering
 The fp8 push is slower than bf16 on every topology measured, as experts go out per expert (about 62,500 weights and
 scales for Qwen3.5-35B-A3B against 1,026 tensors, 80 of them fused expert banks) and the engine's loader runs once per
 tensor. With one vLLM server (ep2 trainer) it takes 4.3 s against 1.4 s for bf16. In the timed push (5.9 s against 1.7
-s) the engine's loader takes 3.0 s against 0.9 s, about 33 microseconds more a tensor over 62,546 tensors, bank-level
-quantization takes 0.4 s (one batched call per bank, a few slices for a very large one, with the experts handed to the
-client as views of its result), and the rest is the trainer's per-tensor staging and emit. With two TP1 servers on
-another node over EFA (ep8 trainer) it takes 7.84 s against 2.24 s on SGLang under `single_group` and 5.64 s against
-2.68 s on vLLM per server, so the whole step grows from 33.5 to 39.7 s on SGLang (+19%) and from 33.5 to 35.9 s on
-vLLM (+7%) (TRL's `step_time` [leaves the push out](../training-methods/async-grpo/monitoring.md#step-timings)).
-Halving the bytes on the wire does not pay for the per-tensor loading at these rates. What `fp8_block` buys is engine
-memory (a larger model on fewer engine GPUs) and memory-bound decode on SGLang.
+s) the engine's loader takes 3.0 s against 0.9 s, about 33 microseconds more a tensor over 62,546 tensors. Bank-level
+quantization takes 0.4 s: one batched call per bank, a few slices for a very large one, with the experts handed to the
+client as views of its result. The rest is the trainer's per-tensor staging and emit.
 
-SGLang takes the same push when the server runs with `SGLANG_ENABLE_JIT_DEEPGEMM=0` (export it before
-`docker compose up`; the SGLang compose file passes it through only when set) and `--moe-runner-backend triton`, as always: pushed weights equal a fresh boot of the exported checkpoint bit for bit, and the gap to the bf16
-trainer matches vLLM's (mean 0.063 nats, p99 0.57). With DeepGEMM on, SGLang requantizes a block-FP8 checkpoint's dense
-scales to UE8M0 at boot, the first chunk carrying dense fp8 weights and scales fails inside `load_weights` with an empty
-message, and the server answers "partially updated" and stays paused. `/server_info` does not report the variable (it
-lists the resolved server arguments and the launch command, not the environment), so the preflight cannot read it; the
-client appends the remedy to a chunk failure that carries that answer
-(`CHUNK_FAILURE_REMEDIES`), per server and under `single_group`. Set it in the SGLang service's environment.
+With two TP1 servers on another node over EFA (ep8 trainer) the push takes 7.84 s against 2.24 s on SGLang under
+`single_group` and 5.64 s against 2.68 s on vLLM per server. The whole step grows from 33.5 to 39.7 s on SGLang (+19%)
+and from 33.5 to 35.9 s on vLLM (+7%); TRL's `step_time`
+[leaves the push out](../training-methods/async-grpo/monitoring.md#step-timings). At these rates halving the bytes on
+the wire does not make up for the per-tensor loading. `fp8_block` saves engine memory, fitting a larger model on fewer
+engine GPUs, and speeds memory-bound decode on SGLang.
+
+SGLang takes the same push when the server runs with `SGLANG_ENABLE_JIT_DEEPGEMM=0` and, as always,
+`--moe-runner-backend triton`. Export the variable before `docker compose up`, since the SGLang compose file passes it
+through only when set. Pushed weights then equal a fresh boot of the exported checkpoint bit for bit, and the gap to the
+bf16 trainer matches vLLM's (mean 0.063 nats, p99 0.57). With DeepGEMM on, SGLang requantizes a block-FP8 checkpoint's
+dense scales to UE8M0 at boot. The first chunk carrying dense fp8 weights and scales then fails inside `load_weights`
+with an empty message, and the server answers "partially updated" and stays paused. `/server_info` lists the resolved
+server arguments and the launch command, not the environment, so the preflight cannot read the variable. The client
+appends the remedy to a chunk failure that carries that answer (`CHUNK_FAILURE_REMEDIES`), per server and under
+`single_group`.
 
 Decode on vLLM is flat (-0.9% on one server). On SGLang with the triton runner and DeepGEMM off, decode is 26% faster
 at 256 x 1,024 on one B300, and rollouts on the two-server EFA run above took 7.34 s against 8.26 s for bf16 (-11%).
@@ -431,7 +441,8 @@ at 256 x 1,024 on one B300, and rollouts on the two-server EFA run above took 7.
 ### vLLM server patches
 
 The release image applies six runtime patches through `sitecustomize` in the API server and every engine-core
-worker (`docker/vllm/patches/`; the Inkling 2 tag five, without the split top-p guard), and every one is asserted at build:
+worker (`docker/vllm/patches/`), and the build asserts every one. The Inkling 2 tag applies five, all but the split
+top-p guard:
 
 - **Layerwise reload** (`vllm_layerwise_reload_patch.py`). vLLM's reload moves each layer to the meta
   device and wraps its `weight_loader`s; model code that writes with a direct `param.copy_()` (gpt-oss
@@ -459,7 +470,6 @@ worker (`docker/vllm/patches/`; the Inkling 2 tag five, without the split top-p 
   Without it a budget cut (the forced token's logit is 1e9) at `rollout_top_p < 1` masks the whole row,
   and the engine samples token 0 and reports a NaN log-prob. It ships on `halo:vllm-0.32.0` alone: the Inkling 2
   build's pipeline keeps the forced token, which that tag's build asserts.
-
 - **Image identity** (`vllm_image_identity_patch.py`) lists the engine build and these patches as `VLLM_HALO_PATCHES`
   on `/server_info` (`<vllm.__version__>|<patch>,<patch>,...`), where the trainer refuses a server without it, or
   with a build other than the one its family's tag pins ([Startup preflight](#startup-preflight)). It lands only
@@ -562,22 +572,22 @@ model load and the server preflights:
 
 - **The family.** An engine fact on that engine's client (`UNSERVABLE_MODEL_TYPES`,
   [below](#which-families-each-engine-serves)), or a `weight_sync_refusal` on the family spec, which
-  Inkling and Inkling 2 (no engine run has validated their sync), Qwen3-Next, Nemotron-H (no engine run has validated its sync)
-  and Cohere2 MoE carry on both engines. `rollout_adapter_sync` lifts it on the backends the spec lists in
-  `adapter_sync_backends` ([Adapter sync](#adapter-sync)).
-- **A stock module tree no engine layout covers**, in three cases. A family with an EP layer but no live
-  one (`use_grouped_gemm: false` at `ep_size: 1`): the experts ship in the layout the EP layer's gather
-  emits, and the stock tree's fused tensors under module names are dropped by the engine's loader with no
-  error; `use_grouped_gemm: true` (the torchrun default) installs the EP layers. A dense checkpoint under a
-  spelling a MoE family claims (`lfm2_vl` over `lfm2`, `mistral3` over `mistral` for Mistral Small 3.x, `gemma4`
-  with `enable_moe_block: false`): `reject_unsyncable_config` refuses it off the config, before the load, as no
-  weight sync into its composite class has been validated and no `use_grouped_gemm` remedy applies, so train it
-  offline. `mistral3` over `ministral3` is the one a full-weight sync takes (`synced_dense_towers` on the family
-  spec), measured on Ministral 3 and admitted by type for Devstral Small 2, which no row has run
-  ([Dense mistral3 towers](#dense-mistral3-towers)), and `rollout_adapter_sync` refuses it. Any MoE with no
-  family spec, read off the config's routed-expert count: SGLang's loaders drop its fused experts with a
-  `200`, vLLM's take them only where the checkpoint spells `gate_proj`/`up_proj` and drop `w1`/`w3` names,
-  and no sync into one has run. Train it offline, or [add the family](../models/adding-a-model.md).
+  Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE carry on both engines, as no engine run has validated
+  their sync. `rollout_adapter_sync` lifts it on
+  the backends the spec lists in `adapter_sync_backends` ([Adapter sync](#adapter-sync)).
+- **A stock module tree no engine layout covers**, in three cases:
+  - A family with an EP layer but no live one (`use_grouped_gemm: false` at `ep_size: 1`). The experts ship in the
+    layout the EP layer's gather emits, and the engine's loader drops the stock tree's fused tensors under module names
+    with no error; `use_grouped_gemm: true` (the torchrun default) installs the EP layers.
+  - A dense checkpoint under a spelling a MoE family claims: `lfm2_vl` over `lfm2`, `mistral3` over `mistral` for
+    Mistral Small 3.x, `gemma4` with `enable_moe_block: false`. `reject_unsyncable_config` refuses it off the config,
+    before the load, as no weight sync into its composite class has been validated and no `use_grouped_gemm` remedy
+    applies, so train it offline. `mistral3` over `ministral3` is the exception: a full-weight sync takes it
+    (`synced_dense_towers` on the family spec) and `rollout_adapter_sync` refuses it
+    ([Dense mistral3 towers](#dense-mistral3-towers)).
+  - Any MoE with no family spec, read off the config's routed-expert count. SGLang's loaders drop its fused experts
+    with a `200`, vLLM's take them only where the checkpoint spells `gate_proj`/`up_proj` and drop `w1`/`w3` names, and
+    no sync into one has run. Train it offline, or [add the family](../models/adding-a-model.md).
 - **A bnb-quantized (QLoRA) base**, and PEFT LoRA on a weight the dense push does not send (EP expert
   weights take native expert LoRA instead).
 - **An adapter on one half of a tied embedding pair**: a LoRA or a `modules_to_save` copy on `embed_tokens` or
@@ -611,7 +621,7 @@ server that does not answer is logged as unread.
 
 | Refused | Because |
 |---|---|
-| A server off the toolkit's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, with none of the patches: experts revert behind a `200`. Each client also refuses it at group formation; serving-only use without a sync stays free |
+| A server off Halo's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, with none of the patches: experts revert behind a `200`. Each client also refuses it at group formation; serving-only use without a sync stays free |
 | A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.1.dev25249` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
 | A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged and part of the model keeps serving launch weights, or, for `mistral3` on SGLang, every push answers `500` |
 | A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, and `/server_info` does not show which route `auto` took, so every token past the start may be scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
@@ -686,15 +696,18 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
-alone. These sync on both, expert distribution included:
-dense families (not a dense checkpoint under a MoE family's spelling, but for
-[Ministral 3](#dense-mistral3-towers)), GptOss, Qwen3 MoE, Qwen3.5/3.6 MoE,
-GLM-4 MoE Lite, GLM-5 Next ([RL weight sync](../models/glm5-next.md#rl-weight-sync)), Gemma 4, Ling 2.0, LFM-2 MoE; Qwen3.8-Flash-Next ([RL weight sync](../models/qwen4_exp.md#rl-weight-sync)); on SGLang only through an image carrying the mix-up patch below. A MoE with no family spec is refused on both. Per-family server
-flags: [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm), [Nemotron-H](../models/nemotron-h.md#checkpoints-and-serving), [GLM-5 Next](../models/glm5-next.md#rl-weight-sync).
+alone. A MoE with no family spec is refused on both. These sync on both, expert distribution included:
 
-The vLLM column is `halo:vllm-0.32.0`. The Inkling 2 tag (`halo:vllm-0.1.dev25249`) serves Inkling 2 alone, as an
-adapter over its release ([Inkling 2](../models/inkling2.md#rollouts)): no other family has run on it, and none
-is served from it.
+- dense families, but no dense checkpoint under a MoE family's spelling other than
+  [Ministral 3](#dense-mistral3-towers)
+- GptOss, Qwen3 MoE, Qwen3.5/3.6 MoE, GLM-4 MoE Lite, Gemma 4, Ling 2.0 and LFM-2 MoE
+- GLM-5 Next ([RL weight sync](../models/glm5-next.md#rl-weight-sync))
+- Qwen3.8-Flash-Next ([RL weight sync](../models/qwen4_exp.md#rl-weight-sync)), on SGLang only through an image
+  carrying the mix-up patch below
+
+Per-family server flags: [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm),
+[Nemotron-H](../models/nemotron-h.md#checkpoints-and-serving), [GLM-5 Next](../models/glm5-next.md#rl-weight-sync).
+The vLLM column is `halo:vllm-0.32.0`; the Inkling 2 tag serves Inkling 2 alone ([vLLM](#vllm)).
 
 The sync ships hub names and full unsharded tensors into the engine's own `load_weights`: each TP rank
 narrows its slice, and under `--ep-size` the loader keeps its local experts. An expert name that
@@ -751,7 +764,8 @@ Devstral Small 2, beta 0.1), which the engines read differently:
   `original_max_position_embeddings` the tower's config does not carry, so it scales every `ministral3` tower from
   its default, 16,384. That is Ministral 3's start. For any other (Devstral Small 2) the startup preflight refuses a
   server whose `--context-length` reaches past the tower's start. It also needs the image's
-  `llava_selected_processor` patch above, which the SGLang images of releases before Halo 1.3.0 lack.
+  `llava_selected_processor` patch above, without which every update answers `500`: SGLang images published before
+  Halo 1.3.0 lack it, so serve a 1.3.0 or later image, or one built with `make build-sglang`.
 
 On one 20,480-token row of Ministral 3 3B (H200, bf16), the mean gap between the trainer's and the server's prompt
 log-probs was 0.017 to 0.018 nats below position 16,384 on every route. Past it the gap was 0.062 on vLLM's
@@ -775,19 +789,19 @@ The same Dockerfile builds a second tag, `halo:vllm-0.1.dev25249` (`make build-v
 ships it, LoRA on its NVFP4/MXFP8 experts) and sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; it carries no split
 top-p guard and no runner pin. Every other family is served from `halo:vllm-0.32.0`.
 
-The client takes a server as the toolkit's image where its identity row names the engine build one of the two tags
+The client takes a server as Halo's image where its identity row names the engine build one of the two tags
 pins (`IMAGE`, `FAMILY_IMAGES` on `VLLMWeightSyncClient`; each build asserts its own). A weight-sync group forms
 only with `halo:vllm-0.32.0`: a row naming another build, the Inkling 2 tag's among them, is refused before any
 join, and Inkling 2 forms no group. A server with no such row is read through `GET /version` first, and the client
 refuses one older than 0.32.0 or one that reports no version: the packed-transfer geometry (`packed`,
 `packed_buffer_size_bytes`, `packed_num_buffers`) rides `/init_weight_transfer_engine`, which older engines refuse.
-No other engine build is validated. A toolkit image whose row names its patches and no engine build is refused with the image remedy: build or pull the current tags.
+No other engine build is validated. A Halo image whose row names its patches and no engine build is refused with the image remedy: build or pull the current tags.
 
 ### Config-schema parity
 
 The server parses every checkpoint with its own transformers, the base image's 5.19.0 (5.22.2 on the Inkling 2 tag)
 (`Dockerfile.vllm` asserts it sits inside vLLM's declared range). `docker/vllm/parity/check.py` runs at
-image build: vLLM's `ModelConfig` must resolve what the toolkit exports, to a per-layer attention
+image build: vLLM's `ModelConfig` must resolve what Halo exports, to a per-layer attention
 geometry, for every family whose EP layer admits weight sync and the vLLM client does not list as
 unservable. One `config.json` fixture per family is rendered from the tiny roster config in
 `tests/common/models.py` (Ling 2.0 through a checked-in vendor config module), or for Step-3.7 from the release
@@ -856,7 +870,7 @@ The flag-valued variables are `${VAR:+--flag ${VAR}}` slots, so an unset one omi
 reads them as env vars. Load-bearing flags the compose file sets:
 
 - `--weight-transfer-config '{"backend": "nccl"}'` enables the transfer engine.
-- `--return-tokens-as-token-ids`: `train_on_sampled_tokens` (default on) recovers the sampled ids from
+- `--return-tokens-as-token-ids`: `train_on_sampled_tokens` recovers the sampled ids from
   the logprobs, which vLLM spells out only under this flag. The [preflight](#startup-preflight) refuses a
   server without it, as every turn would fall back to re-tokenizing a chat-template re-render and train on
   tokens the engine never sampled; `train_on_sampled_tokens: false` takes that path on purpose.
@@ -878,8 +892,8 @@ it (the worst-case multi-turn budget only warns).
 `VLLM_USE_V2_MODEL_RUNNER` is an env var the compose file passes through bare, so unset keeps the
 image's `1`. `0` falls back to the V1 runner, where R3 refuses to start and the gpt-oss budget loses
 its patches; vLLM reads it with `int()`, so `false` or an empty value (an empty key in `.env` counts)
-kills the server with a bare `ValueError`. The Inkling 2 build has no V1 runner and does not declare the variable; it checks the name itself and raises
-`ValueError` ("Model Runner V1 has been removed") at startup for any value but `1`.
+kills the server with a bare `ValueError`. The Inkling 2 build has no V1 runner and does not declare the variable. It
+checks the name itself and raises `ValueError` ("Model Runner V1 has been removed") at startup for any value but `1`.
 
 **Tool parsers are per family.** For native-tool environments (`code_contests`, `swe`, `mcp`,
 `qa_search`, open-book `exam_qa`) a missing or wrong parser leaves calls as text with no `tool_calls`, so every
@@ -935,9 +949,6 @@ off its model allowlist; no online update into that runner is validated.
 make build-sglang    # or: export SGLANG_IMAGE=public.ecr.aws/whitecircle/halo:sglang-0.5.22
 SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=/path/to/checkpoints docker compose -f docker-compose.sglang.yml up
 ```
-
-A `mistral3` model (Ministral 3, Devstral Small 2) needs an SGLang image from Halo 1.3.0 or later, or one built with
-`make build-sglang`. Earlier images lack the `llava_selected_processor` patch, and every update answers `500` without it.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -1078,7 +1089,7 @@ whether the plugin forced the simple protocol, the `aws-ofi-nccl` build, the lib
 GB/s. It exits 1 when the group fails to form or the served model changed, and `--expect` adds the
 transport to that gate ([flags](../reference/scripts-reference.md#profiling--benchmarks)).
 
-On 8× B300 nodes, trainer node → server node, the streamed path syncs at 53 GB/s through the vLLM
+On 8× B300 nodes, from a trainer node to a server node, the streamed path syncs at 53 GB/s through the vLLM
 client over EFA (measured on vLLM 0.26.0), 80 GB/s through the SGLang client (measured on SGLang
 0.5.17) and 9.7 GB/s over sockets (NIC line rate ~100 GB/s per GPU). The vLLM client's rate is set by
 its one HTTP round trip per chunk and rises with `HALO_WEIGHT_SYNC_CHUNK_MB`
@@ -1113,28 +1124,28 @@ compose `cpuset:`). Batch sizes and timeouts:
 engine on one GPU only time-slices it (and two starting at once fail their memory profiling), and
 fewer servers shrink the sync fan-out. Per-server request load is
 `max_concurrent_rollouts × rollout ranks / num_servers` per round in flight (`prefetch_depth` of them under
-prefetch): every rollout rank (a TP/ETP group's leader) builds its own actor pool
-([Ray → Pool sizing](ray.md#pool-sizing)), and dispatch is round-robin regardless of load, each rank starting at
+prefetch), since every rollout rank (a TP/ETP group's leader) builds its own actor pool
+([Ray → Pool sizing](ray.md#pool-sizing)). Dispatch is round-robin regardless of load, each rank starting at
 the server its data-parallel rank names, so a round narrower than the server count still spreads.
 
-**Prefix caching** stays on: a multi-turn episode re-sends its whole context every turn, and the
-`mode=keep` pause that brackets every update clears the cache, so no cached prefix serves stale
-weights. Turn it off with speculative decoding (`VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching`;
-R3 then refuses to start): speculation can poison the align-mode prefix cache and the engine has no
-guard for the pair.
+**Prefix caching** stays on ([Running it](#running-it)). The `mode=keep` pause that brackets every update clears the
+cache, so no cached prefix serves stale weights. Turn it off with speculative decoding
+(`VLLM_PREFIX_CACHING_FLAG=--no-enable-prefix-caching`, which R3 refuses): speculation can poison the align-mode prefix
+cache and the engine has no guard for the pair.
 
 **Speculative decoding (MTP).** A checkpoint with a multi-token-prediction head (Qwen3.5/3.6 or Nemotron-H, `mtp.*`
 tensors) drafts with it through `VLLM_SPECULATIVE_CONFIG='{"method":"mtp","num_speculative_tokens":1}'`.
 Rejection sampling keeps the target distribution, up to the bf16 rounding a draft's batch shape changes
-([Serving](../optimization/mtp-heads.md#serving), SGLang's flags too), `processed_logprobs` come from the
-target logits, the thinking budget is enforced on the target, and the drafter's embeddings and
-`lm_head` are the target's modules, so the sync updates them (the MTP layer keeps launch weights, which
-only moves acceptance), except Step-3.5/3.7, which keep one head per draft layer, and Nemotron-H, whose family the sync refuses. The server base must store
-the head, and exports of a run that did not [train it](../optimization/mtp-heads.md) do not, so vLLM
-refuses them at startup; `patch_vocab` and `convert_to_bf16` write a stored Qwen3.5/3.6, Qwen3-Next, GLM-4 Lite or Nemotron-H head back, and drop any other family's. SGLang has no such check on Qwen3.5/3.6, so its export must carry the tail. Under speculation a request with `min_p > 0` or a `logit_bias` raises; never
-use `ngram` on linear-attention families (an unguarded output-corruption bug); `suffix` fails at
-startup on Model Runner V2. The prompt-log-prob probe passes under MTP on Model Runner V2 (Qwen3.6-35B-A3B,
-one speculative token).
+([Serving](../optimization/mtp-heads.md#serving), SGLang's flags too). `processed_logprobs` come from the target
+logits, and the thinking budget is enforced on the target. The drafter's embeddings and `lm_head` are the target's
+modules, so the sync updates them, and the MTP layer keeps launch weights, which only moves acceptance. Step-3.5/3.7
+are the exception, keeping one head per draft layer, and the sync refuses Nemotron-H's family. The server base must
+store the head, and exports of a run that did not [train it](../optimization/mtp-heads.md) do not, so vLLM refuses
+them at startup. `patch_vocab` and `convert_to_bf16` write a stored Qwen3.5/3.6, Qwen3-Next, GLM-4 Lite or Nemotron-H
+head back, and drop any other family's. SGLang has no such check on Qwen3.5/3.6, so its export must carry the tail.
+Under speculation a request with `min_p > 0` or a `logit_bias` raises. Never use `ngram` on linear-attention families
+(an unguarded output-corruption bug); `suffix` fails at startup on Model Runner V2. The prompt-log-prob probe passes
+under MTP on Model Runner V2 (Qwen3.6-35B-A3B, one speculative token).
 
 **Strict tool calling off** (`VLLM_ENFORCE_STRICT_TOOL_CALLING=0`, the image's ENV, so a hand-run server has it too):
 at the default strict level the GLM parsers (`glm45`, `glm47`) take a structural-tag grammar at `tool_choice: auto`,

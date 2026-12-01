@@ -111,12 +111,12 @@ harmony file, `SGLANG_REASONING_PARSER=gpt-oss` and `SGLANG_ENABLE_R3=1`.
   sinks the server serves. A later stage runs the sinks it loads, so to carry the pretrained sinks into
   GRPO, run SFT with `--reset_sinks=false` too.
 - **Router aux-loss coefficient.** The hub config ships `router_aux_loss_coef: 0.9`, which swamps the SFT
-  loss. The shipped SFT recipes set it to `0.001` in `model_init_kwargs`. Do the same on any other run
+  loss. The `multinode-ep` SFT recipes set it to `0.001` in `model_init_kwargs`. Do the same on any other run
   that balances with `aux_loss`, which is what `auto` picks for GPT-OSS.
 - **RL rollouts.** The environment GRPO recipes set `rollout_stop_tokens: ["<|call|>"]`. On a checkpoint
   whose `generation_config.json` does not list `<|call|>`, a turn would run past its tool call and the
-  model would write the result itself, so Halo refuses a tool-using run without the field when it builds
-  the trainer. The recipes also set `use_chunked_grpo_logprobs: true`, because the vocabulary of
+  model would write the result itself. Halo refuses such a tool-using run without the field when it
+  builds the trainer. The recipes also set `use_chunked_grpo_logprobs: true`, because the vocabulary of
   about 201k tokens makes the full logits plane too large.
 
 ## Limits

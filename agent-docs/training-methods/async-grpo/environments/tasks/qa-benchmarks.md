@@ -22,23 +22,23 @@ environment_kwargs:
 | Knob | Default | Effect |
 |---|---|---|
 | `search_backend` | auto | `serper`, `brave`, `tavily`, `keenable`, `duckduckgo`; auto picks by which API key is set, keyless DuckDuckGo last. Validated at construction |
-| `include_python_tools` | `false` | `qa_search` only: adds the `python` REPL, in-process and restricted unless `HALO_SANDBOX_REPL=1` sends it to the [sandbox](../sandbox.md#modal) backend |
-| `open_book` | `false` | `exam_qa` only: registers the search tool. Setting `search_backend` or a tool price (`tool_success_reward`, `tool_error_penalty`, `tool_reward_cap`) closed-book raises |
+| `include_python_tools` | `false` | `qa_search` only: adds the `python` REPL, in-process and restricted unless `HALO_SANDBOX_REPL=1` sends it to the selected [sandbox backend](../sandbox.md#choosing-a-backend) |
+| `open_book` | `false` | `exam_qa` only: registers the search tool. Setting `search_backend` or a tool reward knob (`tool_success_reward`, `tool_error_penalty`, `tool_reward_cap`) closed-book raises |
 | `system_prompt` | class prompt | Replaces the built-in instructions |
 
-A sixth backend, `mock`, returns fabricated snippets and is refused unless `HALO_ALLOW_MOCK_SEARCH=1`. Its results pay `tool_success_reward`, so training on it teaches the policy that invented evidence works.
+A sixth backend, `mock`, returns fabricated snippets and is refused unless `HALO_ALLOW_MOCK_SEARCH=1`. Its results earn `tool_success_reward`, so training on it teaches the policy that invented evidence works.
 
 ## Tools
 
-- `web_search` — query plus optional `max_results` (5); returns titles, snippets and URLs. Always on `qa_search`; on `exam_qa` under `open_book`.
-- `python` — on `qa_search` under `include_python_tools`.
+- `web_search` takes a query and an optional `max_results` (5) and returns titles, snippets and URLs. It is always on `qa_search`, and on `exam_qa` under `open_book`.
+- `python` is on `qa_search` under `include_python_tools`.
 
 ## Reward
 
-Grading is all-or-nothing, 1 or 0 (`halo/rewards/graders/matching.py`), priced by the reward's `environment` term ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
+Grading is all-or-nothing, 1 or 0 (`halo/rewards/graders/matching.py`), weighted by the reward's `environment` term ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
-1. `exact_match` — case-insensitive, after normalization.
-2. `numeric_match` — every number in the response against the one value the expected answer states (`$18` and `18 dollars` expect 18). Tolerance `rtol=0.01` / `atol=1e-6`, with the band of a gold written as an integer capped at half a unit of its last digit (0.5, or 0.005 for an integer percent), so it accepts what rounds to the gold and no other integer (`895` grades wrong for `902`); a non-finite gold matches nothing; percentages are divided by 100, and `3,500` or `10\,000` read as one number.
+1. `exact_match` compares case-insensitively, after normalization.
+2. `numeric_match` compares every number in the response with the one value the expected answer states (`$18` and `18 dollars` expect 18). The tolerance is `rtol=0.01` / `atol=1e-6`. A gold written as an integer caps the band at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer (`895` grades wrong for `902`). A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` read as one number.
 
 A float tells neighboring integer golds apart below 2^53 in magnitude, and integer percents below about 7.0e15%. A gold that a dataset rounded to an integer is graded as exact too, so `1497` grades wrong for `1500 J`. In WebInstruct-verified's train split, 4,734 of the 62,688 `Float` golds that state one finite value are written as integers.
 
@@ -97,6 +97,6 @@ Flags, output files and the `--training_config` contract: [Evaluation](../../eva
 
 ## Related pages
 
-- [Native Tool-Use](../protocols/native-tool-use.md) — the protocol both environments run on.
-- [Code Contests](code-contests/README.md) — hidden-test competitive programming.
-- [Environments](../README.md) — registry and `environment_kwargs` plumbing.
+- [Native Tool-Use](../protocols/native-tool-use.md) is the protocol both environments run on.
+- [Code Contests](code-contests/README.md) covers hidden-test competitive programming.
+- [Environments](../README.md) covers the registry and `environment_kwargs`.

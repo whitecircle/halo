@@ -1,21 +1,19 @@
 # Configuration Reference
 
-Every training script takes a YAML config file as its first positional argument. Config classes extend HuggingFace `TrainingArguments`, so all its parameters (learning rate, batch size, scheduler, …) are valid everywhere. Any field can be overridden on the command line; CLI wins, and every config is built from the merged values ([CLI overrides](#cli-overrides)). Every numeric knob the toolkit declares refuses a bool and a NaN or infinity at parse time, and an integer knob a fraction (`ParallelismArguments` checks only the type; `ParallelismConfig` owns the ranges):
+Every training script takes a YAML config file as its first positional argument. Config classes extend HuggingFace `TrainingArguments`, so all its parameters (learning rate, batch size, scheduler, …) are valid everywhere. A command-line override wins over the YAML, and every config is built from the merged values ([CLI overrides](#cli-overrides)):
 
 ```bash
 python scripts/training/sft.py examples/sft/qwen3/qwen3-4b-ultrachat.yaml \
     --learning_rate=0.00001 --num_train_epochs=2 --per_device_train_batch_size=2
 ```
 
-A guard's refusal names the config class and the field in one form, `<Config>: <field> must be [an integer ]<bounds>[ (<why>)], got <value>` (`halo/config_validation.py`).
+At parse time every numeric knob Halo declares refuses a bool, a NaN and an infinity, and every integer knob a fraction. `ParallelismArguments` checks only the type, and `ParallelismConfig` owns the ranges. A guard's refusal names the config class and the field in one form, `<Config>: <field> must be [an integer ]<bounds>[ (<why>)], got <value>` (`halo/config_validation.py`).
 
 Working configs per method and model family live under `examples/`.
 
----
-
 ## Sequence length: caps vs generation budgets
 
-Three knob names carry the length settings. They mean the same thing everywhere; only the *mechanism* that enforces them differs per trainer, because some data can be safely truncated and some cannot.
+Three knob names carry the length settings. They mean the same thing everywhere; only the mechanism that enforces them differs per trainer, because some data can be safely truncated and some cannot.
 
 | Knob | Meaning |
 |---|---|
@@ -23,7 +21,7 @@ Three knob names carry the length settings. They mean the same thing everywhere;
 | `max_prompt_length` | Prompt share of the budget. |
 | `max_completion_length` | Completion share of the budget, or — under RL — the number of tokens the policy may generate. Async GRPO with Environments' entry script pins it to `rollout_max_tokens`, the generation cap there, and raises on any value other than TRL's default or `rollout_max_tokens`. |
 
-*Omitting* a field falls back to the dataclass default in the tables below. Writing `max_length: null` opts into the model's context window; `null` on `max_prompt_length` / `max_completion_length` means whatever the per-trainer row below says (no cap, no prompt filtering, or a derived share of `max_length`) — never the context window.
+Omitting a field falls back to the dataclass default in the tables below. Writing `max_length: null` opts into the model's context window; `null` on `max_prompt_length` / `max_completion_length` means whatever the per-trainer row below says (no cap, no prompt filtering, or a derived share of `max_length`), never the context window.
 
 ### Per-trainer mechanism
 
@@ -41,25 +39,25 @@ Three knob names carry the length settings. They mean the same thing everywhere;
 | Online GRPO — RLVR (`GRPOConfig` + script args) | — | dataset **filter**: over-length prompts are dropped, never truncated | **generation budget** (TRL `max_new_tokens` / vLLM `SamplingParams`) |
 | Async GRPO (`AsyncRolloutConfig` + script args) | — | dataset **filter** (as above) | not a knob — the script pins it to `rollout_max_tokens` and raises on any other explicit value; TRL reads it only as the `dr_grpo` normalizer |
 
-Two knobs are *not* a plain cap:
+Two knobs are not a plain cap:
 
-- **DPO has no training-side prompt cap.** TRL truncates the concatenated sequence `keep_start`, so an over-long prompt eats its own completion — filter them in the dataset. `DPOScriptArguments.generation_max_prompt_length` bounds only the eval-time generation dataset.
-- **Async GRPO never truncates a trajectory.** `rollout_max_tokens` is the per-turn generation budget and `rollout_max_episode_tokens` the episode's (unset by default; an episode that runs it down ends truncated after a whole turn, never mid-row); the multi-turn trajectory accumulates across turns and is bounded by the served model's context window — one that exceeds it fails ([trajectory length](../training-methods/async-grpo/episodes.md#trajectory-length)).
+- DPO has no training-side prompt cap. TRL truncates the concatenated sequence `keep_start`, so an over-long prompt eats its own completion, and a row whose prompt fills `max_length` is dropped; filter long prompts in the dataset. `DPOScriptArguments.generation_max_prompt_length` bounds only the eval-time generation dataset.
+- Async GRPO never truncates a trajectory. `rollout_max_tokens` is the per-turn generation budget and `rollout_max_episode_tokens` the episode's (unset by default; an episode that runs it down ends truncated after a whole turn, never mid-row). The multi-turn trajectory accumulates across turns and is bounded by the served model's context window, and one that exceeds it fails ([trajectory length](../training-methods/async-grpo/episodes.md#trajectory-length)).
 
 ### The tokenizer's window
 
 Every training script but embedding routes its `tokenizer.model_max_length` write through one of three seams in `halo/entrypoints/model_setup.py`, each pinning its window through `apply_tokenizer_window`:
 
-- `apply_max_length` — every single-budget script (SFT, DPO, KTO, SMPO, reward, classification, distillation). It resolves `max_length` against the context window, writes the resolved number back onto the config, and pins the same number, so collators, length filters and packers all read one already-resolved value.
-- `apply_prompt_completion_window` — offline and online GRPO, which have no single `max_length`. The window is `max_prompt_length + max_completion_length`, pinned **only when both halves are bounded**.
+- `apply_max_length` serves every single-budget script (SFT, DPO, KTO, SMPO, reward, classification, distillation). It resolves `max_length` against the context window, writes the resolved number back onto the config, and pins the same number, so collators, length filters and packers all read one already-resolved value.
+- `apply_prompt_completion_window` serves offline and online GRPO, which have no single `max_length`. The window is `max_prompt_length + max_completion_length`, pinned only when both halves are bounded.
 
-    HF resolves any `truncation=True, max_length=None` call against `model_max_length`, so pinning a partial sum would turn the *unbounded* half into a silent cap at the other half's budget. An unbounded half therefore leaves the tokenizer at its own value. On the on-policy scripts the completion half is a generation budget with no unbounded setting; an unset one is rejected here.
+    HF resolves any `truncation=True, max_length=None` call against `model_max_length`, so pinning a partial sum would turn the unbounded half into a silent cap at the other half's budget. An unbounded half therefore leaves the tokenizer at its own value. On the on-policy scripts the completion half is a generation budget with no unbounded setting; an unset one is rejected here.
 
-- `apply_tokenizer_window` with `resolve_model_context_window` — Async GRPO, whose multi-turn trajectory no configured length bounds (`rollout_max_episode_tokens` caps the generated share alone). It pins the raw context window, the same hard limit the rollout server enforces, which the trainer fails against rather than truncating.
+- `apply_tokenizer_window` with `resolve_model_context_window` serves Async GRPO, whose multi-turn trajectory no configured length bounds (`rollout_max_episode_tokens` caps the generated share alone). It pins the raw context window, the same hard limit the rollout server enforces, which the trainer fails against rather than truncating.
 
 Boundedness is one predicate everywhere (`is_bounded_length`): a positive int bounds, while `null` and any non-positive value mean unset.
 
-The pin is **run-scoped and never exported**. `save_pretrained` writes the live `model_max_length` into `tokenizer_config.json`, so an unrestored pin would ship the training budget as the served context — a run at `max_length: 40000` capping a 262k-context model. `configure_run_tokenizer` records the tokenizer's own bound and `DistributedTrainerMixin.save_model` runs every writer under `pristine_model_max_length`, which serves that bound for the duration of the save and puts the pin back afterwards.
+The pin is run-scoped and never exported. `save_pretrained` writes the live `model_max_length` into `tokenizer_config.json`, so an unrestored pin would ship the training budget as the served context: a run at `max_length: 40000` would cap a 262k-context model. `configure_run_tokenizer` records the tokenizer's own bound and `DistributedTrainerMixin.save_model` runs every writer under `pristine_model_max_length`, which serves that bound for the duration of the save and puts the pin back afterwards.
 
 Embedding training pins nothing: its length is installed as SentenceTransformers' `max_seq_length`. The inference scripts (`scripts/inference/`) take a raw CLI number and resolve nothing.
 
@@ -83,8 +81,6 @@ Every standard training script inherits these from `CommonScriptArguments`; `con
 | `profiler_ranks` | `str` | `"0"` | Which global ranks profile: `"0"`, `"all"`, or a comma list like `"0,8"`. |
 | `profiler_record_memory_snapshot` | `bool` | `false` | Also dump a CUDA memory snapshot (`.pickle`) over the active window for [memory_viz](https://pytorch.org/memory_viz). |
 
----
-
 ## Optimizer selection
 
 `optim` is HuggingFace's field, extended at import time with two toolkit values (`halo/optimizers/registry.py` registers everything in `NAMED_OPTIMIZER_BUILDERS`) so they pass `TrainingArguments` validation.
@@ -95,9 +91,7 @@ Every standard training script inherits these from `CommonScriptArguments`; `con
 | `muon` | [Muon](../optimization/muon-optimizer.md) | Newton-Schulz orthogonalization on 2-D params; embeddings and the LM head are excluded. |
 | `flash_adamw` | [FlashAdamW](../optimization/flash-adamw.md) | Quantized optimizer states, ~5 B/param. |
 
-`bf16_optimizer: true` together with `optim: muon` or `optim: flash_adamw` **raises** — both select an optimizer and the bf16 path would silently win (`reject_conflicting_optimizer_choice`). Any other explicit `optim` (e.g. `adamw_bnb_8bit`) suppresses the AdamWBF16 auto-enable. Pipeline parallelism refuses `muon` and `flash_adamw` (`reject_pp_named_optimizer`): its stage-local optimizer build and per-stage optimizer shards are validated with the AdamW family only ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)).
-
----
+`bf16_optimizer: true` together with `optim: muon` or `optim: flash_adamw` raises, since both select an optimizer and the bf16 path would silently win (`reject_conflicting_optimizer_choice`). Any other explicit `optim` (e.g. `adamw_bnb_8bit`) suppresses the AdamWBF16 auto-enable. Pipeline parallelism refuses `muon` and `flash_adamw` (`reject_pp_named_optimizer`): its stage-local optimizer build and per-stage optimizer shards are validated with the AdamW family only ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)).
 
 ## Model, checkpoint and from-scratch flags
 
@@ -113,9 +107,7 @@ Every training script parses these. `reset_sinks`, `train_sinks` and `text_only_
 | `save_max_shard_size` | `str` | `"5GB"` | Max size of one safetensors shard written by the distributed gathered (EP/TP/FSDP2/CP) save paths; anything but a positive size like `5GB` is refused at parse. HF's own `save_pretrained` keeps its own default. A sharded EP save writes one file per rank by design and reports that it does not apply; `merge_ep_shards.py` sizes its output by its own `--max_shard_size`. |
 | `overwrite_output_dir` | `bool` | `false` | Allow starting a run in a non-empty `output_dir`. Off by default so a fresh run cannot interleave its checkpoints with an existing one's. See [Checkpoints](checkpoints.md#checkpoint-detection). |
 | `allow_optimizer_warm_restart` | `bool` | `false` | Resume only. When restoring optimizer shards that match this run's topology fails on any rank (an unreadable shard, a CUDA OOM while applying it), or the checkpoint holds optimizer state this run cannot restore (an interrupted save's shards with a missing or unreadable `optimizer_meta.pt`, a replicated `optimizer.pt` with no shards beside it), resume with a freshly initialized optimizer and a warning instead of raising on every rank; weights, step and LR schedule still resume. Which resume outcomes it covers: [Checkpoints](checkpoints.md#warm-restart-vs-exact-resume-torchrun). |
-| `merge_expert_lora_on_save` | `bool` | `false` | Fold the adapter delta into the base on save, so the checkpoint is a fully-merged, servable HF model. Covers both halves of a mixed run: the expert deltas inside each family's gather, and any attention adapters folded out of place into each tensor as it is written (the frozen base is never written, so training continues unchanged). Each training checkpoint also keeps the unmerged adapter in `resume_adapter/`, which resume restores onto the base; the final export carries none ([Merge-on-save checkpoints](checkpoints.md#merge-on-save-checkpoints)). Requires native grouped expert adapters — rejected when the run built none, under accelerate-managed FSDP, and with `save_sharded_ep: true` (merging is only wired through the gathered EP save). `false` writes a standalone adapter file and leaves the base unchanged. |
-
----
+| `merge_expert_lora_on_save` | `bool` | `false` | Fold the adapter delta into the base on save, so the checkpoint is a fully-merged, servable HF model. Covers both halves of a mixed run: the expert deltas inside each family's gather, and any attention adapters folded out of place into each tensor as it is written (the frozen base is never written, so training continues unchanged). Each training checkpoint also keeps the unmerged adapter in `resume_adapter/`, which resume restores onto the base; the final export carries none ([Merge-on-save checkpoints](checkpoints.md#merge-on-save-checkpoints)). Requires native grouped expert adapters: rejected when the run built none, under accelerate-managed FSDP, with `save_sharded_ep: true` (merging is only wired through the gathered EP save), and beside a PEFT layer the out-of-place fold cannot reproduce, such as a LoRA on a quantized linear. `false` writes a standalone adapter file and leaves the base unchanged. |
 
 ## Environment variables
 
@@ -181,24 +173,22 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `CAUSAL_CONV1D_DETERMINISTIC` | unset | Read by `causal_conv1d`'s backward on every call. `1` takes its deterministic path and `0` its default one, which sums the conv weight gradient with atomics, so two identical steps can round apart and a gated-DeltaNet family (Qwen3.5/3.6 MoE, Qwen3-Next, Qwen3.8-Flash-Next) misses an exact replay. Unset or any other value follows `torch.use_deterministic_algorithms`, which HF's Trainer turns on under `full_determinism`, so only a run without it needs `1` for a deterministic backward. |
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `1` (baked into both images) | Driver-owned, latched at `deep_ep`'s `cuInit`, so a Python write is too late. `1` serializes work submission; it is the setting the EP suites are validated with, at no measurable throughput cost ([DeepEP](../infrastructure/deepep.md#environment-variables)). The trainer reads it only to warn when it is not `1`. |
 | `PYTORCH_CUDA_ALLOC_CONF` | unset | PyTorch's caching-allocator settings, set in the launch environment: `halo launch` passes the shell's value through, and `make train` takes it as `EXTRA_DOCKER_ENV="-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"`. The dense SFT, DPO and SMPO examples launch with `expandable_segments:True`; the EP examples leave it unset, and an EP run sets it only to fit, since there it costs throughput ([measured](../optimization/throughput-benchmarks.md#allocator-expandable-segments)). No image sets it, because one image runs dense and EP training alike; keep it out of a `.env` that EP runs also read. |
-| `VLLM_DISABLE_PYNCCL` / `VLLM_NCCL_SO_PATH` | off / `libnccl.so.2` | Vendored from vLLM. `VLLM_NCCL_SO_PATH` is honored by the **trainer-side** weight-sync client; `VLLM_DISABLE_PYNCCL` set in the trainer process is **refused** (RuntimeError): it belongs to the vLLM server only, and honoring it would silently disable the weight-sync broadcast. It is parsed the way vLLM parses it (`1`/`true` only, not the toolkit's `yes`/`on`), so the trainer's verdict matches the server's. |
-| `VLLM_USE_V2_MODEL_RUNNER` | `1` (baked into `halo:vllm-0.32.0`) | Read by the **vLLM server**, not the toolkit. The image pins Model Runner V2, the runner R3 capture starts on and the gpt-oss thinking-budget patches target; compose passes the variable through bare, so unset keeps the pin. `0` selects the V1 runner, which breaks R3 capture and the gpt-oss budget cut ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)). `0` or `1` only — vLLM parses it with `int()`, so `false` or an empty value kills the server at startup. `halo:vllm-0.1.dev25249` ships Model Runner V2 alone and refuses any value but `1`. |
+| `VLLM_DISABLE_PYNCCL` / `VLLM_NCCL_SO_PATH` | off / `libnccl.so.2` | Vendored from vLLM. `VLLM_NCCL_SO_PATH` is honored by the **trainer-side** weight-sync client; `VLLM_DISABLE_PYNCCL` set in the trainer process is **refused** (RuntimeError): it belongs to the vLLM server only, and honoring it would silently disable the weight-sync broadcast. It is parsed the way vLLM parses it (`1`/`true` only, not Halo's `yes`/`on`), so the trainer's verdict matches the server's. |
+| `VLLM_USE_V2_MODEL_RUNNER` | `1` (baked into `halo:vllm-0.32.0`) | Read by the **vLLM server**, not by Halo. The image pins Model Runner V2, the runner R3 capture starts on and the gpt-oss thinking-budget patches target; compose passes the variable through bare, so unset keeps the pin. `0` selects the V1 runner, which breaks R3 capture and the gpt-oss budget cut ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)). `0` or `1` only — vLLM parses it with `int()`, so `false` or an empty value kills the server at startup. `halo:vllm-0.1.dev25249` ships Model Runner V2 alone and refuses any value but `1`. |
 | `VLLM_ENFORCE_STRICT_TOOL_CALLING` | `0` (baked into the vLLM image) | Read by the **vLLM server**. On, the GLM parsers sample tool-bearing requests under a grammar the trainer's log-probs never see, so the startup preflight refuses a server reporting it on a tool-bearing environment. |
 | `VLLM_ALLOW_RUNTIME_LORA_UPDATING` | off; `True` baked into the Inkling 2 vLLM image | Read by the **vLLM server**. `True` registers its runtime adapter load and unload routes, which `rollout_adapter_sync` loads each version through; the startup preflight refuses a server reporting it off, whose load route would answer 404. |
 | `VLLM_HALO_PATCHES` | set by the vLLM image | Not a knob: the image's identity patch lists the engine build and its patches under this name on `/server_info` (`<vllm.__version__>|<patch>,...`), where the trainer refuses a server without it or with a build other than its family's tag pins ([Startup preflight](../infrastructure/rollout-servers.md#startup-preflight)). |
-| `NCCL_CUMEM_ENABLE` | `1` in `docker-compose.sglang.yml` | Read by NCCL in the **SGLang server**, never the toolkit: SGLang otherwise turns cuMem off process-wide while the trainer's stays on, and the mismatch fails the first cross-container buffer import ([why](../infrastructure/rollout-servers.md#nccl-transport-sglang)). Keep both ends equal; the compose default does. |
+| `NCCL_CUMEM_ENABLE` | `1` in `docker-compose.sglang.yml` | Read by NCCL in the **SGLang server**, never by Halo: SGLang otherwise turns cuMem off process-wide while the trainer's stays on, and the mismatch fails the first cross-container buffer import ([why](../infrastructure/rollout-servers.md#nccl-transport-sglang)). Keep both ends equal; the compose default does. |
 | `VLLM_API_KEY` | `EMPTY` | OpenAI-compatible API key the `scripts/inference/` and `scripts/environments/` CLIs, and a judge term on a loopback `base_url`, send to a self-hosted server, matching the server's own `--api-key` convention. Unset, the CLIs fall back to `OPENAI_API_KEY` and a judge to no other key; with none, either sends the `EMPTY` placeholder a keyless local server accepts. Each CLI's key flag overrides both. |
 | `WANDB_PROJECT` | `project_name` arg | Overwritten unconditionally by the trainer setup before wandb initializes (an exported value does not survive). The run NAME does not travel through `WANDB_NAME`: transformers passes `run_name` straight to `wandb.init`, which wins over the environment, so the setup shortens `run_name` to its last path segment (else `<method>-<mode>-<output_dir basename>`, e.g. `sft-ep-<run dir>`) and writes it back onto the training config instead. |
 | `WANDB_RUN_ID` | `md5(output_dir:launch_time)[:8]` | Resume identity. An exported value is honored on global rank 0 and broadcast to every rank, so export it on the whole job (or nowhere) and reuse it to continue the same wandb run across restarts. |
-| `WANDB_RESUME` | unset | Consumed by the wandb SDK, not by this toolkit: set `allow` alongside a fixed `WANDB_RUN_ID` to append to that run instead of starting a new one. |
+| `WANDB_RESUME` | unset | Consumed by the wandb SDK, not by Halo: set `allow` alongside a fixed `WANDB_RUN_ID` to append to that run instead of starting a new one. |
 | `TOKENIZERS_PARALLELISM` | `false` | Set with `setdefault` at package import (`halo/__init__.py`), before tokenizers loads: the Rust tokenizer's thread pool deadlocks against the dataset-map worker processes that fork around it. An exported value wins, so a single-process tool can opt back into parallel encoding. |
 | `CLEARML_PROJECT` / `CLEARML_TASK` | `project_name` arg / `run_name` basename | Set by the same trainer setup, same unconditional overwrite, and read by the transformers ClearML integration when `report_to` includes `clearml` — which is why the task name IS an env var here and is not one for wandb. |
 
----
-
 ## Trainer-to-config quick reference
 
-Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). All configs also accept standard `TrainingArguments` fields. Every script additionally parses `ModelArguments` (`halo/configs/script_arguments.py`: TRL's `ModelConfig` plus `trust_remote_code`, which TRL moved onto its own trainer configs, with a one-entry `lora_target_modules` list kept a list rather than collapsed to a regex string) — `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)) — and `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs); all of a script's dataclasses draw from the one YAML.
+Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). All configs also accept standard `TrainingArguments` fields. Every script also parses `ModelArguments` and `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs), and all of a script's dataclasses draw from the one YAML. `ModelArguments` (`halo/configs/script_arguments.py`) is TRL's `ModelConfig` plus `trust_remote_code`, which TRL keeps on its trainer configs. It carries `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)), and keeps a one-entry `lora_target_modules` list a list where TRL would collapse it to a regex string.
 
 | Trainer | Config Class | Script Arguments | Source |
 |---------|-------------|-----------------|--------|
@@ -217,8 +207,6 @@ Each trainer combines a **trainer config** (hyperparameters) with **script argum
 | `EmbeddingTrainer` | [EmbeddingConfig](#embeddingconfig) (extends `SentenceTransformerTrainingArguments`) | [EmbeddingScriptArguments](#other-script-arguments) | `embedding.py` |
 
 All distributed trainers parse the [ParallelismConfig](#parallelismconfig) parameters, in the YAML or on the CLI. A trainer refuses, before any model loads, what it does not support: a `context_parallel_size` or `pipeline_parallel_size` above 1 where its class does not declare that axis, the `lowp_*` knobs outside SFT and teacher distillation, and `init_from_scratch` outside SFT.
-
----
 
 ## TRL trainer configs
 
@@ -281,15 +269,15 @@ Unpaired `{prompt, completion, label}` preference optimization.
 | `scale_rewards` | `str` | `"group"` | `"group"`/`True` (per-group std), `"batch"`, `"none"`/`False`. |
 | `mask_truncated_completions` | `bool` | `False` | Drop completions the engine cut at its token cap from the loss. Async GRPO widens it to any truncated trajectory (turn overflow and a lost episode included) and applies it in its own drop set (its rollout path replaces TRL's generation), masking every row of a truncated trajectory and logging `sampling/truncated_masked_frac`. |
 | `off_policy_mask_threshold` | `float \| None` | `None` | TRL's off-policy token mask. **Refused on async GRPO** (raises at construction): TRL's mask reads `sampling_per_token_logps`, which that trainer's batch never carries, so it would threshold a KL of exactly 0; use `isr_opsm_delta` instead. Online GRPO refuses it beside `balance_token_mass`: it drops negative sequences after the balance has weighed them. |
-| `use_vllm` | `bool` | `False` | Use vLLM for generation. The toolkit's online GRPO trainer **requires `true`**: it raises on `false` (in-process HF generation is slow and desyncs ranks under FSDP2/EP). |
-| `vllm_mode` | `str` | `"colocate"` | `server` (external) or `colocate` (managed). The toolkit's online GRPO trainer supports only `server`: set it in the config (it raises on `colocate`). |
+| `use_vllm` | `bool` | `False` | Use vLLM for generation. Halo's online GRPO trainer **requires `true`**: it raises on `false` (in-process HF generation is slow and desyncs ranks under FSDP2/EP). |
+| `vllm_mode` | `str` | `"colocate"` | `server` (external) or `colocate` (managed). Halo's online GRPO trainer supports only `server`: set it in the config (it raises on `colocate`). |
 | `vllm_server_host` / `vllm_server_port` | `str` / `int` | `"0.0.0.0"` / `8000` | vLLM server address/port. |
 | `vllm_group_port` | `int` | `51216` | NCCL group port of Online GRPO's weight sync. Async GRPO refuses a non-default value at construction: its port is `AsyncRolloutConfig.rollout_group_port`. |
 | `log_completions` | `bool` | `False` | Print the rich per-sample completions **console** table (TRL). Decoupled from the durable parquet record; see `save_completions`. |
 | `save_completions` | `bool` | `True` | Halo `CommonScriptArguments` field, not TRL: the durable parquet record, see [CommonScriptArguments](#commonscriptarguments). |
 | `remove_unused_columns` | `bool` | `False` | Async GRPO **forces it `False`** at construction and warns when a config sets it true: the rollout context is the row's non-prompt columns, and pruning would strip `answer` and every `context_fields` column, leaving the environment grading episodes it was handed no ground truth for. |
 
-Async GRPO samples on the rollout server, so `top_p`, `top_k`, `min_p`, `repetition_penalty` and `generation_kwargs` reach no sampler and are refused at trainer construction when set away from their TRL defaults — use the `rollout_*` fields on [AsyncRolloutConfig](#asyncrolloutconfig). It refuses `vllm_importance_sampling_clip_min` the same way (its IS correction is token-level and clips from above only), and `vllm_importance_sampling_mode` at any value but TRL's default or `token_truncate`, the one that names that correction ([Objective](../training-methods/async-grpo/objective.md#importance-sampling-correction)). It forces `use_vllm: true` while that correction is on.
+Async GRPO samples on the rollout server, so `top_p`, `top_k`, `min_p`, `repetition_penalty` and `generation_kwargs` reach no sampler and are refused at trainer construction when set away from their TRL defaults; use the `rollout_*` fields on [AsyncRolloutConfig](#asyncrolloutconfig). It refuses `vllm_importance_sampling_clip_min` the same way (its IS correction is token-level and clips from above only), and `vllm_importance_sampling_mode` at any value but TRL's default or `token_truncate`, the one that names that correction ([Objective](../training-methods/async-grpo/objective.md#importance-sampling-correction)). It forces `use_vllm: true` while that correction is on.
 
 Both on-policy trainers force `use_liger_kernel` off and refuse the TRL options they cannot honor at construction ([Online GRPO → Forced and refused settings](../training-methods/grpo/online.md#forced-and-refused-settings)).
 
@@ -301,11 +289,9 @@ Both on-policy trainers force `use_liger_kernel` off and refuse the TRL options 
 | `center_rewards_coefficient` | `float \| None` | `None` | Reward-centering loss coefficient: penalizes `(chosen + rejected)²`, pulling scores toward zero mean. Helps prevent reward hacking. |
 | `disable_dropout` | `bool` | `True` | Disable dropout. |
 
----
-
 ## ParallelismConfig
 
-Unified config for Expert (EP), Context (CP), Tensor (TP), Expert-Tensor (ETP), and Pipeline (PP) Parallelism. See [Pipeline Parallelism](../parallelism/pipeline-parallelism.md) for the `pp_*` fields. The class itself is built at construction; users set it through `ParallelismArguments` (`halo/configs/parallelism_arguments.py`), whose names go in the YAML or on the CLI and differ from the field names below.
+Unified config for expert, context, tensor, expert-tensor and pipeline parallelism (EP, CP, TP, ETP, PP). See [Pipeline Parallelism](../parallelism/pipeline-parallelism.md) for the `pp_*` fields. The class itself is built at construction; users set it through `ParallelismArguments` (`halo/configs/parallelism_arguments.py`), whose names go in the YAML or on the CLI and differ from the field names below.
 
 | `ParallelismConfig` field | `ParallelismArguments` name |
 |---|---|
@@ -320,7 +306,7 @@ Unified config for Expert (EP), Context (CP), Tensor (TP), Expert-Tensor (ETP), 
 | `ep_fp32_router` | `fp32_router` |
 | `ep_fp32_experts` | `fp32_experts` |
 
-Every other field below keeps its name, except `world_size` / `gpus_per_node` (auto-detected, not settable), `expert_lora` (built from the PEFT `LoraConfig`, so it has no flag; row below) and `merge_expert_lora_on_save` (a `ParallelismArguments` flag, documented above).
+Every other field below keeps its name. `world_size` and `gpus_per_node` are auto-detected and cannot be set. `expert_lora` is built from the PEFT `LoraConfig`, so it has no flag. `merge_expert_lora_on_save` is tabled under [Model, checkpoint and from-scratch flags](#model-checkpoint-and-from-scratch-flags).
 
 **Source:** `halo/distributed/parallelism_config.py`
 
@@ -363,13 +349,11 @@ Every other field below keeps its name, except `world_size` / `gpus_per_node` (a
 
 Besides these, `num_nodes`, `num_nvlink_domains`, `ep_group_size`, `data_parallel_size`, `stage_world_size`, `pp_rank`, and the stage-local rank coordinates are computed in `__post_init__`.
 
-Two more carry no `ParallelismArguments` spelling and are derived from the training config by `parallelism_config_from_args` (`halo/configs/parallelism_arguments.py`): `ep_rows_per_device` (the rows one MoE forward carries per device — the trainer's rows-per-example × `per_device_train_batch_size`, divided under PP by the microbatch count) and `ep_declared_max_length`, which the load-time dispatch-ceiling gate multiplies out into a per-rank token budget before any weight is read.
+Two more carry no `ParallelismArguments` spelling and are derived from the training config by `parallelism_config_from_args` (`halo/configs/parallelism_arguments.py`): `ep_rows_per_device` (the rows one MoE forward carries per device: the trainer's rows-per-example × `per_device_train_batch_size`, divided under PP by the microbatch count) and `ep_declared_max_length`, which the load-time dispatch-ceiling gate multiplies out into a per-rank token budget before any weight is read.
 
 A trainer whose config declares no `max_length` field stamps neither and leaves the ceiling to the dispatcher's runtime backstop. `max_length: null` still stamps the rows, as does offline GRPO's internal field, which no key sets; the gate then takes `max_prompt_length + max_completion_length` where the config bounds both (offline GRPO, or SMPO with both shares set), else the model's context window.
 
-Five knobs are implemented inside the mixin's own FSDP2 wrap and are therefore **ignored under `accelerate launch`** (accelerate owns the wrap): `use_hsdp`, `fsdp_reshard_after_forward`, `fsdp_reshard_after_backward`, `fsdp_defer_grad_sync`, `fp32_grad_reduce`. Setting any of them on an accelerate launch logs one warning — use `torchrun`. Accelerate's own `no_sync` already skips the gradient reduce on a window's non-final microsteps, so `fsdp_defer_grad_sync` has nothing to add there.
-
----
+Five knobs are implemented inside the mixin's own FSDP2 wrap, so `accelerate launch`, which owns the wrap, ignores them: `use_hsdp`, `fsdp_reshard_after_forward`, `fsdp_reshard_after_backward`, `fsdp_defer_grad_sync`, `fp32_grad_reduce`. Setting any of them on an accelerate launch logs one warning; launch with `torchrun` to apply them. Accelerate's own `no_sync` already skips the gradient reduce on a window's non-final microsteps, so `fsdp_defer_grad_sync` has nothing to add there.
 
 ## OfflineGRPOConfig
 
@@ -382,7 +366,7 @@ Five knobs are implemented inside the mixin's own FSDP2 wrap and are therefore *
 | `kl_beta` | `float` | `0.0` | Coefficient of the KL penalty to the reference policy; `0` = no KL term. Full fine-tuning scores the reference once at run start and persists it in `reference_logps.pt`; PEFT scores its base with adapters disabled; native expert LoRA needs an explicit frozen base ([Reference model](../training-methods/grpo/offline.md#reference-model)). |
 | `disable_dropout` | `bool` | `True` | Disable dropouts. |
 | `model_init_kwargs` | `dict \| None` | `None` | On every entry-script path these are **model-config overrides**, written onto the loaded config's fields before the load: a key that config does not declare **raises**, and so does `dtype`/`torch_dtype` (the run's precision comes from `bf16` / `fp32_*`). They are model-loading kwargs only where a trainer is constructed programmatically with the model as a path string; beside an already-built model, a non-`null` value raises. |
-| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means the toolkit default (`HALO_DATASET_NUM_PROC`), not one worker. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 | `advantage_method` | `"z_norm" \| "minmax" \| "quantile_norm" \| "quantile_uniform" \| "robust"` | `"quantile_norm"` | How rewards map to advantages: `z_norm` (z-score), `minmax` and `quantile_uniform` (to [-1, 1]), `robust` (median/IQR, outlier-resistant). |
 | `best_completion_emphasis` | `float \| str` | `0.0` | Boost for the best completion(s) per group: `0.0` = off, a float **> 1.0** = fixed boost (`1.5` = +50%), `"auto"` = std-adaptive (`3.0 + 2.0 × std / (1 + std)`: 3.0 at std 0, rising toward 5.0), under every advantage method. A value in `(0.0, 1.0]` **raises**: the consumer applies the factor only above 1.0, so it would be a silent no-op. |
 | `min_log_prob` | `float \| None` | `-3.0` | Min log prob for negative-advantage tokens (numerical stability). |
@@ -392,11 +376,9 @@ Five knobs are implemented inside the mixin's own FSDP2 wrap and are therefore *
 | `drop_degenerate_groups` | `bool` | `False` | Drop groups whose completions all scored **exactly** the same reward (or with < 2 completions) at tokenization: their advantages are all 0, so they spend forward compute only to dilute the loss normalizer. Near-ties are kept (the rank methods train them at full scale). Applies to the train and eval splits alike; raises if the whole dataset would be dropped. |
 | `use_chunked_grpo_logprobs` | `bool` | `False` | Vocab-chunked completion log-probs instead of full `[B, T, vocab]` logits: the shared `ChunkedLogprobsArguments` switch; covers the policy and the `kl_beta > 0` reference forward. CP always takes the chunked path, as do DeepSeek-V4 and the towers that scale queries by position, Mistral 4 and Ministral 3 among them ([Row positions](../training-methods/grpo/offline.md#row-positions)). See [Offline GRPO](../training-methods/grpo/offline.md#memory-chunked-log-probs). LoRA on `lm_head`: [Chunked log-probs](../training-methods/async-grpo/performance.md#chunked-log-probs). Off, construction refuses a full-logits plane the device's free memory cannot hold; the check is skipped with `max_completion_length` unset ([the logits plane](../training-methods/async-grpo/performance.md#the-logits-plane)). Refused under PP, whose pipeline drives its own stages. |
 
----
-
 ## SMPOConfig
 
-`SMPOTrainer` (SMPO) — reference-model-free, margin-based preference optimization. **Source:** `halo/configs/preference.py`
+`SMPOTrainer` runs SMPO, reference-model-free margin-based preference optimization. **Source:** `halo/configs/preference.py`
 
 The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`, `logging_steps=10`, `gradient_checkpointing=True`, and `bf16` (declared `bool | None`, resolved in `__post_init__` to `not fp16`).
 
@@ -418,10 +400,8 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `max_completion_length` | `int \| None` | `None` | Completion share; longer completions truncate from the end. The budget includes the EOS, so a completion that reaches it ends without one, as in offline GRPO. `null` (default) = the `max_length − max_prompt_length` remainder. An explicit value must still fit that remainder (else the config raises). |
 | `truncation_mode` | `"keep_end" \| "keep_start"` | `"keep_end"` | Which end of an over-long prompt to keep (`keep_end` = the tokens nearest the completion); completions always truncate from the end. Refused off its default on a VLM run, which truncates no prompt. |
 | `disable_dropout` | `bool` | `True` | Disable dropout. |
-| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means the toolkit default (`HALO_DATASET_NUM_PROC`), not one worker. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 | `model_init_kwargs` | `dict \| None` | `None` | Model-config overrides applied before the load — see [OfflineGRPOConfig](#offlinegrpoconfig). |
-
----
 
 ## TeacherDistillationConfig
 
@@ -437,7 +417,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `apply_hard_labels` | `bool` | `False` | Gate the distillation term per token on the gold token ([Teacher Distillation](../training-methods/distillation/teacher-distillation.md)). Refused at trainer construction with `distill_loss: slim`, which applies its own gold-token weight. |
 | `use_chunked_distillation_loss` | `bool` | `False` | Compute every term from both models' last hidden states, a chunk of supervised positions at a time, with no `[tokens, vocab]` logits ([Chunked loss](../training-methods/distillation/teacher-distillation.md#chunked-loss)). Refused at trainer construction beside a DoRA adapter on `lm_head`, an unverified head transform, a composite that embeds its images before its text model (Nemotron 3.5 Super VL), `compute_metrics` or `preprocess_logits_for_metrics`. Off, construction warns when the full-logits planes would take more than half of the device's free memory. |
 | `max_length` | `int \| None` | `2048` | Maximum tokenized sequence length. Over-length conversations are **dropped**, not truncated; `null` → the student's context window. |
-| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means the toolkit default (`HALO_DATASET_NUM_PROC`), not one worker. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 
 ### TeacherDistillScriptArguments
 
@@ -456,8 +436,6 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `assistant_message_template` | `str \| None` | `None` | The rendered assistant-turn prefix of the model's chat template; required when `train_on_completions_only` is on (no default fits every template — a missing or mismatched marker raises at startup) and refused when it is off. |
 | `interleaved_thinking` | `bool` | `False` | Pass `clear_thinking=False` to `apply_chat_template` (GLM-family templates). Text-only: the VLM path raises (no supported VLM template has the switch). |
 
----
-
 ## ClassificationConfig
 
 `ClassificationTrainer`. **Source:** `halo/configs/classification.py`
@@ -466,7 +444,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 |-----------|------|---------|-------------|
 | `max_length` | `int \| None` | `1024` | Truncation length at tokenization (`scripts/training/classification.py`). A raw `text`/`label` dataset passed straight to the trainer is instead tokenized untruncated and filtered to it. Batches pad to the batch longest, not to this. `null` → model context window. |
 | `disable_dropout` | `bool` | `True` | Disable dropout. |
-| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means the toolkit default (`HALO_DATASET_NUM_PROC`), not one worker. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
 | `remove_unused_columns` | `bool` | `False` | Prune the columns the model's forward does not take, at the dataloader; the trainer tokenizes a raw text/label dataset before that. |
 | `loss_type` | `"cross_entropy" \| "focal" \| "label_smoothing_ce"` | `"cross_entropy"` | `label_smoothing_ce` is single-label only (softmax CE) and raises on a multi-label dataset — use `focal` or `class_weights` there. |
 | `focal_gamma` | `float` | `2.0` | Focusing parameter (focal loss). Refused off its default unless `loss_type="focal"`. |
@@ -478,8 +456,6 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `compute_per_class_metrics` | `bool` | `False` | Log per-class precision/recall/F1. Single-label only — refused on a multi-label dataset. |
 | `compute_auc_roc` | `bool` | `False` | Compute AUC-ROC (multiclass = one-vs-rest macro). |
 | `compute_mcc` | `bool` | `True` | Compute Matthews Correlation Coefficient. Single-label only — ignored on a multi-label dataset. |
-
----
 
 ## EmbeddingConfig
 
@@ -499,15 +475,13 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `batch_sampler` | `str` | `"batch_sampler"` | `batch_sampler`, `no_duplicates`, `no_duplicates_hashed` or `group_by_label` ([Embedding](../training-methods/embedding.md#configuration)). |
 | `dataloader_drop_last` | `bool` | `False` | Forced `True` by sentence-transformers on any multi-process launch ([Embedding](../training-methods/embedding.md#configuration)). |
 
----
-
 ## EnvironmentConfig
 
 Environment selection, reward terms and turn budget for Async GRPO with Environments. **Source:** `halo/configs/grpo_environmental.py`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `environment_type` | `str` | `"react_math"` | Registry name, case-insensitive (lowercased at parse): `react_math`, `react_search`, `native_math`, `native_coding`, `native_combined`, `swe`, `mcp`, `qa_search`, `code_contests`, `codeforces`, `exam_qa`. |
+| `environment_type` | `str` | `"react_math"` | Registry name, case-insensitive (lowercased at parse): `react_math`, `react_search`, `native_math`, `native_coding`, `native_combined`, `swe`, `mcp`, `qa_search`, `code_contests`, `codeforces`, `exam_qa`, or one a `register_environment()` call adds ([Custom environments](../training-methods/async-grpo/environments/custom.md)). An unknown name raises with the registered ones. |
 | `rewards` | `list[dict]` | `[{source: environment}]` | Reward terms, each `{source, name?, weight?, exponent?, ...}`, summed into the episode reward as `weight × score ^ exponent` over a score in `[0, 1]`: `environment` (the environment's own grade, logged as `reward/objective`), `judge` (`requirements` for a scoring judge, `checks` for a veto judge whose fired veto check zeroes every positive component), `reward_model`, `whitecircle`; the external terms take `view` (`final` / `full` / judge-only `digest`) and `on_error` (`invalid` / `neutral`). The environment's per-turn and shaping terms add on top. Parsed at config time; forwarded to the environment as `reward_terms`. YAML-only. See [Reward Terms](../training-methods/grpo/rewards/README.md). |
 | `max_turns` | `int \| None` | `null` | Max environment turns per episode, an int `>= 1`. `null` keeps the environment class's own default ([per-environment defaults](../training-methods/async-grpo/environments/README.md#registry)). |
 | `environment_kwargs` | `dict` | `{}` | Env-specific kwargs passed to the registry factory; a bare header (null) or any other non-mapping is refused. Merged with core settings in `to_env_config()`. A key the target environment's constructor chain does not bind raises `TypeError`; `max_turns` and `reward_terms` are refused at parse (set the top-level `max_turns` / `rewards`, which validate them). |
@@ -521,15 +495,13 @@ environment_kwargs:
   include_python_tools: true
 ```
 
----
-
 ## AsyncRolloutConfig
 
 `DistributedAsyncEnvironmentalGRPOTrainer`: Ray workers, rollout-server connections, weight sync, rollout generation, async prefetch. **Source:** `halo/configs/grpo_environmental.py`, where the IS-correction and reasoning-cost fields come from the `ISCorrectionArguments` and `ReasoningCostArguments` bundles it mixes in, and the sampling and budget fields from `RolloutSamplingArguments` and `RolloutBudgetArguments` in `halo/configs/rollout_arguments.py`. A field it copies into the actors' `RolloutConfig` (`halo/environments/rollout_config.py`) defaults to `RolloutConfig`'s own value. Every numeric field also refuses a bool (`true` would read as 1) and a non-finite value, beside its own range.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `rollout_actor_budget` | `int` | `256` | Ray environment actors **per node**: a local Ray (`ray_address` unset) splits it over that node's rollout ranks (`this // rollout ranks on the node`), a shared cluster (`ray_address` set) treats it as the cluster-wide total and splits it over every rollout rank. A rollout rank is every rank, or each TP/ETP group's leader. It replaces `num_rollout_workers` (per rank, default 64), which the parser refuses with this remedy: set the budget to the old value times the node's rollout ranks, or keep the old value under `ray_address`, where it was already the cluster-wide total. A rank gets at least 1 actor, and a split under 4 (or under the round's rows) warns once. `>= 1`. Async, so not a concurrency limit; size it to the env's blocking per-episode cost: CPU for sandboxed envs (bounded by the sandbox gate), remote latency for search/MCP envs. An actor needs 1 free CPU at placement only ([Ray Cluster](../infrastructure/ray.md#pool-sizing)). |
+| `rollout_actor_budget` | `int` | `256` | Ray environment actors **per node**: a local Ray (`ray_address` unset) splits it over that node's rollout ranks (`this // rollout ranks on the node`), a shared cluster (`ray_address` set) treats it as the cluster-wide total and splits it over every rollout rank. A rollout rank is every rank, or each TP/ETP group's leader. The retired per-rank key `num_rollout_workers` is refused at parse, and the error gives its conversion to this budget. A rank gets at least 1 actor, and a split under 4 (or under the round's rows) warns once. `>= 1`. Async, so not a concurrency limit; size it to the env's blocking per-episode cost: CPU for sandboxed envs (bounded by the sandbox gate), remote latency for search/MCP envs. An actor needs 1 free CPU at placement only ([Ray Cluster](../infrastructure/ray.md#pool-sizing)). |
 | `max_concurrent_rollouts` | `int \| None` | `None` | Per-rank in-flight cap, the throughput throttle; server-pool load is `this × rollout ranks ÷ servers` per round (under TP/ETP only each group's leader collects). Each round in flight holds its own cap: the `prefetch_depth` prefetched rounds, and a cold or eval round beside them. Refused below 1 when set; `null` is the larger of a train round's rows (`per_device_train_batch_size × steps_per_generation`) and `eval_rollout_batch_size`, so a round runs in one wave. A value below this rank's actor count is raised to it, and one below a train round warns with the wave count it implies. |
 | `eval_rollout_batch_size` | `int \| None` | `None` | Rows per rank in one evaluation rollout round; rows, not prompts, since the eval sampler has already repeated each prompt `num_generations_eval` times. Eval rounds run without prefetch, so a round's wall time is its slowest episode and `per_device_eval_batch_size`-sized rounds idle the servers between them; size it to what the servers sustain: `this × rollout ranks` requests are in flight at once, and a turn that decodes slower than `request_timeout` allows fails its episode, so a whole split in one round can oversubscribe the servers that carry the training rounds fine. Keep it a multiple of `num_generations_eval`, at most `max_concurrent_rollouts` (refused at start), with `dataloader_drop_last` off (refused at construction). A short last round is padded to whole batches; the padding is neither rolled out nor scored ([evaluation](../training-methods/async-grpo/evaluation.md#during-training)). It bounds the loader's batch, not eval peak memory: the loss forward still chunks `per_device_eval_batch_size` rows, but the round's widest completion sets the padded width. Refused below 1 when set; `null` leaves the round at the eval batch (`per_device_eval_batch_size`), whose geometry is checked at construction the same way. |
 | `ray_address` | `str \| None` | `None` | Ray cluster address (`head-node:6379`). `None` = a local instance per rank; the actor budget then counts per node, with it set cluster-wide; setup and sizing on [Ray Cluster](../infrastructure/ray.md). |
@@ -581,7 +553,7 @@ environment_kwargs:
 | `scale_rewards_std_floor` | `float` | `0.0` | Floor (reward units) on the advantage-scaling std divisor: divide by `max(std, floor)`, bounding degenerate-batch noise amplification. `0` = off. Refused: non-finite or negative, and above `0` with `scale_rewards: none`, which divides by no std. |
 | `use_maxrl` | `bool` | `False` | MaxRL advantages ([arXiv:2602.02710](https://arxiv.org/abs/2602.02710)): reward minus the group's valid mean, divided by that mean, and 0 for a group whose mean is 0. Logged as `sampling/maxrl_zero_mean_group_frac`. Raises on every rank when any valid reward is negative. Refused with `scale_rewards` other than `none`, `scale_rewards_std_floor > 0`, `reasoning_floor > 0` and a drawn level that prices reasoning ([Advantages](../training-methods/async-grpo/objective.md#advantages)). |
 | `routing_replay` | `"none" \| "recompute" \| "rollout"` | `"none"` | MoE routing replay. `recompute` (R2) captures each EP MoE layer's top-k selection in the no-grad logprob-recompute pass and replays it in the update/GC forwards, re-deriving gate weights from live router scores, which leaves the trainer-versus-engine gap alone; it **raises** in a config that never runs that pass (`num_iterations: 1`, aligned accumulation, IS correction off, `beta: 0`). `rollout` (R3, experimental) replays the rollout engine's per-turn routing through both passes, which narrows that gap ([measured](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)); it needs `train_on_sampled_tokens` and a capture-capable server: vLLM 0.32.0 with `--enable-return-routed-experts` and `--moe-backend triton` (the backend weight sync needs), or SGLang 0.5.22 with `--enable-return-routed-experts` and `--moe-runner-backend triton` (the `triton_kernel`/flashinfer runners bypass the capture hook). EP-wrapped MoE only; Gemma4 and Zaya are rejected. |
-| `packed_microbatch_tokens` | `int \| None` | `None` | Pack each training round's rows into micro-batches of up to this many attended tokens per rank, in place of one micro-batch per row; `null` keeps today's path. The `PackedMicrobatchArguments` bundle, shared by the environmental and the online script (SDPG excepted). The world runs the same number of micro-batches (at most `steps_per_generation`, in the window's last slots), and row-mean losses are rescaled so the objective is the per-row one. Refused at construction without `use_chunked_grpo_logprobs: true`, at `per_device_train_batch_size != 1`, under a `loss_type` outside `grpo`, `sapo`, `dr_grpo`, `luspo`, `dapo`, `cispo`, `top_entropy_quantile < 1`, `entropy_coef != 0`, `length_ordered_microbatches: true` (environmental), misaligned accumulation, an evaluation batch other than 1, a family whose rows cross documents, a backend that keeps no document apart (anything but varlen flash and Inkling 2's `inkling2_relative_flex`), or a budget the EP dispatch cannot carry, and `use_sdpg: true` (online). See [Packed micro-batches](../training-methods/async-grpo/performance.md#packed-micro-batches). |
+| `packed_microbatch_tokens` | `int \| None` | `None` | Pack each training round's rows into micro-batches of up to this many attended tokens per rank, in place of one micro-batch per row; `null` keeps micro-batches of `per_device_train_batch_size` rows. The `PackedMicrobatchArguments` bundle, shared by the environmental and the online script (SDPG excepted). The world runs the same number of micro-batches (at most `steps_per_generation`, in the window's last slots), and row-mean losses are rescaled so the objective is the per-row one. Refused at construction without `use_chunked_grpo_logprobs: true`, at `per_device_train_batch_size != 1`, under a `loss_type` outside `grpo`, `sapo`, `dr_grpo`, `luspo`, `dapo`, `cispo`, `top_entropy_quantile < 1`, `entropy_coef != 0`, `length_ordered_microbatches: true` (environmental), misaligned accumulation, an evaluation batch other than 1, a family whose rows cross documents, a backend that keeps no document apart (anything but varlen flash and Inkling 2's `inkling2_relative_flex`), or a budget the EP dispatch cannot carry, and `use_sdpg: true` (online). See [Packed micro-batches](../training-methods/async-grpo/performance.md#packed-micro-batches). |
 | `length_ordered_microbatches` | `bool \| None` | `None` | Deal each training round's rows into its micro-batches longest first, every rank alike, in place of TRL's per-rank shuffle, and run the round's no-grad forwards (recompute, KL reference) in the same order. Only the row order changes. Unset = on where that holds: accumulation aligned to the generation round, a `loss_type` other than `bnpo`, `top_entropy_quantile: 1.0`, no entropy bonus, and rows forwarded one per backbone call (`use_chunked_grpo_logprobs: true`, at `per_device_train_batch_size: 1` or under FA4); `true` raises at construction where it does not; `false` keeps TRL's shuffle. See [Memory and Throughput](../training-methods/async-grpo/performance.md#length-ordered-micro-batches). |
 | `loss_forward_importance_weights` | `bool` | `False` | Take the importance weight (and the KL tail clamp) from the loss forward's own detached log-probs in place of a separate no-grad pass over the round's rows. `true` raises at construction on `balance_token_mass`, an `isr_*` stage, `isr_engine_reference`, `skip_update_masked_frac`, `routing_replay: recompute`, `num_iterations > 1`, misaligned accumulation, or a run with no IS correction and `beta: 0` (the default `false` keeps the pass). With an `early_stop_logratio_gap` the logged log-ratio reads loss tokens only. Composes with `packed_microbatch_tokens`. See [Weight from the loss forward](../training-methods/async-grpo/performance.md#weight-from-the-loss-forward). |
 | `episode_timeout` | `float` | `1200.0` | Deadline (seconds) for one whole rollout episode: generation + tool execution + grading, unlike `request_timeout`, which bounds a single HTTP call. Pause-aware: the seconds the engines spend paused for a weight sync are credited back, so a sync never times an episode out. A timed-out episode is canceled and counted in `episode/error_rate`, and a straggler holds its peers at the per-step collective for up to this long. It must stay under the NCCL watchdog (`DIST_NCCL_TIMEOUT_MINUTES × 60`): a larger value **raises when training starts**, and ≥80% of it warns. The default sits at two thirds of the 30-min watchdog, leaving ~10 min of margin; raise `DIST_NCCL_TIMEOUT_MINUTES` before raising it. Refused: non-finite or `<= 0`. |
@@ -596,8 +568,6 @@ environment_kwargs:
 | `request_timeout` | `float` | `120.0` | HTTP timeout per rollout-server request (seconds). Pause-aware like `episode_timeout`: a request in flight across a weight sync is credited the pause, so a sync never expires it (`async/requests_expired_in_sync` counts the ones that overran even so). One request is one turn, so size it to at least twice the per-turn cap (the turn's total) divided by the per-sequence decode speed at peak concurrency ([Sizing a run](../training-methods/async-grpo/performance.md#sizing-a-run)); a slower turn fails its episode. Refused: non-finite or `<= 0`. |
 | `max_retries` | `int` | `3` | Max retries of one turn's rollout-server request after a transient failure (exponential backoff); the turn is re-issued, never the episode. It also caps the re-issues of a turn the engine aborts ([Engine aborts](../training-methods/async-grpo/episodes.md#engine-aborts)). Refused: negative. |
 | `retry_base_wait` | `float` | `1.0` | Base wait (seconds) for backoff. Refused: non-finite or negative. The whole retry budget — `(max_retries + 1) × request_timeout` plus backoff — is only **warned** about at 80% of the NCCL watchdog, never refused: past it a stuck rollout keeps retrying until the watchdog fires and hangs the per-step barrier instead of giving up. |
-
----
 
 ## Script arguments
 
@@ -620,7 +590,7 @@ Base shared by all training scripts, mixing in `TorchProfilerArguments` (`enable
 | `reasoning_effort_field` | `str \| None` | `None` | Dataset field holding each row's reasoning-effort level, passed to `apply_chat_template` as `reasoning_effort`, the variable an [effort template](../training-methods/async-grpo/reasoning.md#effort-templates) reads. A cell is a non-blank string such as `low`, `medium` or `high`, read as the template defines it, or null, which passes no level and leaves the template's default; a blank or non-string cell raises. Checked at load like `tools_field`, and refused at setup, and by the offline text bake, under the chat template that renders the rows (a VLM run's processor's) when it renders a conversation alike at no level, `none`, `low`, `medium` and `high`, whether closed by an assistant turn or open on its generation prompt (`reject_unrendered_reasoning_effort`; [Dataset Formats](../data/dataset-formats.md#required-columns-by-method)). **Rejected** where the render cannot carry it: by KTO and reward modeling, whose rows TRL templates itself, and by embedding, which renders no chat template; by async GRPO, whose environment sets each episode's level ([a row's own level](../training-methods/async-grpo/reasoning.md#effort-levels)); and on the vision arms of SMPO and DPO. Online GRPO refuses it beside a run-wide `reasoning_effort`. |
 | `unfreeze_layers_patterns` / `freeze_layers_patterns` | `list[str] \| None` | `None` | Layer-name patterns to unfreeze / freeze (freeze applied after unfreeze). A pattern that matches nothing **raises** on either knob — `unfreeze` would leave the model fully frozen, `freeze` would leave what it named training. They match different things: `unfreeze_layers_patterns` is fnmatch against full **module** names, `freeze_layers_patterns` against full **parameter** names. Both are refused on an adapter run (LoRA or native expert LoRA), which trains only the adapters. Under pipeline parallelism each stage holds its own layers re-based to index 0, so a layer-indexed pattern (`model.layers.3.*`) raises; use index-free ones. |
 | `enable_efficiency_metrics` / `gradient_checkpointing_plan` / `enable_moe_metrics` / `moe_balancing` / `router_balancing_rate` / `num_full_model_params` / `enable_torch_profiler` / `profiler_*` | — | — | See [Performance & balancing flags](#performance--balancing-flags). |
-| `max_consecutive_nonfinite_steps` | `int` | `3` | An optimizer step whose global gradient norm is NaN or inf is never applied: its gradients are discarded, weights and optimizer moments stay as they were, and the step counter and LR schedule advance. This many such steps in a row are skipped with a warning (the run logs `nonfinite_steps_skipped`); the next one raises, as does a non-finite step whose weights are already non-finite. Under AdamWBF16 or Muon the skip happens on the device and the warning or raise follows at the host's late read of the verdict, before the next step's update. `0` raises at the first; negative values are refused at parse time. Under fp16 the guard stands aside only where accelerate's optimizer wrapper steps through the loss scaler (an accelerate-launched DDP or FSDP run), which skips overflow steps itself; on the toolkit's no-wrap path (torchrun FSDP2, EP, TP, ETP, PP) it stays armed. See [Trainer Architecture](trainer-architecture.md#non-finite-steps). |
+| `max_consecutive_nonfinite_steps` | `int` | `3` | An optimizer step whose global gradient norm is NaN or inf is never applied: its gradients are discarded, weights and optimizer moments stay as they were, and the step counter and LR schedule advance. This many such steps in a row are skipped with a warning (the run logs `nonfinite_steps_skipped`); the next one raises, as does a non-finite step whose weights are already non-finite. Under AdamWBF16 or Muon the skip happens on the device and the warning or raise follows at the host's late read of the verdict, before the next step's update. `0` raises at the first; negative values are refused at parse time. Under fp16 the guard stands aside only where accelerate's optimizer wrapper steps through the loss scaler (an accelerate-launched DDP or FSDP run), which skips overflow steps itself; on Halo's no-wrap path (torchrun FSDP2, EP, TP, ETP, PP) it stays armed. See [Trainer Architecture](trainer-architecture.md#non-finite-steps). |
 | `report_mfu_diagnostics` | `bool` | `False` | Add MFU and achieved-TFLOPS to the headline log, and S-MFU on a model whose experts and top-k the FLOPs model detects. Needs `enable_efficiency_metrics` (refused without it), whose callback computes them every step regardless; this only controls headline visibility. tokens/s/GPU is the reported throughput metric: MFU's denominator (Halo's registry reference peak, keyed on GPU and dtype) shifts with GPU, dtype and kernel path, and its MoE numerator is ambiguous, so it makes a misleading headline. |
 | `save_completions` | `bool` | `True` | GRPO family (online / async): write per-step completions and trajectories to `<output_dir>/completions/` (+ a wandb `completions` table): `completions_<step>.parquet` for online GRPO, a `completions_<step>/` directory of one `rank<NN>.parquet` part per rank for async GRPO ([Saved trajectories](../training-methods/async-grpo/monitoring.md#saved-trajectories)). Text is rendered from detokenized message content. Independent of TRL's console-only `log_completions`; ignored by non-generating trainers (SFT, offline GRPO). |
 | `log_decoded_samples` | `bool` | `False` | Write the first few decoded train/eval samples (`skip_special_tokens=False`) to `<output_dir>/log/{train,eval}_sample.txt`. Written on the FS-aware save rank (same gate as `run.log`: global rank 0 on a shared output FS, each node's local rank 0 when `DIST_OUTPUT_SHARED_FILESYSTEM` — or the umbrella it falls back to — is `0`); datasets without `input_ids` are skipped. KTO, reward modeling and embedding refuse it. |
@@ -677,9 +647,9 @@ RLVR Online GRPO. **Source:** `halo/configs/grpo_online.py`
 | `use_sdpg` | `bool` | `False` | Swap in `DistributedSDPGTrainer`: the GRPO loss plus a privileged-teacher reverse-KL OPD term. Text-only. See [SDPG](../training-methods/distillation/online-sdpg.md). |
 | `opd_positive_advantage_only` | `bool` | `True` | Charge the OPD term on positive-advantage tokens only. `false` with `use_sdpg: false` is refused. |
 
-The tuning fields behind the two toggles — `rlrr_*` (`RLRRArguments`, `halo/configs/grpo.py`) and the SDPG set (`SDPGArguments` plus `opd_positive_advantage_only`) — are **refused** at a non-default value when their toggle is off rather than ignored; both sets are additionally range-validated whether or not their toggle is on (their bounds: [RLRRArguments](#rlrrarguments), [SDPGArguments](#sdpgarguments)).
+The tuning fields behind the two toggles, `rlrr_*` (`RLRRArguments`) and the SDPG set (`SDPGArguments` plus `opd_positive_advantage_only`), are refused at a non-default value while their toggle is off. Both sets are range-checked whether or not their toggle is on, with the bounds in [RLRRArguments](#rlrrarguments) and [SDPGArguments](#sdpgarguments).
 
-It also inherits `AdvantageShapingArguments` (`halo/configs/grpo.py`): `use_maxrl`, `scale_rewards_std_floor`, `drop_degenerate_groups` and `balance_token_mass`, with the same semantics as the [AsyncRolloutConfig](#asyncrolloutconfig) rows (`use_maxrl` is also refused with `use_rlrr` here, and has no reasoning terms to refuse), except that `drop_degenerate_groups` defaults **`false`** here (it is `true` in async GRPO, whose sparse verifiable reward makes dead groups dominate the batch) and judges a group on the total weighted reward, since this arm's terms carry no shaping.
+It also inherits `AdvantageShapingArguments` (`halo/configs/grpo.py`): `use_maxrl`, `scale_rewards_std_floor`, `drop_degenerate_groups` and `balance_token_mass`, which act as their [AsyncRolloutConfig](#asyncrolloutconfig) rows say. Here `use_maxrl` is also refused with `use_rlrr`, and its reasoning-term checks do not apply, as this arm has no reasoning terms. `drop_degenerate_groups` defaults to `false` here and judges a group on the total weighted reward, since this arm's terms carry no shaping; async GRPO defaults it to `true` because its sparse verifiable reward lets dead groups dominate the batch.
 
 `rollout_weight_precision` (`RolloutWeightPrecisionArguments`) is an online field too, as in its [AsyncRolloutConfig](#asyncrolloutconfig) row.
 
@@ -755,8 +725,6 @@ These extend `CommonScriptArguments` with minimal additions:
 | `ClassificationScriptArguments` | `halo/configs/classification.py` | `text_field` (`None`) — raw-text column wrapped as one user turn when the dataset has no `prompt` conversation (e.g. text/label sets like imdb) |
 | `EmbeddingScriptArguments` | `halo/configs/embedding.py` | *None.* The script refuses inherited knobs it has no stage for: `pad_token`, `bos_token`, `eos_token`, `chat_template`, `force_chat_template`, `added_special_tokens`, `unfreeze_layers_patterns`, `freeze_layers_patterns`, `tools_field`, `reasoning_effort_field`, `log_decoded_samples`, `text_only_model` and a non-default `tokenizer_backend` |
 
----
-
 ## YAML shape
 
 A config is the method's fields plus any `TrainingArguments` field. `bf16: true`,
@@ -782,7 +750,7 @@ method page links its own.
 
 ### Parsing
 
-`HaloArgumentParser` (`halo/configs/parser.py`) reads the YAML (`argv[0]` when it ends in `.yaml`/`.yml`) or a flags-only command line, casts the `--key=value` overrides, applies the toolkit defaults above, then builds each config dataclass once from the merged values. Every `__post_init__` (transformers', TRL's, the toolkit's) therefore derives its state from, and validates, the final configuration: `--gradient_accumulation_steps=1` over a YAML's `8` also re-derives GRPO's `steps_per_generation` and `generation_batch_size`.
+`HaloArgumentParser` (`halo/configs/parser.py`) reads the YAML (`argv[0]` when it ends in `.yaml`/`.yml`) or a flags-only command line, casts the `--key=value` overrides, applies Halo's defaults above, then builds each config dataclass once from the merged values. Every `__post_init__` (transformers', TRL's, Halo's) therefore derives its state from, and validates, the final configuration: `--gradient_accumulation_steps=1` over a YAML's `8` also re-derives GRPO's `steps_per_generation` and `generation_batch_size`.
 
 - A toolkit default applies only where neither the YAML nor the CLI wrote the field, and reaches every config declaring it before that config is built, so `TrainingArguments` derives `mixed_precision` from `bf16`. The `bf16` default yields to an explicitly-enabled `fp16`.
 - Every key no config declares raises and names the field. Nothing is migrated or stripped, ecosystem spellings included.

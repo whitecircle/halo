@@ -23,7 +23,7 @@ Per-step traffic that crosses RDMA, by mode:
 | TP / CP | **forbidden cross-node** | — |
 | **PP** | **boundary activations, point-to-point** | `2·B·S·H` bytes (bf16) per microbatch per stage edge, each direction (`× hc_mult` / `× hc_count` for the hyper-connection families — [cost below](#boundary-cost)) |
 
-When that trade pays, and when it does not (inside one domain, or on an NVL72 rack):
+Where that trade speeds a run up, and where it does not (inside one domain, or on an NVL72 rack):
 [When pipeline parallelism is worth it](README.md#when-pipeline-parallelism-is-worth-it).
 
 ## Launching
@@ -36,8 +36,8 @@ registered ([Model support](#model-support)); any other is refused by name on th
 rank, before a weight is read.
 
 Launch one `torchrun` per node (`halo launch` is single-node). Every stage is a whole number of NVLink
-domains holding at least two ranks, so a run spans at least two domains — two nodes at the default
-domain sizing. Two recipes ship, both one stage per node on 2 × 8 GPUs:
+domains holding at least two ranks, so a run spans at least two domains, which is two nodes at the
+default domain sizing. Two recipes ship, both one stage per node on 2 × 8 GPUs:
 
 | Recipe | Shape |
 |---|---|
@@ -59,13 +59,14 @@ pp_rank          = global_rank // stage_world_size
 
 A **pipeline chain** is the set of ranks holding the same intra-stage position across every stage.
 Chain members are `stage_world_size` apart, share a data-parallel coordinate, and consume the same
-batch — stage 0 reads `input_ids`, the last stage reads `labels`. The trainer's dataloader shards by
+batch; stage 0 reads `input_ids` and the last stage reads `labels`. The trainer's dataloader shards by
 the stage-local DP rank, never the global rank.
 
 **Stage boundaries fall on NVLink-domain boundaries** (`stage_world_size % nvlink_domain_size == 0`,
 enforced at config time). TP, ETP, CP and node-scope EP groups are domain-local rank blocks, and a
-global-scope EP group fits inside its stage's ranks, so every group stays strictly inside one stage. `pp_size` must therefore divide the domain count: `pp2` on one 8-GPU node
-leaves `stage_world_size = 4` and is rejected at the default domain sizing. Single-rank stages are
+global-scope EP group fits inside its stage's ranks, so every group stays strictly inside one stage.
+`pp_size` must therefore divide the domain count: `pp2` on one 8-GPU node leaves `stage_world_size = 4`
+and is rejected at the default domain sizing. Single-rank stages are
 rejected too (the stage FSDP wrap assumes DP ≥ 2).
 
 ## Configuration
@@ -75,7 +76,7 @@ The four knobs (`pipeline_parallel_size`, `pipeline_microbatches`, `pipeline_sch
 [Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig).
 How they interact with the trainer's batch settings:
 
-- The microbatches **are** the gradient accumulation: an unset `pipeline_microbatches` takes
+- The microbatches are the gradient accumulation: an unset `pipeline_microbatches` takes
   `gradient_accumulation_steps`, setting both raises, and the trainer then runs with
   `gradient_accumulation_steps=1`. Under `1f1b` a count below `pp_size` is raised to it, with a warning.
 - `per_device_train_batch_size` is the chain's rows per optimizer step, split into the microbatches,
@@ -86,42 +87,43 @@ How they interact with the trainer's batch settings:
 - `max_length` must be set: the pipeline freezes its P2P shapes on the first step and pads every batch
   to it. Offline GRPO has no such key and pads to `max_prompt_length + max_completion_length` (both
   required). A `max_length` at the model's context window is
-  warned, since every row then pays full-window compute. The train dataloader runs with
+  warned, since every row then runs full-window compute. The train dataloader runs with
   `drop_last=True`, forced and logged when the config leaves it off.
 
-**Microbatch count sizes the bubble.** Below `4 × pp_size` microbatches the trainer warns: at
+The microbatch count sizes the bubble. Below `4 × pp_size` microbatches the trainer warns, and at
 `2 × pp_size` the 1F1B bubble `(pp − 1)/(m + pp − 1)` is a fifth of the step at `pp_size = 2` and grows
 toward a third with `pp_size`. Plan for `9 × (pp_size − 1)` microbatches to hold it at 10%.
 
 **Raising `pp_size` does not shrink the bubble.** With one row per microbatch (what packing requires)
 and no ETP, the count is `m = T × pp_size` for `T = global_batch_tokens / (world_size × max_length)`,
 so the 1F1B bubble `(pp − 1)/(m + pp − 1)` *rises* with `pp_size`, toward `1/(1 + T)`. The global
-batch you accept sets the bubble, not the stage count: at world 512, `max_length` 8192, `pp8`, a
-4.2M-token step is `m = 8` and a **47%** bubble; 10% needs `m = 63`, ~33M tokens per step. Only an
+batch you accept sets the bubble, not the stage count. At world 512, `max_length` 8192 and `pp8`, a
+4.2M-token step is `m = 8` and a 47% bubble, and 10% needs `m = 63`, about 33M tokens per step. Only an
 interleaved (virtual-stage) schedule changes this, and none is wired.
 
-**Stage partition.** The default split is **head-weighted**: the last stage carries the `lm_head`
-matmul + CE (for Qwen3-8B, ~3 decoder layers' worth of compute), so its layer budget shrinks by that
-cost, snapped to the `layer_types` period, and the earlier stages absorb the difference. Any
-partition is gradient-exact; only throughput changes. The chosen partition is logged at startup.
+The default stage partition is **head-weighted**: the last stage carries the `lm_head` matmul and the
+cross-entropy, about 3 decoder layers' worth of compute for Qwen3-8B. Its layer budget shrinks by that
+cost, snapped to the `layer_types` period, and the earlier stages take the difference. Any
+partition is gradient-exact, and only throughput changes. The chosen partition is logged at startup.
 
 ## Model support
 
-A stage is the **real backbone** with its layer list sliced, the final norm neutralized on non-last
-stages, the input embedding (found through `get_input_embeddings`, with any norm it carries) dropped
-off non-first stages, and non-first stages driven through `inputs_embeds`, so each family's rotary
-embeddings, mask construction, `layer_types` handling and EP layers are inherited.
+A stage is the real backbone with its layer list sliced. A non-last stage has its final norm
+neutralized, and a non-first stage drops the input embedding (found through `get_input_embeddings`, with
+any norm it carries) and runs from `inputs_embeds`. Each family's rotary embeddings, mask construction,
+`layer_types` handling and EP layers are thus inherited.
 
 Families are registered in `PP_FAMILY_SPECS` (`halo/distributed/pipeline_parallel/families.py`), one
-`PPFamilySpec` per family keyed by its backbone class. A spec with `validated=True` is registered: its
-stages reproduce the unsplit model on the pipeline GPU tier, and
-`tests/cpu/conventions/test_pp_family_roster.py` holds every such family to a GPU row that runs it, a
-MoE one also with its experts distributed. A spec with a `refusal` is refused with its reason, and a
-backbone no spec registers is refused by name —
+`PPFamilySpec` per family keyed by its backbone class. A spec with `validated=True` is registered, as its
+stages reproduce the unsplit model on the pipeline GPU tier.
+`tests/cpu/conventions/test_pp_family_roster.py` holds every such family to a GPU row that runs it, and a
+MoE one also to a row with its experts distributed. A spec with a `refusal` is refused with its reason, and a
+backbone no spec registers is refused by name with
 `<Backbone> is not registered for pipeline parallelism (PP_FAMILY_SPECS); registered: ...`.
 `reject_unsupported_pp_structure` (`model_rules.py`) checks, in order, the decoder-layer list, the
-family refusal, the tie gate, the head transform, live MTP layers and the registration, so a tied or
-MTP-carrying checkpoint names that reason first.
+family refusal, a composite that splits only as its text class (`text_only_model: true`), the tie gate,
+the head transform, live MTP layers and the registration, so a tied or MTP-carrying checkpoint names that
+reason first.
 
 | Family (backbone) | Verdict | Constraint |
 |---|---|---|
@@ -144,31 +146,31 @@ MTP-carrying checkpoint names that reason first.
 | Any other backbone (Bailing, Mistral 4, LFM-2, Cohere2 MoE, Qwen3-Next, …) | not registered | refused by name |
 
 Models with **live** MTP tail layers are refused: MTP re-embeds `input_ids` mid-backbone, a second
-cross-stage stream. Live means built — the decoder list is longer than `num_hidden_layers` — so an MTP
+cross-stage stream. Live means built, with a decoder list longer than `num_hidden_layers`, so an MTP
 count the native families ship as checkpoint metadata (`num_nextn_predict_layers`,
 `mtp_num_hidden_layers`, `num_mtp_layers`; transformers drops those weights at load) passes.
 
 **Hyper-connection families** carry the widened residual between layers: DeepSeek-V4 and GLM-5 Next a
 `[batch, seq, hc_mult, hidden]` stream collapsed by `hc_head`, Qwen3.8-Flash-Next a flat
 `[batch, seq, hc_count * hidden]` one collapsed by `hyper_connection_mixer` (its only post-layers module, declared
-as its final norm). Each spec neutralizes the collapse off the last stage like the norm, and binds a mid-chain
-forward that feeds the received stream to the layer loop instead of re-widening it, refusing anything but the
-full stream. All three select per-layer inputs by the layer's own attributes (`layer_types_rebase_safe`), so any
+as its final norm). Each spec neutralizes the collapse off the last stage, as it does the norm. It binds a
+mid-chain forward that feeds the received stream to the layer loop instead of re-widening it, and refuses anything
+but the full stream. All three select per-layer inputs by the layer's own attributes (`layer_types_rebase_safe`), so any
 split offset is exact.
 
 ### Token ids on later stages
 
 A family whose layers re-read the token ids mid-network declares the backbone kwarg it takes them under
 (`PPFamilySpec.token_ids_kwarg`): Qwen3.8-Flash-Next's per-layer embeddings (PLE) look their n-grams up from
-`ple_input_ids`. Every rank of a chain already holds the batch, so the runner hands the non-first stages of such a
-family the microbatch's `input_ids` as a `token_ids` kwarg, split with the rows, and nothing crosses a boundary;
-a stage that should take them and gets none raises. DeepSeek-V4 declares none: its `hash_moe` layers stay on
+`ple_input_ids`. Every rank of a chain already holds the batch, so the runner passes the non-first stages of such a
+family the microbatch's `input_ids` as a `token_ids` kwarg, split with the rows, and nothing crosses a boundary.
+A stage that should take them and gets none raises. DeepSeek-V4 declares none: its `hash_moe` layers stay on
 stage 0.
 
 ### Boundary cost
 
 One bf16 tensor crosses each stage edge per microbatch per direction (the activation forward, its
-gradient back) and nothing else: masks, `position_ids` and `labels` are re-sliced on every rank from
+gradient back) and nothing else. Masks, `position_ids` and `labels` are re-sliced on every rank from
 the batch it already holds, and shape inference exchanges meta tensors once.
 
 | Boundary | bytes/token, one direction | 32k-token microbatch, one crossing | NVLink 5 (900 GB/s, spec) | EFA (92.8 to 96.2 GB/s, measured below) |
@@ -184,7 +186,7 @@ on the `hc_mult=4` stream (4 GiB for a plain residual). Only `pipeline_parallel_
 traffic; the cut position does not.
 
 Measured between two B300 nodes over EFA, NCCL send/recv from each rank to its peer on the other node
-moves 92.8 GB/s per GPU pair at 256 MiB and 96.2 GB/s at 1 GiB, and keeps that rate with all eight pairs
+moves 92.8 GB/s per GPU pair at 256 MiB and 96.2 GB/s at 1 GiB. It keeps that rate with all eight pairs
 sending at once (776 GB/s in total). The EFA column above uses those rates.
 
 ### Split-offset constraint
@@ -197,13 +199,13 @@ smallest shift `p` with `layer_types[p:] == layer_types[:-p]`, so a ragged list 
 layers = 11 whole `full,s,s,s` periods plus one) still has period 4.
 
 That caps the stage count at `pp_size <= num_layers // period`. The default splitter snaps every
-boundary to the period and leaves the ragged tail on the last stage (45 layers at period 4, pp2 →
-`[24, 21]`); a **manual** `pipeline_split` gets no such help: at 60 layers a hand-written `[30, 30]`
-is rejected where the default `[32, 28]` passes.
+boundary to the period and leaves the ragged tail on the last stage, so `pp2` splits 45 layers at period 4
+as `[24, 21]`. A manual `pipeline_split` gets no such help: at 60 layers a hand-written `[30, 30]` is
+rejected where the default `[32, 28]` passes.
 
 ## PP + EP (MoE)
 
-EP dispatch/combine stays inside each stage — the EP groups carry the stage's rank offset — while
+EP dispatch and combine stay inside each stage, since the EP groups carry the stage's rank offset, and
 only P2P activations cross stages. This is the cross-node shape for a large MoE.
 
 - **Every stage must carry at least one MoE layer** at `ep_group_size > 1` (EP and PP+ETP): a dense
@@ -214,7 +216,7 @@ only P2P activations cross stages. This is the cross-node shape for a large MoE.
   stage-mesh DTensors (`ep_group_size==1` + `fsdp_shard_ep1_experts`); `fsdp_shard_ep1_experts: false` is
   rejected under PP at `ep_group_size==1`.
 - EP gradient sync runs in one deferred post-backward sweep (`EPConfig.sweep_reduces_across_replicas`), since
-  per-backward hooks would fire on every microbatch and re-scale grads already synced. The sweep is
+  per-backward hooks would fire on every microbatch and re-scale gradients already synced. The sweep is
   off at `ep_group_size == 1` with the default `fsdp_shard_ep1_experts`, where FSDP2's own reduce-scatter
   syncs the experts. Router and replicated averages reduce over the stage's rank block, never the
   world.
@@ -222,22 +224,24 @@ only P2P activations cross stages. This is the cross-node shape for a large MoE.
   norm where every stage parameter is a DTensor; otherwise stage-scoped reduces, then one sum across
   the pipeline chain.
 - Router balancing: `bias_update` works on a family whose EP layers export the bias (the counter
-  all-reduce is stage-scoped), and `bias_update_transient` is refused; the HF **aux-loss path is
-  severed** by the split, so `aux_loss` with a live `router_aux_loss_coef` is rejected at split time,
+  all-reduce is stage-scoped), and `bias_update_transient` is refused; the HF aux-loss path is
+  severed by the split, so `aux_loss` with a live `router_aux_loss_coef` is rejected at split time,
   the refusal naming `bias_update` only where it exports. `MoEMetricsCallback` is skipped under PP.
 - Gradient checkpointing works: the recompute replays each frame's DeepEP dispatch/combine instead of
   issuing a second one, so it composes with the schedule's in-flight microbatches
   ([EP checkpoint scope](expert-parallelism.md#gradient-checkpoint-dispatch-replay)). The DeepEP
   capacity generation is registered on `PipelineStageModule`, so every microbatch sizes its own
   dispatch.
-- Equivalence gates: gpt-oss against a bf16 ep1 twin (`tests/gpu/parallelism/pp/test_pp_ep_vs_unsplit.py`,
-  both sides on the unfused expert-output sum, since the fused un-permute rounds a rank's local top-k
-  sum once), and every other registered MoE family against its unsplit ep1 twin through the real
-  trainer at `ep2` (`test_pp_family_vs_reference.py`; fp32 under ETP, and for a hyper-connection family wherever no DeepEP dispatch
-  runs, since its base and scale gradients sit 4 to 5 orders under their layer's largest and bf16 accumulation order
-  decides them; a bf16 `ep2` row leaves those parameters unscored and the fp32 ETP row covers them). One released
-  checkpoint has run the split as a correctness smoke: Qwen3-30B-A3B-Instruct-2507 at `pp2 × ep4` with `moe_balancing: none` tracks `ep8` over 20 steps (mean
-  relative loss gap 3.4e-4, largest 1.16e-3), as two `torchrun` agents on one host.
+- Equivalence gates: gpt-oss runs against a bf16 ep1 twin (`tests/gpu/parallelism/pp/test_pp_ep_vs_unsplit.py`),
+  both sides on the unfused expert-output sum, since the fused un-permute rounds a rank's local top-k sum once.
+  Every other registered MoE family runs against its unsplit ep1 twin through the real trainer at `ep2`
+  (`test_pp_family_vs_reference.py`). That gate runs in fp32 under ETP, and for a hyper-connection family wherever
+  no DeepEP dispatch runs: its base and scale gradients sit 4 to 5 orders under their layer's largest, so bf16
+  accumulation order decides them. A bf16 `ep2` row leaves those parameters unscored, and the fp32 ETP row covers
+  them.
+- One released checkpoint has run the split as a correctness smoke: Qwen3-30B-A3B-Instruct-2507 at `pp2 × ep4`
+  with `moe_balancing: none` tracks `ep8` over 20 steps (mean relative loss gap 3.4e-4, largest 1.16e-3), as two
+  `torchrun` agents on one host.
 
 ## PP + ETP (MoE)
 
@@ -248,9 +252,9 @@ data-parallel replicas.
 
 - ETP partners hold shards of one expert and consume the same batch, so they are **not** DP
   replicas: the deferred sweep divides the expert leg by `stage_world_size / expert_tp_size`.
-- The ETP all-reduce is model math inside the forward/backward and is not deferred — safe only
-  because `ep_size == 1` leaves no DeepEP combine to interleave with. Adding EP on top is rejected.
-- The equivalence gate (`tests/gpu/parallelism/pp/test_pp_etp_vs_unsplit.py`) runs in **fp32**: ETP
+- The ETP all-reduce is model math inside the forward and backward and is not deferred, which is safe
+  only because `ep_size == 1` leaves no DeepEP combine to interleave with. Adding EP on top is rejected.
+- The equivalence gate (`tests/gpu/parallelism/pp/test_pp_etp_vs_unsplit.py`) runs in fp32: ETP
   reorders the summation producing each expert's output, which in bf16 flips near-tied top-k picks
   with no sync bug present. Save, export (each expert whole, under global layer names) and exact
   resume are covered on GPU (`test_pp_ep_resume.py --mode etp2`) and on CPU
@@ -301,40 +305,40 @@ The last stage folds `lm_head` and cross-entropy into its forward and returns th
 `[microbatch, seq, vocab]` logits plane and its gradient are never materialized. The head runs over
 token chunks of `max(1, 128M // vocab_size)` rows (`logit_chunk_rows`), each under a non-reentrant
 checkpoint. At `V=201088`, `S=8192` and one microbatch row that drops 3.29 GB of bf16 logits plus as
-much logit gradient; the loss and activation gradients are unchanged, while the head weight's gradient
-is reassociated per chunk (~7e-7 relative in fp32, ~1e-2 in bf16).
+much logit gradient. The loss and activation gradients are unchanged, and the head weight's gradient
+is reassociated per chunk (about 7e-7 relative in fp32 and 1e-2 in bf16).
 
 On by default; `HALO_PP_FUSED_HEAD_LOSS=0` restores the logits path. `PipelineLossAdapter.stage_loss`
 fuses only the causal-LM CE with raw-logit predictions (the default `causal_lm_token_loss`, no
-`predictions_fn`) — **SFT alone**; every other trainer declares its own token loss. The forward-only
-pass that serves `compute_metrics` un-fuses and returns real logits. The gate
-(`tests/gpu/parallelism/pp/test_pp_fused_head_loss.py`, pp2×dp2, tiny Qwen3, fp32, seq 1024, vocab
-65536, with and without GC) holds loss within `1e-6` relative and every gradient within `1e-5`, at
-last-stage peak memory **1045.9 → 470.9 MiB**.
+`predictions_fn`), which SFT alone uses; every other trainer declares its own token loss. The
+forward-only pass that serves `compute_metrics` un-fuses and returns real logits. The gate
+(`tests/gpu/parallelism/pp/test_pp_fused_head_loss.py`, pp2×dp2, tiny Qwen3, fp32, sequence length
+1024, vocabulary 65536, with and without GC) holds loss within `1e-6` relative and every gradient within
+`1e-5`, and cuts last-stage peak memory from 1045.9 to 470.9 MiB.
 
-The last stage applies what the family's `*ForCausalLM.forward` does around `lm_head` — Cohere's
-`logit_scale`, Gemma's softcap, Granite's division — to the logits it returns and inside the fused
-loss: the transform the chunked GRPO log-probs apply, verified against the family's forward
+The last stage applies what the family's `*ForCausalLM.forward` does around `lm_head` (Cohere's
+`logit_scale`, Gemma's softcap, Granite's division) to the logits it returns and inside the fused
+loss. It is the transform the chunked GRPO log-probs apply, verified against the family's forward
 (`halo/models/head_transform.py`). A family whose forward it does not reproduce is refused on every
 rank.
 
 ## Attention, masks, and checkpointing
 
-- **Padding masks are exact.** Mask construction reads only `inputs_embeds`, the 2D mask and
+- Padding masks are exact. Mask construction reads only `inputs_embeds`, the 2D mask and
   `position_ids`, so a mid-stage forward builds a bitwise identical mask (equivalence-gated on ragged
   right-padded batches under eager, SDPA and FA4 varlen).
-- **FA4** kernels are pre-warmed by the loader before the split, so no mid-schedule JIT stall.
-- **Liger `cross_entropy` and `fused_linear_cross_entropy` are force-disabled** under PP: a stage
+- The loader compiles the FA4 kernels before the split, so no JIT compile stalls the schedule.
+- Liger `cross_entropy` and `fused_linear_cross_entropy` are force-disabled under PP: a stage
   forward runs without labels, so FLCE would claim a saving it does not deliver, and `cross_entropy`
   rebinds `F.cross_entropy` process-wide under the last-stage loss. The stage loss chunks its own
   fp32 CE ([Liger](../optimization/liger-kernels.md)).
-- **Gradient checkpointing** (non-reentrant) is grad-exact: the per-microbatch phase holds FSDP's
+- Non-reentrant gradient checkpointing is gradient-exact: the per-microbatch phase holds FSDP's
   reduction off, so recompute cannot trigger a premature reduce-scatter.
-- **The stage holds its unsharded gradient across the microbatch loop.** The schedule reduce-scatters
+- The stage holds its unsharded gradient across the microbatch loop. The schedule reduce-scatters
   once per step, so each rank keeps a full gradient of its stage's FSDP-managed parameters until
-  then: 2 B/param in bf16, 4 B/param under `fp32_grad_reduce` or `fp32_non_ep_params` (warned at
-  config time).
-- **Turn GC off where memory allows**, dense or with EP. Under `1f1b` the first stage holds up to `pp_size`
+  then: 2 bytes per parameter in bf16, and 4 under `fp32_grad_reduce` or `fp32_non_ep_params`, which
+  config validation warns about.
+- Turn GC off where memory allows, dense or with EP. Under `1f1b` the first stage holds up to `pp_size`
   microbatches over its share of the layers, as much as accumulating over the same microbatches without
   PP. TRL's `SFTConfig` turns `gradient_checkpointing` on by default; both shipped recipes set
   it off ([Measured throughput](#measured-throughput)).
@@ -345,11 +349,13 @@ Between machines on a fast link, PP is not a speedup for a model that fits on on
 
 Halo 1.2.0, B300, tokens per second per GPU over the steady steps, one run per arm. The arms of a block train the same rows at the same tokens per GPU per step. Peaks are allocated GiB, the highest rank of each stage. Every gpt-oss row runs grouped GEMM and `moe_balancing: bias_update`, and the Qwen3-8B and gpt-oss rows run packed `HuggingFaceH4/ultrachat_200k`.
 
-**A PP rate counts attended tokens.** A PP batch is padded to `max_length`, and the count reads its `attention_mask`, or the `row_lengths` of packed rows, so the rate `EfficiencyCallback` logs equals the one of any other layout on the same rows. Halo 1.2.0 counted every padded row and logged 17,709 for the 17,608 below, 15,820 for 15,715, and 2,556 for GLM-5.3-Flash's 2,423; the PP rates on this page divide the attended tokens of the matching non-PP arm, on the same rows, by PP's step time.
+A PP rate counts attended tokens. A PP batch is padded to `max_length`, and the count reads its `attention_mask`, or the `row_lengths` of packed rows, so the rate `EfficiencyCallback` logs equals the one of any other layout on the same rows. Halo 1.2.0, which ran these measurements, counted every padded row: it logged 17,709 for the 17,608 below, 15,820 for 15,715 and 2,556 for GLM-5.3-Flash's 2,423. The PP rates on this page divide the attended tokens of the matching non-PP arm, on the same rows, by PP's step time.
 
 ![Tokens/s/GPU on B300. Two 8-GPU machines on a fast link: Qwen3-8B pp2 × dp8 at 17,608 is 4.0% below dp16 and 1.63× dp8 × tp2; gpt-oss-20b pp2 × ep8 at 15,715 is 15.9% below ep8 with DP and 3.82× ep16. Forced onto plain TCP sockets, pp2 × dp8 holds 15,414 where dp16 falls to 1,117. One machine: pp2 × dp4 is 8.5% below dp8, and pp2 × ep4 is 9.2% above ep8. GLM-5.3-Flash full fine-tune: pp2 × ep8 at 2,423 is 1.61× ep16, and ep8 with DP runs out of memory](../assets/benchmarks/pp_throughput.png)
 
-**Two 8-GPU machines, fast link** (EFA, one stage per machine), `max_length` 4096 on Qwen3-8B and 8192 on gpt-oss-20b, m=8 (a 1/9 bubble), median of 10 steps:
+### Two machines on a fast link
+
+Two 8-GPU machines over EFA run one stage each, at `max_length` 4096 on Qwen3-8B and 8192 on gpt-oss-20b and m=8 (a 1/9 bubble). Each rate is the median of 10 steps.
 
 | Model | Layout | GC off | Peak | GC on | Peak |
 |---|---|---:|---:|---:|---:|
@@ -365,15 +371,27 @@ Halo 1.2.0, B300, tokens per second per GPU over the steady steps, one run per a
 - PP's memory saving falls on its last stage: 0.68× the DP row's peak on Qwen3-8B and 0.45× on gpt-oss-20b, GC off. The first stage holds 0.98× and 0.84×.
 - GC off raises PP's own rate 18.9% on Qwen3-8B and 22.8% on gpt-oss-20b, for 1.9× and 2.1× the allocated peak. The whole-device peaks are 49.2 GiB on stage 0 and 35.7 GiB on stage 1 for Qwen3-8B, 70.4 and 40.8 GiB for gpt-oss-20b.
 
-**A slow link.** The same two machines forced onto plain TCP sockets, Qwen3-8B, GC off: `pp2 × dp8` holds 15,414, 0.875× its fast-link rate, while `dp16` falls to 1,117, 0.061× of its own. PP leads by 13.8×.
+### A slow link
 
-**A model that does not fit on one machine's expert group.** GLM-5.3-Flash full fine-tune, two 8-GPU machines, GC on, m=8, one padded row of about 7,750 tokens per microbatch, stages of 24 and 21 layers: `pp2 × ep8` runs 2,423 at 12.82 s a step, 1.61× the 1,504 at 20.63 s of `ep16` global, at 218.7 / 197.9 GiB against 214.1. On torch's general attention kernel and upstream's hyper-connections the same arms read about 1,060 and 913, a 1.16× lead ([GLM-5 Next → Throughput](../models/glm5-next.md#throughput)). `ep8` with DP runs out of memory in the first optimizer step: at 40.2B trainable per rank, AdamWBF16's state takes the allocation to 243–250 GiB of 267.7.
+The same two machines forced onto plain TCP sockets, Qwen3-8B, GC off: `pp2 × dp8` holds 15,414, 0.875× its fast-link rate, while `dp16` falls to 1,117, 0.061× of its own. PP leads by 13.8×.
 
-**Qwen3.5 and 3.6, which fit either way.** The text tower through its class, two 8-GPU machines, `max_length` 8192, packed, m=8, `moe_balancing: none`, median of steps 4–13 on the same rows. Qwen3.5-35B-A3B with GC off: `pp2 × ep8` attends 15,306 tok/s/GPU against 15,758 for `ep8` + DP (0.97×), at 126.7 / 62.7 GiB against 148.7. With GC on: 12,202 against 12,994 (0.94×), at 59.5 / 39.1 GiB against 91.0. Qwen3.6-35B-A3B with GC off: 15,202 against 15,698 (0.97×), at 126.5 / 63.0 GiB against 149.0. PP costs 3 to 6% here and pays in memory, the far stage most. A one-step save merged with `merge_pp_stages.py`, took its tower back with `reattach_vision_tower.py` and loaded as the composite with no key missing or unexpected.
+### A model too large for one machine's expert group
 
-**Two more text towers, on GC.** `pp2 × ep8` at m=8 on Qwen3.8-Flash-Next and Nemotron 3.5 Super VL runs out of memory in the first step with GC off, at about 260 of 267.7 GiB. With GC on, 13 steps ran at 16.89 and 13.69 s a step, 1,940 and 2,394 tok/s/GPU as logged by 1.2.0, which counted padding, at 115.7 / 78.2 and 100.9 / 96.8 GiB.
+GLM-5.3-Flash full fine-tune, two 8-GPU machines, GC on, m=8, one padded row of about 7,750 tokens per microbatch, stages of 24 and 21 layers: `pp2 × ep8` runs 2,423 at 12.82 s a step, 1.61× the 1,504 at 20.63 s of `ep16` global, at 218.7 / 197.9 GiB against 214.1. On torch's general attention kernel and upstream's hyper-connections the same arms read about 1,060 and 913, a 1.16× lead ([GLM-5 Next → Throughput](../models/glm5-next.md#throughput)). `ep8` with DP runs out of memory in the first optimizer step: at 40.2B trainable per rank, AdamWBF16's state takes the allocation to 243–250 GiB of 267.7.
 
-**One 8-GPU machine**, GC off, `max_length` 8192, 524k tokens (64 rows) per step, m=16 (a 1/17 bubble), median of steps 6–15. A single `torchrun` refuses an NVLink domain smaller than its node (`nvlink_domain_size` must be a multiple of `gpus_per_node`), so the `pp2` rows run two `torchrun` agents in one container, `--nnodes=2 --nproc_per_node=4` with `--node_rank=0` on `CUDA_VISIBLE_DEVICES=0,1,2,3` and `--node_rank=1` on `4,5,6,7`: each agent is a 4-GPU node to the toolkit, and each half is one stage. The traffic between the halves stays inside the host, over NCCL shared memory, so these rows price the schedule and the narrower groups, not an inter-node link. The `dp8` and `ep8` rows run one agent on the host's 8-GPU domain.
+### Qwen3.5 and 3.6 text towers
+
+These fit in `ep8` with DP as well. Each runs its text tower through its class on two 8-GPU machines, at `max_length` 8192 on packed rows, m=8 and `moe_balancing: none`, and each rate is the median of steps 4–13 on the same rows. Qwen3.5-35B-A3B with GC off: `pp2 × ep8` attends 15,306 tok/s/GPU against 15,758 for `ep8` + DP (0.97×), at 126.7 / 62.7 GiB against 148.7. With GC on: 12,202 against 12,994 (0.94×), at 59.5 / 39.1 GiB against 91.0. Qwen3.6-35B-A3B with GC off: 15,202 against 15,698 (0.97×), at 126.5 / 63.0 GiB against 149.0. PP runs 3 to 6% slower here and saves memory, the far stage most.
+
+A one-step save merged with `merge_pp_stages.py`, took its tower back with `reattach_vision_tower.py` and loaded as the composite with no key missing or unexpected.
+
+### Qwen3.8-Flash-Next and Nemotron 3.5 Super VL
+
+`pp2 × ep8` at m=8 on Qwen3.8-Flash-Next and Nemotron 3.5 Super VL runs out of memory in the first step with GC off, at about 260 of 267.7 GiB. With GC on, 13 steps ran at 16.89 and 13.69 s a step, 1,940 and 2,394 tok/s/GPU as logged by 1.2.0, which counted padding, at 115.7 / 78.2 and 100.9 / 96.8 GiB.
+
+### One 8-GPU machine
+
+These rows run with GC off at `max_length` 8192, 524k tokens (64 rows) per step and m=16 (a 1/17 bubble), and each rate is the median of steps 6–15. A single `torchrun` refuses an NVLink domain smaller than its node (`nvlink_domain_size` must be a multiple of `gpus_per_node`), so the `pp2` rows run two `torchrun` agents in one container, `--nnodes=2 --nproc_per_node=4` with `--node_rank=0` on `CUDA_VISIBLE_DEVICES=0,1,2,3` and `--node_rank=1` on `4,5,6,7`: each agent is a 4-GPU node to the toolkit, and each half is one stage. The traffic between the halves stays inside the host, over NCCL shared memory, so these rows measure the schedule and the narrower groups, not an inter-node link. The `dp8` and `ep8` rows run one agent on the host's 8-GPU domain.
 
 | Model | Layout | tok/s/GPU | Peak |
 |---|---|---:|---:|
@@ -390,9 +408,11 @@ Halo 1.2.0, B300, tokens per second per GPU over the steady steps, one run per a
 `packing: true` composes with PP and is the way to avoid full-window compute on short rows: PP pads
 every batch to `max_length`. Each stage rebuilds the segment markers a model's conv / linear-attention layers
 read (`segment_markers_for`: `seq_idx` for GatedDeltaNet, LFM-2 ShortConv and Nemotron-H's Mamba, `cu_seq_lens` for
-the delta rule) from its microbatch's `position_ids`, as the packing collator builds them for a flattened row, so
-Qwen3.5 / 3.6, Qwen3.8-Flash-Next and Nemotron-H keep each document of a packed row apart; GatedDeltaNet needs its segment-aware kernels for it,
-as off PP. Packing is refused, whatever `allow_cross_document_linear_attention` says, where the layers read no
+the delta rule) from its microbatch's `position_ids`, as the packing collator builds them for a flattened row.
+Qwen3.5 / 3.6, Qwen3.8-Flash-Next and Nemotron-H thus keep each document of a packed row apart, and GatedDeltaNet
+needs its segment-aware kernels for it, as off PP.
+
+Packing is refused, whatever `allow_cross_document_linear_attention` says, where the layers read no
 boundary at all (`find_unmarked_sequence_mixer`: KDA, Lightning Attention-2, Inkling's short convolutions), whose
 state would carry from each document into the next. In the roster that is GLM-5 Next and Inkling, whose padded
 rows hold one document each and still run; DeepSeek-V4 refuses multi-document rows on every path
@@ -401,8 +421,8 @@ rows hold one document each and still run; DeepSeek-V4 refuses multi-document ro
 applies it when PP keeps the packed rows, and `reject_pp_collator` again to the trainer's final collator,
 whatever built it.
 
-Under PP the packing collator keeps its `[B, L]` rows instead of flattening to `[1, B*L]`: the
-schedule splits dim 0 into microbatches, so **the microbatch split is the flattening**, and each
+Under PP the packing collator keeps its `[B, L]` rows instead of flattening to `[1, B*L]`. The
+schedule splits dim 0 into microbatches, so the microbatch split is the flattening, and each
 microbatch reaches the stage as `[1, max_length]`. One requirement, enforced at setup:
 
 ```yaml
@@ -412,7 +432,7 @@ pipeline_microbatches: 4
 ```
 
 A microbatch carrying more than one packed row leaks attention across documents under FlashAttention,
-which derives `cu_seqlens` from `position_ids` only at batch size 1 (~1.9 nats of logprob error); the
+which derives `cu_seqlens` from `position_ids` only at batch size 1 (about 1.9 nats of log-prob error). The
 gate does not vary by backend ([Document isolation](../data/collators.md#document-isolation-under-packing)).
 The trailing pad region is inert: its positions restart at 0 every `PAD_TAIL_SEGMENT_CHUNK` (256) tokens,
 so it forms a few segments of its own with ignored labels.
@@ -420,16 +440,16 @@ so it forms a few segments of its own with ignored labels.
 Each stage builds those markers once per microbatch from one host read of the row
 (`PipelineStageModule._segment_kwargs` in `halo/distributed/pipeline_parallel/stage.py`), and on a flash backend
 the varlen set with them: `cu_seq_lens_q/k` and the longest segment as a host-int `max_length_q/k`. The schedule
-splits only batch-dim tensors, so the markers the packing collator builds for a flattened row cannot ride in with
+splits only batch-dim tensors, so the markers the packing collator builds for a flattened row cannot be passed in with
 the batch; without the varlen set every attention layer derives it from `position_ids` again, three host syncs
 per layer and again in the recompute. A masked or one-document microbatch gets none, nor does a non-flash
 backend on a family without markers.
 
 ## Per-step metrics
 
-Only the last stage computes the loss, while HF logs from global rank 0 on the first stage, so the
-trainer broadcasts the last stage's per-step scalars down the chain (one fp32 vector per step,
-`PipelineLossAdapter.metrics_fn`); every chain rank logs the same values.
+Only the last stage computes the loss, while HF logs from global rank 0 on the first stage. The
+trainer therefore broadcasts the last stage's per-step scalars down the chain (one fp32 vector per step,
+`PipelineLossAdapter.metrics_fn`), and every chain rank logs the same values.
 
 ## Evaluation
 
@@ -463,12 +483,11 @@ reduction, so evaluation does not reshard the stage per batch.
 
 ## Loading
 
-Loading is **stage-aware**: each rank builds the whole model shell on the meta device, plans the
-checkpoint against that key space, keeps only the plans for its stage's decoder layers — re-basing
-`layers.5` on disk to `layers.1` on a stage starting at layer 4 — and streams exactly those tensors
+Loading is **stage-aware**. Each rank builds the whole model shell on the meta device and plans the
+checkpoint against that key space. It keeps only the plans for its stage's decoder layers, re-basing
+`layers.5` on disk to `layers.1` on a stage starting at layer 4, and streams exactly those tensors
 from safetensors (`load_pp_stage_model`, `halo/model_loading/parallel/pp.py`, narrowing the
-whole-model plan through `StageKeyFilter`). Peak
-per-rank load memory is
+whole-model plan through `StageKeyFilter`). Peak per-rank load memory is
 
 ```text
 P_ne_layers / pp_size + embeddings + final norm + head        (+ the EP expert slice / ep_size)
@@ -481,9 +500,9 @@ planner's output.
 The structure gate runs on the meta shell before any weight is read and before the loader's first
 cross-rank verdict, so an unregistered family, a refused one or a tied checkpoint fails every rank
 alike. The coverage gate raises if any parameter or persistent buffer is left on the meta device, or
-a re-based key names nothing on the sliced stage; both verdicts are stage-local, so they are joined
-and raised on every rank. State the checkpoint does not carry (a `score` head on a base LM) follows
-the EP lazy loader's random-init policy ([EP → Model loading](expert-parallelism.md#model-loading)).
+a re-based key names nothing on the sliced stage. Both verdicts are stage-local, so they are joined
+and raised on every rank. State the checkpoint does not carry (a `score` head on a base LM) is
+initialized as the EP lazy loader initializes it ([EP → Model loading](expert-parallelism.md#model-loading)).
 
 The stage loader reads configured FP32 masters (`fp32_non_ep_params`, `fp32_router`, `fp32_experts`)
 at FP32 ([Load precision](../models/README.md#load-precision)). PP **requires a safetensors
@@ -522,18 +541,18 @@ resume through the training scripts, which repoint the load at the checkpoint
 Every PP trainer's save, resume and export runs on GPU through the real trainer, on one host. SFT
 resumes in `tests/gpu/parallelism/pp/test_pp_resume.py` (dense `pp2`), exports in
 `test_pp_sft_trainer_e2e.py`, and does both with experts in `test_pp_ep_resume.py` (gpt-oss `pp2 × ep2`
-and `pp2 × etp2`); on per-node storage its checkpoint is also merged with `merge_pp_stages.py` and resumed
+and `pp2 × etp2`). On per-node storage its checkpoint is also merged with `merge_pp_stages.py` and resumed
 from the merge, and the Qwen3-8B recipe saved, resumed, merged and loaded with `from_pretrained` on two
 nodes ([Verified topologies](multi-node.md#verified-topologies)). The other trainers run in
 `test_pp_trainer_checkpoints.py`, one row per trainer and two for offline GRPO (with and without the KL
-reference that rides each checkpoint as `reference_logps.pt`); each resume there restores the optimizer
+reference that each checkpoint saves as `reference_logps.pt`). Each resume there restores the optimizer
 bit for bit and replays the unbroken run.
 
 ### Per-node export
 
 On per-node output storage each node's directory holds the full index but only the parts of the
 stages it ran, plus the wrapper parts, and only its own ranks' optimizer shards and RNG states. It
-resumes only the topology and rank placement that wrote it; a node asked for another stage's layers
+resumes only the topology and rank placement that wrote it. A node asked for another stage's layers
 fails on every rank, naming the placement, and every after-training tool refuses the directory, naming
 its absent parts. To export, or to resume from one directory, copy each node's directory onto one host
 and merge:
@@ -547,14 +566,13 @@ python scripts/after_training/merge_pp_stages.py \
 The inputs must carry identical indexes that name stage parts, so an ordinary checkpoint is refused, and
 one `global_step`, since two steps of a run share an index and an optimizer meta and only
 `trainer_state.json` tells them apart. Each part, a stage's table files included, comes from the first input
-holding it; every
-input's optimizer shards, RNG and prefetch states come along with one `optimizer_meta.pt`, hard-linked
-when the output is on their filesystem (so the optimizer state is not stored twice) and copied with
-their mode otherwise, and the config, tokenizer, trainer state and scheduler come from the first input.
-A part no input holds, metas or steps that differ, a node with no trainer state beside one that has it, a
-per-rank file held at two sizes or a rank whose shard no input holds is refused before the first write; the
-index lands last. The merged directory loads with
-`from_pretrained`, uploads like a shared-filesystem save, and resumes exactly on the save's topology.
+holding it. Every input's optimizer shards, RNG and prefetch states come along with one `optimizer_meta.pt`,
+hard-linked when the output is on their filesystem (so the optimizer state is not stored twice) and copied
+with their mode otherwise. The config, tokenizer, trainer state and scheduler come from the first input.
+
+The merge refuses, before its first write, a part no input holds, metas or steps that differ, a node with no
+trainer state beside one that has it, a per-rank file held at two sizes and a rank whose shard no input holds.
+The index is written last. The merged directory loads with `from_pretrained`, uploads like a shared-filesystem save, and resumes exactly on the save's topology.
 A linked file outlives its input's deletion, and a later training save into either directory replaces it
 rather than writing through the link
 ([Checkpoints & Resume](../reference/checkpoints.md#expert-parallelism-ep-eptp-epcp)).
@@ -564,7 +582,7 @@ rather than writing through the link
 - **Fixed shapes.** Input shapes freeze on the first step; a later shape raises
   `PipeliningShapeError`. The trainer pads every batch to `max_length`.
 - **Bare tensors only.** Every stage returns a tensor. Per-example side tensors (advantages,
-  reference log-probs, pool positions) ride the runner's dict-target side channel, split in lockstep
+  reference log-probs, pool positions) go through the runner's dict-target side channel, split in lockstep
   with the rows.
 - **Microbatch invariance.** Per-microbatch losses must **sum** to the full-batch loss, so a
   whole-batch denominator is passed as a step-level normalizer.
@@ -584,7 +602,7 @@ per-step state its loss closes over.
 The refusals are pure functions in `halo/trainers/parallelism/pipeline_rules.py`. The training-argument,
 PEFT and multimodal gates run before the stage split, with each trainer's own
 `_reject_unsupported_pp_options` (DPO and KTO: keyword `model`/`args`, no live `ref_model`, the
-precompute-only reference, `compute_metrics`); the collator, pad-token and EP-coverage gates run after
+precompute-only reference, `compute_metrics`). The collator, pad-token and EP-coverage gates run after
 `super().__init__`. The rank-local verdicts (image evidence, a stage with no EP layer) are joined
 across ranks.
 
@@ -610,7 +628,7 @@ distillation (a second forward per microbatch through a distinct frozen teacher)
 
 `halo/distributed/pipeline_parallel/`: `families.py` (the family specs and the hyper-connection
 stream forwards), `model_rules.py` (the structure and run-settings gates), `partition.py` (the split
-and `validate_partition`), `stage.py` (`build_pipeline_stage` and the stage↔global naming),
+and `validate_partition`), `stage.py` (`build_pipeline_stage` and the stage-to-global naming),
 `stage_losses.py`, `groups.py` (chain and stage groups) and `runner.py` (`PipelineRunner` over torch's
 `Schedule1F1B` / `ScheduleGPipe`). The stage-aware loader is `halo/model_loading/parallel/pp.py`; the
 trainer side is `PipelineTrainerMixin` (`halo/trainers/parallelism/pipeline_trainer.py`, inert at

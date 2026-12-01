@@ -12,12 +12,11 @@ Nebius: install the CLI (`curl -sSL https://storage.ai.nebius.cloud/nebius/insta
 
 ## Launch
 
-Every task needs two edits first, or the launch burns a provisioning cycle before failing:
-set `resources.image_id` (uncomment it, or pass `--image-id`; [Docker image](#docker-image) — the `setup:`
-block exits non-zero when `flash_attn` / `deep_ep` are missing) and set the S3 mount bucket
-(`--env HALO_BUCKET=<your-bucket>`) to your bucket ([Storage](#storage)). Each task also pins its
-provider's region (`us-east-1` on AWS, `eu-north1` on Nebius) — change it, or delete the key for
-cross-region failover, to match your quota.
+Every task needs two settings before it can run, and a launch without them provisions the nodes and only
+then fails. Set `resources.image_id` by uncommenting it or passing `--image-id` ([Docker image](#docker-image)),
+and point the S3 mount at your bucket with `--env HALO_BUCKET=<your-bucket>` ([Storage](#storage)). Each task
+also pins its provider's region, `us-east-1` on AWS and `eu-north1` on Nebius. Change it to match your quota,
+or delete the key for cross-region failover.
 
 ```bash
 sky launch -c oss-120b launcher-configs/skypilot/nebius/crossnode-ep.yaml \
@@ -26,7 +25,7 @@ sky launch -c oss-120b launcher-configs/skypilot/nebius/crossnode-ep.yaml \
 
 As shipped, `nodelocal-ep` runs EP=8 at node scope on one B200:8 node (`halo:blackwell`) and `crossnode-ep` runs EP=16 at global scope on two H200:8 nodes (`halo:hopper`). Each task drives its run from `envs`: `CONFIG_PATH` (the training config) plus `MODEL`, `EXPERT_PARALLEL_SIZE`, `EXPERT_PARALLEL_SCOPE`, `OUTPUT_DIR` and `WANDB_PROJECT`, forwarded as `--model_name_or_path` / `--expert_parallel_size` / `--ep_scope` / `--output_dir` / `--project_name`. Every `envs:` key takes a launch-time `--env KEY=VALUE` and every `resources` field its `sky launch` flag (`--gpus`, `--num-nodes`, `--memory`, `--disk-size`, `--network-tier`, `--image-id`), so no retarget edits the YAML. Point `MODEL` at a stage-1 `output_dir` to chain stages, and retarget `OUTPUT_DIR` and `WANDB_PROJECT` alongside `MODEL`, or the run writes into the shipped checkpoint directory and project.
 
-The two `crossnode-ep` files are **not** interchangeable: beyond `cloud`/`region` they differ in the RDMA fabric setup below (fabric env, the `/dev/gdrdrv` device, the `setup:` probe), and no launch flag supplies the device or the probe. The two `nodelocal-ep` files differ only in the EFA env the AWS `run:` block exports on more than one node.
+The two `crossnode-ep` files are not interchangeable: beyond `cloud`/`region` they differ in the RDMA fabric setup below (fabric env, the `/dev/gdrdrv` device, the `setup:` probe), and no launch flag supplies the device or the probe. The two `nodelocal-ep` files differ only in the EFA env the AWS `run:` block exports on more than one node.
 
 ## Presets
 
@@ -36,13 +35,13 @@ The two `crossnode-ep` files are **not** interchangeable: beyond `cloud`/`region
 | Qwen3.5-122B-A10B | both | `CONFIG_PATH=examples/sft/qwen3_5/qwen3.5-122b-a10b-ep.yaml`, `MODEL=Qwen/Qwen3.5-122B-A10B`, `OUTPUT_DIR=/data/checkpoints/qwen35-122b`, `WANDB_PROJECT=halo-qwen35-122b` | as shipped |
 | GPT-OSS 20B | `nodelocal-ep` | `CONFIG_PATH=examples/sft/gptoss/gptoss-20b-multinode-ep.yaml`, `MODEL=openai/gpt-oss-20b`, `OUTPUT_DIR=/data/checkpoints/oss-20b`, `WANDB_PROJECT=halo-20b-nodelocal` | `--num-nodes 2 --network-tier best`, `--gpus H100:8` (AWS) or `H200:8` (Nebius), `--image-id docker:public.ecr.aws/whitecircle/halo:hopper`; `--memory 256+ --disk-size 1500` suffice |
 
-The 120B and 122B models run `nodelocal-ep` on Blackwell only (B200's 180 GB/GPU is the minimum, B300 has headroom; lower `max_length` on OOM) and need the shipped `memory: 512+` and `disk_size: 3000`. Both gpt-oss presets load the release as OpenAI ships it, `openai/gpt-oss-120b` by default and `openai/gpt-oss-20b` for the 20B row, its experts decoded at load ([GPT-OSS → Configs](../models/gpt-oss.md#configs)). The 20B preset keeps EP inside each node and adds cross-node data parallelism over the fabric, hence `--network-tier best` ([RDMA fabric](#rdma-fabric-aws-efa-vs-nebius-infiniband)).
+The 120B and 122B models run `nodelocal-ep` on Blackwell only (B200's 180 GB/GPU is the minimum, B300 has headroom; lower `max_length` on OOM) and need the shipped `memory: 512+` and `disk_size: 3000`. Both gpt-oss presets load the release as OpenAI ships it, `openai/gpt-oss-120b` by default and `openai/gpt-oss-20b` for the 20B row, its experts decoded at load ([GPT-OSS → Configs](../models/gpt-oss.md#configs)). The 20B preset keeps EP inside each node and adds cross-node data parallelism over the fabric, hence `--network-tier best` ([AWS EFA and Nebius InfiniBand](#aws-efa-and-nebius-infiniband)).
 
 ## Cross-node expert parallelism
 
-Cross-node EP distributes MoE experts across nodes — at EP=16 each rank owns `num_experts / 16` experts
-(GPT-OSS-120B's 128 experts → 8 per rank, node 0 holding 0–63 and node 1 holding 64–127) — reached via
-NVLink within a node and InfiniBand/EFA RDMA between them, fitting models larger than one node.
+Cross-node EP distributes MoE experts across nodes, so a model larger than one node fits. At EP=16 each rank
+owns `num_experts / 16` experts: GPT-OSS-120B's 128 experts give 8 per rank, with node 0 holding experts 0–63
+and node 1 holding 64–127. The dispatch runs over NVLink within a node and InfiniBand or EFA RDMA between nodes.
 
 Set in the SkyPilot YAML `envs`:
 
@@ -55,12 +54,12 @@ envs:
 ```
 
 Both `run:` blocks are a plain `torchrun --nnodes=$SKYPILOT_NUM_NODES ... scripts/training/sft.py $CONFIG_PATH`
-that forwards `--expert_parallel_size` / `--ep_scope` (and, in `crossnode-ep`, `--max_length`) from these envs — it does not use the
-`halo` CLI. `MAX_LENGTH` is a `crossnode-ep` knob: the training configs are tuned for a single NVLink
+that forwards `--expert_parallel_size` / `--ep_scope` (and, in `crossnode-ep`, `--max_length`) from these envs,
+without the `halo` CLI. `MAX_LENGTH` is a `crossnode-ep` knob: the training configs are tuned for a single NVLink
 domain, while cross-node dispatch is capped at 8192 tokens/rank
 ([DeepEP → AWS EFA](deepep.md#expert-parallelism-over-aws-efa)) and is rejected above it.
 
-### RDMA fabric: AWS EFA vs Nebius InfiniBand
+### AWS EFA and Nebius InfiniBand
 
 The Nebius (IB) tasks keep the image's InfiniBand defaults. A multi-node AWS (EFA) run sets the EFA
 launch env: `crossnode-ep` in its `envs`, AWS `nodelocal-ep` in its `run:` block only when
@@ -75,19 +74,19 @@ envs:                       # AWS crossnode-ep; nodelocal-ep exports the first t
 
 Every task sets `config.docker.run_options: ["--ipc=host", "--ulimit", "memlock=-1", "--ulimit",
 "stack=67108864", "--shm-size=128g"]`; only AWS `crossnode-ep` prepends
-`"--device", "/dev/gdrdrv"` — node-local EP needs neither proxy GIN nor GDRCopy.
+`"--device", "/dev/gdrdrv"`, because node-local EP needs neither proxy GIN nor GDRCopy.
 
 `crossnode-ep` sets `resources.network_tier: best` so SkyPilot provisions the EFA/InfiniBand interfaces; `nodelocal-ep` omits it, so a multi-node `nodelocal-ep` launch passes `--network-tier best`.
 
 On AWS, SkyPilot attaches only one EFA interface unless `aws.use_internal_ips: true` is set in `~/.sky/config.yaml`, which needs a private subnet plus `aws.use_ssm` or `aws.ssh_proxy_command`; without it, all ranks share one NIC. A task file cannot set it.
 
-On Nebius that flag is the only fabric guard: its tasks name no `NCCL_NET`, so a multi-node `nodelocal-ep` launched without it runs the cross-node gradient sync over TCP sockets with no error (AWS's `NCCL_NET=Libfabric` fails the launch instead).
+On Nebius `--network-tier best` is the only fabric guard: its tasks name no `NCCL_NET`, so a multi-node `nodelocal-ep` launched without it runs the cross-node gradient sync over TCP sockets with no error (AWS's `NCCL_NET=Libfabric` fails the launch instead).
 
 GIN-plugin prerequisites and the measured B300 EFA numbers: [DeepEP → Expert parallelism over AWS EFA](../infrastructure/deepep.md#expert-parallelism-over-aws-efa). Per-fabric env and verification (`fi_info -p efa` vs `ibstat`): [Multi-Node → RDMA fabrics](../parallelism/multi-node.md#rdma-fabrics).
 
 ### NVL72 racks (GB200/GB300)
 
-On NVL72 the NVLink domain spans the rack (72 GPUs across 18 OS nodes), so node-local grouping should target the rack: set `NVLINK_DOMAIN_SIZE: "72"` and `EXPERT_PARALLEL_SCOPE: "node"` in `envs`. Standard 8-GPU hosts need no change — the default reads `gpus_per_node`. See [Multi-Node → NVL72](../parallelism/multi-node.md#gb200gb300-nvl72-multi-node-nvlink). The published images are x86_64-only, so the rack's Grace (aarch64) hosts need an arm64 build first ([Docker](docker.md)).
+On NVL72 the NVLink domain spans the rack (72 GPUs across 18 OS nodes), so node-local grouping should target the rack: set `NVLINK_DOMAIN_SIZE: "72"` and `EXPERT_PARALLEL_SCOPE: "node"` in `envs`. Standard 8-GPU hosts need no change, because the default reads `gpus_per_node`. See [Multi-Node → NVL72](../parallelism/multi-node.md#gb200gb300-nvl72-multi-node-nvlink). The published images are x86_64-only, so the rack's Grace (aarch64) hosts need an arm64 build first ([Docker](docker.md)).
 
 ### NCCL collective timeout
 
@@ -104,7 +103,7 @@ file_mounts:
 ```
 
 `HALO_BUCKET` is the placeholder you must set (`--env HALO_BUCKET=<your-bucket>`); `HF_HOME`,
-`HALO_DATA_ROOT` (the toolkit scratch root) and `OUTPUT_DIR` all resolve under `/data`.
+`HALO_DATA_ROOT` (Halo's scratch root) and `OUTPUT_DIR` all resolve under `/data`.
 
 | Mode | Use case | Write |
 |------|----------|-------|
@@ -130,9 +129,9 @@ reload after preemption. Pull results with `aws s3 sync`,
 
 ## Docker image
 
-`resources.image_id` is **not set in the shipped YAMLs — uncomment it or pass `--image-id`.** Each carries
-it as a commented line under `resources` naming the prebuilt image for its shipped GPUs, which pulls
-anonymously (no AWS account, no registry login).
+The shipped YAMLs leave `resources.image_id` unset: uncomment it or pass `--image-id`. Each carries it as a
+commented line under `resources` naming the prebuilt image for its shipped GPUs, which pulls anonymously with
+no AWS account and no registry login.
 
 Each task's `setup:` block fails fast when `flash_attn` / `deep_ep` are not importable, so a from-source
 build on a bare node is not a fallback; the prebuilt image is required. The `hopper` image serves
@@ -154,11 +153,11 @@ sky stop <cluster>           # stop, preserve state
 sky down <cluster>           # terminate
 ```
 
-Spot instances (AWS): spot with auto-recovery needs managed jobs — `sky jobs launch` with `use_spot: true` (`job_recovery: failover`); on a plain `sky launch` cluster spot preemption is not recovered. Auto-stop idle clusters with `sky launch --idle-minutes-to-autostop 30`. Check pricing with `sky show-gpus H200`.
+Spot instances with auto-recovery need managed jobs: `sky jobs launch` with `use_spot: true` and `job_recovery: failover`. A plain `sky launch` cluster does not recover from spot preemption. Auto-stop idle clusters with `sky launch --idle-minutes-to-autostop 30`. Check pricing with `sky show-gpus H200`.
 
 ## Troubleshooting
 
-- **Cross-node EP hangs**: verify RDMA — `ibstat` (Nebius) or `fi_info -p efa` (AWS); on AWS also confirm `/dev/gdrdrv` reached the container.
+- **Cross-node EP hangs**: verify RDMA with `ibstat` (Nebius) or `fi_info -p efa` (AWS); on AWS also confirm `/dev/gdrdrv` reached the container.
 - **NCCL errors**: check the NCCL env vars in the YAML and the launch's `--env`; inspect setup with `sky logs <cluster> --status`.
 
 OOM, NCCL timeouts and config rejections: [Troubleshooting](../reference/troubleshooting.md).

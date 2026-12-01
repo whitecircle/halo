@@ -14,13 +14,13 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
 - `random` draws one level per generation group, so a group shares its conditioning. An eval round draws it from the
   problem's text, so every checkpoint scores a problem at the same level.
 - A row's own level reaches its episode as a `reasoning_effort` column named in `context_fields` and takes
-  precedence over the environment's `reasoning_effort`; a null cell keeps the environment's. Under an environment
-  level of `random`, the trainer stamps the group's draw over every row's level, in training and in its eval rounds;
-  otherwise, and in the standalone eval, a row's cell is read, and one other than `low`, `medium`, `high` or null
-  raises (a row's own `random` would draw differently across its group). The training script refuses such a cell at
-  startup whatever the environment's level, over every rank's rows. The standalone eval draws from the problem's
-  text only for a missing or null cell. The
-  [reasoning length terms](#reasoning-length-reward) switch on from the levels the environment draws alone
+  precedence over the environment's `reasoning_effort`; a null cell keeps the environment's.
+- Under an environment level of `random`, the trainer stamps the group's draw over every row's level, in training
+  and in its eval rounds. Otherwise, and in the standalone eval, the row's cell is read. A cell other than `low`,
+  `medium`, `high` or null raises, since a row's own `random` would draw differently across its group, and the
+  training script refuses one at startup over every rank's rows, whatever the environment's level. The standalone
+  eval draws from the problem's text only for a missing or null cell.
+- The [reasoning length terms](#reasoning-length-reward) switch on from the levels the environment draws alone
   ([Construction checks](#construction-checks)), so a row's other level is priced only while one of those is.
 - A profile takes `reasoning_budget` (int ≥ 0) and `reasoning_price` (≥ 0), the
   [reasoning length terms](#reasoning-length-reward). Environment classes add keys, such as code contests' tool
@@ -30,9 +30,9 @@ per-turn reasoning cap is run-wide and the same at every level. No budget, price
 
 ## Effort templates
 
-A family's stock template mostly states no level, so its RL runs pin an effort template: its hub template cut to
-text-only tool use, plus one system line read off `reasoning_effort`, and `preserve_thinking` where the hub renders an
-empty reasoning block on a past turn. Pin it with `chat_template:` + `force_chat_template: true` and serve the same
+A family's stock template mostly states no level, so its RL runs pin an effort template. The file is the hub template
+cut to text-only tool use, plus one system line read off `reasoning_effort`, and `preserve_thinking` where the hub
+renders an empty reasoning block on a past turn. Pin it with `chat_template:` + `force_chat_template: true` and serve the same
 file (`VLLM_CHAT_TEMPLATE` / `SGLANG_CHAT_TEMPLATE` in the compose files; [Chat template](episodes.md#chat-template)).
 Each family's page says where its file renders otherwise than its hub template.
 
@@ -54,9 +54,11 @@ Each family's page says where its file renders otherwise than its hub template.
 
 A run that carries no reasoning sets `rollout_chat_template_kwargs: {preserve_thinking: false}` on the files that
 otherwise render an empty block on a past turn (Qwen3.5, Qwen3.6, Qwen3.8, GLM-5.3, Laguna, Step-3.7): with reasoning
-on and none carried, a history of empty blocks leads a model to end its turn inside its reasoning. A family that never reasons still needs the line, which alone tells the policy which level's contract
-(code contests' tool budgets) it runs under; such a run keeps `rollout_thinking: true`, serves no reasoning parser and
-sets no reasoning length term, which would read every episode as reasoning nothing.
+on and none carried, a history of empty blocks leads a model to end its turn inside its reasoning.
+
+A family that never reasons still needs the line, which alone tells the policy which level's contract (code contests'
+tool budgets) it runs under. Such a run keeps `rollout_thinking: true`, serves no reasoning parser and sets no
+reasoning length term, which would read every episode as reasoning nothing.
 
 | Level | Line |
 |---|---|
@@ -70,12 +72,13 @@ Any other level renders `Reasoning effort: <level>.` alone, and a render with no
 trainer's own renders carry it too, and `rollout_chat_template_kwargs` refuses it.
 
 A stock template stays usable, effort templates being opt-in: before any server check the training script refuses
-each setting the run's template cannot render.
+each setting the run's template cannot render (`verify_rollout_template`).
 
 - **Levels** (`verify_template_states_effort`): a template raising at a level an episode can run at, the
   environment's (a fixed one included) or one the dataset's rows set, and one rendering the same generation prompt at
   two of those levels (under `reasoning_effort: random`, or where the rows set a level other than the environment's).
-- **`rollout_thinking: false`**: a template rendering one generation prompt either way (below).
+- **`rollout_thinking: false`**: a template rendering one generation prompt either way
+  (`verify_template_closes_thinking`, [below](#thinking-off)).
 - **`carry_reasoning: true`**: a template dropping a tool-calling turn's reasoning, as the harmony file does
   (`verify_template_carries_reasoning`).
 - **`preserve_thinking`**: a template rendering alike with and without it a tool loop that holds turns with and
@@ -86,7 +89,7 @@ each setting the run's template cannot render.
 
 `rollout_thinking: false` samples the policy with no reasoning block, so its visible messages and tool calls are all
 it writes; under the code-contests [notes harness](environments/tasks/code-contests/tools.md#notes) it works in its
-notes and its message is a status line; thinking is the default ([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)).
+notes and its message is a status line ([AsyncRolloutConfig](../../reference/configuration-reference.md#asyncrolloutconfig)).
 Effort levels still apply: the template states the level, and a profile's non-reasoning keys (code contests' tool
 budgets) still bind.
 
@@ -119,8 +122,7 @@ constructor, and when an eval loads the training config:
 
 ## Reasoning cap
 
-The engine's reasoning cap is per turn and run-wide: every level runs under the same one. `rollout_max_tokens` bounds
-the whole turn, reasoning and answer together.
+`rollout_max_tokens` bounds the whole turn, reasoning and answer together.
 
 `rollout_max_thinking_tokens` is the run-wide per-turn reasoning cap (vLLM `thinking_token_budget`), and
 `rollout_max_answer_tokens` the most a turn may generate past it ([Answer room](#answer-room)); types and defaults are

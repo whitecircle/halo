@@ -56,13 +56,13 @@ python scripts/environments/preparation/prepare_code_dataset.py \
 | `--include_examples_only` | Keeps the [examples-only problems](#examples-only-problems), dropped and counted per split by default; an adapter marking none refuses it |
 
 A bulky test corpus goes through `scripts/environments/preparation/compact_code_tests.py` first. It reduces
-open-r1's generated tests or HardTests' encoded suites to one row per problem: at most 40 tests of up to 256 KB
-each, two of which may reach 4 MB so a maximum-size input survives.
+open-r1's generated tests or HardTests' encoded suites to one row per problem. A row keeps at most 40 tests of up to
+256 KB each, and two of them may reach 4 MB so a maximum-size input survives.
 
 ### Examples-only problems
 
 An examples-only problem is graded only on its statement's example inputs, which the prompt shows with their
 answers, so a program printing those answers passes. The `codeforces` adapter marks a row whose official tests are
-the statement's samples and that no joined suite covers: in `open-r1/codeforces` `verifiable`, 219 of the 422 `test`
-problems and 1,303 of the 8,299 gradable `train` ones. The preparation script drops them and the
+the statement's samples and that no joined suite covers. In `open-r1/codeforces` `verifiable` these are 219 of the 422
+`test` problems and 1,303 of the 8,299 gradable `train` ones. The preparation script drops them and the
 [evaluation](evaluation.md#scoring) leaves them out, each unless `--include_examples_only`.

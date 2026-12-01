@@ -26,8 +26,8 @@ mechanism.
 
 ## Train
 
-- [Training methods](training-methods/README.md): the index, with what each
-  method costs to run.
+- [Training methods](training-methods/README.md): every method, the data it
+  trains on and its `halo launch` name.
 - [SFT](training-methods/sft.md): supervised fine-tuning, including VLMs and
   continued pretraining.
 - [Preference](training-methods/preference.md): DPO, SMPO and KTO.

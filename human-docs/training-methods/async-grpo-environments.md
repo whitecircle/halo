@@ -7,7 +7,7 @@ GRPO trains on the group of episodes that shared a prompt.
 Pick it when the reward comes from what the model *did*. Single-turn verifiable rewards are cheaper on
 [Online GRPO (RLVR)](online-grpo.md), and pre-scored data belongs on [Offline GRPO](offline-grpo.md).
 
-Rollouts run on a **separate vLLM or SGLang container**, driven by **Ray actors** that hold the
+Rollouts run on a separate vLLM or SGLang container, driven by Ray actors that hold the
 environments and their tools. Ray configures itself on one node, so the server is the only thing you start
 by hand ([Rollout Servers](../rollout-servers.md)).
 
@@ -50,7 +50,7 @@ either with `prompt_field` / `answer_field`, and pass extra columns through `con
 {"prompt": "Solve: ...", "answer": "42"}
 ```
 
-A `prompt` given as a message list is reduced to its **last user turn**. The environment owns the system
+A `prompt` given as a message list is reduced to its last user turn. The environment owns the system
 prompt and the tool schema, so this method has no `system_prompt` field.
 
 For code contests, `halo run prepare-code-dataset` builds the pool
@@ -58,7 +58,7 @@ For code contests, `halo run prepare-code-dataset` builds the pool
 
 ## Rewards
 
-The episode reward is the environment's grade priced by an `environment` term, plus the environment's own
+The episode reward is the environment's grade weighted by an `environment` term, plus the environment's own
 shaping, plus any external term you add:
 
 ```yaml
@@ -124,11 +124,13 @@ Three decisions matter more than the rest:
   `max_turns`; if it sits far below, lower it
   ([Trajectory length](../../agent-docs/training-methods/async-grpo/episodes.md#trajectory-length) ↗).
 - **Reasoning effort.** `environment_kwargs.reasoning_effort` (`low` / `medium` / `high` / `random`) sets
-  how much the model should think. The model sees the level only through a chat template that renders it:
-  pin one with `chat_template:` plus `force_chat_template: true`, and serve the same file
-  ([Reasoning Budgets](../../agent-docs/training-methods/async-grpo/reasoning.md) ↗).
-- **Tool rewards.** `tool_success_reward`, `tool_error_penalty` and `tool_reward_cap` price tool calls. Keep
-  them small beside the objective, or calling tools pays better than finishing the task.
+  how much the model should think. The model sees the level only through a chat template that renders it,
+  so pin one, such as your family's effort template, with `chat_template:` plus `force_chat_template: true`,
+  and serve the same file. The training script refuses at startup a level your template cannot render
+  ([Effort templates](../../agent-docs/training-methods/async-grpo/reasoning.md#effort-templates) ↗).
+- **Tool rewards.** `tool_success_reward`, `tool_error_penalty` and `tool_reward_cap` set the reward for tool
+  calls. Keep them small beside the objective, or the model earns more by calling tools than by finishing
+  the task.
 
 A turn the engine cut at its cap, an empty turn, or one whose every tool call was invalid earns no reward.
 It trains only as a penalty, when its episode scored below the group's mean
@@ -147,8 +149,10 @@ failed episode that reasons under its budget. Neither is charged in a group wher
 unless `reasoning_terms_in_failed_groups: true`
 ([Reasoning length reward](../../agent-docs/training-methods/async-grpo/reasoning.md#reasoning-length-reward) ↗).
 
-`rollout_thinking: false` trains with no reasoning step and refuses these caps and budgets. The code-contests notes
-curriculum runs this way, starting from a [notes SFT checkpoint](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md#notes-sft-checkpoint) ↗
+`rollout_thinking: false` trains with no reasoning step and refuses these caps and budgets. The no-thinking
+code-contests curriculum runs this way with the
+[notes harness](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md#notes) ↗,
+starting from a [notes SFT checkpoint](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md#notes-sft-checkpoint) ↗
 ([Thinking off](../../agent-docs/training-methods/async-grpo/reasoning.md#thinking-off) ↗).
 
 ### One server or several

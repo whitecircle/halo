@@ -1,8 +1,8 @@
 # Pre-training (from scratch & continued)
 
-Three pieces differ from [SFT](sft.md): random-init model construction, raw-text data (prepared by Halo, or tokenized by datatrove), and step-based training. Everything else — trainer, launcher, checkpoints — is the SFT path, and `scripts/training/sft.py` is the entry script.
+Three pieces differ from [SFT](sft.md): random-init model construction, raw-text data (prepared by Halo, or tokenized by datatrove), and step-based training. The trainer, launcher and checkpoints are the SFT path's, and `scripts/training/sft.py` is the entry script.
 
-`init_from_scratch` is accepted only by that script; every other script raises rather than silently fine-tuning pretrained weights. Continued pre-training — load a checkpoint, train on raw text — works in every parallelism mode; CP additionally refuses packed data.
+`init_from_scratch` is accepted only by that script; every other script raises rather than silently fine-tuning pretrained weights. Continued pre-training, which loads a checkpoint and trains on raw text, works in every parallelism mode; CP refuses packed data.
 
 ## Random initialization
 
@@ -15,7 +15,9 @@ init_from_scratch: true             # random weights — no checkpoint read
 torchrun --nproc_per_node=8 scripts/training/sft.py my-pretrain.yaml --init_from_scratch=true
 ```
 
-The model is built from the config on the meta device and drawn on CPU by the family's own `_init_weights`, one module at a time, under a seed hashed from the run's `seed` and the module's name; a fused expert bank is drawn one expert at a time, with the expert's index in the key (`halo/model_loading/parallel/keyed_init.py`). The weights depend only on the seed and the config: every rank and every layout of a job starts from the same ones, and the run's global random state is left untouched. Hosts of different ATen CPU capability (AVX512, or `ATEN_CPU_CAPABILITY=default`) can draw different values for one seed. They match `from_config`'s distribution, not its values, so one seed draws other weights than `from_config` does. A parameter the family's `_init_weights` leaves undrawn takes what `from_config` gives it, under the same key: its module's own `reset_parameters` (a remote-code router) or else transformers' default `_init_weights` (a remote-code norm whose constructor writes ones). A tensor none of them draws is refused by name.
+The model is built from the config on the meta device and drawn on CPU by the family's own `_init_weights`, one module at a time, under a seed hashed from the run's `seed` and the module's name; a fused expert bank is drawn one expert at a time, with the expert's index in the key (`halo/model_loading/parallel/keyed_init.py`). The weights depend only on the seed and the config: every rank and every layout of a job starts from the same ones, and the run's global random state is left untouched. Hosts of different ATen CPU capability (AVX512, or `ATEN_CPU_CAPABILITY=default`) can draw different values for one seed.
+
+The weights match `from_config`'s distribution, not its values, so one seed draws other weights than `from_config` does. A parameter the family's `_init_weights` leaves undrawn takes what `from_config` gives it, under the same key: its module's own `reset_parameters` (a remote-code router) or else transformers' default `_init_weights` (a remote-code norm whose constructor writes ones). A tensor none of them draws is refused by name.
 
 Every layout draws, in one of four ways:
 
@@ -24,7 +26,7 @@ Every layout draws, in one of four ways:
 - **ETP:** the plan splits the expert axis across EP ranks only, and ETP narrows each expert after the draw, as it narrows a loaded one. So an EP+ETP rank draws its EP slice of every expert bank at full width on CPU, `expert_tp_size` times the expert weights it keeps, and pure ETP draws the whole model on every rank.
 - **Dense TP:** every rank draws the whole dense model on CPU, a node's ranks at a time, and HF's `tp_plan` load keeps its shard of that draw, as it keeps its shard of a checkpoint. Each rank holds its whole draw until that load ends, so a node's host memory peaks at its local ranks times the model whatever `max_concurrent_loading` says.
 
-An EP rank's slice holds its experts' rows of the whole draw, and a stage holds the unsplit model's layers, so every layout starts from the same weights. A family whose lazy load was never checked against `from_pretrained` (`supports_lazy_loading=False`, Cohere2 MoE) draws the whole model under EP and is refused under PP, as its checkpoint is. The copies several ranks hold of one parameter come from one rank as well, since DDP broadcasts rank 0's weights and the FSDP2 wrap gives every HSDP replica the first replica's shards and every FSDP-ignored parameter DP rank 0's copy ([Data Parallelism → HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
+A family whose lazy load was never checked against `from_pretrained` (`supports_lazy_loading=False`, Cohere2 MoE) draws the whole model under EP and is refused under PP, as its checkpoint is. The copies several ranks hold of one parameter come from one rank as well, since DDP broadcasts rank 0's weights and the FSDP2 wrap gives every HSDP replica the first replica's shards and every FSDP-ignored parameter DP rank 0's copy ([Data Parallelism → HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
 
 A resumed run restores its checkpoint. Where the policy loads from the checkpoint it draws nothing: EP layers, CP and TP, which at the default `use_grouped_gemm: true` is every stock torchrun run ([Resuming training](../reference/checkpoints.md#resuming-training)). A `use_grouped_gemm: false` run with no EP, CP or TP, and a resume from an adapter checkpoint, first draw the keyed weights, and the trainer restores the checkpoint over them. A GptOss run's sinks keep the from-scratch handling they started with, so `reset_sinks` never neutralizes the trained ones.
 
@@ -49,7 +51,7 @@ model_init_kwargs:
 
 ### A random-init checkpoint ahead of the job
 
-Where a route that draws the whole model on every rank (data parallelism, CP, attention-only TP, dense TP, or EP with `ep_lazy_loading: false`) cannot fit it in each rank's host memory, materialize the random-init checkpoint once outside the distributed job, then train from it. A checkpoint saves the host memory only for a loader that reads just its rank's part: lazy EP, PP and dense TP. Lazy EP and PP draw only their part from scratch as well. Data parallelism, CP and attention-only TP on a MoE hold a whole model per rank either way:
+Data parallelism, CP, attention-only TP, dense TP and EP with `ep_lazy_loading: false` draw the whole model on every rank. A checkpoint saves the host memory only for a loader that reads just its rank's part: lazy EP, PP and dense TP. Lazy EP and PP draw only their part from scratch as well. Data parallelism, CP and attention-only TP on a MoE hold a whole model per rank either way. Where the draw does not fit in each rank's host memory, materialize the random-init checkpoint once outside the distributed job, then train from it:
 
 ```python
 import torch
@@ -64,7 +66,7 @@ model.save_pretrained("/mnt/init/fresh")
 AutoTokenizer.from_pretrained("Qwen/Qwen3-30B-A3B").save_pretrained("/mnt/init/fresh")
 ```
 
-`build_keyed_model` is the draw `init_from_scratch` makes, so at the run's `seed` this checkpoint holds the weights every layout would start from. `from_config` draws other values from the same distribution. Point `model_name_or_path` at that directory and drop `init_from_scratch`. For GptOss also set `reset_sinks: false`, as the default `true` would neutralize the sinks the draw gave it. Profile that artifact before committing to the long run ([benchmarks](../optimization/throughput-benchmarks.md#running-benchmarks)).
+`build_keyed_model` is the draw `init_from_scratch` makes, so at the run's `seed` this checkpoint holds the weights every layout would start from. Point `model_name_or_path` at that directory and drop `init_from_scratch`. For GptOss also set `reset_sinks: false`, as the default `true` would neutralize the sinks the draw gave it. Profile that artifact before committing to the long run ([benchmarks](../optimization/throughput-benchmarks.md#running-benchmarks)).
 
 ## Raw-text data preparation
 
@@ -81,9 +83,9 @@ python scripts/before_training/prepare_dataset.py \
     --num_shards 256
 ```
 
-`--mode text` tokenizes `--text_field` and appends an EOS per document (`--append_eos false` when the corpus already delimits them). Whole documents reach the packer, so the strategy decides the overflow: **`bfd_split`** carries it into later packs, where each fragment restarts at position 0, sees none of its earlier half and loses its first token as a target; `bfd` discards every token past `--max_length`; and `wrapped` chunks the token stream across document boundaries, and a completion span the wrap cuts is not trained on either side. Flags: [Pre-Processing](../data/dataset-preparation.md#parameters).
+`--mode text` tokenizes `--text_field` and appends an EOS per document (`--append_eos false` when the corpus already delimits them). Whole documents reach the packer, so the strategy decides the overflow: `bfd_split` carries it into later packs, where each fragment restarts at position 0, sees none of its earlier half and loses its first token as a target; `bfd` discards every token past `--max_length`; and `wrapped` chunks the token stream across document boundaries. Flags: [Pre-Processing](../data/dataset-preparation.md#parameters).
 
-`--num_shards` must be at least the data-parallel size, or the train split raises. Every rank is truncated to the smallest rank's row count (a warning names the drop), so a shard count that is not a multiple of the data-parallel size drops about a shard from each fuller rank per pass. `ShardedDatasetLoader` assigns them by **DP rank**, not global rank ([Data Loading](../parallelism/data-loading.md#pre-processed-sharded-datasets)).
+`--num_shards` must be at least the data-parallel size, or the train split raises; how the ranks take and truncate shards is in [Data Loading](../parallelism/data-loading.md#pre-processed-sharded-datasets).
 
 The SFT trainer auto-detects the artifact and holds the run to it. Text mode bakes `train_on_completions_only: false` while the training-side default is `true`, so the YAML must state it or startup raises. `max_length` must equal the prep `--max_length` exactly; both directions raise.
 
@@ -143,9 +145,13 @@ gradient_accumulation_steps: 8
 
 **Several ranks and nodes.** At startup the ranks compare their fingerprints of `token_sources`, then of `eval_token_sources`, in one all-reduce each: file names, token counts and the 16-window digest, so a copy that differs only outside those windows passes. When one rank sees other files (a folder still being written, a stale NFS view, a node-local copy that differs), every rank raises, naming the ranks and nodes that differ. On per-node storage a local path must hold the same files on every node.
 
-**S3 sources.** An `s3://` path downloads whole into the [S3 dataset cache](../data/s3-utilities.md) once per input-filesystem scope; nothing streams from S3. The other ranks wait for their scope's download in one store join, bounded by `DIST_STORE_TIMEOUT_HOURS` (4 by default), and a download cut short starts from zero at the next launch, so stage a larger prefix with `aws s3 sync` and give its local path. A prefix that changed after it was cached is refused, not downloaded again: a run reading the copy and the checkpoints trained on it need its files as they are. Remove the cached folder to fetch the new state, upload the new state under a new prefix, or point the source at the cached folder to keep training on it. A failed fetch names the source and its prefix.
+**S3 sources.** An `s3://` path downloads whole into the [S3 dataset cache](../data/s3-utilities.md) once per input-filesystem scope; nothing streams from S3. The other ranks wait for their scope's download in one store join, bounded by `DIST_STORE_TIMEOUT_HOURS`, and a download cut short starts from zero at the next launch, so stage a larger prefix with `aws s3 sync` and give its local path.
 
-**Reading and open files.** A rank reads a window with a positional read of its `.ds` file and the window's document ends from a memory map of the file's index, and keeps both open for the next row, up to 512 files per folder at two descriptors each. A folder of more than 512 files can reopen a file for a row, which is a metadata request on a network filesystem; merge such a folder with `DocumentTokenizerMerger`. At startup each rank raises its soft open-file limit toward the hard one, to hold every descriptor the folders can keep plus 512 for the rest of the run. When the hard limit is lower, the run is refused at startup: raise it (`docker run --ulimit nofile=N:N`), or merge the files. A folder must not change while a run reads it: a file cut short raises at its next row past the cut, and a failed read of an index on a network filesystem ends the rank with a bus error.
+A prefix that changed after it was cached is refused, not downloaded again: a run reading the copy and the checkpoints trained on it need its files as they are. Remove the cached folder to fetch the new state, upload the new state under a new prefix, or point the source at the cached folder to keep training on it. A failed fetch names the source and its prefix.
+
+**Reading and open files.** A rank reads a window with a positional read of its `.ds` file and the window's document ends from a memory map of the file's index. It keeps both open for the next row, up to 512 files per folder at two descriptors each. A folder of more than 512 files can reopen a file for a row, which is a metadata request on a network filesystem; merge such a folder with `DocumentTokenizerMerger`. At startup each rank raises its soft open-file limit toward the hard one, to hold every descriptor the folders can keep plus 512 for the rest of the run. When the hard limit is lower, the run is refused at startup: raise it (`docker run --ulimit nofile=N:N`), or merge the files.
+
+A folder must not change while a run reads it: a file cut short raises at its next row past the cut, and a failed read of an index on a network filesystem ends the rank with a bus error.
 
 **Held-out folders.** Each `eval_token_sources` folder is read whole in file order as its own eval split, reported as `eval_<name>_loss`, and takes no weight. The other eval metrics, such as `eval_mean_token_accuracy`, carry no folder name, so every folder logs them under one key. An evaluation's last round is uneven: padded with the folder's first windows under data parallelism, weighed as a full batch on one rank, dropped under `dataloader_drop_last`. A folder whose windows fill whole rounds of `per_device_eval_batch_size × data-parallel size` scores their exact token mean. Evaluation (`eval_strategy`, `eval_on_start` or the MTP acceptance gate) runs on these folders only and needs at least one; the gate takes exactly one, since it sets the last reading of its one key against the first.
 
@@ -159,8 +165,6 @@ gradient_accumulation_steps: 8
 - `train_on_completions_only: true`, and `dataset`, `dataset_ratio`, `test_size` or a rendering field (`conversation_field`, `images_field`, `system_prompt`, `tools_field`, `reasoning_effort_field`, `tree_packing`, …) beside `token_sources`;
 - context parallelism, which refuses packed rows, before any folder is read;
 - a `.ds` without its `.ds.index` or `.ds.metadata`, a metadata line naming `Unknown Tokenizer` (written by `DocumentTokenizerMerger` over inputs without metadata, with a guessed token width), a folder mixing token widths, trained or held-out folders of two token widths (datatrove writes 2-byte ids up to a vocabulary of 65,536 and 4-byte ids past it, so two widths are two tokenizers), a file whose index ends elsewhere than its tokens (a partial write or copy), and a folder with no window of `max_length`;
-- folders whose open files the hard open-file limit cannot hold;
-- a cached `s3://` folder whose prefix has changed;
 - a resume onto a checkpoint whose `trainer_state.json` carries no fingerprint, or whose mix or `rows_per_step` differs from the live run's;
 - a run without `token_sources` resuming a token run's checkpoint, whose trainer state would carry the fingerprint into every checkpoint that run saves;
 - a sampled window holding an id at or past the model's vocabulary. Metadata that names more than one tokenizer across the folders, or one other than the run's, only warns and lists each folder's names, since a local path spells the same tokenizer differently.
@@ -181,7 +185,7 @@ train_on_completions_only: false   # matches the text-mode artifact
 
 `warmup_steps` reads as on [SFT](sft.md#learning-rate-and-global-batch-size). `max_grad_norm` clips on the global gradient norm reduced across all DP/EP/TP shards ([clipping](../reference/trainer-architecture.md#ep-aware-gradient-clipping)).
 
-Under `bf16` (the toolkit default) with a stock AdamW, AdamWBF16 with stochastic rounding is the optimizer unless accelerate manages DDP ([BF16 Optimizer](../optimization/bf16-optimizer.md)). Checkpoints write as HF-standard safetensors sharded at `save_max_shard_size` (default `5GB`); exact optimizer resume needs the same world size ([Checkpoints](../reference/checkpoints.md)).
+Under `bf16` with a stock AdamW, AdamWBF16 with stochastic rounding is the optimizer unless accelerate manages DDP ([BF16 Optimizer](../optimization/bf16-optimizer.md)). Checkpoints write as HF-standard safetensors sharded at `save_max_shard_size`; exact optimizer resume needs the same world size ([Checkpoints](../reference/checkpoints.md)).
 
 For MoE pre-training, router balancing matters from step 0: [`BalancingBiasCallback`](callbacks.md#balancingbiascallback) implements DeepSeek-V3's aux-loss-free bias update.
 
@@ -198,7 +202,7 @@ A resume inside a phase starts a new pass over its prefix, since `ignore_data_sk
 
 Keep `--max_length` and `--model_name_or_path` identical across batches so shards stay interchangeable, and point `TMPDIR` / `HF_DATASETS_CACHE` at the large volume. A `dataset:` **list** is not the way to mix prepared prefixes: only a single string path is probed for the pre-processed stamp, and list entries load whole, with no per-rank sharding. A weighted mix of tokenized sources is what [`token_sources`](#training-from-datatrove-token-folders) trains. `dataset_ratio` (a keep fraction, broadcast or one per entry) applies to raw sources, single or mixed.
 
-Set `DIST_SHARED_FILESYSTEM=0` for per-node local storage (default `1` = shared NFS/Lustre) ([Filesystem](../data/filesystem-handling.md)).
+Set `DIST_SHARED_FILESYSTEM=0` for per-node local storage ([Filesystem](../data/filesystem-handling.md)).
 
 ## Related pages
 

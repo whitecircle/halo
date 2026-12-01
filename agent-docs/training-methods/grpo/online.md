@@ -18,7 +18,7 @@ Two columns: `prompt` (a string or a `{"role", "content"}` message list) and `an
 - `prompt_field` must name a real column, and so must `answer_field` when something reads the answer: an `accuracy` term, a judge with `include_reference`, an SDPG hint. A typo raises at load.
 - A row with a null or empty prompt is dropped at load.
 - `system_prompt` is prepended unless the row already opens with a system turn.
-- A rendered prompt over `max_prompt_length` is **dropped**, never truncated.
+- A rendered prompt over `max_prompt_length` is dropped, never truncated.
 
 The recipes pull `openai/gsm8k`, `trl-lib/DeepMath-103K` and `open-r1/DAPO-Math-17k-Processed`.
 
@@ -31,7 +31,7 @@ Each `rewards:` [term](rewards/README.md) becomes one TRL reward function named 
 | `accuracy` | the last `\boxed{...}` equals `answer` | none |
 | `format` | the completion matches `pattern` | `pattern`, default `<think>.*?</think>\s*<answer>.*?</answer>` under `re.DOTALL` |
 
-Accuracy is strict: the answer keeps only its text after a GSM8K `####`, both sides drop `,` and `$`, braces match by depth, and an empty extraction never scores. The environments' grader also lowercases and accepts `rtol=0.01` numeric matches, capped at half a unit of the last digit for a gold written as an integer.
+Accuracy is strict: the answer keeps only its text after a GSM8K `####`, both sides drop `,` and `$`, braces match by depth, and an empty extraction never scores. The environments' grader is looser ([QA benchmarks](../async-grpo/environments/tasks/qa-benchmarks.md#reward)).
 
 A judge reads the `answer` column as its reference. A veto judge (one listing `checks`) is refused at config time; list `requirements` instead.
 
@@ -65,7 +65,7 @@ learning_rate: 1.0e-06
 
 - `max_completion_length` must be a positive int; `null` raises, and leaving it out takes TRL's default, so set it. With both length knobs bounded, their sum becomes `model_max_length`.
 - The recipes (`examples/grpo/online/`) run `loss_type: grpo`, `beta: 0` (`0.04` in the two White Circle code recipes), `epsilon` `0.15`–`0.2`, `num_generations` 4 or 8 and `max_completion_length` 128–4096; a field a config leaves out takes TRL's default ([GRPOConfig](../../reference/configuration-reference.md#grpoconfig--distributedonlinegrpotrainer-distributedasyncenvironmentalgrpotrainer-trl-docs)).
-- `reasoning_effort` (default unset; `low` / `medium` / `high` / `random`) is applied at dataset-map time and needs a template that reads it. `reasoning_effort_field` gives each prompt its row's own level instead; setting both raises.
+- `reasoning_effort` is applied at dataset-map time and needs a template that reads it. `reasoning_effort_field` gives each prompt its row's own level instead; setting both raises.
 - Learning rate: `1e-6` to `5e-6` in the recipes, all full fine-tunes; LoRA takes more ([sizing](../sft.md#learning-rate-and-global-batch-size)).
 
 ### Optional objective changes
@@ -131,7 +131,7 @@ For a shaped reward in `[0, 1]` (a grade plus small shaping terms) over a small 
 | `loss_type` | `dapo` (TRL's default) | Length-unbiased: normalizes over the global active-token count, unlike `grpo`'s per-sequence mean |
 | `epsilon_high` | `0.28` with `epsilon: 0.2` | DAPO clip-higher: only the upper bound loosens; inert at the defaults, like `epsilon` (below) |
 | `scale_rewards` | `batch` for a shaped reward | `group` divides by the group's own spread, inflating shaping noise to full-scale advantages |
-| `mask_truncated_completions` | `true` (default `false`) | Drops a completion cut at the budget instead of scoring it. Async GRPO widens `truncated` to a turn overflow; its recipes leave it off |
+| `mask_truncated_completions` | `true` | Drops a completion cut at the budget instead of scoring it. Async GRPO widens `truncated` to a turn overflow; its recipes leave it off |
 
 - A single binary reward keeps `scale_rewards: group`: the `1e-4` added to the divisor keeps a uniformly-failed group's advantages at zero, not NaN.
 - The clip binds only when a generation batch outlives one optimizer step. At the defaults (`num_iterations: 1`, `steps_per_generation` = `gradient_accumulation_steps`) `epsilon` is inert. `epsilon_high` falls back to `epsilon`.
@@ -139,29 +139,30 @@ For a shaped reward in `[0, 1]` (a grade plus small shaping terms) over a small 
 `beta` is the KL anchor to the base model. The two White Circle code recipes (`examples/grpo/online/whitecircle/qwen3-4b-code-whitecircle.yaml`, `gemma4-26b-a4b-code-whitecircle.yaml`) run `beta: 0.04` as full fine-tunes, so each loads a frozen reference; the other recipes run `beta: 0`. TRL weights the KL term by the importance-sampling ratio (`use_bias_correction_kl`, on by default), which changes its gradient even on-policy; `use_bias_correction_kl: false` keeps the plain k3 term. Without a PEFT wrapper (a full fine-tune, or expert-only LoRA, which builds no `PeftModel`), `beta != 0` holds a frozen reference:
 
 - The script loads it as the policy loads (`load_reference_model_for_on_policy_grpo`, `halo/model_loading/parallel/frozen_models.py`): run dtype, `model_revision`, the policy's attention request and `reset_sinks`, the non-persistent buffers repaired, the vocabulary grown with the tokenizer. The trainer hands it to TRL in place of the fp32 copy TRL would build from the hub's default revision.
-- It is an unsharded dense replica on every rank. Before it loads, the script sizes it from a config-only meta shell at the run dtype and refuses, on every rank, a reference over half the GPU memory free beside the loaded policy or whose copies across the node's ranks (each stages its own in host memory) exceed 80% of the available host RAM; the error names `beta: 0`, an attention LoRA target and offline GRPO's precomputed reference. This covers plain FSDP2 as much as EP, ETP and TP. The check runs twice: before the policy loads, against the free memory then (a run it refuses would fail the later check too), and again after it, against the memory the loaded policy leaves. The half is a heuristic: optimizer state, gradients and activations are not budgeted, so a reference that passes can still run out of memory at the first step. A reference that fits is warned about under EP, ETP and TP when the trainer is built. A resume loads it from `model_name_or_path`, never the checkpoint.
+- It is an unsharded dense replica on every rank. Before it loads, the script sizes it from a config-only meta shell at the run dtype and refuses, on every rank, a reference over half the GPU memory free beside the loaded policy or whose copies across the node's ranks (each stages its own in host memory) exceed 80% of the available host RAM. The error names `beta: 0`, an attention LoRA target and offline GRPO's precomputed reference. The check covers plain FSDP2 as much as EP, ETP and TP, and runs twice: before the policy loads, against the free memory then, and again after it, against the memory the loaded policy leaves.
+- The half is a heuristic that budgets no optimizer state, gradients or activations, so a reference that passes can still run out of memory at the first step. A reference that fits is warned about under EP, ETP and TP when the trainer is built. A resume loads it from `model_name_or_path`, never the checkpoint.
 - A trainer constructed with `beta != 0` and no `ref_model` raises, as does a `ref_model` the run never reads (`beta: 0`, or a PEFT policy, whose reference is the policy with its adapter disabled), both before the rollout client connects.
 - A reference whose sinks differ from the policy's is rejected in every mode, since the KL would be biased on every token. The script's reference takes the policy's `reset_sinks`, so live sinks (`reset_sinks: false`) score on both sides.
 
 ## Chat template handling
 
-The trainer's tokenizer renders each prompt and TRL sends vLLM the **token ids**, so a `chat_template:` override needs no server-side setting ([unlike async GRPO](../async-grpo/episodes.md#chat-template)). A `tools_field` column rides through as `tools=`. The leading BOS is stripped **only** when the tokenizer's post-processor adds its own, so a template-emitted BOS (Gemma 4) survives.
+The trainer's tokenizer renders each prompt and TRL sends vLLM the token ids, so a `chat_template:` override needs no server-side setting ([unlike async GRPO](../async-grpo/episodes.md#chat-template)). A `tools_field` column is passed as `tools=`. The leading BOS is stripped only when the tokenizer's post-processor adds its own, so a template-emitted BOS (Gemma 4) is kept.
 
 ## Chunked log-probs
 
-`use_chunked_grpo_logprobs: true` (default off) replaces the full `[B, T, vocab]` logits with a vocab-chunked softmax, for large vocabularies with long completions ([Offline GRPO](offline.md#memory-chunked-log-probs), [limits](../async-grpo/performance.md#chunked-log-probs)). Here a multimodal batch falls back to the full path.
+`use_chunked_grpo_logprobs: true` replaces the full `[B, T, vocab]` logits with a vocab-chunked softmax, for large vocabularies with long completions ([Offline GRPO](offline.md#memory-chunked-log-probs), [limits](../async-grpo/performance.md#chunked-log-probs)). Here a multimodal batch falls back to the full path.
 
 ## Packed micro-batches
 
-`packed_microbatch_tokens` (default off) groups each rank's rows into token-budget bins that run as one flattened varlen call each, in TRL's old-policy and reference passes and in the loss forward, instead of one call per row at `per_device_train_batch_size: 1`. It needs `use_chunked_grpo_logprobs: true` and is refused with SDPG; mechanism, objective and the other refusals are on [Packed micro-batches](../async-grpo/performance.md#packed-micro-batches).
+`packed_microbatch_tokens` groups each rank's rows into token-budget bins that run as one flattened varlen call each, in TRL's old-policy and reference passes and in the loss forward, instead of one call per row at `per_device_train_batch_size: 1`. It needs `use_chunked_grpo_logprobs: true` and is refused with SDPG; mechanism, objective and the other refusals are on [Packed micro-batches](../async-grpo/performance.md#packed-micro-batches).
 
 ## Importance ratio from the loss forward
 
-`loss_forward_importance_weights` (default off) drops TRL's no-grad old-policy pass, one forward over the round's rows, and builds the vLLM importance-sampling ratio and the KL tail clamp from the loss forward's detached log-probs. Refusals, mechanism and metrics: [Weight from the loss forward](../async-grpo/performance.md#weight-from-the-loss-forward).
+`loss_forward_importance_weights` drops TRL's no-grad old-policy pass, one forward over the round's rows, and builds the vLLM importance-sampling ratio and the KL tail clamp from the loss forward's detached log-probs. Refusals, mechanism and metrics: [Weight from the loss forward](../async-grpo/performance.md#weight-from-the-loss-forward).
 
 ## Rank balance
 
-`balance_rank_tokens` (default off) deals each round's rows across ranks so every rank trains a similar token total; the objective is unchanged. Refusals and mechanism: [Rank balance](../async-grpo/performance.md#rank-balance).
+`balance_rank_tokens` deals each round's rows across ranks so every rank trains a similar token total; the objective is unchanged. Refusals and mechanism: [Rank balance](../async-grpo/performance.md#rank-balance).
 
 ## Server mode only
 
@@ -181,11 +182,11 @@ Before the trainer is built, every rank raises if `max_prompt_length + max_compl
 
 ### Weight sync
 
-Weights are pushed before the **next** generation, not at the optimizer step; a resumed run pushes before its first rollout ([mechanics](../../infrastructure/rollout-servers.md#weight-sync)). The script refuses a family no engine sync reaches right after init (`reject_unsyncable_config`), and `reject_unsyncable_model` refuses at construction what the sync cannot carry ([construction gates](../../infrastructure/rollout-servers.md#construction-gates)), including a PEFT layer the sync cannot fold or an adapter on a tensor the dense push does not send ([PEFT](../../optimization/peft.md#online-rl--rollout-server-weight-sync)). The first push is checked against the trainer's own log-probs ([first-push parity probe](../../infrastructure/rollout-servers.md#first-push-parity-probe)). `rollout_weight_precision: fp8_block` pushes block-FP8 weights to a server booted from the export tool's checkpoint ([FP8 rollouts](../../infrastructure/rollout-servers.md#fp8-rollouts)).
+Weights are pushed before the next generation, not at the optimizer step; a resumed run pushes before its first rollout ([mechanics](../../infrastructure/rollout-servers.md#weight-sync)). The script refuses a family no engine sync reaches right after init (`reject_unsyncable_config`), and `reject_unsyncable_model` refuses at construction what the sync cannot carry ([construction gates](../../infrastructure/rollout-servers.md#construction-gates)), including a PEFT layer the sync cannot fold or an adapter on a tensor the dense push does not send ([PEFT](../../optimization/peft.md#online-rl--rollout-server-weight-sync)). The first push is checked against the trainer's own log-probs ([first-push parity probe](../../infrastructure/rollout-servers.md#first-push-parity-probe)). `rollout_weight_precision: fp8_block` pushes block-FP8 weights to a server booted from the export tool's checkpoint ([FP8 rollouts](../../infrastructure/rollout-servers.md#fp8-rollouts)).
 
 ### Multi-homed nodes (`VLLM_GROUP_HOST`)
 
-Set `VLLM_GROUP_HOST` to the trainer IP a **remote** server should dial when it cannot dial back to the trainer's address on the route to it (NAT, asymmetric routing); this trainer has no per-server `group_host` (TRL builds its client without one). Resolution order and the rendezvous: [Group rendezvous](../../infrastructure/rollout-servers.md#group-rendezvous).
+Set `VLLM_GROUP_HOST` to the trainer IP a remote server should dial when it cannot dial back to the trainer's address on the route to it (NAT, asymmetric routing); this trainer has no per-server `group_host` (TRL builds its client without one). Resolution order and the rendezvous: [Group rendezvous](../../infrastructure/rollout-servers.md#group-rendezvous).
 
 > [!NOTE]
 > **Multi-server sync belongs to Async GRPO with Environments**
@@ -194,7 +195,7 @@ Set `VLLM_GROUP_HOST` to the trainer IP a **remote** server should dial when it 
 
 ## Launch
 
-vLLM must own GPUs **no trainer rank uses**. The compose defaults put the server on GPU 7 (`VLLM_CUDA_DEVICES`) and the trainer on 0–6 (`TRAINER_CUDA_DEVICES`).
+vLLM must own GPUs no trainer rank uses. The compose defaults put the server on GPU 7 (`VLLM_CUDA_DEVICES`) and the trainer on 0–6 (`TRAINER_CUDA_DEVICES`).
 
 ```bash
 # vLLM on GPU 7 (flags: Rollout Servers)
@@ -212,12 +213,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6 torchrun --nproc_per_node=7 \
 Under EP, `expert_parallel_size` equal to the training-GPU count forms one DeepEP group, as the recipes do. `expert_parallel_size: 2` also runs as several 2-rank groups, and node-local groups repeat across NVLink domains:
 
 - Within one NVLink domain, a group above `expert_parallel_size: 2` narrower than the domain is rejected ([DeepEP](../../infrastructure/deepep.md#ep-grouping-what-is-reliable)).
-- `num_experts` must divide by `ep_size`, so most rosters want a power-of-two split: trainer on GPUs 0–3 with `--expert_parallel_size=4`, server on `VLLM_CUDA_DEVICES=4,5,6,7`.
+- `num_experts` must divide by `ep_size`, so most rosters need a power-of-two split: trainer on GPUs 0–3 with `--expert_parallel_size=4`, server on `VLLM_CUDA_DEVICES=4,5,6,7`.
 - Under EP+TP, `tp_size` must divide the NVLink domain and `ep_size` must be a multiple of `tp_size`.
 
 ### LoRA
 
-Add `use_peft: true` and the `lora_*` fields. LoRA runs under FSDP2 DP, EP, EP+ETP and pure ETP (under ETP attention adapters only: native expert LoRA is refused at `expert_tensor_parallel_size > 1`); under TP and EP+TP every adapter is **rejected**, native expert adapters included.
+Add `use_peft: true` and the `lora_*` fields. LoRA runs under FSDP2 DP, EP, EP+ETP and pure ETP (under ETP attention adapters only: native expert LoRA is refused at `expert_tensor_parallel_size > 1`); under TP and EP+TP every adapter is rejected, native expert adapters included.
 
 The weight sync folds each adapter, native expert-LoRA included, into its base weight as it sends it; vLLM loads no adapter and the trainer's frozen base is never written ([PEFT](../../optimization/peft.md#online-rl--rollout-server-weight-sync)).
 
@@ -225,17 +226,17 @@ The weight sync folds each adapter, native expert-LoRA included, into its base w
 
 Each row becomes a group of `num_generations` completions. Under TP and ETP every rank takes its group leader's completions; TRL's `rollout_func` is refused there. The collator is TRL's row collator (left-padded prompts, right-padded completions), hence no CP. Rows stay padded; `packed_microbatch_tokens` packs them into flattened bins as a separate step ([Packed micro-batches](#packed-micro-batches)).
 
-**Counting.** Rollouts per optimizer step = `per_device_train_batch_size × gradient_accumulation_steps × data_parallel_size`. `per_device_train_batch_size` counts completions, not prompts; with the completion length, it sets per-forward memory.
+An optimizer step trains `per_device_train_batch_size × gradient_accumulation_steps × data_parallel_size` rollouts. `per_device_train_batch_size` counts completions, not prompts; with the completion length, it sets per-forward memory.
 
-**Geometry.** Under TP, ETP or a pre-sharded dataset the dataloader enforces both rules when it is built (elsewhere TRL's config check applies the first):
+Under TP, ETP or a pre-sharded dataset the dataloader enforces both geometry rules when it is built, and elsewhere TRL's config check applies the first:
 
 - `per_device_train_batch_size × steps_per_generation × data_parallel_size` must divide by `num_generations`. A pre-sharded dataset drops the DP factor.
-- Under TP/ETP the per-rank product must **itself** divide by `num_generations`.
+- Under TP/ETP the per-rank product must itself divide by `num_generations`.
 
 ## vLLM on Blackwell (B200)
 
 - **Server:** `VLLM_ATTENTION_BACKEND=FLASH_ATTN` only where FlashInfer JIT-fails on compute capability 10.0 ([Rollout Servers](../../infrastructure/rollout-servers.md#throughput)).
-- **Trainer:** all three GRPO scripts give an unset `attn_implementation` the padded-batch default — the loader's own pick on Blackwell (SDPA for a remote-code checkpoint, FA2 for a softcapped policy), **SDPA** elsewhere — and request nothing under `reset_sinks: false` and offline GRPO under CP ([padded workloads](../../optimization/flash-attention.md#model-specific-handling)). A pinned value wins.
+- **Trainer:** with `attn_implementation` unset, all three GRPO scripts take the padded scripts' default ([padded workloads](../../optimization/flash-attention.md#model-specific-handling)), and request nothing under `reset_sinks: false` or for offline GRPO under CP. A pinned value wins.
 
 ## Testing a setup
 
@@ -256,15 +257,15 @@ Metric names follow TRL's `GRPOTrainer`. Read every run: `rewards/accuracy/mean`
 - A first-push parity warning in the log when the served model's log-probs on a fixed row stray past the probe's bound from the trainer's; `HALO_WEIGHT_SYNC_PARITY_PROBE=raise` stops the run, `off` skips it ([probe](../../infrastructure/rollout-servers.md#first-push-parity-probe)).
 - `advantage/net_token_mass` every round (an early sign of entropy drift) and, under `balance_token_mass`, `advantage/token_mass_scale`; the sign reads as the entropy push only under a token-sum loss such as `dapo`.
 
-`early_stop_entropy_band` and `early_stop_logratio_gap` work as on [Async GRPO](../async-grpo/monitoring.md#early-stop); the gap needs `vllm_importance_sampling_correction` and reads TRL's `sampling/sampling_logp_difference/mean` (a mean absolute difference), so a threshold read off an Async GRPO run does not carry over. `save_completions` (default on) writes `<output_dir>/completions/completions_<step>.parquet` (step zero-padded to five digits, `_eval` suffix for evaluation).
+`early_stop_entropy_band` and `early_stop_logratio_gap` work as on [Async GRPO](../async-grpo/monitoring.md#early-stop); the gap needs `vllm_importance_sampling_correction` and reads TRL's `sampling/sampling_logp_difference/mean` (a mean absolute difference), so a threshold read off an Async GRPO run does not carry over. `save_completions` writes `<output_dir>/completions/completions_<step>.parquet` (step zero-padded to five digits, `_eval` suffix for evaluation).
 
-**Eval padding.** An eval split's final round is padded with repeats of its first prompts, which TRL counts in generation, loss and metrics, so a split that does not fill whole rounds over-weights them. [Async GRPO with Environments](../async-grpo/README.md) never rolls the padding out: its rollout metrics and completions count the split's own episodes alone ([Padding and round means](../async-grpo/evaluation.md#padding-and-round-means)).
+An eval split's final round is padded with repeats of its first prompts, which TRL counts in generation, loss and metrics, so a split that does not fill whole rounds over-weights them. [Async GRPO with Environments](../async-grpo/README.md) never rolls the padding out: its rollout metrics and completions count the split's own episodes alone ([Padding and round means](../async-grpo/evaluation.md#padding-and-round-means)).
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | All rewards zero | The policy emits no `\boxed{}` | Ask for it in `system_prompt`, raise `max_completion_length`, read the parquet |
 | IS ratio far from 1 | Trainer and engine disagree (template, sinks, dropout); a small gap on identical weights is [bf16 routing noise](../async-grpo/objective.md#trainer-and-engine-noise) | Match the served model; `reset_sinks: false` for GPT-OSS |
-| Hang at sync or generation | Server down or wedged, a GPU shared with a trainer rank, blocked ports | `curl .../health`; check both containers' `CUDA_VISIBLE_DEVICES`; raise `DIST_NCCL_TIMEOUT_MINUTES` (default `30`); [Rollout Servers](../../infrastructure/rollout-servers.md#troubleshooting) |
+| Hang at sync or generation | Server down or wedged, a GPU shared with a trainer rank, blocked ports | `curl .../health`; check both containers' `CUDA_VISIBLE_DEVICES`; raise `DIST_NCCL_TIMEOUT_MINUTES`; [Rollout Servers](../../infrastructure/rollout-servers.md#troubleshooting) |
 | OOM | Full-vocab logits or a long completion | `use_chunked_grpo_logprobs: true`, lower the batch or `max_completion_length`, raise EP size |
 
 ## Related pages

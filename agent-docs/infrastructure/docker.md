@@ -3,11 +3,11 @@
 The host has no usable Python: PyTorch, DeepEP and Flash Attention live only inside the images, so
 everything but the host-runnable gates ([Contributing → Ground rules](../contributing/README.md#ground-rules)), the voice scanner and `scripts/profiling/nvlink_health.py` runs inside one.
 
-- `halo:hopper` — H100/H200 (SM90): FA2 + FA3 + DeepEP.
-- `halo:blackwell` — B200 (SM100) / B300 (SM103): FA2 + FA4 + DeepEP (no FA3).
-- `halo:vllm-0.32.0` — the vLLM rollout server (separate container).
-- `halo:vllm-0.1.dev25249` — the vLLM rollout server for Inkling 2, the only family it serves.
-- `halo:sglang-0.5.22` — the SGLang rollout server (separate container).
+- `halo:hopper` runs on H100/H200 (SM90) with FA2, FA3 and DeepEP.
+- `halo:blackwell` runs on B200 (SM100) and B300 (SM103) with FA2, FA4 and DeepEP, and has no FA3.
+- `halo:vllm-0.32.0` is the vLLM rollout server, a separate container.
+- `halo:vllm-0.1.dev25249` is the vLLM rollout server for Inkling 2, the only family it serves.
+- `halo:sglang-0.5.22` is the SGLang rollout server, a separate container.
 
 All five are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
 (anonymous pulls, no AWS account; [Registry](#registry)), or build credential-free from source
@@ -53,8 +53,8 @@ Load-bearing flags:
 - `--env-file .env` supplies `WANDB_API_KEY` / `HF_TOKEN`, and `AWS_DEFAULT_REGION` once you uncomment it with a value. Nothing auto-loads
   `.env`; start from the template (`cp .env.example .env`), which the GPU `make` targets and the dev
   container require.
-- `HF_HOME` / `HF_DATASETS_CACHE` / `TMPDIR` / `HALO_DATA_ROOT` move the caches, temp files and the
-  toolkit scratch root (S3 dataset cache under `s3_datasets/`, profiler artifacts under `profiling/`)
+- `HF_HOME` / `HF_DATASETS_CACHE` / `TMPDIR` / `HALO_DATA_ROOT` move the caches, temp files and
+  Halo's scratch root (S3 dataset cache under `s3_datasets/`, profiler artifacts under `profiling/`)
   off the small root FS. None is a code default: unset, they fall back to `~/.cache/huggingface`, the
   system `/tmp` and `~/.cache/halo`. Keep `TMPDIR` a short path: a multiprocessing socket under it
   caps at 108 bytes ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
@@ -128,7 +128,7 @@ docker run -d --rm --name <job> \
 Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`;
 it is not an image `ENV`, and only the login shell re-exports it (`.bashrc`), so a bare
 `docker run ... python` sees it unset. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
-does not bound the kernels the toolkit runs). `transformer_engine` is uninstalled.
+does not bound the kernels Halo runs). `transformer_engine` is uninstalled.
 
 On Blackwell FA4 is the auto-selected attention and FA2 stays available
 ([Flash Attention](../optimization/flash-attention.md)). Either training image is ~30–32 GB; a cold
@@ -164,13 +164,13 @@ release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `A
 - **`SOURCE_REVISION`** busts the source-COPY cache: `make build-*` stamps the short git SHA, so a
   code-only change reruns only the COPY and the editable reinstall. All five images carry it as
   `org.opencontainers.image.revision`, with `VERSION` and `BUILD_DATE` as `.version` and `.created`
-  (a raw build without them labels `dev` and an empty date), so
+  (a raw build without the stamps labels the revision `dev` and leaves the date empty), so
   `docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' halo:blackwell`
   names the commit an image carries.
-- **Every upstream clone is pinned** to a commit or tag: DeepEP `af9a040`; Hopper's FA2 `v2.8.3.post1`
-  and FA3 at the `main` commit `c46b8144` (no FA release supports CUDA 13); `aws-ofi-nccl` at the commit
-  the EFA script pins, configured `--disable-tests` (its tests need `mpi.h`); `gdrcopy` at
-  `GDRCOPY_COMMIT`. Blackwell's FA2 comes from `BASE_IMAGE` (default
+- **Every upstream clone is pinned** to a commit or tag: DeepEP `af9a040`; Blackwell's DeepGEMM `5081f85`;
+  Hopper's FA2 `v2.8.3.post1` and FA3 at the `main` commit `c46b8144` (no FA3 release supports CUDA 13);
+  `aws-ofi-nccl` at the commit the EFA script pins, configured `--disable-tests` (its tests need `mpi.h`);
+  `gdrcopy` at `GDRCOPY_COMMIT`. Blackwell's FA2 comes from `BASE_IMAGE` (default
   `nvcr.io/nvidia/pytorch:26.03-py3`).
 - **Hopper FA2 split-K stub.** CUDA 13.2 ptxas hangs on the 24 sm_90 split-K kernels, so the build
   swaps them for throw-stubs (`docker/training/flash_attn_split_stubs_hopper.cpp`) and pins the dense
@@ -201,7 +201,7 @@ DeepEP or the base image.
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `1` | Latched by the driver at `cuInit` (DeepEP import), so it must be set from PID 1. The setting EP is validated with ([DeepEP](deepep.md#environment-variables)); it does not make racy single-domain multi-group EP safe, which `ParallelismConfig` rejects. |
 | `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` | `0` | The NGC base defaults fp32 matmuls to TF32, whose 10-bit mantissa collapses adjacent RoPE positions past 2048 in remote code that computes RoPE with a matmul. |
 | `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` | Persist the FA4 CuTe DSL kernel cache. FA4 compiles each kernel on its first use: the first call of one forward kernel at 4,096 tokens and 16 heads took 2.4 s on one B300, and 2.9 ms from a filled cache ([GPU Training Theory → The first call is slow](../reference/gpu-training-theory.md#the-first-call-is-slow)). |
-| `CUTE_DSL_ENABLE_TVM_FFI` | `1` | TVM-FFI direct-invocation ABI for CuTe DSL kernels. Liger's CuTe DSL RoPE returns wrong results under it, so the toolkit pins Liger's RoPE to Triton ([Liger → Kernel implementation](../optimization/liger-kernels.md#kernel-implementation)). |
+| `CUTE_DSL_ENABLE_TVM_FFI` | `1` | TVM-FFI direct-invocation ABI for CuTe DSL kernels. Liger's CuTe DSL RoPE returns wrong results under it, so Halo pins Liger's RoPE to Triton ([Liger → Kernel implementation](../optimization/liger-kernels.md#kernel-implementation)). |
 | `EP_SUPPRESS_NCCL_CHECK` | `1` | Silences DeepEP's duplicate-NCCL-runtime check, which flags the NGC base's HPC-X NCCL transport plugin beside the pip `libnccl.so.2`. |
 | `NCCL_IB_DISABLE=0`, `NCCL_NET_GDR_LEVEL=2`, `NCCL_IB_HCA=mlx5`, `NCCL_P2P_LEVEL=NVL`, `NCCL_DEBUG=WARN` | — | Mellanox IB/RoCE defaults; IB clusters need no extra env. |
 | `PYTHONPATH` | `/workspace` | Lets `python tests/.../foo.py` resolve the `tests` package. |
@@ -210,27 +210,29 @@ DeepEP or the base image.
 | `HF_HUB_DISABLE_TELEMETRY` | `1` | Stops the Hub usage pings, such as the one TRL's trainers send from rank 0 at construction. Export `0` to send them. |
 | `TRANSFORMERS_NO_ADVISORY_WARNINGS` | `1` | Silences transformers' advisory warnings. |
 
-`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` and `TRITON_CACHE_DIR` are not baked: the toolkit points each at
+`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` and `TRITON_CACHE_DIR` are not baked: Halo points each at
 `$HF_HOME/<subdir>` (else the temp dir) when unset, so one mounted volume keeps every kernel cache
 across `--rm` containers. An unwritable location falls back with a warning; set the variables to keep
 the caches elsewhere. The Triton cache matters: fla's autotuners persist measured configs there
 (`FLA_CACHE_RESULTS` defaults on), and some keys are shape-derived, so an ephemeral cache re-benchmarks
-per sequence length every run. Fresh caches can pick differently, and a different pick changes bf16 rounding,
-which routing and index selection can amplify: across separate cold caches tiny GLM-5 Next's logits moved up to
-12.4%, while Qwen3.5-35B-A3B, Qwen3.6-35B-A3B and GLM-5.3-Flash cut to six layers stayed bit-identical. On one cold
+per sequence length every run.
+
+Fresh caches can pick differently, and a different pick changes bf16 rounding, which routing and index
+selection can amplify. Across separate cold caches tiny GLM-5 Next's logits moved up to 12.4%, while
+Qwen3.5-35B-A3B, Qwen3.6-35B-A3B and GLM-5.3-Flash cut to six layers stayed bit-identical. On one cold
 cache shared by two runs, tiny Qwen3-Next's gradients moved up to 6.1e-5, Qwen3.5 MoE's 2.4e-7 and
 Qwen3.8-Flash-Next's 6e-8, and the 13 other tiny families stayed bit-identical. Runs that must match bit for bit share
 an already warm cache, and no other run fills it meanwhile.
 
 The FA4 cache serializes each kernel file's writer with `flock`. Where `flock` fails (Lustre without
-`flock`), the first use of each kernel raises after a 15 s lock timeout, mid-run included; where locks
+`flock`), the first use of each kernel raises after a 15 s lock timeout, mid-run included. Where locks
 are node-local (NFS `nolock` or `local_lock=flock`, Lustre `localflock`), one node can load a file
 another is still writing. On either mount, set `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` to node-local
 storage.
 
 The runtime NCCL is the pip wheel `nvidia-nccl-cu13` at the exact `uv.lock` pin; the NGC
 `NCCL_VERSION` env is the base image's label and does not reflect it. All three Dockerfiles read the
-pin through `docker/nccl_pin.py`, which also owns the DeepEP V2 floor, and its `--verify` fails the
+pin through `docker/nccl_pin.py`, which also owns the DeepEP V2 floor. Its `--verify` fails the
 build when a later step re-resolved the wheel or when the `libnccl.so.2` a process resolves is not
 that wheel's (the base's older system copy would otherwise reach the weight-sync communicator).
 
@@ -264,9 +266,10 @@ asserted at build. `halo:vllm-0.1.dev25249` is the same `Dockerfile.vllm` over v
 with the Inkling 2 model ([vllm-project/vllm#67325](https://github.com/vllm-project/vllm/pull/67325)); it serves
 Inkling 2 and no other family ([Inkling 2](../models/inkling2.md#rollouts)). Its base is upstream's
 `vllm/vllm-openai:inkling-2-small`, a moving tag, pinned by digest, and the build asserts the engine reports
-`0.1.dev25249+gb974b306f`. Each pins its own torch and
-transformers, so the trainer never imports either
-engine. Their compose files require one host path each, with no fallback: `HALO_SCRATCH` for
+`0.1.dev25249+gb974b306f`. Each image pins its own torch and transformers, so the trainer never imports
+either engine.
+
+The compose files require one host path each, with no fallback: `HALO_SCRATCH` for
 `docker-compose.vllm.yml` (even to start the server alone) and `SGLANG_MODEL_DIR` for
 `docker-compose.sglang.yml`; set them in the shell or the repo-root `.env`. Build gates, patches,
 serving flags and the families each serves: [Rollout Servers](rollout-servers.md).
@@ -331,10 +334,9 @@ means the container ran without `--gpus all`. Containers carry no AWS credential
 
 ## Cloud and dev setup
 
-- **RunPod** — override the CMD with `sleep infinity`: the default CMD prints `Halo ready.` and exits,
-  which stops a pod ([RunPod](runpod.md)).
-- **SkyPilot / Nomad** — [SkyPilot](skypilot.md), [Nomad](nomad.md).
-- **VS Code, dev container, host `.venv`** — [Development Environment](../contributing/development-environment.md).
+[RunPod](runpod.md), [SkyPilot](skypilot.md) and [Nomad](nomad.md) have their own pages, and
+[Development Environment](../contributing/development-environment.md) covers VS Code, the dev container and a
+host `.venv`.
 
 ### Platforms that start the container
 

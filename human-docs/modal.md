@@ -1,13 +1,13 @@
 # Running Halo on Modal
 
-Run Halo training jobs on **Modal** GPUs (`B200`, `H200`, `H100`, single-GPU,
-multi-GPU, and multi-node RDMA clusters) using Halo's prebuilt **Amazon ECR
-Public** container images (`public.ecr.aws/whitecircle/halo:*`) and persistent
-**Modal Volumes v2** — with zero local GPU or Dockerfile build.
+You can run Halo on Modal's `B200`, `H200` and `H100` GPUs, from one GPU up to
+a multi-node RDMA cluster. The jobs use Halo's prebuilt images from Amazon ECR
+Public and keep their files on Modal Volumes v2, so you need no local GPU and
+no image build.
 
 ## Prerequisites
 
-1. **Install Modal and authenticate:**
+1. Install Modal and authenticate:
 
    ```bash
    uv tool install modal
@@ -15,38 +15,38 @@ Public** container images (`public.ecr.aws/whitecircle/halo:*`) and persistent
    modal setup
    ```
 
-2. **Create Modal Secrets for Hugging Face (and optionally W&B):**
+2. Create a Modal secret for Hugging Face, and one for W&B if you log there:
 
    ```bash
    modal secret create huggingface-secret HF_TOKEN=hf_...
    modal secret create wandb-secret WANDB_API_KEY=...
    ```
 
-## Matching Modal GPUs to Halo images
+## Modal GPUs and Halo images
 
-Halo publishes architecture-specific images with no floating `:latest` tag.
 Pin a release tag such as `1.3.0` so Modal caches the 45 GB image once and
-subsequent runs start in seconds.
+later runs start in seconds. The tags Halo publishes are listed in
+[Installation](installation.md#2-get-the-image).
 
-| Modal `gpu=` | Architecture & VRAM | Halo image |
+| Modal `gpu=` | Architecture and memory | Halo image |
 | --- | --- | --- |
 | `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` |
 | `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
 | `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
 
-> **Important (Modal Image Builder):** Upgrade your workspace to Modal Image
-> Builder `2025.06` or newer (or run with `MODAL_IMAGE_BUILDER_VERSION=2025.06`)
-> so Modal keeps its runtime isolated from Halo's Python packages. On workspaces
-> still using Modal's legacy Image Builder, add
-> `.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")`
-> to restore the versions Halo requires.
+Use Modal Image Builder `2025.06` or newer, or set
+`MODAL_IMAGE_BUILDER_VERSION=2025.06`, so Modal keeps its runtime apart from
+Halo's Python packages. On the legacy Image Builder, add
+`.run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12'")`
+to restore the versions Halo needs.
 
-## Recipe 1: Python quickstart with `whitehalo` on 1× B200
+## SFT on one B200 with whitehalo
 
-Inside the Modal container, `whitehalo` automatically detects that it is
-already inside a Halo image (`ExecutionMode.CONTAINER`) and runs Halo directly
-without Docker — letting you launch built-in examples or typed `InlineConfig`
-runs cleanly from Python.
+Inside a Halo image, `whitehalo` runs Halo directly instead of through Docker,
+so you can launch a shipped example or an `InlineConfig` from Python. How it
+tells it is inside a Halo container is on [whitehalo](whitehalo.md); if it
+tries to reach a Docker daemon, add `"HALO_IN_CONTAINER": "1"` to the
+image's `env`.
 
 Save `train_halo_modal.py`:
 
@@ -60,8 +60,7 @@ app = modal.App("halo-sft-b200")
 image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
     .entrypoint([])
-    # Keep Halo's required versions on workspaces still using Modal's legacy Image Builder,
-    # and install the lightweight zero-torch whitehalo SDK/CLI inside the container.
+    # The typing_extensions and aiohttp pins matter only on the legacy Image Builder.
     .run_commands(
         "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'"
     )
@@ -123,18 +122,17 @@ def main(hub_model_id: str = "") -> None:
         raise SystemExit(rc)
 ```
 
-Run it from your laptop (the first run caches the Halo image on Modal; later
-runs start in seconds):
+Run it from your machine:
 
 ```bash
 modal run train_halo_modal.py --hub-model-id <YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
-## Recipe 2: Programmatic `InlineConfig` (custom dataset & hyperparameters)
+## Your own dataset with InlineConfig
 
-Because Halo's config parser requires `dataset` inside YAML rather than as a
-CLI override, `whitehalo.InlineConfig` stages a validated YAML file for you
-automatically:
+`dataset` cannot be set on the command line
+([Overriding on the command line](configuration.md#overriding-on-the-command-line)),
+so `wh.InlineConfig` writes your settings to a YAML file and launches from it:
 
 ```python
 @app.function(
@@ -179,21 +177,20 @@ def train_custom() -> int:
     return result.returncode
 ```
 
-Invoke this function directly by name:
+Run this function by name:
 
 ```bash
 modal run train_halo_modal.py::train_custom
 ```
 
-You can also invoke the CLI directly inside a Modal function via `subprocess`
-using `whitehalo launch ...` (or `halo launch ...`).
+`whitehalo launch` and `halo launch` also work from a `subprocess` call inside
+a Modal function.
 
-## Recipe 3: Multi-GPU single node (`B200:8` or `H200:8`)
+## Eight GPUs on one node
 
-Request 8 GPUs on Modal and pass `nproc=8` — `whitehalo` / `halo launch` runs
-`torchrun --nproc_per_node=8` automatically over NVLink. To enable Weights &
-Biases logging, also attach `modal.Secret.from_name("wandb-secret")` and drop
-the `report_to` override:
+Request eight GPUs and pass `nproc=8`, and `whitehalo` starts
+`torchrun --nproc_per_node=8`. To log to Weights & Biases, attach
+`modal.Secret.from_name("wandb-secret")` and drop the `report_to` override:
 
 ```python
 @app.function(
@@ -229,18 +226,17 @@ Run it with:
 modal run train_halo_modal.py::train_8gpu
 ```
 
-## Recipe 4: Multi-node training with `@modal.experimental.clustered`
+## Multi-node training
 
-For 2+ nodes (e.g. 2× 8× H100/H200/B200 over RDMA), use Modal Clustered
-Functions and launch one `torchrun` per node (`halo launch` / `whitehalo launch`
-is single-node only and rejects `--nnodes` / `--master_addr`).
+For two or more nodes, such as two nodes of eight GPUs over RDMA, use Modal's
+clustered functions and start one `torchrun` per node. `halo launch` and
+`whitehalo launch` are single-node and refuse `--nnodes` and `--master_addr`.
 
-Halo defaults to `DIST_SHARED_FILESYSTEM=1` and verifies that all nodes see a
-live shared filesystem via a rank-0 sentinel file. Because each Modal container
-has an independent view of a Modal Volume until reload/commit, set
-`DIST_SHARED_FILESYSTEM=0`, keep `HF_HOME`/`TMPDIR` on node-local ephemeral
-disk, and isolate each node's checkpoint output path on the shared Volume (see
-[Clusters and Multi-Node](clusters.md#storage)):
+A Modal container sees another container's writes to a Volume only after a
+commit and a reload, so the Volume is not a live shared filesystem. Set
+`DIST_SHARED_FILESYSTEM=0`, keep `HF_HOME` and `TMPDIR` on the node's local
+disk, and give each node its own output directory on the Volume
+([Clusters and multi-node](clusters.md#storage)):
 
 ```python
 import subprocess
@@ -290,32 +286,31 @@ def train_multinode() -> None:
     volume.commit()
 ```
 
-Run it with (add `modal.Secret.from_name("wandb-secret")` and drop
-`--report_to=none` to log to W&B):
+Run it with the command below. To log to W&B, add
+`modal.Secret.from_name("wandb-secret")` and drop `--report_to=none`.
 
 ```bash
 modal run train_halo_modal.py::train_multinode
 ```
 
-## Inspecting and downloading checkpoints from Modal Volumes
+## Checkpoints on the Volume
+
+List and download them with:
 
 ```bash
 modal volume ls halo-runs /checkpoints
 modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
 ```
 
-## Caveats and tips
+## Volume and image settings
 
-- **Always use Modal Volumes v2 (`version=2`):** Halo checkpoints and HF Hub
-  caches contain many files and large `.safetensors` shards; Volumes v2 avoid
-  v1 file-count limits and commit faster.
-- **Always call `volume.commit()` before returning:** Writes to `/mnt/halo`
-  are only persisted across containers once committed (guard with
-  `cluster.rank == 0` on multi-node runs).
-- **Clear the NGC banner entrypoint (`.entrypoint([])`):** Halo images ship
-  `/opt/nvidia/nvidia_entrypoint.sh`, which Modal does not need on native
-  R620+ B200/H200 hosts.
-- **Related docs:** [Installation](installation.md),
-  [The `whitehalo` launcher & SDK](whitehalo.md),
-  [Clusters and Multi-Node](clusters.md),
-  [Checkpoints](checkpoints.md).
+- Create the Volume with `version=2`. Halo checkpoints and Hub caches hold
+  many files and large `.safetensors` shards, and Volumes v2 avoid v1's
+  file-count limits and commit faster.
+- Call `volume.commit()` before the function returns. Other containers see
+  writes to `/mnt/halo` only after the commit.
+- `.entrypoint([])` clears the image's NGC entrypoint script,
+  `/opt/nvidia/nvidia_entrypoint.sh`, which Modal does not need.
+
+See also [Installation](installation.md), [whitehalo](whitehalo.md),
+[Clusters and multi-node](clusters.md) and [Checkpoints](checkpoints.md).
