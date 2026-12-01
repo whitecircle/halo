@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """End-to-end PP through the real OfflineGRPOTrainer at kl_beta == 0, step-1 loss pinned against an unsplit copy.
 
-Each loss type's whole-batch denominator folds into the runner's normalizer while the microbatch loss has the bare
-numerator, and every seam yields a silently wrong number. Inert row-padding uses group_size filler 1, since 0 would NaN
-via inf x 0.
+Each loss type's step denominator, the replicas' mean of their batches' normalizers, folds into the runner's normalizer
+while the microbatch loss has the bare numerator, and every seam yields a silently wrong number. Inert row-padding uses
+group_size filler 1, since 0 would NaN via inf x 0.
 """
 
 import sys
@@ -67,7 +67,8 @@ def offline_grpo_reference(
     loss_type,
     policy_gradient_formulation,
     min_log_prob,
-) -> float:
+) -> tuple[float, float]:
+    """The objective's ``(numerator, denominator)`` over these rows."""
     with torch.no_grad():
         logits = model(input_ids=input_ids, attention_mask=attention_mask).logits.float()
     shift_labels = labels[:, 1:]
@@ -81,10 +82,22 @@ def offline_grpo_reference(
     group_weights = 1.0 / group_size.float()
     weighted = per_token_loss * group_weights.unsqueeze(1)
     if loss_type == "grpo":
-        return float((weighted.sum(1) / mask.sum(1).clamp(min=1)).sum() / group_weights.sum())
-    if loss_type == "bnpo":
-        return float(weighted.sum() / (mask.float() * group_weights.unsqueeze(1)).sum().clamp(min=1.0))
-    return float(weighted.sum() / (group_weights.sum() * MAX_COMPLETION))  # dr_grpo
+        return float((weighted.sum(1) / mask.sum(1).clamp(min=1)).sum()), float(group_weights.sum())
+    if loss_type == "dapo":
+        return float(weighted.sum()), float((mask.float() * group_weights.unsqueeze(1)).sum())
+    return float(weighted.sum()), float(group_weights.sum() * MAX_COMPLETION)  # dr_grpo
+
+
+def batch_objective(terms: tuple[float, float]) -> float:
+    numerator, denominator = terms
+    return numerator / denominator
+
+
+def step_objective(terms: tuple[float, float]) -> float:
+    """COLLECTIVE. The logged step loss: every replica divides its numerator by the replicas' mean denominator, and
+    HF averages the replicas' losses, which is the summed numerators over the summed denominators."""
+    numerator, denominator = terms
+    return world_mean(numerator) / world_mean(denominator)
 
 
 def build_args(output_dir: str, **overrides) -> OfflineGRPOConfig:
@@ -197,8 +210,8 @@ def run(ctx):
     checks["ran_all_steps"] = trainer.state.global_step == N_STEPS and len(losses) == N_STEPS
     checks["losses_finite"] = bool(torch.isfinite(torch.tensor(losses)).all())
 
-    # The runner's per-step divisor must be this loss type's whole-batch denominator.
-    expected_normalizer = float((1.0 / captured["group_size"].float()).sum())
+    # The runner's per-step divisor must be this loss type's step denominator: the replicas' mean of their own.
+    expected_normalizer = world_mean(float((1.0 / captured["group_size"].float()).sum()))
     checks["normalizer_is_group_weight_sum"] = abs(captured["num_items"] - expected_normalizer) < 1e-6
 
     # Step-1 logged loss is the exact objective on the unsplit model over the captured batches.
@@ -214,12 +227,12 @@ def run(ctx):
         policy_gradient_formulation="reinforce",
         min_log_prob=MIN_LOG_PROB,
     )
-    expected = world_mean(reference)
+    expected = step_objective(reference)
     metrics["step1_loss"], metrics["step1_reference"] = losses[0], expected
     checks["step1_loss_matches_reference"] = abs(losses[0] - expected) < REL_TOL * max(1.0, abs(expected))
 
     # An unclamped reference must not match (random-init logps ~ -11.9 sit far below the -3.0 floor).
-    unclamped = world_mean(
+    unclamped = step_objective(
         offline_grpo_reference(
             reference_model,
             captured["input_ids"],
@@ -241,16 +254,18 @@ def run(ctx):
 
     def eval_reference(call) -> float:
         real = (call["labels"] != -100).any(dim=-1)
-        return offline_grpo_reference(
-            reference_model,
-            call["input_ids"][real],
-            call["attention_mask"][real],
-            call["labels"][real],
-            call["advantage"][real],
-            call["group_size"][real],
-            loss_type="grpo",
-            policy_gradient_formulation="reinforce",
-            min_log_prob=MIN_LOG_PROB,
+        return batch_objective(
+            offline_grpo_reference(
+                reference_model,
+                call["input_ids"][real],
+                call["attention_mask"][real],
+                call["labels"][real],
+                call["advantage"][real],
+                call["group_size"][real],
+                loss_type="grpo",
+                policy_gradient_formulation="reinforce",
+                min_log_prob=MIN_LOG_PROB,
+            )
         )
 
     step_losses = [eval_reference(call) for call in eval_calls[:2]]
@@ -303,7 +318,7 @@ def run(ctx):
     )
     dr_trainer, dr_captured, _, _, _ = run_trainer(config, dr_args, dataset, tokenizer)
     dr_losses = [e["loss"] for e in dr_trainer.state.log_history if "loss" in e]
-    dr_expected = world_mean(
+    dr_expected = step_objective(
         offline_grpo_reference(
             reference_model,
             dr_captured["input_ids"],
@@ -320,28 +335,28 @@ def run(ctx):
     checks["dr_grpo_step1_loss_matches_reference"] = abs(dr_losses[0] - dr_expected) < REL_TOL * max(
         1.0, abs(dr_expected)
     )
-    dr_expected_normalizer = float((1.0 / dr_captured["group_size"].float()).sum()) * MAX_COMPLETION
+    dr_expected_normalizer = world_mean(float((1.0 / dr_captured["group_size"].float()).sum()) * MAX_COMPLETION)
     checks["dr_grpo_normalizer"] = abs(dr_captured["num_items"] - dr_expected_normalizer) < 1e-5
 
-    bnpo_args = build_args(ctx.output_dir + "/bnpo", max_steps=2, loss_type="bnpo", min_log_prob=None)
-    bnpo_trainer, bnpo_captured, _, _, _ = run_trainer(config, bnpo_args, dataset, tokenizer)
-    bnpo_losses = [e["loss"] for e in bnpo_trainer.state.log_history if "loss" in e]
-    bnpo_expected = world_mean(
+    dapo_args = build_args(ctx.output_dir + "/dapo", max_steps=2, loss_type="dapo", min_log_prob=None)
+    dapo_trainer, dapo_captured, _, _, _ = run_trainer(config, dapo_args, dataset, tokenizer)
+    dapo_losses = [e["loss"] for e in dapo_trainer.state.log_history if "loss" in e]
+    dapo_expected = step_objective(
         offline_grpo_reference(
             reference_model,
-            bnpo_captured["input_ids"],
-            bnpo_captured["attention_mask"],
-            bnpo_captured["labels"],
-            bnpo_captured["advantage"],
-            bnpo_captured["group_size"],
-            loss_type="bnpo",
+            dapo_captured["input_ids"],
+            dapo_captured["attention_mask"],
+            dapo_captured["labels"],
+            dapo_captured["advantage"],
+            dapo_captured["group_size"],
+            loss_type="dapo",
             policy_gradient_formulation="reinforce",
             min_log_prob=None,
         )
     )
-    metrics["bnpo_step1_loss"], metrics["bnpo_step1_reference"] = bnpo_losses[0], bnpo_expected
-    checks["bnpo_step1_loss_matches_reference"] = abs(bnpo_losses[0] - bnpo_expected) < REL_TOL * max(
-        1.0, abs(bnpo_expected)
+    metrics["dapo_step1_loss"], metrics["dapo_step1_reference"] = dapo_losses[0], dapo_expected
+    checks["dapo_step1_loss_matches_reference"] = abs(dapo_losses[0] - dapo_expected) < REL_TOL * max(
+        1.0, abs(dapo_expected)
     )
 
     return {"checks": checks, "metrics": metrics}

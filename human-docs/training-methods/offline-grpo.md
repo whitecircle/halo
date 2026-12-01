@@ -34,8 +34,8 @@ halo launch grpo/offline examples/grpo/offline/qwen3_5/offline-grpo-qwen3.6-35b-
 
 Point the recipe's `dataset:` at your file before you launch; it holds a placeholder path. Nothing else
 has to run, so the families online RL refuses for weight sync still train here. On Qwen3.8-Flash-Next,
-offline GRPO is CPU-tested only. `examples/grpo/offline/` also holds the GPT-OSS, Gemma 4 and Nemotron
-versions, with the same placeholder. Test a config first with `--max_steps=10 --save_strategy=no` on a
+offline GRPO is CPU-tested only. `examples/grpo/offline/` also holds the GPT-OSS, Gemma 4, Ministral 3
+and Nemotron versions, with the same placeholder. Test a config first with `--max_steps=10 --save_strategy=no` on a
 slice of the data.
 
 Context and pipeline parallelism take full fine-tuning only, and pipeline parallelism needs
@@ -43,6 +43,8 @@ Context and pipeline parallelism take full fine-tuning only, and pipeline parall
 
 - `advantage_method` turns the group's rewards into advantages; the default `quantile_norm` ranks them,
   which handles discrete or outlier-heavy rewards.
+- `loss_type` sets how the loss divides over the optimizer step. The default `dapo` takes the mean over
+  every token of the step, and `grpo` weighs each completion alike whatever its length. `bnpo` is refused.
 - `max_completion_length` is a truncation cap, not a generation budget. A completion cut at the cap
   trains without a stop token, so set it above what your data contains.
 - `kl_beta` above 0 adds a KL anchor to the starting policy, scored once at run start for a full

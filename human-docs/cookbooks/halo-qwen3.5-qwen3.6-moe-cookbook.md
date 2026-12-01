@@ -79,7 +79,9 @@ head current during a fine-tune without changing the trunk's objective. Serve wi
 
 The shipped recipes train Qwen3.6, most of them on code contests. Read
 [Before a GRPO run](README.md#before-a-grpo-run) first. This one is a full fine-tune at EP4 with two vLLM
-servers on GPUs 4–7.
+servers on GPUs 4–7. For Qwen3.5, set the recipe's `chat_template` and the servers' template to
+`jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`
+([Effort templates](../../agent-docs/training-methods/async-grpo/reasoning.md#effort-templates) ↗).
 
 A run saves its model in step directories under `output_dir`, so the SFT checkpoint is the last
 `/data/checkpoints/qwen3.6-35b-a3b-sft/checkpoint-<step>`. On the host, start the servers on it:
@@ -111,6 +113,8 @@ and `qwen3.6-35b-a3b-code-contests-notes-no-thinking-full-ep1-stage*`. Run a cur
 the launch: six trainer GPUs, two TP=1 servers on GPUs 6 and 7, `DIST_NCCL_TIMEOUT_MINUTES=120`. Stages 2 and 3
 name a placeholder checkpoint of the previous stage under `checkpoints/`: pass `--model_name_or_path` with your
 own run's checkpoint.
+`qwen3.6-35b-a3b-code-contests-notes-full-ep1-codeforces.yaml` runs the notes harness with the reasoning
+step on, from the base model.
 
 The notes curriculum trains with no reasoning step (`rollout_thinking: false`) and starts from a
 [notes SFT checkpoint](../../agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md#notes-sft-checkpoint) ↗

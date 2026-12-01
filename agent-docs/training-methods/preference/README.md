@@ -9,7 +9,7 @@ Three methods learn from comparisons and KTO from per-row binary labels. Pick by
 | `prompt` / `completion` / `label` | [KTO](kto.md) | Unpaired thumbs-up/down feedback |
 | `prompt` / `chosen` / `rejected` → scorer | [Reward modeling](../reward-modeling.md) | A Bradley-Terry score head for rejection sampling or RL |
 
-Other shapes: several scored completions per prompt → [Offline GRPO](../grpo/offline.md); generation during training → [Online GRPO](../grpo/online.md) or [Async GRPO with Environments](../async-grpo/README.md); one good completion per prompt → [SFT](../sft.md).
+For several scored completions per prompt use [Offline GRPO](../grpo/offline.md), to generate during training [Online GRPO](../grpo/online.md) or [Async GRPO with Environments](../async-grpo/README.md), and for one good completion per prompt [SFT](../sft.md).
 
 ## Dataset format
 

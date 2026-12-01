@@ -149,7 +149,7 @@
     },
     {
       id: "norm", band: 1, col: 1, name: "Normalize",
-      lines: ["every row × 1/group_size", "bnpo: global weighted mean", "grpo: per-sequence, then groups", "dr_grpo: ÷ (Σ weights × max_len)"],
+      lines: ["every row × 1/group_size", "dapo: step's weighted token mean", "grpo: per-sequence, then groups", "dr_grpo: ÷ (Σ weights × max_len)"],
     },
     {
       id: "loss", band: 1, col: 2, name: "Per-token loss", hue: "var(--halo-blue)",

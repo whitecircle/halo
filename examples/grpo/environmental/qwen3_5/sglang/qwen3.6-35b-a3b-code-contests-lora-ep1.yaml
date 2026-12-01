@@ -95,6 +95,9 @@ episode_timeout: 2700         # whole-episode deadline in engine-serving time (a
 # --- Rollout Generation ---
 rollout_temperature: 1.0     # on-policy; the trainer and the engine's IS reference must score at this temperature
 rollout_top_p: 1.0           # a top-p cut renormalizes uncertain positions, which the geometric band below reads as drift
+rollout_chat_template_kwargs:
+  preserve_thinking: false    # no turn's reasoning is carried (carry_reasoning is vLLM-only), so past turns render
+                             # without the empty think block, which leads the model to end its turn inside its reasoning
 rollout_max_tokens: 30000              # per-turn bound; SGLang enforces no thinking cap below it
 rollout_max_episode_tokens: 131072  # the most an episode may sample over all its turns, reasoning and visible output together (never stated to the model; with no reasoning cap to keep an answer room past, a turn starts only while a whole rollout_max_tokens is left of it)
 reasoning_floor: 0.25  # the one term that pays for MORE reasoning: a failed episode reasoning under its level's reasoning_budget pays up to this, in proportion to the shortfall

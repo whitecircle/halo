@@ -152,12 +152,14 @@ retargets them to the other shipped models at launch:
 ```bash
 pip install "skypilot-nightly[aws]"   # or [nebius]
 sky launch -c oss-120b launcher-configs/skypilot/aws/crossnode-ep.yaml \
-    --secret HF_TOKEN --secret WANDB_API_KEY
+    --env HALO_BUCKET=<your-bucket> --secret HF_TOKEN --secret WANDB_API_KEY
 sky logs oss-120b --follow
 ```
 
 Each YAML ships `resources.image_id` commented out, naming the prebuilt image
-for its GPUs. Uncomment it (or pass `--image-id`) before launching. A
+for its GPUs. Uncomment it (or pass `--image-id`) before launching.
+`HALO_BUCKET` names the S3 bucket mounted at `/data`, where the caches and
+checkpoints go; the shipped value is a placeholder. A
 multi-node `nodelocal-ep` launch needs `--network-tier best`: on Nebius, without
 it the cross-node gradient sync runs over TCP with no error
 ([SkyPilot](../agent-docs/infrastructure/skypilot.md) ↗).
@@ -184,6 +186,18 @@ nomad job run  -var 'scratch_host_path=/path/to/large/volume' launcher-configs/n
 Nomad has no gang scheduling, so a two-node job can half-place: rank 0 holds 8
 GPUs while rank 1 waits. The spec bounds that with a rendezvous timeout but
 cannot prevent it. [Nomad](../agent-docs/infrastructure/nomad.md) ↗.
+
+## Hugging Face Jobs
+
+For single-command managed cloud GPUs (`h200`, `h200x8`, `rtx-pro-6000`) using
+Halo's prebuilt Amazon ECR Public images, Storage Buckets, and Network Groups,
+see [Running Halo on Hugging Face Jobs](huggingface-jobs.md).
+
+## Modal
+
+For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
+`H100`) using Halo's prebuilt Amazon ECR Public images, `whitehalo`, and Modal
+Volumes v2, see [Running Halo on Modal](modal.md).
 
 ## When it hangs
 

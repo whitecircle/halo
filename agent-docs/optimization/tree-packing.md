@@ -1,7 +1,7 @@
 # Tree Packing
 
-Tree packing stores a prefix that several rows share once. Rows that start identically — the same
-instructions and document, then a different question and answer — become branches of one tree inside a
+Tree packing stores a prefix that several rows share once. Rows that start identically, such as the same
+instructions and document followed by different questions and answers, become branches of one tree inside a
 packed row. A branch attends the shared prefix and itself, never a sibling, so every example gets the
 logits, language-model loss and gradients it gets when packed flat, at fewer tokens.
 
@@ -21,12 +21,13 @@ tree_share_requires: "\nDocument:\n"
 
 `tree_share_markers` is required: rows whose message before the final turn is identical up to and including
 one of its strings are examined together. `tree_share_requires` shares a row only if its text occurs before
-the marker, which leaves rows that put the long part *after* the marker alone instead of sharing a short
-header. Types and defaults of every `tree_*` option: [SFTScriptArguments](../reference/configuration-reference.md#sftscriptarguments).
+the marker, which leaves rows that put the long part after the marker alone instead of sharing a short
+header. [SFTScriptArguments](../reference/configuration-reference.md#sftscriptarguments) tables the type and default
+of every `tree_*` option.
 
 ## What is shared
 
-The markers only decide which rows are *examined* together. Each split is ordered by a digest of the
+The markers only decide which rows are examined together. Each split is ordered by a digest of the
 text up to the marker, so rows over one document become adjacent. Every row is then rendered and
 tokenized whole, exactly as the flat path does it, and a run of adjacent rows shares what its token
 sequences have in common. A row whose tokenization differs one token into the "shared" text shares one
@@ -101,9 +102,10 @@ the model changes. A flash softmax layer runs the stock packed path on a batch w
 `flash_attention_2`, and on FA4's head_dim-256 kernel, which takes no log-sum-exp gradient. Qwen3.5/3.6 takes
 `gather`: on Blackwell an unset `attn_implementation` resolves to `flash_attention_2`, its packed-row default
 ([Qwen3.5](../models/qwen3_5.md#configs)), and its GatedDeltaNet layers need the `fla` and `causal_conv1d` kernels
-the images ship. On Hopper, pin `flash_attention_2`: auto-selection picks FA3, which tree packing refuses. The
-backend is checked before any weight loads, against the one the loader resolves for the config, dtype and GPU, and
-again on the loaded model. GLM-5 Next is held to none of these backends and refuses `tree_full_attention`:
+the images ship. On Hopper, pin `flash_attention_2`: auto-selection picks FA3, which tree packing refuses.
+
+The backend is checked before any weight loads, against the one the loader resolves for the config, dtype and GPU,
+and again on the loaded model. GLM-5 Next is held to none of these backends and refuses `tree_full_attention`:
 under a plan neither of its layer types reaches the attention interface. Its KDA layers need the same `fla` and
 `causal_conv1d` kernels.
 
@@ -114,8 +116,8 @@ The `split` form and the state-passing recurrence add kernel variants to the
 
 Every example of a tree row is compared with the same example run completely alone. In fp32 on eager
 attention the per-example loss agrees to about 1e-5 and the argmax at every trained position is the
-same. In bf16 the difference is at the level of the backend's own noise — the yardstick column runs the
-*unpacked* examples through eager instead of the flash kernel:
+same. In bf16 the difference is at the level of the backend's own noise. The yardstick column runs the
+unpacked examples through eager attention in place of the flash kernel.
 
 | Model | Backend, form | Same argmax at trained positions | Yardstick |
 |---|---|---|---|
@@ -128,8 +130,9 @@ gradients by more than a defect would move them. With the whole model in fp32, T
 precision (`TRITON_F32_DEFAULT=ieee`, `FLA_TRIL_PRECISION=ieee`) and an exact torch varlen kernel
 standing in for flash attention, the examples of real trees agree with their runs alone in loss and in
 every argmax, and their input-embedding gradients to rounding; detaching the delta-rule state passed
-between depths moves the shared tokens' gradients by orders of magnitude more. The residual is fp32
-rounding of equivalent kernels, not the tree: each example run alone through the tree path, with no cut
+between depths moves the shared tokens' gradients by orders of magnitude more.
+
+The residual is fp32 rounding of equivalent kernels, not the tree: each example run alone through the tree path, with no cut
 and no sharing, moves its gradients just as much, while cutting a path into nodes and sharing a prefix
 each add a few percent of that. Against a float64 recurrence, fla's delta rule cut in two with the state
 handed over, and the causal convolution split at a `seq_idx` boundary, are as exact as one call.
@@ -149,6 +152,7 @@ against its run alone, the selection against the stock indexer on every path, an
 against the dense masked softmax; `tests/gpu/kernels/test_tree_sparse_attention.py` its CUDA kernels. Both CPU
 suites train a tree row of every admitted family under gradient checkpointing, reentrant and not, to the
 logits and gradients of the run without it.
+
 `tests/gpu/data/test_tree_packing_e2e.py` trains Qwen3-0.6B both ways through `scripts/training/sft.py` under
 FSDP2 on two ranks, each step one whole epoch, and holds the tree run's per-step loss and gradient norm to the flat
 run's.
@@ -175,12 +179,11 @@ run's.
 row below a tree), `eval_packing` is left on and `train_on_completions_only` is on. It is refused
 under context, tensor and pipeline parallelism, with `torch_compile`, with `train_sinks`, on a
 pre-processed dataset and on the VLM path. The other `tree_*` options raise when set without it.
-Expert parallelism and FSDP2 data parallelism never slice a row, so both admit tree rows. The end-to-end test is
-FSDP2 on Qwen3-0.6B, and Qwen3.5-35B-A3B ran 5 steps of tree rows at `ep8` on FA2 (`gather`). Pure ETP and EP+ETP are
-admitted.
+Expert parallelism and FSDP2 data parallelism never slice a row, so both admit tree rows, and so do pure ETP and
+EP+ETP. Qwen3.5-35B-A3B ran 5 steps of tree rows at `ep8` on FA2 (`gather`).
 
 Families are admitted one by one (`TREE_FAMILIES` in `halo/models/attention/tree.py`), each by passing
 the per-example oracle test; every other family is refused before the model loads. Backends are admitted
-the same way, by the GPU kernel test: `flash_attention_3` is refused. GLM-5 Next additionally refuses an
+the same way, by the GPU kernel test: `flash_attention_3` is refused. GLM-5 Next also refuses an
 adapter on `kv_b_proj`, a quantized load and a training-time `attention_dropout`, before the model loads (see
 [Attention](#attention)).

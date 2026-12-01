@@ -7,19 +7,18 @@ reach another session, and every process of that user is killed when the run end
 import errno
 import functools
 import os
-import resource
 import signal
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from halo.environments.sandbox.limits import apply_limits
 from halo.environments.sandbox.runner_messages import (
     Command,
     FileContent,
     FileList,
     FileWritten,
-    Limits,
     ListFiles,
     Outcome,
     ProgramRan,
@@ -37,24 +36,6 @@ from halo.environments.sandbox.workspace import Owner, SessionPathError, Workspa
 COMMAND_NOT_FOUND = 127
 COMMAND_NOT_EXECUTABLE = 126
 DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
-
-
-def set_limit(kind: int, wanted: int) -> None:
-    hard = resource.getrlimit(kind)[1]
-    value = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
-    resource.setrlimit(kind, (value, value))
-
-
-def apply_limits(limits: Limits) -> None:
-    set_limit(resource.RLIMIT_CPU, limits.cpu_seconds)
-    set_limit(resource.RLIMIT_FSIZE, limits.file_bytes)
-    set_limit(resource.RLIMIT_CORE, 0)
-    if limits.memory_bytes is not None:
-        set_limit(resource.RLIMIT_AS, limits.memory_bytes)
-    if limits.stack_bytes is not None:
-        set_limit(resource.RLIMIT_STACK, limits.stack_bytes)
-    if limits.processes is not None:
-        set_limit(resource.RLIMIT_NPROC, limits.processes)
 
 
 def kill_processes_of(uid: int) -> None:
@@ -115,8 +96,8 @@ def execute(workspace: Workspace, command: Command, stdin: str, env: dict[str, s
         return Outcome(stdout=text_of(out), stderr=text_of(err), returncode=returncode, timed_out=timed_out)
 
 
-def run_program(workspace: Workspace, request: RunProgram, new_workspace: bool) -> ProgramRan:
-    building = request.build is not None and (request.build_requested or new_workspace)
+def run_program(workspace: Workspace, request: RunProgram, build_lost: bool) -> ProgramRan:
+    building = request.build is not None and (request.build_requested or build_lost)
     if request.build is None or building:
         for source in request.sources:
             workspace.write(source.name, source.content)
@@ -125,16 +106,16 @@ def run_program(workspace: Workspace, request: RunProgram, new_workspace: bool) 
     if building:
         build = execute(workspace, request.build, stdin="", env=request.env)
         if build.failed:
-            return ProgramRan(build=build, run=None, entries=[])
+            return ProgramRan(build=build, run=None, prepared=[])
 
-    entries = sorted(workspace.entries())
+    prepared = workspace.record()
     run = execute(workspace, request.run, stdin=request.stdin, env=request.env)
-    return ProgramRan(build=build, run=run, entries=entries)
+    return ProgramRan(build=build, run=run, prepared=prepared)
 
 
-def perform(workspace: Workspace, operation, new_workspace: bool):
+def perform(workspace: Workspace, operation, build_lost: bool):
     if isinstance(operation, RunProgram):
-        return run_program(workspace, operation, new_workspace)
+        return run_program(workspace, operation, build_lost)
     if isinstance(operation, WriteFile):
         workspace.write(operation.file.name, operation.file.content)
         return FileWritten()
@@ -164,14 +145,16 @@ def handle(request: Request) -> Reply:
             os.chmod(workdir, 0)
 
     workspace, new_workspace = open_workspace(request)
-    if request.keep_only is not None:
-        workspace.keep_only(set(request.keep_only))
+    reset_changed = False
+    if request.reset is not None and not new_workspace:
+        inputs = {source.name: source.content for source in request.reset.inputs}
+        reset_changed = workspace.reset_to(request.reset.prepared, inputs)
 
     try:
-        result = perform(workspace, request.operation, new_workspace)
+        result = perform(workspace, request.operation, new_workspace or reset_changed)
     except (SessionPathError, NotADirectoryError) as problem:
         result = Tampered(str(problem))
-    return Reply(new_workspace=new_workspace, result=result)
+    return Reply(new_workspace=new_workspace, reset_changed=reset_changed, result=result)
 
 
 def read_request() -> Request:

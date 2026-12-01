@@ -49,8 +49,8 @@ def _oracle(scores, batch, *, floor, loss_type, formulation):
     counts = mask.sum(1).float()
     if loss_type == "grpo":
         return (rows / counts.clamp(min=1)).sum() / group_weights.sum()
-    if loss_type == "bnpo":
-        return rows.sum() / (counts * group_weights).sum().clamp(min=1)
+    if loss_type == "dapo":
+        return rows.sum() / (counts * group_weights).sum()
     return rows.sum() / (group_weights.sum() * 4)
 
 
@@ -61,7 +61,7 @@ def _oracle(scores, batch, *, floor, loss_type, formulation):
         (-3.0, "reinforce", "grpo"),
         (-6.0, "prob_weighted", "grpo"),
         (None, "prob_weighted", "grpo"),
-        (-3.0, "prob_weighted", "bnpo"),
+        (-3.0, "prob_weighted", "dapo"),
         (None, "reinforce", "dr_grpo"),
     ],
 )

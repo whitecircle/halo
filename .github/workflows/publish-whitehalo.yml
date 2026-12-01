@@ -1,4 +1,7 @@
-# Push a release tag like v1.3.0 to build `whitehalo` and publish it to PyPI.
+# Build and check `whitehalo` on every run, and upload it to PyPI only from a release tag like v1.3.0.
+#
+# With publishing on (below), a tag push uploads, and so does a manual run on a tag with verify_only off.
+# A manual run from a branch builds and checks but never uploads. A tag must match the package version.
 #
 # Publishing to PyPI stays off until enabled:
 #   1. Register this repository as a trusted publisher for `whitehalo` on pypi.org
@@ -44,7 +47,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verify release tag matches package version
-        if: github.event_name == 'push'
+        if: github.ref_type == 'tag'
         working-directory: packages/whitehalo
         run: |
           version="$(uv version --short)"
@@ -61,6 +64,7 @@ jobs:
     needs: build
     if: >-
       vars.PUBLISH_TO_PYPI == 'true' &&
+      github.ref_type == 'tag' &&
       (github.event_name == 'push' || inputs.verify_only == false)
     runs-on: ubuntu-latest
     environment: pypi

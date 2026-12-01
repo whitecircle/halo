@@ -14,19 +14,19 @@ from dataclasses import replace
 from typing import Any, NamedTuple
 
 from halo.environments.sandbox.base import SandboxExecutor
+from halo.environments.sandbox.inlined_source import PROGRAM_RUNNER_FILES, inlined_source
 from halo.environments.sandbox.limits import (
     SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     SANDBOX_DEFAULT_COMPILE_TIMEOUT,
     SANDBOX_DEFAULT_MEMORY_MB,
+    ProgramLimits,
 )
 from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Reply, Request, RunProgram, encode
 from halo.environments.sandbox.runner_session import (
     SESSION_UIDS,
-    ProgramLimits,
     RunnerSession,
     decode_reply,
-    runner_source,
 )
 
 logger = logging.getLogger(__name__)
@@ -217,7 +217,7 @@ class ModalSandbox(SandboxExecutor):
 
     @staticmethod
     def _spawn_runner(sandbox: Any, deadline: float) -> Any:
-        return sandbox.exec("python3", "-I", "-c", runner_source(), timeout=math.ceil(deadline))
+        return sandbox.exec("python3", "-I", "-c", inlined_source(PROGRAM_RUNNER_FILES), timeout=math.ceil(deadline))
 
     def _current_sandbox(self) -> Any:
         with self._lock:

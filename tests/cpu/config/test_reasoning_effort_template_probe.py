@@ -27,7 +27,11 @@ from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
 
 TEMPLATES = REPO_ROOT / "jinja-templates"
 EFFORT_TEMPLATE = "qwen3/qwen3.6-reasoning-effort.jinja"
-STATING = (EFFORT_TEMPLATE, "gemma4/gemma4-reasoning-effort.jinja", "gpt-oss/gpt-oss-harmony.jinja")
+# Every effort template in the repo, and the harmony template, which states the level natively.
+STATING = (
+    *sorted(str(path.relative_to(TEMPLATES)) for path in TEMPLATES.glob("*/*-reasoning-effort.jinja")),
+    "gpt-oss/gpt-oss-harmony.jinja",
+)
 # The bundled Mistral 4 template pins its level at none.
 LEVEL_BLIND = ("qwen3/qwen3-native.jinja", "glm/glm-native.jinja", "mistral4/mistral4-instruct.jinja")
 _TURNS = "{%- for message in messages %}<|{{ message.role }}|>{{ message.content }}<|end|>{%- endfor %}"
@@ -58,7 +62,7 @@ def _shipping(template: str):
 def test_a_stock_template_rendering_no_level_is_refused():
     with pytest.raises(
         ValueError,
-        match=rf"{QWEN3_0_6B} ships renders .* no level, 'none', 'low', 'medium' and 'high', whether .*qwen3\.6-",
+        match=rf"{QWEN3_0_6B} ships renders .* no level, 'none', 'low', 'medium' and 'high', whether .*<family>/\*-",
     ):
         _configure(load_cached_tokenizer(QWEN3_0_6B))
 

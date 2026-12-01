@@ -96,7 +96,6 @@ file and `SGLANG_REASONING_PARSER=gemma4`.
   break its per-layer embeddings and shared key-value layers.
 - `padding_free` is refused, since no variable-length kernel serves this attention. Use `packing`.
 - No routing replay on either engine. Don't set `VLLM_ENABLE_R3` or `SGLANG_ENABLE_R3`.
-- No router balancing of any kind.
 
 ## Export and serve
 

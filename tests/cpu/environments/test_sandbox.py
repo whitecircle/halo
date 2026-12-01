@@ -3,7 +3,10 @@
 ``build_sandbox`` selection, REPL rendering, and grading on the local backend. Multi-language runs and sessions
 live in test_sandbox_multilang.py."""
 
+import functools
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -12,7 +15,15 @@ import requests
 
 from halo import hardware
 from halo.environments.sandbox.factory import build_sandbox
-from halo.environments.sandbox.limits import LOCAL_NPROC_LIMIT, SANDBOX_DEFAULT_MEMORY_MB
+from halo.environments.sandbox.languages import require_language
+from halo.environments.sandbox.limits import (
+    LOCAL_FSIZE_LIMIT,
+    LOCAL_NPROC_LIMIT,
+    MIB,
+    SANDBOX_DEFAULT_MEMORY_MB,
+    Limits,
+    apply_limits,
+)
 from halo.environments.sandbox.local import ExecutionGate, LocalSubprocessSandbox, _resolve_execution_slots
 from halo.environments.sandbox.remote import RemoteSandbox
 from halo.environments.sandbox.repl import format_sandbox_repl_output, run_code_via_sandbox
@@ -121,10 +132,50 @@ def test_a_child_that_escapes_the_group_does_not_hold_the_run_open():
 def test_limit_wrap_caps_process_count_for_run_step():
     """The run step's ulimit wrapper carries -u (RLIMIT_NPROC) so a fork bomb's growth is capped until the group
     kill lands; the trusted compile step does not inherit that cap."""
-    run_wrapped = LocalSubprocessSandbox._limit_wrap(["prog"], 2, 128, nproc=LOCAL_NPROC_LIMIT)
+    limits = LocalSubprocessSandbox(memory_limit_mb=128).limits
+    run_wrapped = LocalSubprocessSandbox._limit_wrap(["prog"], limits.for_run(require_language("python"), 1.0))
     assert f"ulimit -u {LOCAL_NPROC_LIMIT}" in run_wrapped[2]
-    compile_wrapped = LocalSubprocessSandbox._limit_wrap(["cc"], 30, 2048)
+    compile_wrapped = LocalSubprocessSandbox._limit_wrap(["cc"], limits.for_build())
     assert "ulimit -u" not in compile_wrapped[2]
+
+
+def test_limit_wrap_renders_each_rlimit_in_bash_ulimit_units():
+    """bash outside POSIX mode takes -f, -c, -v and -s in KiB: a byte count there would raise each limit 1024-fold."""
+    limits = Limits(
+        cpu_seconds=3,
+        file_bytes=LOCAL_FSIZE_LIMIT,
+        memory_bytes=128 * MIB,
+        stack_bytes=8 * MIB,
+        processes=LOCAL_NPROC_LIMIT,
+    )
+    script = (
+        f"ulimit -t 3; ulimit -f 65536; ulimit -c 0; ulimit -v 131072; ulimit -u {LOCAL_NPROC_LIMIT}; "
+        'ulimit -s 8192; exec "$@"'
+    )
+    assert LocalSubprocessSandbox._limit_wrap(["prog"], limits) == ["/bin/bash", "-c", script, "halo-sandbox", "prog"]
+
+
+_PRINT_RLIMITS = (
+    "import resource\n"
+    "names = ('CPU', 'FSIZE', 'CORE', 'AS', 'NPROC', 'STACK')\n"
+    "print([resource.getrlimit(getattr(resource, 'RLIMIT_' + name)) for name in names])"
+)
+
+
+@pytest.mark.parametrize("language", ["python", "cpp"])
+def test_the_ulimit_shell_and_apply_limits_give_a_program_the_same_rlimits(language):
+    """A one-shot run's program takes its rlimits from the ulimit shell and a batch jail's from the init's
+    ``apply_limits``; a compiled program's stack limit included, each comes to the same values."""
+    limits = LocalSubprocessSandbox().limits.for_run(require_language(language), 2.5)
+    argv = [sys.executable, "-c", _PRINT_RLIMITS]
+    shell = subprocess.run(
+        LocalSubprocessSandbox._limit_wrap(argv, limits), capture_output=True, text=True, check=False
+    )
+    applied = subprocess.run(
+        argv, preexec_fn=functools.partial(apply_limits, limits), capture_output=True, text=True, check=False
+    )
+    assert shell.returncode == applied.returncode == 0, (shell.stderr, applied.stderr)
+    assert shell.stdout == applied.stdout, (shell.stdout, applied.stdout)
 
 
 def test_a_sandboxed_program_cannot_dump_core():

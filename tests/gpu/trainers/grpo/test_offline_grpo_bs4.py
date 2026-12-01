@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.trainers.grpo.objective.offline_loss import LOSS_TYPES
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.harness import gpu_test_main
 from tests.common.memory import cleanup_memory
@@ -28,7 +29,6 @@ MAX_COMPLETION_LENGTH = 256
 NUM_TRAIN_SAMPLES = 48
 NUM_EVAL_SAMPLES = 12
 SEED = 123
-LOSS_TYPES = ["grpo", "bnpo", "dr_grpo"]
 
 
 QUESTION_TEMPLATES = [

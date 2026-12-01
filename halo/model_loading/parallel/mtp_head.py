@@ -225,20 +225,16 @@ def attach_mtp_head(
     source: ModelSource,
     dtype: torch.dtype,
     wraps_experts: bool,
-    init_from_scratch: bool,
     preserve_checkpoint_precision: bool,
 ) -> nn.Module:
-    """COLLECTIVE: the head loaded (or drawn, for a from-scratch run), EP-patched, attached at the release's key path with
-    the run's objective hooked into ``model``'s forward. A resume that restores FSDP2 state over a base load reads the
-    usual source here, and the restore overwrites it. Every rank enters the same collectives in the same order."""
+    """COLLECTIVE: the head loaded (or drawn, where ``source`` carries a ``random_init_seed``), EP-patched, attached at
+    the release's key path with the run's objective hooked into ``model``'s forward. A resume that restores FSDP2 state
+    over a base load reads the usual source here, and the restore overwrites it. Every rank enters the same collectives
+    in the same order."""
     spec = require_mtp_head_spec(model.config)
     ep_config = pc.ep_config() if wraps_experts else None
     path = mtp_head_path(model, spec)
-    if init_from_scratch:
-        if source.random_init_seed is None:
-            raise ValueError(
-                "init_from_scratch draws the MTP head under the trunk's seed, but its source carries none."
-            )
+    if source.random_init_seed is not None:
         head = _draw_random_head(
             model, spec, seed=source.random_init_seed, path=path, dtype=dtype, pc=pc, ep_config=ep_config
         )

@@ -23,8 +23,8 @@ Drafting with `method=mtp` needs one: vLLM refuses a checkpoint without it.
 | LoRA / QLoRA | adapter only (`adapter_model.safetensors`) | serve as an adapter, or merge into the base |
 
 EP expert LoRA merges with `halo run merge-peft-adapters` too, which streams it into the base's shards. On GPT-OSS
-that takes a BF16 base, and a run with neutralized sinks, the SFT default, gets them back in the
-merged checkpoint. `merge_expert_lora_on_save: true` saves the merged model at each save instead.
+that takes a BF16 base, and a run with neutralized sinks, the SFT default, keeps them neutralized in
+the merged checkpoint. `merge_expert_lora_on_save: true` saves the merged model at each save instead.
 
 ## Sharded EP saves
 
@@ -161,8 +161,8 @@ weights:
   with a bias);
 - `reference_logps.pt` (DPO/KTO `precompute_ref_log_probs`, or offline GRPO full
   fine-tuning at `kl_beta > 0`);
-- `prefetch_pending-*.pt` (async GRPO with prefetch): drawn but untrained
-  prompts, answers included;
+- `prefetch_pending-*.pt` (async GRPO, on every rank): with prefetch on, the
+  drawn but untrained prompts, answers included;
 - `resume_adapter/` and `resume_adapter.json` (`merge_expert_lora_on_save` or
   embedding LoRA).
 

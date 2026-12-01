@@ -246,11 +246,14 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
         (parse_push_exact_row(shlex.split(args)), spec.markers) for args, spec in MANIFEST[PUSH_EXACT_SUITE].launches()
     ]
     assert {row.family for row, _ in rows} == set(PUSH_EXACT_CHECKPOINTS)
-    # A real step's bar is gross on these, so the name-by-name rounds are what catch a dropped name.
+    # A real step's bar is gross on these, so the name-by-name rounds are what catch a dropped name. Ministral 3's
+    # composite reaches a dense tower under a MoE family's spelling, which no other row covers.
     assert {(row.family, row.backend) for row, _ in rows if row.reach} == {
         ("laguna", "vllm"),
         ("gemma4_text", "vllm"),
         ("gemma4_text", "sglang"),
+        ("mistral3", "vllm"),
+        ("mistral3", "sglang"),
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
     }

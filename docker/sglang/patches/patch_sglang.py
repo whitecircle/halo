@@ -16,6 +16,7 @@ _FUNCTION_CALL_PARSER_FILE = "srt/function_call/function_call_parser.py"
 _SERVER_INFO_FILE = "srt/utils/common.py"
 _HYPERCONNECTION_FILE = "srt/layers/hyperconnection.py"
 _LORA_CONTROL_FILE = "srt/managers/tokenizer_control_mixin.py"
+_LLAVA_PROCESSOR_FILE = "srt/multimodal/processors/llava.py"
 
 # Reported on /server_info as ``halo_patches``; the trainer matches a family's required name against it.
 PATCH_NAMES = (
@@ -24,6 +25,7 @@ PATCH_NAMES = (
     "glm47_full_assistant_grammar",
     "hyperconnection_mix_up",
     "lora_unload_forgets_name",
+    "llava_selected_processor",
 )
 
 _GLM_WEIGHT_AFTER = """        self.weight = nn.Parameter(
@@ -100,6 +102,44 @@ _MIX_LOADER = """    def _load_mix_up_weight(self, param: torch.Tensor, loaded_w
 
 """
 
+_LLAVA_CLASSMETHOD_BEFORE = """    def _get_sgl_processor_cls(self, model_type: str):
+"""
+_LLAVA_CLASSMETHOD_AFTER = """    @staticmethod
+    def _get_sgl_processor_cls(model_type: str):
+"""
+_LLAVA_WRAPPER_BEFORE = """    def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+        assert hasattr(hf_config, "vision_config")
+        assert hasattr(hf_config, "text_config")
+        self.vision_config = hf_config.vision_config
+        self.text_config = hf_config.text_config
+        self.hf_config = hf_config
+
+        if vision_type := getattr(self.vision_config, "model_type"):
+            self.inner = self._get_sgl_processor_cls(vision_type)(
+                hf_config, server_args, _processor, *args, **kwargs
+            )
+        else:
+            raise ValueError(
+                f"Required `vision_config.model_type` is not found in hf_config: `{hf_config}`"
+            )
+
+    async def process_mm_data_async(self, *args, **kwargs):
+        return await self.inner.process_mm_data_async(*args, **kwargs)
+"""
+_LLAVA_WRAPPER_AFTER = """    def __new__(cls, hf_config, server_args, _processor, *args, **kwargs):
+        assert hasattr(hf_config, "vision_config")
+        assert hasattr(hf_config, "text_config")
+
+        if vision_type := getattr(hf_config.vision_config, "model_type"):
+            return cls._get_sgl_processor_cls(vision_type)(
+                hf_config, server_args, _processor, *args, **kwargs
+            )
+        else:
+            raise ValueError(
+                f"Required `vision_config.model_type` is not found in hf_config: `{hf_config}`"
+            )
+"""
+
 _LORA_UNLOAD_BEFORE = """            async with self.lora_update_lock:
                 return await self._unload_lora_adapter_locked(obj)
 """
@@ -150,6 +190,13 @@ EDITS = (
     # /unload_lora_adapter answers success and /v1/models drops the card, the next request naming it loads it again from
     # its path and is served. The explicit route forgets the name; an eviction keeps it.
     Edit(_LORA_CONTROL_FILE, _LORA_UNLOAD_BEFORE, _LORA_UNLOAD_AFTER, "LoRA unload forgets the name"),
+    # Llava and Mistral 3 (``mistral3``: Ministral 3, Devstral Small 2) take their image processor through a wrapper
+    # that never ran the base constructor, so it holds no preprocess cache. A successful
+    # /update_weights_from_distributed and /flush_cache both clear that cache, raise AttributeError and answer 500
+    # once the weights have landed. Constructing the wrapper returns the processor it selects (a port of
+    # sgl-project/sglang#45868).
+    Edit(_LLAVA_PROCESSOR_FILE, _LLAVA_CLASSMETHOD_BEFORE, _LLAVA_CLASSMETHOD_AFTER, "Llava processor lookup"),
+    Edit(_LLAVA_PROCESSOR_FILE, _LLAVA_WRAPPER_BEFORE, _LLAVA_WRAPPER_AFTER, "Llava selected processor"),
     # Names this image and its patches on /server_info: upstream 0.5.22 takes the same routes, and the trainer
     # refuses it, since it has none of the edits above.
     Edit(

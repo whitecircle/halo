@@ -1,15 +1,15 @@
 # Padding-Free Flash Attention Collator
 
-Concatenates variable-length sequences into one flattened tensor and emits `cu_seq_lens` so a varlen Flash Attention kernel skips padding compute. These collators are SFT-only: `select_data_collator` (`halo/data/collators/factory.py`) picks them when `padding_free: true`. Mutually exclusive with `packing`. Incompatible with Context and Pipeline Parallelism.
+The padding-free collators concatenate variable-length sequences into one flattened row and emit `cu_seq_lens`, so a varlen Flash Attention kernel skips padding compute. They are SFT-only: `select_data_collator` (`halo/data/collators/factory.py`) picks them when `padding_free: true`. `padding_free` is mutually exclusive with `packing` and does not run under Context or Pipeline Parallelism.
 
-SMPO also supports `padding_free` (not under CP or PP, nor in VLM runs), but flattens the batch itself in `_forward_padding_free` (`halo/trainers/preference/smpo.py`) rather than using these collators. Padded rows pay full GEMM cost; the M-dimension argument is in [GPU Training Theory → Padding and packing](../reference/gpu-training-theory.md#padding-and-packing).
+SMPO also accepts `padding_free` (not under CP or PP, nor in VLM runs) and flattens the batch itself in `_forward_padding_free` (`halo/trainers/preference/smpo.py`). Pad tokens go through every GEMM like real ones; the M-dimension argument is in [GPU Training Theory → Padding and packing](../reference/gpu-training-theory.md#padding-and-packing).
 
 SMPO's flattened row isolates its documents too: attention through `position_ids`, and LFM-2, GatedDeltaNet and Nemotron-H's Mamba through `seq_idx` / `cu_seq_lens` segment markers built by the same gate these collators use (`halo/models/segment_markers.py`).
 
 Implementations live in `halo/data/collators/packing.py`:
 
-- `DataCollatorWithFlattening` — padding-free, no completion masking.
-- `DataCollatorWithFlatteningAndCompletionMask` — padding-free + completion-only masking (train only on assistant responses).
+- `DataCollatorWithFlattening`: padding-free, no completion masking.
+- `DataCollatorWithFlatteningAndCompletionMask`: padding-free with completion-only masking (train only on assistant responses).
 
 ## Configuration
 
@@ -23,52 +23,17 @@ train_on_completions_only: true
 assistant_message_template: "<|im_start|>assistant\n"
 ```
 
-`select_data_collator` gates on the model's **resolved** `_attn_implementation`, not on a family list.
-`padding_free` is **rejected** outside `flash_attention_2` / `_3` / `_4`: the `cu_seq_lens` it exists to emit
-go unread there, so it buys nothing at all. The SFT script runs the same gate (`reject_dense_attention_rows`)
-before the model load, against the backend the loader will resolve for the checkpoint.
+`select_data_collator` gates on the model's resolved `_attn_implementation`. `padding_free` is refused outside `flash_attention_2` / `_3` / `_4`, because no other backend reads the `cu_seq_lens` it emits. The SFT script runs the same gate (`reject_multi_document_rows`) before the model load, against the backend the loader will resolve for the checkpoint. Which models the loader moves off Flash Attention, and why, is in [Flash Attention → Choosing a backend](flash-attention.md#choosing-a-backend); FA4's varlen kernels are not validated with a softcap, so on Blackwell padding-free Gemma 2 takes FA2 when `attn_implementation` is unset ([Collators → Constraints](../data/collators.md#constraints)); [Flash Attention → Model-specific handling](flash-attention.md#model-specific-handling) covers a pinned backend.
 
-That catches every model the loader routes off Flash Attention: DeepSeek-V4 (eager-only), Gemma 4
-(`head_dim=512`), the families whose upstream class declares no flash support (Ling 3.0, GLM-5 Next,
-Step-3.7 Flash, Inkling, Qwen3.8-Flash-Next), PaliGemma and PaliGemma 2 (prefix LMs, whose `token_type_ids`
-mask no flash kernel reads), and, outside SFT, a pinned `flash_attention_4` on a head_dim-256 model under `full_determinism`,
-which falls back to SDPA (SFT's multi-document rows load FA2 there, pinned or not). The full map
-is in [Flash Attention](flash-attention.md#choosing-a-backend). A softcapped model (Gemma 2) runs both on FA2 on
-Blackwell, since a softcap stays off FA4's varlen kernels; a pinned `flash_attention_4` the load keeps (Gemma 2 27B)
-is refused there.
+Off a varlen backend use packing or padded batches. Packing there only warns, except on the families whose forward attends across packed documents; those, and the families refused on every backend, are listed in [Document isolation under packing](../data/collators.md#document-isolation-under-packing). Both collators flatten the mini-batch into one row, so a dense backend's `[L, L]` mask spans the whole batch's tokens: keep packing at `per_device_train_batch_size: 1` there and scale with `gradient_accumulation_steps`.
 
-Use packing or padded batches there: packing raises tokens per row on any kernel, so off a varlen backend it
-only **warns**. gpt-oss, the Bailing family (Ling 2.0, Ring, Ling 3.0) and GLM-5 Next are the exceptions. Their
-forwards never pass the packed `position_ids` into mask construction, so the row would run as one dense causal
-sequence with documents attending across each other, and packing off a varlen backend is **rejected** there.
-DeepSeek-V4 rejects packing too, on every backend: its compressors cut KV windows at row indices, so a later packed
-document reads the row's first windows. A model whose linear-attention layers no segment marker reaches (Ring's
-Lightning Attention-2) refuses packing and `padding_free` on every backend, flash included, unless the run sets
-`allow_cross_document_linear_attention: true`; Ling 3.0 (no flash class, and its SDPA mask attends across documents)
-and GLM-5 Next's flat rows stay refused either way
-([Document isolation](../data/collators.md#document-isolation-under-packing)).
-
-Both collators emit `position_ids` that reset per document; whether a family's forward turns those into an
-isolating mask is per-family, and the exceptions are tabulated in
-[Document isolation under packing](../data/collators.md#document-isolation-under-packing). Where it does, the
-only difference is cost: a non-varlen backend materializes a dense `[L, L]` mask instead of consuming
-`cu_seq_lens`.
-
-**Both** collators flatten the mini-batch into a single row — padding-free by
-construction, packing via `flatten_packed_batch` — so `L` is the whole batch's token count either way (the
-summed real tokens for padding-free, up to `per_device_train_batch_size × max_length` for packing), and at
-equal tokens per step the two masks are the same size.
-
-Packing's mask is bounded by `max_length` only at `per_device_train_batch_size: 1`, so keep the batch at 1
-there and scale with `gradient_accumulation_steps`.
-
-The collator emits `input_ids`, `labels`, and `position_ids` (reset per sequence) shaped `[1, total_tokens]`, plus the varlen kwargs `cu_seq_lens_q`/`cu_seq_lens_k` (1-D int32, length `num_seqs + 1`) and `max_length_q`/`max_length_k` (Python ints). The varlen FA kernel reads `cu_seq_lens` to attend only within each sequence. `seq_idx` joins them under `return_seq_idx`, which `select_data_collator` sets for the families whose conv, Mamba or linear-attention mixers read it (LFM-2, GatedDeltaNet, Nemotron-H).
+The collator emits `input_ids`, `labels` and `position_ids` shaped `[1, total_tokens]`, with `position_ids` restarting at each sequence. The varlen kwargs come with them: `cu_seq_lens_q` and `cu_seq_lens_k` are 1-D int32 tensors of length `num_seqs + 1`, and `max_length_q` and `max_length_k` are Python ints. The varlen FA kernel reads `cu_seq_lens` to attend only within each sequence. `seq_idx` joins them under `return_seq_idx`, which `select_data_collator` sets for the families whose conv, Mamba or linear-attention mixers read it (LFM-2, GatedDeltaNet, Nemotron-H).
 
 ## Benchmark results
 
-Throughput is **real (non-padding) tokens/s/GPU** — `attention_mask.sum()`, not padded element count — set via `include_num_input_tokens_seen="non_padding"` so all three modes share one real-token basis.
+Throughput counts real tokens per second per GPU: the benchmark sets `include_num_input_tokens_seen="non_padding"`, so no mode is credited for its padding.
 
-**Model:** Qwen3-30B-A3B (128 experts, top_k=8), FA2. **Hardware:** 2× B300 (compute capability 10.3), `ep2`, Blackwell image, Halo 1.1.0 or earlier. **Data:** max_length=4096, documents uniform over about 512–1,536 tokens (avg ≈ 1024). **Setup:** batch_size=2/GPU, GC on, 8 steps / 3 warmup. The benchmark script passes the trainer no collator, so all three modes ran TRL's `DataCollatorForLanguageModeling`, and Standard padded each batch to its longer row, not to max_length.
+The run used Qwen3-30B-A3B (128 experts, top-8) at `ep2` on 2× B300 (compute capability 10.3), Blackwell image, Halo 1.1.0 or earlier, with `--attn_implementation flash_attention_2`. Rows had `max_length` 4096 and documents uniform over about 512 to 1,536 tokens (mean about 1,024), at batch 2 per GPU with gradient checkpointing on, 8 steps and 3 warm-up. The benchmark script passes the trainer no collator, so all three modes ran TRL's `DataCollatorForLanguageModeling`, and Standard padded each batch to its longer row, not to `max_length`.
 
 | Mode | tokens/s/GPU (real) | Step time | vs Standard |
 |------|:-------------------:|:---------:|:-----------:|
@@ -76,9 +41,9 @@ Throughput is **real (non-padding) tokens/s/GPU** — `attention_mask.sum()`, no
 | Packing | 13,341 | 0.59s | **14.5×** |
 | Padding-Free | 4,178 | 0.46s | 4.5× |
 
-Peak memory is 117–120 GiB across all three (weights + optimizer states dominate; packing's is ~3 GiB above the other two). Packing fills each max_length block with ~4 real sequences, so a packed step holds 4.1× the real tokens of a Standard step (computed from the table). The packed step is also 3.5× shorter, and nothing recorded explains that. Padding-free strips the padding via varlen FA, so it processes only real tokens per step at lower memory than packing, while keeping per-sample boundaries (no cross-sequence attention).
+Peak memory is 117 to 120 GiB in all three modes, mostly weights and optimizer states; packing's is about 3 GiB above the other two. Packing fills each `max_length` row with about 4 real sequences, so a packed step holds 4.1× the real tokens of a Standard step (computed from the table). The packed step is also 3.5× shorter, and nothing recorded explains that. Padding-free trains the rows Standard does with the padding stripped, so its whole gain is step time.
 
-The table uses `--attn_implementation flash_attention_2`. FA4 is also valid: FA4 + packing + EP is safe (`warm_attention_kernels` compiles the FA4 kernels behind a barrier at load — see [Flash Attention](flash-attention.md#known-issues)). With `--attn_implementation` unset (the default), the benchmark auto-detects FA4 on Blackwell (`tests/common/benchmark_args.py`).
+FA4 runs these rows too, with its kernels compiled at load ([Flash Attention → Known issues](flash-attention.md#known-issues)). With `--attn_implementation` unset the benchmark takes the loader's pick, FA4 on Blackwell (`tests/common/benchmark_args.py`).
 
 ## Parallelism compatibility
 
@@ -88,16 +53,15 @@ The table uses `--attn_implementation flash_attention_2`. FA4 is also valid: FA4
 | `DataCollatorWithPacking` (+ `DataCollatorForCompletionOnlyLMWithPacking`) | Yes | Yes | **No** | Yes |
 | Padded ([class per config](../data/collators.md#factory-select_data_collator)) | Yes | Yes | Yes | Yes |
 
-CP requires fixed-length sequences for collective synchronization: padding-free (variable-length output) and packing (the Ulysses CP attention path has no per-document boundaries, so packed documents would attend across each other) are both rejected by `select_data_collator` when `use_context_parallel=True` — use the standard padded collator with `pad_to_multiple_of=cp_size` ([Context Parallelism](../parallelism/context-parallelism.md)).
+`select_data_collator` refuses both multi-document collators under CP: padding-free rows vary in length, and the Ulysses attention path has no per-document boundaries, so packed documents would attend across each other. Use the padded collator with `pad_to_multiple_of=cp_size` ([Context Parallelism](../parallelism/context-parallelism.md)).
 
-PP rejects padding-free: its flattened width varies every step, while the pipeline's point-to-point buffers freeze after the first. Packing runs under PP at one packed row per microbatch, each stage rebuilding the segment markers its conv / linear-attention layers read, except where such layers read no boundary at all: GLM-5 Next and Inkling in the PP roster ([PP packing](../parallelism/pipeline-parallelism.md#packing)).
+Padding-free does not run under PP, because the flattened width varies every step while the pipeline's point-to-point buffers keep the first step's shape. Packing runs under PP at one packed row per microbatch, outside the families whose layers read no document boundary ([PP packing](../parallelism/pipeline-parallelism.md#packing)).
 
 ## When to use each
 
-- **avg > 80% of max_length** — use standard.
-- **avg << max_length** — packing (14.5× in the run above).
-- **Need CP** — standard padding only; both packing and padding-free are rejected.
-- **Want to skip padding FLOPs without cross-sequence boundaries** — padding-free.
+- Use padded batches when the mean row fills more than about 80% of `max_length`, and under CP.
+- Use packing when rows are much shorter than `max_length` (14.5× in the run above).
+- Use padding-free to skip the padding FLOPs while each sample stays its own sequence.
 
 ## Running benchmarks
 

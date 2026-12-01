@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""A resumed from-scratch run restores its checkpoint and never draws again (issue #146). Under EP, CP and TP the policy
+"""A resumed from-scratch run restores its checkpoint and never draws again. Under EP, CP and TP the policy
 loads from the resume checkpoint and the trainer skips its weight reload, so a draw there would train on fresh random
 weights. A GptOss run's sinks keep the from-scratch handling they started with."""
 
@@ -76,19 +76,19 @@ def test_a_resume_that_loads_from_its_checkpoint_reads_it_and_does_not_draw(tmp_
     )
     assert seen["init_from_scratch"] is False, "a redraw here would train on fresh random weights"
     assert seen["init_seed"] is None
-    assert seen["resumed_from_scratch"] is True, "the run's GptOss sinks must keep their from-scratch handling"
+    assert seen["sinks_drawn"] is True, "the run's GptOss sinks must keep their from-scratch handling"
 
 
 def test_a_fresh_run_draws_keyed_on_its_seed(tmp_path, monkeypatch):
     seen = _load_kwargs(tmp_path, monkeypatch, resume=False, ep_size=8)
-    assert (seen["init_from_scratch"], seen["init_seed"], seen["resumed_from_scratch"]) == (True, SEED, False)
+    assert (seen["init_from_scratch"], seen["init_seed"], seen["sinks_drawn"]) == (True, SEED, True)
 
 
 def test_a_data_parallel_resume_draws_and_leaves_the_restore_to_the_trainer(tmp_path, monkeypatch):
     """The trainer restores this resume's checkpoint over the built model, so the build is the run's own draw."""
     seen = _load_kwargs(tmp_path, monkeypatch, resume=True, use_grouped_gemm=False)
     assert seen["model_name_or_path"] == seen["base"], "premise: a data-parallel resume builds from the base"
-    assert (seen["init_from_scratch"], seen["init_seed"], seen["resumed_from_scratch"]) == (True, SEED, False)
+    assert (seen["init_from_scratch"], seen["init_seed"], seen["sinks_drawn"]) == (True, SEED, True)
 
 
 def _tiny_gpt_oss_config() -> GptOssConfig:
@@ -105,7 +105,7 @@ def _tiny_gpt_oss_config() -> GptOssConfig:
     )
 
 
-def _sinks_after_load(*, init_from_scratch: bool, resumed_from_scratch: bool) -> tuple[str, list[torch.Tensor]]:
+def _sinks_after_load(*, init_from_scratch: bool, sinks_drawn: bool) -> tuple[str, list[torch.Tensor]]:
     """The backend and the sinks a GptOss load under the default ``reset_sinks: true`` ends with, the checkpoint's
     sinks set to known values."""
     config = _tiny_gpt_oss_config()
@@ -139,15 +139,15 @@ def _sinks_after_load(*, init_from_scratch: bool, resumed_from_scratch: bool) ->
             attn_implementation="eager",
             init_from_scratch=init_from_scratch,
             init_seed=SEED if init_from_scratch else None,
-            resumed_from_scratch=resumed_from_scratch,
+            sinks_drawn=sinks_drawn,
             trust_remote_code=False,
         )
     return built["backend"], [layer.self_attn.sinks.detach().clone() for layer in loaded.model.layers]
 
 
 def test_a_resumed_from_scratch_gpt_oss_keeps_its_trained_sinks():
-    backend, sinks = _sinks_after_load(init_from_scratch=False, resumed_from_scratch=True)
-    scratch_backend, scratch_sinks = _sinks_after_load(init_from_scratch=True, resumed_from_scratch=False)
+    backend, sinks = _sinks_after_load(init_from_scratch=False, sinks_drawn=True)
+    scratch_backend, scratch_sinks = _sinks_after_load(init_from_scratch=True, sinks_drawn=False)
     assert backend == scratch_backend, "the resume must run the backend the from-scratch run trained under"
     assert all(torch.equal(s, torch.full_like(s, 0.25)) for s in sinks), "reset_sinks neutralized the trained sinks"
     assert all(torch.equal(a, b) for a, b in zip(sinks, scratch_sinks, strict=True))
@@ -155,7 +155,7 @@ def test_a_resumed_from_scratch_gpt_oss_keeps_its_trained_sinks():
 
 def test_a_resumed_pretrained_gpt_oss_still_neutralizes_its_sinks():
     """The control: the same load without the flag resets the sinks, so the test above can see a reset."""
-    _, sinks = _sinks_after_load(init_from_scratch=False, resumed_from_scratch=False)
+    _, sinks = _sinks_after_load(init_from_scratch=False, sinks_drawn=False)
     assert not any(torch.equal(s, torch.full_like(s, 0.25)) for s in sinks)
 
 

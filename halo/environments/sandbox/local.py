@@ -15,19 +15,21 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import IO
 
 from halo.env import env_int
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
 from halo.environments.sandbox.languages import INTERPRETER_PLACEHOLDER, LanguageSpec, require_language, utf8_encodable
 from halo.environments.sandbox.limits import (
     LOCAL_FSIZE_LIMIT,
-    LOCAL_NPROC_LIMIT,
-    RLIMIT_CPU_SLACK_SECONDS,
     SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     SANDBOX_DEFAULT_COMPILE_TIMEOUT,
     SANDBOX_DEFAULT_MEMORY_MB,
     TAMPERED_WORKDIR_RETURNCODE,
+    Limits,
+    ProgramLimits,
     build_program_env,
+    resolve_rlimits,
 )
 from halo.environments.sandbox.results import (
     COMMAND_NOT_FOUND_RETURNCODE,
@@ -37,12 +39,22 @@ from halo.environments.sandbox.results import (
     compile_failure_verdict,
     compile_limit_verdict,
 )
-from halo.environments.sandbox.workspace import Entry, Owner, SessionPathError, Workspace
+from halo.environments.sandbox.workspace import Owner, PreparedEntry, SessionPathError, Workspace
 from halo.hardware import available_cpu_count
 
-_PYTHON_INTERPRETER = sys.executable or "python"
+PYTHON_INTERPRETER = sys.executable or "python"
 # As tool descriptions name it (``CPython 3.12``).
 _PYTHON_RUNTIME = f"{platform.python_implementation()} {sys.version_info.major}.{sys.version_info.minor}"
+# Per rlimit, its bash ``ulimit`` option and how many of the rlimit's units one of the option's holds (KiB outside
+# POSIX mode).
+_ULIMIT_OPTIONS = {
+    resource.RLIMIT_CPU: ("t", 1),
+    resource.RLIMIT_FSIZE: ("f", 1024),
+    resource.RLIMIT_CORE: ("c", 1024),
+    resource.RLIMIT_AS: ("v", 1024),
+    resource.RLIMIT_NPROC: ("u", 1),
+    resource.RLIMIT_STACK: ("s", 1024),
+}
 
 # Seconds a launch (limit shell, bubblewrap's namespaces and mounts) may take to reach the program before the run
 # is lost to the host. The program's time limit starts where the launch ends.
@@ -79,13 +91,32 @@ class ExecutionGate:
 sandbox_execution_gate = ExecutionGate(_resolve_execution_slots())
 
 
-def _captured_text(capture) -> str:
+@contextmanager
+def stdio_files(stdin: str) -> Iterator[tuple[IO[bytes], IO[bytes], IO[bytes]]]:
+    """A run's stdin (written and rewound), stdout and stderr as temp files: nothing left running holds the run open,
+    and ``RLIMIT_FSIZE`` ends an output flood as the program's own failure."""
+    with tempfile.TemporaryFile() as feed, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        # A model-written stdin can hold a lone surrogate.
+        feed.write(utf8_encodable(stdin).encode("utf-8"))
+        feed.seek(0)
+        yield feed, out, err
+
+
+def captured_text(capture) -> str:
     """Decoded with replacement, so non-UTF-8 output (C++ UB, a binary dump) is judged, not lost to a decode error."""
     capture.seek(0)
     return capture.read(LOCAL_FSIZE_LIMIT).decode("utf-8", errors="replace")
 
 
-def _readable_within(fds: tuple[int, ...], timeout: float) -> bool:
+def require_run_timeout(timeout: float) -> float:
+    """``timeout`` once a finite number of seconds > 0: poll() reads a negative one as none, and the host would wait as
+    long as the program runs."""
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(f"a run's timeout must be a finite number of seconds > 0, got {timeout!r}")
+    return timeout
+
+
+def readable_within(fds: tuple[int, ...], timeout: float) -> bool:
     # poll, not select: a busy host hands out descriptors past select's FD_SETSIZE.
     poller = select.poll()
     for fd in fds:
@@ -99,11 +130,11 @@ def _exited_within(pid: int, timeout: float, marker_fd: int | None = None) -> bo
     :data:`LAUNCH_TIMEOUT_SECONDS` raises :class:`SandboxInfraError`."""
     pidfd = os.pidfd_open(pid)
     try:
-        if marker_fd is not None and not _readable_within((marker_fd, pidfd), LAUNCH_TIMEOUT_SECONDS):
+        if marker_fd is not None and not readable_within((marker_fd, pidfd), LAUNCH_TIMEOUT_SECONDS):
             raise SandboxInfraError(
                 f"the sandbox launch did not reach the program within {LAUNCH_TIMEOUT_SECONDS:g} s"
             )
-        return _readable_within((pidfd,), timeout)
+        return readable_within((pidfd,), timeout)
     finally:
         os.close(pidfd)
 
@@ -123,12 +154,6 @@ def _start_marker() -> Iterator[tuple[int, int]]:
     finally:
         os.close(read_fd)
         os.close(write_fd)
-
-
-def _stack_limit_kib(stack_mb: int) -> int:
-    hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
-    kib = stack_mb * 1024
-    return kib if hard == resource.RLIM_INFINITY else min(kib, hard // 1024)
 
 
 class LocalSubprocessSandbox(SandboxExecutor):
@@ -152,9 +177,11 @@ class LocalSubprocessSandbox(SandboxExecutor):
         compile_timeout: float = SANDBOX_DEFAULT_COMPILE_TIMEOUT,
         compile_memory_limit_mb: int = SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
     ):
-        self.memory_limit_mb = memory_limit_mb
-        self.compile_timeout = compile_timeout
-        self.compile_memory_limit_mb = compile_memory_limit_mb
+        self.limits = ProgramLimits(
+            memory_limit_mb=memory_limit_mb,
+            compile_timeout=compile_timeout,
+            compile_memory_limit_mb=compile_memory_limit_mb,
+        )
         # Every run waits through a pidfd; where refused, each run would fail as a backend error and void its episode.
         try:
             os.close(os.pidfd_open(os.getpid()))
@@ -165,10 +192,8 @@ class LocalSubprocessSandbox(SandboxExecutor):
                 "'remote' sandbox backend."
             ) from exc
 
-    def open_session(self) -> "_LocalSession":
-        workspace = Workspace(tempfile.mkdtemp(prefix="halo_sandbox_"), self.program_owner)
-        workspace.hand_over()
-        return _LocalSession(workspace, self)
+    def open_session(self) -> "LocalSession":
+        return LocalSession(self._new_workspace(), self)
 
     def toolchain(self, language: str) -> str | None:
         """A tool description's phrase for ``language``: compile flags, Python runtime, or ``None`` if run off PATH."""
@@ -181,6 +206,11 @@ class LocalSubprocessSandbox(SandboxExecutor):
             return f"runs on {_PYTHON_RUNTIME}"
         return None
 
+    def _new_workspace(self) -> Workspace:
+        workspace = Workspace(tempfile.mkdtemp(prefix="halo_sandbox_"), self.program_owner)
+        workspace.hand_over()
+        return workspace
+
     def _wrap_command(self, argv: list[str], workdir: str) -> list[str]:
         """Isolation-launcher hook; bubblewrap overrides it."""
         return argv
@@ -190,23 +220,29 @@ class LocalSubprocessSandbox(SandboxExecutor):
         The local backend adopts nothing; bubblewrap overrides this."""
 
     @staticmethod
-    def _limit_wrap(
-        argv: list[str], cpu_seconds: int, memory_mb: int, nproc: int | None = None, stack_mb: int | None = None
-    ) -> list[str]:
-        """``argv`` behind a shell that applies the run's RLIMITs through ``ulimit``, then ``exec``s it.
-        A ``preexec_fn`` would force CPython's ``fork`` path, copying the parent's page tables per run; the kernel
-        carries the limits into a bwrap jail."""
-        # bash ulimit units (outside POSIX mode): -t CPU seconds; -f, -v, -s KiB; -u processes. -c 0, or the host's
-        # crash handler stores a core at its full size.
-        limits = [f"ulimit -t {cpu_seconds}", f"ulimit -f {LOCAL_FSIZE_LIMIT // 1024}", "ulimit -c 0"]
-        if memory_mb:
-            limits.append(f"ulimit -v {memory_mb * 1024}")
-        if nproc:
-            limits.append(f"ulimit -u {nproc}")
-        if stack_mb:
-            limits.append(f"ulimit -s {_stack_limit_kib(stack_mb)}")
-        script = "; ".join(limits) + '; exec "$@"'
-        return ["/bin/bash", "-c", script, "halo-sandbox", *argv]
+    def _limit_wrap(argv: list[str], limits: Limits) -> list[str]:
+        """``argv`` behind a shell that applies ``limits`` through ``ulimit``, then ``exec``s it. A ``preexec_fn`` would
+        force CPython's ``fork`` path, copying the parent's page tables per run; the kernel carries the limits into a
+        bwrap jail."""
+        settings = []
+        for kind, value in resolve_rlimits(limits).items():
+            option, unit = _ULIMIT_OPTIONS[kind]
+            settings.append(f"ulimit -{option} {value // unit}")
+        return ["/bin/bash", "-c", "; ".join(settings) + '; exec "$@"', "halo-sandbox", *argv]
+
+    @staticmethod
+    def _run_argv(spec: LanguageSpec) -> list[str]:
+        return [PYTHON_INTERPRETER if token == INTERPRETER_PLACEHOLDER else token for token in spec.run_argv]
+
+    @staticmethod
+    def _program_result(stdout: str, stderr: str, returncode: int | None, timed_out: bool) -> SandboxResult:
+        """SIGXCPU (the backstop) is reported as a timeout so callers bucket it as TLE."""
+        return SandboxResult(
+            stdout=stdout or "",
+            stderr=stderr or "",
+            returncode=None if timed_out else returncode,
+            timed_out=timed_out or returncode == -signal.SIGXCPU,
+        )
 
     def _run_in_new_session(
         self,
@@ -217,21 +253,13 @@ class LocalSubprocessSandbox(SandboxExecutor):
         cwd: str,
         env: dict[str, str],
         started: tuple[int, int] | None = None,
+        inherited: tuple[int, ...] = (),
     ) -> tuple[str, str, int | None, bool]:
-        """Run ``argv`` in its own session; returns ``(stdout, stderr, returncode, timed_out)``.
-
-        The group is SIGKILLed whenever the run ends, after the leader exits too (a child left in it would outlive
-        the run) and before the leader is reaped, while its zombie holds the group's id. Stdio are temp files: nothing
-        left running holds the run open, and ``RLIMIT_FSIZE`` ends an output flood as the program's own failure. With
-        ``started`` (:func:`_start_marked`), ``timeout`` runs from the program's start.
-        """
-        # poll() reads a negative timeout as none: the host would wait as long as the program runs.
-        if not (math.isfinite(timeout) and timeout > 0):
-            raise ValueError(f"a run's timeout must be a finite number of seconds > 0, got {timeout!r}")
-        with tempfile.TemporaryFile() as feed, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            # A model-written stdin can hold a lone surrogate.
-            feed.write(utf8_encodable(stdin).encode("utf-8"))
-            feed.seek(0)
+        """Run ``argv`` in its own session, handing it the ``inherited`` descriptors; returns ``(stdout, stderr,
+        returncode, timed_out)``. The group is ended with the run (:meth:`_end_group`). With ``started``
+        (:func:`_start_marked`), ``timeout`` runs from the program's start."""
+        require_run_timeout(timeout)
+        with stdio_files(stdin) as (feed, out, err):
             proc = subprocess.Popen(
                 argv,
                 stdin=feed,
@@ -240,15 +268,20 @@ class LocalSubprocessSandbox(SandboxExecutor):
                 cwd=cwd,
                 env=env,
                 start_new_session=True,
-                pass_fds=(started[1],) if started else (),
+                pass_fds=(*inherited, started[1]) if started else inherited,
             )
             try:
                 timed_out = not _exited_within(proc.pid, timeout, started[0] if started else None)
             finally:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-                self._reap_adopted(proc.pid)
-            return _captured_text(out), _captured_text(err), proc.returncode, timed_out
+                self._end_group(proc)
+            return captured_text(out), captured_text(err), proc.returncode, timed_out
+
+    def _end_group(self, proc: subprocess.Popen) -> None:
+        """SIGKILL the group ``proc`` leads, after the leader exits too (a child left in it would outlive the run) and
+        before the leader is reaped, while its zombie holds the group's id; then reap the leader and what it left."""
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        self._reap_adopted(proc.pid)
 
     @staticmethod
     def _child_env(workdir: str) -> dict[str, str]:
@@ -276,19 +309,14 @@ class LocalSubprocessSandbox(SandboxExecutor):
     def _compile(self, workdir: str, spec: LanguageSpec) -> SandboxResult | None:
         """Build the written source; None on success. A rejection or a build past ``compile_timeout`` is the source's
         verdict (``compile_failed``); a missing compiler sets ``error``."""
-        compile_argv = self._wrap_command(list(spec.compile_argv), workdir)
-        compile_argv = self._limit_wrap(
-            compile_argv,
-            int(math.ceil(self.compile_timeout + RLIMIT_CPU_SLACK_SECONDS)),
-            self.compile_memory_limit_mb,
-        )
+        compile_argv = self._limit_wrap(self._wrap_command(list(spec.compile_argv), workdir), self.limits.for_build())
         with sandbox_execution_gate.slot():
             stdout, stderr, returncode, timed_out = self._run_in_new_session(
-                compile_argv, stdin="", timeout=self.compile_timeout, cwd=workdir, env=self._child_env(workdir)
+                compile_argv, stdin="", timeout=self.limits.compile_timeout, cwd=workdir, env=self._child_env(workdir)
             )
         if timed_out:
             # The compile holds an execution slot, so an overrun is the source's doing, not a starved host.
-            return compile_limit_verdict(f"compilation timed out after {self.compile_timeout:g} s")
+            return compile_limit_verdict(f"compilation timed out after {self.limits.compile_timeout:g} s")
         if returncode == COMMAND_NOT_FOUND_RETURNCODE:
             return SandboxResult(error=f"compiler not found: {spec.compile_argv[0]!r}", stderr=stderr.strip())
         if returncode != 0:
@@ -298,32 +326,17 @@ class LocalSubprocessSandbox(SandboxExecutor):
     def _run_program(self, workdir: str, spec: LanguageSpec, *, stdin: str, timeout: float) -> SandboxResult:
         """Run the built program, ``timeout`` measured from its start. The launch before it (on bubblewrap, jail
         setup queueing on a host-wide kernel lock) is the host's cost."""
-        run_argv = [_PYTHON_INTERPRETER if tok == INTERPRETER_PLACEHOLDER else tok for tok in spec.run_argv]
         # The marker's pipe opens inside the slot, so waiting runs hold no descriptors.
         with sandbox_execution_gate.slot(), _start_marker() as started:
-            run_argv = self._wrap_command(_start_marked(run_argv, started[1]), workdir)
-            # A compiled program's stack gets the whole memory limit, as on a contest judge. An interpreter's does
-            # not: glibc sizes every thread's stack by that limit and each worker thread would take it.
-            run_argv = self._limit_wrap(
-                run_argv,
-                int(math.ceil(timeout + RLIMIT_CPU_SLACK_SECONDS)),
-                self.memory_limit_mb,
-                nproc=LOCAL_NPROC_LIMIT,
-                stack_mb=self.memory_limit_mb if spec.is_compiled else None,
-            )
+            run_argv = self._wrap_command(_start_marked(self._run_argv(spec), started[1]), workdir)
+            run_argv = self._limit_wrap(run_argv, self.limits.for_run(spec, timeout))
             stdout, stderr, returncode, timed_out = self._run_in_new_session(
                 run_argv, stdin=stdin, timeout=timeout, cwd=workdir, env=self._child_env(workdir), started=started
             )
-        # SIGXCPU (the backstop) is reported as a timeout so callers bucket it as TLE.
-        return SandboxResult(
-            stdout=stdout or "",
-            stderr=stderr or "",
-            returncode=None if timed_out else returncode,
-            timed_out=timed_out or returncode == -signal.SIGXCPU,
-        )
+        return self._program_result(stdout, stderr, returncode, timed_out)
 
 
-class _LocalSession(SandboxSession):
+class LocalSession(SandboxSession):
     """Persistent working directory: source and build survive between turns, and a compiled program reruns from its
     binary while language, source and ``files`` stay the same. A removed ``workdir`` is recreated empty; a link or
     file in its place breaks the session (:class:`SandboxAgentFault`), since any path under it could reach the host."""
@@ -333,8 +346,10 @@ class _LocalSession(SandboxSession):
         self._executor = executor
         # Build key and compile verdict (None = built, runnable).
         self._build: tuple[_BuildKey, SandboxResult | None] | None = None
-        # What reset_to_prepared keeps; typed so an entry the program swapped for a link is dropped.
-        self._prepared_entries: set[Entry] | None = None
+        # What reset_to_prepared returns the working directory to.
+        self._prepared: list[PreparedEntry] | None = None
+        # write_file's inputs by path, which a reset writes again: no prepare does.
+        self._inputs: dict[str, str] = {}
 
     @property
     def workdir(self) -> str:
@@ -349,18 +364,22 @@ class _LocalSession(SandboxSession):
         language: str = "python",
         files: dict[str, str] | None = None,
     ) -> SandboxResult:
+        spec, refused = self._ready(code, language, files)
+        if refused is not None:
+            return refused
+        result = self._executor._run_program(self.workdir, spec, stdin=stdin, timeout=timeout)
+        return self._ensure_workspace() or result
+
+    def _ready(
+        self, code: str, language: str, files: dict[str, str] | None
+    ) -> tuple[LanguageSpec | None, SandboxResult | None]:
+        """``language``'s spec and None once ``code`` is written and built, or the result refusing the run: an unknown
+        language, a replaced working directory, an unsafe or tampered write, the compile's verdict."""
         try:
             spec = require_language(language)
         except ValueError as exc:
-            return SandboxResult(error=str(exc))
-        broken = self._ensure_workspace()
-        if broken is not None:
-            return broken
-        failure = self._prepare(spec, code, files)
-        if failure is not None:
-            return failure
-        result = self._executor._run_program(self.workdir, spec, stdin=stdin, timeout=timeout)
-        return self._ensure_workspace() or result
+            return None, SandboxResult(error=str(exc))
+        return spec, self._ensure_workspace() or self._prepare(spec, code, files)
 
     def _ensure_workspace(self) -> SandboxResult | None:
         """None once the working directory is usable (recreated empty if the program removed it), or the agent fault
@@ -371,7 +390,7 @@ class _LocalSession(SandboxSession):
             os.makedirs(self.workdir, mode=0o700, exist_ok=True)
             self.workspace.hand_over()
             self._build = None
-            self._prepared_entries = None
+            self._prepared = None
             return None
         if stat.S_ISDIR(mode):
             return None
@@ -400,21 +419,28 @@ class _LocalSession(SandboxSession):
             self._build = (key, failure)
         else:
             failure = None
-        self._prepared_entries = self.workspace.entries()
+        self._prepared = self.workspace.record()
         return failure
 
     def reset_to_prepared(self) -> None:
+        """Return the working directory to what the last prepare left (:meth:`Workspace.reset_to`). A prepared entry
+        the run changed (a replaced ``./main``, a source rewritten in place or given an extended attribute) drops the
+        build, so the next prepare writes the source and files and builds afresh; a :meth:`write_file` input it changed
+        is written again from what was written."""
         # A replaced working directory lists whatever it now points at; the next run reports the fault.
-        if self._ensure_workspace() is not None or self._prepared_entries is None:
+        if self._ensure_workspace() is not None or self._prepared is None:
             return
-        self.workspace.keep_only(self._prepared_entries)
+        if self.workspace.reset_to(self._prepared, self._inputs):
+            self._build = None
 
     def write_file(self, path: str, content: str) -> None:
         self.reject_unsafe_path(path)
         self._require_intact()
         self._build = None
-        self._prepared_entries = None
-        self.workspace.write(path, utf8_encodable(content))
+        self._prepared = None
+        content = utf8_encodable(content)
+        self.workspace.write(path, content)
+        self._inputs[path] = content
 
     def read_file(self, path: str) -> str | None:
         """The file's text, or ``None`` when ``path`` is not a regular file, so a planted link never carries a host

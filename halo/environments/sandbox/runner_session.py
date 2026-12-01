@@ -1,23 +1,13 @@
 """The trainer's side of the program runner: a session that sends Requests through a backend's sandbox and reads the
 Replies as verdicts. A backend supplies :meth:`RunnerSession.exchange`."""
 
-import functools
-import math
-import re
 import signal
 from abc import abstractmethod
 from dataclasses import dataclass
-from pathlib import Path
 
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxSession
 from halo.environments.sandbox.languages import INTERPRETER_PLACEHOLDER, LanguageSpec, require_language, utf8_encodable
-from halo.environments.sandbox.limits import (
-    LOCAL_FSIZE_LIMIT,
-    LOCAL_NPROC_LIMIT,
-    RLIMIT_CPU_SLACK_SECONDS,
-    TAMPERED_WORKDIR_RETURNCODE,
-    build_program_env,
-)
+from halo.environments.sandbox.limits import TAMPERED_WORKDIR_RETURNCODE, ProgramLimits, build_program_env
 from halo.environments.sandbox.results import (
     COMMAND_NOT_FOUND_RETURNCODE,
     SandboxInfraError,
@@ -29,37 +19,26 @@ from halo.environments.sandbox.runner_messages import (
     Command,
     FileContent,
     FileList,
-    Limits,
     ListFiles,
     Outcome,
     ProgramRan,
     ReadFile,
     Reply,
     Request,
+    Reset,
     RunProgram,
     SourceFile,
     Tampered,
     WriteFile,
     decode,
 )
-from halo.environments.sandbox.workspace import Entry, SessionPathError
+from halo.environments.sandbox.workspace import PreparedEntry, SessionPathError
 
 # Seconds a call may take beyond the program's own time limits: transport and the runner's start.
 EXCHANGE_OVERHEAD_SECONDS = 30.0
 # The users programs run as, within the 16 bits a user-namespaced container maps.
 SESSION_UIDS = range(20_000, 60_000)
 LOST_FILES = "the sandbox was replaced and the files this session wrote are gone"
-MIB = 1024 * 1024
-
-_RUNNER_FILES = ("workspace.py", "runner_messages.py", "program_runner.py")
-_HALO_IMPORT = re.compile(r"^from halo\.[\w.]+ import (\([^)]*\)|[^\n(]*)\n", re.MULTILINE)
-
-
-@functools.cache
-def runner_source() -> str:
-    """The runner and the modules it uses as one file: a sandbox has no ``halo`` package to import them from."""
-    sources = [Path(__file__).with_name(name).read_text(encoding="utf-8") for name in _RUNNER_FILES]
-    return "\n".join(_HALO_IMPORT.sub("", source) for source in sources)
 
 
 def decode_reply(text: str) -> Reply:
@@ -70,32 +49,6 @@ def decode_reply(text: str) -> Reply:
     if not isinstance(reply, Reply):
         raise SandboxInfraError("sandbox runner returned malformed output")
     return reply
-
-
-@dataclass(frozen=True)
-class ProgramLimits:
-    memory_limit_mb: int
-    compile_timeout: float
-    compile_memory_limit_mb: int
-
-    def for_run(self, spec: LanguageSpec, timeout: float) -> Limits:
-        memory_bytes = self.memory_limit_mb * MIB if self.memory_limit_mb else None
-        return Limits(
-            cpu_seconds=math.ceil(timeout + RLIMIT_CPU_SLACK_SECONDS),
-            file_bytes=LOCAL_FSIZE_LIMIT,
-            memory_bytes=memory_bytes,
-            stack_bytes=memory_bytes if spec.is_compiled else None,
-            processes=LOCAL_NPROC_LIMIT,
-        )
-
-    def for_build(self) -> Limits:
-        return Limits(
-            cpu_seconds=math.ceil(self.compile_timeout + RLIMIT_CPU_SLACK_SECONDS),
-            file_bytes=LOCAL_FSIZE_LIMIT,
-            memory_bytes=self.compile_memory_limit_mb * MIB if self.compile_memory_limit_mb else None,
-            stack_bytes=None,
-            processes=None,
-        )
 
 
 @dataclass(frozen=True)
@@ -123,7 +76,9 @@ class RunnerSession(SandboxSession):
         self.limits = limits
         self.interpreter = interpreter
         self._build: Build | None = None
-        self._prepared: list[Entry] | None = None
+        self._prepared: list[PreparedEntry] | None = None
+        # write_file's inputs by path, which a reset writes again: no prepare does.
+        self._inputs: dict[str, str] = {}
         self._reset_pending = False
         self._wrote_files = False
         self._lost_files = False
@@ -185,10 +140,12 @@ class RunnerSession(SandboxSession):
     def write_file(self, path: str, content: str) -> None:
         self.reject_unsafe_path(path)
         self._build = None
-        result = self._send(WriteFile(SourceFile(path, utf8_encodable(content))))
+        content = utf8_encodable(content)
+        result = self._send(WriteFile(SourceFile(path, content)))
         self._prepared = None
         if isinstance(result, Tampered):
             raise SessionPathError(result.reason)
+        self._inputs[path] = content
         self._wrote_files = True
 
     def read_file(self, path: str) -> str | None:
@@ -212,15 +169,14 @@ class RunnerSession(SandboxSession):
 
     def _send(self, operation, *, deadline: float = EXCHANGE_OVERHEAD_SECONDS):
         self.raise_if_files_lost()
-        request = Request(
-            workdir=self.workdir,
-            uid=self.uid,
-            closed_workdirs=[],
-            keep_only=self._prepared if self._reset_pending else None,
-            operation=operation,
-        )
+        reset = None
+        if self._reset_pending:
+            reset = Reset(self._prepared, [SourceFile(path, content) for path, content in self._inputs.items()])
+        request = Request(workdir=self.workdir, uid=self.uid, closed_workdirs=[], reset=reset, operation=operation)
         reply = self.exchange(request, deadline=deadline)
         self._reset_pending = False
+        if reply.reset_changed:
+            self._build = None
         if reply.new_workspace:
             self.directory_lost()
             self.raise_if_files_lost()
@@ -241,7 +197,7 @@ class RunnerSession(SandboxSession):
             if build_verdict is not None:
                 return build_verdict
         if ran.build is not None or not spec.is_compiled:
-            self._prepared = ran.entries
+            self._prepared = ran.prepared
         return SandboxResult(
             stdout=ran.run.stdout,
             stderr=ran.run.stderr,

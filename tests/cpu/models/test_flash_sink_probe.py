@@ -110,7 +110,8 @@ def test_the_warmup_compiles_both_entry_points(warmed):
     """Warming only the dense kernel leaves the varlen one to JIT-compile on the first packed step.
     One rank stalls ~10s while its peers run ahead into the next collective."""
     warm_fa4_kernels(_fa4_model(), dtype=torch.bfloat16, device=torch.device("cpu"))
-    assert [call["entry"] for call in warmed.calls] == ["dense", "varlen"]
+    # At each warm-up length, a forward without grad, then a training call under each of FA4's backward packing choices.
+    assert [call["entry"] for call in warmed.calls] == (["dense"] * 3 + ["varlen"] * 3) * 2
 
     varlen = next(call for call in warmed.calls if call["entry"] == "varlen")
     # A real two-document cu_seqlens, so the compiled kernel is the one packing dispatches.
@@ -150,7 +151,7 @@ def test_the_warmup_compiles_the_mla_head_widths(warmed, qk_nope_head_dim, qk_ro
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
 
     qk_width = qk_nope_head_dim + qk_rope_head_dim
-    assert len(warmed.calls) == 2
+    assert {call["entry"] for call in warmed.calls} == {"dense", "varlen"}
     for call in warmed.calls:
         assert (call["q"].shape[-1], call["k"].shape[-1], call["v"].shape[-1]) == (qk_width, qk_width, qk_width)
         assert call["kwargs"]["softmax_scale"] == qk_width**-0.5

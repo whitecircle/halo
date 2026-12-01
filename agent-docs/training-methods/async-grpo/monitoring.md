@@ -81,7 +81,7 @@ TRL's unnamespaced `step_time` times only its own `training_step` body, so it le
 
 ### Phase times
 
-`log_phase_times: true` on the online and environmental trainers logs where each optimizer step's wall time goes, as `phase_time/<phase>_s` (the mean over the ranks) and `phase_time/<phase>_max_s` (the slowest rank), seconds per step averaged since the last log. Each phase is its own time, less the phases nested in it, so the keys add up to the step's wall time. The slowest-rank key shows skew the mean hides: an EP rank waiting on a hot peer, or one rank's slow rollout.
+`log_phase_times: true` on the online and environmental trainers logs where each optimizer step's wall time goes, in seconds per step averaged since the last log. `phase_time/<phase>_s` is the mean over the ranks and `phase_time/<phase>_max_s` the slowest rank. Each phase is its own time, less the phases nested in it, so the `_s` keys add up to the ranks' mean step wall time. The `_max_s` keys can each come from a different rank, so their sum can exceed any rank's step time. The slowest-rank key shows skew the mean hides: an EP rank waiting on a hot peer, or one rank's slow rollout.
 
 | Phase | Time between |
 |---|---|
@@ -128,7 +128,7 @@ The environment's components (all but the trainer's charges) sum exactly to its 
 
 ## Saved trajectories
 
-`save_completions` (default on) writes the rollouts since the previous log as one part per rank, `<output_dir>/completions/completions_<step>/rank<NN>.parquet` (the rank zero-padded to the world's width), each holding that rank's own episodes; a step's directory is its record and reads back whole with `pd.read_parquet("completions/completions_00010")`. Eval rounds write `completions_<step>_eval/`, whose parts together hold the whole eval set. Under TP or ETP each group's leader writes the group's episodes, once. A `completions` table is logged when wandb is in `report_to`.
+`save_completions` (default on) writes the rollouts since the previous log as one part per rank, `<output_dir>/completions/completions_<step>/rank<NN>.parquet` (the rank zero-padded to the world's width), each holding that rank's own episodes. A step's directory is its record and reads back whole with `pd.read_parquet("completions/completions_00010")`. Eval rounds write `completions_<step>_eval/`, whose parts together hold the whole eval set. Under TP or ETP each group's leader writes the group's episodes, once. A `completions` table is logged when wandb is in `report_to`.
 
 | Column | Holds |
 |---|---|
@@ -138,7 +138,7 @@ The environment's components (all but the trainer's charges) sum exactly to its 
 | `reward_components` | The settled `reward/*` components, as JSON |
 | `reward_details` | Each scored term's rationale by term name, such as a veto judge's fired checks and quotes |
 
-Both JSON columns are `{}` when empty. TRL's `log_completions` controls only the console table, which prints `num_completions_to_print` rows. The console and wandb tables read a sample gathered to global rank 0, `ceil(num_completions_to_print / world size)` rows from each rank with the text cut to 8,000 characters a cell; leaving `num_completions_to_print` unset sends every row, so set it on a large run. The parquet parts keep every row and the full text.
+Both JSON columns are `{}` when empty. TRL's `log_completions` controls only the console table, which prints `num_completions_to_print` rows. The console and wandb tables read a sample gathered to global rank 0, `ceil(num_completions_to_print / world size)` rows from each rank with the text cut to 8,000 characters a cell. Leaving `num_completions_to_print` unset sends every row, so set it on a large run. The parquet parts keep every row and the full text.
 
 ### Cut tool calls
 
@@ -151,7 +151,7 @@ That text still holds any call written before it in the turn.
 
 ### Writer rank
 
-Every rank writes its own part into its node's `output_dir`, so no rank gathers another's trajectories and a node's directory holds its own ranks' parts on per-node storage; only the tables' sample reaches global rank 0. A failed write (a full disk, a wandb outage) fails the step on every rank.
+Every rank but a TP or ETP follower writes its own part into its node's `output_dir`, so no rank gathers another's trajectories, and on per-node storage a node's directory holds its own ranks' parts. Only the tables' sample reaches global rank 0. A failed write (a full disk, a wandb outage) fails the step on every rank.
 
 ## Halts
 
@@ -164,7 +164,7 @@ Four rules end a run whose rounds train on nothing or on a biased sample, each r
 | `episode_error_rate_limit` | the world-wide `episode/error_rate` of a train round stays over it (0.5) for `episode_error_round_limit` rounds (3) in a row |
 | `tool_parser_watch_rounds` | that many rounds hold the template's tool-call opening in an assistant turn's text while the run has parsed no call ([Tool calls](episodes.md#tool-calls)) |
 
-An episode that errored or outran `request_timeout` trains as a masked row and stays out of the baseline, so a run whose slow episodes time out learns from the fast ones alone, toward short answers; half the episodes failing three rounds running is far past a grader blip. The error rate is logged as `episode/error_rate` every round, and the startup preflight times a short generation per server, refuses a server that would need over twice `request_timeout` for a full `rollout_max_tokens` turn, and warns over half of it ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)).
+An episode that errored or outran `request_timeout` trains as a masked row and stays out of the baseline, so a run whose slow episodes time out learns from the fast ones alone, toward short answers. Half the episodes failing three rounds running is far past a grader blip. The error rate is logged as `episode/error_rate` every round. The startup preflight times a short generation per server: it refuses a server that would need over twice `request_timeout` for a full `rollout_max_tokens` turn, and warns over half of it ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)).
 
 The counters of the first three, and the early-stop streaks below, are written beside the pending prefetch rounds in each checkpoint and read back on a resume, so a restart continues the patience budget instead of granting a full one. The tool-parser watch keeps no checkpoint state: a resumed run re-arms it and counts its rounds afresh.
 

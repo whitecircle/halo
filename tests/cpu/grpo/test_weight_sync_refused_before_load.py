@@ -14,6 +14,8 @@ import pytest
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, NEMOTRON_H, QWEN4_EXP
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config, reject_unsyncable_model
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from scripts.docs.markdown import github_slug, heading_text
+from tests.common.doc_links import require_doc_links
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
@@ -21,7 +23,6 @@ _ONLINE = ("scripts/training/grpo/online.py", "max_completion_length: 64\n")
 _ENVIRONMENTAL = ("scripts/training/grpo/environmental.py", "environment_type: react_math\n")
 _ROUTES = {"nemotron_h": TINY_MOE_FAMILIES["nemotron_h"], "nemotron_h_omni": TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]}
 _REFUSED = sorted(spec.model_types[0] for spec in MOE_FAMILY_SPECS if spec.weight_sync_refusal is not None)
-_DOC_LINK = re.compile(r"(agent-docs/[\w./-]+\.md)#([\w-]+)")
 
 
 def _config(model_type: str) -> types.SimpleNamespace:
@@ -97,10 +98,11 @@ def test_the_construction_gate_says_the_same_on_a_built_model(route, backend):
 
 
 def test_nemotrons_refusal_links_a_section_that_names_the_way_forward():
-    path, anchor = _DOC_LINK.search(NEMOTRON_H.weight_sync_refusal).groups()
+    [(path, anchor)] = require_doc_links(NEMOTRON_H.weight_sync_refusal)
+    assert anchor, "the refusal links a page, not the section that names the way forward"
     page = Path(REPO_ROOT, path).read_text(encoding="utf-8")
     sections = re.split(r"^## ", page, flags=re.MULTILINE)
-    section = next(body for body in sections if body.lower().replace(" ", "-").startswith(anchor))
+    section = next(body for body in sections if github_slug(heading_text(body.partition("\n")[0])) == anchor)
     assert "offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml" in section
     assert (REPO_ROOT / "examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-super-vl-gsm8k-ep8.yaml").is_file()
     for lifted_by in ("test_weight_push_exact.py", "_SYNC_EXACTNESS_SWEEP_FAMILIES", "docker/vllm/parity/fixtures"):

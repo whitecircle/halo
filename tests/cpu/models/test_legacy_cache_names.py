@@ -10,12 +10,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
+from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.distributed.pipeline_parallel.families import qwen4_exp_stream_forward
+from halo.distributed.pipeline_parallel.families import (
+    deepseek_v4_stream_forward,
+    glm5_next_stream_forward,
+    qwen4_exp_stream_forward,
+)
+from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.models.attention.tree_sparse import tree_sparse_forward
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.qwen4_exp.forwards import patch_qwen4_exp_document_forwards
-from halo.models.upstream.upstream_guard import takes_legacy_cache_names
+from halo.models.families.qwen4_exp.forwards import (
+    patch_qwen4_exp_document_forwards,
+    patch_qwen4_exp_ngram_embedding,
+)
+from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 CACHE = object()
@@ -39,6 +50,73 @@ def test_both_names_together_are_refused():
 
     with pytest.raises(ValueError, match="both `cache` and `past_key_values`"):
         forward(object(), None, cache=CACHE, past_key_values=CACHE)
+
+
+def _upstream_attention(self, hidden_states, attention_mask, cache=None, prev_topk_indices=None, **kwargs):
+    return None
+
+
+def _forwards_naming_cache() -> dict:
+    """Each toolkit forward that names ``cache``, as installed."""
+    apply_inkling2_patches()
+    patch_qwen4_exp_document_forwards()
+    patch_qwen4_exp_ngram_embedding()
+    installed = (
+        inkling2_modeling.Inkling2ShortConvolution,
+        inkling2_modeling.Inkling2DynamicShortConvolution,
+        inkling2_modeling.Inkling2SlidingDecoderLayer,
+        inkling2_modeling.Inkling2FullDecoderLayer,
+        qwen4_exp_modeling.Qwen4ExpTextNGramEmbedding,
+        qwen4_exp_modeling.Qwen4ExpTextModel,
+        qwen4_exp_modeling.Qwen4ExpTextDecoderLayer,
+        qwen4_exp_modeling.Qwen4ExpTextAttention,
+    )
+    return {
+        "deepseek_v4_stream": deepseek_v4_stream_forward,
+        "glm5_next_stream": glm5_next_stream_forward,
+        "qwen4_exp_stream": qwen4_exp_stream_forward,
+        "tree_sparse": tree_sparse_forward(_upstream_attention),
+        "fused_loss": build_lce_forward(),
+        # A checkpointing layer's replacement sits inside transformers' checkpoint wrapper.
+        **{
+            owner.__name__: owner.forward.__wrapped__
+            if issubclass(owner, GradientCheckpointingLayer)
+            else owner.forward
+            for owner in installed
+        },
+    }
+
+
+@pytest.mark.parametrize("old_name", ["past_key_values", "cache_params"])
+def test_every_forward_naming_cache_takes_the_legacy_names(subtests, old_name):
+    """Only the alias reads both names before the body runs, so each forward refuses the pair, whatever it computes."""
+    forwards = _forwards_naming_cache()
+    assert forwards
+    for name, forward in forwards.items():
+        with subtests.test(name), pytest.raises(ValueError, match=f"both `cache` and `{old_name}`"):
+            forward(object(), cache=CACHE, **{old_name: CACHE})
+
+
+def test_a_backbone_gets_the_cache_under_the_name_its_forward_declares():
+    def native(self, input_ids=None, cache=None, **kwargs):
+        """A forward transformers ships."""
+
+    def remote(self, input_ids=None, past_key_values=None, **kwargs):
+        """A remote-code forward written before the rename."""
+
+    def mamba(self, input_ids=None, cache_params=None, **kwargs):
+        """A remote-code state-space forward."""
+
+    def undeclared(self, **kwargs):
+        """A forward taking everything through ``**kwargs``."""
+
+    assert [resolve_cache_name(forward) for forward in (native, remote, mamba, undeclared)] == [
+        "cache",
+        "past_key_values",
+        "cache_params",
+        "cache",
+    ]
+    assert resolve_cache_name(takes_legacy_cache_names(native)) == "cache", "read through the alias"
 
 
 def test_the_tree_sparse_attention_hands_a_legacy_cache_to_the_upstream_forward():

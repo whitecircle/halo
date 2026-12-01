@@ -263,13 +263,24 @@ _PUSH_EXACT_REACH_ROWS = tuple(
         ("qwen4_exp_text", "sglang"),
     )
 )
-_PUSH_EXACT_DENSE_ROWS = tuple(
-    Row(
-        f"--family qwen3 --backend {backend}{layout}",
-        markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
-    )
-    for backend in ("vllm", "sglang")
-    for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+_PUSH_EXACT_DENSE_ROWS = (
+    *(
+        Row(
+            f"--family qwen3 --backend {backend}{layout}",
+            markers=("gpu", "full", "2gpu", *axes, "qwen3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+    ),
+    # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
+    *(
+        Row(
+            f"--family mistral3 --backend {backend}{reach}",
+            markers=("gpu", "full", "2gpu", "vlm", "ministral3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+        for reach in ("", " --reach")
+    ),
 )
 
 _ENV_GRPO_4GPU_ROWS = (
@@ -380,6 +391,10 @@ MANIFEST: dict[str, TestSpec] = {
                 for family in _PACKED_DEFAULT_FAMILIES
             ),
             Row("--family qwen3", markers=("gpu", "core", "1gpu", "qwen3")),
+            *(
+                Row(f"--family ministral3{attn}", markers=("gpu", "core", "1gpu", "vlm", "ministral3"))
+                for attn in ("", " --attn flash_attention_2", " --attn sdpa")
+            ),
             Row("--family qwen3_5", markers=("gpu", "core", "1gpu", "qwen3")),
             Row("--family qwen3_5_moe", markers=("gpu", "core", "1gpu", "moe", "qwen3")),
             Row("--family gemma4", markers=("gpu", "core", "1gpu", "moe", "gemma4")),
@@ -556,6 +571,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_attention_warmup_per_layer_heads.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "laguna"), timeout=900
     ),
+    # 900s: three cold FA4 warm-ups, about 100 s together on a B300, then the steps diffed after them.
+    "kernels/test_fa4_warmup_variants.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "moe", "gptoss"), timeout=900
+    ),
     "kernels/test_flex_masked_layers.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
@@ -664,21 +683,28 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_muon.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "optimizers/test_muon_fsdp.py": TestSpec(nproc=2, markers=("gpu", "full", "2gpu"), timeout=1000),
     "optimizers/test_muon_fsdp_qwen35.py": TestSpec(nproc=2, markers=("gpu", "full", "2gpu", "qwen3"), timeout=1000),
-    # init_from_scratch on every route that holds the whole model on a rank: each saves the keyed CPU draw bit for bit.
+    # init_from_scratch on every layout: each saves the keyed CPU draw bit for bit, the sharded loaders drawing only
+    # their part.
     "parallelism/test_init_from_scratch_layouts.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "moe", "qwen3"),
         args_matrix=tuple(
-            Row(f"--mode {mode}", nproc=2, markers=("gpu", "full", "2gpu", *axes, "moe", "qwen3"))
-            for mode, axes in (
-                ("fsdp", ()),
-                ("ep1", ("ep",)),
-                ("ep1_unsharded", ("ep",)),
-                ("ep2", ("ep",)),
-                ("tp2", ("tp",)),
-                ("cp2", ("cp",)),
-                ("ep2cp2", ("ep", "cp")),
-                ("ep2tp2", ("ep", "tp")),
+            Row(f"--mode {mode}", nproc=nproc, markers=("gpu", "full", f"{nproc}gpu", *axes, *model, "qwen3"))
+            for mode, nproc, axes, model in (
+                ("fsdp", 2, (), ("moe",)),
+                ("ep1", 2, ("ep",), ("moe",)),
+                ("ep1_unsharded", 2, ("ep",), ("moe",)),
+                ("ep2", 2, ("ep",), ("moe",)),
+                ("ep2_whole", 2, ("ep",), ("moe",)),
+                ("tp2", 2, ("tp",), ("moe",)),
+                ("cp2", 2, ("cp",), ("moe",)),
+                ("ep2cp2", 2, ("ep", "cp"), ("moe",)),
+                ("ep2tp2", 2, ("ep", "tp"), ("moe",)),
+                ("etp2", 2, ("etp",), ("moe",)),
+                ("pp2", 4, ("pp",), ("moe",)),
+                ("pp2ep2", 4, ("pp", "ep"), ("moe",)),
+                ("ep2etp2", 4, ("ep", "etp"), ("moe",)),
+                ("tp2_dense", 2, ("tp",), ()),
             )
         ),
         timeout=1200,
@@ -1724,7 +1750,7 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=("", Row("--hsdp", nproc=4, markers=("gpu", "full", "4gpu", "hsdp", "qwen3"))),
         timeout=600,
     ),
-    "trainers/grpo/test_offline_grpo_bnpo.py": TestSpec(
+    "trainers/grpo/test_offline_grpo_dapo.py": TestSpec(
         # FSDP then TP=2 in one process; 900s covers the one-time FA2 compile + both modes + evals.
         nproc=2,
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
@@ -3032,6 +3058,7 @@ ALL_MARKERS = (
     "glm4",
     "gemma4",
     "mistral4",
+    "ministral3",
     "nemotron",
     "bailing",
     "lfm2",
