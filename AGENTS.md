@@ -67,7 +67,7 @@ The submission is the final code in the public fork, on one branch, before the c
 
 ### The manifest
 
-`competition/submission.yaml` is what the judges read. Do not add, rename or remove a field, and do not change `schema`: a key the file does not have makes the whole manifest unreadable. `base_commit` stays the 40 lowercase hex characters the setup script wrote.
+`competition/submission.yaml` is what the judges read. Do not add, rename or remove a field, and do not change `schema`: a key the file does not have makes the whole manifest unreadable. `base_commit` stays the 40 lowercase hex characters the setup script wrote, unless the participant moves it to a newer tip of `competition` as [Measuring an optimization](README.md#measuring-an-optimization) says.
 
 Nothing checks the manifest while the competition runs, so check it yourself before every push that could be the final one: it parses as YAML, it holds exactly the keys of the template (`git fetch halo competition`, then `git show FETCH_HEAD:competition/submission.yaml`) with names of your own only inside `extra`, and every value keeps the template's type: a number stays an unquoted number, a list stays a list, and each `extra` value is a quoted string.
 
@@ -116,6 +116,14 @@ On an `opt-*` track the change makes Halo train the track's model faster or with
 - The training itself must not change: the same rows, token IDs, loss or served log-probs as the base, depending on the category.
 - Use FineWeb unless the participant has a reason for other data, written in `dataset_reason`. Name the dataset and subset the measurement used in `dataset` and `subset`, and its config in `run.config`.
 
+#### Reference benchmarks
+
+[Measuring an optimization](README.md#measuring-an-optimization) in the README says which row fits the track and how the kit's output fills the manifest, and [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) says how the kit measures and judges. Read both before the first run.
+
+- Before any measurement, check that `base_commit` holds the kit: `git cat-file -e <base_commit>:scripts/benchmarks/reference/compare.py`. If it does not, tell the participant, and merge the `competition` tip as the README says once they agree.
+- Never edit the kit's files, `rows.yaml`, a row's config or its data. `report` prints no result block when a kit file or the row's config differs from the base's copy, and the kit refuses data that differs from its record.
+- When `report` prints no block (a failed check, a missing or extra point, a changed kit file), fix the cause. Never write or edit the block by hand.
+
 ### Post-training tracks
 
 On an `ft-*` track the model gets measurably better at something useful.
@@ -149,7 +157,7 @@ pytest -m cpu tests/cpu/<area>                                                  
 
 Every training run is a YAML config. Any scalar field can be overridden on the command line as `--key=value`, and a key no config declares is refused.
 
-For an optimization track, read the page of the track's model first ([per-family pages](agent-docs/models/README.md#per-family-pages)) and its recipes under `examples/<method>/<family>/`. Measure with `enable_efficiency_metrics: true` in the config or with the harnesses in `tests/gpu/profiling/` ([Running benchmarks](agent-docs/optimization/throughput-benchmarks.md#running-benchmarks)). Show that the training did not change with the [comparison harnesses](agent-docs/contributing/README.md#comparison-harnesses), which run `base_commit` and the change side by side: `make verify-ep BASE=<base_commit>` compares an MoE family's forward, backward and gradients bit for bit.
+For an optimization track, read the page of the track's model first ([per-family pages](agent-docs/models/README.md#per-family-pages)) and its recipes under `examples/<method>/<family>/`. Measure with the reference benchmarks in `scripts/benchmarks/reference/` ([Reference benchmarks](agent-docs/optimization/reference-benchmarks.md)): `python scripts/benchmarks/reference/compare.py run` compares `base_commit` with the checkout. Show that the training did not change with the [comparison harnesses](agent-docs/contributing/README.md#comparison-harnesses), which run `base_commit` and the change side by side: `make verify-ep BASE=<base_commit>` compares an MoE family's forward, backward and gradients bit for bit.
 
 Where to look for each optimization category:
 
@@ -157,7 +165,7 @@ Where to look for each optimization category:
 |---|---|---|
 | `data-processing` | [agent-docs/data/](agent-docs/data/README.md): dataset preparation, collators, packing | `halo/data/`, `scripts/before_training/` |
 | `tokenization` | [dataset-preparation.md](agent-docs/data/dataset-preparation.md): tokenizer backends and the offline bake | `halo/data/pipeline/`, `halo/data/preprocessed/` |
-| `sft-step-time` | [agent-docs/optimization/](agent-docs/optimization/README.md), with its list of levers that do not help, and [throughput-benchmarks.md](agent-docs/optimization/throughput-benchmarks.md) | `halo/trainers/`, `halo/distributed/`, `halo/kernels/`, `halo/models/attention/` |
+| `sft-step-time` | [agent-docs/optimization/](agent-docs/optimization/README.md), with its list of levers that do not help, and [reference-benchmarks.md](agent-docs/optimization/reference-benchmarks.md) | `halo/trainers/`, `halo/distributed/`, `halo/kernels/`, `halo/models/attention/` |
 | `async-rl` | [agent-docs/training-methods/async-grpo/](agent-docs/training-methods/async-grpo/README.md): performance and monitoring | `halo/trainers/grpo/`, `halo/environments/` |
 | `weight-sync` | [rollout-servers.md](agent-docs/infrastructure/rollout-servers.md) for syncing, [checkpoints.md](agent-docs/reference/checkpoints.md) for loading | `halo/weight_sync/`, `halo/model_loading/` |
 

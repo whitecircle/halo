@@ -51,6 +51,8 @@ base_commit: ""
 # a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
 # uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
 # Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
+# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
+# an rl or weight-sync row (README, "Measuring an optimization").
 run:
   command: ""       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
@@ -63,7 +65,8 @@ run:
 # ------------------------------------------------------------------------------------------------------------
 # Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
 # submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data.
+# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
+# and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
   metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: ""
@@ -83,6 +86,7 @@ result:
 # ------------------------------------------------------------------------------------------------------------
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
+  # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
@@ -156,5 +160,6 @@ agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", warmup_steps: "200"}
+# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
+# Every value under `extra` is a quoted string.
+extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

@@ -8,6 +8,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Track: <!-- for example opt-gemma or ft-gpt-oss -->
 - Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
+- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
 - Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
 - Team lead: <!-- @github-handle -->
 - Branch of the public fork that holds the final code: <!-- for example work -->

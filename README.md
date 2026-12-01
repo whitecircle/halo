@@ -81,12 +81,75 @@ A project is one of two kinds, and its track ID names the kind and the model.
 | `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
 | `opt-hf`, `ft-hf` | HuggingFace | `opt-hf`: the parts of Halo built on Hugging Face libraries; `ft-hf`: any other model on the Hub |
 
-- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory, without changing what it trains. You measure your change against the Halo commit you started from (`base_commit` in the manifest), and we rerun your measurement from a clean checkout. Submissions are ranked within one category and one GPU type, and the judges also score how small and modular the change is.
+- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory, without changing what it trains. You measure your change against the Halo commit you started from (`base_commit` in the manifest) with the reference benchmarks in `scripts/benchmarks/reference/` ([Measuring an optimization](#measuring-an-optimization)), and we rerun your measurement from a clean checkout. Submissions are ranked within one category and one GPU type, and the judges also score how small and modular the change is.
 - **Post-training (`ft-*`):** post-train a model with Halo so it gets measurably better at something useful. Your code, data and model have to be public by the final submission. Your training data must not overlap your eval: the judges check for duplicates and test on fresh items.
 
 A model that Halo supports and no partner track names still takes part, in the HuggingFace track. It is compared with other submissions on the same model and the same GPU type when there are other results on that model. Halo's [compatibility matrix](agent-docs/models/README.md#compatibility-matrix) lists the supported families.
 
 A project of either kind can also win a best-use prize from a partner. If your project uses Modal, Baseten, Nebius Token Factory, OpenRouter, Firecrawl, Lovable or White Circle, list them in `partner_tracks` in the manifest (`modal`, `baseten`, `nebius`, `openrouter`, `firecrawl`, `lovable`, `white-circle`) and in the "Platforms used" section of your writeup, with what ran there and how much. A submission that does not use Halo cannot win.
+
+## Measuring an optimization
+
+The reference benchmarks in `scripts/benchmarks/reference/` measure an optimization on fixed workloads called rows. `compare.py run` launches your `base_commit` and your checkout in turn on one node. It judges the speedup at each point against that point's noise and checks that both sides train the same rows to the same losses. [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) explains how a row is measured and judged, and what a run costs.
+
+Pick a row of your track. `compare.py list` prints every row, and each row ID starts with its model:
+
+| Track | Rows |
+|---|---|
+| `opt-gpt-oss` | `gpt-oss-20b-*` |
+| `opt-gemma` | `gemma4-26b-a4b-*` |
+| `opt-mistral` | `mistral-small-4-*` |
+| `opt-nemotron` | `nemotron-3.5-lightning-*` |
+| `opt-inkling` | `inkling2-*` |
+| `opt-hf` | `qwen3-*` and `qwen3.5-*` |
+
+A change on a model with no row, Meta's models among them, is measured with a command of your own, as sections 2 and 3 of the manifest describe. The kit has no row for teacher distillation. A classification or reward row checks the data it trained and that its loss stays finite, so it cannot show that the update is unchanged. The samples-per-second rate of an `rl` row cannot show a small gain yet, while the seconds per sync of a `weight-sync` row compare fairly. The guide's [Limits](agent-docs/optimization/reference-benchmarks.md#limits) give the reasons.
+
+The row's category and method, both in `compare.py list`, set `optimization.category`:
+
+| Row | `optimization.category` |
+|---|---|
+| `step-time`, method `sft` | `sft-step-time` |
+| `step-time`, method `grpo-offline`, on Mistral Small 4 or Nemotron 3.5 Lightning | `async-rl` |
+| Any other `step-time` row | `other` |
+| `rl` | `async-rl` |
+| `data-processing`, `tokenization` or `weight-sync` | The same name |
+
+`compare.py run` refuses a base commit without the kit. If your `base_commit` predates the kit on this branch (`git cat-file -e <base_commit>:scripts/benchmarks/reference/compare.py` fails), merge the branch's tip into your work, write the tip into `base_commit` and commit:
+
+```bash
+git fetch halo competition
+git merge FETCH_HEAD
+git rev-parse FETCH_HEAD   # the new base_commit
+```
+
+If the merge stops on a conflict in `competition/submission.yaml` or `competition/SUBMISSION.md`, keep your filled-in values and the new comments.
+
+Run the kit inside the Halo image from the root of your checkout (`whitehalo shell -- <command>`), on an idle node, as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) describes. The full run of your row is your measurement:
+
+```bash
+python scripts/benchmarks/reference/compare.py run <row> --base <base_commit>
+python scripts/benchmarks/reference/compare.py report <root>/results/<row>
+```
+
+`run` names the scratch root in its first line and writes `result.json` under `<root>/results/<row>`. `report` prints the result table, then the `result:` block for the manifest, which exists only for a run of every point of the row that passed every check.
+
+`run.command` is one `measure` command at one point of your row: `python scripts/benchmarks/reference/compare.py measure <row> --point <seq>x<batch>`, with no `--point` for a data-processing or tokenization row. For a largest-batch point, give the batch that `run` found, which the point's label in the block names. Run the command in a checkout of `base_commit` and in yours, each with its own `--root`: the last line of both starts with `REFERENCE_RESULT` and holds the same `batch_digests_sha256`. An `rl` or `weight-sync` row has no `measure`. `compare.py run <row>` prints the commands that start its rollout server and its launches, `compare.py rl` judges their results, and `run.command` is the trainer's launch line among those commands.
+
+The rest of the manifest comes from the kit's output:
+
+| Field | What goes there |
+|---|---|
+| `result` | The `result:` block that `report` or `rl` prints, unchanged. A point that does not fit on both sides is named in its `conditions` and left out of its `points` |
+| `artifacts` | `result.json`, copied into your checkout and committed |
+| `run.config` | The row's `config`, as `compare.py show <row>` prints it |
+| `run.gpus` | The row's trainer GPUs from `compare.py list`, plus the rollout server's for an `rl` or `weight-sync` row, which the row's notes name; 1 for a data-processing or tokenization row |
+| `run.hardware` | The GPU type that `gpu_name` in `result.json` names; a data-processing or tokenization row records none, so give the machine's |
+| `run.minutes` | How long `run.command` takes from an empty scratch root and HF cache, the model download and the data build included |
+| `optimization.dataset`, `subset` | The row's `dataset` from `compare.py show <row>`: its `id`, and its `config`, or its `split` where `config` is null |
+| `optimization.dataset_reason` | For a training row: it trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace |
+| `extra.model` | The row's `model` ID from `compare.py show <row>` |
+| `extra.reference_row` | The row ID |
 
 ## How your work is recorded
 
