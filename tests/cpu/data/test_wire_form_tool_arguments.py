@@ -24,6 +24,8 @@ MAPPING_ONLY = (
     "qwen3/qwen3.5-native.jinja",
     "qwen3/qwen3.6-reasoning-effort.jinja",
     "glm/glm-native.jinja",
+    "glm/glm4.7-reasoning-effort.jinja",
+    "glm/glm5.3-reasoning-effort.jinja",
     "gemma4/gemma4-reasoning-effort.jinja",
 )
 # Templates that write wire-form text as it is stored.

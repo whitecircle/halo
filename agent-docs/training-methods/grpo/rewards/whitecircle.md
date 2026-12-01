@@ -89,7 +89,7 @@ for a separate fault, so that one fault matches one item.
 | `checklist` | `[]` | Policy ids of a checklist's items ([Checklist](#checklist)) |
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
-| `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; Halo caps each request across its retries at `request_timeout × (max_retries + 1) + 8 × max_retries` s |
+| `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |

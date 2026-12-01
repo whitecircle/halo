@@ -1,8 +1,11 @@
 """Readers for the toolkit's env knobs (``HALO_``/``DIST_``/``VLLM_``/``SGLANG_``/``NVLINK_``); launcher, HF and OS
-variables are read raw at their owner. The body is stdlib-only, but importing it runs ``halo/__init__.py``."""
+variables are read raw at their owner. Also the scoped pin of a variable a library reads at each call. The body is
+stdlib-only, but importing it runs ``halo/__init__.py``."""
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TypeGuard, overload
 
@@ -142,6 +145,20 @@ def env_str(name: str, default: str | None = None) -> str | None:
     """As ``os.environ.get``: an empty value is returned; write ``env_str(name) or default`` to treat it as unset."""
     raw = os.environ.get(name)
     return default if raw is None else raw
+
+
+@contextmanager
+def env_pinned(name: str, value: str) -> Iterator[None]:
+    """``name`` set to ``value`` for the scope, then restored, or removed if it was unset."""
+    previous = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

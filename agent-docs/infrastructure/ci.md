@@ -9,7 +9,7 @@ contribution gate.
 | Self-hosted | GPU box `[self-hosted, halo]` | `.github/workflows/cpu-tests.yml`, `.github/workflows/gpu-tests.yml` | `workflow_dispatch` | dispatch-only |
 
 Hosted jobs need no image. The test tiers import torch and run inside the prebuilt image, built on the
-self-hosted box and never pulled or rebuilt by CI; GPU tests also need Blackwell (SM100/SM103) or Hopper
+self-hosted box and never pulled or rebuilt by CI. GPU tests also need Blackwell (SM100/SM103) or Hopper
 (SM90) for FA3/FA4 and DeepEP, which no hosted runner provides. CodeQL (the default code-scanning
 setup), GitGuardian and CodeRabbit report on every PR from outside `.github/workflows/`.
 
@@ -37,6 +37,13 @@ setup), GitGuardian and CodeRabbit report on every PR from outside `.github/work
   `pull_request_target`, so the workflow, the check (`.github/scripts/check_sensitive_label.py`) and the
   list are the base branch's, and a PR that edits any of them is still judged by the base's copy.
   `tests/cpu/conventions/test_sensitive_label.py` also fails when a listed glob matches no file.
+- **`whitehalo.yml`.** A PR or `main` push that touches `packages/whitehalo/`, the license files or
+  either `whitehalo` workflow runs the package's own checks on Python 3.12, 3.13 and 3.14: a locked sync,
+  ruff, strict pyright and pytest, then a wheel build smoke-tested in a clean venv.
+- **`publish-whitehalo.yml`.** A `v*` tag push or a manual run runs ruff, pyright and pytest on Python
+  3.12, then builds the wheel and sdist and fails a tag that differs from the package version. It
+  uploads to PyPI only from a tag, only while the repository variable `PUBLISH_TO_PYPI` is `true`, and
+  on a manual run only with `verify_only` off.
 
 Blocking is the `main` ruleset's **required status checks** (`ruff`, `actionlint`, `build`); a red check
 outside that set still lets a PR merge. `conventions` and `sensitive-label` block
@@ -53,8 +60,8 @@ takes about 3.5 to 4.8 hours (estimated from samples), inside the workflow's 360
 
 `gpu-tests.yml` asserts the image (`halo:blackwell` by default) and runs
 `make test-gpu-core ENV_FILE= AWS_DIR=`: creds-free, `-m "gpu and core"`, JUnit XML as an artifact. Once
-its `pull_request` trigger is enabled a PR run needs **both** a non-draft PR and the `run-ci-gpu` label;
-it has no `push` trigger, which would fire the tier on every merge with no label gate, so post-merge
+its `pull_request` trigger is enabled, a PR run needs both a non-draft PR and the `run-ci-gpu` label.
+It has no `push` trigger, which would fire the tier on every merge with no label gate, so post-merge
 runs go through `workflow_dispatch`. Its `timeout-minutes` (360) is the budget the `core` tier must fit
 in; a new core entry that pushes the tier past it belongs in `full`
 ([tier composition](../contributing/README.md#tests)).
@@ -63,11 +70,10 @@ The full GPU tier (`make test-gpu-full`) and the two server tiers (`make test-gp
 `make test-gpu-sglang`, each needing its server running on a GPU outside `TRAINER_CUDA_DEVICES`) have no
 workflow: run them by hand. A per-family pass of a server tier serves the family's checkpoint and
 points the async GRPO rows at it (`HALO_TEST_ENV_GRPO_MODEL` for vLLM, `HALO_TEST_ENV_GRPO_SGLANG_MODEL`
-for SGLang); the rows move the served policy with an expert-only perturbation as well as a dense one.
-A vLLM pass also serves the family's tool parser
-([Tool parsers are per family](rollout-servers.md#running-it)): under one that cannot read the family's
-calls (the compose default `hermes` reads JSON `<tool_call>` calls only) the rows raise by their second round
-([tool-call watch](rollout-servers.md#running-it)).
+for SGLang). The rows move the served policy with an expert-only perturbation as well as a dense one.
+A vLLM pass also serves the family's tool parser ([Rollout Servers → Running it](rollout-servers.md#running-it)).
+Under one that cannot read the family's calls, such as the compose default `hermes`, which reads JSON
+`<tool_call>` calls only, the rows raise by their second round.
 
 ### Hub seed
 
@@ -84,9 +90,7 @@ make test-cpu EXTRA_DOCKER_ENV="-e HF_HUB_OFFLINE=1 -e HALO_TEST_REQUIRE_HUB_CAC
 ```
 
 Gated repos (`GATED_REPOS` in `tests/common/hub_seed.py`) cannot be fetched anonymously, so their cases
-still skip, as do the Liger coverage checks for the remote-code Bailing V2/V3 norms (they need the
-family's modeling module imported, which a config load never does). A test that loads a new repo names
-it in `tests/common/models.py` so the seed carries it.
+still skip. A test that loads a new repo names it in `tests/common/models.py` so the seed carries it.
 
 ### Enabling the test tiers (repo admin)
 
@@ -151,9 +155,10 @@ The allowlist lives on the **`allowlist` branch**, outside `main`'s ruleset, bec
 Actions app as a ruleset bypass actor. The approval workflows commit to it through
 `createOrUpdateFileContents`, whose commits arrive GitHub-signed; `main` keeps a pointer stub at the
 same path. Failures (missing branch, permissions) are reported on the issue or PR, and concurrent
-approvals refetch and retry once on a file-sha race. `pr-gate.yml` fails open on a transient API error
-(a maintainer's PR must never be auto-closed by a 500) but treats a missing branch or file as an empty
-list and gates every outsider, so protect the branch with a repository ruleset on
+approvals refetch and retry once on a file-sha race.
+
+`pr-gate.yml` fails open on a transient API error (a maintainer's PR must never be auto-closed by a
+500) but treats a missing branch or file as an empty list and gates every outsider, so protect the branch with a repository ruleset on
 `refs/heads/allowlist` carrying the `deletion` and `non_fast_forward` rules. If it is ever deleted,
 recreate it as a single signed commit whose tree holds `.github/APPROVED_CONTRIBUTORS` (one username per
 line, `#` comments).
@@ -162,26 +167,26 @@ line, `#` comments).
 
 The self-hosted runner executes contributor code on your hardware, beside training and secrets:
 
-- **The GPU tier is creds-free but mounts the scratch volume.** `make test-gpu-core ENV_FILE= AWS_DIR=`
+- The GPU tier is creds-free but mounts the scratch volume. `make test-gpu-core ENV_FILE= AWS_DIR=`
   drops the `.env` and `~/.aws` mounts, but `MNT_MOUNT` still bind-mounts all of `HALO_SCRATCH`
   read-write: HF cache, dataset caches, checkpoints. Fork-PR approval is the boundary; the label only
   picks which approved PRs run. The mount and the in-container `HF_HOME` / `HF_DATASETS_CACHE` /
   `TMPDIR` / `HALO_DATA_ROOT` all derive from `HALO_SCRATCH`, so export it in the runner's environment:
   unset, it resolves to the local mount with the most free space, which can move the seeded HF cache
   between runs. Inject `HF_TOKEN` from a repo secret only when a gated model is needed.
-- **The CPU tier mounts the host's HF cache.** `DOCKER_RUN_CPU` bind-mounts `HF_CACHE` (default
+- The CPU tier mounts the host's HF cache. `DOCKER_RUN_CPU` bind-mounts `HF_CACHE` (default
   `$(HALO_SCRATCH)/hf`) read-write, so PR code can write into the cache every later job reads. CPU tests
   that call `from_pretrained` directly hard-fail when the cache is missing and the Hub is unreachable;
   tests going through `tests/common/tokenizers.py` skip. `HF_CACHE=` runs cache-less: those tests skip,
   and the guards that refuse an all-skipped file fail.
-- **No repository secrets to fork code.** The test triggers are `pull_request`, not
+- Fork code gets no repository secrets. The test triggers are `pull_request`, not
   `pull_request_target`, so repo secrets stay away from fork PR code (a same-repo branch is a
   maintainer's and gets them). `pr-gate.yml` uses `pull_request_target` and checks out nothing;
   `sensitive-label.yml` uses it so a PR cannot edit its own gate, checks out the base branch, and only
   fetches and diffs the PR's commits with a read-only token.
-- **The label gate is not the boundary.** A `pull_request` run executes the PR's own copy of the workflow
+- The label gate is not the boundary. A `pull_request` run executes the PR's own copy of the workflow
   and the Makefile, and the label survives later pushes, so fork approval is what keeps unreviewed code
-  off the box. Require it for **all outside collaborators** *before* enabling the triggers: `pr-gate`
+  off the box. Require it for all outside collaborators before enabling the triggers: `pr-gate`
   closing an unapproved PR does not stop workflows the same `opened` event already started.
 
 ## Repo hygiene

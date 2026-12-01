@@ -24,25 +24,23 @@ change. The last column is the name you pass to `halo launch`
 
 ## Similar methods compared
 
-- **DPO, SMPO or KTO.** All three train on preference data. DPO scores against a
+- DPO, SMPO and KTO all train on preference data. DPO scores against a
   frozen reference model, a second copy in memory unless you train LoRA or,
   under EP, ETP, TP or PP, precompute the reference log-probs. SMPO needs no
   reference: its bounded loss stops pushing a pair once it is well separated,
   and an SFT term protects generation quality. KTO takes unpaired thumbs-up /
   thumbs-down labels and keeps a reference under DPO's rules.
-- **Preference training or reward modeling.** Same pairs, different output.
-  DPO, SMPO and KTO change the policy. `reward/reward-model` trains a scorer you use later,
+- Preference training and reward modeling read the same pairs. DPO, SMPO and
+  KTO change the policy. `reward/reward-model` trains a scorer you use later,
   for rejection sampling or as a GRPO reward.
-- **Offline, online or async GRPO.** Offline GRPO trains on pre-scored
-  completions and generates nothing. Online GRPO (RLVR) generates single-turn
-  completions and scores them with verifiable rewards. Async GRPO with
-  environments adds multi-turn tool use and can overlap rollouts with training.
-  Each scores against a reference only while its KL term is on (`kl_beta`
-  offline, `beta` online and async).
-- **Teacher or self-distillation.** `teacher-distill` learns from a separate,
-  larger model. Self-distillation uses the same model, given the answer as a
-  hint, as its own teacher: offline (`self-distill`) or on-policy
-  (`grpo/online --use_sdpg=true`).
+- Offline GRPO trains on pre-scored completions and generates nothing. Online
+  GRPO (RLVR) generates single-turn completions and scores them with verifiable
+  rewards. Async GRPO with environments adds multi-turn tool use and can overlap
+  rollouts with training. Each scores against a reference only while its KL
+  term is on (`kl_beta` offline, `beta` online and async).
+- `teacher-distill` learns from a separate, larger model. Self-distillation
+  uses the same model, given the answer as a hint, as its own teacher: offline
+  (`self-distill`) or on-policy (`grpo/online --use_sdpg=true`).
 
 Which trainer takes which parallelism mode is in the
 [Supported matrix](supported-matrix.md#training-methods).
@@ -53,11 +51,10 @@ Pretraining runs `sft` on raw text that you tokenize offline first
 (`halo run prepare-dataset --mode text`). To train from random weights, set
 `init_from_scratch: true`.
 
-From-scratch runs support data parallelism, EP, CP and TP on MoE attention, and
-start from the same weights on every layout for one `seed`. They reject PP, ETP and
-dense TP, and every rank builds the whole model in host memory first. Past either
-limit, create the random-init checkpoint in a separate step and train from it. See
-[Pretraining](../agent-docs/training-methods/pretraining.md) ↗.
+From-scratch runs start from the same weights on every layout for one `seed`.
+Some layouts build the whole model in each rank's host memory first. Past that
+limit, create the random-init checkpoint in a separate step and train from it. [Pretraining](../agent-docs/training-methods/pretraining.md#random-initialization) ↗
+lists the layouts.
 
 ## Extra infrastructure
 

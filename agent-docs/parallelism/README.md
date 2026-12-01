@@ -21,7 +21,7 @@ Which MoE families each axis wraps: [Supported Models → Compatibility matrix](
 
 ## Supported combinations
 
-Every mode that leaves a DP dimension to shard over uses FSDP2 (`fully_shard`, per [unit of decoder layers](data-parallelism.md#shard-groups)). EP expert modules sit in `ignored_params`. Their routers sync through EP backward hooks and their experts through the deferred post-backward sweep, which with more than one EP group takes the routers too. At `ep_group_size == 1`, `fsdp_shard_ep1_experts` (default on) has FSDP2 shard the experts instead. CP wraps the attention path for sequence splitting and lets FSDP2 sync the rest.
+Every mode that leaves a DP dimension to shard over uses FSDP2 (`fully_shard`, per [unit of decoder layers](data-parallelism.md#shard-groups)). What each mode shards, and how EP's routers and experts sync outside it: [FSDP2 strategy by mode](data-parallelism.md#fsdp2-strategy-by-mode).
 
 | Mode | Data Parallel Size | Notes |
 |------|-------------------|-------|
@@ -32,11 +32,11 @@ Every mode that leaves a DP dimension to shard over uses FSDP2 (`fully_shard`, p
 | EP+CP | `world_size / cp_size` | Only CP reduces DP |
 | EP+TP | `world_size / tp_size` | Attention sharded (node-local TP), experts distributed; TP adds no expert sharding |
 | ETP (pure, `ep_size=1`) | `world_size / expert_tp_size` | Expert FFN sharded `expert_tp_size`-way; experts replicated. MoE only — a dense model raises. See [ETP guide](expert-tensor-parallelism.md) |
-| EP+ETP | `world_size / expert_tp_size` | Experts distributed `ep_size`-way **and** each expert's FFN sharded `expert_tp_size`-way (`ep_group_size = ep_size × expert_tp_size`). Experimental. The expert-TP reduce runs in token space, outside the DeepEP dispatch→combine span |
+| EP+ETP | `world_size / expert_tp_size` | Experts distributed `ep_size`-way and each expert's FFN sharded `expert_tp_size`-way (`ep_group_size = ep_size × expert_tp_size`). Experimental. The expert-TP reduce runs in token space, outside the DeepEP dispatch→combine span |
 | PP | `world_size / pp_size` | Stages are contiguous rank blocks of whole NVLink domains; every other axis runs unchanged inside one stage. See [Pipeline Parallelism](pipeline-parallelism.md) |
 | PP+EP | `world_size / pp_size` | EP inside each stage; the cross-replica expert average is deferred to a post-backward sweep |
 | PP+ETP | `world_size / (pp_size × expert_tp_size)` | Pure ETP (`ep_size=1`) inside each stage. The deferred sweep divides the expert leg by `stage_world_size / expert_tp_size` — ETP partners share a batch and are not DP replicas |
-| **Anything else** | **Not supported** | Rejected at config time with the mechanism named — see below |
+| Anything else | Not supported | Rejected at config time with the mechanism named (below) |
 
 The supported set is an **allowlist** (`SUPPORTED_AXIS_SETS` in
 `halo/distributed/parallelism_rules.py`), checked first by `reject_unsupported_axes`, before any rank
@@ -97,14 +97,14 @@ Two ways to group ranks, used where each fits:
     `(tp,)` / `(dp, tp)` tensor mesh. The trainer reads the resulting groups through its accessors
     (`tp_group`, `tp_local_rank`, `dp_group`).
 
-- **Hand-built process groups** (`build_groups` in `halo/runtime/collectives.py`) for EP, CP and PP, whose
-  communication DTensor cannot express: EP routing is data-dependent (the router picks each token's experts
-  at runtime), EP and CP run custom all-to-all kernels (DeepEP dispatch/combine, the Ulysses swap of sequence and
-  heads) rather than a layout-inferred redistribution, and PP sends point-to-point along a pipeline chain
-  (`halo/distributed/pipeline_parallel/groups.py`). On an NCCL default group bound to its device (the
-  `init_distributed` launch) every group of one kind comes from one `split_group`, a single communicator split;
-  a `dist.new_group` per group would split the world communicator once per group, each split blocking every
-  rank (136 world-wide splits for `ep8` on 1,024 ranks, 520 on 4,096).
+- **Hand-built process groups**, made by `build_groups` in `halo/runtime/collectives.py`, for EP, CP and
+  PP, whose communication DTensor cannot express. EP routing is data-dependent, since the router picks each
+  token's experts at runtime. EP and CP run custom all-to-all kernels (DeepEP dispatch/combine, the Ulysses
+  swap of sequence and heads) rather than a layout-inferred redistribution, and PP sends point-to-point
+  along a pipeline chain (`halo/distributed/pipeline_parallel/groups.py`). On an NCCL default group bound to
+  its device, as `init_distributed` starts it, every group of one kind comes from one `split_group`, a single
+  communicator split. A `dist.new_group` per group would split the world communicator once per group, each
+  split blocking every rank: 136 world-wide splits for `ep8` on 1,024 ranks, 520 on 4,096.
 
     DeepEP also needs contiguous rank blocks for its intra-node kernel, which a mesh's row-major
     order cannot produce. `EPConfig` (`halo/distributed/expert_parallel/config.py`) builds the EP,
@@ -137,15 +137,8 @@ under PP), and expert gradients all-reduce over the expert-replica group only wh
 one EP group.
 `fp32_grad_reduce` runs that reduction in fp32 over bf16 storage.
 
-The global batch is split along the data-parallel axis only: each of `data_parallel_size` ranks takes
-a disjoint slice, sharded by `data_parallel_rank` in `halo/trainers/loop/dataloaders.py`. Ranks
-inside a TP, CP or ETP group, and the stages of one pipeline chain, see the same batch; they
-shard weights, the sequence or the layers, not the data.
-
-EP is orthogonal: every rank still draws its own batch, and tokens are all-to-all'd to the ranks
-owning their routed experts, then returned in place after combine. CP splits the sequence: each
-rank holds `seq_len / cp_size` tokens of its batch, and the Ulysses all-to-all reconstructs full
-sequences inside attention.
+Only the data-parallel axis splits the global batch. Which ranks share a batch in each mode, and how
+the loader shards it: [Distributed Data Loading](data-loading.md).
 
 ### Stacking the dimensions
 
@@ -157,16 +150,12 @@ data_parallel_size = world_size / pp_size / max(tp_size, cp_size, expert_tp_size
 ```
 
 EP does not reduce it, and the divisor is a max, not a product: no two of TP, CP and ETP may exceed
-1 at once. FSDP2's shard group is chosen per mode: the whole stage (the world at `pp_size` 1) for
-plain DP, CP, EP and ETP; the `dp` dimension of the `(dp, tp)` mesh under TP and EP+TP; and the EP
-group under multi-group EP across NVLink domains, where the cross-replica average is deferred to the
-post-backward sweep. CP and ETP ranks shard parameters even though they share a batch.
+1 at once. CP and ETP ranks shard parameters even though they share a batch; the shard group of each
+mode is in [FSDP2 strategy by mode](data-parallelism.md#fsdp2-strategy-by-mode).
 
-HSDP is not a separate layer on top of FSDP2; it is how the plain-DP or CP shard group is meshed.
-The default is 1D full-shard. Under `--use_hsdp` it is a 2D `(dp_replicate, dp_shard)` mesh that
-shards within one NVLink domain (`dp_shard_size = nvlink_domain_size`) and replicates across domains
-(`dp_replicate_size = num_nvlink_domains`), so on a single domain it is a no-op
-([HSDP](data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
+HSDP is how the plain-DP or CP shard group is meshed, not a separate layer: under `--use_hsdp`
+FSDP2 shards within one NVLink domain and replicates across domains, so on a single domain it is a
+no-op ([HSDP](data-parallelism.md#hsdp-hybrid-sharded-data-parallel)).
 
 Node-local EP+CP reaches cross-domain depth without HSDP: EP dispatch/combine and CP Ulysses
 all-to-all stay node-local on NVLink, FSDP shards the non-expert parameters within the EP group, and the
@@ -217,7 +206,7 @@ mode): [Compatibility matrix](../models/README.md#compatibility-matrix).
 
 ## When pipeline parallelism is worth it
 
-On one 8-GPU machine, run as two 4-GPU agents, PP runs 8.5% below `dp8` on Qwen3-8B and 9.2% above `ep8` on gpt-oss-20b. On gpt-oss, halving the dispatch group cuts the DeepEP cost by more than the bubble adds. Across domains the layouts differ in which traffic crosses RDMA. Global-scope EP puts four latency-bound all-to-alls there per MoE layer per microbatch (dispatch and combine each repeat in backward). PP keeps EP node-local and sends `2 × (pp_size − 1)` point-to-point activations per microbatch. On an NVL72 rack an EP group that divides the declared domain runs at node scope on NVLink, so none of its all-to-alls cross RDMA ([Large-Scale Scenarios](large-scale-scenarios.md#first-question-how-wide-is-the-nvlink-domain)).
+On one 8-GPU machine, run as two 4-GPU agents, PP runs 8.5% below `dp8` on Qwen3-8B and 9.2% above `ep8` on gpt-oss-20b. On gpt-oss, halving the dispatch group cuts the DeepEP cost by more than the bubble adds. Across domains the layouts differ in which traffic crosses RDMA. Global-scope EP puts four latency-bound all-to-alls there per MoE layer per microbatch (dispatch and combine each repeat in backward). PP keeps EP node-local and sends `2 × (pp_size − 1)` point-to-point activations per microbatch. On an NVL72 rack an EP group that divides the declared domain runs at node scope on NVLink, so none of its all-to-alls cross RDMA ([Large-Scale Scenarios](large-scale-scenarios.md#nvlink-domain-width)).
 
 Measured on two 8-GPU B300 machines, DP, with any experts on one machine, beats PP on a fast link: PP runs 4.0% below `dp16` and 15.9% below `ep8` with DP. PP leads in four cases: over `dp8 × tp2` by 1.63×; over `ep16`, whose expert dispatch crosses the link, by 3.82×; on a slow link, by 13.8× over `dp16` forced onto plain TCP sockets; and on a model too large for one machine's expert group, GLM-5.3-Flash, by 1.61× over `ep16`, where `ep8` with DP runs out of memory. The rows: [Measured throughput](pipeline-parallelism.md#measured-throughput).
 

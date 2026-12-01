@@ -114,6 +114,7 @@ from halo.checkpoint.config_export import restore_model_type
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.sdpa_flex_sliding import FLEX_MIN_HEAD_DIM
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.introspection.param_roles import fp32_pinned_names
 from halo.models.upstream.seq_cls_heads import Gemma4TextForSequenceClassification
 from tests.common.distributed import shared_scratch_dir
@@ -448,6 +449,16 @@ def _with_release_scale_bias(build: Callable[[dict], PreTrainedModel]) -> Callab
     return build_filled
 
 
+def _family_patched(apply_patches: Callable[[], None], build: Callable[[dict], PreTrainedModel]):
+    """``build`` after the family's patches, which the loader applies before it builds the model."""
+
+    def build_patched(overrides: dict) -> PreTrainedModel:
+        apply_patches()
+        return build(overrides)
+
+    return build_patched
+
+
 def _tiny_remote(repo: str, tiny: dict) -> Callable[[dict], PreTrainedModel]:
     """Remote code: the classes come from release ``repo``'s module, which needs the toolkit's shims to import."""
 
@@ -514,9 +525,12 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         ulysses_cp=True,
     ),
     # Mamba: a conv and a recurrent scan along the sequence. Its layers are ``mixer``, which no attention spelling names,
-    # and most hold Mamba's two projections.
+    # and most hold Mamba's two projections. PEFT takes an adapter on ``out_proj`` only past the family patches.
     "nemotron_h": TinyFamily(
-        _with_release_scale_bias(_causal(NemotronHConfig, NemotronHForCausalLM, TINY_NEMOTRON_H_CONFIG)),
+        _family_patched(
+            apply_nemotron_h_patches,
+            _with_release_scale_bias(_causal(NemotronHConfig, NemotronHForCausalLM, TINY_NEMOTRON_H_CONFIG)),
+        ),
         attention_targets=("q_proj", "v_proj", "in_proj", "out_proj"),
     ),
     # Gated DeltaNet layers: a conv and a recurrent scan along the sequence.
@@ -769,6 +783,32 @@ TINY_DENSE_ATTENTION_FAMILIES: dict[str, TinyFamily] = {
 }
 # Past that roster: no window, no softcap, and a head width of its own that the FA4 parity row sets.
 TINY_GEMMA_FAMILY = TinyFamily(_causal(GemmaConfig, GemmaForCausalLM, TINY_QWEN3_CONFIG))
+# Ministral 3 and Devstral Small 2: a dense ``ministral3`` tower under the ``mistral3`` composite, its yarn rope and
+# llama-4 query scale as released but from a 16-position window, which a tiny packed row crosses.
+TINY_MINISTRAL3_VLM_FAMILY = TinyFamily(
+    _composite(
+        Mistral3Config,
+        Mistral3ForConditionalGeneration,
+        {
+            **TINY_QWEN3_CONFIG,
+            "model_type": "ministral3",
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1000000.0,
+                "factor": 16.0,
+                "original_max_position_embeddings": 16,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "llama_4_scaling_beta": 0.1,
+            },
+        },
+        TINY_PIXTRAL_VISION_CONFIG,
+        spatial_merge_size=2,
+    ),
+    load_class=AutoModelForImageTextToText,
+)
 
 
 def randomized_weights(after: Callable[[PreTrainedModel], None] | None = None) -> Callable[[PreTrainedModel], None]:

@@ -63,10 +63,10 @@ from halo.runtime.ranks import get_local_rank, is_global_main_process
 logger = logging.getLogger(__name__)
 
 
-def _backend_sinks_policy(sinks_policy: SinksPolicy, init_from_scratch: bool) -> SinksPolicy:
-    """The sinks policy the attention backend is chosen under: a from-scratch build has no pretrained sinks to
+def _backend_sinks_policy(sinks_policy: SinksPolicy, sinks_drawn: bool) -> SinksPolicy:
+    """The sinks policy the attention backend is chosen under: a from-scratch run has no pretrained sinks to
     neutralize, so its backend must carry them."""
-    return SinksPolicy.LIVE if init_from_scratch else sinks_policy
+    return SinksPolicy.LIVE if sinks_drawn else sinks_policy
 
 
 def resolve_policy_attn_implementation(
@@ -75,15 +75,16 @@ def resolve_policy_attn_implementation(
     dtype: torch.dtype,
     *,
     sinks_policy: SinksPolicy,
-    init_from_scratch: bool,
+    sinks_drawn: bool,
     fa4_fallback: str = "sdpa",
 ) -> str:
-    """The attention backend a policy resolves to before the CP swap; what a run can check before any weight loads."""
+    """The attention backend a policy resolves to before the CP swap; what a run can check before any weight loads.
+    ``sinks_drawn`` marks a from-scratch run, whose GptOss sinks were drawn, not pretrained."""
     return resolve_attn_implementation(
         model_config,
         requested,
         dtype,
-        sinks_policy=_backend_sinks_policy(sinks_policy, init_from_scratch),
+        sinks_policy=_backend_sinks_policy(sinks_policy, sinks_drawn),
         fa4_fallback=fa4_fallback,
     )
 
@@ -95,7 +96,7 @@ def _resolve_run_attention(
     dtype: torch.dtype,
     *,
     sinks_policy: SinksPolicy,
-    init_from_scratch: bool,
+    sinks_drawn: bool,
 ) -> str:
     """The attention implementation the model is built with: resolved against this model and dtype,
     swapped to FlashAttention under CP, and passed through the family patches."""
@@ -106,7 +107,7 @@ def _resolve_run_attention(
         requested,
         dtype,
         sinks_policy=sinks_policy,
-        init_from_scratch=init_from_scratch,
+        sinks_drawn=sinks_drawn,
         fa4_fallback=cp_flash or "sdpa",
     )
 
@@ -126,7 +127,7 @@ def _resolve_run_attention(
         # Re-validated, not assigned: the substitute must clear the same sink-capability matrix, or a
         # run keeping live sinks (reset_sinks=false) silently moves to a sink-dropping kernel.
         attn_implementation = select_supported_attn_implementation(
-            model_config, cp_flash, _backend_sinks_policy(sinks_policy, init_from_scratch)
+            model_config, cp_flash, _backend_sinks_policy(sinks_policy, sinks_drawn)
         )
         if not is_flash_attn_implementation(attn_implementation):
             raise ValueError(
@@ -199,7 +200,6 @@ def _dispatch_model_loading(
     quantization_config,
     preserve_checkpoint_precision: bool,
     wraps_experts: bool,
-    init_from_scratch: bool,
     model_kwargs: dict,
 ) -> PreTrainedModel:
     """The per-mode loader ``pc`` selects, given the run's ``from_pretrained`` kwargs."""
@@ -216,7 +216,7 @@ def _dispatch_model_loading(
         from_pretrained_kwargs["quantization_config"] = quantization_config
         if is_global_main_process():
             logger.info(f"Using quantization config: {quantization_config}")
-    if init_from_scratch and is_global_main_process():
+    if source.random_init_seed is not None and is_global_main_process():
         logger.info("init_from_scratch=True — building model with RANDOM weights from config (no checkpoint load).")
 
     rung = (source, pc, model_class, from_pretrained_kwargs)
@@ -290,20 +290,13 @@ def _resolve_run_config(
     reject_unsupported_model(pc, model_config, sinks_policy=sinks_policy, wraps_experts=wraps_experts)
     reject_unsupported_load(
         pc,
+        model_config,
         dtype,
         quantization_config=quantization_config,
         init_from_scratch=init_from_scratch,
         wraps_experts=wraps_experts,
-        dense_tp=pc.is_tp_mode and not uses_attention_only_tp(pc, model_config),
     )
     if init_from_scratch:
-        if pc.is_cp_mode and uses_gpt_oss_sinks(model_config):
-            # Reached only with reset_sinks: true, as live sinks under CP are refused above.
-            raise ValueError(
-                "init_from_scratch draws GptOss's attention sinks at random and trains them, so reset_sinks cannot "
-                "neutralize them, and the Ulysses attention kernels under Context Parallelism never receive the sink "
-                "column. Train a from-scratch GptOss without CP, or from a checkpoint with reset_sinks: true."
-            )
         if init_seed is None:
             raise ValueError("init_from_scratch needs the run's seed (init_seed) to key its random init.")
         source = dataclasses.replace(source, random_init_seed=init_seed)
@@ -346,7 +339,7 @@ def load_distributed_model(
     train_sinks: bool = False,
     init_from_scratch: bool = False,
     init_seed: int | None = None,
-    resumed_from_scratch: bool = False,
+    sinks_drawn: bool = False,
     revision: str | None = None,
     text_only_model: bool = False,
     preserve_checkpoint_precision: bool = False,
@@ -359,13 +352,13 @@ def load_distributed_model(
     requires complete fp32-master coverage; ``check_tokenizer`` refuses the tokenizer before any weight is read;
     ``mtp_head`` attaches the family's released MTP head to the loaded trunk. ``init_from_scratch`` draws the weights
     instead, keyed on ``init_seed`` (the run's seed), so every layout starts from the same ones.
-    ``resumed_from_scratch`` reads a from-scratch run's resume checkpoint: its GptOss sinks were drawn, not pretrained,
-    so they keep the handling the run started with."""
+    ``sinks_drawn`` marks a from-scratch run, its resume included: its GptOss sinks were drawn, not pretrained, so they
+    keep the handling the run started with. ``init_from_scratch`` implies it."""
     # Latched: free after the entry script's own pre-load call, a backstop for a caller without it.
     agree_rank_uniform_env()
     reject_unsupported_run(parallelism_config, dtype)
     sinks_policy = SinksPolicy.from_flags(reset_sinks=reset_sinks, train_sinks=train_sinks)
-    scratch_sinks = init_from_scratch or resumed_from_scratch
+    sinks_drawn = sinks_drawn or init_from_scratch
 
     # True fp32 matmuls before any forward, as the image's TF32 default corrupts long-context RoPE.
     configure_float32_matmul_precision()
@@ -391,7 +384,7 @@ def load_distributed_model(
         attn_implementation,
         dtype,
         sinks_policy=sinks_policy,
-        init_from_scratch=scratch_sinks,
+        sinks_drawn=sinks_drawn,
     )
     # After the family patches, which stamp the config of a model that builds an external table.
     reject_random_init_tables(model_config, init_from_scratch=init_from_scratch)
@@ -436,7 +429,6 @@ def load_distributed_model(
         quantization_config=quantization_config,
         preserve_checkpoint_precision=preserve_checkpoint_precision,
         wraps_experts=wraps_experts,
-        init_from_scratch=init_from_scratch,
         model_kwargs=model_kwargs,
     )
     if mtp_head is not None:
@@ -448,7 +440,6 @@ def load_distributed_model(
             source=source,
             dtype=dtype,
             wraps_experts=wraps_experts,
-            init_from_scratch=init_from_scratch,
             preserve_checkpoint_precision=preserve_checkpoint_precision,
         )
 
@@ -462,7 +453,7 @@ def load_distributed_model(
         model_config,
         sinks_policy=sinks_policy,
         attn_implementation=attn_implementation,
-        sinks_pretrained=not scratch_sinks,
+        sinks_pretrained=not sinks_drawn,
     )
     if parallelism_config.lowp.enabled:
         apply_lowp_compute(

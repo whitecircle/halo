@@ -17,7 +17,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import current_device
 from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
-from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype, resolve_load_dtype
+from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from halo.model_loading.parallel.fp32_masters import restore_fp32_master_parameters
@@ -78,7 +78,16 @@ def load_whole_model(
     what = f"Model build from {model_class.__name__} config" if random_init else f"{load_phase} from {source.name}"
     with joined_node_load(what, pc.max_concurrent_loading):
         if random_init:
-            model = _build_random_init(model_class, source.random_init_seed, from_pretrained_kwargs)
+            # Only the arguments a config build takes: the rest name a checkpoint, and there is none.
+            model = build_keyed_model(
+                model_class,
+                from_pretrained_kwargs["config"],
+                from_pretrained_kwargs.get("dtype"),
+                seed=source.random_init_seed,
+                trust_remote_code=from_pretrained_kwargs.get("trust_remote_code", True),
+                attn_implementation=from_pretrained_kwargs.get("attn_implementation"),
+                revision=from_pretrained_kwargs.get("revision"),
+            )
         else:
             model = from_pretrained_verified(model_class, source.name, **from_pretrained_kwargs)
         cast_loaded_parameters(
@@ -105,21 +114,6 @@ def load_whole_model(
         precision_guard.reject()
     finalize_loaded_model(model, weights_dir=None if random_init else source.local_dir)
     return model
-
-
-def _build_random_init(model_class, seed: int, from_pretrained_kwargs: dict) -> torch.nn.Module:
-    """The keyed random init :func:`load_whole_model` builds in place of a checkpoint read, on CPU. Only the
-    arguments a config build takes are used: the rest name a checkpoint, and there is none."""
-    config = from_pretrained_kwargs["config"]
-    return build_keyed_model(
-        model_class,
-        config,
-        resolve_load_dtype(from_pretrained_kwargs.get("dtype"), config),
-        seed=seed,
-        trust_remote_code=from_pretrained_kwargs.get("trust_remote_code", True),
-        attn_implementation=from_pretrained_kwargs.get("attn_implementation"),
-        revision=from_pretrained_kwargs.get("revision"),
-    )
 
 
 def _apply_config_field_kwargs(config: PretrainedConfig, model_init_kwargs: dict) -> dict:

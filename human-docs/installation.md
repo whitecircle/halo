@@ -62,14 +62,14 @@ Don't skip the retag: this guide, the `make` targets and the compose files use
 the local name. They default to `halo:blackwell`. On Hopper, pass
 `IMAGE=halo:hopper` to `make` and set `TRAIN_IMAGE=halo:hopper` for compose.
 
-- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.0rc2` and
-  `:hopper-1.3.0rc2` pin it.
+- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.0` and
+  `:hopper-1.3.0` pin it.
 - There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
   mistake.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
-  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.0rc2` and `:sglang-0.5.22-1.3.0rc2`.
+  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.0` and `:sglang-0.5.22-1.3.0`.
   Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
-  `:vllm-0.1.dev25249-1.3.0rc2`.
+  `:vllm-0.1.dev25249-1.3.0`.
 
 A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
 moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.

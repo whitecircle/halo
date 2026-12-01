@@ -1,4 +1,4 @@
-"""Halo OCI image coordinate resolution, ECR Public HTTP/2+3 manifest probes, and Docker/Podman pull/retag."""
+"""Halo OCI image coordinate resolution, ECR Public manifest probes, and Docker/Podman pull/retag."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import msgspec
 from whitehalo._catalog import DEFAULT_CATALOG, ReleaseCatalog
 from whitehalo.docker_api import DockerEngineClient
 from whitehalo.errors import DockerNotInstalledError, ImagePullError, ServerUnreachableError
-from whitehalo.transport import HeaderEntry, ModernHttpTransport
+from whitehalo.transport import REDIRECT_LIMIT, HeaderEntry, ModernHttpTransport
 from whitehalo.types import (
     ImageRef,
     ImageRole,
@@ -89,11 +89,13 @@ def resolve_image_pair(
 
 
 def probe_remote_oci_digest(ref: ImageRef, *, http: ModernHttpTransport) -> RemoteImageProbe:
-    """Check whether ``ref`` exists on Amazon ECR Public over HTTP/2+3 without pulling layers."""
+    """Check whether ``ref`` exists on Amazon ECR Public without pulling layers; the token never leaves its host."""
     if ref.registry != "public.ecr.aws":
         return RemoteImageProbe(reachable=False, digest=None)
     try:
-        token_resp = http.request("GET", "https://public.ecr.aws/token/", timeout_seconds=5.0)
+        token_resp = http.request(
+            "GET", "https://public.ecr.aws/token/", timeout_seconds=5.0, max_redirects=REDIRECT_LIMIT
+        )
         if token_resp.status_code != 200:
             return RemoteImageProbe(reachable=False, digest=None)
         token = msgspec.json.decode(token_resp.body, type=_WireEcrToken).token
@@ -108,6 +110,7 @@ def probe_remote_oci_digest(ref: ImageRef, *, http: ModernHttpTransport) -> Remo
                 HeaderEntry(name="Accept", value=_OCI_MANIFEST_ACCEPT),
             ),
             timeout_seconds=5.0,
+            max_redirects=REDIRECT_LIMIT,
         )
     except (ServerUnreachableError, msgspec.DecodeError):
         return RemoteImageProbe(reachable=False, digest=None)

@@ -180,9 +180,9 @@ def reject_unrendered_reasoning_effort(processing_class, reasoning_effort_field:
         f"reasoning_effort_field='{reasoning_effort_field}' hands each row's level to the chat template as "
         f"reasoning_effort, but {template} renders a conversation alike at no level, 'none', 'low', 'medium' and "
         f"'high', whether closed by an assistant turn or open on its generation prompt, so no row's level would reach "
-        f"its render. Set chat_template to a template that states the level, such as "
-        f"jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja or jinja-templates/gemma4/gemma4-reasoning-effort.jinja "
-        f"(with force_chat_template: true over a shipped template), or drop reasoning_effort_field."
+        f"its render. Set chat_template to a template that states the level, the family's "
+        f"jinja-templates/<family>/*-reasoning-effort.jinja file (with force_chat_template: true over a shipped "
+        f"template), or drop reasoning_effort_field."
     )
 
 

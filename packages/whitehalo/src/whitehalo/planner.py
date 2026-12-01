@@ -9,7 +9,7 @@ from pathlib import Path
 
 import msgspec
 
-from whitehalo.config_stage import read_config_output_dir, resolve_config_source
+from whitehalo.config_stage import read_config_output_dir, resolve_config_source, validate_output_dir_mount
 from whitehalo.docker_api import HALO_CONTAINER_LABEL
 from whitehalo.errors import InvalidConfigError, InvalidRequestError
 from whitehalo.probe import (
@@ -187,12 +187,12 @@ def _resolve_accelerate_arg(
         resolved = candidate.resolve()
         if not resolved.is_file():
             raise InvalidConfigError(f"Accelerate config not found: {resolved}")
-        return resolved.as_posix(), (BindMount(host_path=resolved.parent, container_path=resolved.parent),)
+        return resolved.as_posix(), (BindMount(host_path=resolved, container_path=resolved, read_only=True),)
     if (cwd / candidate).is_file():
         resolved = (cwd / candidate).resolve()
         if repo_root is not None and resolved.is_relative_to(repo_root):
             return resolved.relative_to(repo_root).as_posix(), ()
-        return resolved.as_posix(), (BindMount(host_path=resolved.parent, container_path=resolved.parent),)
+        return resolved.as_posix(), (BindMount(host_path=resolved, container_path=resolved, read_only=True),)
     if repo_root is not None and (repo_root / candidate).is_file():
         return candidate.as_posix(), ()
     if candidate.as_posix().startswith("launcher-configs/"):
@@ -222,6 +222,7 @@ def _rewrite_zero_clone_output_overrides(
             saw_output_dir = True
             raw_path = Path(item.value).expanduser()
             resolved = raw_path.resolve() if raw_path.is_absolute() else (cwd / raw_path).resolve()
+            validate_output_dir_mount(resolved)
             if create_dirs:
                 resolved.mkdir(parents=True, exist_ok=True)
             if scratch is None or not resolved.is_relative_to(scratch.mount_point):
@@ -234,12 +235,14 @@ def _rewrite_zero_clone_output_overrides(
         yaml_out = read_config_output_dir(config_file_path) if config_file_path is not None else None
         if yaml_out is not None and yaml_out.is_absolute():
             resolved_yaml_out = yaml_out.resolve()
+            validate_output_dir_mount(resolved_yaml_out)
             if create_dirs:
                 resolved_yaml_out.mkdir(parents=True, exist_ok=True)
             if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
                 mounts.append(BindMount(host_path=resolved_yaml_out, container_path=resolved_yaml_out))
         elif yaml_out is not None and (not yaml_out.parts or yaml_out.parts[0] != "checkpoints"):
             resolved_yaml_out = (cwd / yaml_out).resolve()
+            validate_output_dir_mount(resolved_yaml_out)
             if create_dirs:
                 resolved_yaml_out.mkdir(parents=True, exist_ok=True)
             if scratch is None or not resolved_yaml_out.is_relative_to(scratch.mount_point):
@@ -247,6 +250,7 @@ def _rewrite_zero_clone_output_overrides(
             rewritten.append(ConfigOverride(key="output_dir", value=resolved_yaml_out.as_posix()))
         else:
             host_checkpoints = (cwd / "checkpoints").resolve()
+            validate_output_dir_mount(host_checkpoints)
             if create_dirs:
                 host_checkpoints.mkdir(parents=True, exist_ok=True)
             mounts.append(BindMount(host_path=host_checkpoints, container_path=_CONTAINER_CHECKPOINTS))
@@ -262,6 +266,7 @@ def _build_container_run_argv(
     options: ContainerOptions,
     mounts: tuple[BindMount, ...],
     env_entries: tuple[EnvEntry, ...],
+    redacted_env_names: frozenset[str],
     devices: tuple[Path, ...],
     env_file: Path | None,
     working_dir: Path,
@@ -329,7 +334,11 @@ def _build_container_run_argv(
         argv.extend(["--env-file", str(env_file)])
 
     for entry in env_entries:
-        argv.extend(["-e", f"{entry.name}={entry.value}"])
+        if entry.name in redacted_env_names:
+            # Pass by name only so user --env secrets come from the subprocess env and never appear in argv/ps/plans.
+            argv.extend(["-e", entry.name])
+        else:
+            argv.extend(["-e", f"{entry.name}={entry.value}"])
     for mount in mounts:
         argv.extend(["-v", mount.to_docker_arg()])
 
@@ -347,12 +356,20 @@ def _common_container_env_mounts_devices(
     extra_mounts: tuple[BindMount, ...],
     rollout_backend: RolloutBackend | None,
     mount_cwd_if_zero_clone: Path | None,
-) -> tuple[tuple[BindMount, ...], tuple[EnvEntry, ...], tuple[Path, ...], list[str]]:
+) -> tuple[tuple[BindMount, ...], tuple[EnvEntry, ...], tuple[str, ...], tuple[Path, ...], list[str]]:
     mounts: list[BindMount] = []
     env_entries: list[EnvEntry] = [
         EnvEntry(name="PYTHONPATH", value=_CONTAINER_WORKSPACE.as_posix()),
         EnvEntry(name="CUDA_DEVICE_MAX_CONNECTIONS", value="1"),
     ]
+    if isinstance(options.gpus, CpuOnly):
+        # Override the image's NVIDIA_VISIBLE_DEVICES=all so hosts whose default runtime is nvidia expose zero GPUs.
+        env_entries.extend(
+            [
+                EnvEntry(name="NVIDIA_VISIBLE_DEVICES", value="void"),
+                EnvEntry(name="CUDA_VISIBLE_DEVICES", value=""),
+            ]
+        )
     devices: list[Path] = list(options.devices)
     warnings: list[str] = []
 
@@ -393,7 +410,7 @@ def _common_container_env_mounts_devices(
 
     aws_dir = _resolve_aws_dir(options)
     if aws_dir is not None:
-        mounts.append(BindMount(host_path=aws_dir, container_path=_CONTAINER_AWS_DIR))
+        mounts.append(BindMount(host_path=aws_dir, container_path=_CONTAINER_AWS_DIR, read_only=True))
 
     mounts.extend(extra_mounts)
     mounts.extend(options.mounts)
@@ -401,8 +418,9 @@ def _common_container_env_mounts_devices(
     if rollout_backend is not None:
         env_entries.extend(_ROLLOUT_BACKEND_ENV[rollout_backend])
     env_entries.extend(options.env)
+    redacted_names = tuple(dict.fromkeys(entry.name for entry in options.env))
 
-    return _dedupe_mounts(mounts), _dedupe_env(env_entries), _dedupe_paths(devices), warnings
+    return _dedupe_mounts(mounts), _dedupe_env(env_entries), redacted_names, _dedupe_paths(devices), warnings
 
 
 def _in_container_env(options: ContainerOptions, rollout_backend: RolloutBackend | None) -> tuple[EnvEntry, ...]:
@@ -410,7 +428,12 @@ def _in_container_env(options: ContainerOptions, rollout_backend: RolloutBackend
     if isinstance(options.gpus, DeviceIndices):
         entries.append(EnvEntry(name="CUDA_VISIBLE_DEVICES", value=",".join(str(i) for i in options.gpus.indices)))
     elif isinstance(options.gpus, CpuOnly):
-        entries.append(EnvEntry(name="CUDA_VISIBLE_DEVICES", value=""))
+        entries.extend(
+            [
+                EnvEntry(name="NVIDIA_VISIBLE_DEVICES", value="void"),
+                EnvEntry(name="CUDA_VISIBLE_DEVICES", value=""),
+            ]
+        )
     if rollout_backend is not None:
         entries.extend(_ROLLOUT_BACKEND_ENV[rollout_backend])
     entries.extend(options.env)
@@ -499,13 +522,14 @@ def plan_launch(
             env=_in_container_env(request.container, request.rollout_backend),
             staged_config_path=resolved_cfg.staged_path,
             warnings=resolved_cfg.warnings,
+            redacted_env_names=tuple(dict.fromkeys(entry.name for entry in request.container.env)),
         )
 
     if image is None:
         raise InvalidRequestError("A container ImageRef is required to plan a container launch.")
 
     engine = _engine_for_mode(mode)
-    mounts, env_entries, devices, warnings = _common_container_env_mounts_devices(
+    mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
         repo_root=repo_root,
         scratch=scratch,
@@ -514,6 +538,18 @@ def plan_launch(
         mount_cwd_if_zero_clone=None,
     )
     warnings.extend(resolved_cfg.warnings)
+    hidden = [
+        path
+        for path in resolved_cfg.sibling_paths
+        if not any(m.host_path == m.container_path and path.is_relative_to(m.host_path) for m in mounts)
+    ]
+    if hidden and resolved_cfg.host_file_path is not None:
+        config_dir = resolved_cfg.host_file_path.parent
+        warnings.append(
+            f"Only the config file is mounted from {config_dir}, so these paths it names are missing in the "
+            f"container: {', '.join(path.relative_to(config_dir).as_posix() for path in hidden)}. "
+            "Mount them with --mount HOST:HOST:ro and name them by absolute path in the config."
+        )
     env_file = _resolve_env_file(request.container, cwd)
     docker_runtime = _resolve_docker_runtime(
         request.container,
@@ -528,6 +564,7 @@ def plan_launch(
         options=request.container,
         mounts=mounts,
         env_entries=env_entries,
+        redacted_env_names=frozenset(redacted_names),
         devices=devices,
         env_file=env_file,
         working_dir=_CONTAINER_WORKSPACE,
@@ -547,6 +584,7 @@ def plan_launch(
         env=env_entries,
         staged_config_path=resolved_cfg.staged_path,
         warnings=tuple(warnings),
+        redacted_env_names=redacted_names,
     )
 
 
@@ -584,13 +622,14 @@ def plan_run(
             env=_in_container_env(request.container, request.rollout_backend),
             staged_config_path=None,
             warnings=(),
+            redacted_env_names=tuple(dict.fromkeys(entry.name for entry in request.container.env)),
         )
 
     if image is None:
         raise InvalidRequestError("A container ImageRef is required to plan a container tool run.")
 
     engine = _engine_for_mode(mode)
-    mounts, env_entries, devices, warnings = _common_container_env_mounts_devices(
+    mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
         repo_root=repo_root,
         scratch=scratch,
@@ -613,6 +652,7 @@ def plan_run(
         options=request.container,
         mounts=mounts,
         env_entries=env_entries,
+        redacted_env_names=frozenset(redacted_names),
         devices=devices,
         env_file=env_file,
         working_dir=working_dir,
@@ -632,6 +672,7 @@ def plan_run(
         env=env_entries,
         staged_config_path=None,
         warnings=tuple(warnings),
+        redacted_env_names=redacted_names,
     )
 
 
@@ -664,13 +705,14 @@ def plan_shell(
             env=_in_container_env(request.container, None),
             staged_config_path=None,
             warnings=(),
+            redacted_env_names=tuple(dict.fromkeys(entry.name for entry in request.container.env)),
         )
 
     if image is None:
         raise InvalidRequestError("A container ImageRef is required to plan a container shell.")
 
     engine = _engine_for_mode(mode)
-    mounts, env_entries, devices, warnings = _common_container_env_mounts_devices(
+    mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
         repo_root=repo_root,
         scratch=scratch,
@@ -692,6 +734,7 @@ def plan_shell(
         options=request.container,
         mounts=mounts,
         env_entries=env_entries,
+        redacted_env_names=frozenset(redacted_names),
         devices=devices,
         env_file=env_file,
         working_dir=_CONTAINER_WORKSPACE,
@@ -711,4 +754,5 @@ def plan_shell(
         env=env_entries,
         staged_config_path=None,
         warnings=tuple(warnings),
+        redacted_env_names=redacted_names,
     )

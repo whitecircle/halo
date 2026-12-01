@@ -61,7 +61,8 @@ parallelism runs only `loss_type: apo_zero_unpaired`, text-only, with a `ref_log
 ## What to watch
 
 - `rewards/accuracies` (DPO and SMPO) is the share of pairs scored in the right order. 0.5 is chance,
-  and it should climb early. `rewards/margins` is the separation being bought.
+  and it should climb early. `rewards/margins` is the gap between the two scores, and it rises as
+  the pairs separate.
 - `logps/chosen` and `logps/rejected` falling together means the model makes both answers less likely,
   which degrades generation. Lower the learning rate or anchor harder: raise `chosen_sft_ratio` on SMPO,
   use `loss_type: [sigmoid, sft]` on DPO.

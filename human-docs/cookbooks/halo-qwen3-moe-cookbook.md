@@ -129,7 +129,7 @@ Add `--expert_parallel_size=2` to shard the experts across the two trainer GPUs.
 
 - Pipeline parallelism passes tiny-model GPU tests and a 20-step Qwen3-30B-A3B run at `pp2` × `ep4`, and
   needs `moe_balancing: none`, since the stage split drops the aux loss and the router has no bias slot.
-- The general limits apply: LoRA is refused under TP and EP+TP, and expert adapters are refused once
+- The general limits apply: LoRA is refused under TP, EP+TP and PP, and expert adapters are refused once
   `expert_tensor_parallel_size > 1`.
 
 ## Export and serve

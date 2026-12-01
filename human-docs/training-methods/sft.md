@@ -43,9 +43,8 @@ A family whose release ships a multi-token-prediction head can train it for spec
 `mtp_loss_type` picks a hard or a soft target ([MTP heads](../../agent-docs/optimization/mtp-heads.md) ↗).
 
 Continued pre-training tokenizes the corpus once (`halo run prepare-dataset --mode text ...`) and
-trains with `train_on_completions_only: false`; `init_from_scratch: true` starts from random weights,
-under data parallelism, EP, CP and attention-only TP on a MoE
-([Pre-training](../../agent-docs/training-methods/pretraining.md) ↗).
+trains with `train_on_completions_only: false`; `init_from_scratch: true` starts from random weights
+under every parallelism layout ([Pre-training](../../agent-docs/training-methods/pretraining.md) ↗).
 
 ## What to watch
 

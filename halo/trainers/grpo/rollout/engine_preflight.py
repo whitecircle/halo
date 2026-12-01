@@ -100,6 +100,9 @@ class ServerRequirements(NamedTuple):
     """The trained model's ``model_type`` spellings, which pick the toolkit image its family is served from."""
     patches: frozenset[str] = frozenset()
     """Image patches the served model's updates need (``WeightSyncClientBase.REQUIRED_PATCHES``)."""
+    llama_4_scale_start: int | None = None
+    """The first position the trained tower's llama-4 query scale moves
+    (:func:`~halo.models.moe.family_specs.llama_4_query_scale_start`); ``None`` for a tower with none."""
 
 
 def _no_tool_parser(client_cls: type[WeightSyncClientBase]) -> str:
@@ -138,6 +141,43 @@ def _quantization_refusals(flags: ServerFlags, needs: ServerRequirements) -> lis
     return []
 
 
+def _llama_4_scale_refusal(
+    client_cls: type[WeightSyncClientBase], flags: ServerFlags | None, needs: ServerRequirements, window: int | None
+) -> str | None:
+    """A server that may scale the tower's llama-4 queries from another position than the trainer does, or not at all,
+    scores every token from the first position where the two part differently, so its window (``max_model_len`` of
+    its model card, ``None`` where it reports none) must end there."""
+    start = needs.llama_4_scale_start
+    if start is None:
+        return None
+    fixed = client_cls.FIXED_LLAMA_4_SCALE_START
+    if fixed is not None and fixed != start:
+        parts = min(start, fixed)
+        why = (
+            f"{client_cls.ENGINE_RELEASE} scales this tower's queries from position {fixed} whatever its config "
+            f"holds, as it reads no original_max_position_embeddings off rope_parameters, while the trainer scales "
+            f"them from position {start}"
+        )
+        remedy = f"Serve with {client_cls.CONTEXT_WINDOW_FLAG} {parts}."
+    elif flags is not None and flags.scales_llama_4_queries is False:
+        parts = start
+        why = (
+            f"its launch does not name --config-format mistral, and /server_info reports the launch flag, not the "
+            f"route --config-format auto took: {client_cls.ENGINE_RELEASE} applies the llama-4 query scale off a "
+            f"params.json and none off a config.json, while the trainer scales every query from position {start}"
+        )
+        remedy = (
+            f"Serve with {client_cls.CONTEXT_WINDOW_FLAG} {start}, or with --config-format mistral on a checkpoint "
+            f"that ships the release's params.json, which applies the scale."
+        )
+    else:
+        return None
+    if window is not None and window <= parts:
+        return None
+    reach = f"its window of {window} reaches it" if window else "it reports no window, so nothing shows it stops short"
+    return f"{why}, so every token from position {parts} on is scored off-policy with no error, and {reach}. {remedy}"
+
+
 def _server_flag_refusals(
     client_cls: type[WeightSyncClientBase], flags: ServerFlags, needs: ServerRequirements
 ) -> list[str]:
@@ -154,11 +194,13 @@ def _server_flag_refusals(
             f"it is the toolkit image of engine build {flags.engine_build!r}, and this model is served from "
             f"{image.tag} (engine build {image.build!r}) alone. {client_cls.image_remedy(needs.model_types)}"
         )
-    if missing := sorted(needs.patches - flags.patches):
-        refusals.append(
-            f"its image lacks the {', '.join(missing)} patch, which the served model's updates need: without it a "
-            f"push is acknowledged and part of the model keeps serving launch weights. {client_cls.IMAGE_REMEDY}"
+    for patch in sorted(needs.patches - flags.patches):
+        effect = client_cls.MISSING_PATCH_EFFECTS.get(
+            patch,
+            "without it a push is acknowledged and part of the model keeps serving launch weights. "
+            f"{client_cls.IMAGE_REMEDY}",
         )
+        refusals.append(f"its image lacks the {patch} patch, which the served model's updates need: {effect}")
     if needs.pushes_base:
         refusals.extend(_quantization_refusals(flags, needs))
     if needs.pushes_base and needs.is_moe and flags.moe_backend not in (None, "triton"):
@@ -361,8 +403,10 @@ def _verify_server_flags_on_rank0(
     client_cls: type[WeightSyncClientBase], urls: list[str], needs: ServerRequirements
 ) -> None:
     readings = _across_servers(partial(_read_server_facts, client_cls, needs=needs), urls)
-    for url, (flags, accepted, sampled, candidates) in zip(urls, readings, strict=True):
+    for url, (flags, accepted, sampled, candidates, window) in zip(urls, readings, strict=True):
         refusals = [] if flags is None else _server_flag_refusals(client_cls, flags, needs)
+        if (scale := _llama_4_scale_refusal(client_cls, flags, needs, window)) is not None:
+            refusals.append(scale)
         if accepted is False:
             refusals.append(_no_tool_parser(client_cls))
         if sampled is False:
@@ -525,11 +569,13 @@ def _probe_candidate_logprobs(client: WeightSyncClientBase, k: int) -> bool:
 
 def _read_server_facts(
     client_cls: type[WeightSyncClientBase], url: str, needs: ServerRequirements
-) -> tuple[ServerFlags | None, bool | None, bool | None, bool | None]:
+) -> tuple[ServerFlags | None, bool | None, bool | None, bool | None, int | None]:
     """The launch flags of ``url`` and, where the run needs them, whether it accepts a tool-bearing request, reports
-    the ids it sampled and returns the candidate log-probs; ``None`` for a probe that did not answer."""
+    the ids it sampled and returns the candidate log-probs, and its window; ``None`` for a probe that did not answer."""
     flags = _probe_server(client_cls, url, client_cls.read_server_flags, None, "read the launch flags of")
-    accepted = sampled = candidates = None
+    accepted = sampled = candidates = window = None
+    if needs.llama_4_scale_start is not None:
+        window = _probe_server(client_cls, url, client_cls.served_max_model_len, None, "read max_model_len from")
     if needs.sends_tools:
         accepted = _probe_server(
             client_cls, url, client_cls.accepts_tool_requests, None, "probe a tool-bearing request on"
@@ -546,7 +592,7 @@ def _read_server_facts(
             None,
             "probe the candidate log-probs of",
         )
-    return flags, accepted, sampled, candidates
+    return flags, accepted, sampled, candidates, window
 
 
 def _verify_context_window_on_rank0(

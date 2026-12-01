@@ -12,7 +12,7 @@ truth; where a recipe disagrees with this page, this page wins.
 | Transformers | 5.24.1 |
 | TRL | 1.14.2 |
 | Accelerate | 1.11.0 |
-| PEFT | 0.18.1 |
+| PEFT | 0.22.0 |
 | sentence-transformers | 6.1.0 |
 | Liger Kernel | 0.8.4 |
 | Flash Attention 4 | 4.0.0b37 (beta), Blackwell image only |
@@ -26,7 +26,7 @@ truth; where a recipe disagrees with this page, this page wins.
 | NVIDIA H100 / H200 | `halo:hopper` | supported |
 | NVIDIA GB200 / GB300 NVL72 | none | Grace hosts are aarch64; both images are x86_64-only |
 | NVIDIA A100, RTX 3090 / 4090 | `halo:blackwell` | single-GPU LoRA/QLoRA only (torch, FA2 and bitsandbytes carry sm_80–sm_89 kernels; DeepEP, FA3 and FA4 do not run); not validated |
-| RTX 50-series (compute capability 12.x) | `halo:blackwell` | set `attn_implementation: flash_attention_2` or `sdpa`, since the auto-selected FA4 does not run on compute capability 12.x; not validated |
+| RTX 50-series, RTX PRO 6000 Blackwell (compute capability 12.x) | `halo:blackwell` | set `attn_implementation: flash_attention_2` or `sdpa`, since the auto-selected FA4 does not run on compute capability 12.x; not validated |
 
 Pull the prebuilt images or build them from source:
 [Installation](installation.md).
@@ -41,7 +41,8 @@ which no FlashAttention build runs on), except:
 | --- | --- |
 | Qwen3.5/3.6, Qwen3-Next | FA4 on Blackwell, FA3 on Hopper; on Blackwell, packed SFT rows take FA2 unless you pin FA4, and `full_determinism` takes SDPA (FA2 on packed rows) |
 | GLM-4 MoE Lite | FA2 on Blackwell, FA3 on Hopper |
-| Gemma 2 / Gemma 3 | FA2 on Blackwell at head_dim 256; Gemma 2 27B takes FA4 at one unpadded row per batch and FA2 otherwise; a softcapped model never runs SDPA |
+| Gemma 2 / Gemma 3 1B | FA2 on Blackwell at head_dim 256; Gemma 2 27B takes FA4 at one unpadded row per batch and FA2 otherwise; a softcapped model never runs SDPA |
+| Gemma 3 4B / 12B / 27B (multimodal) | SDPA, with FlexAttention on sliding-window layers; a pinned flash label falls back with a warning, and `padding_free` is refused |
 | Gemma 4 | SDPA, with FlexAttention on sliding-window layers; no flash path |
 | PaliGemma / PaliGemma 2 | SDPA / `flex_attention`; a pinned flash label falls back with a warning |
 | GLM-5 Next, Step-3.7 Flash, Inkling | SDPA, chosen automatically |
@@ -141,8 +142,12 @@ on-policy:
 [numbers](../agent-docs/training-methods/async-grpo/objective.md#trainer-and-engine-noise) ↗.
 
 A dense checkpoint under a spelling a MoE family claims is refused on both
-engines: LFM2-VL over a dense LFM-2 tower, Mistral 3 over a dense Mistral tower,
+engines: LFM2-VL over a dense LFM-2 tower, Mistral 3 over a dense `mistral` tower,
 Gemma 4 with `enable_moe_block: false`, Command A Vision over dense Cohere2.
+Ministral 3, a `mistral3` composite over a dense `ministral3` tower, is the
+exception: both engines take its full-weight sync, SGLang from the 1.3.0 image or
+later. Train it with `rollout_adapter_sync: false`
+([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
 
 **Ran** means the code admits it and a row passed against a live server on Halo
 1.2.0, on at least one family; **Yes** means the code admits it. The Offline
@@ -231,6 +236,7 @@ advanced parallelism. What each family is for:
 | Bailing MoE / Ling | Yes | Yes | Yes | No | No | EP covers Ling 2.0, Ling 3.0 and Ring; CP on Ling 2.0 only, and EP+CP on a tiny-model LoRA test only |
 | LFM-2 MoE | Yes | Yes | No | Yes | No | |
 | Mistral4 MoE | Yes | Yes | Yes | Yes | No | EP+CP on a tiny-model LoRA test only |
+| Ministral 3 (dense) | — | — | No | Yes | No | composite VLM loaded whole under FSDP2; the SFT and preference recipes ran 20 steps each on 8× H200, the SFT ones also on 8× B300; TP not run on a release ([details](../agent-docs/models/ministral3.md) ↗) |
 | DeepSeek-V4 | Yes | Yes | No | No | Yes | eager only; `packing` and `padding_free` refused; ETP on tiny models only; LoRA skips the grouped `o_a_proj` |
 | Nemotron-H (Nemotron 3.5 Super VL, Lightning) | Yes | Yes | No | No | Yes | EP8 on B300; Super VL's recipes, image SFT included, ran 5–20 steps on that release, PP ran Super VL's text tower for 13 steps with checkpointing on, the other modes and image SMPO on tiny models only; Lightning ran 20 steps at EP8 and served an untrained export on both engines; no video; no online RL; PP takes the text tower |
 | Zaya (ZAYA1) | Yes | Yes | No | No | No | always without gradient checkpointing |

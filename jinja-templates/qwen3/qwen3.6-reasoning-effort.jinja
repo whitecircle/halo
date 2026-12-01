@@ -1,10 +1,8 @@
-{#- Qwen3.6 for text-only tool-use RL: the hub template cut to what the rollouts use, plus the episode's
-    reasoning effort stated in the system block. Thinking is on by default; enable_thinking: false closes
-    the block in the generation prompt, as the hub template does. An assistant turn renders whatever
-    reasoning_content it carries (the hub's preserve_thinking=true branch); tool calls and tool responses
-    keep the hub spellings the server's qwen3_xml parser reads. Variables: reasoning_effort (the request's
-    top-level field, merged in by the server) and enable_thinking. The line names the level and what it asks
-    for, never a token count. -#}
+{#- Qwen3.6 for text-only tool-use RL: the hub template cut to what the rollouts use (hub tool spellings), plus the
+    episode's reasoning_effort stated in the system block, never as a token count. enable_thinking: false closes the
+    block in the generation prompt. A turn carrying no reasoning renders the hub's preserve_thinking=true empty block,
+    none under preserve_thinking: false with thinking on, since with none carried a history of empty blocks leads the
+    model to end its turn inside its reasoning; with thinking off the closed block a turn was sampled after stays. -#}
 {%- macro render_content(content) %}
     {%- if content is string %}
         {{- content }}
@@ -83,7 +81,11 @@
         {%- if message.reasoning_content is string %}
             {%- set reasoning_content = message.reasoning_content %}
         {%- endif %}
-        {{- '<|im_start|>assistant\n<think>\n' + reasoning_content|trim + '\n</think>\n\n' + content }}
+        {%- if reasoning_content|trim or preserve_thinking is not defined or preserve_thinking is not false or enable_thinking is false %}
+            {{- '<|im_start|>assistant\n<think>\n' + reasoning_content|trim + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- '<|im_start|>assistant\n' + content }}
+        {%- endif %}
         {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
             {%- for tool_call in message.tool_calls %}
                 {%- if tool_call.function is defined %}

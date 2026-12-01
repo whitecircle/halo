@@ -15,7 +15,7 @@ from halo.kernels.hyper_connection import collapse_streams, mix_streams, project
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.moe.family_specs import DEEPSEEK_V4, GLM5_NEXT
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,7 @@ def _mixed(block, residual, post, comb):
     return mix_streams(block, residual, post.to(residual.dtype), comb.to(residual.dtype))
 
 
+@takes_legacy_cache_names
 def _glm5_next_layer_forward(
     self,
     hidden_states,

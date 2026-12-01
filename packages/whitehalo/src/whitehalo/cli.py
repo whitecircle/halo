@@ -58,7 +58,6 @@ from whitehalo.types import (
     NoScratch,
     NumaAffinity,
     OutputFormat,
-    OverrideScalar,
     PinnedRelease,
     PortNumber,
     PreflightReport,
@@ -234,21 +233,40 @@ def _parse_bind_mounts(items: Sequence[str]) -> tuple[BindMount, ...]:
     return tuple(mounts)
 
 
-def _parse_override_scalar(raw: str) -> OverrideScalar:
-    lowered = raw.lower()
-    if lowered == "true":
-        return True
-    if lowered == "false":
-        return False
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    return raw
+def _validate_request_json_exclusivity(known_part: Sequence[str], combined_extra: Sequence[str]) -> None:
+    """Reject extra CLI flags or positionals alongside ``--request-json`` without leaking flag values."""
+    conflicts: list[str] = []
+    has_positional = False
+    idx = 1  # skip subcommand name
+    while idx < len(known_part):
+        tok = known_part[idx]
+        if tok in ("--request-json", "--format"):
+            idx += 2
+            continue
+        if tok.startswith(("--request-json=", "--format=")):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            conflicts.append(tok.split("=", 1)[0])
+        else:
+            has_positional = True
+        idx += 1
+    for extra in combined_extra:
+        if extra == "--":
+            continue
+        if extra.startswith("-"):
+            conflicts.append(extra.split("=", 1)[0])
+        else:
+            has_positional = True
+    if conflicts or has_positional:
+        labels = list(dict.fromkeys(conflicts))
+        if has_positional:
+            labels.append("<positional>")
+        joined = ", ".join(labels)
+        raise InvalidRequestError(
+            f"--request-json cannot be combined with CLI arguments ({joined}); set those fields inside the JSON payload instead.",
+            hint="Only --format may be combined with --request-json.",
+        )
 
 
 def _is_negative_number(token: str) -> bool:
@@ -280,11 +298,12 @@ def _parse_overrides(tokens: Sequence[str]) -> tuple[ConfigOverride, ...]:
         body = token[2:]
         if "=" in body:
             key, val_raw = body.split("=", 1)
-            overrides.append(ConfigOverride(key=key, value=_parse_override_scalar(val_raw)))
+            # Preserve exact CLI string verbatim (e.g. --run_name=007 stays "007", not 7).
+            overrides.append(ConfigOverride(key=key, value=val_raw))
             idx += 1
             continue
         if idx + 1 < len(tokens) and (not tokens[idx + 1].startswith("-") or _is_negative_number(tokens[idx + 1])):
-            overrides.append(ConfigOverride(key=body, value=_parse_override_scalar(tokens[idx + 1])))
+            overrides.append(ConfigOverride(key=body, value=tokens[idx + 1]))
             idx += 2
             continue
         overrides.append(ConfigOverride(key=body, value=True))
@@ -333,7 +352,11 @@ def _add_container_args(parser: argparse.ArgumentParser, *, default_gpus: str) -
     parser.add_argument("--repo", default="auto", help="Repo mount: 'auto', 'image', or local checkout path.")
     parser.add_argument("--scratch", default="auto", help="Scratch volume: 'auto', 'none', or host directory.")
     parser.add_argument("--env-file", default="auto", help="Env file: 'auto', 'none', or file path.")
-    parser.add_argument("--aws", default="auto", help="AWS credentials dir: 'auto', 'none', or directory path.")
+    parser.add_argument(
+        "--aws",
+        default="none",
+        help="AWS credentials dir (read-only): 'none' (default), 'auto' (~/.aws), or directory path.",
+    )
     parser.add_argument("--env", action="append", default=[], help="Extra env var KEY=VALUE (repeatable).")
     parser.add_argument("--mount", action="append", default=[], help="Extra mount HOST:CONTAINER[:ro] (repeatable).")
     parser.add_argument("--rdma", choices=[r.value for r in RdmaMode], default=RdmaMode.NONE.value)
@@ -411,7 +434,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_images.add_argument("--arch", choices=[a.value for a in GpuArch], default=GpuArch.AUTO.value)
     p_images.add_argument("--version", default=None)
     p_images.add_argument("--moving", action="store_true")
-    p_images.add_argument("--check-remote", action="store_true", help="Probe ECR Public manifests over HTTP/2+3.")
+    p_images.add_argument("--check-remote", action="store_true", help="Check that the images exist on ECR Public.")
     _add_request_json_arg(p_images)
     _add_format_arg(p_images)
 
@@ -421,7 +444,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_request_json_arg(p_jobs)
     _add_format_arg(p_jobs)
 
-    p_probe = sub.add_parser("probe-server", help="Probe a vLLM or SGLang rollout server over HTTP/3+2.")
+    p_probe = sub.add_parser("probe-server", help="Probe a vLLM or SGLang rollout server.")
     p_probe.add_argument("endpoint", nargs="?", default=None, help="Server URL, e.g. http://127.0.0.1:8000")
     p_probe.add_argument("--timeout", type=float, default=5.0)
     _add_request_json_arg(p_probe)
@@ -482,8 +505,7 @@ def _render_text(data: object) -> str:
         return (
             f"whitehalo {data.package_version} (Halo {data.halo_version})\n"
             f"registry: {data.registry}/{data.repository}\n"
-            f"vllm: {data.vllm_version} | vllm-inkling2: {data.vllm_inkling2_version} | sglang: {data.sglang_version}\n"
-            f"dependency quarantine: {data.quarantine_days} days"
+            f"vllm: {data.vllm_version} | vllm-inkling2: {data.vllm_inkling2_version} | sglang: {data.sglang_version}"
         )
     if isinstance(data, PreflightReport):
         lines = [f"mode: {data.mode.value} | ready: {'yes' if data.ok else 'no'}"]
@@ -527,14 +549,20 @@ def _render_text(data: object) -> str:
         models = ", ".join(data.models) if data.models else "none"
         return f"{data.endpoint.value}: {status} ({data.http_version}, {data.latency_ms:.1f} ms, models: {models})"
     if isinstance(data, RunResult):
-        rendered_cmd = " ".join(shlex.quote(tok) for tok in data.plan.argv)
         if data.dry_run:
-            return rendered_cmd
-        return f"exited with code {data.returncode}: {rendered_cmd}"
+            return " ".join(shlex.quote(tok) for tok in data.plan.argv)
+        return f"exited with code {data.returncode}"
     if isinstance(data, JobSnapshot):
         ident = data.container_id.value if data.container_id else f"pid={data.pid}"
         return f"detached job started ({data.mode.value}): {ident} [{data.status.value}]"
     return encode_json(data, indent=2).decode("utf-8")
+
+
+def _emit_plan_warnings_text(warnings: Sequence[str], fmt: OutputFormat) -> None:
+    if fmt is not OutputFormat.TEXT:
+        return
+    for msg in warnings:
+        _write_stderr_text(f"warning: {msg}")
 
 
 def _emit_success(command: str, data: object, fmt: OutputFormat) -> None:
@@ -542,6 +570,8 @@ def _emit_success(command: str, data: object, fmt: OutputFormat) -> None:
         response: CliResponse[object] = CliResponse(ok=True, command=command, version=HALO_VERSION, data=data)
         _write_stdout_bytes(encode_json(response, indent=2))
     else:
+        if isinstance(data, RunResult):
+            _emit_plan_warnings_text(data.plan.warnings, fmt)
         _write_stdout_text(_render_text(data))
 
 
@@ -595,8 +625,13 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
         return int(ExitCode.OK)
 
     owns_client = client is None
-    active_client = client if client is not None else HaloClient()
+    active_client: HaloClient | None = client
     try:
+        if getattr(ns, "request_json", None) is not None:
+            _validate_request_json_exclusivity(known_part, combined_extra)
+        if active_client is None:
+            active_client = HaloClient()
+
         if command == "setup":
             if ns.request_json is not None:
                 req = _load_request_json(str(ns.request_json), SetupRequest)
@@ -707,6 +742,7 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
                 )
             outcome = active_client.launch(req_launch, stream_to_stderr=fmt is OutputFormat.JSON)
             if isinstance(outcome, JobHandle):
+                _emit_plan_warnings_text(outcome.plan.warnings, fmt)
                 _emit_success(command, outcome.snapshot(), fmt)
                 return int(ExitCode.OK)
             _emit_success(command, outcome, fmt)
@@ -732,6 +768,7 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
                 )
             outcome_run = active_client.run(req_run, stream_to_stderr=fmt is OutputFormat.JSON)
             if isinstance(outcome_run, JobHandle):
+                _emit_plan_warnings_text(outcome_run.plan.warnings, fmt)
                 _emit_success(command, outcome_run.snapshot(), fmt)
                 return int(ExitCode.OK)
             _emit_success(command, outcome_run, fmt)
@@ -755,10 +792,13 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
                 stream_to_stderr=fmt is OutputFormat.JSON,
             )
             if isinstance(outcome_shell, JobHandle):
+                _emit_plan_warnings_text(outcome_shell.plan.warnings, fmt)
                 _emit_success(command, outcome_shell.snapshot(), fmt)
                 return int(ExitCode.OK)
             if req_shell.dry_run or fmt is OutputFormat.JSON:
                 _emit_success(command, outcome_shell, fmt)
+            else:
+                _emit_plan_warnings_text(outcome_shell.plan.warnings, fmt)
             return outcome_shell.returncode
 
         raise InvalidRequestError(f"Unknown command: {command}")
@@ -779,7 +819,7 @@ def run_cli(argv: Sequence[str] | None = None, *, client: HaloClient | None = No
         )
         return _emit_error(command, detail, fmt)
     finally:
-        if owns_client:
+        if owns_client and active_client is not None:
             active_client.close()
 
 

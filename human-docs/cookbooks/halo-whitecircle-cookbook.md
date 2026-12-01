@@ -73,9 +73,10 @@ Copy each term's `environment_id` and `policies` into the recipe's `rewards:` bl
 with `--region eu`; it then prints `region: eu` on each term, which the recipe needs too. Keep or change the `weight`
 and `max_concurrency` the recipe sets on each term. A term with `policies:` scores the fraction of its policies the
 completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
-with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion. Rerunning the tool reuses
-each policy whose rules match the file. A policy whose rules changed is replaced only when the tool's own `halo-grpo`
-condition alone selects it: the old one is deleted and the new one gets a new id, so copy the printed block again. Any
+with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
+
+Rerunning the tool reuses each policy whose rules match the file. A policy whose rules changed is replaced only when
+the tool's own `halo-grpo` condition alone selects it: the old one is deleted and the new one gets a new id, so copy the printed block again. Any
 other same-named policy with other rules, whether another condition selects it or none does, stops the tool before it
 changes anything, and `--dry-run` prints what a run would reuse, replace and create.
 

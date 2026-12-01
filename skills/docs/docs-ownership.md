@@ -66,6 +66,7 @@ changes.
 | `halo/trainers/grpo/rollout/adapter_sync.py` | `agent-docs/infrastructure/rollout-servers.md`, `agent-docs/optimization/peft.md`, `agent-docs/training-methods/async-grpo/setup.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/trainers/grpo/rollout/trl_vllm_client.py` | `agent-docs/training-methods/grpo/online.md`, `agent-docs/reference/trainer-architecture.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/trainers/grpo/rollout/engine_preflight.py` | `agent-docs/training-methods/async-grpo/setup.md`, `agent-docs/training-methods/async-grpo/episodes.md`, `agent-docs/training-methods/grpo/online.md`, `agent-docs/infrastructure/rollout-servers.md` |
+| `halo/trainers/grpo/rollout/push_parity.py` | `agent-docs/infrastructure/rollout-servers.md` |
 | `halo/trainers/grpo/environmental/async_rollouts.py` | `agent-docs/training-methods/async-grpo/setup.md` |
 | `halo/trainers/grpo/packed_forward.py`, `halo/trainers/grpo/rounds/{microbatch_plan,packed_rounds,packed_rules,rank_balance,row_order}.py`, `halo/trainers/grpo/environmental/{packed_rounds,row_order}.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/trainers/grpo/environmental/{trainer,environmental_rules}.py` | `agent-docs/training-methods/async-grpo/{setup,objective,reasoning}.md`, `agent-docs/reference/trainer-architecture.md` |
@@ -97,7 +98,7 @@ changes.
 | `halo/checkpoint/parallel/writing.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/data-parallelism.md` |
 | `halo/models/introspection/unwrapping.py`, `halo/models/introspection/param_roles.py`, `halo/models/introspection/model_classes.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/optimization/peft.md` |
 | `halo/models/introspection/module_tree.py` | `agent-docs/parallelism/data-parallelism.md` |
-| `halo/models/peft_adapters.py`, `halo/distributed/lora_fold.py` | `agent-docs/optimization/peft.md` |
+| `halo/models/peft_adapters.py`, `halo/models/peft_targets.py`, `halo/distributed/lora_fold.py` | `agent-docs/optimization/peft.md` |
 | `halo/models/head_transform.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/parallelism/pipeline-parallelism.md` |
 | `halo/trainers/full_logits_memory.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md` |
 | `halo/trainers/head_projection.py`, `halo/trainers/hidden_state_forward.py` | `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md`, `agent-docs/training-methods/async-grpo/performance.md` |
@@ -217,7 +218,18 @@ changes.
 | `halo/environments/rollouts/engine_wire.py`, `halo/environments/episodes/candidate_logprobs.py` | `agent-docs/infrastructure/rollout-servers.md`, `agent-docs/training-methods/async-grpo/{episodes,reasoning}.md` |
 | `halo/environments/rollout_config.py` | `agent-docs/reference/architecture.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `halo/environments/rollouts/eval_runner.py` | `agent-docs/training-methods/async-grpo/evaluation.md`, `agent-docs/reference/scripts-reference.md` |
-| `halo/environments/tools/notes.py` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md` |
+| `halo/environments/tools/notes.py` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/tools.md`, `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/README.md` |
+| `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/{reasoning,episodes}.md` |
+| `jinja-templates/qwen3/qwen3.5-reasoning-effort.jinja`, `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja` | `agent-docs/models/qwen3_5.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/qwen3/qwen3-reasoning-effort.jinja`, `jinja-templates/qwen3/qwen3-instruct-2507-reasoning-effort.jinja` | `agent-docs/models/qwen3.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/glm/glm4.7-reasoning-effort.jinja` | `agent-docs/models/glm4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/glm/glm5.3-reasoning-effort.jinja` | `agent-docs/models/glm5-next.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` | `agent-docs/models/step3p7.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/laguna/laguna-reasoning-effort.jinja` | `agent-docs/models/laguna.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` | `agent-docs/models/lfm2.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/ling/ling-reasoning-effort.jinja` | `agent-docs/models/bailing.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `examples/grpo/environmental/code-contests-judge/` | `agent-docs/training-methods/async-grpo/environments/tasks/code-contests/reward.md` |
 | `halo/environments/tools/web_search.py` | `agent-docs/training-methods/async-grpo/environments/tasks/qa-benchmarks.md`, `agent-docs/reference/configuration-reference.md` |
 
 ## Config & args
@@ -268,6 +280,7 @@ changes.
 | DeepEP install / NVSHMEM / CDMC notes | `agent-docs/infrastructure/deepep.md` |
 | multi-node / SkyPilot / RunPod / Nomad launch | `agent-docs/parallelism/multi-node.md`, `agent-docs/infrastructure/{skypilot,runpod,nomad}.md` |
 | `launcher-configs/**` | `agent-docs/infrastructure/{skypilot,nomad}.md`, `human-docs/clusters.md` |
+| `packages/whitehalo/**` | `human-docs/whitehalo.md` |
 | `.github/workflows/**`, `.github/scripts/**`, `Makefile` test targets, `tests/common/hub_seed.py` | `agent-docs/infrastructure/ci.md`; tier composition lives in `agent-docs/contributing/README.md` |
 | `scripts/docs/**` | `agent-docs/infrastructure/ci.md`, `skills/docs/SKILL.md` |
 | `agent-docs/assets/**/*.html` figure pages, `skills/visuals/kit/**` | the page embedding the figure (every embedding page, for a kit change); re-render in the same commit (`make diagrams`, [Contributing → Docs](../../agent-docs/contributing/README.md#docs)) |
@@ -323,6 +336,7 @@ what a user sets, runs or can combine there, update the page with its owner. A n
 | `human-docs/training-methods/rewards.md` | `halo/rewards/`, `scripts/before_training/{create_whitecircle_policies,score_offline_grpo}.py`; `agent-docs/training-methods/grpo/rewards/` |
 | `human-docs/ai-tooling.md` | `skills/` |
 | `human-docs/contributing.md` | `CONTRIBUTING.md`, `agent-docs/contributing/` |
+| `human-docs/whitehalo.md` | `packages/whitehalo/` |
 
 ## When in doubt
 

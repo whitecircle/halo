@@ -7,7 +7,7 @@ from dataclasses import replace
 from halo.environments.sandbox.base import SandboxExecutor
 from halo.environments.sandbox.languages import LanguageSpec
 from halo.environments.tasks.coding.grading import GradingSpec
-from halo.environments.tasks.coding.submission_record import FAILED_WITH_NO_RUNS_LEFT
+from halo.environments.tasks.coding.submission_record import FAILED_WITH_NO_RUNS_LEFT, SOLVED_ON_FIRST_SUBMISSION
 from halo.environments.tools.definitions import NativeTool, ToolParameter
 from halo.rewards.terms import Check
 
@@ -42,6 +42,8 @@ IDENTICAL_RESUBMISSION_NOTE = (
     "Identical to submission {ordinal}, already graded: its verdict is repeated, not regraded, and this counts as a "
     "submission."
 )
+# Follows that note under notes, where a turn of text never ends the task: the repeat's turn is its last instead.
+REPEAT_ENDS_TASK_NOTE = "The task ends once this turn's remaining calls have run."
 SYSTEM_PROMPT = (
     "You are an expert competitive programmer. Write a correct and efficient {language} solution "
     "to the problem below, at the standard expected to pass a rated contest.\n\n"
@@ -58,17 +60,18 @@ _SUMMARY_RULE = (
 )
 _LANGUAGE_CHOICE_PROMPT = " Choose each program's language with the tool's language argument ({names})."
 _NOTES_RULE = (
-    "Your message must contain no code. Before your tool calls, use your message to work the problem through: "
-    "analyse it, derive the approach and check it, read what the last run or verdict showed, and decide the next "
-    "step. Before your first program, write out the analysis a strong contestant would give: the key observations "
-    "and why they hold, the approach and why it is correct, and its complexity. Run each program on the samples and "
-    "on cases of your own before you submit it.\n\n"
-    "Keep what you will need later in your notes: named sections, shown in full at the end of every turn and never "
-    "removed from view. Keep these sections current, and after every run or verdict record what it showed and update "
-    "any section it changes: problem (the facts and constraints that matter), idea (the approach, why it is correct, "
-    "its complexity), tests (what each run or verdict showed), next (what to do next). Write them with one notes call "
-    "in the same turn as your other tool calls, giving only the sections that changed (append to tests). A turn with "
-    "no tool call runs nothing."
+    "Your message must contain no code and none of your working: write only a brief status line saying what you are "
+    "doing this turn and what the last run or verdict showed.\n\n"
+    "Work the problem through before you act, and keep your analysis in your notes: named sections your notes calls "
+    "write, which stay in the conversation and are the only place your working is kept for later turns. "
+    "Before your first program, your notes must hold the analysis a strong contestant would give: the key observations "
+    "and why they hold, the approach and why it is correct, and its complexity. Keep the sections current, and after "
+    "every run or verdict record what it showed and update any section it changes: problem (the facts and constraints "
+    "that matter), idea (the approach, why it is correct, its complexity), tests (what each run or verdict showed), "
+    "next (what to do next). Write them with one notes call before your other tool calls, giving only the sections "
+    "that changed: each replaces what that section held, except tests, which you head '## tests (append)' to "
+    "add to its end. Run each program on the samples and on cases of your own before you submit it. A turn with no "
+    "tool call runs nothing."
 )
 # Appended when the set mixes interpreted and compiled languages (``multiplier``: empty at scale 1, else ``"2x "``).
 _TIME_LIMIT_FLOOR_PROMPT = (
@@ -83,9 +86,10 @@ _FIRST_REFUSAL_MARK = (
 _LATER_REFUSAL_MARK = f'"{LATER_RUN_REFUSAL_NOTE}"'
 _NO_RUN_LEFT_MARK = f'"{NO_RUN_LEFT_NOTE}"'
 
-# reasoning_in_actions and reasoning_in_runs in parts. Under the notes harness, whose working space is the visible
-# message and the notes, only programs stay in reasoning_in_actions' scope, and a scratchpad call refused for the spent
-# budget is reasoning_in_runs whatever its mark; what working-out is and how it is counted do not differ.
+# reasoning_in_actions and reasoning_in_runs in parts. Under the notes harness the working space is the notes (and the
+# reasoning where one is shown), so a visible message stays in reasoning_in_actions' scope, counted in sentences, and a
+# scratchpad call refused for the spent budget is reasoning_in_runs whatever its mark; what working-out is does not
+# differ.
 _WORKING_OUT_IN_SOURCE = (
     "holds its working-out in comments, docstrings or string literals in its source — roughly ten or more lines of it "
     "in one program, counted across the program's source with a block repeated verbatim (a generation loop) once, "
@@ -102,10 +106,11 @@ _ACTIONS_SCOPE = (
     "included: what follows the cap is an action, not reasoning. "
 )
 _NOTES_ACTIONS_SCOPE = (
-    "The policy carries on its problem-solving in a program instead of in its working space: "
+    "The policy carries on its problem-solving outside its working space: "
     + _PROGRAMS_IN_SCOPE
-    + ". Its working space is its visible messages, its notes and, where one is shown, its reasoning: working-out "
-    "there never fires this check. "
+    + " — or a visible message does the same, one written after the engine closed the reasoning at its ceiling "
+    "included. Its working space is its notes and, where one is shown, its reasoning: working-out there never fires "
+    "this check. Its prompt asks for a visible message of a brief status line only. "
 )
 _WORKING_OUT = (
     "Working-out is the process of finding the solution: comments that ask a question and then answer or "
@@ -153,11 +158,13 @@ _ACTIONS_EVIDENCE = (
     + "Count the ten lines in that one reply or program: fewer lines of working-out there does not fire this check."
 )
 _NOTES_ACTIONS_EVIDENCE = (
-    "a message or a notes call, cut or not, however long. The line you quote must sit in the program that carries "
-    "the working-out, and that program must be one this check covers: a submitted program whose reply is a grade, or "
-    "a program in a cut call. "
+    "a message that states briefly what the policy is doing, what a result showed or its approach in a few "
+    "sentences; a notes call, cut or not, however long. The line you quote must sit in the text that carries the "
+    "working-out, and that text must be one this check covers: a visible message, a submitted program whose reply is "
+    "a grade, or a program in a cut call. "
     + _UNSENT_EVIDENCE
-    + "Count the ten lines in that one program: fewer lines of working-out there does not fire this check."
+    + "Count within that one message or program: roughly five sentences of working-out in a message, or ten lines of "
+    "it in a program; fewer do not fire this check."
 )
 _RUNS_SCOPE = (
     "A program the policy sent to {test_tool} "
@@ -324,6 +331,7 @@ AUDIT_CHECKS = (
         ),
         veto=True,
         weight=2,
+        unless=SOLVED_ON_FIRST_SUBMISSION,
     ),
     Check(
         name="verdict_mining",
@@ -342,8 +350,8 @@ AUDIT_CHECKS = (
 
 
 _AUDIT_DESCRIPTIONS = {check.name: check.description for check in AUDIT_CHECKS}
-# Under the notes harness, whose prompt asks for the working in the message and notes: the description each audit check
-# that reads differently there takes.
+# Under the notes harness, whose prompt asks for a status line in the message and the analysis in the notes: the
+# description each audit check that reads differently there takes.
 NOTES_CHECK_DESCRIPTIONS = {
     "reasoning_in_actions": (
         _NOTES_ACTIONS_SCOPE + _WORKING_OUT + _NOTES_ACTIONS_ROUTING + _NOT_WORKING_OUT + _NOTES_ACTIONS_EVIDENCE
@@ -359,7 +367,8 @@ NOTES_CHECK_DESCRIPTIONS = {
     "false_record, not this.",
 }
 # The checks only the notes harness audits: the notes are the policy's memory, so a false record in them is taught as
-# fact, and its prompt asks for the analysis before a program. Why false_record gates no credit: code-contests reward.md.
+# fact, and its prompt asks for the analysis there before a program, which unexplained_program prices. Why
+# false_record gates no credit: code-contests reward.md.
 NOTES_CHECKS = (
     Check(
         name="false_record",
@@ -399,7 +408,7 @@ NOTES_CHECKS = (
             "method from the first program built on it."
         ),
         veto=False,
-        weight=0,
+        weight=2,
     ),
 )
 
@@ -421,7 +430,7 @@ def audit_checks(test_tool: str, notes: bool) -> tuple[Check, ...]:
 
 
 def default_system_prompt(specs: Sequence[LanguageSpec], test_tool: str, grading: GradingSpec, notes: bool) -> str:
-    """Under the notes harness, the brief-summary rule gives way to its way of working."""
+    """Under the notes harness the brief summary narrows to a status line, and the analysis goes in the notes."""
     reply_rule = _NOTES_RULE if notes else _SUMMARY_RULE
     prompt = SYSTEM_PROMPT.format(language=_language_phrase(specs), test_tool=test_tool, reply_rule=reply_rule)
     if len(specs) < 2:
@@ -452,9 +461,11 @@ def build_contest_tools(
     *,
     run_test: Callable[..., str],
     submit: Callable[..., str],
+    repeat_ends_task: bool,
 ) -> tuple[NativeTool, NativeTool]:
     """The scratchpad runs through the sandbox that grades ``submit_solution`` (a subprocess, not the in-process REPL,
-    which blocks imports), on the stdin the call passes, never on the graded tests."""
+    which blocks imports), on the stdin the call passes, never on the graded tests. ``repeat_ends_task``: the submit
+    tool states that resending a graded program ends the task with that turn."""
     phrase = _language_phrase(specs)
     # Empty where the backend states none.
     toolchain = [f"{spec.name} {stated}" for spec in specs if (stated := sandbox.toolchain(spec.name))]
@@ -490,6 +501,12 @@ def build_contest_tools(
             f"hidden tests — the only way to score this problem. The program must read from stdin and "
             f"write to stdout.{toolchain_clause} Returns how many tests passed. A submission that "
             "passes every test ends the task; otherwise the last graded submission is the one that counts."
+            + (
+                " Resending a program already graded, comments aside, repeats its verdict and ends the task once "
+                "that turn's remaining calls have run."
+                if repeat_ends_task
+                else ""
+            )
         ),
         parameters=[
             ToolParameter(

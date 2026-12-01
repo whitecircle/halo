@@ -212,8 +212,8 @@ def is_input_embedding_tp_sharded(model: nn.Module) -> bool:
 
 def finish_hf_tp_load(model: nn.Module, device_mesh: DeviceMesh, tp_size: int) -> None:
     """Check a ``tp_plan="auto"`` load, stamp ``device_mesh``, run planned linears on local shards and move norm
-    all-reduces to the step-time SUM. A plan sharding no decoder parameter is refused by name: Qwen3-VL's shards only
-    the vocabulary ends (``embed_tokens`` from transformers 5.24, the head before), and transformers only warns."""
+    all-reduces to the step-time SUM. A plan sharding no decoder parameter, at most the vocabulary ends, is refused by
+    name (Qwen3-VL's shards ``embed_tokens`` alone), as transformers only warns."""
     applied_plan = getattr(model, "_tp_plan", None) or {}
     vocab_ends = (model.get_output_embeddings(), model.get_input_embeddings())
     vocab_ids = {id(param) for module in vocab_ends if module is not None for param in module.parameters()}

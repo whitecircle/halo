@@ -23,7 +23,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import CONTEXT_OVERFLOW_KEY
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, bind_episode_effort
-from halo.environments.registry import build_environment
+from halo.environments.registry import EnvironmentSpec, RegisteredEnvironment, build_environment, resolve_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts.engine_wire import build_payload, turn_from_chat_completion, with_cut_call_as_written
 from halo.environments.rollouts.episode_loop import (
@@ -219,7 +219,7 @@ class EnvironmentActor:
     def __init__(
         self,
         actor_id: int,
-        env_type: str | tuple[type, dict[str, Any]],
+        env_type: RegisteredEnvironment | tuple[type, dict[str, Any]],
         env_config: dict[str, Any],
         pause_clock=None,
     ):
@@ -412,7 +412,7 @@ class RolloutManager:
     def __init__(
         self,
         num_workers: int,
-        env_type: str | tuple[type, dict[str, Any]],
+        env_type: EnvironmentSpec,
         env_config: dict[str, Any],
         server_urls: list[str],
         rollout_config: RolloutConfig,
@@ -429,7 +429,8 @@ class RolloutManager:
         ``adapter_model_name``, for the episode's whole length, and goes only to a server ``adapter_routes`` does not
         know to lack that version: one that answers "not loaded" is skipped and the episode replayed on another."""
         self.num_workers = num_workers
-        self.env_type = env_type
+        # Resolved here, where the entry script's registrations live: an actor's registry holds only the built-ins.
+        self.env_type = resolve_environment(env_type) if isinstance(env_type, str) else env_type
         self.env_config = env_config
         self.server_urls = server_urls
         self.rollout_config = rollout_config

@@ -4,7 +4,12 @@ tokens and group size 2 (weight 0.5), row 1 has two loss tokens and group size 4
 import pytest
 import torch
 
-from halo.trainers.grpo.objective.offline_loss import LOSS_TYPES, offline_loss_normalizer, offline_loss_numerator
+from halo.trainers.grpo.objective.offline_loss import (
+    LOSS_TYPES,
+    offline_loss,
+    offline_loss_normalizer,
+    offline_loss_numerator,
+)
 
 PER_TOKEN_LOSS = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 7.0]])
 MASK = torch.tensor([[1, 1, 1], [1, 1, 0]])
@@ -16,7 +21,7 @@ EXPECTED = {
     # per-row means of the weighted tokens: (0.5 + 1 + 1.5) / 3 + (1 + 1.25) / 2; summed weights 0.75
     "grpo": (2.125, 0.75),
     # weighted token sum 3 + 2.25; weighted token count 0.5 * 3 + 0.25 * 2
-    "bnpo": (5.25, 2.0),
+    "dapo": (5.25, 2.0),
     # weighted token sum; summed weights x max_completion_length
     "dr_grpo": (5.25, 2.25),
 }
@@ -44,13 +49,33 @@ def test_microbatch_numerators_sum_to_the_batch_numerator():
         assert torch.allclose(whole, split), loss_type
 
 
-def test_empty_rows_and_batches_divide_by_at_least_one():
+def test_a_weighted_token_count_below_one_is_the_dapo_denominator():
+    """One row of 4 tokens in a group of 8 weighs 0.5: the loss is the token mean, not half of it."""
+    per_token = torch.full((1, 4), 3.0)
+    mask = torch.ones(1, 4)
+    group_size = torch.tensor([8])
+    normalizer = offline_loss_normalizer(mask.sum(dim=1), group_size, loss_type="dapo", max_completion_length=4)
+    assert normalizer.item() == 0.5
+    loss = offline_loss(per_token, mask, group_size, loss_type="dapo", max_completion_length=4)
+    assert loss.item() == 3.0
+
+
+def test_rows_without_a_supervised_token_divide_their_zero_numerator_by_one():
+    empty = torch.zeros_like(MASK)
+    normalizer = offline_loss_normalizer(
+        empty.sum(dim=1), GROUP_SIZES, loss_type="dapo", max_completion_length=MAX_COMPLETION_LENGTH
+    )
+    assert normalizer.item() == 0.0
+    loss = offline_loss(
+        PER_TOKEN_LOSS, empty, GROUP_SIZES, loss_type="dapo", max_completion_length=MAX_COMPLETION_LENGTH
+    )
+    assert loss.item() == 0.0
+
+
+def test_a_row_without_a_supervised_token_adds_zero_to_the_grpo_numerator():
+    """``grpo`` averages each row over its own tokens, which for such a row is 0 over 0."""
     empty = torch.zeros_like(MASK)
     assert offline_loss_numerator(PER_TOKEN_LOSS, empty, GROUP_SIZES, loss_type="grpo").item() == 0.0
-    normalizer = offline_loss_normalizer(
-        empty.sum(dim=1), GROUP_SIZES, loss_type="bnpo", max_completion_length=MAX_COMPLETION_LENGTH
-    )
-    assert normalizer.item() == 1.0
 
 
 def test_unknown_loss_type_is_refused():

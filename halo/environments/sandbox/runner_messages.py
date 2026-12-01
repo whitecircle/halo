@@ -4,16 +4,8 @@ runner uses this file inside the sandbox."""
 import json
 from dataclasses import dataclass, fields, is_dataclass
 
-from halo.environments.sandbox.workspace import Entry
-
-
-@dataclass(frozen=True)
-class Limits:
-    cpu_seconds: int
-    file_bytes: int
-    memory_bytes: int | None
-    stack_bytes: int | None
-    processes: int | None
+from halo.environments.sandbox.limits import Limits
+from halo.environments.sandbox.workspace import PreparedEntry
 
 
 @dataclass(frozen=True)
@@ -55,11 +47,20 @@ class ListFiles:
 
 
 @dataclass(frozen=True)
+class Reset:
+    """Return the working directory to ``prepared`` before the operation, writing again each of ``inputs`` that a
+    run changed."""
+
+    prepared: list[PreparedEntry]
+    inputs: list[SourceFile]
+
+
+@dataclass(frozen=True)
 class Request:
     workdir: str
     uid: int
     closed_workdirs: list[str]
-    keep_only: list[Entry] | None
+    reset: Reset | None
     operation: RunProgram | WriteFile | ReadFile | ListFiles
 
 
@@ -79,7 +80,7 @@ class Outcome:
 class ProgramRan:
     build: Outcome | None
     run: Outcome | None
-    entries: list[Entry]
+    prepared: list[PreparedEntry]
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,8 @@ class Tampered:
 @dataclass(frozen=True)
 class Reply:
     new_workspace: bool
+    # The reset removed a prepared entry: a build the trainer counts on may be gone.
+    reset_changed: bool
     result: ProgramRan | FileWritten | FileContent | FileList | Tampered
 
 
@@ -114,11 +117,12 @@ MESSAGES = {
         Limits,
         Command,
         SourceFile,
-        Entry,
+        PreparedEntry,
         RunProgram,
         WriteFile,
         ReadFile,
         ListFiles,
+        Reset,
         Request,
         Outcome,
         ProgramRan,
@@ -130,7 +134,8 @@ MESSAGES = {
     )
 }
 
-# The key that marks a JSON object as a message. `env` is the only plain mapping a message carries.
+# The key that marks a JSON object as a message. `env` and a prepared directory's `xattrs`, whose names all carry a
+# namespace prefix, are the only plain mappings a message carries.
 MESSAGE = "message"
 
 

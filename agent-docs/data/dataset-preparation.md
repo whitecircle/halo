@@ -3,15 +3,16 @@
 `scripts/before_training/prepare_dataset.py` converts raw conversation data into tokenized, optionally packed and sharded datasets ready for training. The SFT script `scripts/training/sft.py` (text or VLM, auto-detected) detects a pre-processed dataset via its `metadata.json` and skips tokenization, cutting startup latency on large runs.
 
 Only SFT (text and VLM) supports offline pre-processing. DPO, SMPO, GRPO, and Classification use
-different data formats and tokenize during training. The script is **single-process** — run it with
-plain `python`; a `torchrun` or `accelerate` launch of several processes exits before the input loads.
+different data formats and tokenize during training. The script runs as a single process: launch it with
+plain `python`, since a `torchrun` or `accelerate` launch of several processes exits before the input loads.
 `--num_proc` sets HF `map` workers, not ranks. Its flags are the
 `PreprocessingConfig` fields (`halo/data/preprocessed/metadata.py`) plus the tool's own
 `PrepareDatasetArguments`, spelled like the training YAML keys; a YAML file of them works as the first
 argument, with `--key=value` overrides after it.
 
-Pipeline: load (S3 / HuggingFace Hub / local) → tokenize (tokenizer or VLM processor) → pack (text
-SFT only, optional) → shard (Megatron-LM style, optional) → save (S3 / Hub / local).
+The pipeline loads the input from S3, the HuggingFace Hub or a local path and tokenizes it with the tokenizer or VLM
+processor. It then optionally packs the rows (text SFT only) and shards them Megatron-LM style, and saves the result
+to S3, the Hub or a local path.
 
 > [!WARNING]
 > **`--max_length` must equal the training config's `max_length` exactly**
@@ -21,18 +22,18 @@ SFT only, optional) → shard (Megatron-LM style, optional) → save (S3 / Hub /
 > promised. Re-preprocess, or change `max_length` to match.
 
 The knobs baked into the rows are recorded in `metadata.json` and re-checked against the training
-config at startup. A disagreement raises when the training YAML **states** the knob — a runtime value
-cannot re-render already-baked rows. A knob left at its own default only warns: that config claims
+config at startup. A disagreement raises when the training YAML states the knob, since a runtime value
+cannot re-render baked rows. A knob left at its own default only warns: that config claims
 nothing about the artifact, and the prepared value is what trained. The rendered-template check below
 still applies.
 
 Two groups are compared. The chat-render knobs are `--conversation_field`, `--system_prompt`,
 `--model_supports_system_role false`, `--tools_field`, `--reasoning_effort_field`, `--interleaved_thinking`,
 `--images_field`, and, under completion masking, `--assistant_message_template`. A stamp that predates
-`--reasoning_effort_field` reads as baked without one. The tokenizer mutations — `--pad_token`,
-`--eos_token`, `--bos_token`, `--chat_template` — change the ids themselves: an EOS override moves
+`--reasoning_effort_field` reads as baked without one. The tokenizer mutations (`--pad_token`,
+`--eos_token`, `--bos_token`, `--chat_template`) change the ids themselves: an EOS override moves
 the completion-mask boundaries, and a template override re-renders every turn. `--chat_template` is
-recorded as resolved template *text*, so a path and the text it names compare equal.
+recorded as the resolved template text, so a path and the text it names compare equal.
 
 The template the rows were rendered with is recorded too (`rendered_chat_template`, the processor's under
 `--is_vlm`), and training raises when the tokenizer or processor it ends with, whose template the checkpoint
@@ -60,34 +61,30 @@ The checked set is every `PreprocessingConfig` field outside `_UNCOMPARED_FIELDS
 compared by default, and a knob the metadata does not record warns instead. `--mode text`
 artifacts render no template, so only `--eos_token` and `--bos_token`, which the tokenizer writes into
 their ids, are checked. A training config setting
-`packing: true` against an unpacked artifact warns — preprocessed rows are never packed at runtime.
+`packing: true` against an unpacked artifact warns, since preprocessed rows are never packed at runtime.
 A `model_name_or_path` other than the prep `--model_name_or_path` only warns, but a run tokenizer whose
 length differs from the recorded `tokenizer_vocab_size` raises, in either mode: the baked ids would mean
 other text. A run that adds tokens (`added_special_tokens`) therefore bakes from a checkpoint already
 holding them (`patch_vocab.py`).
 
-`--mode` is validated on the config, not only by the CLI's choices: an unvalidated typo like `txt`
-falls through every `mode == "text"` branch and chat-templates a raw pretraining corpus. A knob belonging
-to the other mode set to a non-default value (`--system_prompt` with `--mode text`, `--text_field` with
-`--mode chat`) is rejected rather than silently ignored; `_KNOB_MODES` names the mode that reads each
-mode-specific knob. `PreprocessingConfig` also refuses `--pack_sequences` with `--is_vlm` and an unknown
+`PreprocessingConfig` validates `--mode` itself, so a typo like `txt` cannot fall through every `mode == "text"`
+branch and chat-template a raw pretraining corpus. A knob belonging to the other mode set to a non-default value
+(`--system_prompt` with `--mode text`, `--text_field` with `--mode chat`) is rejected; `_KNOB_MODES` names the mode
+that reads each mode-specific knob. `PreprocessingConfig` also refuses `--pack_sequences` with `--is_vlm` and an unknown
 `--packing_strategy`, so every refusal lands before the input is fetched.
 
-Over-length rows are dropped, not truncated in `chat` and `--is_vlm` mode. `--mode text` instead
+Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instead
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-If dropping empties a split the script raises and names the usual cause (a wrong
+If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
-assistant turn) rather than `--max_length`. The same two causes are caught again after the label
-bake: a probe of the first and last 64 rows raises when every label is `-100`, rather than shipping a
-dataset that trains zero tokens.
+assistant turn. The same two causes are caught again after the label bake, where a probe of the first
+and last 64 rows raises when every label is `-100`.
 
-`--tokenizer_backend gigatoken` (optional extra `halo[gigatoken]`) encodes text→ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder — ~6× faster tokenization on UltraChat 200K with Qwen3-0.6B — while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Token IDs are verified against the HF tokenizer at startup; any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the win is small.
+`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
-The same two values are also a **training** config field, `tokenizer_backend` (default `hf`). It resolves in `configure_run_tokenizer`, so every training method that tokenizes rows honors it with no preparation pass; embedding training rejects a non-`hf` value, since SentenceTransformer owns its own tokenization.
-
-With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under **the span policy the artifact's own runtime collator applies** (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
+With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
 That is `PADDED_SPAN_POLICY` (no end-of-sequence fallback), and `PACKED_SPAN_POLICY` under `--pack_sequences`, where a turn with no terminator anywhere, and no other role's turn after it, ends at the sequence end. Preprocessed and runtime training therefore see identical loss masks, image tokens included (masked after the span refill on both paths).
 
@@ -95,7 +92,7 @@ Baked labels are authoritative at training time. The SFT script disables runtime
 
 So `train_on_completions_only` in the training config cannot change them; it is validated instead, and a value disagreeing with the baked labels raises at startup. The collator only pads the stored labels (VLM uses `PreprocessedVLMDataCollator`).
 
-Offline-packed data (`--pack_sequences`) still needs per-document position IDs at collation, so the SFT script selects the packing collator from `metadata.packed` — the collator choice follows the data, not the config flag; TRL-side packing stays off either way.
+Offline-packed data (`--pack_sequences`) still needs per-document position IDs at collation, so the SFT script selects the packing collator from `metadata.packed` instead of the config flag. TRL-side packing stays off either way.
 
 ## Usage
 
@@ -112,17 +109,17 @@ python scripts/before_training/prepare_dataset.py \
     --assistant_message_template $'<|im_start|>assistant\n'
 ```
 
-`--conversation_field` and `--train_on_completions_only` default to the **training-side** values
+`--conversation_field` and `--train_on_completions_only` default to the training-side values
 (`prompt`, and masking on), so a dataset prepared with defaults is one the training defaults accept.
-Masking on means `--assistant_message_template` is required — pass the marker your model's chat
-template renders, or `--train_on_completions_only false` for a full-sequence loss. A full-sequence artifact
+Masking on requires `--assistant_message_template`, the marker your model's chat template renders; pass
+`--train_on_completions_only false` for a full-sequence loss instead. A full-sequence artifact
 stores no `labels`: its rows are the ones the runtime path collates, and the collator derives the labels from
 `input_ids` as it does there (a pad-valued token is masked, the turn-ending EOS kept where `pad == eos`).
 
 `--input` accepts an S3 URI, a Hub ID (`org/name`, with optional `:config` and `@split` suffixes,
 e.g. `HuggingFaceH4/ultrachat_200k@train_sft`), or a local path. `--output` accepts an S3 URI,
 `hf://org/name`, or a local path (add `--private` for a private Hub dataset). Only the explicit
-`hf://` prefix uploads to the Hub — unlike `--input`, a bare `org/name` output is a **local**
+`hf://` prefix uploads to the Hub. Unlike `--input`, a bare `org/name` output is a local
 directory, so a relative path such as `preprocessed/my_dataset` is never published. Read it back as
 `./preprocessed/my_dataset` or an absolute path: a Hub-shaped source that names a local directory is
 refused as ambiguous ([S3 Utilities → Dataset path formats](s3-utilities.md#dataset-path-formats)).
@@ -132,33 +129,33 @@ The output holds two splits, `train` and `test`. A multi-split input must carry 
 `test`, an `unsupervised` split) is left out, with a warning that names it. To prepare one of those,
 point `--input` at it with an `@split` suffix.
 
-**VLM mode** (`--is_vlm`; packing not supported, and the Qwen and Gemma 4 processors take the runtime VLM path instead) stores `input_ids` with
+VLM mode, `--is_vlm`, refuses packing and stores `input_ids` with
 vision placeholders expanded, `attention_mask`, `labels` (image tokens masked to -100),
 `pixel_values` (float16 bytes), `pixel_values_shape`, and the patch grid (`image_grid_thw`, or `image_grid_hw` on Nemotron-H).
 
-A row carrying a video or audio part raises rather than drops, since no collator feeds one and a dropped
-row would leave an artifact that looks whole.
+A row carrying a video or audio part raises, since no collator feeds one and a dropped row would leave an
+artifact that looks whole.
 
 Two combinations raise and point at the runtime VLM path: `--is_vlm` with `--tools_field`,
 `--reasoning_effort_field` or `--interleaved_thinking` (the offline render would diverge from the runtime
 one), and a processor emitting a vision key outside this fixed schema on an image row (`mm_token_type_ids`
-and the like — the model needs it at forward). The Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and Gemma 4 processors all emit it, so
+and the like, which the model needs at forward). The Qwen2.5-VL, Qwen3-VL, Qwen3.5/3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and Gemma 4 processors all emit it, so
 their image rows train through the runtime VLM path and `--is_vlm` bakes only their text rows.
 
 VLM sequences are never truncated, since cutting expanded placeholders while `pixel_values` keeps
-every patch desyncs text from vision. Over-length rows are dropped here instead — the runtime VLM
+every patch desyncs text from vision. Over-length rows are dropped here instead. The runtime VLM
 collator raises on one, because a live batch cannot drop rows without desyncing DP ranks.
 `--min_pixels`/`--max_pixels` are part of the map cache key, so re-running at a new resolution does
 not reuse stale pixels.
 
-Images may live inside the conversation's content parts or in a **separate column**, the shape hub
+Images may live inside the conversation's content parts or in a separate column, the shape Hub
 VLM datasets ship (FineVision / the_cauldron / Docmatix). `--images_field <column>` merges that
 column into the messages exactly as the runtime VLM path does, so both routes bake the same rows.
 
 The merge fills the conversation's image placeholders in order, else prepends the images to the first
 user turn. It requires `--is_vlm`; the text tokenization merges nothing.
 
-An image column (`images` / `image` / `pixel_values`) that **no** `--images_field` names is refused.
+An image column (`images`, `image` or `pixel_values`) that no `--images_field` names is refused.
 Every source column is dropped at tokenization, so it would otherwise be discarded in silence and the
 artifact would carry `is_vlm: true` over rows holding no pixels, which training reads as multimodal.
 
@@ -230,8 +227,8 @@ s3://bucket/preprocessed/dataset/
 `PreprocessedDatasetMetadata` dataclass in `halo/data/preprocessed/metadata.py`.
 
 Its `version` stamp is compared on load: a stamp this build does not read raises
-`IncompatiblePreprocessedDataset` naming the version, rather than being swallowed into a silent
-fall-back to the raw (re-tokenizing) path. Unknown fields at a stamp this build *does* read raise the
+`IncompatiblePreprocessedDataset` naming the version, so the load never falls back to the raw
+(re-tokenizing) path in silence. Unknown fields at a stamp this build does read raise the
 same way (a diverged build). A `metadata.json` carrying no `preprocessed` key is somebody else's
 file; the dataset is treated as raw with a warning.
 
@@ -253,7 +250,7 @@ An index listing zero shards for `train` raises too, instead of handing every ra
 the same on a non-train split warns, since a tiny eval split that does not reach every rank is
 legitimate.
 
-`metadata.json` is also the **completion marker** — `is_preprocessed_dataset` keys on it — so it is
+`metadata.json` is also the completion marker that `is_preprocessed_dataset` keys on, so it is
 written last and a publish never leaves it beside an incomplete payload. A local output is baked once,
 straight into a sibling of the destination (`<output>.halo-staging`, on its filesystem), and swapped in
 by rename, leaving the previous dataset intact if the bake fails.
@@ -284,7 +281,7 @@ packs whole batches and the artifact holds the same rows at any worker count. Pa
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
-interrupted upload reads as *raw* (a loud failure) rather than as a silently truncated preprocessed
+interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed
 dataset. Neither clears the destination up front. The S3 writer overwrites objects in place and sweeps
 the ones the new tree does not carry after the payload and before the marker; the Hub upload deletes the old
 bake's `dataset_dict.json`, `train/` and `test/` files it does not replace, keeping the dataset card.
@@ -303,14 +300,14 @@ data-parallel rank then loads only its own shards. How ranks split them, the
 `num_shards >= data_parallel_size` requirement and what a starved rank does:
 [Distributed Data Loading](../parallelism/data-loading.md#pre-processed-sharded-datasets).
 
-Size `--num_shards` to the largest DP degree you train at; a multiple of it balances evenly. Example:
-64 GPUs across 8 nodes (DP 64, no CP/TP) → `--num_shards 64`.
+Size `--num_shards` to the largest DP degree you train at; a multiple of it balances evenly. A run on
+64 GPUs across 8 nodes (DP 64, no CP/TP) takes `--num_shards 64`.
 
 > [!WARNING]
 > **Verify the effective shard count**
 >
 > `prepare_dataset` drops empty shards when a split has fewer examples than `--num_shards`, so the
-> effective count can be smaller than requested — typically on the test split. It **warns at the end
-> of preparation** naming the resulting ceiling ("this dataset can only train at
+> effective count can be smaller than requested, typically on the test split. It warns at the end
+> of preparation, naming the resulting ceiling ("this dataset can only train at
 > `data_parallel_size <= N`"); only `shard_index.json` records the real per-split count
 > (`num_shards=len(shards)`), while `metadata.json` keeps the requested value.

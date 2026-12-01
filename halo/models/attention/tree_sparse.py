@@ -12,7 +12,7 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, bmm_fp32, wide_dtype
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.config_access import text_config
-from halo.models.upstream.upstream_guard import takes_legacy_cache_names
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # fp32 scores one DSA indexer selection call holds on a tree row or a padded one (queries x candidate pools x indexer
 # heads): 1 GiB.
@@ -209,6 +209,12 @@ def _reject_unfoldable_layer(attention) -> None:
 
 
 def tree_sparse_forward(forward):
+    verify_upstream_parameters(
+        forward,
+        ("self", "hidden_states", "attention_mask", "cache", "prev_topk_indices", "kwargs"),
+        "tree_sparse_forward",
+    )
+
     @takes_legacy_cache_names
     @functools.wraps(forward)
     def with_tree_plan(self, hidden_states, attention_mask, cache=None, prev_topk_indices=None, **kwargs):

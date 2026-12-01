@@ -22,7 +22,7 @@ An episode ends when the environment reports it done, or at `max_turns`.
 | `qa_search` | `NativeToolUseEnvironment` (factory) | `web_search` (+ `python` under `include_python_tools`) | 10 |
 | `exam_qa` | `ExamQAEnvironment` | none; `web_search` under `open_book` | 8 |
 | `swe` | `SweEnvironment` | `run_code`, `run_bash_command`, workspace file ops | 20 |
-| `code_contests` | `CodeContestsEnvironment` | scratchpad test tool, `submit_solution` | 15 |
+| `code_contests` | `CodeContestsEnvironment` | scratchpad test tool, `submit_solution` (+ [`notes`](tasks/code-contests/tools.md#notes) under `notes`) | 15 |
 | `codeforces` | `CodeContestsEnvironment` | same, graded by token comparison | 15 |
 | `mcp` | `NativeMCPClientEnvironment` | whatever the server advertises | 10 |
 
@@ -81,18 +81,18 @@ Reward and penalty knobs are magnitudes (≥ 0); a negative value raises. A bare
 
 **Tool protocols**
 
-- [ReAct](protocols/react.md) — Thought / Action / Observation in plain text.
-- [Native Tool-Use](protocols/native-tool-use.md) — function calling and tool factories; most environments extend it.
-- [MCP](protocols/mcp.md) — tools from an MCP server.
+- [ReAct](protocols/react.md) parses Thought / Action / Observation from plain text.
+- [Native Tool-Use](protocols/native-tool-use.md) covers function calling and tool factories; most environments extend it.
+- [MCP](protocols/mcp.md) takes its tools from an MCP server.
 
 **Tasks**
 
-- [Code Contests](tasks/code-contests/README.md) — competitive programming, hidden-test grading.
-- [SWE](tasks/swe.md) — persistent-workspace agent.
-- [QA Benchmarks](tasks/qa-benchmarks.md) — `qa_search` and `exam_qa`.
+- [Code Contests](tasks/code-contests/README.md) grades competitive programming on hidden tests.
+- [SWE](tasks/swe.md) gives an agent a persistent workspace.
+- [QA Benchmarks](tasks/qa-benchmarks.md) covers `qa_search` and `exam_qa`.
 
 **Infrastructure and authoring**
 
-- [Code Execution Sandboxes](sandbox.md) — backends, faults, limits.
-- [Custom Environments](custom.md) — write, register and test your own.
-- [Evaluation](../evaluation.md) — run a model through an environment.
+- [Code Execution Sandboxes](sandbox.md) covers backends, faults and limits.
+- [Custom Environments](custom.md) shows how to write, register and test your own.
+- [Evaluation](../evaluation.md) runs a model through an environment.
