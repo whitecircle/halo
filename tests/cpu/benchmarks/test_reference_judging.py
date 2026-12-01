@@ -1,0 +1,422 @@
+"""The reference kit's verdict: speedups with the median noise margin and their geometric mean, per-repeat
+batch-digest, order, loss and signal checks, a row's gain, the printed report and the result block, and an RL point
+from rl_metrics.py results."""
+
+import math
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.benchmarks.reference import judging, launching
+from scripts.benchmarks.reference.rows import CHECKS, RL_CHECKS, Point
+from tests.cpu.benchmarks.reference_stand_ins import _rl_result, _row
+
+BASE_RATES = [1000.0, 1010.0, 990.0]
+LOSSES = [7.0, 2.0, 1.5]
+
+
+def _recording(
+    rate: float, losses: list[float] = LOSSES, digests: dict | None = None, rows: dict | None = None
+) -> dict:
+    result = {
+        "tokens_per_second_per_gpu": rate,
+        "peak_mem_allocated_gib": 40.0,
+        "time_to_first_step_s": 90.0,
+        "losses": losses,
+        "grad_norms": [1.0] * len(losses),
+        "measured_from_step": 2,
+        "batch_digests": {"0": ["aa", "bb"], "1": ["cc", "dd"]} if digests is None else digests,
+    }
+    if rows is not None:
+        result["order_verification"] = {"canonical_rows_by_rank": rows}
+    return result
+
+
+def test_speedup_is_the_median_ratio_outside_the_noise_margin():
+    quiet = [1000.0, 1001.0, 999.0]
+    assert judging.speedup(quiet, [1015.0, 1016.0, 1014.0]) == pytest.approx(1.015)
+    assert judging.speedup(quiet, [800.0, 810.0, 790.0]) == pytest.approx(0.8)
+    assert judging.speedup([1000.0, 1100.0, 900.0], [1300.0, 1300.0, 1300.0]) == pytest.approx(1.3)
+    assert judging.speedup(quiet, [1100.0, 830.0, 1101.0]) == pytest.approx(1.1), "one slow head launch"
+    assert judging.speedup(quiet, [1000.0, 1200.0, 1001.0]) == 1.0, "one fast head launch makes no gain"
+    with pytest.raises(ValueError, match="3 repeats per side"):
+        judging.speedup(BASE_RATES[:2], [1200.0, 1200.0, 1200.0])
+    margin = judging.NOISE_MARGIN
+    assert judging.noise_margin(quiet, quiet) == margin, "tight repeats: the floor"
+    assert judging.speedup(quiet, [1000.0 * (1 + 0.9 * margin)] * 3) == 1.0
+    assert judging.speedup(quiet, [1000.0 * (1 - 0.9 * margin)] * 3) == 1.0
+    assert judging.speedup(quiet, [1000.0 * (1 + 1.1 * margin)] * 3) == pytest.approx(1 + 1.1 * margin)
+
+
+def test_the_noise_margin_widens_with_the_repeats_own_scatter_and_ignores_one_slow_launch():
+    base, head = [1000.0, 1010.0, 990.0], [1020.0, 1030.0, 1010.0]
+    assert judging.repeat_deviation(base, head) == pytest.approx((0.01 + 10 / 1020) / 2)
+    assert judging.noise_margin(base, head) == pytest.approx(
+        judging.NOISE_DEVIATIONS * judging.repeat_deviation(base, head)
+    )
+    assert judging.speedup(base, head) == 1.0, "2% apart with repeats scattered 1% each way: not a change"
+    assert judging.speedup([1000.0, 1001.0, 999.0], [1020.0, 1021.0, 1019.0]) == pytest.approx(1.02), (
+        "the same 2%, tight"
+    )
+    slow = [1000.0, 1001.0, 830.0]
+    assert judging.repeat_deviation(slow, [1000.0, 1001.0, 999.0]) == pytest.approx(0.001, rel=0.01)
+    assert judging.repeat_deviation([1.0, 2.0, 3.0, 4.0], [5.0] * 4) == pytest.approx(0.1), (
+        "even sides keep every repeat"
+    )
+
+
+def test_geometric_mean_and_its_refusals():
+    assert judging.geometric_mean([2.0, 0.5]) == pytest.approx(1.0)
+    assert judging.geometric_mean([1.21, 1.0]) == pytest.approx(math.sqrt(1.21))
+    for bad in ([], [1.2, 0.0]):
+        with pytest.raises(ValueError, match="positive"):
+            judging.geometric_mean(bad)
+
+
+def test_digests_name_the_first_differing_micro_batch_and_refuse_empty_ones():
+    base = {"0": ["a", "b", "c"], "1": ["d"]}
+    assert judging.compare_digests(base, {"0": ["a", "b", "c"], "1": ["d"]}) == []
+    assert judging.compare_digests(base, {"0": ["a", "x", "c"], "1": ["d"]}) == [
+        "rank 0: differs from micro-batch 1 on"
+    ]
+    assert judging.compare_digests(base, {"0": ["a", "b"], "1": ["d"]}) == [
+        "rank 0: differs from 3 vs 2 micro-batches on"
+    ]
+    assert judging.compare_digests(base, {"0": ["a", "b", "c"]}) == ["rank 1: only in base"]
+    assert judging.compare_digests({}, {}) == ["base recorded no micro-batch", "head recorded no micro-batch"]
+    assert judging.compare_digests({"0": []}, {"0": []}) == ["rank 0: no micro-batch recorded"]
+
+
+def test_order_check_refuses_a_miss_and_a_reorder():
+    base = {"0": [0, 2], "1": [1, 3]}
+    assert judging.check_order(base, {"0": [0, 2], "1": [1, 3]})["pass"]
+    missed = judging.check_order(base, {"0": [0, -1], "1": [1, 3]})
+    assert not missed["pass"] and missed["ranks_with_misses"] == ["0"]
+    swapped = judging.check_order(base, {"0": [1, 3], "1": [0, 2]})
+    assert not swapped["pass"] and swapped["ranks_differing"] == ["0", "1"]
+
+
+def test_step1_loss_judges_every_head_repeat_against_a_floored_band():
+    assert judging.check_step1_loss([6.9, 6.9, 6.9], [6.93, 6.9, 6.88])["pass"]
+    verdict = judging.check_step1_loss([6.9, 6.9, 6.9], [6.9, 6.9, 7.1])
+    assert not verdict["pass"] and verdict["outside"][0].startswith("head repeat 3:")
+
+
+def test_a_series_check_flags_the_steps_outside_from_its_first_step():
+    base = [[7.0, 2.0, 1.50], [7.0, 2.1, 1.52], [7.0, 2.0, 1.51]]
+    assert judging.check_series(base, [9.0, 2.05, 1.51], 2, judging.LOSS_SERIES_FLOOR)["pass"]
+    verdict = judging.check_series(base, [7.0, 2.05, 1.9], 2, judging.LOSS_SERIES_FLOOR)
+    assert not verdict["pass"] and verdict["outside"][0].startswith("step 3:")
+    assert not judging.check_series(base, [7.0, 2.05], 2, judging.LOSS_SERIES_FLOOR)["pass"]
+    assert judging.check_series(base, [7.0, 2.05, None], 2, judging.LOSS_SERIES_FLOOR)["outside"] == [
+        "step 3: a repeat logged no value"
+    ]
+    nan = float("nan")
+    for series_base, series_head in ((base, [7.0, 2.05, nan]), ([[7.0, 2.0, nan]] * 3, [7.0, 2.0, nan])):
+        non_finite = judging.check_series(series_base, series_head, 2, judging.LOSS_SERIES_FLOOR)
+        assert not non_finite["pass"] and non_finite["outside"][0].startswith("step 3: a non-finite value")
+
+
+def test_the_window_mean_holds_each_head_repeat_to_the_base_means():
+    tight = [[7.0, 2.000, 1.500], [7.0, 2.001, 1.500], [7.0, 2.000, 1.501]]
+    floor = judging.LOSS_MEAN_FLOOR
+    assert judging.check_window_mean(tight, [9.0, 2.0, 1.5], 2, floor)["pass"], "step 1 is outside the window"
+    low, high = 1.75 - floor * 1.7505, 1.7505 + floor * 1.7505
+    assert judging.check_window_mean(tight, [7.0, 2.0, 2 * high - 2.0 - 1e-6], 2, floor)["pass"]
+    above = judging.check_window_mean(tight, [7.0, 2.0, 2 * high - 2.0 + 1e-3], 2, floor)
+    assert not above["pass"] and above["outside"][0].startswith("mean ")
+    assert not judging.check_window_mean(tight, [7.0, 2.0, 2 * low - 2.0 - 1e-3], 2, floor)["pass"]
+    for broken in ([7.0, 2.0, float("nan")], [7.0, 2.0, None], [7.0]):
+        assert not judging.check_window_mean(tight, broken, 2, floor)["pass"]
+    assert not judging.check_window_mean([[7.0, 2.0, float("inf")]] * 3, [7.0, 2.0, 1.5], 2, floor)["pass"]
+
+
+def test_the_window_mean_band_widens_with_the_base_repeats_own_range():
+    scattered = [[7.0, 1.105], [7.0, 1.098], [7.0, 1.111]]
+    reach = judging.LOSS_MEAN_SPREADS * (1.111 - 1.098)
+    assert reach > judging.LOSS_MEAN_FLOOR * 1.105, "this base scatters more than the floor"
+    assert judging.check_window_mean(scattered, [7.0, 1.098 - 0.9 * reach], 2, judging.LOSS_MEAN_FLOOR)["pass"]
+    assert not judging.check_window_mean(scattered, [7.0, 1.098 - 1.1 * reach], 2, judging.LOSS_MEAN_FLOOR)["pass"]
+    assert not judging.check_window_mean(scattered, [7.0, 1.111 + 1.1 * reach], 2, judging.LOSS_MEAN_FLOOR)["pass"]
+
+
+def test_an_update_change_fails_from_step_two_and_a_small_drift_fails_the_window_mean():
+    point, base = Point(4096, 1), [_recording(rate, [7.0, 2.0, 1.5, 1.4, 1.3]) for rate in BASE_RATES]
+    early = [_recording(1300.0, [7.0, 2.3, 1.5, 1.4, 1.3]) for _ in range(3)]
+    checks = judging.judge_point(point, base, early, CHECKS)["checks"]
+    assert checks["step1_loss"]["pass"] and not checks["loss_band"]["pass"]
+    assert checks["loss_band"]["outside"][0] == "head repeat 1: step 2: 2.3000 outside 1.9000 .. 2.1000"
+    drift = [_recording(1300.0, [7.0, 2.04, 1.53, 1.428, 1.326]) for _ in range(3)]
+    checks = judging.judge_point(point, base, drift, CHECKS)["checks"]
+    assert checks["loss_band"]["pass"] and not checks["loss_mean"]["pass"], "2% on every step: inside each step's band"
+    assert checks["loss_mean"]["outside"][0].startswith("head repeat 1: mean ")
+    spike = [
+        _recording(1300.0, [7.0, 2.0, 1.5, 1.4, 1.3]) | {"grad_norms": [1.0, 3.0, 1.0, 1.0, 1.0]} for _ in range(3)
+    ]
+    verdict = judging.judge_point(point, base, spike, CHECKS)
+    assert all(check["pass"] for check in verdict["checks"].values()), "a gradient-norm spike is reported, not judged"
+    assert verdict["head_launches"][0]["grad_norm_median"] == 1.0 and verdict["head_launches"][0]["loss_mean"] == 1.55
+
+
+def test_judge_point_judges_every_repeat():
+    point = Point(4096, 1)
+    base = [_recording(rate, rows={"0": [0], "1": [1]}) for rate in BASE_RATES]
+    head = [_recording(1300.0, rows={"0": [0], "1": [1]}) for _ in range(3)]
+    verdict = judging.judge_point(point, base, head, CHECKS)
+    assert verdict["speedup"] == pytest.approx(1.3) and not verdict["within_noise"]
+    assert all(check["pass"] for check in verdict["checks"].values())
+    assert [launch["tokens_per_second_per_gpu"] for launch in verdict["head_launches"]] == [1300.0] * 3
+    diverged = [*head[:2], _recording(1300.0, [9.0, 3.0, 2.5], rows={"0": [0], "1": [1]})]
+    checks = judging.judge_point(point, base, diverged, CHECKS)["checks"]
+    assert not checks["step1_loss"]["pass"] and checks["step1_loss"]["outside"][0].startswith("head repeat 3")
+    assert not checks["loss_band"]["pass"] and checks["loss_band"]["outside"][0].startswith("head repeat 3")
+    reordered = [*head[:2], _recording(1300.0, rows={"0": [1], "1": [0]})]
+    order = judging.judge_point(point, base, reordered, CHECKS)["checks"]["order"]
+    assert not order["pass"] and list(order["repeats"]) == ["head repeat 3"]
+    empty = [_recording(1300.0, digests={"0": [], "1": []}) for _ in range(3)]
+    assert not judging.judge_point(point, base, empty, ["batch_digests"])["checks"]["batch_digests"]["pass"]
+    with pytest.raises(ValueError, match="measured no tokens_per_second_per_gpu"):
+        judging.judge_point(point, base, [*head[:2], _recording(None)], ["batch_digests"])
+
+
+def test_a_label_mismatch_with_the_canonical_rows_fails_on_either_side():
+    point, exact, mismatch = Point(4096, 1), {"result": "exact match"}, {"result": "MISMATCH", "label_mismatches": 2}
+    base = [_recording(rate) | {"data_verification": exact} for rate in BASE_RATES]
+    head = [_recording(1300.0) | {"data_verification": exact} for _ in range(3)]
+    assert judging.judge_point(point, base, head, CHECKS)["checks"]["data"]["pass"]
+    data = judging.judge_point(point, base, [*head[:2], _recording(1300.0) | {"data_verification": mismatch}], CHECKS)
+    assert not data["checks"]["data"]["pass"] and list(data["checks"]["data"]["repeats"]) == ["head repeat 3"]
+    data = judging.judge_point(point, [base[0] | {"data_verification": mismatch}, *base[1:]], head, CHECKS)["checks"]
+    data = data["data"]
+    assert not data["pass"] and list(data["repeats"]) == ["base repeat 1"]
+    assert (
+        "data"
+        in judging.judge_row([judging.judge_point(point, base, [*head[:2], _recording(1300.0)], CHECKS)])["failed"][0]
+    )
+
+
+def test_a_samples_row_is_judged_on_samples_per_second():
+    base = [_recording(1.0) | {"samples_per_second_per_gpu": rate} for rate in (10.0, 10.1, 9.9)]
+    head = [_recording(1.0) | {"samples_per_second_per_gpu": 12.0} for _ in range(3)]
+    verdict = judging.judge_point(Point(4096, 1), base, head, CHECKS, unit="samples")
+    assert verdict["speedup"] == pytest.approx(1.2) and verdict["head_rate"] == 12.0
+
+
+def test_a_side_that_fits_in_some_repeats_only_fails_the_point_on_either_side():
+    base, slow = [_recording(rate) for rate in BASE_RATES], [_recording(rate) for rate in (700.0, 701.0, 699.0)]
+    fast = judging.judge_point(Point(1024, 1), base, [_recording(1100.0) for _ in range(3)], CHECKS)
+    flaky = judging.judge_point(Point(1024, 16), [None, *base[1:]], slow, CHECKS)
+    assert flaky["fit_problems"][0].startswith("the base fits in 2 of 3 repeats")
+    row = judging.judge_row([fast, flaky])
+    assert row["points_fit_on_head_only"] == [] and not row["pass"]
+    assert row["failed"] == [f"seq 1k, batch 16: {flaky['fit_problems'][0]}"]
+    head_flaky = judging.judge_row([judging.judge_point(Point(1024, 16), base, [None, *slow[1:]], CHECKS)])
+    assert head_flaky["failed"][0].startswith("seq 1k, batch 16: the head fits in 2 of 3 repeats")
+
+
+def test_a_point_the_head_no_longer_fits_fails_the_row_and_is_left_out_of_the_gain():
+    base = [_recording(rate) for rate in BASE_RATES]
+    fitting = judging.judge_point(Point(1024, 1), base, base, ["batch_digests"])
+    lost = judging.judge_point(Point(32768, 1), base, [None, None, None], ["batch_digests"])
+    gained = judging.judge_point(Point(65536, 1), [None, None, None], base, ["batch_digests"])
+    row = judging.judge_row([fitting, lost, gained])
+    assert row["gain"] == 1.0 and row["points_measured"] == 1
+    assert row["points_fit_on_head_only"] == ["seq 64k, batch 1"]
+    assert row["failed"] == ["seq 32k, batch 1: fits on the base, not on the head"]
+
+
+def _result(points: list[dict], missing: tuple = (), extra: tuple = (), kit: dict | None = None) -> dict:
+    """A result whose row points are ``points`` in order, each measured as itself."""
+    return {
+        "row": "qwen3-4b-sft-1gpu",
+        "method": "sft",
+        "warm_up": "run",
+        "base_commit": "a" * 40,
+        "head_commit": "b" * 40,
+        "unit": "tokens",
+        "config": "configs/r.yaml",
+        "kit": kit or {"scripts/benchmarks/reference/recording.py": {"head": "1", "base": "1"}},
+        "repeats": 3,
+        "steps": 25,
+        "seed": 42,
+        "points_missing": list(missing),
+        "points_outside_row": list(extra),
+        "row_points": [{"key": p["key"], "measured": p["key"], "label": p["point"]} for p in points],
+        "points": points,
+        "verdict": judging.judge_row(points),
+    }
+
+
+def test_the_report_counts_the_points_the_gain_is_taken_over():
+    base = [_recording(rate) for rate in BASE_RATES]
+    points = [
+        judging.judge_point(Point(4096, 1), base, [_recording(1500.0) for _ in range(3)], CHECKS),
+        judging.judge_point(Point(32768, 1), [None] * 3, [None] * 3, CHECKS),
+    ]
+    text = judging.report_text(_result(points))
+    assert "seq 4k, batch 1" in text and "1.500" in text
+    assert "seq 32k, batch 1" in text and "does not fit on base and head" in text
+    assert "gain (geometric mean over 1 of 2 points): 1.500 (+50.0%, 1 points outside noise)" in text
+
+
+def test_the_result_block_reproduces_the_gain_and_counts_noise_as_no_change():
+    base = [_recording(rate) for rate in BASE_RATES]
+    points = [
+        judging.judge_point(Point(1024, 1), base, [_recording(1500.0) for _ in range(3)], CHECKS),
+        judging.judge_point(Point(2048, 1), base, [_recording(rate) for rate in (1002.0, 1006.0, 1004.0)], CHECKS),
+    ]
+    result = _result(points)
+    gain = result["verdict"]["gain"]
+    assert gain == pytest.approx(math.sqrt(1.5))
+    block = yaml.safe_load(judging.build_result_block(result))["result"]
+    assert block["value"] / block["baseline"] == pytest.approx(gain, rel=1e-3)
+    noise = [p["point"] for p in points if p["within_noise"]]
+    assert noise == ["seq 2k, batch 1"] and "seq 2k, batch 1" in block["conditions"]
+    ratios = [1.0 if p["label"] in noise else p["value"] / p["baseline"] for p in block["points"]]
+    assert judging.geometric_mean(ratios) == pytest.approx(gain, rel=1e-3)
+    assert [p["label"] for p in block["points"]] == ["seq 1k, batch 1", "seq 2k, batch 1"]
+
+
+def test_the_result_block_holds_the_row_points_both_sides_fit_in_row_order_and_names_the_others():
+    base, head = [_recording(rate) for rate in BASE_RATES], [_recording(1100.0) for _ in range(3)]
+    both = judging.judge_point(Point(1024, 1), base, head, CHECKS)
+    head_only = judging.judge_point(
+        Point(32768, 1), [None] * 3, [_recording(900.0) | {"peak_mem_allocated_gib": 70.0}] * 3, []
+    )
+    neither = judging.judge_point(Point(32768, 2), [None] * 3, [None] * 3, CHECKS)
+    result = _result([both, head_only, neither])
+    result["row_points"] = [
+        {"key": "1024x1", "measured": "1024x1", "label": "seq 1k, batch 1"},
+        {"key": "1024xmax", "measured": "1024x1", "label": "seq 1k, largest batch that fits (1)"},
+        {"key": "32768x1", "measured": "32768x1", "label": "seq 32k, batch 1"},
+        {"key": "32768xmax", "measured": "32768x2", "label": "seq 32k, largest batch that fits (2)"},
+    ]
+    block = yaml.safe_load(judging.build_result_block(result))["result"]
+    assert list(block)[:4] == ["metric", "unit", "repeats", "seed"] and (block["repeats"], block["seed"]) == (3, 42)
+    assert block["points"] == [
+        {"label": "seq 1k, batch 1", "baseline": 1000.0, "value": 1100.0},
+        {"label": "seq 1k, largest batch that fits (1)", "baseline": 1000.0, "value": 1100.0},
+    ]
+    conditions = block["conditions"]
+    assert (
+        "Not measured: seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (2) does not"
+        in conditions
+    )
+    assert "seq 32k, batch 1 -/70.0" in conditions and "seq 1k, batch 1 40.0/40.0" in conditions
+    assert "end of step 1, base/head: seq 1k, batch 1 90.0/90.0; seq 1k, largest" in conditions
+    assert "Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_band, loss_mean." in conditions
+    assert block["value"] / block["baseline"] == pytest.approx(1.1, rel=1e-3)
+
+
+def test_a_rate_under_10_prints_three_significant_digits_and_a_rate_from_10_up_its_one_decimal():
+    def point(seq: int, base: list[float], head: float) -> dict:
+        return judging.judge_point(Point(seq, 1), [_recording(r) for r in base], [_recording(head)] * 3, [])
+
+    slow, small, fast = point(1024, [0.866] * 3, 0.685), point(2048, [5.3] * 3, 5.3), point(4096, BASE_RATES, 1234.56)
+    lines = judging.report_text(_result([slow, small, fast])).splitlines()
+    assert lines[2].startswith(f"{'seq 1k, batch 1':<22}{'0.866':>20}{'0.685':>20}{'0.791':>9}")
+    assert lines[3].startswith(f"{'seq 2k, batch 1':<22}{'5.30':>20}{'5.30':>20}{'1.000':>9}")
+    assert lines[4].startswith(f"{'seq 4k, batch 1':<22}{'1,000.0':>20}{'1,234.6':>20}{'1.235':>9}")
+    block = yaml.safe_load(judging.build_result_block(_result([slow])))["result"]
+    assert (block["baseline"], block["value"]) == (0.866, 0.685)
+    assert block["points"] == [{"label": "seq 1k, batch 1", "baseline": 0.866, "value": 0.685}]
+
+
+def test_no_result_block_for_a_failed_incomplete_or_unmeasured_result():
+    base = [_recording(rate) for rate in BASE_RATES]
+    changed = [_recording(1300.0, digests={"0": ["aa", "zz"], "1": ["cc", "dd"]}) for _ in range(3)]
+    failed = _result([judging.judge_point(Point(4096, 1), base, changed, ["batch_digests"])])
+    assert failed["verdict"]["gain"] == pytest.approx(1.3)
+    assert judging.result_block_problems(failed) == ["a check failed: seq 4k, batch 1: batch_digests"]
+    with pytest.raises(ValueError, match="no result block"):
+        judging.build_result_block(failed)
+    passing = [judging.judge_point(Point(4096, 1), base, [_recording(1300.0)] * 3, CHECKS)]
+    assert judging.result_block_problems(_result(passing)) == []
+    assert judging.result_block_problems(_result(passing, missing=["4096xmax"])) == [
+        "--points left out 4096xmax; the result block reports every point of the row"
+    ]
+    assert judging.result_block_problems(_result(passing, extra=["4096x64"])) == [
+        "--points added 4096x64, which the row does not have"
+    ]
+    kit = {
+        "scripts/benchmarks/reference/rows.yaml": {"head": "2", "base": "1"},
+        "configs/r.yaml": {"head": "3", "base": "1"},
+    }
+    assert judging.result_block_problems(_result(passing, kit=kit)) == [
+        "the kit differs from the base commit's copy in scripts/benchmarks/reference/rows.yaml, configs/r.yaml"
+    ]
+    config_only = _result(passing, kit={"configs/r.yaml": {"head": "3", "base": "1"}})
+    assert judging.result_block_problems(config_only) == [
+        "the kit differs from the base commit's copy in configs/r.yaml"
+    ]
+    head_only = _result([judging.judge_point(Point(4096, 8), [None] * 3, [_recording(1300.0)] * 3, CHECKS)])
+    assert judging.result_block_problems(head_only) == ["no point fits on both sides, so there is no gain"]
+    assert "gain (geometric mean over 0 of 1 points): -" in judging.report_text(head_only)
+
+
+def test_a_row_judges_each_signal_it_names_by_its_mean_over_every_step():
+    def runs(values: list[float]) -> list[dict]:
+        return [_recording(1000.0) | {"signals": {"logps/chosen": values}} for _ in range(3)]
+
+    base, checks = runs([-2100.0, -2101.0, -2099.0]), ["batch_digests", "signals"]
+    same = judging.judge_point(Point(4096, 1), base, runs([-2100.5, -2100.0, -2099.5]), checks, "tokens")
+    assert same["checks"]["signals"] == {"pass": True, "outside": []}
+    moved = judging.judge_point(Point(4096, 1), base, runs([-2150.0, -2101.0, -2099.0]), checks, "tokens")
+    assert not moved["checks"]["signals"]["pass"]
+    assert moved["checks"]["signals"]["outside"][0].startswith("head repeat 1: logps/chosen mean -2116.66667 outside")
+    assert "signals" not in judging.judge_point(Point(4096, 1), base, base, ["batch_digests"], "tokens")["checks"]
+    row = _row(signals=["logps/chosen", "logps/rejected"], checks=["batch_digests", "signals"])
+    assert launching.launch_env(Path("/r"), row, Point(4096, 1), 25, Path("/run"))["REF_SIGNALS"] == (
+        "logps/chosen,logps/rejected"
+    )
+    assert "REF_SIGNALS" not in launching.launch_env(Path("/r"), _row(), Point(4096, 1), 25, Path("/run"))
+
+
+def test_a_repeat_that_logged_no_signal_fails_the_signals_check():
+    base = [_recording(1000.0) | {"signals": {"logps/chosen": [-2100.0], "logps/rejected": [-2200.0]}}] * 3
+    head = [*base[:2], _recording(1000.0) | {"signals": {"logps/chosen": [-2100.0]}}]
+    signals = judging.judge_point(Point(4096, 1), base, head, ["batch_digests", "signals"])["checks"]["signals"]
+    assert signals == {"pass": False, "outside": ["head repeat 3 logged no logps/rejected"]}
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf])
+def test_a_non_finite_loss_fails_every_training_row_whatever_its_checks(bad):
+    base = [_recording(rate) for rate in BASE_RATES]
+    head = [*([_recording(2000.0)] * 2), _recording(2000.0, [LOSSES[0], bad, *LOSSES[2:]])]
+    for checks in (["batch_digests"], list(CHECKS)):
+        verdict = judging.judge_point(Point(4096, 1), base, head, checks)
+        assert verdict["checks"]["finite_loss"] == {"pass": False, "problems": [f"head repeat 3: step 2 logged {bad}"]}
+        assert not judging.judge_row([verdict])["pass"]
+    no_loss = judging.judge_point(Point(4096, 1), [_recording(1000.0, [])] * 3, head[:1] * 3, ["batch_digests"])
+    assert no_loss["checks"]["finite_loss"]["problems"][0] == "base repeat 1: logged no loss"
+    assert judging.judge_point(Point(4096, 1), base, head[:1] * 3, ["batch_digests"])["checks"]["finite_loss"]["pass"]
+
+
+def test_an_rl_point_is_the_speedup_of_its_rate_with_the_checks_the_row_lists():
+    base = [_rl_result(rate) for rate in (10.0, 10.1, 9.9)]
+    point = judging.judge_rl_point(base, [_rl_result(12.0)] * 3, "samples", list(RL_CHECKS))
+    assert point["speedup"] == pytest.approx(1.2) and point["point"] == "steps 3 to 20"
+    assert set(point["checks"]) == set(RL_CHECKS) and all(c["pass"] for c in point["checks"].values())
+    assert judging.judge_rl_point(base, [_rl_result(10.05)] * 3, "samples", ["workload"])["speedup"] == 1.0
+    pushes = [_rl_result(10.0, seconds_per_sync=seconds) for seconds in (2.0, 2.02, 1.98)]
+    sync = judging.judge_rl_point(pushes, [_rl_result(10.0, seconds_per_sync=1.6)] * 3, "seconds", ["workload"])
+    assert sync["speedup"] == pytest.approx(2.0 / 1.6) and sync["base_rate"] == pytest.approx(0.5)
+    assert judging.rate_label("seconds") == "syncs/s"
+    with pytest.raises(ValueError, match="rl_metrics.py --sync"):
+        judging.judge_rl_point(pushes, [_rl_result(10.0, seconds_per_sync=None)] * 3, "seconds", ["workload"])
+    worse = {
+        "reward": _rl_result(12.0, reward_window_mean=0.3),
+        "logprob_gap": _rl_result(12.0, logprob_gap_window_mean=0.05),
+        "generation_length": _rl_result(12.0, generation_length_window_mean=200.0),
+        "workload": _rl_result(12.0, training_args={"seed": 42, "learning_rate": 2e-6}),
+    }
+    for name, head in worse.items():
+        checks = judging.judge_rl_point(base, [head] * 3, "samples", list(RL_CHECKS))["checks"]
+        assert [failed for failed, check in checks.items() if not check["pass"]] == [name]
+    unlisted = {key: value for key, value in _rl_result(12.0).items() if key != "reward_window_mean"}
+    assert set(judging.judge_rl_point(base, [unlisted] * 3, "samples", ["workload"])["checks"]) == {"workload"}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

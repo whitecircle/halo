@@ -1,0 +1,269 @@
+"""One launch of a reference row: its config and command, the largest-batch search, out-of-memory and timed-out
+launches with every process they started stopped, a finished launch read back, and the GPUs and CPUs a row needs."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from scripts.benchmarks.reference import launching, provenance
+from scripts.benchmarks.reference.rows import WHOLE_SAMPLE, Point
+from tests.cpu.benchmarks.reference_stand_ins import _calls, _git, _preparation_row, _row
+
+
+@pytest.mark.parametrize(("largest", "probes", "expected"), [(1, 6, 1), (5, 6, 5), (8, 6, 8), (13, 8, 13), (13, 4, 8)])
+def test_search_max_batch_doubles_then_bisects_within_its_budget(largest, probes, expected):
+    calls = []
+
+    def fits(batch):
+        calls.append(batch)
+        return batch <= largest
+
+    assert launching.search_max_batch(fits, probes) == expected
+    assert len(calls) <= probes
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(8, 8), (12, 12), (100, 13), (1, 1)])
+def test_search_max_batch_never_probes_past_its_limit(limit, expected):
+    calls = []
+
+    def fits(batch):
+        calls.append(batch)
+        return batch <= 13
+
+    assert launching.search_max_batch(fits, 8, limit) == expected
+    assert max(calls) <= limit
+
+
+def test_search_max_batch_from_a_row_minimum_never_probes_below_it():
+    calls = []
+
+    def fits(batch):
+        calls.append(batch)
+        if batch < 2:
+            raise AssertionError("TRL refuses the kto loss at batch 1; the search must not try it")
+        return batch <= 12
+
+    assert launching.search_max_batch(fits, 6, start=2) == 12
+    assert min(calls) == 2
+    assert launching.search_max_batch(lambda batch: batch == 1 or batch > 2, 6, start=2) == 0
+
+
+def test_search_max_batch_finds_nothing_where_batch_one_does_not_fit():
+    calls = []
+    assert launching.search_max_batch(lambda batch: calls.append(batch) or False, 6) == 0
+    assert calls == [1]
+    with pytest.raises(ValueError, match="max_batch_probe is at least 1"):
+        launching.search_max_batch(lambda batch: True, 0)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
+        "RuntimeError: CUDA error: out of memory",
+        "RuntimeError: CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`",
+        "NCCL WARN Cuda failure 2 'out of memory'",
+        "cudaErrorMemoryAllocation",
+        "CUDA_ERROR_OUT_OF_MEMORY",
+    ],
+)
+def test_every_out_of_memory_spelling_does_not_fit(line):
+    assert (
+        launching.classify_exit(1, f"rank 3 starting\n{line}\nrank 0: DeepEP combine timeout")
+        == launching.DOES_NOT_FIT
+    )
+
+
+def test_a_clean_exit_fits_and_another_failure_is_failed():
+    assert launching.classify_exit(0, "") == launching.FITS
+    assert (
+        launching.classify_exit(1, "NCCL timeout; expect an OOM mid-run: lower per_device_train_batch_size")
+        == launching.FAILED
+    )
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+def test_a_timed_out_launch_stops_every_process_it_started(tmp_path):
+    pids = tmp_path / "pids"
+    # Like torchrun: a worker in its own session, here also deaf to SIGTERM, below a parent that waits.
+    worker = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"
+    parent = (
+        "import subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {worker!r}], start_new_session=True)\n"
+        f"open({str(pids)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(600)\n"
+    )
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        started = time.monotonic()
+        outcome = launching.run_launch(
+            [sys.executable, "-c", parent], tmp_path, {}, tmp_path / "log", timeout=3, grace=1
+        )
+        assert outcome == launching.TIMED_OUT
+        assert time.monotonic() - started < 30
+        worker_pid = int(pids.read_text())
+        assert not _alive(worker_pid)
+        assert _alive(bystander.pid)
+    finally:
+        bystander.kill()
+        bystander.wait()
+    assert (
+        launching.run_launch([sys.executable, "-c", "pass"], tmp_path, {}, tmp_path / "log", timeout=30)
+        == launching.FITS
+    )
+
+
+def test_render_config_fills_known_placeholders_and_refuses_a_missing_value():
+    text = "max_length: ${REF_SEQ}\ndataset: ${REF_DATA}\n"
+    assert launching.render_config(text, {"REF_SEQ": "4096", "REF_DATA": "/d"}) == "max_length: 4096\ndataset: /d\n"
+    with pytest.raises(ValueError, match="REF_DATA"):
+        launching.render_config(text, {"REF_SEQ": "4096"})
+
+
+def test_the_row_revision_pins_a_launch_that_loads_the_rows_hub_model():
+    row = _row()
+    assert launching.launch_overrides(row, {"model_name_or_path": "Qwen/Qwen3-4B"}) == ["--model_revision=abc"]
+    assert launching.launch_overrides(row, {"model_name_or_path": "${REF_MISTRAL4_BF16}"}) == []
+    assert launching.launch_overrides(_row(model={"id": "Qwen/Qwen3-4B", "revision": None}), {}) == []
+    command = launching.launch_command(row, Path("c.yaml"), ["--model_revision=abc"])
+    assert command[-3:] == ["scripts/training/sft.py", "c.yaml", "--model_revision=abc"]
+
+
+FAKE_RECORDING = """
+import json, os, sys
+from pathlib import Path
+with open(os.environ["FAKE_CALLS"], "a") as calls:
+    calls.write(os.environ["REF_OUT"] + "\\n")
+if os.environ.get("FAKE_MODE") == "silent":
+    sys.exit(0)
+if os.environ.get("FAKE_MODE") == "oom":
+    print("torch.OutOfMemoryError: CUDA out of memory.")
+    sys.exit(1)
+Path(os.environ["REF_OUT"]).write_text(json.dumps({"argv": sys.argv[1:], "cache": os.environ["HF_DATASETS_CACHE"]}))
+"""
+
+
+def _job(tmp_path: Path, monkeypatch, identity: str = "one") -> launching.Job:
+    fake = tmp_path / "fake_recording.py"
+    fake.write_text(FAKE_RECORDING)
+    monkeypatch.setattr(launching, "RECORDING_SCRIPT", fake)
+    monkeypatch.setenv("FAKE_CALLS", str(tmp_path / "calls"))
+    if not (tmp_path / ".git").exists():
+        _git(tmp_path, "init", "-q")
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "base")
+    return launching.Job(
+        row=_row(),
+        template="model_name_or_path: Qwen/Qwen3-4B\nmax_length: ${REF_SEQ}\n",
+        overrides=("--model_revision=abc",),
+        trees={"base": tmp_path, "head": tmp_path},
+        root=tmp_path,
+        out=tmp_path / "out",
+        timeout=60,
+        identity=identity,
+        repo=tmp_path,
+        head=provenance.head_state(tmp_path, exclude=(tmp_path,)),
+    )
+
+
+def test_a_launch_reads_only_its_own_result_and_a_finished_one_is_read_back(tmp_path, monkeypatch):
+    job, point = _job(tmp_path, monkeypatch), Point(1024, 1)
+    run_dir = job.out / "1024x1" / "head-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "recording.json").write_text(json.dumps({"stale": True}))
+    monkeypatch.setenv("FAKE_MODE", "silent")
+    with pytest.raises(RuntimeError, match="without writing"):
+        launching.launch(job, point, "head", run_dir)
+    assert not (run_dir / "recording.json").exists()
+    monkeypatch.delenv("FAKE_MODE")
+    outcome, recording = launching.launch(job, point, "head", run_dir)
+    assert outcome == launching.FITS and recording["argv"][-1] == "--model_revision=abc"
+    assert recording["cache"] == str(run_dir / "datasets-cache")
+    calls = _calls(tmp_path)
+    assert launching.launch(job, point, "head", run_dir) == (outcome, recording)
+    assert _calls(tmp_path) == calls
+    launching.launch(_job(tmp_path, monkeypatch, identity="edited head"), point, "head", run_dir)
+    assert _calls(tmp_path) == calls + 1
+    for name, value in (("HALO_FP32_MATMUL_PRECISION", "high"), ("PYTORCH_CUDA_ALLOC_CONF", "x"), ("NCCL_ALGO", "R")):
+        monkeypatch.setenv(name, value)
+        launching.launch(_job(tmp_path, monkeypatch, identity="edited head"), point, "head", run_dir)
+        calls += 1
+        assert _calls(tmp_path) == calls + 1, name
+    monkeypatch.setenv("UNRELATED_VARIABLE", "1")
+    launching.launch(_job(tmp_path, monkeypatch, identity="edited head"), point, "head", run_dir)
+    assert _calls(tmp_path) == calls + 1
+
+
+def test_an_out_of_memory_launch_is_recorded_and_read_back(tmp_path, monkeypatch):
+    job, run_dir = _job(tmp_path, monkeypatch), tmp_path / "out" / "4096x64" / "base-1"
+    monkeypatch.setenv("FAKE_MODE", "oom")
+    assert launching.launch(job, Point(4096, 64), "base", run_dir) == (launching.DOES_NOT_FIT, None)
+    assert launching.launch(job, Point(4096, 64), "base", run_dir) == (launching.DOES_NOT_FIT, None)
+    assert _calls(tmp_path) == 1
+
+
+FAKE_PREPARATION = """
+import json, os
+from pathlib import Path
+temp = Path(os.environ["TMPDIR"])
+left = sorted(path.name for path in temp.iterdir())
+(temp / "written-by-a-launch").write_text("")
+Path(os.environ["REF_OUT"]).write_text(json.dumps({"tmpdir": str(temp), "left": left}))
+"""
+
+
+def test_a_preparation_launch_gets_a_short_empty_temp_dir_named_by_its_run_directory(tmp_path, monkeypatch):
+    fake = tmp_path / "fake_preparation.py"
+    fake.write_text(FAKE_PREPARATION)
+    monkeypatch.setattr(launching, "PREPARATION_SCRIPT", fake)
+    job = replace(_job(tmp_path, monkeypatch), row=_preparation_row(), template="", model_dir="/s", resume=False)
+    run_dir = tmp_path / "out"
+    run_dir = run_dir / ("r" * (150 - len(str(run_dir)) - 1))
+    assert len(str(run_dir)) == 150
+    first = launching.launch(job, WHOLE_SAMPLE, "base", run_dir)[1]
+    again = launching.launch(job, WHOLE_SAMPLE, "base", run_dir)[1]
+    other = launching.launch(job, WHOLE_SAMPLE, "base", run_dir.with_name("other"))[1]
+    temp_dirs = [Path(launched["tmpdir"]) for launched in (first, other)]
+    for temp in temp_dirs:
+        shutil.rmtree(temp)
+    assert temp_dirs[0] == launching.resolve_launch_temp_dir(run_dir) and temp_dirs[0] != temp_dirs[1]
+    assert len(os.fsencode(temp_dirs[0] / ("s" * 60))) <= 107, "a 60-byte socket name fits under the TMPDIR"
+    assert first == again and first["left"] == [], "the same, emptied, directory for a relaunch of one run directory"
+
+
+def test_a_preparation_row_needs_as_many_usable_cpus_as_its_workers(monkeypatch):
+    usable = launching.available_cpu_count()
+    assert launching.require_cpus(_row()) is None
+    assert (
+        launching.require_cpus(_preparation_row(env={"HALO_DATASET_NUM_PROC": "1"}))
+        == sorted(os.sched_getaffinity(0))[:1]
+    )
+    with pytest.raises(SystemExit, match=f"at least {usable + 1}"):
+        launching.require_cpus(_preparation_row(env={"HALO_DATASET_NUM_PROC": str(usable + 1)}))
+    # A CPU quota below the affinity set counts, as preparation.py counts it.
+    monkeypatch.setattr(launching, "available_cpu_count", lambda: 1)
+    with pytest.raises(SystemExit, match="may use 1 CPUs"):
+        launching.require_cpus(_preparation_row(env={"HALO_DATASET_NUM_PROC": "2"}))
+
+
+def test_a_training_row_needs_as_many_visible_gpus_as_its_ranks(monkeypatch):
+    monkeypatch.setattr(launching.torch.cuda, "device_count", lambda: 1)
+    assert launching.require_gpus(_row()) == 1 and launching.require_gpus(_preparation_row()) == 1
+    with pytest.raises(SystemExit, match="trains on 8 GPUs and this process sees 1"):
+        launching.require_gpus(_row(nproc=8))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
