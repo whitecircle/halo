@@ -82,8 +82,8 @@ from its row's other documents.
 
 The first token of a piece has no earlier token in its row to be predicted from, so
 its label is masked like any document's first token, a continuation's included. A continuation also restarts its
-`position_ids` at 0, so it sees none of the prefix, and under completion-only masking it holds no assistant marker and
-trains nothing; prefer `bfd_split` over `wrapped` there.
+`position_ids` at 0, so it sees none of the prefix, and when the collator masks completions, a cut assistant turn's tail
+trains nothing, since a span opens only at an assistant marker inside the piece; prefer `bfd_split` over `wrapped` there.
 
 Rows without `seq_lengths` (a corpus baked by an earlier release) collate as one document, so concatenated documents
 attend across each other; the collator warns once per instance when it sees such rows. Online packing

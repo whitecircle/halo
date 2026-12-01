@@ -51,7 +51,7 @@ The *Applies to* column is enforced, not advisory: a knob passed explicitly for 
 
 ## Memory and output
 
-Merging runs on CPU and streams the inputs one tensor at a time: each key is read from every model, merged, then released. Peak host memory is therefore set by the costliest tensor, in practice the largest, never by the merged model. It holds every input's copy of that tensor as stored, the method's fp32 working copies of it, and the writer's staged output parts, which are the shard it is filling plus one per write thread ([`HALO_CHECKPOINT_WRITE_THREADS`](configuration-reference.md#environment-variables)), each up to `--max_shard_size`.
+Merging runs on CPU and streams the inputs one tensor at a time: each key is read from every model, merged, then released. Peak host memory is therefore set by the costliest tensor, in practice the largest, never by the merged model. It holds every input's copy of that tensor as stored, the method's fp32 working copies of it, and the writer's staged output parts, which are the shard it is filling plus one per write thread ([`HALO_CHECKPOINT_WRITE_THREADS`](configuration-reference.md#environment-variables)), each up to `--max_shard_size`, except that a tensor larger than the cap is staged alone as one part at its full size.
 
 `linear`, `task_arithmetic` and `slerp` hold 3, 4 and 5 working copies whatever the model count; `ties` holds 5.25 per model plus 5 (each delta, their stacked copy, the sign-masked copy, and the agreement mask with its int64 cast), so a TIES merge of four bf16 models onto a bf16 base, whose largest tensor has 1B elements, peaks near 120 GB. The tool warns before merging when this estimate exceeds the host's available RAM. Peak disk is the merged artifact, one input's size.
 

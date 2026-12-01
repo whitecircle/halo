@@ -81,7 +81,7 @@ TRL's unnamespaced `step_time` times only its own `training_step` body, so it le
 
 ### Phase times
 
-`log_phase_times: true` on the online and environmental trainers logs where each optimizer step's wall time goes, in seconds per step averaged since the last log. `phase_time/<phase>_s` is the mean over the ranks and `phase_time/<phase>_max_s` the slowest rank. Each phase is its own time, less the phases nested in it, so the keys add up to the step's wall time. The slowest-rank key shows skew the mean hides: an EP rank waiting on a hot peer, or one rank's slow rollout.
+`log_phase_times: true` on the online and environmental trainers logs where each optimizer step's wall time goes, in seconds per step averaged since the last log. `phase_time/<phase>_s` is the mean over the ranks and `phase_time/<phase>_max_s` the slowest rank. Each phase is its own time, less the phases nested in it, so the `_s` keys add up to the ranks' mean step wall time. The `_max_s` keys can each come from a different rank, so their sum can exceed any rank's step time. The slowest-rank key shows skew the mean hides: an EP rank waiting on a hot peer, or one rank's slow rollout.
 
 | Phase | Time between |
 |---|---|
@@ -151,7 +151,7 @@ That text still holds any call written before it in the turn.
 
 ### Writer rank
 
-Every rank writes its own part into its node's `output_dir`, so no rank gathers another's trajectories, and on per-node storage a node's directory holds its own ranks' parts. Only the tables' sample reaches global rank 0. A failed write (a full disk, a wandb outage) fails the step on every rank.
+Every rank but a TP or ETP follower writes its own part into its node's `output_dir`, so no rank gathers another's trajectories, and on per-node storage a node's directory holds its own ranks' parts. Only the tables' sample reaches global rank 0. A failed write (a full disk, a wandb outage) fails the step on every rank.
 
 ## Halts
 

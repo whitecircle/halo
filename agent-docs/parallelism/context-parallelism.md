@@ -204,7 +204,7 @@ block, at different points of the forward pass.
 `world_size / cp_size` CP groups, each on a different batch.
 
 CP always requires gradient sync when `world_size > 1`, even at DP=1, because each rank holds partial
-gradients from its chunk. `DistributedTrainerMixin` applies FSDP2 across all ranks. For EP+CP the
+gradients from its chunk. `DistributedTrainerMixin` applies FSDP2 across all ranks, except under QLoRA, which skips FSDP2 and averages its trainable gradients in a bucketed all-reduce once per optimizer step ([Data Parallelism](data-parallelism.md)). For EP+CP the
 same wrapper runs with EP parameters in `ignored_params`, and across several NVLink domains it shards over
 the EP group with the cross-replica average deferred ([Topology rules](README.md#topology-rules)).
 

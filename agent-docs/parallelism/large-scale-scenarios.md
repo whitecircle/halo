@@ -340,8 +340,8 @@ at the [costs above](#pipeline-parallel-cells).
 
 At `NVLINK_DOMAIN_SIZE=72` the only EP widths that survive validation are `ep2` and `ep72`:
 `ep4`/`ep8` fall to the racy-EP guard (scope-blind on a single domain), `ep16`/`ep32`/`ep64` to the
-divisibility rule. `512 % 72 ≠ 0` then kills `ep72` at model load, so a 512-expert model has no legal
-EP shape on a full 72-wide rack.
+divisibility rule. `512 % 72 ≠ 0` then kills `ep72` at model load, so of these widths a 512-expert model keeps only `ep2`,
+whose `8·P_e/2` of expert state per rank fits on no GPU.
 
 The working recipe is `NVLINK_DOMAIN_SIZE=64` over 16 of the rack's 18 compute trays, with
 `ep_size=64, ep_scope=node`: one dispatch group per rack, 8 experts per rank, about 48 GB of expert state,

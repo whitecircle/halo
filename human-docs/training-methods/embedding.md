@@ -36,7 +36,7 @@ special-token knobs, the freeze patterns, `tools_field`, `reasoning_effort_field
 runs on plain data parallelism only, on a MoE at `use_grouped_gemm: false`. Under FSDP2 (`torchrun`),
 expert or tensor parallelism, and on a MoE at the default `use_grouped_gemm`, a module past pooling and
 normalization (a `Dense` head) is refused when it trains or FSDP2 shards it. One GPU and DDP
-(`accelerate launch`) train it.
+(`accelerate launch`) train it, on a MoE only with `use_grouped_gemm: false`.
 
 ## What to watch
 

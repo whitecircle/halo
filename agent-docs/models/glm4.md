@@ -4,7 +4,7 @@
 
 Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). Pipeline parallelism splits it at any layer offset ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
-Its MLA-style attention (192 + 64 = 256-wide query/key, 256-wide value) runs FA2 on Blackwell in every run, Context Parallelism and `full_determinism` included, because the resolver keeps latent attention at that width on FA2 as a precaution ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). Hopper runs it on FA3.
+Its MLA-style attention (192 + 64 = 256-wide query/key, 256-wide value) never runs FA4 on Blackwell: the resolver runs FA2 in its place, `full_determinism` and Context Parallelism included, because it keeps latent attention at that width on FA2 as a precaution ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). Hopper runs it on FA3.
 
 ## EP layer
 

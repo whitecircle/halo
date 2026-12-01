@@ -291,8 +291,9 @@ every trainer.
 **FusedLinearCrossEntropy** fuses `lm_head` with the loss, never materializing logits ([measured
 saving](#benchmarks)). On Halo 1.2.0 it runs at equal speed or faster: Qwen3-8B and Qwen3-30B-A3B at 16k within 0.2%
 with 12.5–13.2 GiB lower peak, gpt-oss-20b at 4k–16k 2.4–3.4% faster with 15–16.5 GiB lower, and Qwen3.5-9B at 64k
-+4.4% with the peak at 54 GiB against 133 GiB. Those runs are at batch 1 with full checkpointing and FA2 on both sides,
-the same A/B runs as the [framework comparison](throughput-benchmarks.md#full-parameter-sft-framework-comparison).
++4.4% with the peak at 54 GiB against 133 GiB. The Qwen3.5-9B pair runs at batch 1 with full checkpointing and FA2 on both sides, on the packed rows of
+the [framework comparison](throughput-benchmarks.md#levers-on-packed-64k-and-128k-rows), whose own Halo cells pin FA4; the
+other pairs are A/B runs of its [short-context setups](throughput-benchmarks.md#short-context-at-16k-and-4k), on FA4.
 With it `outputs.logits` is `None`, which disables entropy logging, and it serves SFT only, since other trainers
 need logits for log-probs.
 

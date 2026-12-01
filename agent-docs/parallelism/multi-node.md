@@ -148,7 +148,7 @@ mix gradient slices from different weight positions. Ranks sharing a TP position
 
 **CP:** syncs across all ranks whenever `cp_size > 1`, even at `data_parallel_size == 1`, because each
 rank holds partial gradients from its sequence chunk. The CP loss carries a `cp_size` factor that cancels
-FSDP2's `1/world_size` average ([Context Parallelism → Loss computation](context-parallelism.md#loss-computation)).
+the CP ranks' share of FSDP2's gradient average ([Context Parallelism → Loss computation](context-parallelism.md#loss-computation)).
 
 **HSDP (`--use_hsdp`):** the default 1D full-shard path sends every shard collective over RDMA. HSDP
 shards within each NVLink domain and replicates across domains, so only one gradient all-reduce crosses

@@ -106,7 +106,7 @@ A trajectory's advantage is its total reward minus the mean over its group's val
 
 `use_maxrl` (default off) divides by the group's valid mean instead, MaxRL's estimator ([arXiv:2602.02710](https://arxiv.org/abs/2602.02710)): `A = (r − r̂) / r̂`, and `A = 0` for a group whose mean `r̂` is 0. On a pass/fail reward its gradient is an unbiased estimate of the truncated maximum-likelihood objective `−Σ_{k<N} (1−p)^k / k` for group size `N` and per-prompt success rate `p`, which weighs hard prompts up: one success in 16 gets advantage 15, where mean-centering gives 0.94.
 
-MaxRL's rewards must be non-negative, checked every step on every rank together. MaxRL is refused beside `scale_rewards` other than `none`, a std floor, RLRR, and here the [reasoning price or floor](reasoning.md#reasoning-length-reward), which subtract from the reward. `drop_degenerate_groups` and the token-mass balance compose with it. `sampling/maxrl_zero_mean_group_frac` is the share of groups with no success, which get no gradient. Online GRPO takes the same knob.
+MaxRL's rewards must be non-negative, checked every step on every rank together. MaxRL is refused beside `scale_rewards` other than `none`, a std floor, RLRR, and here the [reasoning price or floor](reasoning.md#reasoning-length-reward), which subtract from the reward. `drop_degenerate_groups` and the token-mass balance compose with it. `sampling/maxrl_zero_mean_group_frac` is the share of groups whose valid members' mean reward is 0, which get no gradient (on a pass/fail reward, the groups with no success). Online GRPO takes the same knob.
 
 A non-finite reward or advantage fails the step on every rank.
 

@@ -189,7 +189,7 @@ The specs carry the [standard container flags](docker.md#standard-training-launc
 | no equivalent | `resources { cpu = … }`: reserved MHz, 40000 in the 8-GPU specs and 8000 in the 1-GPU spec. Lower it on a smaller client or the group will not place |
 | no equivalent | `resources { memory = … }`: required, and a hard cap |
 
-`resources.memory` is the one real divergence from `docker run`, which caps nothing by default. It is a hard cgroup limit, and the `shm_size` allocation counts against it: a 128 GiB `/dev/shm` inside a 256 GiB cap leaves only 128 GiB for the trainer. Overshooting is an OOM-kill, not swapping, and with `restart { attempts = 0 }` that kill ends the job. The specs default to 512 GiB for the 8-GPU jobs and 128 GiB for the single-GPU one, tunable via `memory_mb`; raise it rather than trimming `shm_size` on a large host.
+`resources.memory` is the one real divergence from `docker run`, which caps nothing by default. It is a hard cgroup limit, and what the task writes to `/dev/shm` counts against it as it is written. `shm_size` only caps that tmpfs and reserves nothing, and the 8-GPU specs set `ipc_mode = "host"`, which gives the container the host's `/dev/shm` and leaves `shm_size` with no effect ([Docker → Standard training launch](docker.md#standard-training-launch)). Overshooting is an OOM-kill, not swapping, and with `restart { attempts = 0 }` that kill ends the job. The specs default to 512 GiB for the 8-GPU jobs and 128 GiB for the single-GPU one, tunable via `memory_mb`.
 
 `--cap-add=SYS_PTRACE` (for [py-spy](../reference/debugging.md)) has no counterpart in the shipped specs: it needs `sys_ptrace` in the client's `allow_caps`, which is not in the default list. Add `cap_add = ["sys_ptrace"]` to the task config once the client permits it.
 
@@ -212,7 +212,7 @@ Training output goes to Nomad's alloc logs, and the save rank also writes its co
 - **Container starts but sees no GPU**: the NVIDIA Container Toolkit is not registered with dockerd, or the client's `allow_runtimes` excludes `nvidia`.
 - **Task fails on the bind mount**: `docker.volumes.enabled` is `false` on the client; use the host-volume form above.
 - **`ipc_mode = "host"` rejected**: an operator has narrowed the docker plugin's `allowed_modes.ipc` to exclude `host` (its default admits it).
-- **Task OOM-killed early, or killed mid-checkpoint**: `resources.memory` is a hard cap that includes `shm_size`. Raise `memory_mb`.
+- **Task OOM-killed early, or killed mid-checkpoint**: `resources.memory` is a hard cap, and what the task writes to `/dev/shm` counts against it. Raise `memory_mb`.
 - **Rank 1 times out at the rendezvous**: rank 0 never placed. `nomad job status` shows the blocked evaluation; see [Gang scheduling](#gang-scheduling).
 - **NCCL or DeepEP faults once training starts**: see [Troubleshooting](../reference/troubleshooting.md) and [DeepEP](deepep.md).
 

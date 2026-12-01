@@ -16,7 +16,7 @@ The label set comes from the training split: stringified, sorted for determinist
 
 `-1` marks an unlabeled row. A multi-label row treats it as absence, and the label set drops it. The run reads the train split always, and the eval split when it evaluates (`eval_strategy` other than `no`, or `eval_on_start`). A single-label split the run reads that carries `-1` raises before the model load, since the row has no class and the loss would read `-1` as an out-of-range index. A split the run reads with no `label` column raises the same way, by name.
 
-A split the run does not read adds no labels and is not tokenized. Filter unlabeled rows out of train; for an unlabeled eval split (a GLUE-style `test`), set `dataset: <id>@train` and cut the eval split with `test_size`, or set `eval_strategy: no`.
+A split the run does not read adds no labels and is not tokenized. Filter unlabeled rows out of train; for an unlabeled eval split (a GLUE-style `test`), set `dataset: <id>@train` and cut the eval split with `test_size`, or set `eval_strategy: no` and leave `eval_on_start` off.
 
 ## Configuration
 

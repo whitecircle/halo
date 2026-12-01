@@ -83,8 +83,8 @@ optim: adamw_torch  # adamw_torch / adamw_torch_fused both auto-enable AdamWBF16
 resolution. `true` forces AdamWBF16 on where the auto path declines: under replicated DDP, or with an
 `optim` other than `adamw_torch` and `adamw_torch_fused`. Combining `true` with `optim: muon` or
 `optim: flash_adamw` raises, because both select an optimizer and the bf16 path would silently win.
-`false` forces the stock AdamW over the parameters as loaded. Under `bf16: true` those are bf16, so
-`false` keeps bf16 master weights and moments with the round-to-nearest stall of
+`false` turns AdamWBF16 off, so the run builds the optimizer `optim` names. With `adamw_torch` or `adamw_torch_fused`, that is the stock AdamW over the parameters as loaded. Under `bf16: true` those are bf16, so
+that AdamW keeps bf16 master weights and moments with the round-to-nearest stall of
 [Stale weights in bf16](#stale-weights-in-bf16), not fp32 ones. fp32 masters come from
 `fp32_non_ep_params` (non-expert parameters), `fp32_router` and `fp32_experts` (EP routers and experts),
 or `bf16: false`.

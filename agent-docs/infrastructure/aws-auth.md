@@ -8,7 +8,7 @@ The S3 utilities in `halo/data/sources/s3_client.py` build a `boto3.Session` wit
 
 Any standard AWS setup works. The two common ones:
 
-- Access keys suit CI, remote pods and automation: set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_DEFAULT_REGION` as environment variables or in `~/.aws/credentials`.
+- Access keys suit CI, remote pods and automation: set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_DEFAULT_REGION` as environment variables, or put `aws_access_key_id` and `aws_secret_access_key` in `~/.aws/credentials` and `region` in `~/.aws/config`, as `aws configure` does.
 - AWS SSO: `aws configure sso` writes an `~/.aws/config` SSO session, and `aws sso login` refreshes it. On a headless machine use the legacy config format without `[sso-session]`, which forces the device-code flow: `aws sso login --no-browser` prints a URL and a user code to authorize from any device. The `[sso-session]` format redirects to a localhost URI that no headless machine can open.
 
 Give dataset URIs as `s3://<your-bucket>/...`, or set `HALO_S3_DEFAULT_BUCKET=<your-bucket>` for key-only paths; a key-only path with no default bucket raises. Retries and the cache layout: [S3 utilities](../data/s3-utilities.md).

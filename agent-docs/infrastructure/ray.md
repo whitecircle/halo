@@ -55,7 +55,7 @@ exit hangs.
   ([What bounds actor concurrency](#what-bounds-actor-concurrency)).
 
 - **Asyncio actor**: episode methods are `async def`, so one actor serves up to Ray's default 1000
-  concurrent calls. The pool size does not limit concurrency; `max_concurrent_rollouts` does.
+  concurrent calls. `max_concurrent_rollouts` caps each round's in-flight episodes. The pool size bounds them only past Ray's default of 1000 concurrent calls per async actor, where further calls queue.
 
 - **Soft node affinity**: each rank pins its actors to its own node
   (`NodeAffinitySchedulingStrategy(soft=True, _spill_on_unavailable=True)`), so a shared cluster does

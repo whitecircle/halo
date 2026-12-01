@@ -576,7 +576,7 @@ for balanced throughput/memory, **ep8 b1** for minimum memory, **ep8+cp8** for 3
 
 ## Maximizing throughput: sequence & batch
 
-The tokens one rank processes per step, `T = per_device_train_batch_size × max_length`, set throughput. More tokens
+The tokens one rank processes per step, `T`, set throughput. `T` is `per_device_train_batch_size × max_length` when every row fills `max_length`; the padding-free collator concatenates the batch's samples into one row, so there `T` is the sum of their lengths. More tokens
 per step spread the fixed per-step costs (kernel launches, dispatch latency, optimizer step) until memory runs out.
 This section's figures are from Halo 1.1.0 or earlier, except the EP phase split. Reach a `T` of 8k or more on B300 MoE
 before judging throughput, since below that it still climbs fast: ep8 b1 gains 12% from s4096 to s8192 and 1% from there to s16384 on gpt-oss-20b; Qwen3.5-35B-A3B is flat from s8192 to s16384 (11,726 to 11,618, Halo 1.1.0, SDPA).
