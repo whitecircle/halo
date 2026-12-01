@@ -18,14 +18,14 @@
 
 The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest and a one-page description of your submission.
 
-This page tells you how to set up, how your work is recorded and how to submit. The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
+The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
 ## Dates
 
 | When | What |
 |---|---|
 | Dec 1 | The competition opens |
-| Dec 8, 00:00 CET (Dec 7, 11:00 PM UTC) | The competition's GitHub App starts copying public forks. Create yours by then if you can (see [Set up](#set-up)): you need it for the final submission |
+| Dec 8, 00:00 CET (Dec 7, 11:00 PM UTC) | The competition's GitHub App starts copying public forks. Create yours by then if you can (see [Set up](#set-up)) |
 | Dec 10, 11:59 PM CET (10:59 PM UTC) | Cutoff. Your final code must be in your public fork before this time |
 | Dec 11–17 | We rerun and judge every submission |
 | Dec 18 | Winners are announced |
@@ -49,7 +49,7 @@ It gives you:
 
 Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
 
-The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/halo-private`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy counts as a member of the team.
+The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/halo-private`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy after `base_commit` counts as a member of the team.
 
 ## Run Halo
 
@@ -60,7 +60,7 @@ Install `whitehalo`, not `halo`: `pip install halo` is an unrelated package. `wh
 ```bash
 pip install whitehalo        # Python 3.12 or newer
 whitehalo doctor             # checks Docker, the NVIDIA driver (R580 or newer), the GPU type and disk
-whitehalo setup              # pulls the image for your GPUs; add --with-vllm for online or environmental GRPO
+whitehalo setup              # pulls the image for your GPUs; add --with-vllm for online or environmental GRPO (--with-vllm-inkling2 for Inkling 2)
 cp .env.example .env         # in your private copy: add HF_TOKEN, WHITECIRCLE_API_KEY and your other keys
 whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -n 1 -- --report_to=none
 ```

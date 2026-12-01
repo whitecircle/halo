@@ -169,7 +169,7 @@ if [ "$no_fork" -eq 0 ]; then
     *) stop "nothing was changed. $login/halo exists and is not a fork of $UPSTREAM. Rename or remove it and run the script again, or run it with --no-fork to leave the fork for later." ;;
   esac
   if [ "$fork" = new ] && [ "$yes" -ne 1 ]; then
-    printf '\n      You have no public fork of %s yet. Your final submission goes there, and the bot starts\n' "$UPSTREAM"
+    printf '\n      You have no public fork of %s yet. Your final submission goes there, and the app starts\n' "$UPSTREAM"
     printf '      copying public forks on Dec 8, so the fork should exist and have the %s app by then.\n' "$APP"
     while :; do
       printf '\n      Create it now, or later by running this script again? [Now/later] '
@@ -338,7 +338,7 @@ cat <<INSTALL
         $install
 
       Keep "Only select repositories" and tick only $picked.
-      The bot copies at most five private and five public repositories per installation,
+      The app copies at most five private and five public repositories per installation,
       so "All repositories" can leave yours out.
       If the app is already on your account, add $picked there and save.
 INSTALL
@@ -356,7 +356,7 @@ Ready. Your private copy is in $PWD, on the branch "$(git symbolic-ref --short -
     cd $(printf %q "$PWD")
 
   Work on "work", or on any branch that starts from "$BRANCH".
-  Push often (git push -u origin work). The bot copies your pushed branches about every 30 minutes,
+  Push often (git push -u origin work). The app copies your pushed branches about every 30 minutes,
   and its record shows when it first saw your work. It sends no reply.
   Before Dec 10, 11:59 PM CET, push your final code to your public fork (git push public work),
   with competition/submission.yaml filled in and competition/SUBMISSION.md written.

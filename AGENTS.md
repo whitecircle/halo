@@ -4,7 +4,7 @@ You are working in a Halo Competition checkout. Read this file to the end before
 
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind, and the organizers can change details during the ten days. When this file disagrees with the Terms or with an organizer's announcement, tell the participant and follow the Terms or the announcement, whichever is newer.
 
-CLAUDE.md was written for work on `whitecircle/halo`, so in a participant's copy read these of its rules as follows; where they differ, this paragraph wins. Its contribution gate and bar (an accepted issue, `/approve`, signed commits, the AI disclosure and the size limit) govern pull requests to `whitecircle/halo`, and competition work never opens one there, so unsigned commits in the private copy are fine. The approval it asks for before a path in `.github/sensitive-paths` changes comes from the participant. Markdown may also live in `competition/`.
+CLAUDE.md was written for work on `whitecircle/halo`, so in a participant's copy read these of its rules as follows; where they differ, this paragraph wins. Its contribution gate and bar (an accepted issue, `/approve`, signed commits, the AI disclosure and the size limit) govern pull requests to `whitecircle/halo`, and competition work never opens one there, so unsigned commits in the private copy are fine. The approval it asks for before a path in `.github/sensitive-paths` changes comes from the participant.
 
 ## Before any work
 
@@ -58,7 +58,7 @@ Whatever the track, write the model's Hub ID in the manifest as `model` under `e
 - Every branch you create starts from `competition` or from a branch that descends from it. Never branch from `main`.
 - Keep the private copy to 20 branches at most. Past that, only the 20 with the newest commits are copied.
 - Never change the private copy's visibility, and never add a collaborator who is not on the team.
-- Never push competition work to `whitecircle/halo`, and never open a pull request there with it. A Halo bug goes in an issue on `whitecircle/halo` with the Halo Competition box ticked.
+- Never push competition work to `whitecircle/halo`, and never open a pull request there with it.
 - Do not push to the public fork, publish a HuggingFace repository, publish a writeup or post anything in the participant's name until the participant tells you to in that same conversation. Those steps are theirs to decide.
 
 ## The submission
@@ -122,7 +122,7 @@ On an `ft-*` track the model gets measurably better at something useful.
 
 - Everything is open by the final submission: training code, configs, data generation and eval code in the public fork; datasets and the model on HuggingFace; the writeup at a public address; a post on X that links the writeup, with its address in `finetune.post`.
 - The eval is one command that scores a model, with numbers for the base model and for the trained one.
-- The model and datasets are public on HuggingFace for the final submission. Nothing of ours can read a private repository, so a private one is judged as missing. Their cards say they are for the White Circle Halo Competition.
+- Nothing of ours can read a private HuggingFace repository, so a private model or dataset is judged as missing. The model and dataset cards say they are for the White Circle Halo Competition.
 - Training data must not overlap the eval: the judges check for exact and near duplicates, test on fresh items and run a general check for regressions.
 
 ### Best-use tracks
@@ -175,7 +175,6 @@ The judges score how small and modular a change is and how readily it can be reu
 - Never let a kernel compile or load in the middle of a run. Warm it at load, as the "Key facts" of CLAUDE.md say.
 - Add a test that fails when the behaviour breaks. Before you report a result, run in the image `ruff`, `pytest -m cpu tests/cpu/conventions` (CLAUDE.md's naming, import-layering and env-var rules) and the CPU tests of what you touched. For a kernel or a parallel path, also run the GPU tests that cover it, listed with their launchers in `tests/gpu/manifest.py` ([Contributing → Tests](agent-docs/contributing/README.md#tests)).
 - When a change in `halo/` changes what a doc page says, update the page.
-- Measure before and after in the same job, and keep the results that came out slower.
 
 ## The writeup
 

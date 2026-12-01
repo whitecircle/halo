@@ -27,7 +27,7 @@ track: ""
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects: list every partner platform your project used. Each is judged on its own.
+# They aren't separate projects. Each is judged on its own.
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
@@ -83,7 +83,7 @@ result:
 # ------------------------------------------------------------------------------------------------------------
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # You are compared with submissions of the same category. Mistral and Nemotron have no online RL in Halo
+  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
