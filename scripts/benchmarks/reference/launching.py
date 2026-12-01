@@ -1,0 +1,402 @@
+"""One launch of a reference row: its environment, rendered config and command, run in one tree and stopped with
+every process it started when it times out, its outcome (fits, does not fit, failed), the warm-up rule, the
+largest-batch search, and a finished launch read back."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import torch
+from huggingface_hub import snapshot_download
+
+from halo.hardware import available_cpu_count
+from scripts.benchmarks.reference.provenance import head_state
+from scripts.benchmarks.reference.rows import (
+    CANONICAL_FILE,
+    FIXED_LENGTH_METHODS,
+    LOCAL_PATH_PLACEHOLDERS,
+    PLACEHOLDER,
+    PREPARATION_SCRIPT,
+    RECORDING_SCRIPT,
+    ROLLOUT_METHODS,
+    TOKENIZER_FILES,
+    WORKERS_ENV,
+    Point,
+    data_dir,
+    placeholders,
+    sample_path,
+)
+from tests.common.ports import free_port
+
+# Process variables that change what a launch measures; a resumed run reads back only launches made under the same.
+IDENTITY_ENV_PREFIXES = ("HALO_", "DIST_", "NVLINK_", "NCCL_", "PYTORCH_", "TORCH_", "CUDA_", "NVIDIA_")
+# How long a timed-out launch's processes get to exit on SIGTERM before SIGKILL.
+STOP_GRACE_S = 120
+# Every spelling of a GPU allocation failure a Halo launch prints: torch, a raw CUDA error from an extension (FA4,
+# DeepEP, Triton), cuBLAS, NCCL and the driver API. Under EP the peers of the rank that ran out print collateral
+# launch failures; the log holds every rank, so the primary rank's line is found.
+OOM_PATTERN = re.compile(
+    r"out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|cudaErrorMemoryAllocation|_STATUS_ALLOC_FAILED",
+    re.IGNORECASE,
+)
+FITS, DOES_NOT_FIT, FAILED, TIMED_OUT = "fits", "does not fit", "failed", "timed out"
+LOG_TAIL_LINES = 40
+# Inside a launch's directory: recording.py's or preparation.py's result (REF_OUT) and the driver's record of the
+# finished launch.
+RECORDING_RESULT = "recording.json"
+LAUNCH_RECORD = "launch.json"
+
+
+@dataclass(frozen=True)
+class Job:
+    """What every launch of one ``run`` or ``measure`` shares. ``identity`` fingerprints the base commit, the head's
+    state and the kit's files: with ``resume``, a finished launch with the same identity is read back instead of run
+    again. ``head`` is the state of ``repo`` at the start, held before each new launch (None: a tree measured without
+    git). ``model_dir`` is a preparation row's tokenizer snapshot. ``warm_up`` (:func:`resolve_warm_up`) precedes the
+    first measured launch that runs, of the run or of each point, with one discarded launch of each side; ``warmed``
+    holds the (side, point) pairs done, ``seconds`` every launch's duration."""
+
+    row: Mapping
+    template: str
+    overrides: tuple[str, ...]
+    trees: Mapping[str, Path]
+    root: Path
+    out: Path
+    timeout: float
+    identity: str
+    repo: Path
+    head: Mapping | None
+    model_dir: str | None = None
+    resume: bool = True
+    warm_up: str = ""
+    seconds: list[float] = field(default_factory=list)
+    warmed: set[tuple[str, str]] = field(default_factory=set)
+
+
+def render_config(text: str, values: Mapping[str, str]) -> str:
+    """``text`` with every ``${REF_...}`` replaced; a placeholder without a value raises."""
+    if missing := sorted(placeholders(text) - values.keys()):
+        raise ValueError(f"no value for {missing}: export the local paths, or the row config names an unknown one")
+    return PLACEHOLDER.sub(lambda match: str(values[match.group(1)]), text)
+
+
+def launch_env(
+    root: Path, row: Mapping, point: Point, steps: int, run_dir: Path, model_dir: str | None = None
+) -> dict[str, str]:
+    """The ``REF_*`` values of one launch: a training row's shape and data at ``point``, a rollout row's canonical file
+    as its data, or a preparation row's text sample and its tokenizer snapshot ``model_dir``."""
+    out, output_dir = run_dir / RECORDING_RESULT, run_dir / "output"
+    values = {"REF_ROOT": str(root), "REF_OUT": str(out), "REF_OUTPUT_DIR": str(output_dir)}
+    if row["launcher"] == "preparation":
+        if model_dir is None:
+            raise ValueError(f"{row['id']} reads its tokenizer from REF_MODEL_DIR: pass the snapshot of its model")
+        return values | {"REF_DATA": str(sample_path(root, row)), "REF_MODEL_DIR": model_dir}
+    data = data_dir(root, row["id"], point.seq)
+    values |= {"REF_SEQ": str(point.seq), "REF_BATCH": str(point.batch), "REF_STEPS": str(steps)}
+    if signals := row.get("signals"):
+        values["REF_SIGNALS"] = ",".join(signals)
+    if row["method"] in ROLLOUT_METHODS:
+        return values | {"REF_DATA": str(data / CANONICAL_FILE)}
+    return values | {"REF_DATA": str(data / "halo"), "REF_CANON": str(data / CANONICAL_FILE)}
+
+
+def resolve_model_dir(row: Mapping) -> str | None:
+    """A preparation row's tokenizer, config and template files at its pinned revision, downloaded once; None for a
+    training row, whose launch pins the revision itself."""
+    if row["launcher"] != "preparation":
+        return None
+    model = row["model"]
+    return snapshot_download(model["id"], revision=model["revision"], allow_patterns=TOKENIZER_FILES)
+
+
+def require_cpus(row: Mapping) -> list[int] | None:
+    """The CPUs a preparation row's launches are held to: the first of the row's workers count that this process may
+    use, the same for every launch and both sides, since preparation.py pins the first ones it is allowed. Fewer usable
+    CPUs than workers, counted as preparation.py counts them (the affinity set capped by the cgroup quota), raises.
+    None for a training row."""
+    if row["launcher"] != "preparation":
+        return None
+    workers, usable = int(row["env"][WORKERS_ENV]), available_cpu_count()
+    if usable < workers:
+        raise SystemExit(
+            f"{row['id']} pins {workers} map workers and this process may use {usable} CPUs: run on a machine, or "
+            f"under a CPU set (taskset -c) and CPU quota, with at least {workers} CPUs"
+        )
+    return sorted(os.sched_getaffinity(0))[:workers]
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def require_gpus(row: Mapping) -> int:
+    """The GPUs this process sees, when a training row's ranks fit on them; fewer raise SystemExit before any data or
+    launch. A preparation or compose row needs none here."""
+    visible = torch.cuda.device_count()
+    if row["launcher"] in ("torchrun", "python") and visible < row["nproc"]:
+        raise SystemExit(
+            f"{row['id']} trains on {_count(row['nproc'], 'GPU')} and this process sees {visible}: run it on a GPU "
+            f"node, with CUDA_VISIBLE_DEVICES naming at least {_count(row['nproc'], 'free GPU')}"
+        )
+    return visible
+
+
+def launch_overrides(row: Mapping, template: Mapping) -> list[str]:
+    """The ``--key=value`` overrides every launch of ``row`` adds: the row's pinned model revision, when the config
+    loads the row's Hub model (a local converted copy has no Hub revision)."""
+    revision = row["model"]["revision"]
+    if revision is None or template.get("model_name_or_path") != row["model"]["id"]:
+        return []
+    return [f"--model_revision={revision}"]
+
+
+def launch_command(row: Mapping, config: Path, overrides: Sequence[str] = ()) -> list[str]:
+    """The command that measures ``row`` with ``config`` in the working directory's tree."""
+    if row["launcher"] == "preparation":
+        return [sys.executable, str(PREPARATION_SCRIPT), row["method"], str(config), *overrides]
+    if row["launcher"] == "torchrun":
+        launcher = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={row['nproc']}"]
+        launcher += ["--master_addr=127.0.0.1", f"--master_port={free_port()}"]
+    elif row["launcher"] == "python":
+        launcher = [sys.executable]
+    else:
+        raise ValueError(f"{row['id']} is a manual row: start its servers and trainer by hand, as `show` prints")
+    return [*launcher, str(RECORDING_SCRIPT), row["script"], str(config), *overrides]
+
+
+def classify_exit(returncode: int, log_text: str) -> str:
+    """:data:`FITS`, :data:`DOES_NOT_FIT` for a launch that ran out of GPU memory, else :data:`FAILED`."""
+    if returncode == 0:
+        return FITS
+    return DOES_NOT_FIT if OOM_PATTERN.search(log_text) else FAILED
+
+
+def _process_table() -> dict[int, tuple[int, int, str]]:
+    """Every process: pid to (parent pid, start time in clock ticks, state), read from /proc."""
+    table = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:  # exited between the listing and the read
+            continue
+        table[int(stat.parent.name)] = (int(fields[1]), int(fields[19]), fields[0])
+    return table
+
+
+def _process_tree(roots: Mapping[int, int]) -> dict[int, int]:
+    """Each of ``roots`` (pid to start time) still running as that process, and all its descendants, by start time.
+    The start time tells a process from a later one that reuses its pid."""
+    table = _process_table()
+    children = defaultdict(list)
+    for pid, (parent, start, _) in table.items():
+        children[parent].append((pid, start))
+    tree = {pid: start for pid, start in roots.items() if pid in table and table[pid][1] == start}
+    stack = list(tree)
+    while stack:
+        for pid, start in children[stack.pop()]:
+            if pid not in tree:
+                tree[pid] = start
+                stack.append(pid)
+    return tree
+
+
+def _signal_tree(tree: Mapping[int, int], signum: int) -> bool:
+    """Send ``signum`` to each process of ``tree`` still alive as itself; whether any was."""
+    table, sent = _process_table(), False
+    for pid, start in tree.items():
+        if pid in table and table[pid][1] == start and table[pid][2] != "Z":
+            with contextlib.suppress(ProcessLookupError):  # exited since the read
+                os.kill(pid, signum)
+                sent = True
+    return sent
+
+
+def _wait_gone(tree: Mapping[int, int], seconds: float) -> bool:
+    """Whether every process of ``tree`` exits within ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while _signal_tree(tree, 0):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def _stop(process: subprocess.Popen, grace: float) -> None:
+    """Stop ``process`` and every process below it, torchrun's workers in their own sessions included: SIGTERM, then
+    SIGKILL to what is left after ``grace`` seconds. No process outside the launch's tree is signalled; one that
+    outlives SIGKILL by ``grace`` seconds raises, since the next launch would find its GPUs busy."""
+    table = _process_table()
+    tree = _process_tree({process.pid: table[process.pid][1]}) if process.pid in table else {}
+    _signal_tree(tree, signal.SIGTERM)
+    if not _wait_gone(tree, grace):
+        tree = _process_tree(tree)
+        _signal_tree(tree, signal.SIGKILL)
+        if not _wait_gone(tree, grace):
+            raise RuntimeError(f"processes {sorted(tree)} of a timed-out launch survived SIGKILL; free their GPUs")
+    process.wait()
+
+
+def run_launch(
+    command: Sequence[str], tree: Path, env: Mapping[str, str], log: Path, timeout: float, grace: float = STOP_GRACE_S
+) -> str:
+    """Run one measurement in ``tree`` with its output in ``log``. Returns :func:`classify_exit`'s verdict, or
+    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, **env, "PYTHONPATH": str(tree)}
+    with log.open("w") as handle:
+        process = subprocess.Popen(command, cwd=tree, env=environment, stdout=handle, stderr=subprocess.STDOUT)
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop(process, grace)
+            return TIMED_OUT
+    return classify_exit(returncode, log.read_text(errors="replace"))
+
+
+def search_max_batch(fits: Callable[[int], bool], max_probes: int, limit: int | None = None, start: int = 1) -> int:
+    """The largest batch up to ``limit`` for which ``fits`` holds: doubling from ``start``, then bisecting, in at
+    most ``max_probes`` calls; 0 when ``start`` does not fit. No batch below ``start`` is tried."""
+    if max_probes < 1:
+        raise ValueError(f"max_batch_probe is at least 1, got {max_probes}")
+    if not fits(start):
+        return 0
+    probes, low, high = 1, start, None if limit is None else limit + 1
+    while (high is None or low * 2 < high) and probes < max_probes:
+        probes += 1
+        if fits(low * 2):
+            low *= 2
+        else:
+            high = low * 2
+    while high is not None and high - low > 1 and probes < max_probes:
+        probes += 1
+        middle = (low + high) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def _read_recording(run_dir: Path) -> dict | None:
+    recording = run_dir / RECORDING_RESULT
+    return json.loads(recording.read_text()) | {"launch_dir": str(run_dir)} if recording.is_file() else None
+
+
+def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | None, float] | None:
+    """A launch of ``run_dir`` that finished under ``identity``, with its result and duration, or None."""
+    record = run_dir / LAUNCH_RECORD
+    if not record.is_file() or (saved := json.loads(record.read_text()))["identity"] != identity:
+        return None
+    if saved["outcome"] == DOES_NOT_FIT:
+        return DOES_NOT_FIT, None, saved["seconds"]
+    recording = _read_recording(run_dir)
+    return (FITS, recording, saved["seconds"]) if recording is not None else None
+
+
+def launch_identity_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The variables of ``environ`` that change what a launch measures, by :data:`IDENTITY_ENV_PREFIXES`."""
+    return {name: value for name, value in sorted(environ.items()) if name.startswith(IDENTITY_ENV_PREFIXES)}
+
+
+def verify_head_unchanged(job: Job) -> None:
+    """Raise when the checkout differs from its state at the start of the run, naming the remedy."""
+    if head_state(job.repo, exclude=(job.root, job.out)) != job.head:
+        raise RuntimeError(
+            "the checkout changed during the run, so the launches that remain would measure another head. Measure "
+            'from a checkout you do not edit (git worktree add "$HALO_DATA_ROOT/measure" HEAD), then rerun the same '
+            "command there"
+        )
+
+
+def log_tail(log: Path) -> str:
+    return "\n".join(log.read_text(errors="replace").splitlines()[-LOG_TAIL_LINES:])
+
+
+def resolve_launch_temp_dir(run_dir: Path) -> Path:
+    """A preparation launch's TMPDIR: a directory of the system temp directory named by the sha256 of ``run_dir``, so
+    a launch of one directory always gets the same one. It stays short because the map workers' multiprocessing
+    manager binds a Unix socket under it, whose path may not pass 107 bytes."""
+    return Path(tempfile.gettempdir()) / f"ref-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:12]}"
+
+
+def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict | None]:
+    """One launch's outcome and ``recording.py`` or ``preparation.py`` result. With ``job.resume``, a launch that
+    finished under this job's identity is read back. Any other starts with its result files, its datasets cache and its
+    output directory deleted, so it runs cold and a stale result is never read; under ``job.warm_up`` the first such
+    launch of the run, or of the point, follows one discarded launch of every side in ``warm-up-<side>`` beside
+    ``run_dir``, its own side's last."""
+    env = launch_env(job.root, job.row, point, job.row["steps"], run_dir, job.model_dir)
+    local = {name: os.environ[name] for name in LOCAL_PATH_PLACEHOLDERS if name in os.environ}
+    config_text = render_config(job.template, local | env)
+    cache, home, temp = run_dir / "datasets-cache", run_dir / "home", resolve_launch_temp_dir(run_dir)
+    variables = {**job.row.get("env", {}), **env, "HF_DATASETS_CACHE": str(cache)}
+    # A preparation launch reads its tokenizer from REF_MODEL_DIR, so it runs in an empty home and temporary directory
+    # of its own: nothing an earlier launch wrote, in a cache or a temporary file, is there to read back.
+    if job.row["launcher"] == "preparation":
+        variables |= {"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"), "TMPDIR": str(temp)}
+    process = launch_identity_env(os.environ)
+    identity = json.dumps([job.identity, side, config_text, variables, job.overrides, process], sort_keys=True)
+    identity = hashlib.sha256(identity.encode()).hexdigest()
+    if job.resume and (finished := _find_finished_launch(run_dir, identity)) is not None:
+        print(f"[compare] {job.row['id']} {point.label} {side}: finished before in {run_dir}, read back", flush=True)
+        *finished, seconds = finished
+        job.seconds.append(seconds)
+        return tuple(finished)
+    if job.head is not None:
+        verify_head_unchanged(job)
+    # Both sides warm up before the first measured launch: a host runs its first few launches slower, and the side
+    # measured first would otherwise take that alone. A side that does not fit the point is left to its repeats.
+    scope = point.key if job.warm_up == "point" else ""
+    order = [*(name for name in job.trees if name != side), side] if job.warm_up else []
+    for warm_side in [name for name in order if (name, scope) not in job.warmed]:
+        warm_up = run_dir.parent / f"warm-up-{warm_side}"
+        outcome = launch(replace(job, resume=False, warm_up=""), point, warm_side, warm_up)[0]
+        if outcome not in (FITS, DOES_NOT_FIT):
+            raise RuntimeError(f"{warm_up}: the warm-up launch {outcome}:\n{log_tail(warm_up / 'launch.log')}")
+        job.warmed.add((warm_side, scope))
+    record = run_dir / LAUNCH_RECORD
+    record.unlink(missing_ok=True)
+    Path(env["REF_OUT"]).unlink(missing_ok=True)
+    for scratch in (cache, Path(env["REF_OUTPUT_DIR"]), home, temp):
+        shutil.rmtree(scratch, ignore_errors=True)
+    if job.row["launcher"] == "preparation":
+        home.mkdir(parents=True)
+        temp.mkdir(parents=True)
+    config = run_dir / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(config_text)
+    print(f"[compare] {job.row['id']} {point.label} {side} in {run_dir}", flush=True)
+    command = launch_command(job.row, config, job.overrides)
+    started = time.monotonic()
+    outcome = run_launch(command, job.trees[side], variables, run_dir / "launch.log", job.timeout)
+    job.seconds.append(seconds := round(time.monotonic() - started, 1))
+    recording = None
+    if outcome == FITS and (recording := _read_recording(run_dir)) is None:
+        raise RuntimeError(
+            f"{run_dir / 'launch.log'}: the launch exited 0 without writing {env['REF_OUT']}: the script trained no "
+            f"step, or built its callbacks outside configure_balancing_and_build_callbacks"
+        )
+    if outcome in (FITS, DOES_NOT_FIT):
+        record.write_text(json.dumps({"identity": identity, "outcome": outcome, "seconds": seconds}))
+    return outcome, recording
+
+
+def resolve_warm_up(row: Mapping) -> str:
+    """When a run of ``row`` discards one launch of each side: ``point``, before the first measured launch of every
+    point, for a training row whose rows vary in length, since each new length meets a first-use kernel compile; else
+    ``run``, before the run's first measured launch, since a host runs its first launches slower."""
+    return "point" if row["launcher"] != "preparation" and row["method"] not in FIXED_LENGTH_METHODS else "run"
