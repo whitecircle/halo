@@ -552,7 +552,8 @@ and in `HEAD_REF` with that tree's code (so `BASE` must already carry it). It wr
 `ACCEPT="<case> ..."` names the cases whose deltas a flagged change declares, each a case path or a
 prefix of one (`ACCEPT=cpu/qwen3_moe` covers every EP record of that family). Their deltas stay in the
 evidence under `accepted` without failing the verdict, and `FAMILIES=` limits a run to some tiny
-families.
+families. They compare results on tiny models and measure no speed: to measure a change against a base
+commit on a real model, use the [reference benchmarks](../optimization/reference-benchmarks.md).
 
 The checkpoint and EP harnesses run only the families both trees' `FAMILIES` rosters hold, so a change
 that adds, drops or renames a family still compares the rest against its base. Each family left out is
