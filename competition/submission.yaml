@@ -155,4 +155,6 @@ artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
-extra: {}           # free form: any further named values, for example {warmup_steps: "200"}
+# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
+# model and GPU type. Every value under `extra` is a quoted string.
+extra: {}           # for example {model: "openai/gpt-oss-20b", warmup_steps: "200"}

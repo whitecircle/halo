@@ -43,6 +43,14 @@ Record the answer in the "Acknowledgment" section of [competition/SUBMISSION.md]
 
 Ask which track the work is for and write its ID in `track` in the manifest: `opt-<model>` for optimization, `ft-<model>` for post-training, where the model is `gpt-oss`, `gemma`, `mistral`, `inkling`, `meta`, `nemotron` or `hf`. A misspelled ID counts in no track, and nothing reports it.
 
+Then check the model the work is on against Halo's [compatibility matrix](agent-docs/models/README.md#compatibility-matrix), and tell the participant which case holds before any work starts:
+
+- A partner track names the model (the Tracks table in [README.md](README.md#tracks)): the work goes in that track.
+- Halo supports the model's family and no partner track names it (Qwen3, Qwen3.5, DeepSeek-V4, GLM-5 Next and the other rows of the matrix): the work still takes part, in the HuggingFace track (`opt-hf` or `ft-hf`). The judges compare it with other submissions on the same model and the same GPU type when there are other results on that model.
+- The family is not in the matrix (Meta's Muse models today): Halo does not train it yet, so say that first. The work then includes adding the model ([Adding a Model](agent-docs/models/adding-a-model.md)), or the participant picks a family Halo supports.
+
+Whatever the track, write the model's Hub ID in the manifest as `model` under `extra` and in `competition/SUBMISSION.md`: submissions are compared on the same model and GPU type.
+
 ## How the work is recorded
 
 - Work in the private copy only, and push as you go. The App copies every pushed branch about every 30 minutes and notes when it first saw each commit. That record shows who had a method first. A commit that is not pushed is not recorded, and the date written in a commit proves nothing.

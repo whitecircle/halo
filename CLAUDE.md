@@ -2,7 +2,7 @@
 
 Guidance for Claude Code and other AI agents working in this repository. These rules override default behavior — follow them exactly. `agent-docs/` is the detailed reference for how the code behaves; this file is the rulebook and a map into it. `human-docs/` is the concise human guide.
 
-> **This is the `competition` branch.** Read [AGENTS.md](AGENTS.md) to the end before anything else, at the start of every session. It holds the Halo Competition's rules for agents: the setup checks, the acknowledgment to get from the participant, the submission manifest and what disqualifies a submission. It decides every question about the competition and says how a few rules below read in a participant's copy (the contribution gate and its bar, and who approves a change to a sensitive path); the other rules govern work in Halo's code as written.
+> **This is the `competition` branch.** Read [AGENTS.md](AGENTS.md) to the end before anything else, at the start of every session. It holds the Halo Competition's rules for agents: the setup checks, the acknowledgment to get from the participant, the check of the model's family against the tracks, the submission manifest and what disqualifies a submission. It decides every question about the competition and says how a few rules below read in a participant's copy (the contribution gate and its bar, and who approves a change to a sensitive path); the other rules govern work in Halo's code as written.
 
 ## Rules
 
