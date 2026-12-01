@@ -36,9 +36,10 @@ from halo.env import env_flag
 from halo.kernels.logprobs import loss_token_counts_per_row
 from halo.models.introspection.context_window import context_window_from_config
 from halo.models.introspection.modality import is_vlm_model
+from halo.runtime.collectives import collective_device
 from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.filesystem import is_fs_save_rank
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.parallelism.grad_clipping import pp_clip_grad_norm
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter
@@ -334,8 +335,17 @@ class PipelineTrainerMixin:
         DP-global token count / dp make the averaged gradient the global token mean; a stage's forward takes no HF loss
         kwargs."""
         count = loss_token_counts_per_row(inputs["labels"]).sum().to(dtype=torch.float32)
-        dist.all_reduce(count, group=self._pp_stage_group)
-        return (count / self.parallelism_config.stage_world_size).clamp(min=1.0)
+        return self._replica_mean_across_ranks(count).clamp(min=1.0)
+
+    def _replica_mean_across_ranks(self, value: torch.Tensor) -> torch.Tensor:
+        """COLLECTIVE over the stage group, the world off PP: the ranks whose gradients the step averages. Their mean of
+        ``value`` on its device, ``value`` itself on one rank. TP and CP peers hold equal values, so it is also the mean
+        over the step's distinct batches."""
+        if not is_multi_rank_run():
+            return value
+        total = value.to(collective_device(self._pp_stage_group), copy=True)
+        dist.all_reduce(total, group=self._pp_stage_group)
+        return (total / dist.get_world_size(self._pp_stage_group)).to(value.device)
 
     def _pp_share_step_metrics(self, train_eval: str, rows: int = 1) -> None:
         """COLLECTIVE over the chain. Broadcast the last stage's per-step metrics (only it runs the loss) and record

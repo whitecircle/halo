@@ -4,9 +4,9 @@
 
 Trainer GPUs must not overlap the server's: NCCL needs a distinct device for every rank of the sync group. Nothing
 checks it up front; `CUDA_VISIBLE_DEVICES` enforces it, and the compose files put the server on GPU 7
-(`docker-compose.vllm.yml` puts its trainer on 0–6). An overlap fails group formation in `init_communicator()` within
-its 120 s deadline (the INFO line logged just before it names the trainer device); a server that never joins fails
-the rendezvous after 120 s on SGLang, 300 s on vLLM.
+(`docker-compose.vllm.yml` puts its trainer on 0–6). An overlap, or a server that never joins, fails group formation
+in `init_communicator()` at the `HALO_WEIGHT_SYNC_FORMATION_TIMEOUT_SECONDS` deadline (120 s) on either engine. The
+INFO line logged just before it names the trainer device.
 
 ## Rollout backend
 
@@ -28,9 +28,15 @@ loading is read rather than passed. Then it probes each one:
   overhead + `rollout_max_tokens`.
 - It warns when the multi-turn worst case does not fit: that prompt budget plus the smaller of
   `max_turns × rollout_max_tokens` and `rollout_max_episode_tokens`.
-- It **raises** on a server off the toolkit's image or launched with a flag the run needs
+- It **raises** on a server off Halo's image or launched without a flag the run needs
   ([Startup preflight](../../infrastructure/rollout-servers.md#startup-preflight)).
-- `verify_backend()` sends every external reward term (`judge`, `reward_model`, `whitecircle`) one probe sample from rank 0 and fails the launch on a term that returns no verdict ([Probe and retries](../grpo/rewards/README.md#probe-and-retries)).
+- `verify_backend()` sends every external reward term (`judge`, `reward_model`, `whitecircle`) one probe sample from
+  rank 0 and fails the launch on a term that returns no verdict
+  ([Probe and retries](../grpo/rewards/README.md#probe-and-retries)).
+
+Before those probes, every rank raises on a setting the run's chat template cannot render: thinking off, an effort
+level an episode can run at, carried reasoning or `preserve_thinking`
+([Effort templates](reasoning.md#effort-templates), [Thinking off](reasoning.md#thinking-off)).
 
 ## Starting a server
 
@@ -44,18 +50,18 @@ SGLANG_MODEL=<hub-id-or-path> SGLANG_CUDA_DEVICES=7 \
     docker compose -f docker-compose.sglang.yml up -d sglang-server
 ```
 
-Compose refuses to start either file without its host path: `HALO_SCRATCH` (vLLM: a large volume the server and the
-training service mount at the same path, which holds a checkpoint the server boots from and `rollout_adapter_dir`) and
-`SGLANG_MODEL_DIR` (SGLang, the directory it mounts read-only). Export them, or set them once in the repo-root `.env`,
-which compose reads.
+Compose exits with an error when a file's host path is unset. The vLLM file needs `HALO_SCRATCH`, a large volume the
+server and the training service mount at the same path, which holds a checkpoint the server boots from and
+`rollout_adapter_dir`. The SGLang file needs `SGLANG_MODEL_DIR`, the directory it mounts read-only. Export them, or
+set them once in the repo-root `.env`, which compose reads.
 
-Confirm `/health` (`:8000` vLLM, `:30000` SGLang) first: rank 0 waits only `rollout_connection_timeout` (default
-120 s, 180 in the code-contests recipes) for a server still loading. Parsers, `--moe-backend triton` and the rest:
-[Rollout Servers](../../infrastructure/rollout-servers.md#vllm).
+Confirm `/health` (`:8000` vLLM, `:30000` SGLang) before launching the trainer; the code-contests recipes raise
+`rollout_connection_timeout` to 180 s. [Rollout Servers](../../infrastructure/rollout-servers.md#vllm) covers the
+parsers, `--moe-backend triton` and the other launch flags.
 
 ## Candidate log-probs
 
-`score_centering_top_k` reads candidate log-probs from an SGLang server of the toolkit's image, which returns them as flat
+`score_centering_top_k` reads candidate log-probs from an SGLang server of Halo's image, which returns them as flat
 arrays; vLLM is refused, and a startup probe refuses a server that does not return them
 ([Candidate log-probs](../../infrastructure/rollout-servers.md#candidate-log-probs)).
 
@@ -131,8 +137,9 @@ rollout_server_configs:
   two or more servers that report one model and one set of weight-loading flags
   ([One group over every server](../../infrastructure/rollout-servers.md#one-group-over-every-server)). `single_group` takes one
   `rollout_group_port` and no per-entry `group_port`. Online GRPO talks to one server and has no such field.
-- `rollout_adapter_sync: true` (LoRA; SGLang, or vLLM for Inkling 2 with `rollout_adapter_dir`) sends the adapter alone (after one base push on SGLang; on vLLM for Inkling 2 nothing is pushed) and pauses nothing: a round
-  in flight finishes on the adapter version it started with, and rounds drawn later name the newest
+- `rollout_adapter_sync: true` (LoRA) sends the adapter alone and pauses nothing: a round in flight finishes on the
+  adapter version it started with, and rounds drawn later name the newest. SGLang takes one base push first; vLLM
+  serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
   ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
 - Every push pauses all servers together, so one server overlaps a round with the update the way several do: the
   rounds in flight wait out the push, then resume under the new weights with the tokens they hold (vLLM freezes them,

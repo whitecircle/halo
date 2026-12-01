@@ -17,10 +17,19 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
+from datasets import IterableDataset
 from trl import DPOTrainer
+from trl.data_utils import is_conversational
 
 from halo.data.completion_spans import completion_labels
+from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.preferences import tokenize_preference_row
+from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, sequence_logprobs
+from halo.model_loading.model_preparation import find_generation_config, resolve_build_config
+from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import (
     PipelineLossAdapter,
@@ -39,6 +48,13 @@ from halo.trainers.parallelism.pipeline_rules import (
 from halo.trainers.preference.preference_rules import reject_dpo_pp_objective
 from halo.trainers.preference.trl_preference import TRLPreferenceMixin
 from halo.trainers.trl_dataset_prep import TRLDatasetPrepMixin
+
+# The preference tokenizer's columns, renamed to the ones TRL's DPO collator reads.
+_TRL_TOKEN_COLUMNS = {
+    "prompt_input_ids": "prompt_ids",
+    "chosen_input_ids": "chosen_ids",
+    "rejected_input_ids": "rejected_ids",
+}
 
 
 def _ipo_pair_loss(
@@ -60,6 +76,23 @@ _PP_PAIR_LOSSES: dict[str, Callable[[float, torch.Tensor, torch.Tensor, torch.Te
 }
 
 
+def _prompt_leaves_room(row: dict, max_length: int) -> bool:
+    return len(row["prompt_ids"]) < max_length
+
+
+def _resolve_turn_end_configs(model, args) -> tuple:
+    """The policy's model and generation configs; for a model id, read from the checkpoint TRL's constructor loads."""
+    if not isinstance(model, str):
+        return getattr(model, "config", None), getattr(model, "generation_config", None)
+    init_kwargs = getattr(args, "model_init_kwargs", None) or {}
+    revision = init_kwargs.get("revision")
+    trust_remote_code = init_kwargs.get("trust_remote_code", getattr(args, "trust_remote_code", False))
+    return (
+        resolve_build_config(model, revision=revision, trust_remote_code=trust_remote_code),
+        find_generation_config(model, revision=revision),
+    )
+
+
 class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLDatasetPrepMixin, DPOTrainer):
     _tag_names = ["trl", "dpo"]
 
@@ -72,6 +105,74 @@ class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
         "aux loss and skips the family's head transform. Liger kernels are still applied at the model "
         "level by load_distributed_model."
     )
+
+    def __init__(self, *args, **kwargs):
+        # TRL tokenizes inside its constructor, before ``self.model`` exists, and the model config is where Gemma 4
+        # lists the ``<turn|>`` that closes its turns.
+        self._turn_end_configs = _resolve_turn_end_configs(
+            get_ctor_arg(args, kwargs, "model", self.CTOR_POSITIONS),
+            get_ctor_config(args, kwargs, self.CTOR_POSITIONS),
+        )
+        super().__init__(*args, **kwargs)
+
+    def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+        """Templated string rows tokenize as SMPO's do, each completion closed by the turn's own terminator: TRL's
+        string path appends ``eos_token`` to any completion whose text does not end with it, a second terminator after
+        ``<|im_end|>\\n`` or Gemma 4's ``<turn|>\\n``. Message rows keep TRL's path, and a split already holding the id
+        columns, which ``evaluate(eval_dataset=...)`` hands back, is returned as it is."""
+        first_row = next(iter(dataset))
+        if set(_TRL_TOKEN_COLUMNS.values()).issubset(first_row):
+            return dataset
+        if is_conversational(first_row):
+            return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
+        if "prompt" not in first_row:
+            raise ValueError(
+                f"DPO dataset '{dataset_name}' holds text rows without a 'prompt' column, so the completions cannot "
+                "be split off. Pass message rows, or text rows with an explicit 'prompt'."
+            )
+        tokenizer = resolve_tokenizer(processing_class)
+        # The collator cuts each sequence to ``max_length``, so no budget applies here.
+        tokenize_kwargs = {
+            "processing_class": tokenizer,
+            "max_prompt_length": None,
+            "max_completion_length": None,
+            "truncation_mode": args.truncation_mode,
+            "eos_token_ids": resolve_eos_token_ids(tokenizer, *self._turn_end_configs),
+        }
+        # As TRL drops them: under ``keep_start`` such a prompt leaves the collator no completion token to train.
+        drops_full_prompts = args.max_length is not None and args.truncation_mode == "keep_start"
+        if isinstance(dataset, IterableDataset):
+            # Lazy, as TRL maps an iterable split: no rank waits on another for it.
+            dataset = dataset.map(tokenize_preference_row, fn_kwargs=tokenize_kwargs).rename_columns(
+                _TRL_TOKEN_COLUMNS
+            )
+            if not drops_full_prompts:
+                return dataset
+            return dataset.filter(_prompt_leaves_room, fn_kwargs={"max_length": args.max_length})
+        num_proc = resolve_map_num_proc(args.dataset_num_proc)
+        dataset = coordinated_map(
+            dataset,
+            tokenize_preference_row,
+            num_proc=num_proc,
+            desc=f"Tokenizing {dataset_name} dataset",
+            fn_kwargs=tokenize_kwargs,
+        ).rename_columns(_TRL_TOKEN_COLUMNS)
+        if not drops_full_prompts:
+            return dataset
+        before = len(dataset)
+        dataset = coordinated_filter(
+            dataset,
+            _prompt_leaves_room,
+            desc=f"Dropping fully truncated {dataset_name} rows",
+            num_proc=num_proc,
+            fn_kwargs={"max_length": args.max_length},
+        )
+        report_rejected_rows(
+            before,
+            len(dataset),
+            f"the {dataset_name} split's keep_start cut (a prompt filling max_length={args.max_length})",
+        )
+        return dataset
 
     def _reject_unsupported_pp_options(self, kwargs: dict) -> None:
         """Ctor parameters are read from ``kwargs`` only, since a positional argument would rebind TRL's ``model``

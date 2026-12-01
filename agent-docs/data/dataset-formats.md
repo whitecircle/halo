@@ -1,17 +1,20 @@
 # Dataset Formats for Training Scripts
 
-Required columns per method. For Async GRPO with Environments see [Async GRPO with Environments](../training-methods/async-grpo/README.md) — `prompt` plus an `answer` column only where the environment grades against one; for [Distillation](../training-methods/distillation/README.md), teacher and self-distillation use the SFT format (self-distillation adds a privileged-answer field) and online SDPG uses the GRPO prompt/answer format.
+Required columns per method. [Async GRPO with Environments](../training-methods/async-grpo/README.md) takes
+`prompt`, plus an `answer` column only where the environment grades against one. For
+[Distillation](../training-methods/distillation/README.md), teacher and self-distillation use the SFT format
+(self-distillation adds a privileged-answer field), and online SDPG uses the GRPO prompt/answer format.
 
-Sources are S3, HuggingFace Hub (including the `:config` and `@split` suffixes), or local paths — see
-[S3 Utilities](s3-utilities.md) for resolution rules and caching.
+Sources are S3, the HuggingFace Hub (including the `:config` and `@split` suffixes) or local paths;
+[S3 Utilities](s3-utilities.md) holds the resolution rules and caching.
 
 ## Splits and combining
 
 A dataset must have a `train` split; loading raises otherwise (with an `@split` suggestion). With no
-`test` split a `validation` split is read as the test split; with neither, the toolkit splits off
+`test` split a `validation` split is read as the test split; with neither, Halo splits off
 `test_size` from train, or falls back to the first 100 samples.
 
-Setting `test_size` on an **already-split** dataset (a `test` split, or a `validation` read as one)
+Setting `test_size` on an already-split dataset (a `test` split, or a `validation` read as one)
 re-splits it: train and test are concatenated and re-divided, destroying the curated split. Pin the
 split you want with `@split` to keep `test_size` splitting only that one (`openai/gsm8k:main@train`).
 
@@ -41,16 +44,16 @@ source instead).
 test together: a column missing from any dataset, or whose feature type differs across them, is
 dropped, with no fixed allowlist.
 
-The **declared** render columns are the exception. A declared `conversation_field` must be in every
+The declared render columns are the exception. A declared `conversation_field` must be in every
 entry: a source without it raises, naming that source. `tools_field` and `reasoning_effort_field` may be
 missing from some entries, or held as nulls only (Arrow's `null` type), which get a null-filled column of
 the carrying entry's type, so a mixed corpus keeps its tools and levels. A declared column typed differently
 across the datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather
 than rendering the whole corpus without it.
 
-**Which rows a ratio keeps** is drawn without replacement from `numpy.random.default_rng(seed)`
-(PCG64) — seed `42`, `+1` for the `test` split and stepped per list entry, so every rank selects the
-same rows with no exchange. Entries are subset independently and concatenated, with no cross-entry
+The rows a ratio keeps are drawn without replacement from `numpy.random.default_rng(seed)` (PCG64),
+with seed `42`, `+1` for the `test` split and stepped per list entry, so every rank selects the same rows
+with no exchange. Entries are subset independently and concatenated, with no cross-entry
 dedup: the same source listed twice is drawn twice, and every row both draws keep lands twice.
 
 The dataset fingerprint records the seed and the resulting sizes, never the row set, so a change of
@@ -60,15 +63,15 @@ RNG API, algorithm or per-split seed would swap the training corpus under an unc
 > [!WARNING]
 > **A list disables sharded and pre-processed loading**
 >
-> Every entry of a `dataset:` list is loaded **fully replicated** on every rank — passing DP
-> rank/size would double-shard a sharded entry — and the pre-processed-dataset probe only runs for
+> Every entry of a `dataset:` list is loaded fully replicated on every rank, since passing the DP
+> rank and size would double-shard a sharded entry, and the pre-processed-dataset probe runs only for
 > a single string path. Point `dataset:` at one path to use a pre-processed or sharded dataset.
 
 ## Required columns by method
 
 | Method | Script | Columns | Types | Config field |
 |--------|--------|---------|-------|--------------|
-| SFT | `scripts/training/sft.py` | `prompt` | `List[Dict]` | `conversation_field` (default `"prompt"`) |
+| SFT | `scripts/training/sft.py` | `prompt` | `List[Dict]` | `conversation_field` |
 | SFT-VLM | `scripts/training/sft.py` | `prompt` | `List[Dict]` (multimodal) | `conversation_field` |
 | DPO | `scripts/training/preference/dpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
 | SMPO | `scripts/training/preference/smpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
@@ -77,14 +80,14 @@ RNG API, algorithm or per-split seed would swap the training corpus under an unc
 | Classification | `scripts/training/classification.py` | `prompt` or `text_field`, `label` | `List[Dict]` or `str`, `str`/`List[str]` | `text_field` (label hardcoded) |
 | Reward Model | `scripts/training/reward/reward_model.py` | `chosen`, `rejected` (+ optional `prompt`, `images`) | all `List[Dict]` | `images_field` |
 
-Every message is `{"role": "system"|"user"|"assistant", "content": str}` (or multimodal content for
-VLM, below).
+Every text message is `{"role": "system"|"user"|"assistant", "content": str}`; [SFT-VLM](#sft-vlm) gives the
+multimodal form.
 
 `conversation_field` must name a column the dataset actually carries: the loader checks the
 `train`/`test` schemas at load and raises, naming the available columns. Without it a typo silently
 no-ops the empty-conversation filter and surfaces much later as a `KeyError` inside the tokenizer map.
 
-The check follows the *script*, not the YAML. SFT, both distillation scripts and the three
+The check follows the script, not the YAML. SFT, both distillation scripts and the three
 prompt-rendering GRPO scripts (offline, online, environmental) declare a conversation column, each with
 its own default (`messages` for teacher distillation, `prompt` elsewhere), so a dataset without it
 raises whether or not the YAML names one. Scripts that render no conversation (preference, reward,
@@ -92,15 +95,19 @@ classification, embedding) declare none and skip the check.
 
 `tools_field` and `reasoning_effort_field` (each row's own level, rendered as the template's
 `reasoning_effort`: [Configuration Reference](../reference/configuration-reference.md#commonscriptarguments))
-are checked the same way for a single dataset. Across a `dataset:` list each raises only when **no**
-source carries its column in either split and otherwise warns, naming each source's splits without it —
-a tool-use or effort-labeled corpus concatenated with plain chat is a legitimate shape, and only the rows
+are checked the same way for a single dataset. Across a `dataset:` list each raises only when no
+source carries its column in either split, and otherwise warns, naming each source's splits without it.
+A tool-use or effort-labeled corpus concatenated with plain chat is a legitimate shape: only the rows
 of the splits without the column render toolless or with no level. Pre-processed datasets skip these
-checks; their rows are already tokenized. `reasoning_effort_field` is also refused at setup under a chat
-template that renders a conversation alike at no level, `none`, `low`, `medium` and `high`, whether closed by an
-assistant turn or open on its generation prompt (`reject_unrendered_reasoning_effort`,
-`halo/model_loading/tokenizer_setup.py`), as the hub Qwen3, Qwen3.5/3.6, GLM-4.7 and Gemma 4 templates do. The
-template that renders the rows is probed: the run's tokenizer on the text path, a VLM run's processor on its own
+checks; their rows are already tokenized.
+
+`reasoning_effort_field` is also refused at setup (`reject_unrendered_reasoning_effort`,
+`halo/model_loading/tokenizer_setup.py`) under a chat template that renders a conversation alike at no level,
+`none`, `low`, `medium` and `high`, whether closed by an assistant turn or open on its generation prompt. The hub
+Qwen3, Qwen3.5/3.6, GLM-4.7 and Gemma 4 templates render so. The bundled `*-reasoning-effort.jinja` templates state the level
+([Reasoning Budgets → Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+
+The template that renders the rows is probed: the run's tokenizer on the text path, a VLM run's processor on its own
 template (not the tokenizer it holds), and the tokenizer of an offline text bake
 ([Pre-Processing](dataset-preparation.md)). A template refusing a level it does not take (Mistral 4 `low`, Qwen3.8
 `high`) reads the level and passes, as does one reading it in one form only (Command A reads `none` in its generation
@@ -119,7 +126,7 @@ result, and `tools_field` names the column of tool schemas. A call's `arguments`
 text: [Tool-call arguments](#tool-call-arguments).
 
 ```yaml
-conversation_field: "prompt"             # conversation column (default "prompt")
+conversation_field: "prompt"             # conversation column
 system_prompt: null                      # optional system prompt to prepend
 model_supports_system_role: true         # if false, merge system into first user message
 train_on_completions_only: true          # train only on assistant responses
@@ -127,9 +134,9 @@ train_on_last_assistant_only: false      # train only on the LAST assistant mess
 assistant_message_template: "<|start_header_id|>assistant<|end_header_id|>\n\n"  # completion masking
 ```
 
-Pipeline: load → filter empties → apply chat template → tokenize (sequences over `max_length` are dropped) → optional packing. Datasets load with `keep_in_memory=False`, so Arrow files are memory-mapped, not copied into RAM.
+The pipeline loads the rows, drops empty conversations, applies the chat template, tokenizes, drops sequences over `max_length` and optionally packs. Datasets load with `keep_in_memory=False`, so Arrow files are memory-mapped, not copied into RAM.
 
-Offline pre-processing (tokenization, packing, sharding) is optional, see [SFT Dataset Pre-Processing](dataset-preparation.md).
+Offline tokenization, packing and sharding are optional: [SFT Dataset Pre-Processing](dataset-preparation.md).
 
 ## datatrove token folders
 
@@ -153,25 +160,33 @@ Messages carry text and images:
 
 The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file path, PIL Image, or raw bytes. So do the transformers chat format's spellings of the part: `path`, `base64`, and `url` for a local path, `file://` or a `data:` URI. An `http(s)` URL is refused, since training fetches nothing. Text-only messages keep the plain `"content": str` form. A conversation stored as a JSON string parses the same as on the text path.
 
-Hub datasets that store images in a separate column instead train via `images_field` (the column is injected into the first user turn), and the paired `{user, assistant}` turn shape used by the HuggingFaceM4 `texts` column is normalized to role/content messages — see [SFT — Vision-language models](../training-methods/sft.md#vision-language-models).
+Hub datasets that store images in a separate column train via `images_field`, which injects the column into the first user turn. The paired `{user, assistant}` turn shape of the HuggingFaceM4 `texts` column is normalized to role/content messages ([SFT → Vision-language models](../training-methods/sft.md#vision-language-models)).
 
-A run takes the VLM data path only when **both** halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
+A run takes the VLM data path only when both halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
 
-A run declares images three ways, any one of which is enough: `images_field` names the column; the dataset carries an `images`, `image` or `pixel_values` column, which the map then reads as if named; or the `conversation_field` column embeds `{"type": "image"}` content parts. The preference scripts have no `conversation_field`, so DPO declares by column only.
+A run declares images in any one of three ways:
 
-The embedded-parts declaration is read from the column's **Arrow schema**: the parts struct is typed over the whole split, so an image payload field (`image`, `path`, `base64` or `url`) — or a `datasets.Image` feature under any name — declares the run no matter which rows carry images. A conversation column stored as JSON strings has no struct to read and falls back to a probe of each split's first row.
+- `images_field` names the column.
+- The dataset carries an `images`, `image` or `pixel_values` column, which the map reads as if named.
+- The `conversation_field` column embeds `{"type": "image"}` content parts.
 
-The verdict is **agreed across ranks** (all-reduce MAX — any image-declaring rank wins), because on a pre-sharded corpus every rank probes a disjoint slice: its own first row, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe spends one collective per call whatever the answer.
+The preference scripts have no `conversation_field`, so DPO declares by column only.
 
-The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`), judged on the config that `probe_checkpoint` (`halo/model_loading/parallel/model_source.py`) reads once, on every rank, at the pinned revision: a `model_type` registered under `AutoModelForImageTextToText` **whose mapped class does not end in `ForCausalLM`** (mistral4 and fuyu are registered there but decode text), or a config carrying a `vision_config`. This covers natively-multimodal models (Qwen3.5/3.6, Gemma3/4, Mistral3) with no name list. A config transformers **knows** decides both ways: a `model_type` present in `CONFIG_MAPPING` that matches neither test is text-only, and the name is never consulted.
+The embedded-parts declaration is read from the column's Arrow schema, where the parts struct is typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images. A conversation column stored as JSON strings has no struct to read and falls back to a probe of each split's first row.
 
-The name-substring heuristic (`-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-`, `qwen3.6-`) runs only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). The hints match mid-word — a path containing `revision` reads as a VLM — so pass an explicit config where the path is uncontrolled.
+The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own first row, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
 
-For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then **fails loud at the first image row**.
+The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`), judged on the config that `probe_checkpoint` reads once on every rank at the pinned revision. A checkpoint is multimodal with a `model_type` registered under `AutoModelForImageTextToText` whose mapped class does not end in `ForCausalLM` (mistral4 and fuyu are registered there but decode text), or a config carrying a `vision_config`. This covers natively-multimodal models (Qwen3.5/3.6, Gemma3/4, Mistral3) with no name list. A config transformers knows decides both ways: a `model_type` present in `CONFIG_MAPPING` that matches neither test is text-only, and the name is never consulted.
 
-Every text renderer — SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification — refuses a conversation carrying an image part (`reject_image_content`) rather than expanding it into placeholder tokens with no pixels behind them, which would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block. A text checkpoint refuses image data of any declaration rather than drop it.
+The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
 
-Limitations: packing and padding-free training are **NOT supported** on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
+For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then fails loud at the first image row.
+
+Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
+
+The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
+
+Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
 
 ## Preference (DPO/SMPO)
 
@@ -181,22 +196,25 @@ DPO and SMPO share the format below; full history goes in `prompt`.
 {"prompt": [{"role": "user", "content": "Capital of France?"}], "chosen": [{"role": "assistant", "content": "Paris, the largest city in France..."}], "rejected": [{"role": "assistant", "content": "France capital is Paris I think."}]}
 ```
 
-Hub shape variants normalize to this contract automatically (`normalize_preference_row`, `halo/data/pipeline/preferences.py`): a plain-string `prompt` becomes a user turn; chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped; a missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
+Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped. A missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
 
-A pair whose chosen or rejected reply (the last assistant turn) is empty, `None` or blank, or holds only reasoning (`reasoning_content` or `thinking` chunks), is dropped from the train and test splits before any chat template sees it, with a `Filtered out N/M examples` line, whatever the template: against a real reply it teaches when to end the turn, not which reply is better, and Mistral's templates refuse to render it. This covers DPO, SMPO and reward modeling, text and image rows alike. A reply holding tool calls and no content is kept. A split left with no pairs raises on every rank. On `allenai/llama-3.1-tulu-3-8b-preference-mixture` that is 940 of 272,898 pairs (25 chosen, 915 rejected). An empty assistant turn before the last one is not checked, nor are KTO's rows. A checkpoint trained on a dataset with such pairs resumes on fewer rows (940 fewer on the Tulu-3 mixture) and skips batches by index, so it continues on other rows than its run would have. How a `precompute_ref_log_probs` resume treats a changed row count: [DPO → Resuming a precompute run](../training-methods/preference/dpo.md#resuming-a-precompute-run).
+A pair whose chosen or rejected reply is empty is dropped from the train and test splits before any chat template sees it, whatever the template, with a `Filtered out N/M examples` line. A reply, the last assistant turn, counts as empty when its content is `None`, empty or blank, or it holds only reasoning (`reasoning_content` or `thinking` chunks). Against a real reply such a pair teaches when to end the turn, not which reply is better, and Mistral's templates refuse to render it.
 
-Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly.
+The filter covers DPO, SMPO and reward modeling, text and image rows alike. A reply holding tool calls and no content is kept. A split left with no pairs raises on every rank. An empty assistant turn before the last one is not checked, nor are KTO's rows.
 
-- **DPO** requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)). Supports EP and TP; **CP not supported** (`concatenated_forward` needs full sequences).
+On `allenai/llama-3.1-tulu-3-8b-preference-mixture` the filter drops 940 of 272,898 pairs (25 chosen, 915 rejected). A checkpoint trained on a dataset with such pairs resumes on fewer rows and skips batches by index, so it continues on other rows than its run would have. How a `precompute_ref_log_probs` resume treats a changed row count: [DPO → Resuming a precompute run](../training-methods/preference/dpo.md#resuming-a-precompute-run).
 
-- **SMPO** is reference-model-free. Supports EP and TP for both modalities, CP for text only.
+Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO tokenize those strings themselves, each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
 
-    VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape variants work)
-    takes the same rows plus an optional `images`/`image` column. `DataCollatorForVLMSMPO` processes
-    images at collation, and padding-free is text-only. See
-    [SMPO — Vision-language](../training-methods/preference/smpo.md#vision-language).
+- DPO requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)).
+- SMPO is reference-model-free. Its VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape
+  variants work) takes the same rows plus an optional `images`/`image` column. `DataCollatorForVLMSMPO` processes
+  images at collation, and padding-free and CP are text-only
+  ([SMPO → Vision-language](../training-methods/preference/smpo.md#vision-language)).
 
-**Vision DPO/KTO.** An `images`/`image` column routes to TRL's vision collators, and the rows must ALREADY be contract-shaped (prompt = message list, chosen/rejected = continuation-only) — the hub-shape normalization above runs only on the text path. Modality routing keys on the **dataset**, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
+Which parallelism axes each trainer takes: [Trainer compatibility](../reference/trainer-architecture.md#trainer-compatibility).
+
+An `images`/`image` column routes vision DPO and KTO to TRL's vision collators. Those rows must already be contract-shaped, a message-list prompt and continuation-only replies, since the hub-shape normalization above runs only on the text path. Modality routing keys on the dataset, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
 
 Reference-model shapes for vision rows: [DPO → Vision-language](../training-methods/preference/dpo.md#vision-language).
 
@@ -207,8 +225,8 @@ Reference-model shapes for vision rows: [DPO → Vision-language](../training-me
 ```
 
 - Variable group sizes allowed (1 to 1000+ completions per prompt).
-- Provide one reward per completion. A length mismatch raises `ValueError` naming the offending row, rather than silently truncating to the shorter list.
-- Each group's rewards become group-relative advantages via `advantage_method` (default `quantile_norm`).
+- Provide one reward per completion. A length mismatch raises `ValueError` naming the offending row.
+- Each group's rewards become group-relative advantages via `advantage_method`.
 
 Config in `OfflineGRPOConfig` (`halo/configs/grpo_offline.py`); defaults: [Offline GRPO → Configuration](../training-methods/grpo/offline.md#configuration).
 
@@ -216,7 +234,7 @@ Full-fine-tune KL runs need a finite, unsharded dataset ([Offline GRPO → Refer
 
 ## Classification
 
-Single-label uses a string; multi-label uses a list. The row carries a `prompt` conversation, or a raw text column named by `text_field` (e.g. imdb's `text`), which is wrapped as one user turn:
+Single-label uses a string; multi-label uses a list. The row carries a `prompt` conversation, or a raw text column named by `text_field`, such as imdb's `text`, which is wrapped as one user turn:
 
 ```jsonl
 {"prompt": [{"role": "user", "content": "Best purchase ever!"}], "label": "positive"}
@@ -231,26 +249,26 @@ text_field: text   # only when rows have no 'prompt' conversation
 max_length: 2048
 ```
 
-**CP not supported** — needs pooled representations from the complete sequence.
+CP is not supported, since pooling needs the complete sequence.
 
 ## Reward modeling
 
-Same format as preference data. There is **no** pre-tokenization pass: the rows go straight to
-`DistributedRewardTrainer` (over TRL's `RewardTrainer`), which chat-templates and tokenizes
+Same format as preference data. There is no pre-tokenization pass: the rows go straight to
+`DistributedRewardTrainer`, a TRL `RewardTrainer`, which chat-templates and tokenizes
 `chosen`/`rejected` itself and trains the Bradley-Terry loss. Implicit-prompt datasets (shared
 leading turns inside `chosen`/`rejected`, e.g. Skywork-Reward) therefore work with no `prompt`
 column. Rows over `max_length` are filtered by the trainer, not truncated. `tools_field` is aliased onto the `tools` column the trainer renders.
 
-**CP not supported** — pooled representations are incompatible with sequence splitting.
+CP is not supported, since pooling needs the complete sequence.
 
 ## Dataset maps
 
 `dataset_num_proc` sets the map/filter worker processes: Halo's field on the SMPO, classification,
-distillation and offline GRPO configs, TRL's own on the configs taken from TRL. Unset, the toolkit's
-maps run the toolkit default, not one worker; how that default is derived and how ranks share it:
+distillation and offline GRPO configs, TRL's own on the configs taken from TRL. Unset, Halo's
+maps run Halo's default, not one worker; how that default is derived and how ranks share it:
 [`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables).
 
-Trainer-side map/filter callables must be **module-level functions** taking their state through
+Trainer-side map/filter callables must be module-level functions taking their state through
 `fn_kwargs`, never bound methods. At `num_proc > 1` `datasets` ships the callable to worker
 processes through dill, which pickles a bound method's whole `self`: the model, and under EP the
 DeepEP/NCCL process groups (unpicklable, so the map dies mid-pass).
@@ -270,8 +288,8 @@ first-party module-level function it calls by bare name, so editing such a helpe
 reached as a module attribute or a method stays out of the key, and editing it reuses stale rows: call
 helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure.
 
-Those two helpers carry their own rank ordering and must never be nested in a main-first block — see
-[Filesystem Handling](filesystem-handling.md#coordination-primitives).
+Those two helpers carry their own rank ordering and must never be nested in a main-first block
+([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
 
 ## Chat templates
 
@@ -322,8 +340,9 @@ single-turn template, whose render leaves the call out. Every text renderer appl
 included), preference text (DPO and SMPO) and its generation-eval prompts,
 classification, the offline and online GRPO prompts, the env-GRPO prompt-length probe and the generation
 CLIs' reward-model scoring (`encode_for_scoring`). KTO and reward modeling, whose rows TRL templates itself,
-and a `source: reward_model` reward term (`ServedRewardModel`) hand a call to the template as stored. The VLM render
-(`render_vlm_text`, `halo/data/vlm_render.py`) applies it under the processor's own template to every row it
+and a `source: reward_model` reward term (`ServedRewardModel`) hand a call to the template as stored.
+
+The VLM render (`render_vlm_text`, `halo/data/vlm_render.py`) applies it under the processor's own template to every row it
 renders: SFT-VLM and VLM self-distillation, the `--is_vlm` bake, and the SMPO and Bradley-Terry reward image
 rows. A VLM row's messages keep every key beside their role and content (`tool_calls`, `reasoning_content`, a
 tool reply's `tool_call_id` and `name`) through the row map's pinned schema, as JSON text
@@ -333,8 +352,8 @@ under a template that writes a tool reply only from string content ([Inkling](..
 ### Special-token ownership
 
 Rendered chat-template text tokenizes through `tokenize_rendered`
-(`halo/data/chat_render.py`), which probes each tokenizer once — tokenizing `""` with
-`add_special_tokens=True` — to learn what its post-processor actually adds. `bos_token` alone is
+(`halo/data/chat_render.py`), which probes each tokenizer once, tokenizing `""` with
+`add_special_tokens=True`, to learn what its post-processor adds. `bos_token` alone is
 unreliable: gpt-oss and Bailing declare a nominal BOS their post-processor never emits, and Zaya
 appends a trailing `<|im_end|>` instead of prepending BOS.
 
@@ -342,14 +361,14 @@ appends a trailing `<|im_end|>` instead of prepending BOS.
   exactly once and no BOS is forced onto a tokenizer that never emits one (gemma-4's
   template-emitted BOS survives).
 - Tokenizer-appended trailing specials stay on training rows, unless the render already ends with
-  the same terminator sequence (Zaya) — then the duplicate is stripped.
+  the same terminator sequence (Zaya), which strips the duplicate.
 - They are always stripped from generation prompts (`for_generation=True`), so a prompt never ends
   with a turn terminator.
 
 This seam covers SFT (runtime and offline), classification, reward-model scoring (`encode_for_scoring`),
-teacher/self-distillation, and generation-eval prompts. The SMPO and offline-GRPO prompt paths use
+teacher/self-distillation, and generation-eval prompts. The SMPO, text DPO and offline-GRPO prompt paths use
 the same probe to prepend BOS only when the post-processor owns it.
 
-`render_generation_prompt` — the prompt stage the online/async GRPO scripts share — applies
-the same rule to the rendered TEXT it returns, and measures `max_prompt_length` with the generation
-tokenization the row will really carry.
+`render_generation_prompt`, the prompt stage the online and async GRPO scripts share, applies
+the same rule to the rendered text it returns, and measures `max_prompt_length` with the generation
+tokenization the row will carry.

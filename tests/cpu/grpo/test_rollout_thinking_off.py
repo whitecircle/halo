@@ -10,7 +10,6 @@ from dataclasses import replace
 
 import pytest
 import yaml
-from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.environments.registry import build_environment
@@ -18,21 +17,12 @@ from halo.environments.rollout_config import verify_template_closes_thinking
 from halo.environments.rollouts.engine_wire import generation_control_fields
 from halo.trainers.grpo.environmental.trajectory_tokenize import rollout_template_kwargs
 from tests.common.repo import REPO_ROOT
+from tests.common.tokenizers import TemplateTokenizer
 
 # A thinking template with no switch: the generation prompt opens the block whatever the variables.
 ALWAYS_THINKING = (
     "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}<think>\n{% endif %}"
 )
-
-
-class _TemplateTokenizer:
-    def __init__(self, template: str):
-        self._template = _compile_jinja_template(template)
-
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
-        return self._template.render(
-            messages=messages, add_generation_prompt=add_generation_prompt, bos_token="<s>", **kwargs
-        )
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
@@ -116,7 +106,7 @@ def test_a_no_thinking_example_passes_the_startup_gates(subtests):
             build_environment(
                 config["environment_type"], config.get("environment_kwargs", {})
             ).reject_settings_without_thinking()
-            tokenizer = _TemplateTokenizer((REPO_ROOT / config["chat_template"]).read_text())
+            tokenizer = TemplateTokenizer((REPO_ROOT / config["chat_template"]).read_text())
             verify_template_closes_thinking(tokenizer, {"enable_thinking": False, "reasoning_effort": "low"})
 
 
@@ -131,7 +121,7 @@ def test_the_script_checks_the_template_before_it_probes_the_servers():
 
 def test_a_template_that_ignores_the_switch_is_refused():
     with pytest.raises(ValueError, match="renders the same generation prompt either way. Set chat_template:"):
-        verify_template_closes_thinking(_TemplateTokenizer(ALWAYS_THINKING), {"enable_thinking": False})
+        verify_template_closes_thinking(TemplateTokenizer(ALWAYS_THINKING), {"enable_thinking": False})
 
 
 if __name__ == "__main__":

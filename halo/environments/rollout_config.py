@@ -2,11 +2,14 @@
 Free of Ray and rollout-engine imports: ``AsyncRolloutConfig`` builds one and the actors receive it pickled."""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
+from jinja2 import TemplateError
+
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES
+from halo.environments.episodes.messages import REASONING_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,8 @@ RANDOM_REASONING_EFFORT = "random"
 VALID_REASONING_EFFORTS = tuple(level for level in get_args(ReasoningEffortChoice) if level != RANDOM_REASONING_EFFORT)
 # The chat-template variable that closes the reasoning block (rollout_thinking: false writes it as False).
 ENABLE_THINKING = "enable_thinking"
+# The chat-template variable that renders no reasoning block on a turn carrying none, where the template reads it.
+PRESERVE_THINKING = "preserve_thinking"
 # Example end strings of the families' reasoning parsers, for the knob's help and its refusal.
 REASONING_END_TOKEN_EXAMPLES = (
     "Qwen3.x '</think>', Gemma 4 '<channel|>', gpt-oss '<|end|><|start|>assistant<|channel|>final<|message|>'"
@@ -105,6 +110,108 @@ def verify_template_closes_thinking(tokenizer, template_kwargs: Mapping[str, Any
             "and this one renders the same generation prompt either way. Set chat_template: to one that reads the "
             "switch (such as jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja) and serve the same file, or set "
             "rollout_thinking: true."
+        )
+
+
+def verify_template_carries_reasoning(tokenizer, template_kwargs: Mapping[str, Any]) -> None:
+    """The chat-template check of ``carry_reasoning``. Raises when the template drops the reasoning of the last
+    assistant turn of a tool loop, the one the environment carries into the next turn's prompt: the carry would reach
+    neither the engine nor the trainer's renders."""
+    reasoning = "Carried probe reasoning."
+    call = {"id": "probe", "type": "function", "function": {"name": "probe", "arguments": {}}}
+    messages = [
+        {"role": "user", "content": "Probe."},
+        {"role": "assistant", "content": "", "tool_calls": [call], **dict.fromkeys(REASONING_KEYS, reasoning)},
+        {"role": "tool", "content": "Probe.", "tool_call_id": "probe"},
+    ]
+    rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
+    if reasoning not in rendered:
+        raise ValueError(
+            "carry_reasoning: true carries the last turn's reasoning into the next prompt, but the chat template drops "
+            "the reasoning of a tool-calling turn, so nothing would be carried. Set chat_template: to one that renders "
+            "it (the family's jinja-templates/<family>/*-reasoning-effort.jinja) and serve the same file, or set "
+            "carry_reasoning: false."
+        )
+
+
+def verify_template_reads_preserve_thinking(tokenizer, template_kwargs: Mapping[str, Any]) -> None:
+    """The chat-template check of a run setting ``preserve_thinking``. Raises when the template renders alike with and
+    without it a tool loop holding each turn the setting can act on (one carrying reasoning and one carrying none,
+    before the last user turn and after it): the setting changes nothing, so the history the run meant to change
+    stays as the template renders it."""
+
+    def turn(index: int, **reasoning) -> list[dict]:
+        call = {"id": f"probe{index}", "type": "function", "function": {"name": "probe", "arguments": {}}}
+        return [
+            {"role": "assistant", "content": "Probe.", "tool_calls": [call], **reasoning},
+            {"role": "tool", "content": "Probe.", "tool_call_id": f"probe{index}"},
+        ]
+
+    carried = dict.fromkeys(REASONING_KEYS, "Probe reasoning.")
+    messages = [
+        {"role": "system", "content": "Probe."},
+        {"role": "user", "content": "Probe."},
+        *turn(0, **carried),
+        *turn(1),
+        {"role": "user", "content": "Probe."},
+        *turn(2, **carried),
+        *turn(3),
+    ]
+    unset = {key: value for key, value in template_kwargs.items() if key != PRESERVE_THINKING}
+
+    def render(kwargs: Mapping[str, Any]) -> str:
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kwargs)
+
+    if render(template_kwargs) == render(unset):
+        raise ValueError(
+            f"rollout_chat_template_kwargs sets {PRESERVE_THINKING}: {template_kwargs[PRESERVE_THINKING]!r}, which the "
+            f"chat template renders alike with and without, so it changes nothing. Drop it, or set chat_template: to a "
+            f"template that reads it (the family's jinja-templates/<family>/*-reasoning-effort.jinja) and serve the "
+            f"same file."
+        )
+
+
+def verify_template_states_effort(
+    tokenizer, template_kwargs: Mapping[str, Any], levels: Sequence[str | None], row_levels: Sequence[str] = ()
+) -> None:
+    """The chat-template check of the reasoning effort levels a run's episodes bind: ``levels`` the environment draws,
+    ``row_levels`` the dataset's rows set. Raises when the template refuses one, and when it renders the same
+    generation prompt at two of them, since the policy would never learn which of their contracts (budgets, prices)
+    its episode runs under."""
+    messages = [{"role": "system", "content": "Probe."}, {"role": "user", "content": "Probe."}]
+    bound = tuple(dict.fromkeys((*levels, *row_levels)))
+    prompts = set()
+    for level in bound:
+        try:
+            prompts.add(
+                tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    **{**template_kwargs, **({} if level is None else {"reasoning_effort": level})},
+                )
+            )
+        except TemplateError as exc:
+            remedy = (
+                "a level this run's episodes draw, so every episode drawing it would fail. Set the environment's "
+                "reasoning_effort to a level the template takes"
+                if level in levels
+                else "a level the dataset's reasoning_effort cells set, so every episode of those rows would fail. Set "
+                "those cells to a level the template takes"
+            )
+            raise ValueError(
+                f"the chat template refuses reasoning_effort={level!r}, {remedy}, or set chat_template: to one that "
+                f"takes every level."
+            ) from exc
+    if len(prompts) < len(bound):
+        from_rows = not set(bound) <= set(levels)
+        raise ValueError(
+            f"{'the environment and the rows set' if from_rows else 'the environment draws'} reasoning_effort among "
+            f"{list(bound)}, but the chat template renders the same generation prompt at two of them, so the policy is "
+            f"never told which level's contract its episode runs under. Set chat_template: to a template that states "
+            f"the level (a jinja-templates/<family>/*-reasoning-effort.jinja file) with force_chat_template: true and "
+            f"serve the same file, or set reasoning_effort to one level"
+            + (" and the dataset's reasoning_effort cells to that level or null." if from_rows else ".")
         )
 
 

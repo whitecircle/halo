@@ -33,7 +33,8 @@ Modes: the Nemotron-H row of the [Supported Matrix](../supported-matrix.md#model
 | Half image rows, half text | — | 3,166 | 183–186 GB |
 
 A B300's driver reports 287.4 GB (NVIDIA lists 288 GB), and the top GPU reserved 283 GB at 32,000 and at 50,000,
-so treat those as the limit. Each `max_length` is a starting point: watch the first steps' peak.
+so treat those as the limit. Each `max_length` is a starting point: watch the first steps' peak
+([Memory](../../agent-docs/models/nemotron-h.md#memory) ↗).
 
 ## Recipes
 

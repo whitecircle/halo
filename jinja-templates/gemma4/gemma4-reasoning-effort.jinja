@@ -1,9 +1,9 @@
 {#- Gemma 4 for text-only tool-use RL: the hub template cut to what the rollouts use, plus the episode's
-    reasoning effort stated in the system turn. Thinking is always on (the <|think|> marker opens every system
-    turn, so the trainer's renders and the server's agree without an enable_thinking variable); an assistant
-    turn renders whatever reasoning it carries; tool declarations, tool calls and tool responses keep the hub
-    spellings. Variable: reasoning_effort (the request's top-level field, merged in by the server). The line
-    names the level and what it asks for, never a token count. -#}
+    reasoning effort stated in the system turn. Thinking is on unless enable_thinking is false (the hub defaults
+    it off); false drops the <|think|> marker and closes the thought channel in the generation prompt as the hub
+    does. A turn renders the reasoning it carries, and no channel when it carries none. Tool spellings are
+    the hub's. Variables: reasoning_effort (the request's top-level field, merged in by the server) and
+    enable_thinking. The line names the level and what it asks for, never a token count. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -183,42 +183,49 @@
 {#- ===== SETUP ===== -#}
 {%- set ns = namespace(prev_message_type=None, prev_non_tool_role=None) -%}
 {%- set loop_messages = messages -%}
+{%- set thinking = enable_thinking is not defined or enable_thinking is not false -%}
+{%- set has_system = messages and messages[0]['role'] in ['system', 'developer'] -%}
+{%- set has_effort = reasoning_effort is defined and reasoning_effort -%}
 {{- bos_token -}}
 {#- Handle System/Tool Definitions Block -#}
-{{- '<|turn>system\n' -}}
-{{- '<|think|>\n' -}}
-{%- set ns.prev_message_type = 'think' -%}
-{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
-    {%- if messages[0]['content'] is string -%}
-        {{- messages[0]['content'] | trim -}}
-    {%- elif messages[0]['content'] is sequence -%}
-        {{- messages[0]['content'] | map(attribute='text') | map('trim') | join(' ') -}}
+{%- if thinking or tools or has_system or has_effort -%}
+    {{- '<|turn>system\n' -}}
+    {%- if thinking -%}
+        {{- '<|think|>\n' -}}
+        {%- set ns.prev_message_type = 'think' -%}
     {%- endif -%}
-    {%- set loop_messages = messages[1:] -%}
-{%- endif -%}
-{%- if reasoning_effort is defined and reasoning_effort -%}
-    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
-        {{- '\n\n' -}}
+    {%- if has_system -%}
+        {%- if messages[0]['content'] is string -%}
+            {{- messages[0]['content'] | trim -}}
+        {%- elif messages[0]['content'] is sequence -%}
+            {{- messages[0]['content'] | map(attribute='text') | map('trim') | join(' ') -}}
+        {%- endif -%}
+        {%- set loop_messages = messages[1:] -%}
     {%- endif -%}
-    {%- set effort_meaning = {
-        'low': 'Keep your reasoning short: take the most direct approach and act on it.',
-        'medium': 'Reason as far as the problem needs, without exhaustive exploration.',
-        'high': 'Reason thoroughly: weigh alternatives and check your work before you act.'
-    } -%}
-    {{- 'Reasoning effort: ' ~ reasoning_effort ~ '.' -}}
-    {%- if reasoning_effort in effort_meaning -%}
-        {{- ' ' ~ effort_meaning[reasoning_effort] -}}
+    {%- if has_effort -%}
+        {%- if has_system -%}
+            {{- '\n\n' -}}
+        {%- endif -%}
+        {%- set effort_meaning = {
+            'low': 'Keep your reasoning short: take the most direct approach and act on it.',
+            'medium': 'Reason as far as the problem needs, without exhaustive exploration.',
+            'high': 'Reason thoroughly: weigh alternatives and check your work before you act.'
+        } -%}
+        {{- 'Reasoning effort: ' ~ reasoning_effort ~ '.' -}}
+        {%- if reasoning_effort in effort_meaning -%}
+            {{- ' ' ~ effort_meaning[reasoning_effort] -}}
+        {%- endif -%}
     {%- endif -%}
+    {%- if tools -%}
+        {%- for tool in tools %}
+            {{- '<|tool>' -}}
+            {{- format_function_declaration(tool) | trim -}}
+            {{- '<tool|>' -}}
+        {%- endfor %}
+        {%- set ns.prev_message_type = 'tool' -%}
+    {%- endif -%}
+    {{- '<turn|>\n' -}}
 {%- endif -%}
-{%- if tools -%}
-    {%- for tool in tools %}
-        {{- '<|tool>' -}}
-        {{- format_function_declaration(tool) | trim -}}
-        {{- '<tool|>' -}}
-    {%- endfor %}
-    {%- set ns.prev_message_type = 'tool' -%}
-{%- endif -%}
-{{- '<turn|>\n' -}}
 
 {#- Loop through messages -#}
 {%- for message in loop_messages -%}
@@ -355,7 +362,10 @@
 {%- if add_generation_prompt -%}
     {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}
         {{- '<|turn>model\n' -}}
-    {%- elif ns.prev_message_type == 'tool_response' -%}
+        {%- if not thinking -%}
+            {{- '<|channel>thought\n<channel|>' -}}
+        {%- endif -%}
+    {%- elif ns.prev_message_type == 'tool_response' and thinking -%}
         {{- '<|channel>thought\n' -}}
     {%- endif -%}
 {%- endif -%}

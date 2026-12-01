@@ -13,7 +13,7 @@ trains with GRPO. For pre-collected rewards use [Offline GRPO](../grpo/offline.m
 
 ## How a step works
 
-1. The trainer pushes its weights to the engines over NCCL, then hands one prompt per batch row to `RolloutManager`, which dispatches round-robin across Ray actors and server URLs.
+1. The trainer pushes its weights to the engines over NCCL, then gives one prompt per batch row to `RolloutManager`, which dispatches round-robin across Ray actors and server URLs.
 2. Each actor holds its own environment instance: POST `/v1/chat/completions`, parse the reply and its `tool_calls`, run the step, repeat until done or `max_turns`.
 3. The environment grades each finished episode, and the actor that played it waits for any external reward term (`judge`, `reward_model`, `whitecircle`) before handing it back, inside `episode_timeout`; the trainer builds training rows from the engine's sampled tokens and computes the GRPO loss.
 

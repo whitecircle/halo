@@ -23,7 +23,7 @@ For exact means, make `len(split) × num_generations_eval` a multiple of `eval_r
 
 ## Running an evaluation
 
-Two CLIs drive training's own episode loop (`play_episode`, through `halo/environments/rollouts/eval_runner.py`) against an OpenAI-compatible endpoint (vLLM, SGLang, OpenRouter): `eval_env.py` for generic environments, `eval_code_contests.py` for code contests; their runs are `halo/entrypoints/generic_env_eval.py` and `halo/entrypoints/code_contests_eval.py`. Replies are read by the training rollout's own parser (`turn_from_chat_completion`).
+Two CLIs drive training's own episode loop, `play_episode` through `halo/environments/rollouts/eval_runner.py`, against an OpenAI-compatible endpoint such as vLLM, SGLang or OpenRouter: `eval_env.py` for generic environments, `eval_code_contests.py` for code contests; their runs are `halo/entrypoints/generic_env_eval.py` and `halo/entrypoints/code_contests_eval.py`. Replies are read by the training rollout's own parser (`turn_from_chat_completion`).
 
 ```bash
 python scripts/environments/inference/eval_env.py --env_type qa_search \
@@ -54,7 +54,7 @@ A message-list `prompt` reaches the environment as its last `user` turn, as in t
 
 ### Grading under a training config
 
-`--training_config <yaml>` parses the YAML with the training script's config classes (`TrainingContract`, `halo/entrypoints/eval_contract.py`), adopting its `RolloutConfig` (backend, template variables, stop tokens, reasoning cap and episode output budget, sampling, request timeout) and environment config (rewards, `max_turns`, `environment_kwargs`, `environment_type`). An explicit flag beats the YAML; the YAML beats the default.
+`--training_config <yaml>` parses the YAML with the training script's config classes (`TrainingContract` in `halo/entrypoints/eval_contract.py`). The eval adopts the run's `RolloutConfig` (backend, template variables, stop tokens, reasoning cap and episode output budget, sampling, request timeout) and its environment config: rewards, `max_turns`, `environment_kwargs` and `environment_type`. An explicit flag beats the YAML; the YAML beats the default.
 
 - It refuses what the trainer refuses, through the same resolvers, before any episode: a `rollout_stop_tokens` entry the config's tokenizer does not know (`resolve_rollout_stop_token_ids`), under vLLM a reasoning cap the served model type cannot enforce (Mistral 4; `reject_unenforceable_thinking_budget`), and under `rollout_thinking: false` an environment setting that needs reasoning (`reject_settings_without_thinking`; [Thinking off](reasoning.md#thinking-off)).
 - The YAML's dataset keys (`dataset`, `prompt_field`, `answer_field`, `context_fields`) are not read: pass the matching flags.
@@ -96,7 +96,7 @@ Line 1 is a `meta` record of the run's contract: model, env type, dataset/config
 
 Each later line is an `episode` addressed by `index` and `id`: `reward`, `success`, `generation_error`, `stats`, the messages, `reasoning_effort` and `info`.
 
-- `context`, the `_`-prefixed `info` fields (code contests' hidden tests and checker) and assistant chain-of-thought are stripped; other `info` keys stay (`exam_qa` keeps `expected_answer`).
+- `context`, the `_`-prefixed `info` fields (code contests' hidden tests and checker) and assistant chain-of-thought are stripped. Other `info` keys stay, so `exam_qa` keeps `expected_answer`.
 - Messages keep their `tool_calls`, which the re-grader replays; a call the engine cut stays as unrun `cut_tool_calls`, which it skips, its arguments decoded as training decodes them ([Cut tool calls](monitoring.md#cut-tool-calls)).
 - Each assistant turn under a reasoning cap keeps its `thinking_cap`, the run's cap (recorded on SGLang too, which does not enforce it; [Thinking-cap metric](reasoning.md#thinking-cap-metric)).
 - A turn counted under a resolved single-token reasoning close (a vLLM `--training_config` run with a reasoning cap, against a server started with `--return-tokens-as-token-ids`) also records `reasoning_tokens`, the reasoning it sampled.
@@ -110,7 +110,7 @@ python scripts/environments/inference/regrade_trajectories.py \
     "$HALO_DATA_ROOT/eval/trajectories"/*.jsonl --max_workers 64 --output_path regraded.jsonl
 ```
 
-It rebuilds each problem's hidden tests by `index` under the meta line's contest `selection` and replays every admitted `submit_solution` (a refused call or a mislabelled language takes no slot; a repeat of a graded program takes its slot and the earlier grade) under the recorded `env_grading` (the grading settings the meta line records):
+It rebuilds each problem's hidden tests by `index` under the meta line's contest `selection`. A refused call or a mislabeled language takes no submission slot; a repeat of a graded program takes its slot and the earlier grade. It replays every admitted `submit_solution` under the recorded `env_grading`, the grading settings the meta line records:
 
 - up to the episode's own submission budget (the rebuilt environment's `max_submissions` for an episode that stamped none);
 - stopping at the first failing test, without `max_grading_seconds`.
@@ -122,7 +122,7 @@ A file is refused before any grade when:
 
 A `selection` that records no `include_examples_only` is read as including the examples-only problems.
 
-Per file it reports the protocol and, over the `n` episodes with a verdict, `s@1` (the first admitted submission passes every test) and `s@2` (any submission within the budget does). An episode with a `generation_error` leaves `n` and counts in `generation_errors`. Keep `--max_workers` at or below the core count.
+Per file it reports the protocol and, over the `n` episodes with a verdict, `s@1` and `s@2`. `s@1` counts an episode whose first admitted submission passes every test, `s@2` one where any submission within the budget does. An episode with a `generation_error` leaves `n` and counts in `generation_errors`. Keep `--max_workers` at or below the core count.
 
 ## Smoke-testing a config
 

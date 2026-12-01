@@ -1,19 +1,19 @@
 # Why this framework
 
-Built on HuggingFace Transformers, Accelerate, and TRL — every distributed trainer subclasses a TRL, Transformers, or SentenceTransformers trainer. What it adds over that stack:
+Halo is built on HuggingFace Transformers, Accelerate and TRL. Every distributed trainer subclasses a TRL, Transformers or SentenceTransformers trainer. Halo adds:
 
 - **EP/CP/TP/ETP/PP on native HF models, no Megatron conversion** (DeepEP for MoE expert parallelism).
 - **EP+TP and pure ETP** shapes that other HF-native tools don't compose (Axolotl composes EP with CP, not TP).
-- **Full BF16 masters + optimizer state** (`AdamWBF16` + stochastic rounding, ~6 bytes/param) — others keep fp32 masters.
-- **SMPO** and **Offline GRPO** (pre-scored completions) — methods absent elsewhere.
-- **Fully asynchronous multi-turn RL** — Ray rollout actors overlap training via a prefetch queue, a clean Transformers ↔ vLLM/SGLang split with NCCL weight sync, and built-in environments; no Megatron backend, no veRL.
+- **Full BF16 masters and optimizer state**: `AdamWBF16` with stochastic rounding, about 6 bytes per parameter, where the other tools keep fp32 masters.
+- **SMPO** and **Offline GRPO** (pre-scored completions), which the other tools lack.
+- **Asynchronous multi-turn RL**: Ray rollout actors overlap training through a prefetch queue, the vLLM or SGLang server runs apart from the trainer with NCCL weight sync, and environments ship built in. It needs no Megatron backend and no veRL.
 - Native `s3://` datasets and FA4-on-Blackwell.
 
 ## Framework comparison
 
-Versions compared: TRL 1.14.2 and Accelerate 1.11.0 (the pinned releases; every TRL cell below describes 1.14.2, and the throughput comparisons run TRL 1.17.1), Unsloth, Axolotl 0.19.0, MS-SWIFT 4.0, veRL (Megatron backend), Megatron-LM/Core. "Via Megatron" = needs a Megatron backend + an HF↔MCore checkpoint conversion; "—" = out of scope (a layer the others build on).
+Versions compared: TRL 1.14.2 and Accelerate 1.11.0, the releases Halo pins, then Unsloth, Axolotl 0.19.0, MS-SWIFT 4.0, veRL with its Megatron backend and Megatron-LM/Core. Every TRL cell describes 1.14.2; the throughput comparisons ran TRL 1.17.1. "Via Megatron" means the tool needs a Megatron backend and an HF↔MCore checkpoint conversion, and "—" marks a layer the others build on.
 
-| Feature | This Toolkit | HF TRL | Accelerate | Unsloth | Axolotl | MS-SWIFT | veRL | Megatron-LM |
+| Feature | Halo | HF TRL | Accelerate | Unsloth | Axolotl | MS-SWIFT | veRL | Megatron-LM |
 |---------|:------------:|:------:|:----------:|:-------:|:-------:|:--------:|:----:|:-----------:|
 | SMPO (reference-free PO) | **Yes** | No | — | No | No | No | No | No |
 | Offline GRPO (pre-scored) | **Yes** | No | — | No | No | No | No | No |
@@ -29,18 +29,22 @@ Versions compared: TRL 1.14.2 and Accelerate 1.11.0 (the pinned releases; every 
 | Native `s3://` datasets | **Yes** | No | No | No | Yes | No | No | Via MSC |
 | Multi-node | **Yes** ([verified topologies](../parallelism/multi-node.md#verified-topologies)) | Via Accelerate | Yes | Paid tiers | Yes | Yes | Yes | Yes |
 
-Megatron-Core stores `torch_dist` sharded checkpoints split by TP/PP/EP/ETP — a separate format from HuggingFace's, so MS-SWIFT, veRL, and Megatron-LM all require an HF↔MCore conversion before EP/CP/TP/PP. This toolkit, Accelerate, TRL, Unsloth, and Axolotl work directly on HuggingFace weights; of those, this toolkit and Axolotl run DeepEP expert parallelism on the upstream HF MoE modules. Two neighbors sit close: NeMo AutoModel keeps HF checkpoints without a conversion step but ships its own implementation of each supported architecture behind the `transformers` API, and transformers itself shards a model at load (`from_pretrained(distributed_config=DistributedConfig(...))`) with FSDP2, TP and EP: `ep_size` runs the `ep_dispatch_experts` rule of the family's plan through `DistributedConfig.ep_implementation`, either a torch all-to-all of the routed tokens or `all_reduce`, which runs every rank's experts on the batch the group shares and sums the outputs (`ep_size == tp_size`). Measured on transformers 5.20.2 and Accelerate 1.11.0, the transformers `Trainer` trains such a model only at `tp_size=1` (FSDP2 plus token dispatch) and without resume; it, and TRL's trainers that subclass it, run neither TP, CP nor the all-reduce EP path: a load-time TP model needs a newer Accelerate, and CP needs Accelerate's `ParallelismConfig` (`TrainingArguments.parallelism_config`), on which that `Trainer` fails at construction under this Accelerate release.
+Megatron-Core stores `torch_dist` sharded checkpoints split by TP/PP/EP/ETP, a format apart from HuggingFace's, so MS-SWIFT, veRL and Megatron-LM all require an HF↔MCore conversion before EP/CP/TP/PP. Halo, Accelerate, TRL, Unsloth and Axolotl work directly on HuggingFace weights; of those, Halo and Axolotl run DeepEP expert parallelism on the upstream HF MoE modules.
+
+Two neighbors sit close. NeMo AutoModel keeps HF checkpoints without a conversion step but ships its own implementation of each supported architecture behind the `transformers` API. transformers itself shards a model at load (`from_pretrained(distributed_config=DistributedConfig(...))`) with FSDP2, TP and EP. Its `ep_size` runs the `ep_dispatch_experts` rule of the family's plan through `DistributedConfig.ep_implementation`: either a torch all-to-all of the routed tokens, or `all_reduce`, which runs every rank's experts on the batch the group shares and sums the outputs (`ep_size == tp_size`).
+
+Measured on transformers 5.20.2 and Accelerate 1.11.0, the transformers `Trainer` trains such a model only at `tp_size=1` (FSDP2 plus token dispatch) and without resume. It, and TRL's trainers that subclass it, run neither TP, CP nor the all-reduce EP path. A load-time TP model needs a newer Accelerate, and CP needs Accelerate's `ParallelismConfig` (`TrainingArguments.parallelism_config`), on which that `Trainer` fails at construction under this Accelerate release.
 
 ### When to use which
 
 | Use case | Recommended | Why |
 |----------|:-----------:|-----|
-| EP+TP or pure ETP on MoE | **This Toolkit** | Expert shapes other HF-native tools don't compose |
-| Memory-constrained full fine-tuning | **This Toolkit** | AdamWBF16 — ~6 bytes/param |
-| Long-context training (a sequence split across up to one NVLink domain) | **This Toolkit** | CP splits sequences; combines with EP |
-| MoE wider than one NVLink domain, on HF weights | **This Toolkit** | PP across domains, EP inside each stage |
-| SMPO or Offline GRPO | **This Toolkit** | Unique methods |
-| Multi-turn RL with tool environments | **This Toolkit** | Ray actors, NCCL sync, built-in envs |
+| EP+TP or pure ETP on MoE | **Halo** | Expert shapes other HF-native tools don't compose |
+| Memory-constrained full fine-tuning | **Halo** | AdamWBF16, about 6 bytes per parameter |
+| Long-context training (a sequence split across up to one NVLink domain) | **Halo** | CP splits sequences; combines with EP |
+| MoE wider than one NVLink domain, on HF weights | **Halo** | PP across domains, EP inside each stage |
+| SMPO or Offline GRPO | **Halo** | Unique methods |
+| Multi-turn RL with tool environments | **Halo** | Ray actors, NCCL sync, built-in envs |
 | Config-driven SFT/DPO/GRPO over many models (incl. FSDP+EP) | Axolotl | YAML, DeepEP EP (v0.17), s3/GCS data, FA2/3/4 |
 | A hand-written loop needing only FSDP2 + TP + CP | Accelerate | The plumbing layer, no trainer overhead |
 | Single-GPU LoRA/QLoRA on consumer hardware | Unsloth | Extreme VRAM efficiency, free tier |
@@ -55,11 +59,11 @@ Measured throughput against TRL, NeMo AutoModel, Megatron Bridge, Axolotl, MS-SW
 
 Notes on individual frameworks:
 
-- **Accelerate** is the foundation layer this toolkit builds on (launcher + FSDP2/DTensor TP/CP plumbing over native HF), not a competing trainer — it ships no trainers, RL, MoE/EP, attention kernels, or `s3://` loading.
-- **Megatron-LM** adds deeper TE/FP8 optimization for 1000+ GPU dense pre-training; its alignment is split across four repos and needs MCore conversion. On large NVLink domains FSDP2 + EP/TP avoids the pipeline bubble; this toolkit keeps [pipeline parallelism](../parallelism/pipeline-parallelism.md) for crossing domains — see [When PP is worth it](../parallelism/README.md#when-pipeline-parallelism-is-worth-it).
-- **Axolotl** (v0.19.0) closes most of the EP gap (DeepEP on native HF, no conversion, composed with CP and FSDP) and offers config-driven YAML, s3/GCS data, FA2/3/4, and async-GRPO + NeMo Gym. This toolkit still adds SMPO, Offline GRPO, EP+TP and pure ETP (Axolotl's EP×TP raises), and full BF16.
-- **NVIDIA NeMo RL** — alignment on DTensor (FSDP2+TP+CP) or Megatron-Core; MCore conversion on the Megatron path; capabilities span four repos.
-- **SkyRL** — RL plus a native SFT trainer (v0.3.0), no DPO/reward/distillation; async dispatcher ~1.55× over naive batching; EP/CP/TP need its Megatron backend.
+- **Accelerate** is the foundation layer Halo builds on (the launcher and the FSDP2/DTensor TP/CP plumbing over native HF). It ships no trainers, RL, MoE/EP, attention kernels or `s3://` loading.
+- **Megatron-LM** adds deeper TE/FP8 optimization for 1000+ GPU dense pre-training; its alignment is split across four repos and needs MCore conversion. On large NVLink domains FSDP2 with EP/TP avoids the pipeline bubble, and Halo keeps [pipeline parallelism](../parallelism/pipeline-parallelism.md) for crossing domains ([When PP is worth it](../parallelism/README.md#when-pipeline-parallelism-is-worth-it)).
+- **Axolotl** 0.19.0 closes most of the EP gap, with DeepEP on native HF, no conversion, and EP composed with CP and FSDP. It offers config-driven YAML, s3/GCS data, FA2/3/4, and async-GRPO with NeMo Gym. Halo still adds SMPO, Offline GRPO, EP+TP, pure ETP and full BF16; Axolotl's EP×TP raises.
+- **NVIDIA NeMo RL** runs alignment on DTensor (FSDP2+TP+CP) or Megatron-Core, with MCore conversion on the Megatron path; its capabilities span four repos.
+- **SkyRL** has RL and a native SFT trainer (v0.3.0), with no DPO, reward or distillation. Its async dispatcher runs about 1.55× over naive batching, and EP/CP/TP need its Megatron backend.
 
 ## Model compatibility
 
@@ -68,12 +72,12 @@ gets TP. Advanced parallelism (EP, CP, ETP, PP) needs per-family registration, n
 reimplementation or a checkpoint conversion.
 
 For EP, that is a frozen `MoEFamilySpec` holding the family's facts plus an EP layer under
-`halo/distributed/expert_parallel/families/` (86 lines or fewer; Inkling 2's is 117 and GPT-OSS's 168) subclassing `EPMoELayerBase`, declaring
+`halo/distributed/expert_parallel/families/` subclassing `EPMoELayerBase`, declaring
 its `HF_MODULE_NAMES` and pointing `FAMILY` at the spec, with `MOE_LAYER_MAP` built from the roster's
 imports; for PP, a validated `PPFamilySpec` in `PP_FAMILY_SPECS`. Nineteen MoE families ship an EP layer;
 the per-family × per-mode matrix is
 [Supported Models](../models/README.md), and [Adding a New Model](../models/adding-a-model.md) is the
-procedure. Trainer × parallelism support is separate — see
+procedure. Trainer × parallelism support is separate:
 [Trainer Compatibility](trainer-architecture.md#trainer-compatibility).
 
 ## Key dependencies
@@ -83,4 +87,4 @@ Pinned versions: [Docker](../infrastructure/docker.md) (images) and `pyproject.t
 > [!WARNING]
 > **Rollout servers run as separate Docker containers**
 >
-> vLLM and SGLang each pin their own torch/transformers stack — neither is in the training environment. Each runs as an isolated container (`Dockerfile.vllm` + `docker-compose.vllm.yml`, `Dockerfile.sglang` + `docker-compose.sglang.yml`). The training container talks to the server over HTTP (generation) and an NCCL weight-sync client (`halo/weight_sync/`).
+> vLLM and SGLang each pin their own torch/transformers stack, and neither is in the training environment. Each runs as an isolated container (`Dockerfile.vllm` + `docker-compose.vllm.yml`, `Dockerfile.sglang` + `docker-compose.sglang.yml`). The training container talks to the server over HTTP (generation) and an NCCL weight-sync client (`halo/weight_sync/`).

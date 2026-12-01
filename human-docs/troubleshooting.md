@@ -11,8 +11,8 @@ reference.
   error for `flash_attn` or `deep_ep` almost always means the wrong image.
 - The container got `--gpus all` and `--env-file .env`. Halo never loads
   `.env` itself. The GPU `make` targets (`train`, `test-gpu-*`) and the compose
-  `training` service pass it; a container you start by hand needs the flag. A
-  missing `HF_TOKEN` or `WANDB_API_KEY` usually means it is missing.
+  `training` service pass it; a container you start by hand needs the flag. If
+  `HF_TOKEN` or `WANDB_API_KEY` is unset inside the container, check that flag first.
 - Caches point at a disk with space. Run `df -h` on wherever `HF_HOME`,
   `HF_DATASETS_CACHE`, `TMPDIR` and `HALO_DATA_ROOT` resolve.
 
@@ -31,8 +31,8 @@ reference.
 | Zaya raises when gradient checkpointing is on | Zaya cannot train with it (the recompute faults in cuDNN). Set `gradient_checkpointing: false`. |
 | `None of the inputs have requires_grad=True. Gradients will be None` on an image batch | A frozen vision tower under reentrant checkpointing, or its blocks before the first trained one, have nothing to train, so torch warns about them. Ignore it. Blocks holding adapters or trained parameters do not warn, and they take their gradient. |
 | `This rank's batch holds no image while the vision tower trains under data parallelism` | A text row's gradient reduces cannot pair with an image rank's, and the step would hang. It happens under `accelerate launch`, or with a frozen embedding, a trained tower and gradient checkpointing off. Launch with `torchrun`, turn checkpointing on, train the embedding, or drop the text-only rows. A fine-tune can set `freeze_vision_tower: true`; with LoRA, keep `lora_target_modules` off the tower. |
-| `packing=True … is refused for model_type=…` (or `padding_free …`) at startup | The rows would mix their documents with no sign in the loss. Use a flash backend, or turn the option off ([Attention backends](supported-matrix.md#attention-backends)). |
-| `Optimizer step N: the global gradient norm is nan; the update is skipped` | One step's gradients went NaN or inf, so Halo skipped that update and kept training. More than `max_consecutive_nonfinite_steps` (default 3) in a row stop the run: look at those steps' batches or the model's numerics, then resume from the last checkpoint. |
+| `packing=True … is refused for model_type=…` (or `padding_free …`) at startup | The rows would mix their documents with no sign in the loss. Where the message names `attn_implementation`, use a flash backend; otherwise turn the option off, or set `allow_cross_document_linear_attention: true` where the message offers it ([Attention backends](supported-matrix.md#attention-backends)). |
+| `Optimizer step N: the global gradient norm is nan; the update is skipped` | One step's gradients went NaN or inf, so Halo skipped that update and kept training. More than `max_consecutive_nonfinite_steps` in a row stop the run: look at those steps' batches or the model's numerics, then resume from the last checkpoint. |
 | `fp32 training is not supported under Expert Parallelism` at model load | `bf16: false` without `fp16` means fp32, and DeepEP's buffer is sized for 2-byte tokens. Train in bf16, or keep fp32 masters with `fp32_non_ep_params` / `fp32_experts` (Gemma 4 refuses `fp32_non_ep_params` under EP). |
 | A write error mid-run | A cache or output landed on the small root filesystem. Recheck the four cache variables. |
 | `Resume checkpoint(s) … are incomplete on at least one node` | A save stopped partway, so `trainer_state.json` (written last) is missing. Resume from an earlier checkpoint or remove the incomplete one ([Checkpoints](checkpoints.md#resume)). |
@@ -64,7 +64,7 @@ tool parsers, reasoning caps and port binding.
 | --- | --- |
 | The weight-sync group never forms | Both containers need `network_mode: host`; a bridge network hides the ports the server dials back on. Under SGLang, serve from this repo's `Dockerfile.sglang` image. |
 | `vLLM server … runs vLLM …; this client speaks the weight-transfer protocol of vLLM >= 0.32.0` | The server is older than the trainer's weight-sync client. Serve from this release's vLLM image ([Rollout Servers](rollout-servers.md)). |
-| Trainer exits at start with `Errno 98` on the weight-sync port | The default port `51216` (plus one per extra server) sits in Linux's ephemeral range. Reserve it in `net.ipv4.ip_local_reserved_ports` or set `group_port` outside `32768–60999`. |
+| Trainer exits at start with `Errno 98` on the weight-sync port | The default port `51216` (plus one per extra server) sits in Linux's ephemeral range. Reserve it in `net.ipv4.ip_local_reserved_ports` or set `rollout_group_port` (`vllm_group_port` under online GRPO) outside `32768–60999`. |
 | Weight sync hangs at the first collective after the group formed | The containers run different NCCL transports or fabric builds. Serve from Halo's images with the same fabric setup on both ends and check the transport ([Rollout Servers](rollout-servers.md#across-nodes)). |
 | Rewards look fine but the policy degrades | Watch `sampling/logratio_mean` ([Monitoring](monitoring.md#rl-health)): a steady negative drift means a broken sync or a drifting KL-free run. |
 | Rollouts much slower in the run than on the server alone | The vLLM engine core is one CPU thread, and the trainer and sandboxes compete for it. Give each server its own cores (`--cpuset-cpus`) and run one engine per GPU. |

@@ -212,6 +212,8 @@ class FakeVLLMServer(FakeEngineServer):
     def __init__(self):
         super().__init__()
         self.version = self.VERSION
+        # ``--config-format`` as launched; ``auto`` is the engine's default.
+        self.config_format = "auto"
         # The image's identity row on /server_info, reported while ``toolkit_image`` is set.
         self.identity = f"{VLLMWeightSyncClient.IMAGE.build}|vllm_layerwise_reload_patch"
         self.update_open = False
@@ -262,6 +264,8 @@ class FakeVLLMServer(FakeEngineServer):
                     "quantization": self.quantization or None,
                     "model": self.model_path,
                     "revision": self.revision,
+                    "config_format": self.config_format,
+                    "max_model_len": self.max_model_len,
                 },
                 "parallel_config": {
                     "tensor_parallel_size": 8,

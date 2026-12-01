@@ -46,7 +46,6 @@ def _dispatch(pc: ParallelismConfig, model_type: str) -> list:
             quantization_config=None,
             preserve_checkpoint_precision=False,
             wraps_experts=pc.needs_ep_layers and has_routed_experts(config),
-            init_from_scratch=False,
             model_kwargs={},
         )
 

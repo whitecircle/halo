@@ -1,4 +1,4 @@
-"""The offline-GRPO objective, pure tensor math. The reduction splits because the pipeline divides once per step:
+"""The offline-GRPO objective, pure tensor math. The reduction splits because one denominator spans the optimizer step:
 :func:`offline_loss_numerator` is row-local, :func:`offline_loss_normalizer` reads batch metadata alone."""
 
 from __future__ import annotations
@@ -74,8 +74,9 @@ def offline_loss_numerator(
     row_token_counts: torch.Tensor | None = None,
     cp_config: CPConfig | None = None,
 ) -> torch.Tensor:
-    """Summed over supervised tokens, each row weighted ``1/group_size`` so every source group counts equally; ``grpo``
-    first averages each row over its own tokens. Row-local, so pipeline microbatch numerators sum to the batch's."""
+    """Summed over supervised tokens, each row weighted ``1/group_size`` so groups of different sizes count about
+    equally; ``grpo`` first averages each row over its own tokens. Row-local, so pipeline microbatch numerators sum to
+    the batch's."""
     if per_token_loss.shape != supervised_mask.shape or per_token_loss.shape[0] != group_sizes.numel():
         raise ValueError("Offline loss needs one supervision mask and group size per token row")
     group_weights = 1.0 / group_sizes.float()
@@ -90,19 +91,26 @@ def offline_loss_numerator(
 def offline_loss_normalizer(
     token_counts: torch.Tensor | None, group_sizes: torch.Tensor, *, loss_type: str, max_completion_length: int | None
 ) -> torch.Tensor:
-    """``grpo``: the ``1/group_size`` weights' sum; ``bnpo``: the weighted completion-token count; ``dr_grpo``: the sum
-    times ``max_completion_length``. Group metadata is replicated on CP peers, so no collective runs."""
+    """``grpo``: the ``1/group_size`` weights' sum; ``dapo``: the weighted completion-token count; ``dr_grpo``: the sum
+    times ``max_completion_length``. A raw sum, so the step's ranks and micro-batches can add theirs before
+    :func:`resolve_loss_divisor`; group metadata is replicated on CP peers, so no collective runs."""
     group_weights = 1.0 / group_sizes.float()
     if loss_type == "grpo":
         return group_weights.sum()
-    if loss_type == "bnpo":
-        return (token_counts * group_weights).sum().clamp(min=1)
+    if loss_type == "dapo":
+        return (token_counts * group_weights).sum()
     if loss_type == "dr_grpo":
         if max_completion_length is None or max_completion_length <= 0:
             raise ValueError("dr_grpo needs a positive max_completion_length")
         return group_weights.sum() * max_completion_length
     # A fallthrough would substitute another loss type's denominator instead of failing.
     raise ValueError(f"Unknown loss type: {loss_type!r}. Supported types: {list(LOSS_TYPES)}")
+
+
+def resolve_loss_divisor(normalizer: torch.Tensor) -> torch.Tensor:
+    """``normalizer``, the reduced sum over every row the loss spans, or 1 where it is 0: only ``dapo`` over rows with
+    no supervised token sums to 0, and their numerator is 0 too. A weighted token count below 1 is a real one."""
+    return torch.where(normalizer == 0, torch.ones_like(normalizer), normalizer)
 
 
 def offline_loss(
@@ -114,12 +122,16 @@ def offline_loss(
     max_completion_length: int | None,
     row_token_counts: torch.Tensor | None = None,
     cp_config: CPConfig | None = None,
+    normalizer: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """A CP token shard passes each row's complete ``row_token_counts``."""
+    """A CP token shard passes each row's complete ``row_token_counts``. ``normalizer`` is this micro-batch's share of
+    the optimizer step's denominator; without it these rows normalize alone."""
     counts = _complete_row_token_counts(supervised_mask, row_token_counts, cp_config)
     numerator = offline_loss_numerator(
         per_token_loss, supervised_mask, group_sizes, loss_type=loss_type, row_token_counts=counts, cp_config=cp_config
     )
-    return numerator / offline_loss_normalizer(
-        counts, group_sizes, loss_type=loss_type, max_completion_length=max_completion_length
-    )
+    if normalizer is None:
+        normalizer = offline_loss_normalizer(
+            counts, group_sizes, loss_type=loss_type, max_completion_length=max_completion_length
+        )
+    return numerator / resolve_loss_divisor(normalizer)

@@ -2,20 +2,23 @@
 
 `submit_solution` grades through `grade_solution` (`halo/environments/tasks/coding/grading.py`; the per-test
 verdicts, comparators and checker in `verdicts.py`). The offline
-re-grader shares it, so the same rules grade online and offline; the re-grader alone stops at the first failing test
-and runs without `max_grading_seconds` ([Re-grading](../../../evaluation.md#re-grading-recorded-trajectories)). How the grade is paid:
-[Reward ladder](reward.md#reward-ladder).
+re-grader shares it, so the same rules grade online and offline. The re-grader always stops at the first failing test
+and runs without `max_grading_seconds` ([Re-grading](../../../evaluation.md#re-grading-recorded-trajectories)). The
+[reward ladder](reward.md#reward-ladder) turns the grade into reward.
 
 ## Grading rules
 
-- One sandbox session serves the whole grade: on every backend but `remote` a compiled submission builds once, and
-  the session resets after every test.
+- One sandbox session serves the whole grade through its batch (`run_batch`), which starts each test only once the
+  last is judged, so `stop_on_first_failure` and the [grading budget](#grading-budget) start no test after their stop.
+- On every backend but `remote` a compiled submission builds once. `bubblewrap` runs every test in one jail
+  ([Batch jails](../../sandbox.md#batch-jails)); `local`, `modal` and `baseten` reset the session after every test;
+  `remote` sends the source with every test, so its service rebuilds per test.
 - The verdict lists non-passing tests only, one entry per distinct verdict with the tests that failed the same way
   folded in, at most five.
 
 ### Build failures
 
-A compile failure is graded once against the whole pool, as is Python source that does not compile on `local`
+A compile failure is graded once against the whole pool. So is Python source that does not compile on `local`
 and `bubblewrap`.
 
 | Backend | Compile error, `outcome` | Compile error, `full` | Python syntax error |
@@ -68,7 +71,7 @@ Scratchpad runs on the model's own inputs show their output in both modes.
 ### Grading budget
 
 Tests run sequentially, so a problem with hundreds of tests stalls the round. `max_grading_seconds` bounds one
-grade, checked between tests. Size it for an honest solution: an ungraded test never counts as passed.
+grade, checked between tests. Size it for a correct solution: an ungraded test never counts as passed.
 
 - Stopped after a failed test: a wrong answer.
 - Stopped before any failure: grade 0, and the episode is marked invalid, out of the group baseline
@@ -86,7 +89,7 @@ solution's limit.
 
 - Tests lost to the backend with none passed and none failed mark the episode invalid, out of the group baseline
   (`episode/grading_infra_outage`).
-- Lost tests beside passes and no failure leave the grade inconclusive, as a budget stop does.
+- Lost tests beside passes and no failure leave the grade inconclusive, like a budget stop.
 - Verdicts, not infra: a build past the compile limit (compile error), a program that replaces its working
   directory (runtime error), one that floods its output (output-limit or runtime error). A program that removes
   its working directory runs the next test in a fresh one.

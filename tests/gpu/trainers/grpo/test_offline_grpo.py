@@ -34,7 +34,7 @@ NUM_EVAL_SAMPLES = 16
 SEED = 42
 MULTI_TURN_RATIO = 0.3
 # Set explicitly so the oracle and the run cannot drift apart.
-LOSS_TYPE = "bnpo"
+LOSS_TYPE = "dapo"
 PG_FORMULATION = "prob_weighted"
 MIN_LOG_PROB = -3.0
 # A group's rank-normalized advantages nearly cancel, near the bf16 log-softmax residual. These stay above it and send
@@ -43,7 +43,7 @@ ORACLE_ADVANTAGES = (1.5, 1.0, 0.5, -0.5)
 
 
 def objective_oracle_checks(trainer) -> dict[str, bool]:
-    """COLLECTIVE (FSDP2 forward). The bnpo / prob_weighted objective with the floor, recomputed from full-vocabulary
+    """COLLECTIVE (FSDP2 forward). The dapo / prob_weighted objective with the floor, recomputed from full-vocabulary
     logits."""
     rows = [trainer.train_dataset[index] for index in range(len(ORACLE_ADVANTAGES))]
     batch = trainer._prepare_inputs(trainer.data_collator(rows))

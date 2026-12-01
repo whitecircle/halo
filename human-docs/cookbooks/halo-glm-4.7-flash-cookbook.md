@@ -64,12 +64,14 @@ Read [Before a GRPO run](README.md#before-a-grpo-run) first. This setup serves t
 vLLM on GPUs 0–3 and trains on GPUs 4–7.
 
 RL uses `jinja-templates/glm/glm-native.jinja`, the upstream template with tool calls, because the SFT
-template renders no tools. The server must serve the same file. On the host:
+template renders no tools. The server must serve the same file. A run that draws effort levels pins
+`jinja-templates/glm/glm4.7-reasoning-effort.jinja` instead
+([Effort templates](../../agent-docs/training-methods/async-grpo/reasoning.md#effort-templates)). On the host:
 
 ```bash
 VLLM_MODEL=/data/checkpoints/glm-4.7-flash-sft/checkpoint-<step> VLLM_CHAT_TEMPLATE=/jinja-templates/glm/glm-native.jinja \
 VLLM_CUDA_DEVICES=0,1,2,3 VLLM_TP=4 VLLM_ENABLE_R3=1 \
-VLLM_TOOL_PARSER=glm47 VLLM_ATTENTION_BACKEND=CUTLASS_MLA \
+VLLM_TOOL_PARSER=glm47 VLLM_REASONING_PARSER=glm45 VLLM_ATTENTION_BACKEND=CUTLASS_MLA \
   docker compose -f docker-compose.vllm.yml up -d vllm-server
 ```
 

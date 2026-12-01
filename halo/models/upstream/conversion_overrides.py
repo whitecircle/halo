@@ -46,8 +46,8 @@ def _with_composite_level_dropped(entries: list[WeightTransform]) -> list[Weight
 
 
 def _as_shipped(entries: list[WeightTransform]) -> list[WeightTransform]:
-    """transformers 5.24 ships the vision-norm rename the toolkit used to add, so nothing is rewritten. The key stays
-    an override so ``verify_conversion_overrides_intact`` still refuses a remote file that replaced it."""
+    """transformers ships the vision-norm rename, so nothing is rewritten. The key stays an override so
+    ``verify_conversion_overrides_intact`` still refuses a remote file that replaced it."""
     return entries
 
 
