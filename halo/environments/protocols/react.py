@@ -40,8 +40,11 @@ _THOUGHT_RE = re.compile(
 _FINAL_ANSWER_RE = re.compile(
     r"(?:^|\n)\s*(?:Final Answer|FINAL ANSWER|Answer|ANSWER)\s*:\s*(.+?)$", re.IGNORECASE | re.DOTALL
 )
+# The first Action runs, ending where a made-up Observation or a second Action begins; read on, the first tool would run
+# with the later call's arguments.
 _ACTION_RE = re.compile(
-    r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*(.+?)(?=\n\s*(?:Observation|OBSERVATION)|$)", re.IGNORECASE | re.DOTALL
+    r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*(.+?)(?=\n\s*(?:Observation|OBSERVATION|(?:Action|ACTION)\s*:)|$)",
+    re.IGNORECASE | re.DOTALL,
 )
 # An action's spellings: ``tool_name(arg=...)``, ``tool_name: arg=...``, a bare ``tool_name``.
 _CALL_ACTION_RE = re.compile(r"^(\w+)\s*\((.*)\)$", re.DOTALL)

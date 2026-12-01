@@ -472,6 +472,23 @@ def test_parse_react_output_reads_an_escape_python_rejects_without_a_syntax_warn
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
 
 
+@pytest.mark.parametrize(
+    "second",
+    ['Action: calculate(expression="10*10")', 'Action: python(code="print(5)")', 'ACTION: {"name": "python"}'],
+    ids=["same-tool", "other-tool", "json"],
+)
+def test_parse_react_output_runs_the_first_of_two_actions_with_its_own_arguments(second):
+    """A turn holding a second ``Action:`` runs its first, as one that runs on into a made-up ``Observation`` does;
+    read together, the first tool ran with the later call's arguments."""
+    step = parse_react_output(f'Thought: t\nAction: calculate(expression="1+1")\n{second}')
+    assert (step.action, step.action_args) == ("calculate", {"expression": "1+1"})
+
+
+def test_parse_react_output_keeps_a_code_line_that_starts_with_action():
+    step = parse_react_output("Thought: t\nAction: python(code='''x = 1\naction = x + 1\nprint(action)''')")
+    assert step.action_args == {"code": "x = 1\naction = x + 1\nprint(action)"}
+
+
 def test_parse_react_output_numeric_args():
     text = """Thought: Calculate
 Action: multiply(a=5, b=3.14)"""
