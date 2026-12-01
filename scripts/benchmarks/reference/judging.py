@@ -1,0 +1,661 @@
+"""The verdict of a reference row: the noise margin and the speedup, every check of a point's repeats, a point, a row
+and an RL row's runs judged, the printed report and the result block, and the record ``measure`` writes of one
+launch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import statistics
+from collections.abc import Callable, Mapping, Sequence
+
+import yaml
+
+from scripts.benchmarks.reference import rl_metrics
+from scripts.benchmarks.reference.launching import DOES_NOT_FIT
+from scripts.benchmarks.reference.rows import CPU_UNITS, RATE_KEYS, Point
+
+# What a training launch records beside its rate, and a preparation launch does not.
+GPU_RECORD_KEYS = ("peak_mem_allocated_gib", "peak_mem_reserved_gib", "time_to_first_step_s")
+# What an RL point keeps of each launch's rl_metrics.py result beside its rate.
+RL_LAUNCH_KEYS = ("reward_window_mean", "logprob_gap_window_mean", "generation_length_window_mean", "seconds_per_sync")
+SIDES = ("base", "head")
+MIN_REPEATS = 3
+# A point whose medians differ by less than its margin counts as no change. The margin is NOISE_MARGIN on a quiet
+# node and widens to NOISE_DEVIATIONS times the typical deviation of the point's own repeats on a busy one.
+NOISE_MARGIN = 0.01
+NOISE_DEVIATIONS = 4
+# bf16 kernels move the step-1 loss by about 1% (scripts/benchmarks/gemma4_sft/PROTOCOL.txt), and later losses more.
+STEP1_LOSS_FLOOR = 0.01
+LOSS_SERIES_FLOOR = 0.05
+# The loss band starts at the first step an update shaped, not at the throughput window.
+LOSS_BAND_FROM_STEP = 2
+# The mean loss from LOSS_BAND_FROM_STEP on moves far less between runs than one step's loss; on a model whose mean
+# scatters past the floor, the band widens by LOSS_MEAN_SPREADS times the base repeats' range.
+LOSS_MEAN_FLOOR = 0.005
+LOSS_MEAN_SPREADS = 3
+LOSS_SPREAD_FACTOR = 2
+
+
+def repeat_deviation(base: Sequence[float], head: Sequence[float]) -> float:
+    """The typical relative distance of a repeat from its side's median: the median over both sides' repeats, the
+    middle repeat of an odd-sized side left out because its distance is zero by construction. One slow launch does
+    not move it."""
+    deviations = []
+    for side in (base, head):
+        center = statistics.median(side)
+        distances = sorted(abs(value - center) / center for value in side)
+        deviations += distances[len(side) % 2 :]
+    return statistics.median(deviations)
+
+
+def noise_margin(base: Sequence[float], head: Sequence[float]) -> float:
+    """How far apart the two medians must be to count as a change (see :data:`NOISE_MARGIN`)."""
+    return max(NOISE_MARGIN, NOISE_DEVIATIONS * repeat_deviation(base, head))
+
+
+def is_within_noise(base: Sequence[float], head: Sequence[float]) -> bool:
+    """Whether the two sides' medians differ by less than :func:`noise_margin`. Medians, so that one slow launch
+    among a side's repeats neither hides a real change nor makes one."""
+    return abs(statistics.median(head) / statistics.median(base) - 1) < noise_margin(base, head)
+
+
+def speedup(base: Sequence[float], head: Sequence[float]) -> float:
+    """Head median over base median from at least :data:`MIN_REPEATS` repeats per side; exactly 1.0 within noise."""
+    if min(len(base), len(head)) < MIN_REPEATS:
+        raise ValueError(f"a speedup needs {MIN_REPEATS} repeats per side, got {len(base)} and {len(head)}")
+    return 1.0 if is_within_noise(base, head) else statistics.median(head) / statistics.median(base)
+
+
+def geometric_mean(values: Sequence[float]) -> float:
+    if not values or any(value <= 0 for value in values):
+        raise ValueError(f"a geometric mean needs positive values, got {list(values)}")
+    return math.exp(statistics.fmean(math.log(value) for value in values))
+
+
+def compare_digests(base: Mapping[str, list[str]], head: Mapping[str, list[str]]) -> list[str]:
+    """Every rank whose micro-batch digests differ, with the first differing micro-batch, and every side or rank that
+    recorded no micro-batch; ``[]`` when both sides recorded the same, non-empty digests."""
+    if not base or not head:
+        return [f"{side} recorded no micro-batch" for side, digests in (("base", base), ("head", head)) if not digests]
+    problems = []
+    for rank in sorted(base.keys() | head.keys(), key=int):
+        if rank not in base or rank not in head:
+            problems.append(f"rank {rank}: only in {'base' if rank in base else 'head'}")
+            continue
+        ours, theirs = base[rank], head[rank]
+        if not ours or not theirs:
+            problems.append(f"rank {rank}: no micro-batch recorded")
+        elif ours != theirs:
+            first = next((i for i, (a, b) in enumerate(zip(ours, theirs, strict=False)) if a != b), None)
+            where = f"micro-batch {first}" if first is not None else f"{len(ours)} vs {len(theirs)} micro-batches"
+            problems.append(f"rank {rank}: differs from {where} on")
+    return problems
+
+
+def _relative_band(values: Sequence[float], floor: float) -> tuple[float, float]:
+    """The repeats' range widened by the larger of ``floor`` times their median and :data:`LOSS_SPREAD_FACTOR`
+    spreads."""
+    median = statistics.median(values)
+    width = max(floor * abs(median), LOSS_SPREAD_FACTOR * (max(values) - min(values)))
+    return min(values) - width, max(values) + width
+
+
+def check_step1_loss(base: Sequence[float], head: Sequence[float]) -> dict:
+    """Every head repeat's step-1 loss inside the band of the base repeats'."""
+    low, high = _relative_band(base, STEP1_LOSS_FLOOR)
+    outside = [
+        f"head repeat {index + 1}: {loss:.4f} outside {low:.4f} .. {high:.4f}"
+        for index, loss in enumerate(head)
+        if not low <= loss <= high
+    ]
+    return {"head": list(head), "band": [low, high], "outside": outside, "pass": not outside}
+
+
+def check_series(
+    base: Sequence[Sequence[float | None]],
+    head: Sequence[float | None],
+    first_step: int,
+    floor: float,
+) -> dict:
+    """Each step from ``first_step`` (1-based) of one head repeat's series held to the band of the base repeats'
+    values at that step, ``floor`` wide. A series of another length, or a step where a repeat logged no value or a
+    non-finite one, fails."""
+    if any(len(series) != len(head) for series in base):
+        return {"pass": False, "outside": [f"the base logged {[len(s) for s in base]} values, the head {len(head)}"]}
+    outside = []
+    for index in range(first_step - 1, len(head)):
+        values = [series[index] for series in base]
+        if head[index] is None or None in values:
+            outside.append(f"step {index + 1}: a repeat logged no value")
+            continue
+        if not all(math.isfinite(value) for value in (head[index], *values)):
+            outside.append(f"step {index + 1}: a non-finite value (base {values}, head {head[index]})")
+            continue
+        low, high = _relative_band(values, floor)
+        if not low <= head[index] <= high:
+            outside.append(f"step {index + 1}: {head[index]:.4f} outside {low:.4f} .. {high:.4f}")
+    return {"pass": not outside, "outside": outside}
+
+
+def check_window_mean(
+    base: Sequence[Sequence[float | None]], head: Sequence[float | None], first_step: int, floor: float
+) -> dict:
+    """One head repeat's mean over the steps from ``first_step`` (1-based) held to the range of the base repeats'
+    means, widened by the larger of ``floor`` times their median and :data:`LOSS_MEAN_SPREADS` times that range. A
+    step with no value or a non-finite one fails."""
+    windows = [list(series[first_step - 1 :]) for series in (*base, head)]
+    if any(not window or None in window or not all(math.isfinite(value) for value in window) for window in windows):
+        return {"pass": False, "outside": ["a repeat has a step with no finite value"]}
+    *base_means, head_mean = (statistics.fmean(window) for window in windows)
+    width = max(floor * abs(statistics.median(base_means)), LOSS_MEAN_SPREADS * (max(base_means) - min(base_means)))
+    low, high = min(base_means) - width, max(base_means) + width
+    outside = [] if low <= head_mean <= high else [f"mean {head_mean:.5f} outside {low:.5f} .. {high:.5f}"]
+    return {"pass": not outside, "outside": outside}
+
+
+def check_order(base: Mapping[str, list[int]], head: Mapping[str, list[int]]) -> dict:
+    """Every micro-batch is a canonical row (no -1) and each rank trains the base's rows in the base's order."""
+    misses = sorted(rank for rank, rows in head.items() if -1 in rows)
+    differs = sorted(rank for rank in base.keys() | head.keys() if base.get(rank) != head.get(rank))
+    return {"pass": not misses and not differs, "ranks_with_misses": misses, "ranks_differing": differs}
+
+
+def _rates(point: Point, side: str, runs: Sequence[dict], key: str) -> list[float]:
+    rates = [run[key] for run in runs]
+    if any(rate is None or rate <= 0 for rate in rates):
+        raise ValueError(
+            f"{point.label}: a {side} launch measured no {key} ({rates}): it trained no step in its measured window, "
+            f"or its batches hold no key recording.py counts"
+        )
+    return rates
+
+
+def _window_statistic(values: Sequence[float | None], statistic: Callable[[Sequence[float]], float]) -> float | None:
+    window = [value for value in values[LOSS_BAND_FROM_STEP - 1 :] if value is not None and math.isfinite(value)]
+    return statistic(window) if window else None
+
+
+def _repeat_record(run: Mapping, key: str) -> dict:
+    """One repeat's rate and launch directory, with the memory and time to first step of a training launch and its
+    loss statistics. The gradient norm is reported, not judged: on identical code it spikes severalfold at single
+    steps."""
+    record = {key: run[key]} | {name: run[name] for name in GPU_RECORD_KEYS if name in run}
+    if run.get("losses"):
+        record |= {
+            "step1_loss": run["losses"][0],
+            "loss_mean": _window_statistic(run["losses"], statistics.fmean),
+            "grad_norm_median": _window_statistic(run.get("grad_norms", ()), statistics.median),
+        }
+    return record | {"dir": run.get("launch_dir")}
+
+
+def _named_repeats(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> list[tuple[str, dict]]:
+    return [
+        (f"{side} repeat {index + 1}", run)
+        for side, runs in (("base", base_runs), ("head", head_runs))
+        for index, run in enumerate(runs)
+    ]
+
+
+def preparation_inputs(run: Mapping) -> dict:
+    """What every launch of a preparation row has to share: the tokenizer, the sample's bytes, the worker count, the
+    pinned CPUs and the digested columns. A key the launch did not record is None."""
+    return {
+        "tokenizer_sha256": run.get("tokenizer_sha256"),
+        "sample_sha256": (run.get("sample") or {}).get("file_sha256"),
+        "workers": run.get("workers"),
+        "cpus_pinned": run.get("cpus_pinned"),
+        "digest_columns": run.get("digest_columns"),
+    }
+
+
+def _preparation_inputs_check(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> dict:
+    """Every repeat of either side measured with the first base repeat's :func:`preparation_inputs`; each that differs
+    names the inputs it differs in."""
+    reference, differing = preparation_inputs(base_runs[0]), {}
+    for name, run in _named_repeats(base_runs, head_runs):
+        inputs = preparation_inputs(run)
+        if changed := {key: value for key, value in inputs.items() if value != reference[key]}:
+            differing[name] = changed
+    return {"pass": not differing, "base": reference, "repeats": differing}
+
+
+def _digest_and_order_checks(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> dict:
+    """Every repeat of either side held to the first base repeat's micro-batch digests and canonical rows."""
+    reference = base_runs[0]
+    labelled = _named_repeats(base_runs, head_runs)
+    problems = [
+        f"{name}: {problem}"
+        for name, run in labelled
+        for problem in compare_digests(reference["batch_digests"], run["batch_digests"])
+    ]
+    results = {"batch_digests": {"pass": not problems, "problems": problems}}
+    if "order_verification" in reference:
+        rows = reference["order_verification"]["canonical_rows_by_rank"]
+        verdicts = {
+            name: check_order(rows, run.get("order_verification", {}).get("canonical_rows_by_rank", {}))
+            for name, run in labelled
+        }
+        failing = {name: verdict for name, verdict in verdicts.items() if not verdict["pass"]}
+        results["order"] = {"pass": not failing, "repeats": failing}
+    if "data_verification" in reference:
+        # Each trained row's labels against its canonical row: a base that misses fails as well, since the row's
+        # data then is not what data.py built.
+        mismatched = {
+            name: run.get("data_verification", {"result": "not recorded"})
+            for name, run in labelled
+            if run.get("data_verification", {}).get("result") != "exact match"
+        }
+        results["data"] = {"pass": not mismatched, "repeats": mismatched}
+    return results
+
+
+def check_finite_losses(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> dict:
+    """Every repeat of either side logged a finite loss at every step; each that did not is named with its first such
+    step."""
+    problems = []
+    for name, run in _named_repeats(base_runs, head_runs):
+        losses = run.get("losses") or []
+        if not losses:
+            problems.append(f"{name}: logged no loss")
+        elif bad := next((step for step, loss in enumerate(losses, 1) if loss is None or not math.isfinite(loss)), 0):
+            problems.append(f"{name}: step {bad} logged {losses[bad - 1]}")
+    return {"pass": not problems, "problems": problems}
+
+
+def _signal_outside(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> list[str]:
+    """Each head repeat's ``signals`` check problems, by the names the first base repeat logged; a repeat of either
+    side that lacks one of them is a problem too."""
+    names = sorted(base_runs[0].get("signals", {}))
+    outside = [
+        f"{label} logged no {name}"
+        for label, run in _named_repeats(base_runs, head_runs)
+        for name in names
+        if name not in run.get("signals", {})
+    ]
+    if outside:
+        return outside
+    return [
+        f"head repeat {index + 1}: {name} {problem}"
+        for name in names
+        for index, run in enumerate(head_runs)
+        for problem in check_window_mean(
+            [r["signals"][name] for r in base_runs], run["signals"][name], 1, LOSS_MEAN_FLOOR
+        )["outside"]
+    ]
+
+
+def judge_point(
+    point: Point, base: Sequence[dict | None], head: Sequence[dict | None], checks: Sequence[str], unit: str = "tokens"
+) -> dict:
+    """One point's verdict from its launches' ``recording.py`` or ``preparation.py`` results (None for a launch that
+    did not fit), its rate in ``unit`` per second, per GPU for a training row. Every repeat is judged: one head repeat
+    outside a check fails the point. A side fits when every repeat fits and does not fit when none does; a side that
+    fits in some repeats only is listed in ``fit_problems``, which fail the point. A training row's point holds every
+    repeat to a finite loss at every step (check ``finite_loss``) whatever ``checks`` lists. A preparation row's point
+    records no memory or time to first step, and its launches must share their :func:`preparation_inputs` (check
+    ``inputs``)."""
+    gpu = unit not in CPU_UNITS
+    verdict = {"point": point.label, "key": point.key, "fit_problems": []}
+    fitting = {side: [r for r in results if r is not None] for side, results in (("base", base), ("head", head))}
+    for side, results in fitting.items():
+        repeats = len(base if side == "base" else head)
+        verdict[f"{side}_fits"] = len(results) == repeats
+        if gpu:
+            verdict[f"{side}_peak_allocated_gib"] = max((r["peak_mem_allocated_gib"] for r in results), default=None)
+        if 0 < len(results) < repeats:
+            verdict["fit_problems"].append(
+                f"the {side} fits in {len(results)} of {repeats} repeats: the batch sits at the memory limit, so the "
+                "point measures nothing stable; rerun on an idle node"
+            )
+    rates = {}
+    for side in (side for side in SIDES if verdict[f"{side}_fits"]):
+        rates[side] = _rates(point, side, fitting[side], RATE_KEYS[unit])
+        verdict[f"{side}_rate"] = statistics.median(rates[side])
+        verdict[f"{side}_repeats"] = rates[side]
+        if gpu:
+            first_steps = [r["time_to_first_step_s"] for r in fitting[side]]
+            verdict[f"{side}_time_to_first_step_s"] = None if None in first_steps else statistics.median(first_steps)
+        verdict[f"{side}_launches"] = [_repeat_record(run, RATE_KEYS[unit]) for run in fitting[side]]
+    if verdict["fit_problems"] or len(rates) < len(SIDES):
+        return verdict
+    verdict["noise_margin"] = noise_margin(rates["base"], rates["head"])
+    verdict["within_noise"] = is_within_noise(rates["base"], rates["head"])
+    verdict["speedup"] = speedup(rates["base"], rates["head"])
+    base_runs, head_runs = fitting["base"], fitting["head"]
+    results = (
+        {"finite_loss": check_finite_losses(base_runs, head_runs)}
+        if gpu
+        else {"inputs": _preparation_inputs_check(base_runs, head_runs)}
+    )
+    if "batch_digests" in checks:
+        results |= _digest_and_order_checks(base_runs, head_runs)
+    if "step1_loss" in checks:
+        results["step1_loss"] = check_step1_loss(
+            [r["losses"][0] for r in base_runs], [r["losses"][0] for r in head_runs]
+        )
+    # Read only for a listed loss check: a preparation launch logs no loss.
+    loss_checks = {
+        "loss_band": lambda losses: check_series(
+            [r["losses"] for r in base_runs], losses, LOSS_BAND_FROM_STEP, LOSS_SERIES_FLOOR
+        ),
+        "loss_mean": lambda losses: check_window_mean(
+            [r["losses"] for r in base_runs], losses, LOSS_BAND_FROM_STEP, LOSS_MEAN_FLOOR
+        ),
+    }
+    for name in (name for name in loss_checks if name in checks):
+        outside = [
+            f"head repeat {index + 1}: {problem}"
+            for index, run in enumerate(head_runs)
+            for problem in loss_checks[name](run["losses"])["outside"]
+        ]
+        results[name] = {"pass": not outside, "outside": outside}
+    if "signals" in checks:
+        outside = _signal_outside(base_runs, head_runs)
+        results["signals"] = {"pass": not outside, "outside": outside}
+    verdict["checks"] = results
+    return verdict
+
+
+def _measured(points: Sequence[Mapping]) -> list[Mapping]:
+    return [point for point in points if point["base_fits"] and point["head_fits"]]
+
+
+def judge_row(points: Sequence[dict]) -> dict:
+    """The gain (geometric mean of the speedups of the points both sides fit), how many of them lie outside noise,
+    the points only the head fits, and whether every check passed. A point the base fits and the head does not, or
+    one a side fits in some repeats only, fails."""
+    measured = _measured(points)
+    never = {side: {p["point"] for p in points if not p[f"{side}_fits"] and not p["fit_problems"]} for side in SIDES}
+    failed = [f"{p['point']}: {name}" for p in measured for name, c in p["checks"].items() if not c["pass"]]
+    failed += [f"{p['point']}: {problem}" for p in points for problem in p["fit_problems"]]
+    failed += [
+        f"{p['point']}: fits on the base, not on the head"
+        for p in points
+        if p["point"] in never["head"] and p["base_fits"]
+    ]
+    return {
+        "gain": geometric_mean([p["speedup"] for p in measured]) if measured else None,
+        "points_measured": len(measured),
+        "points_outside_noise": sum(not p["within_noise"] for p in measured),
+        "points_fit_on_head_only": [p["point"] for p in points if p["point"] in never["base"] - never["head"]],
+        "failed": failed,
+        "pass": not failed and bool(measured),
+    }
+
+
+def _rl_rate(result: Mapping, unit: str) -> float:
+    """An RL run's rate from its rl_metrics.py result: samples per second per GPU, or for a weight-sync row pushes per
+    second, 1 / its median seconds per push, so that a faster push is a gain under the same noise rule."""
+    if unit != "seconds":
+        return result[RATE_KEYS[unit]]
+    seconds = result["seconds_per_sync"]
+    if seconds is None or seconds <= 0:
+        raise ValueError(
+            f"{result['result_file']} holds seconds_per_sync {seconds!r}: the run logged no weight push in its "
+            "measured window; score each launch of a weight-sync row with rl_metrics.py --sync"
+        )
+    return 1 / seconds
+
+
+def judge_rl_point(base: Sequence[Mapping], head: Sequence[Mapping], unit: str, checks: Sequence[str]) -> dict:
+    """The verdict of an RL row's runs from their rl_metrics.py results: one point, the measured window of steps, its
+    speedup under :func:`judge_point`'s noise rule, and the row's ``checks`` among :data:`RL_CHECKS`, each judged by
+    rl_metrics.py over every repeat."""
+    verdict = {
+        "point": f"steps {base[0]['measured_from_step']} to {base[0]['num_steps']}",
+        "key": "run",
+        "fit_problems": [],
+        "base_fits": True,
+        "head_fits": True,
+    }
+    rates = {}
+    for side, results in (("base", base), ("head", head)):
+        rates[side] = [_rl_rate(result, unit) for result in results]
+        verdict |= {f"{side}_rate": statistics.median(rates[side]), f"{side}_repeats": rates[side]}
+        verdict[f"{side}_launches"] = [
+            {key: result.get(key) for key in RL_LAUNCH_KEYS} | {"rate": rate, "file": result["result_file"]}
+            for result, rate in zip(results, rates[side], strict=True)
+        ]
+    verdict["noise_margin"] = noise_margin(rates["base"], rates["head"])
+    verdict["within_noise"] = is_within_noise(rates["base"], rates["head"])
+    verdict["speedup"] = speedup(rates["base"], rates["head"])
+
+    def means(key: str) -> tuple[list[float], list[float]]:
+        return [result[key] for result in base], [result[key] for result in head]
+
+    known = {
+        "workload": lambda: rl_metrics.check_workload(base, head),
+        "reward": lambda: rl_metrics.check_reward(*means("reward_window_mean")),
+        "logprob_gap": lambda: rl_metrics.check_logprob_gap(*means("logprob_gap_window_mean")),
+        "generation_length": lambda: rl_metrics.check_generation_length(*means("generation_length_window_mean")),
+    }
+    verdict["checks"] = {name: known[name]() for name in checks}
+    return verdict
+
+
+def _number(value, digits: int = 1) -> str:
+    return "-" if value is None else f"{value:,.{digits}f}"
+
+
+def _rate_digits(rate: float | None, unit: str) -> int:
+    """The decimals a rate in ``unit`` prints with: three significant digits below 10, else 3 for weight pushes per
+    second and 1 for every other unit."""
+    if rate is not None and 0 < abs(rate) < 10:
+        return 2 - math.floor(math.log10(abs(rate)))
+    return 3 if unit == "seconds" else 1
+
+
+def rate_label(unit: str) -> str:
+    """The rate of ``unit`` as the report and the block print it: per GPU for a training or RL row, per process (on
+    its pinned CPUs) for a preparation row, and weight pushes per second for a weight-sync row."""
+    if unit == "seconds":
+        return "syncs/s"
+    return f"{unit}/s" if unit in CPU_UNITS else f"{unit}/s/GPU"
+
+
+def _cpu_ranges(cpus: Sequence[int]) -> str:
+    """``[0, 1, 2, 5]`` as ``0-2,5``."""
+    ranges: list[list[int]] = []
+    for cpu in cpus:
+        if ranges and cpu == ranges[-1][1] + 1:
+            ranges[-1][1] = cpu
+        else:
+            ranges.append([cpu, cpu])
+    return ",".join(str(low) if low == high else f"{low}-{high}" for low, high in ranges)
+
+
+def _records_memory(result: Mapping) -> bool:
+    """Whether ``result``'s points hold each side's peak memory: a training row's do, a preparation or RL row's not."""
+    return any("base_peak_allocated_gib" in p for p in result["points"])
+
+
+def report_text(result: Mapping) -> str:
+    """The table ``run``, ``rl`` and ``report`` print: one line per point, then the gain, every failed check and the
+    kit files that differ from the base's copy. Only a training row's lines have memory columns; a preparation row's
+    CPUs come first."""
+    memory, rate, unit = _records_memory(result), rate_label(result["unit"]), result["unit"]
+    header = f"{'point':<22}{'base ' + rate:>20}{'head ' + rate:>20}{'speedup':>9}"
+    header += f"{'base GiB':>10}{'head GiB':>10}  checks" if memory else "  checks"
+    lines = [f"{result['row']}: base {result['base_commit'][:12]}, head {result['head_commit'][:12]}"]
+    if result["unit"] in CPU_UNITS:
+        lines.append(
+            f"CPU only: {len(result['cpus_pinned'])} map workers on CPUs {_cpu_ranges(result['cpus_pinned'])}"
+        )
+    lines.append(header)
+    for p in result["points"]:
+        if p["fit_problems"]:
+            note = "fits in some repeats only"
+        elif not (p["base_fits"] and p["head_fits"]):
+            note = f"{DOES_NOT_FIT} on {' and '.join(side for side in SIDES if not p[f'{side}_fits'])}"
+        else:
+            note = ", ".join(f"{name} {'ok' if c['pass'] else 'FAIL'}" for name, c in p["checks"].items())
+            note += " (within noise)" if p["within_noise"] else ""
+        peaks = (
+            f"{_number(p['base_peak_allocated_gib']):>10}{_number(p['head_peak_allocated_gib']):>10}" if memory else ""
+        )
+        rates = "".join(f"{_number(r, _rate_digits(r, unit)):>20}" for r in (p.get(f"{s}_rate") for s in SIDES))
+        lines.append(f"{p['point']:<22}{rates}{_number(p.get('speedup'), 3):>9}{peaks}  {note}")
+    verdict = result["verdict"]
+    count = f"{verdict['points_measured']} of {len(result['points'])} points"
+    gain = verdict["gain"]
+    percent = "" if gain is None else f" ({gain - 1:+.1%}, {verdict['points_outside_noise']} points outside noise)"
+    lines.append(f"gain (geometric mean over {count}): {_number(gain, 3)}{percent}")
+    lines += [f"FAIL {failure}" for failure in verdict["failed"]]
+    if changed := changed_kit_files(result):
+        lines.append(f"note: these kit files differ from the base commit's copy: {', '.join(changed)}")
+    return "\n".join(lines)
+
+
+def changed_kit_files(result: Mapping) -> list[str]:
+    """The kit files, the row's config among them, whose sha256 in the head differs from the base's."""
+    return [path for path, sha in result["kit"].items() if sha["head"] != sha["base"]]
+
+
+def result_block_problems(result: Mapping) -> list[str]:
+    """Why ``result`` gives no result block; ``[]`` when it gives one. A kit file that differs from the base's copy
+    gives none, the row's config among them: the base is launched with the head's copy, so a changed config changes
+    the workload of both sides and the block would name a reference row that was not measured."""
+    verdict = result["verdict"]
+    problems = [f"a check failed: {failure}" for failure in verdict["failed"]]
+    if not verdict["points_measured"]:
+        problems.append("no point fits on both sides, so there is no gain")
+    if missing := result["points_missing"]:
+        problems.append(f"--points left out {', '.join(missing)}; the result block reports every point of the row")
+    if extra := result["points_outside_row"]:
+        problems.append(f"--points added {', '.join(extra)}, which the row does not have")
+    if kit := changed_kit_files(result):
+        problems.append(f"the kit differs from the base commit's copy in {', '.join(kit)}")
+    return problems
+
+
+def _rounded_rate(rate: float, unit: str) -> float:
+    return round(rate, _rate_digits(rate, unit))
+
+
+def _measurement_terms(result: Mapping) -> tuple[str, str]:
+    """The result block's metric and the workload its conditions name, by the kind of row ``result`` measured."""
+    unit = result["unit"]
+    if unit in CPU_UNITS:
+        cpus = result["cpus_pinned"]
+        workload = (
+            f"CPU only, {len(cpus)} map workers on CPUs {_cpu_ranges(cpus)}, a cold run of the whole sample per "
+            "launch, one discarded warm-up launch per side"
+        )
+        return f"{unit} per second over the whole pinned text sample, on {len(cpus)} pinned CPUs", workload
+    if result["method"] in rl_metrics.METHODS:
+        window = f"steps {result['measured_from_step']} to {result['steps']}, by each run's event file"
+        rate = f"{unit} per second per GPU, trainer and rollout servers"
+        if unit == "seconds":
+            rate = "weight pushes per second, 1 / the median seconds per push"
+        workload = f"{result['steps']} steps on {result['gpus']} GPUs, each launch scored by rl_metrics.py"
+        return f"{rate}, over {window}", workload
+    warm_up = {
+        "run": ", one discarded warm-up launch per side",
+        "point": ", one discarded warm-up launch per side per point",
+    }
+    workload = f"{result['steps']} steps" + warm_up[result["warm_up"]]
+    return f"{unit} per second per GPU, geometric mean over the reference row's points", workload
+
+
+def build_result_block(result: Mapping) -> str:
+    """The ``result:`` block of a passing, complete result; raises otherwise. ``points`` holds, in row order, every
+    row point both sides fit, and the conditions name the others. ``value`` over ``baseline`` is the gain, and so is
+    the geometric mean of value over baseline over the points, with the points the conditions name as within noise
+    counted as 1.0. ``seed`` is the one the result records, and a row without one (a preparation row) has no ``seed``.
+    A preparation row has one point, the whole sample, and its conditions name the CPUs instead of the steps and
+    memory; an RL row has one, its measured window of steps, and no memory."""
+    if problems := result_block_problems(result):
+        raise ValueError("no result block: " + "; ".join(problems))
+    memory, unit = _records_memory(result), result["unit"]
+    by_key = {p["key"]: p for p in result["points"]}
+    measured, gain = _measured(result["points"]), result["verdict"]["gain"]
+    baseline = geometric_mean([p["base_rate"] for p in measured])
+    entries, noise, unmeasured, peaks, starts = [], [], [], [], []
+    for row_point in result["row_points"]:
+        p, label = by_key[row_point["measured"]], row_point["label"]
+        if missing := [side for side in SIDES if not p[f"{side}_fits"]]:
+            unmeasured.append(f"{label} does not fit on the {' and '.join(missing)}")
+        else:
+            entries.append(
+                {
+                    "label": label,
+                    "baseline": _rounded_rate(p["base_rate"], unit),
+                    "value": _rounded_rate(p["head_rate"], unit),
+                }
+            )
+        if p.get("within_noise"):
+            noise.append(label)
+        if memory:
+            sides = [_number(p[f"{side}_peak_allocated_gib"]) for side in SIDES]
+            peaks.append(f"{label} {sides[0]}/{sides[1]}")
+            first = [_number(p.get(f"{side}_time_to_first_step_s")) for side in SIDES]
+            starts.append(f"{label} {first[0]}/{first[1]}")
+    metric, workload = _measurement_terms(result)
+    checks = ", ".join(dict.fromkeys(name for p in measured for name in p["checks"]))
+    memory_text = (
+        f" Peak allocated GiB, base/head: {'; '.join(peaks)}. Median seconds from launch to the end of step 1, "
+        f"base/head: {'; '.join(starts)}."
+        if memory
+        else ""
+    )
+    seed = {} if result["seed"] is None else {"seed": result["seed"]}
+    block = {
+        "result": {
+            "metric": metric,
+            "unit": rate_label(unit),
+            "repeats": result["repeats"],
+            **seed,
+            "baseline": _rounded_rate(baseline, unit),
+            "value": _rounded_rate(baseline * gain, unit),
+            "conditions": (
+                f"reference row {result['row']} (scripts/benchmarks/reference/rows.yaml), {workload}, "
+                f"{result['repeats']} interleaved repeats per side, base {result['base_commit']}, gain {gain:.4f} "
+                f"({gain - 1:+.2%}): the geometric mean of the speedups of the {len(measured)} points both sides "
+                f"fit, a point within noise counted as 1.0 ({'; '.join(noise) or 'none'}). Not measured: "
+                f"{'; '.join(unmeasured) or 'none'}. Checks passed on every repeat: {checks}.{memory_text}"
+            ),
+            "points": entries,
+        }
+    }
+    return yaml.safe_dump(block, sort_keys=False, width=120)
+
+
+def digest_sha256(batch_digests: Mapping[str, Sequence[str]]) -> str:
+    """sha256 over a launch's micro-batch digests, rank by rank in rank order: two trees that trained the same
+    batches in the same order give the same string."""
+    ordered = [[rank, list(batch_digests[rank])] for rank in sorted(batch_digests, key=int)]
+    return hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode()).hexdigest()
+
+
+def build_measurement(
+    row: Mapping, point: Point, recording: Mapping, seconds: float, data_sha256: Mapping, kit: Mapping
+) -> dict:
+    """What ``measure`` prints and writes for one launch's result ``recording``: the rate in the row's unit, the
+    launch's seconds, the memory and time to first step where the launch records them, the digest sha256, the first and
+    last loss of a training row, the inputs of a preparation row (:func:`preparation_inputs`), and the kit's sha256s. A
+    launch without a rate or a batch digest on every rank raises ValueError."""
+    digests = recording.get("batch_digests") or {}
+    if not digests or not all(digests.values()):
+        raise ValueError(f"the launch recorded no micro-batch digest on some rank ({digests}), so no tree compares")
+    result = {
+        "row": row["id"],
+        "point": None if row["launcher"] == "preparation" else point.key,
+        "unit": rate_label(row["unit"]),
+        "rate": _rates(point, "measured", [recording], RATE_KEYS[row["unit"]])[0],
+        "seconds": seconds,
+    }
+    result |= {name: recording[name] for name in GPU_RECORD_KEYS if name in recording}
+    result["batch_digests_sha256"] = digest_sha256(digests)
+    if losses := recording.get("losses"):
+        result |= {"step1_loss": losses[0], "last_step": len(losses), "last_loss": losses[-1]}
+    if row["launcher"] == "preparation":
+        result |= preparation_inputs(recording)
+    return result | {
+        "world_size": recording.get("world_size"),
+        "gpu_name": recording.get("gpu_name"),
+        "data_sha256": dict(data_sha256),
+        "kit": dict(kit),
+    }
