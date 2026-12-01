@@ -128,7 +128,7 @@ On an `opt-*` track the change makes Halo train the track's model faster or with
 
 On an `ft-*` track the model gets measurably better at something useful.
 
-- Everything is open by the final submission: training code, configs, data generation and eval code in the public fork; datasets and the model on HuggingFace; the writeup at a public address; a post on X that links the writeup, with its address in `finetune.post`.
+- Everything is open by the final submission: training code, configs, data generation and eval code in the public fork; datasets and the model on HuggingFace; the writeup on a HuggingFace Space or on Lovable; a post on X that links the writeup, with its address in `finetune.post`.
 - The eval is one command that scores a model, with numbers for the base model and for the trained one.
 - Nothing of ours can read a private HuggingFace repository, so a private model or dataset is judged as missing. The model and dataset cards say they are for the White Circle Halo Competition.
 - Training data must not overlap the eval: the judges check for exact and near duplicates, test on fresh items and run a general check for regressions.
@@ -205,7 +205,7 @@ Go through this list with the participant, one line at a time, and do the publis
 
 1. `competition/submission.yaml` is complete, parses, and holds exactly the template's keys. `competition/SUBMISSION.md` matches it and names the branch of the public fork that holds the final code.
 2. The reproduce command works from a clean checkout, on the base commit and on the change.
-3. The writeup is public without sign-in, names the team lead and has a Platforms used section. Its address is in `writeup`.
+3. The writeup is on a HuggingFace Space or on Lovable, public without sign-in, names the team lead and has a Platforms used section. Its address is in `writeup`.
 4. Post-training: the X post is up and its address is in `finetune.post`; the model and datasets are public on HuggingFace. An optimization track may link its post in `optimization.post`, which is optional.
 5. The public fork exists, is a direct fork of `whitecircle/halo`, and has the App installed. The final code and the manifest are pushed to it and match the latest code in the private copy.
 6. Trajectories are attached with secrets removed, if the track judges them.

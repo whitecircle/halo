@@ -171,7 +171,7 @@ Your submission is your final code in your public fork, with two files filled in
 
 Before the cutoff:
 
-1. Publish your writeup, your public article about the project, at an address that opens without signing in, and put the address in `writeup`. The comment on `writeup` in the manifest lists what it covers.
+1. Publish your writeup, your public article about the project, on your HuggingFace Space or on Lovable, open without signing in, and put its address in `writeup`. The comment on `writeup` in the manifest lists what it covers.
 2. For a post-training track, make your HuggingFace model and datasets public, with cards that say they are for the White Circle Halo Competition. Post about the project on X with a link to your writeup, and put the post's address in `finetune.post`.
 3. If you skipped the fork at setup, run the setup script again. Then push the branch with your final code and the filled manifest to your public fork (`git push public <branch>`).
 
