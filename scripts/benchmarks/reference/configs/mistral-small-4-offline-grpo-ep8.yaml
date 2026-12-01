@@ -1,0 +1,50 @@
+# Offline GRPO on Mistral Small 4 119B after the bf16 conversion, EP=8 on 8 GPUs, full fine-tune.
+# No Mistral 4 offline recipe ships: the family keys of configs/mistral-small-4-sft-ep8.yaml with the offline
+# GRPO keys of examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-lightning-gsm8k-ep8.yaml.
+model_name_or_path: ${REF_MISTRAL4_BF16}
+moe_balancing: bias_update_transient
+use_peft: false
+expert_parallel_size: 8
+fp32_router: true
+fp32_experts: true
+fp32_non_ep_params: true
+use_grouped_gemm: true
+ep_lazy_loading: true
+save_sharded_ep: false
+pad_token: <pad>
+eos_token: </s>
+chat_template: jinja-templates/mistral4/mistral4-multiturn.jinja
+force_chat_template: true
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+initial_min_log_prob: -0.5
+max_prompt_length: 512
+max_completion_length: ${REF_SEQ}
+learning_rate: 5.0e-06
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

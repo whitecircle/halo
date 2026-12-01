@@ -1,0 +1,182 @@
+"""What code and data a launch ran: a file's sha256, the state of the checkout, the kit's files in the head and the
+base, the base commit's tree exported and hashed, a row's data checked against its records, and git told to trust the
+checkout."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from scripts.benchmarks.reference.rows import CANONICAL_FILE, KIT_DIR, REPO_ROOT, ROWS_FILE, data_dir, sample_path
+from tests.common.equivalence.revisions import export_tree, resolve_commit
+
+KIT_MODULES = (
+    "compare.py",
+    "rows.py",
+    "provenance.py",
+    "launching.py",
+    "judging.py",
+    "recording.py",
+    "data.py",
+    "canonical.py",
+    "preference_data.py",
+    "labelled_data.py",
+    "rollouts.py",
+    "preparation.py",
+    "rl_metrics.py",
+)
+KIT_PATH = KIT_DIR.relative_to(REPO_ROOT).as_posix()
+# The kit's own files and the helpers that build the base tree, recorded per run with the row's config, so the
+# result shows whether they differ from the base's.
+KIT_FILES = (
+    *(f"{KIT_PATH}/{name}" for name in (*KIT_MODULES, ROWS_FILE.name)),
+    "tests/common/equivalence/revisions.py",
+    "tests/common/ports.py",
+)
+
+
+def file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def ensure_git_trusts_checkout(repo: Path) -> None:
+    """Make git, in this process and every launch it starts, accept ``repo`` when another user owns it (a checkout
+    mounted into a container), through git's command-scope configuration in the environment."""
+    count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    trusted = {
+        os.environ.get(f"GIT_CONFIG_VALUE_{i}")
+        for i in range(count)
+        if os.environ.get(f"GIT_CONFIG_KEY_{i}") == "safe.directory"
+    }
+    if str(repo) in trusted:
+        return
+    os.environ[f"GIT_CONFIG_KEY_{count}"], os.environ[f"GIT_CONFIG_VALUE_{count}"] = "safe.directory", str(repo)
+    os.environ["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    # git's own error reaches the terminal, so a refusal (an unsafe directory, say) names its remedy.
+    return subprocess.run(["git", *args], cwd=repo, stdout=subprocess.PIPE, check=True).stdout
+
+
+def _is_within(path: Path, directory: Path) -> bool:
+    return path.resolve().is_relative_to(directory.resolve())
+
+
+def head_state(repo: Path, exclude: Sequence[Path] = ()) -> dict:
+    """The checkout's commit, and a sha256 over what it holds beyond it: the diff against HEAD and every untracked,
+    not ignored file outside ``exclude`` (the driver's scratch and result directories)."""
+    changes = hashlib.sha256(diff := _git(repo, "diff", "HEAD", "--binary"))
+    listed = _git(repo, "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")
+    untracked = sorted(path for path in listed if path and not any(_is_within(repo / path, d) for d in exclude))
+    for path in untracked:
+        changes.update(f"\0{path}\0{file_sha256(repo / path)}".encode())
+    return {
+        "commit": resolve_commit(repo, "HEAD"),
+        "modified": bool(diff or untracked),
+        "changes_sha256": changes.hexdigest(),
+    }
+
+
+def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:
+    """Per kit file, its sha256 in the head and in the base tree (None where a tree lacks it)."""
+    return {path: {"head": file_sha256(head / path), "base": file_sha256(base / path)} for path in files}
+
+
+def tree_file_digests(tree: Path) -> dict[str, str]:
+    """The sha256 of every file under ``tree`` by its relative path, Python's bytecode caches left out."""
+    return {
+        path.relative_to(tree).as_posix(): file_sha256(path)
+        for path in sorted(tree.rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _tree_record(tree: Path) -> Path:
+    return tree.with_name(f"{tree.name}.files.json")
+
+
+def tree_changes(tree: Path, exported: Mapping[str, str]) -> list[str]:
+    """The files of ``tree`` that differ from ``exported`` (:func:`tree_file_digests`): changed, missing, or added
+    where Python could import them; a launch may leave caches and logs in its working directory."""
+    now = tree_file_digests(tree)
+    return [
+        f"{path}: {'added' if path not in exported else 'missing' if path not in now else 'changed'}"
+        for path in sorted(exported.keys() | now.keys())
+        if exported.get(path) != now.get(path) and (path in exported or path.endswith((".py", ".pth", ".so")))
+    ]
+
+
+def create_base_tree(repo: Path, commit: str, destination: Path) -> Path:
+    """``commit``'s files at ``destination``, exported under a temporary name and renamed once complete, so an
+    interrupted export is never taken for the tree, with the sha256 of every file recorded beside it. A tree that
+    exists is reused only while it matches that record; one that does not raises SystemExit."""
+    if destination.is_dir():
+        record = _tree_record(destination)
+        exported = json.loads(record.read_text()) if record.is_file() else {}
+        if changes := tree_changes(destination, exported):
+            raise SystemExit(
+                f"the base tree {destination} differs from its export in {', '.join(changes[:10])}: delete it and "
+                f"{_tree_record(destination)} and run again"
+            )
+        return destination
+    partial = destination.with_name(destination.name + ".partial")
+    shutil.rmtree(partial, ignore_errors=True)
+    export_tree(repo, commit, partial)
+    _tree_record(destination).write_text(json.dumps(tree_file_digests(partial), indent=0))
+    partial.rename(destination)
+    return destination
+
+
+def _require_sample(root: Path, row: Mapping) -> dict[str, str]:
+    """A preparation row's text sample: the ``.sha256`` record ``preparation.py fetch`` wrote names the row's repo,
+    revision, file, row count and text sha256, and the file's sha256 is recomputed and held to it. A missing file
+    raises FileNotFoundError, any difference ValueError."""
+    build = f"python scripts/benchmarks/reference/compare.py data {row['id']}"
+    sample = sample_path(root, row)
+    record_file = sample.with_name(f"{sample.name}.sha256")
+    if not sample.is_file() or not record_file.is_file():
+        raise FileNotFoundError(f"{sample} is not fetched: run `{build}`")
+    record, dataset = json.loads(record_file.read_text()), row["dataset"]
+    pinned = {"repo": dataset["id"], **{key: dataset[key] for key in ("revision", "file", "rows", "text_sha256")}}
+    if (fetched := {key: record.get(key) for key in pinned}) != pinned:
+        raise ValueError(f"{sample} was fetched as {fetched}, the row pins {pinned}: delete it and run `{build}`")
+    if (actual := file_sha256(sample)) != record.get("file_sha256"):
+        raise ValueError(f"{sample} has sha256 {actual}, its record says {record.get('file_sha256')}: delete it")
+    return {"text_sha256": record["text_sha256"], "file_sha256": actual}
+
+
+def require_data(root: Path, row: Mapping, lengths: Sequence[int]) -> dict[str, str]:
+    """The sha256 of the row's canonical rows at each length, recomputed and held to the ``.sha256`` file ``data.py``
+    wrote beside them and to the dataset's pinned ``sha256`` where the row pins one, or a preparation row's verified
+    text sample (:func:`_require_sample`); a missing file raises FileNotFoundError, a different sha256 ValueError."""
+    if row["launcher"] == "preparation":
+        return _require_sample(root, row)
+    build = f"python scripts/benchmarks/reference/compare.py data {row['id']}"
+    pinned = row["dataset"].get("sha256")
+    shas = {}
+    for seq in lengths:
+        canonical = data_dir(root, row["id"], seq) / CANONICAL_FILE
+        recorded = canonical.with_suffix(".jsonl.sha256")
+        if not canonical.is_file() or not recorded.is_file():
+            raise FileNotFoundError(f"{canonical} is not built: run `{build}`")
+        expected, actual = recorded.read_text().split()[:1], file_sha256(canonical)
+        if expected != [actual]:
+            raise ValueError(
+                f"{canonical} has sha256 {actual}, its .sha256 file says {expected}: rebuild with `{build}`"
+            )
+        if pinned is not None and actual != pinned:
+            raise ValueError(
+                f"{canonical} has sha256 {actual} and the row pins {pinned}: the source or the kit that built it "
+                f"differs from the row's; delete {canonical.parent} and rebuild with `{build}`"
+            )
+        shas[str(seq)] = actual
+    return shas

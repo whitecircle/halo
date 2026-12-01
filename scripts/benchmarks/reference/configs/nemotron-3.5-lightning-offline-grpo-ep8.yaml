@@ -1,0 +1,45 @@
+# Offline GRPO on Nemotron 3.5 Lightning, EP=8 on 8 GPUs, full fine-tune.
+# Derived from examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-lightning-gsm8k-ep8.yaml.
+model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+model_revision: a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+# The release's bias still routes; none leaves it where it ships.
+moe_balancing: none
+use_peft: false
+pad_token: <unk>
+expert_parallel_size: 8
+use_grouped_gemm: true
+ep_lazy_loading: true
+save_sharded_ep: false
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+initial_min_log_prob: -0.5
+max_prompt_length: 512
+max_completion_length: ${REF_SEQ}
+learning_rate: 5.0e-06
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true
