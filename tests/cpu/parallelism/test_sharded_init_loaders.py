@@ -239,14 +239,13 @@ def _pp_stage(name: str, pp_rank: int, model_dir: str) -> tuple[nn.Module, bool]
     return model, not torch.equal(before, torch.random.get_rng_state())
 
 
-def _stage_key(name: str, pp_rank: int):
-    """The stage's key → its key in the unsplit model, as the planner re-bases a stage."""
+def _random_init_base(name: str):
+    """The unsplit model's random-init plan, which the stage planner cuts."""
     family = TINY_MOE_FAMILIES[name]
     shell = build_config_meta_shell(
         family.load_class, _config(name), DTYPE, trust_remote_code=family.trust_remote_code
     )
-    base = build_random_init_plan(shell, None, DTYPE)
-    return _plan_stage(base, "<keyed random init>", pp_rank, 2, None, None)[4].model_key
+    return build_random_init_plan(shell, None, DTYPE)
 
 
 @pytest.mark.parametrize("name", sorted(TINY_MOE_FAMILIES))
@@ -259,7 +258,7 @@ def test_each_pp_stage_loader_holds_its_layers_as_the_whole_draw(name, tmp_path,
     )
     try:
         reject_unsupported_pp_structure(shell)
-    except (ValueError, RuntimeError, NotImplementedError) as e:
+    except ValueError as e:  # every refusal of the structure gate; any other error is a failure
         pytest.skip(f"PP refuses {name}: {e}")
     if random_init_blocker(_config(name)) is not None:
         pytest.skip(f"PP refuses a random init of {name}, as it refuses its checkpoint")
@@ -279,9 +278,11 @@ def test_each_pp_stage_loader_holds_its_layers_as_the_whole_draw(name, tmp_path,
     whole = _state(whole_load)
     covered: set[str] = set()
     for pp_rank in range(2):
+        base = _random_init_base(name)
         try:
-            model_key = _stage_key(name, pp_rank)
-        except ValueError as e:
+            # The stage's key → its key in the unsplit model, as the planner re-bases a stage.
+            model_key = _plan_stage(base, "<keyed random init>", pp_rank, 2, None, None)[4].model_key
+        except ValueError as e:  # a split the family's partition rules refuse; a plan that fails to build fails above
             pytest.skip(f"PP refuses this split of {name}: {e}")
         model, moved = _pp_stage(name, pp_rank, str(tmp_path))
         assert not moved, f"stage {pp_rank} moved the global CPU generator"
