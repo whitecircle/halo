@@ -30,6 +30,7 @@ from scripts.benchmarks.reference.rows import (
     FIXED_LENGTH_METHODS,
     LOCAL_PATH_PLACEHOLDERS,
     PLACEHOLDER,
+    PREPARATION_ENV,
     PREPARATION_SCRIPT,
     RECORDING_SCRIPT,
     ROLLOUT_METHODS,
@@ -64,11 +65,12 @@ LAUNCH_RECORD = "launch.json"
 @dataclass(frozen=True)
 class Job:
     """What every launch of one ``run`` or ``measure`` shares. ``identity`` fingerprints the base commit, the head's
-    state and the kit's files: with ``resume``, a finished launch with the same identity is read back instead of run
-    again. ``head`` is the state of ``repo`` at the start, held before each new launch (None: a tree measured without
-    git). ``model_dir`` is a preparation row's tokenizer snapshot. ``warm_up`` (:func:`resolve_warm_up`) precedes the
-    first measured launch that runs, of the run or of each point, with one discarded launch of each side; ``warmed``
-    holds the (side, point) pairs done, ``seconds`` every launch's duration."""
+    state, the kit's files and a preparation row's pinned CPUs: with ``resume``, a finished launch with the same
+    identity is read back instead of run again. ``head`` is the state of ``repo`` at the start, held before each new
+    launch (None: a tree measured without git). ``model_dir`` is a preparation row's tokenizer snapshot. ``warm_up``
+    (:func:`resolve_warm_up`) precedes the first measured launch that runs, of the run or of each point, with one
+    discarded launch of each side; ``warmed`` holds the (side, point) pairs done, ``seconds`` every launch's
+    duration."""
 
     row: Mapping
     template: str
@@ -308,8 +310,13 @@ def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | Non
 
 
 def launch_identity_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """The variables of ``environ`` that change what a launch measures, by :data:`IDENTITY_ENV_PREFIXES`."""
-    return {name: value for name, value in sorted(environ.items()) if name.startswith(IDENTITY_ENV_PREFIXES)}
+    """The variables of ``environ`` that change what a launch measures: by prefix (:data:`IDENTITY_ENV_PREFIXES`), and
+    the worker and thread variables preparation.py records (:data:`PREPARATION_ENV`)."""
+    return {
+        name: value
+        for name, value in sorted(environ.items())
+        if name.startswith(IDENTITY_ENV_PREFIXES) or name in PREPARATION_ENV
+    }
 
 
 def verify_head_unchanged(job: Job) -> None:

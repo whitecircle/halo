@@ -196,7 +196,14 @@ def test_a_launch_reads_only_its_own_result_and_a_finished_one_is_read_back(tmp_
     assert _calls(tmp_path) == calls
     launching.launch(_job(tmp_path, monkeypatch, identity="edited head"), point, "head", run_dir)
     assert _calls(tmp_path) == calls + 1
-    for name, value in (("HALO_FP32_MATMUL_PRECISION", "high"), ("PYTORCH_CUDA_ALLOC_CONF", "x"), ("NCCL_ALGO", "R")):
+    for name, value in (
+        ("HALO_FP32_MATMUL_PRECISION", "high"),
+        ("PYTORCH_CUDA_ALLOC_CONF", "x"),
+        ("NCCL_ALGO", "R"),
+        ("TOKENIZERS_PARALLELISM", "true"),
+        ("RAYON_NUM_THREADS", "3"),
+        ("OMP_NUM_THREADS", "3"),
+    ):
         monkeypatch.setenv(name, value)
         launching.launch(_job(tmp_path, monkeypatch, identity="edited head"), point, "head", run_dir)
         calls += 1

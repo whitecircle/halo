@@ -283,7 +283,7 @@ def run(args) -> int:
         root=root,
         out=out,
         timeout=args.timeout,
-        identity=json.dumps({"base": base_commit, "head": head, "kit": kit}, sort_keys=True),
+        identity=json.dumps({"base": base_commit, "head": head, "kit": kit, "cpus": cpus}, sort_keys=True),
         repo=REPO_ROOT,
         head=head,
         model_dir=resolve_model_dir(row),

@@ -1,6 +1,7 @@
 """The stand-in rows, trees, repositories and RL results the reference kit's tests share."""
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
@@ -110,6 +111,15 @@ def _git(repo: Path, *args: str) -> None:
 def _calls(tmp_path: Path) -> int:
     calls = tmp_path / "calls"
     return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+
+def _apply_affinity(cpus: set[int]) -> None:
+    """Hold every thread of this process, and so every process it starts, to ``cpus``."""
+    for thread in os.listdir("/proc/self/task"):
+        try:
+            os.sched_setaffinity(int(thread), cpus)
+        except ProcessLookupError:
+            continue
 
 
 def _preparation_row(**overrides) -> dict:
