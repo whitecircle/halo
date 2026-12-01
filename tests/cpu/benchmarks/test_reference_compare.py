@@ -29,6 +29,7 @@ from scripts.benchmarks.reference.rows import (
 from tests.cpu.benchmarks.reference_stand_ins import (
     SAMPLE,
     SCORER,
+    _apply_affinity,
     _calls,
     _git,
     _preparation_row,
@@ -568,6 +569,25 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
     assert "one discarded warm-up launch per side" in block["conditions"] and "steps" not in block["conditions"]
     assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
     assert _calls(tmp_path) == 8, "a resumed run reads every repeat back and so warms nothing up"
+
+
+def test_a_preparation_run_resumed_on_other_cpus_measures_every_launch_again(tmp_path, monkeypatch):
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch, env={"HALO_DATASET_NUM_PROC": "1"})
+    out, held = tmp_path / "result", os.sched_getaffinity(0)
+    first, second = sorted(held)[:2]
+    try:
+        _apply_affinity({first})
+        assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
+        _apply_affinity({second})
+        assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
+        assert _calls(tmp_path) == 16, "a launch pinned to other CPUs is never read back"
+        assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
+    finally:
+        _apply_affinity(held)
+    assert _calls(tmp_path) == 16, "the same CPUs read every launch back"
+    result = json.loads((out / "result.json").read_text())
+    recorded = [json.loads(path.read_text())["cpus_pinned"] for path in out.glob("sample/*/recording.json")]
+    assert result["cpus_pinned"] == [second] and recorded == [[second]] * 8
 
 
 def test_a_preparation_row_counts_noise_as_no_change_and_fails_other_digests_or_another_tokenizer(

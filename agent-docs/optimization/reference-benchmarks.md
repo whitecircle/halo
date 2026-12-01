@@ -151,7 +151,9 @@ also runs in an empty `HOME`, `XDG_CACHE_HOME` and `TMPDIR` of its own, the `TMP
 system temp directory, so it reads nothing an earlier launch wrote. A launch that runs out of GPU memory counts as
 "does not fit" for that side; any other failure stops the driver with the end of the log. Run the same command again
 to resume. A finished launch is read back when the commits, the head state, the kit files and the rendered config are
-unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*` and the like).
+unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
+`TOKENIZERS_PARALLELISM`, `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` and the like) and, for a CPU row, the CPUs its
+launches pin.
 
 After the last launch, `run` hashes the base tree and the row's data again, and the run fails when a launch changed
 either. It stops when the launches report another data-parallel size than the row's `dp`, because the rate counts

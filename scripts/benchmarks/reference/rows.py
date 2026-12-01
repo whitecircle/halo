@@ -113,6 +113,8 @@ RATE_KEYS = {
     "samples": "samples_per_second_per_gpu",
     **{PREPARATION_UNITS[mode]: key for mode, key in _script_constant(PREPARATION_SCRIPT, "RATE_KEYS").items()},
 }
+# The variables preparation.py records with each launch: its worker count and thread settings.
+PREPARATION_ENV = _script_constant(PREPARATION_SCRIPT, "RECORDED_ENV")
 
 
 @dataclass(frozen=True)

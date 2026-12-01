@@ -18,6 +18,7 @@ from transformers import GraniteConfig, PreTrainedTokenizerFast
 
 from scripts.benchmarks.reference import compare, judging, launching, preparation
 from scripts.benchmarks.reference.rows import PREPARATION_UNITS, RATE_KEYS, sample_path
+from tests.cpu.benchmarks.reference_stand_ins import _apply_affinity
 
 WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "lambda", "sigma", "omega", "theta", "zeta", "rho", "tau"]
 ROWS = 48
@@ -76,14 +77,6 @@ def _config(tmp_path, model_dir, sample, name: str = "config.yaml", **knobs):
     path = tmp_path / name
     path.write_text(yaml.safe_dump(values))
     return path
-
-
-def _apply_affinity(cpus: set[int]) -> None:
-    for thread in os.listdir("/proc/self/task"):
-        try:
-            os.sched_setaffinity(int(thread), cpus)
-        except ProcessLookupError:
-            continue
 
 
 @pytest.fixture(autouse=True)
