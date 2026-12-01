@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  Dec 1–10 · $200k in cash prizes · $1.5M in compute and API credits
+  Dec 1–10 · $250k in cash prizes · $5.5M in compute and API credits
 </p>
 
 <p align="center">
@@ -81,7 +81,7 @@ A project is one of two kinds, and its track ID names the kind and the model.
 | `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
 | `opt-hf`, `ft-hf` | HuggingFace | `opt-hf`: the parts of Halo built on Hugging Face libraries; `ft-hf`: any other model on the Hub |
 
-- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory, without changing what it trains. You measure your change against the Halo commit you started from (`base_commit` in the manifest) with the reference benchmarks in `scripts/benchmarks/reference/` ([Measuring an optimization](#measuring-an-optimization)), and we rerun your measurement from a clean checkout. Submissions are ranked within one category and one GPU type, and the judges also score how small and modular the change is.
+- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory, without changing what it trains. You measure your change against the Halo commit you started from (`base_commit` in the manifest), and we rerun your measurement from a clean checkout. The reference benchmarks in `scripts/benchmarks/reference/` are the tool the judges use for that ([Measuring an optimization](#measuring-an-optimization)); you can use them or bring a benchmark of your own. Submissions are ranked within one category and one GPU type, and the judges also score how small and modular the change is.
 - **Post-training (`ft-*`):** post-train a model with Halo so it gets measurably better at something useful. Your code, data and model have to be public by the final submission. Your training data must not overlap your eval: the judges check for duplicates and test on fresh items.
 
 A model that Halo supports and no partner track names still takes part, in the HuggingFace track. It is compared with other submissions on the same model and the same GPU type when there are other results on that model. Halo's [compatibility matrix](agent-docs/models/README.md#compatibility-matrix) lists the supported families.
@@ -90,7 +90,7 @@ A project of either kind can also win a best-use prize from a partner. If your p
 
 ## Measuring an optimization
 
-The reference benchmarks in `scripts/benchmarks/reference/` measure an optimization on fixed workloads called rows. `compare.py run` launches your `base_commit` and your checkout in turn on one node. It judges the speedup at each point against that point's noise and checks that both sides train the same rows to the same losses. [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) explains how a row is measured and judged, and what a run costs.
+The reference benchmarks in `scripts/benchmarks/reference/` measure an optimization on fixed workloads called rows. `compare.py run` launches your `base_commit` and your checkout in turn on one node. It judges the speedup at each point against that point's noise and checks that both sides train the same rows to the same losses. [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) explains how a row is measured and judged, and what a run costs. The kit is optional. The judges use it to rerun and compare submissions, so a row of your track is the shortest way to a result they can check. A change the rows cannot show is measured with a benchmark of your own: commit its code and configs, and describe it in sections 2 and 3 of the manifest.
 
 Pick a row of your track. `compare.py list` prints every row, and each row ID starts with its model:
 

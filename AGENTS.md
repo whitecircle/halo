@@ -118,10 +118,10 @@ On an `opt-*` track the change makes Halo train the track's model faster or with
 
 #### Reference benchmarks
 
-[Measuring an optimization](README.md#measuring-an-optimization) in the README says which row fits the track and how the kit's output fills the manifest, and [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) says how the kit measures and judges. Read both before the first run.
+[Measuring an optimization](README.md#measuring-an-optimization) in the README says which row fits the track and how the kit's output fills the manifest, and [Reference benchmarks](agent-docs/optimization/reference-benchmarks.md) says how the kit measures and judges. Read both before the first run. The kit is optional: the judges use it, and a participant whose change no row shows may measure with a benchmark of their own, in new files with their own configs, described in sections 2 and 3 of the manifest.
 
 - Before any measurement, check that `base_commit` holds the kit: `git cat-file -e <base_commit>:scripts/benchmarks/reference/compare.py`. If it does not, tell the participant, and merge the `competition` tip as the README says once they agree.
-- Never edit the kit's files, `rows.yaml`, a row's config or its data. `report` prints no result block when a kit file or the row's config differs from the base's copy, and the kit refuses data that differs from its record.
+- Never edit the kit's files, `rows.yaml`, a row's config or its data, and never change one to make a row show a result: a benchmark of the participant's own goes in new files. `report` prints no result block when a kit file or the row's config differs from the base's copy, and the kit refuses data that differs from its record.
 - When `report` prints no block (a failed check, a missing or extra point, a changed kit file), fix the cause. Never write or edit the block by hand.
 
 ### Post-training tracks
@@ -157,7 +157,7 @@ pytest -m cpu tests/cpu/<area>                                                  
 
 Every training run is a YAML config. Any scalar field can be overridden on the command line as `--key=value`, and a key no config declares is refused.
 
-For an optimization track, read the page of the track's model first ([per-family pages](agent-docs/models/README.md#per-family-pages)) and its recipes under `examples/<method>/<family>/`. Measure with the reference benchmarks in `scripts/benchmarks/reference/` ([Reference benchmarks](agent-docs/optimization/reference-benchmarks.md)): `python scripts/benchmarks/reference/compare.py run` compares `base_commit` with the checkout. Show that the training did not change with the [comparison harnesses](agent-docs/contributing/README.md#comparison-harnesses), which run `base_commit` and the change side by side: `make verify-ep BASE=<base_commit>` compares an MoE family's forward, backward and gradients bit for bit.
+For an optimization track, read the page of the track's model first ([per-family pages](agent-docs/models/README.md#per-family-pages)) and its recipes under `examples/<method>/<family>/`. Measure with the reference benchmarks in `scripts/benchmarks/reference/` ([Reference benchmarks](agent-docs/optimization/reference-benchmarks.md)) where a row fits the change, since the judges use them: `python scripts/benchmarks/reference/compare.py run` compares `base_commit` with the checkout. Show that the training did not change with the [comparison harnesses](agent-docs/contributing/README.md#comparison-harnesses), which run `base_commit` and the change side by side: `make verify-ep BASE=<base_commit>` compares an MoE family's forward, backward and gradients bit for bit.
 
 Where to look for each optimization category:
 
