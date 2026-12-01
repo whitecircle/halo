@@ -79,7 +79,7 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-11-30 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
+- **2026-12-01 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
   takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
   ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
   [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
