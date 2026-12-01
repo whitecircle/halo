@@ -31,6 +31,17 @@ The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are t
 
 You do not have to be around for all ten days. What counts is that your final code is in your public fork, and runs, before the cutoff.
 
+## Changes since Dec 1
+
+The branch can gain commits while the competition runs. Each line names a change to what you do, with the time of its commit in UTC:
+
+- Dec 1, 10:02: the reference benchmarks landed, with [Measuring an optimization](#measuring-an-optimization).
+- Dec 1, 12:29: the reference benchmarks are optional. The judges use them, and a change no row shows is measured with a benchmark of your own, described in sections 2 and 3 of the manifest.
+- Dec 1, 14:06: the App copies up to 50 branches of a repository, not 20, and the public fork no longer has a Dec 8 date. It has to exist, with the App on it, before the cutoff.
+- Dec 1, 14:27: four fixes to the reference benchmarks landed. To measure with them, merge the branch's tip and move `base_commit` to it, as [Measuring an optimization](#measuring-an-optimization) says.
+- Dec 1, 14:38: the writeup goes on your HuggingFace Space or on Lovable.
+- Dec 1, 18:35: the setup script checks the GitHub CLI's sign-in for the `workflow` scope and asks to add it before it creates anything, since GitHub refuses to push Halo's workflow files without it. If your setup stopped at step 3 with a push refused for that scope, download the script again and run it in the same folder with the same options, and it reuses what the first run made.
+
 ## Set up
 
 You need `git`. The script installs the GitHub CLI if it is missing, signs you in, and asks before it creates anything:
@@ -48,23 +59,25 @@ It gives you:
 
 Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
 
-The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/halo-private`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy after `base_commit` counts as a member of the team.
+The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Once `work` is pushed, each teammate clones that branch with `git clone -b work https://github.com/<lead>/halo-private` and adds Halo as a remote with `git remote add halo https://github.com/whitecircle/halo.git`, without running the script. A plain clone lands on `main`, which has no `competition/` folder. Everyone who commits to the private copy after `base_commit` counts as a member of the team.
 
 ## Run Halo
 
-Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX PRO 6000) GPUs on an x86_64 Linux machine, so it does not run on a laptop. On an RTX PRO 6000 (`RTX 6000 PRO` in the manifest), add `--attn_implementation=sdpa` after the `--` of a launch: the auto-selected FlashAttention-4 does not run on it ([Supported matrix](human-docs/supported-matrix.md)). You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md).
+Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX PRO 6000) GPUs on an x86_64 Linux machine, so it does not run on a laptop. On an RTX PRO 6000 (`RTX 6000 PRO` in the manifest), add `--attn_implementation=sdpa` after the `--` of a launch: the auto-selected FlashAttention-4 does not run on it. Expert parallelism does not run there either, because DeepEP needs NVLink between the GPUs. Only layouts without it, such as one GPU or plain FSDP2, can run on the card, and none has been validated there ([Supported matrix](human-docs/supported-matrix.md)).
+
+You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md). The jobs on those two pages run Halo 1.3.0 from the image, not your checkout, so changes you make to Halo's code do not reach them.
 
 Install `whitehalo`, not `halo`: `pip install halo` is an unrelated package. `whitehalo` pulls the Halo image for your GPUs and runs Halo inside it, so nothing is compiled on your machine.
 
 ```bash
-pip install whitehalo        # Python 3.12 or newer
+pip install whitehalo==1.3.0 # Python 3.12 or newer
 whitehalo doctor             # checks Docker, the NVIDIA driver (R580 or newer), the GPU type and disk
 whitehalo setup              # pulls the image for your GPUs; add --with-vllm for online or environmental GRPO (--with-vllm-inkling2 for Inkling 2)
 cp .env.example .env         # in your private copy: add HF_TOKEN, WHITECIRCLE_API_KEY and your other keys
 whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -n 1 -- --report_to=none
 ```
 
-`whitehalo setup` pulls the release's image, `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or `:hopper-1.3.0`, and tags it for local use. Run `whitehalo launch` from the root of your private copy: there it mounts your checkout at `/workspace`, and anywhere else it runs the image's own Halo without your changes. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
+`whitehalo setup` pulls the image of its own version and tags it for local use. Pin `whitehalo` to 1.3.0, the release this branch starts from, which pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or `:hopper-1.3.0`; a later `whitehalo` would pull a later image. Run `whitehalo launch` from the root of your private copy: there it mounts your checkout at `/workspace`, and anywhere else it runs the image's own Halo without your changes. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
 
 ## Tracks
 
@@ -102,7 +115,14 @@ Pick a row of your track. `compare.py list` prints every row, and each row ID st
 | `opt-inkling` | `inkling2-*` |
 | `opt-hf` | `qwen3-*` and `qwen3.5-*` |
 
-A change on a model with no row, Meta's models among them, is measured with a command of your own, as sections 2 and 3 of the manifest describe. The kit has no row for teacher distillation. A classification or reward row checks the data it trained and that its loss stays finite, so it cannot show that the update is unchanged. The samples-per-second rate of an `rl` row cannot show a small gain yet, while the seconds per sync of a `weight-sync` row compare fairly. The guide's [Limits](agent-docs/optimization/reference-benchmarks.md#limits) give the reasons.
+A change on a model with no row, Meta's models among them, is measured with a command of your own, as sections 2 and 3 of the manifest describe. So is a change in one of these, which no row measures:
+
+- weight loading, on any model;
+- async RL or weight sync on Gemma 4, Inkling 2 or the HuggingFace track's models;
+- the `other` category on Mistral Small 4 or Inkling 2;
+- a full fine-tune of Inkling-2-Mini, whose only row is LoRA.
+
+The kit has no row for teacher distillation. A classification or reward row checks the data it trained and that its loss stays finite, so it cannot show that the update is unchanged. The samples-per-second rate of an `rl` row cannot show a small gain yet, while the seconds per sync of a `weight-sync` row compare fairly. The guide's [Limits](agent-docs/optimization/reference-benchmarks.md#limits) give the reasons.
 
 The row's category and method, both in `compare.py list`, set `optimization.category`:
 
@@ -124,22 +144,28 @@ git rev-parse FETCH_HEAD   # the new base_commit
 
 If the merge stops on a conflict in `competition/submission.yaml` or `competition/SUBMISSION.md`, keep your filled-in values and the new comments.
 
-Run the kit inside the Halo image from the root of your checkout (`whitehalo shell -- <command>`), on an idle node, as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) describes. The full run of your row is your measurement:
+Every time you merge the branch's tip into your work, write that tip into `base_commit` too, and measure again. With the old `base_commit`, the branch's own commits count as your change, and `report` prints no result block while the kit differs from the base's copy.
+
+The two Mistral Small 4 training rows, `mistral-small-4-sft-ep8` and `mistral-small-4-offline-grpo-ep8`, train a bf16 copy of the FP8 release, which you convert once as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) shows. On one run the download was 242 GB, and the conversion then wrote 222 GiB in 19 minutes on 32 CPU cores with no GPU, so it needs about 450 GiB of free disk. Leave `REF_MISTRAL4_BF16` out of `run.command`, since the directory exists only on your machine.
+
+Run the kit inside the Halo image from the root of your checkout, on an idle node, as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) describes. Use `whitehalo shell --scratch <directory on a large disk> -- <command>`, or set `HALO_SCRATCH` to that directory. Otherwise `whitehalo` mounts scratch only from a local disk other than the one at `/` with more than 20 GB free. Without one, the kit writes inside the container, and its data, downloads and `result.json` are gone when the container exits. The full run of your row is your measurement:
 
 ```bash
 python scripts/benchmarks/reference/compare.py run <row> --base <base_commit>
 python scripts/benchmarks/reference/compare.py report <root>/results/<row>
 ```
 
-`run` names the scratch root in its first line and writes `result.json` under `<root>/results/<row>`. `report` prints the result table, then the `result:` block for the manifest, which exists only for a run of every point of the row that passed every check.
+`run` names the scratch root in its first line and writes `result.json` under `<root>/results/<row>`. Run one `run` or `rl` at a time per scratch root, because two that share a root and a base commit race on the export of the base commit's tree. `report` prints the result table, then the `result:` block for the manifest, which exists only for a run of every point of the row that passed every check.
 
 `run.command` is one `measure` command at one point of your row: `python scripts/benchmarks/reference/compare.py measure <row> --point <seq>x<batch>`, with no `--point` for a data-processing or tokenization row. For a largest-batch point, give the batch that `run` found, which the point's label in the block names. Run the command in a checkout of `base_commit` and in yours, each with its own `--root`: the last line of both starts with `REFERENCE_RESULT` and holds the same `batch_digests_sha256`. An `rl` or `weight-sync` row has no `measure`. `compare.py run <row>` prints the commands that start its rollout server and its launches, `compare.py rl` judges their results, and `run.command` is the trainer's launch line among those commands.
+
+A row runs its own config on both commits, and `compare.py` takes no override. So a change that needs a new config key shows in no row, because the base refuses the key and an edited row config gives no result block. Make such a change the default, or switch it on with a `HALO_` environment variable read through `halo/env.py`. Set the variable for the whole `run`, for example with `whitehalo shell --env HALO_<NAME>=1 -- <command>`, and put it in front of `run.command`. Both sides inherit it, and the base ignores a variable it does not read.
 
 The rest of the manifest comes from the kit's output:
 
 | Field | What goes there |
 |---|---|
-| `result` | The `result:` block that `report` or `rl` prints, unchanged. A point that does not fit on both sides is named in its `conditions` and left out of its `points` |
+| `result` | The `result:` block that `report` or `rl` prints, unchanged. A point that does not fit on both sides is named in its `conditions` and left out of its `points`. A data-processing or tokenization row's block has no `seed`, so keep the template's `seed: null` |
 | `artifacts` | `result.json`, copied into your checkout and committed |
 | `run.config` | The row's `config`, as `compare.py show <row>` prints it |
 | `run.gpus` | The row's trainer GPUs from `compare.py list`, plus the rollout server's for an `rl` or `weight-sync` row, which the row's notes name; 1 for a data-processing or tokenization row |

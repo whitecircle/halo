@@ -111,3 +111,6 @@ trainer_output/
 # Local-only signing keys / credentials (never commit)
 keys/
 *.pem
+
+# Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
+/trajectories/
