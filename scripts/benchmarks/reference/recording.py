@@ -38,11 +38,14 @@ DIGEST_HEX_CHARS = 16
 # Token-id key suffixes of every method's collated batch, each with the suffix of its attention mask.
 TOKEN_MASK_SUFFIXES = {"input_ids": "attention_mask", "prompt_ids": "prompt_mask", "completion_ids": "completion_mask"}
 LABELS_SUFFIX = "labels"
-# TRL's DPO and KTO batches mark the trained tokens of ``input_ids`` with this mask, beside the attention mask.
+# TRL's DPO and KTO batches mark the trained tokens of ``input_ids`` with this mask, beside the attention mask; a KTO
+# batch under a KL loss marks those of ``KL_input_ids`` with ``KL_completion_mask``.
 TRAINED_MASK_KEY = "completion_mask"
-# Integer keys a loss reads beside the token ids: the trained-token mask, the per-row target of KTO and embedding
-# batches (``label``) and offline GRPO's group size, which weighs each row's term.
-TRAINED_INTEGER_KEYS = frozenset({TRAINED_MASK_KEY, "label", "group_size"})
+# The per-row target of KTO and embedding batches: in KTO the row's desirability, which its canonical rows hold too.
+ROW_TARGET_KEY = "label"
+# Integer keys a loss reads beside the token ids: the trained-token masks, the per-row target and offline GRPO's group
+# size, which weighs each row's term.
+TRAINED_INTEGER_KEYS = frozenset({TRAINED_MASK_KEY, f"KL_{TRAINED_MASK_KEY}", ROW_TARGET_KEY, "group_size"})
 # Columns a trainer's own run-start sweep fills and its class declares in no ``REFERENCE_COLUMNS``: offline GRPO's
 # reference log-probs, which no dataset supplies.
 SWEPT_REFERENCE_COLUMNS = frozenset({REF_PER_TOKEN_LOGPS_COLUMN})
@@ -114,12 +117,15 @@ def _is_trained_content(key: str, value: torch.Tensor) -> bool:
 
 def _content_mask(key: str, value: torch.Tensor, named: TokenTensors) -> torch.Tensor | None:
     """The attention mask integer content ``key`` is read at: a token key's own, a labels key's that of the ids it
-    labels, any other key's that of the first token key of its shape; None when its shape differs from that mask's."""
+    labels, a trained mask's that of the ``input_ids`` sharing its prefix, any other key's that of the first token key
+    of its shape; None when its shape differs from that mask's."""
     own = {ids_key: mask for ids_key, _, mask in named}
     if key in own:
         mask = own[key]
     elif key.endswith(LABELS_SUFFIX):
         mask = own.get(key.removesuffix(LABELS_SUFFIX) + "input_ids")
+    elif key.endswith(TRAINED_MASK_KEY) and (ids_key := key.removesuffix(TRAINED_MASK_KEY) + "input_ids") in own:
+        mask = own[ids_key]
     else:
         mask = next((mask for _, ids, mask in named if ids.shape == value.shape and mask is not None), None)
     return mask if mask is not None and mask.shape == value.shape else None
@@ -185,8 +191,9 @@ def row_digests(batch: Mapping, keys: Sequence[str]) -> list[str]:
 
 def label_digests(batch: Mapping, rows: int) -> list[str | None]:
     """Per row of ``input_ids``, the digest of its ``labels`` at the attended positions, read off its
-    ``completion_mask`` where the batch carries no labels, or of its one class index where ``labels`` holds one per
-    row; ``rows`` Nones for a batch with none of them beside its ids."""
+    ``completion_mask`` where the batch carries no labels, and of its :data:`ROW_TARGET_KEY` where the batch holds
+    one, or of its one class index where ``labels`` holds one per row; ``rows`` Nones for a batch with none of them
+    beside its ids."""
     ids, labels, mask = batch.get("input_ids"), batch.get("labels"), batch.get("attention_mask")
     shaped = isinstance(ids, torch.Tensor) and ids.dim() == 2 and ids.shape[0] == rows
     if shaped and isinstance(labels, torch.Tensor) and labels.dim() == 1 and labels.shape[0] == rows:
@@ -197,7 +204,13 @@ def label_digests(batch: Mapping, rows: int) -> list[str | None]:
     if not (shaped and isinstance(labels, torch.Tensor) and labels.shape == ids.shape):
         return [None] * rows
     mask = mask if isinstance(mask, torch.Tensor) and mask.shape == ids.shape else None
-    return [digest([("labels", _attended(labels, mask, row))]) for row in range(ids.shape[0])]
+    target = batch.get(ROW_TARGET_KEY)
+    return [
+        digest(
+            [("labels", _attended(labels, mask, row)), *([] if target is None else [(ROW_TARGET_KEY, target[row])])]
+        )
+        for row in range(ids.shape[0])
+    ]
 
 
 def read_canonical_keys(path: Path) -> tuple[str, ...]:
@@ -219,14 +232,16 @@ def canonical_row_digest(row: Mapping, keys: Sequence[str]) -> str:
 
 
 def load_canonical_index(path: Path, keys: Sequence[str]) -> dict[str, tuple[int, str | None]]:
-    """Canonical rows by the digest of their token ids: ``(row number, digest of its labels or None)``. Streams the
-    file and keeps no token lists."""
+    """Canonical rows by the digest of their token ids: ``(row number, digest of its labels and its
+    :data:`ROW_TARGET_KEY`, or None when it holds neither)``. Streams the file and keeps no token lists."""
     index = {}
     with path.open() as handle:
         for line in handle:
             row = json.loads(line)
-            labels = digest([("labels", torch.tensor(row["labels"], dtype=torch.int64))]) if "labels" in row else None
-            index[canonical_row_digest(row, keys)] = (row["row"], labels)
+            targets = [
+                (key, torch.tensor(row[key], dtype=torch.int64)) for key in ("labels", ROW_TARGET_KEY) if key in row
+            ]
+            index[canonical_row_digest(row, keys)] = (row["row"], digest(targets) if targets else None)
     return index
 
 
