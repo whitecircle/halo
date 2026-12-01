@@ -155,6 +155,10 @@ unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORC
 `TOKENIZERS_PARALLELISM`, `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` and the like) and, for a CPU row, the CPUs its
 launches pin.
 
+Ctrl-C, or a SIGINT sent to the driver alone, stops the running launch and every process it started, torchrun's
+workers included, before the driver exits. SIGTERM, which a plain `kill` sends, or SIGKILL ends the driver alone and
+leaves the launch running.
+
 After the last launch, `run` hashes the base tree and the row's data again, and the run fails when a launch changed
 either. It stops when the launches report another data-parallel size than the row's `dp`, because the rate counts
 each data-parallel rank's micro-batches once. `run` exits 0 when every check passed and writes `result.json` to

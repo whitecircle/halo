@@ -1,6 +1,6 @@
 """One launch of a reference row: its environment, rendered config and command, run in one tree and stopped with
-every process it started when it times out, its outcome (fits, does not fit, failed), the warm-up rule, the
-largest-batch search, and a finished launch read back."""
+every process it started when it times out or the driver is interrupted, its outcome (fits, does not fit, failed),
+the warm-up rule, the largest-batch search, and a finished launch read back."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from tests.common.ports import free_port
 
 # Process variables that change what a launch measures; a resumed run reads back only launches made under the same.
 IDENTITY_ENV_PREFIXES = ("HALO_", "DIST_", "NVLINK_", "NCCL_", "PYTORCH_", "TORCH_", "CUDA_", "NVIDIA_")
-# How long a timed-out launch's processes get to exit on SIGTERM before SIGKILL.
+# How long a stopped launch's processes get to exit on SIGTERM before SIGKILL.
 STOP_GRACE_S = 120
 # Every spelling of a GPU allocation failure a Halo launch prints: torch, a raw CUDA error from an extension (FA4,
 # DeepEP, Triton), cuBLAS, NCCL and the driver API. Under EP the peers of the rank that ran out print collateral
@@ -242,13 +242,15 @@ def _stop(process: subprocess.Popen, grace: float) -> None:
     SIGKILL to what is left after ``grace`` seconds. No process outside the launch's tree is signalled; one that
     outlives SIGKILL by ``grace`` seconds raises, since the next launch would find its GPUs busy."""
     table = _process_table()
-    tree = _process_tree({process.pid: table[process.pid][1]}) if process.pid in table else {}
+    # Popen.wait reaps a child that exits in its short wait on an interrupt; its pid may since name another process.
+    running = process.returncode is None and process.pid in table
+    tree = _process_tree({process.pid: table[process.pid][1]}) if running else {}
     _signal_tree(tree, signal.SIGTERM)
     if not _wait_gone(tree, grace):
         tree = _process_tree(tree)
         _signal_tree(tree, signal.SIGKILL)
         if not _wait_gone(tree, grace):
-            raise RuntimeError(f"processes {sorted(tree)} of a timed-out launch survived SIGKILL; free their GPUs")
+            raise RuntimeError(f"processes {sorted(tree)} of a stopped launch survived SIGKILL; free their GPUs")
     process.wait()
 
 
@@ -256,7 +258,8 @@ def run_launch(
     command: Sequence[str], tree: Path, env: Mapping[str, str], log: Path, timeout: float, grace: float = STOP_GRACE_S
 ) -> str:
     """Run one measurement in ``tree`` with its output in ``log``. Returns :func:`classify_exit`'s verdict, or
-    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped."""
+    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. Any other
+    exception during the wait, KeyboardInterrupt included, stops them the same way and then propagates."""
     log.parent.mkdir(parents=True, exist_ok=True)
     environment = {**os.environ, **env, "PYTHONPATH": str(tree)}
     with log.open("w") as handle:
@@ -266,6 +269,9 @@ def run_launch(
         except subprocess.TimeoutExpired:
             _stop(process, grace)
             return TIMED_OUT
+        except BaseException:
+            _stop(process, grace)
+            raise
     return classify_exit(returncode, log.read_text(errors="replace"))
 
 

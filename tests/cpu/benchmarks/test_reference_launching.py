@@ -1,11 +1,14 @@
-"""One launch of a reference row: its config and command, the largest-batch search, out-of-memory and timed-out
-launches with every process they started stopped, a finished launch read back, and the GPUs and CPUs a row needs."""
+"""One launch of a reference row: its config and command, the largest-batch search, out-of-memory, timed-out and
+interrupted launches with every process they started stopped, a finished launch read back, and the GPUs and CPUs a row
+needs."""
 
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -96,34 +99,71 @@ def _alive(pid: int) -> bool:
         return False
 
 
-def test_a_timed_out_launch_stops_every_process_it_started(tmp_path):
-    pids = tmp_path / "pids"
-    # Like torchrun: a worker in its own session, here also deaf to SIGTERM, below a parent that waits.
+def _torchrun_like_command(pids: Path) -> list[str]:
+    """Like torchrun: a worker in its own session, here also deaf to SIGTERM, below a parent that waits. The parent
+    writes its pid and the worker's to ``pids``."""
     worker = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"
     parent = (
-        "import subprocess, sys, time\n"
+        "import os, subprocess, sys, time\n"
         f"child = subprocess.Popen([sys.executable, '-c', {worker!r}], start_new_session=True)\n"
-        f"open({str(pids)!r}, 'w').write(str(child.pid))\n"
+        f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
         "time.sleep(600)\n"
     )
-    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
-    try:
-        started = time.monotonic()
-        outcome = launching.run_launch(
-            [sys.executable, "-c", parent], tmp_path, {}, tmp_path / "log", timeout=3, grace=1
-        )
-        assert outcome == launching.TIMED_OUT
-        assert time.monotonic() - started < 30
-        worker_pid = int(pids.read_text())
-        assert not _alive(worker_pid)
-        assert _alive(bystander.pid)
-    finally:
-        bystander.kill()
-        bystander.wait()
+    return [sys.executable, "-c", parent]
+
+
+@pytest.fixture
+def bystander():
+    """A process outside every launch, which stopping a launch leaves running."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    yield process
+    process.kill()
+    process.wait()
+
+
+def test_a_timed_out_launch_stops_every_process_it_started(tmp_path, bystander):
+    pids = tmp_path / "pids"
+    started = time.monotonic()
+    outcome = launching.run_launch(_torchrun_like_command(pids), tmp_path, {}, tmp_path / "log", timeout=3, grace=1)
+    assert outcome == launching.TIMED_OUT
+    assert time.monotonic() - started < 30
+    worker_pid = int(pids.read_text().split()[1])
+    assert not _alive(worker_pid)
+    assert _alive(bystander.pid)
     assert (
         launching.run_launch([sys.executable, "-c", "pass"], tmp_path, {}, tmp_path / "log", timeout=30)
         == launching.FITS
     )
+
+
+def test_an_interrupted_launch_stops_every_process_it_started_before_the_interrupt_propagates(tmp_path, bystander):
+    pids = tmp_path / "pids"
+
+    def interrupt():  # SIGINT to this process alone once the worker is up, as `kill -INT <driver>` sends it
+        while not pids.is_file() or not pids.read_text():
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            launching.run_launch(_torchrun_like_command(pids), tmp_path, {}, tmp_path / "log", timeout=60, grace=1)
+        parent_pid, worker_pid = map(int, pids.read_text().split())
+        assert not _alive(parent_pid)
+        assert not _alive(worker_pid)
+        assert _alive(bystander.pid)
+    finally:
+        for pid in map(int, pids.read_text().split() if pids.is_file() else ()):
+            if _alive(pid):  # left running by a launch the interrupt did not stop
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_stopping_a_launch_whose_child_was_reaped_signals_no_process_that_reuses_its_pid(bystander):
+    launched = subprocess.Popen([sys.executable, "-c", "pass"])
+    launched.wait()
+    launched.pid = bystander.pid  # reaped in an interrupt's short wait in Popen.wait, its pid reused
+    launching._stop(launched, grace=1)
+    assert _alive(bystander.pid)
 
 
 def test_render_config_fills_known_placeholders_and_refuses_a_missing_value():
