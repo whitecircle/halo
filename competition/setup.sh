@@ -169,8 +169,8 @@ if [ "$no_fork" -eq 0 ]; then
     *) stop "nothing was changed. $login/halo exists and is not a fork of $UPSTREAM. Rename or remove it and run the script again, or run it with --no-fork to leave the fork for later." ;;
   esac
   if [ "$fork" = new ] && [ "$yes" -ne 1 ]; then
-    printf '\n      You have no public fork of %s yet. Your final submission goes there, and the app starts\n' "$UPSTREAM"
-    printf '      copying public forks on Dec 8, so the fork should exist and have the %s app by then.\n' "$APP"
+    printf '\n      You have no public fork of %s yet. Your final submission goes there, so it needs to exist,\n' "$UPSTREAM"
+    printf '      with the %s app on it, before the cutoff.\n' "$APP"
     while :; do
       printf '\n      Create it now, or later by running this script again? [Now/later] '
       read -r answer || stop "nothing was changed."
@@ -207,7 +207,7 @@ fi
 step 2 "Public fork"
 fork_branch=none
 if [ "$fork" = later ]; then
-  printf '      left for later. Run this script again to create it, before Dec 8.\n'
+  printf '      left for later. Run this script again to create it, before the cutoff.\n'
 else
   # The final code starts from Halo's competition branch, so the fork carries it at Halo's commit. A fork copies
   # only main: step 3 pushes the branch from the clone, and git pushes it only as a fast-forward.
@@ -362,5 +362,5 @@ Ready. Your private copy is in $PWD, on the branch "$(git symbolic-ref --short -
   with competition/submission.yaml filled in and competition/SUBMISSION.md written.
 DONE
 if [ "$fork" = later ]; then
-  printf '  You skipped the public fork: run %s in your copy before Dec 8 to create it.\n' "$again"
+  printf '  You skipped the public fork: run %s in your copy before the cutoff to create it.\n' "$again"
 fi

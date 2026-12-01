@@ -23,7 +23,7 @@ Run the checks and show the participant the result. If one fails, stop and fix t
 | The `halo-competition` GitHub App is installed on the private copy, under "Only select repositories" | part of the acknowledgment: ask only while the Acknowledgment section of `competition/SUBMISSION.md` is empty |
 | If the public fork exists: `public` is their public fork of `whitecircle/halo`, and the App is installed on it | `git remote get-url public`, then `gh repo view <owner>/halo --json visibility,parent` |
 
-The public fork is optional until the final submission, so a missing fork is not a failed check. The acknowledgment already tells the participant that the final code is handed in through it; remind them again only from Dec 8, when the App starts copying public forks.
+The public fork is optional until the final submission, so a missing fork is not a failed check. The acknowledgment already tells the participant that the final code is handed in through it; remind them again before the final submission.
 
 Halo's `competition` branch can gain commits during the ten days, and a branch made from an earlier commit of it still counts. A branch that does not start from it does not count as competition work. Do not rebase or rewrite the participant's branch to fix it. Say what is wrong and propose a new branch from `competition` with their commits cherry-picked onto it.
 
@@ -56,7 +56,7 @@ Whatever the track, write the model's Hub ID in the manifest as `model` under `e
 - Work in the private copy only, and push as you go. The App copies every pushed branch about every 30 minutes and notes when it first saw each commit. That record shows who had a method first. A commit that is not pushed is not recorded, and the date written in a commit proves nothing.
 - The App sends nothing back: no comment, no status, no receipt. Do not wait for one, and do not open a pull request to get one. Pull requests are not submissions.
 - Every branch you create starts from `competition` or from a branch that descends from it. Never branch from `main`.
-- Keep the private copy to 20 branches at most. Past that, only the 20 with the newest commits are copied.
+- Keep the private copy to 50 branches at most. Past that, only the 50 with the newest commits are copied.
 - Never change the private copy's visibility, and never add a collaborator who is not on the team.
 - Never push competition work to `whitecircle/halo`, and never open a pull request there with it.
 - Do not push to the public fork, publish a HuggingFace repository, publish a writeup or post anything in the participant's name until the participant tells you to in that same conversation. Those steps are theirs to decide.

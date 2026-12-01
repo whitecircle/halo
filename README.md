@@ -25,7 +25,6 @@ The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are t
 | When | What |
 |---|---|
 | Dec 1 | The competition opens |
-| Dec 8, 00:00 CET (Dec 7, 11:00 PM UTC) | The competition's GitHub App starts copying public forks. Create yours by then if you can (see [Set up](#set-up)) |
 | Dec 10, 11:59 PM CET (10:59 PM UTC) | Cutoff. Your final code must be in your public fork before this time |
 | Dec 11–17 | We rerun and judge every submission |
 | Dec 18 | Winners are announced |
@@ -45,7 +44,7 @@ It gives you:
 
 - a **private copy**, `<you>/halo-private`, where you work. Only you, your teammates and the competition's GitHub App can see it;
 - a local clone of it on a branch `work` that starts from `competition`. The script writes `base_commit` into `competition/submission.yaml` and does not commit it: commit it with your first change;
-- a **public fork**, `<you>/halo`, which is how you hand in your final code. You can skip it at first and run the script again later. You need it, with the GitHub App on it, for the final submission. The App starts copying public forks on Dec 8, so create it by then if you can.
+- a **public fork**, `<you>/halo`, which is how you hand in your final code. You can skip it at first and run the script again later. You need it, with the GitHub App on it, for the final submission.
 
 Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
 
@@ -161,7 +160,7 @@ Three things keep the record complete:
 
 - Work on `work`, or on any branch that starts from `competition`.
 - Keep the repository small. A file over 10 MB is left out of the copy, and the files you change should stay under 100 MB together. Link checkpoints and datasets; do not commit them.
-- Keep it to 20 branches at most. Past that, only the 20 with the newest commits are copied.
+- Keep it to 50 branches at most. Past that, only the 50 with the newest commits are copied.
 
 ## Submit
 
@@ -176,7 +175,7 @@ Before the cutoff:
 2. For a post-training track, make your HuggingFace model and datasets public, with cards that say they are for the White Circle Halo Competition. Post about the project on X with a link to your writeup, and put the post's address in `finetune.post`.
 3. If you skipped the fork at setup, run the setup script again. Then push the branch with your final code and the filled manifest to your public fork (`git push public <branch>`).
 
-Push well before 11:59 PM CET on Dec 10, and push nothing after it, to GitHub or to HuggingFace. From Dec 8 the App reads your fork about every 30 minutes, and the date written in a commit does not count.
+Push well before 11:59 PM CET on Dec 10, and push nothing after it, to GitHub or to HuggingFace. The date written in a commit does not count.
 
 Nothing checks the manifest for you while the competition runs. Read it once more before the cutoff: a misspelled track ID or a field of the wrong type is found only when we judge.
 
