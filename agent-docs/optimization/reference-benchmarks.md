@@ -260,8 +260,9 @@ step-2 losses of 1.5 to 3.8 and mean losses 9 to 15% apart: the loss is a sigmoi
 log-probability sums of about -2,100 nats each, and bf16 routing noise of a few nats in each sum moves it by tenths.
 Its first loss is ln 2 on every launch whatever the forward computes, since fresh adapters give a zero margin. The
 sums themselves agreed to 0.6% between those launches, so a DPO row names them as `signals` (`logps/chosen` and
-`logps/rejected`) and lists the `signals` check: `recording.py` records each per step, a launch that never logs one
-fails, and each head repeat's mean over every step must lie inside the base repeats' range, widened as for
+`logps/rejected`) and lists the `signals` check: `recording.py` records each per step, and a launch that never logs
+one fails. A repeat of either side that did not log one once per step it trained fails the check before any mean is
+compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened as for
 `loss_mean`. The SMPO and KTO rows name the same two scalars, which their trainers log at every step. The reward
 rows log no scalar but the loss, so they check the data alone.
 
