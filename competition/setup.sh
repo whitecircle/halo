@@ -192,16 +192,15 @@ printf '\n      This creates, on the GitHub account %s:\n\n' "$login"
 plan_line "$pink" "$login/$name" "private repository with Halo's history, where you work and push"
 plan_line "$pink" "$shown" "a clone of the private repository, with a branch \"work\" made from \"$BRANCH\""
 if [ "$fork" = later ]; then
-  printf '\n      %spink%s is private. The public fork is left for a later run of this script. Then it asks you\n' "$pink" "$plain"
-  printf '      to install the %s app on the private repository.\n' "$APP"
+  printf '\n      The public fork is left for a later run of this script. At the end, this run asks you to install\n'
+  printf '      the %s app on the private repository.\n' "$APP"
 else
-  printf '\n      %sgreen%s is public, %spink%s is private. Then it asks you to install the %s app on the two\n' "$green" "$plain" "$pink" "$plain" "$APP"
-  printf '      repositories.\n'
+  printf '\n      At the end it asks you to install the %s app on both repositories.\n' "$APP"
 fi
 printf '      Nothing existing is deleted, and it asks before changing anything.\n'
 if [ "$yes" -ne 1 ]; then
   printf '\n      Go ahead? [y/N] '
-  read -r answer
+  read -r answer || stop "nothing was changed. Run the script in a terminal."
   case "$answer" in y|Y|yes) ;; *) stop "nothing was changed." ;; esac
 fi
 
@@ -339,13 +338,14 @@ cat <<INSTALL
         $install
 
       Keep "Only select repositories" and tick only $picked.
-      The bot copies at most five private repositories per installation, so "All repositories" can leave yours out.
+      The bot copies at most five private and five public repositories per installation,
+      so "All repositories" can leave yours out.
       If the app is already on your account, add $picked there and save.
 INSTALL
 if command -v xdg-open >/dev/null 2>&1; then xdg-open "$install" >/dev/null 2>&1 || true
 elif command -v open >/dev/null 2>&1; then open "$install" >/dev/null 2>&1 || true; fi
 printf '\n      Press Enter when the app is installed. '
-read -r _
+read -r _ || true
 
 again="bash competition/setup.sh"
 [ "$name" = halo-private ] || again="$again --name $name"

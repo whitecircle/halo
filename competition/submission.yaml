@@ -2,16 +2,16 @@
 # with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
 # of your submission.
 #
-# One file for every track. Fill sections 1 to 3, then section 4 (optimization) or 5 (post-training) for
-# your track. Fill section 6 if you list partner_tracks. Leave the others as they are. Section 7 says which
-# submission is judged.
+# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
+# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
+# are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
 # Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
-# Nothing checks this file before then. Keep to the fields below: a key this file does not have makes the
-# whole file unreadable.
+# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
+# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
 
 schema: 1
 
@@ -33,7 +33,7 @@ partner_tracks: []
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: ""
 
-# What you changed, where, and why it is better. Private until the competition closes.
+# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: ""
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
@@ -47,7 +47,10 @@ base_commit: ""
 # We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
 # report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
 # time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and settings that exist there.
+# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
+# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
+# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
+# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
 run:
   command: ""       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
@@ -69,9 +72,10 @@ result:
   repeats: null     # how many times you measured each side. At least 3.
   seed: null
   conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included. A submission with missing points isn't judged.
-  # For SFT step time that is sequence lengths 1k, 2k, 4k, 8k, 16k and 32k, each at batch size 1 and at the
-  # largest batch that fits. Long-context work also needs 64k and 128k.
+  # Every point you measured, slowdowns included, and every point your category requires. A submission that
+  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
+  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
+  # and 128k.
   points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -82,9 +86,8 @@ optimization:
   # You are compared with submissions of the same category. Mistral and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
   category: ""
-  # We recommend FineWeb to test on, with the reference config of your track and category from the
-  # participant package. Leave `dataset` and `subset` empty if you used them. If you used something else,
-  # name it here and explain why in `dataset_reason`.
+  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
+  # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
   dataset_reason: ""
@@ -121,16 +124,16 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 # WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - ONE submission per track is judged for places, for the whole competition.
-#   - It is the code your public fork holds at the cutoff, on the branch competition/SUBMISSION.md names,
-#     with final_review: true in this file.
-#   - If you never set final_review: true, the last version of that branch before the cutoff is judged, EVEN
-#     IF AN EARLIER ONE PERFORMED BETTER. Be careful with what you push last.
-#   - The bot keeps the time it first sees each commit you push, so push your final version as soon as the
-#     work is done.
-#   - For it, before the cutoff: publish your writeup (below), post on X for post-training tracks
-#     (finetune.post), push your final code to your public fork, and make your HuggingFace model and datasets
-#     public. Make no commits after the cutoff, on GitHub or on HuggingFace.
+#   - One submission per track is judged for places, for the whole competition.
+#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
+#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
+#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
+#     required.
+#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
+#     keeps the time it first saw it, so push your final version as soon as the work is done.
+#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
+#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
+#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
 final_review: false
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
@@ -143,7 +146,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # public address of your writeup, on your personal website or on Lovable, open to anyone
+writeup: ""         # public address of your writeup, for example on your own site or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and

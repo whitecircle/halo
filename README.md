@@ -25,8 +25,8 @@ This page tells you how to set up, how your work is recorded and how to submit. 
 | When | What |
 |---|---|
 | Dec 1 | The competition opens |
-| Dec 8, 00:00 CET | Your public fork has to exist by now (see [Set up](#set-up)) |
-| Dec 10, 11:59 PM CET | Cutoff. Your final code is in your public fork before this |
+| Dec 8, 00:00 CET (Dec 7, 11:00 PM UTC) | The competition's GitHub App starts copying public forks. Create yours by then if you can (see [Set up](#set-up)): you need it for the final submission |
+| Dec 10, 11:59 PM CET (10:59 PM UTC) | Cutoff. Your final code must be in your public fork before this time |
 | Dec 11–17 | We rerun and judge every submission |
 | Dec 18 | Winners are announced |
 
@@ -43,17 +43,17 @@ bash setup.sh
 
 It gives you:
 
-- a **private copy**, `<you>/halo-private`, where you work. Nobody else can see it;
-- a local clone of it on a branch `work` that starts from `competition`, with `base_commit` filled in `competition/submission.yaml`;
-- a **public fork**, `<you>/halo`, which is how you hand in your final code. You can skip it at first and run the script again later. It has to exist, with the GitHub App on it, by Dec 8.
+- a **private copy**, `<you>/halo-private`, where you work. Only you, your teammates and the competition's GitHub App can see it;
+- a local clone of it on a branch `work` that starts from `competition`. The script writes `base_commit` into `competition/submission.yaml` and does not commit it: commit it with your first change;
+- a **public fork**, `<you>/halo`, which is how you hand in your final code. You can skip it at first and run the script again later. You need it, with the GitHub App on it, for the final submission. The App starts copying public forks on Dec 8, so create it by then if you can.
 
 Then the script opens the install page of the `halo-competition` GitHub App. Keep "Only select repositories" and tick only your private copy and, if you created it, your public fork. The App is how your work is recorded, so leave it installed until the results are out.
 
-The script is safe to run again. On a team, the team lead runs it and adds the teammates as collaborators on the private copy.
+The script is safe to run again. On a team, only the team lead runs it. The lead commits the filled `base_commit`, pushes `work` and adds the teammates as collaborators on the private copy. Each teammate clones it (`git clone https://github.com/<lead>/halo-private`) and adds Halo as a remote (`git remote add halo https://github.com/whitecircle/halo.git`) without running the script. Everyone who commits to the private copy counts as a member of the team.
 
 ## Run Halo
 
-Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX 6000 PRO) GPUs on an x86_64 Linux machine, so it does not run on a laptop. You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md).
+Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX PRO 6000) GPUs on an x86_64 Linux machine, so it does not run on a laptop. On an RTX PRO 6000 (`RTX 6000 PRO` in the manifest), add `--attn_implementation=sdpa` after the `--` of a launch: the auto-selected FlashAttention-4 does not run on it ([Supported matrix](human-docs/supported-matrix.md)). You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md).
 
 Install `whitehalo`, not `halo`: `pip install halo` is an unrelated package. `whitehalo` pulls the Halo image for your GPUs and runs Halo inside it, so nothing is compiled on your machine.
 
@@ -65,7 +65,7 @@ cp .env.example .env         # in your private copy: add HF_TOKEN, WHITECIRCLE_A
 whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -n 1 -- --report_to=none
 ```
 
-`whitehalo setup` pulls the release's image, `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or `:hopper-1.3.0`, and tags it for local use. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
+`whitehalo setup` pulls the release's image, `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or `:hopper-1.3.0`, and tags it for local use. Run `whitehalo launch` from the root of your private copy: there it mounts your checkout at `/workspace`, and anywhere else it runs the image's own Halo without your changes. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
 
 ## Tracks
 
@@ -77,18 +77,18 @@ A project is one of two kinds, and its track ID names the kind and the model.
 | `opt-gemma`, `ft-gemma` | Google DeepMind | Gemma |
 | `opt-mistral`, `ft-mistral` | Mistral | Mistral |
 | `opt-inkling`, `ft-inkling` | Thinking Machines | Inkling |
-| `opt-meta`, `ft-meta` | Meta | Muse |
+| `opt-meta`, `ft-meta` | Meta | Muse Glimmer or Muse Spark (not in Halo's [compatibility matrix](agent-docs/models/README.md#compatibility-matrix)) |
 | `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
-| `opt-hf`, `ft-hf` | HuggingFace | any other model on the Hub |
+| `opt-hf`, `ft-hf` | HuggingFace | `opt-hf`: the parts of Halo built on Hugging Face libraries; `ft-hf`: any other model on the Hub |
 
-- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory. You measure your change against the base commit, and we rerun your measurement from a clean checkout.
-- **Post-training (`ft-*`):** post-train a model with Halo so it gets measurably better at something useful. Your code, data and model are open by the final submission.
+- **Optimization (`opt-*`):** make Halo train the track's model faster or with less memory, without changing what it trains. You measure your change against the Halo commit you started from (`base_commit` in the manifest), and we rerun your measurement from a clean checkout. Submissions are ranked within one category and one GPU type, and the judges also score how small and modular the change is.
+- **Post-training (`ft-*`):** post-train a model with Halo so it gets measurably better at something useful. Your code, data and model have to be public by the final submission. Your training data must not overlap your eval: the judges check for duplicates and test on fresh items.
 
-Best-use prizes come on top of either kind. If your project uses Modal, Baseten, Nebius Token Factory, OpenRouter, Firecrawl, Lovable or White Circle, list them in `partner_tracks` in the manifest (`modal`, `baseten`, `nebius`, `openrouter`, `firecrawl`, `lovable`, `white-circle`) and in your writeup. A submission that does not use Halo cannot win.
+A project of either kind can also win a best-use prize from a partner. If your project uses Modal, Baseten, Nebius Token Factory, OpenRouter, Firecrawl, Lovable or White Circle, list them in `partner_tracks` in the manifest (`modal`, `baseten`, `nebius`, `openrouter`, `firecrawl`, `lovable`, `white-circle`) and in the "Platforms used" section of your writeup, with what ran there and how much. A submission that does not use Halo cannot win.
 
 ## How your work is recorded
 
-The GitHub App copies every branch you have pushed to your private copy about every 30 minutes, and notes when it first saw each one. That record is what shows who had a method first, so push as you go. A commit that sits only on your machine is not recorded.
+The GitHub App copies every branch you have pushed to your private copy about every 30 minutes, and notes when it first saw each commit. That record shows who had a method first, so push as you go. A commit that sits only on your machine is not recorded.
 
 The App sends you nothing: no comment, no status, no receipt. Silence after a push is normal.
 
@@ -102,16 +102,16 @@ Three things keep the record complete:
 
 Your submission is your final code in your public fork, with two files filled in:
 
-1. `competition/submission.yaml`, the manifest. The comments in the file say what goes in each field. Add no fields of your own: a key the file does not have makes the whole manifest unreadable.
-2. `competition/SUBMISSION.md`, one page that says in words what you did, what you measured and how to reproduce it. It also names the branch of your public fork that holds the final code.
+1. `competition/submission.yaml`, the manifest. The comments in the file say what goes in each field. Add no fields of your own: a key the file does not have makes the whole manifest unreadable. In your final commit, set `final_review: true`; section 7 of the file says which version is judged.
+2. `competition/SUBMISSION.md`, one page that says in words what you did, what you measured and how to reproduce it. It also names the branch of your public fork that holds the final code. To enter several tracks, hand in one branch per track, each with its own manifest and `competition/SUBMISSION.md`.
 
 Before the cutoff:
 
-1. Push the branch with your final code to your public fork (`git push public <branch>`). If you skipped the fork at setup, run the setup script again first.
-2. Publish your writeup at an address that opens without signing in, and put the address in `writeup`.
-3. For a post-training track, make your HuggingFace model and datasets public and post about the project on X.
+1. Publish your writeup, your public article about the project, at an address that opens without signing in, and put the address in `writeup`. The comment on `writeup` in the manifest lists what it covers.
+2. For a post-training track, make your HuggingFace model and datasets public, with cards that say they are for the White Circle Halo Competition. Post about the project on X with a link to your writeup, and put the post's address in `finetune.post`.
+3. If you skipped the fork at setup, run the setup script again. Then push the branch with your final code and the filled manifest to your public fork (`git push public <branch>`).
 
-Push well before 11:59 PM CET on Dec 10. What counts is when the App first sees the commit in your fork, not the date written in the commit.
+Push well before 11:59 PM CET on Dec 10, and push nothing after it, to GitHub or to HuggingFace. From Dec 8 the App reads your fork about every 30 minutes, and the date written in a commit does not count.
 
 Nothing checks the manifest for you while the competition runs. Read it once more before the cutoff: a misspelled track ID or a field of the wrong type is found only when we judge.
 
@@ -122,6 +122,7 @@ Nothing checks the manifest for you while the competition runs. Read it once mor
 - Credit other people's published work in `builds_on`. You are scored on what you add.
 - Share code inside your team only. Discussing ideas in public is fine.
 - Found a loophole in a benchmark or a rule? Do not use it. Report it privately to halo@whitecircle.ai.
+- A result counts only on the real workload. Code that detects the benchmark's inputs, shapes or timers, or caches outputs, does not count, and the final standings include runs on data you have not seen.
 - Any attempt to prompt-inject or manipulate the reviewers, human or automated, disqualifies the participant, with no appeal.
 - Public code and a public writeup are conditions for a prize.
 
