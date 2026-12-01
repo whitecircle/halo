@@ -112,10 +112,11 @@ if head and os.environ.get("FAKE_HEAD", "").startswith("data"):
 tail = out.parent.name.rpartition("-")[2]
 repeat = int(tail) if tail.isdigit() else 0
 parallel = 2 if head and os.environ.get("FAKE_HEAD") == "dp" else 1
+losses = [] if head and os.environ.get("FAKE_HEAD") == "no-loss" else [7.0] * 8
 out.write_text(json.dumps({
     "tokens_per_second_per_gpu": (1500.0 if head else 1000.0) + repeat,
     "peak_mem_allocated_gib": 10.0, "peak_mem_reserved_gib": 12.0, "time_to_first_step_s": 5.0,
-    "losses": [7.0] * 8, "grad_norms": [1.0] * 8, "measured_from_step": 6,
+    "losses": losses, "grad_norms": [1.0] * len(losses), "measured_from_step": 6,
     "batch_digests": {"0": ["b" + os.environ["REF_BATCH"]]}, "versions": {"torch": "2.11"},
     "world_size": 1, "data_parallel_size": parallel, "gpu_name": "test GPU", "argv": sys.argv[1:],
     "steps": os.environ["REF_STEPS"],
@@ -279,6 +280,16 @@ def test_run_refuses_launches_whose_data_parallel_size_is_not_the_rows(tmp_path,
     monkeypatch.setattr(data, "load_rows", lambda *args: {"r": _row(steps=8, dp=2)})
     with pytest.raises(ValueError, match="report 1 data-parallel ranks, the row has dp 2"):
         compare.run(_args(tmp_path, base, str(tmp_path / "dp2"), points="1024x1"))
+
+
+def test_run_writes_the_failed_verdict_of_a_head_that_logged_no_loss(tmp_path, monkeypatch):
+    _, base, _ = _checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "no-loss")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "no-loss"), points="1024x1")) == 1
+    point = json.loads((tmp_path / "no-loss" / "result.json").read_text())["points"][0]
+    assert point["checks"]["finite_loss"]["problems"] == [
+        f"head repeat {index}: logged no loss" for index in (1, 2, 3)
+    ]
 
 
 def test_run_refuses_too_few_repeats_and_a_base_without_the_kit_before_any_launch(tmp_path, monkeypatch):

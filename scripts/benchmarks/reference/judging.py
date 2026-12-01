@@ -267,13 +267,13 @@ def check_finite_losses(base_runs: Sequence[dict], head_runs: Sequence[dict]) ->
 
 def _signal_outside(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> list[str]:
     """Each head repeat's ``signals`` check problems, by the names the first base repeat logged; a repeat of either
-    side that lacks one of them is a problem too."""
+    side that did not log one of them once per step it trained is a problem too, and then no mean is compared."""
     names = sorted(base_runs[0].get("signals", {}))
     outside = [
-        f"{label} logged no {name}"
+        f"{label} logged {name} at {logged} of {run['num_steps']} steps"
         for label, run in _named_repeats(base_runs, head_runs)
         for name in names
-        if name not in run.get("signals", {})
+        if (logged := len(run.get("signals", {}).get(name, []))) != run["num_steps"]
     ]
     if outside:
         return outside
@@ -332,7 +332,8 @@ def judge_point(
     )
     if "batch_digests" in checks:
         results |= _digest_and_order_checks(base_runs, head_runs)
-    if "step1_loss" in checks:
+    # A repeat that logged no loss fails finite_loss, which names it.
+    if "step1_loss" in checks and all(r["losses"] for r in (*base_runs, *head_runs)):
         results["step1_loss"] = check_step1_loss(
             [r["losses"][0] for r in base_runs], [r["losses"][0] for r in head_runs]
         )

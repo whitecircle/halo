@@ -23,6 +23,7 @@ def _recording(
         "tokens_per_second_per_gpu": rate,
         "peak_mem_allocated_gib": 40.0,
         "time_to_first_step_s": 90.0,
+        "num_steps": len(losses),
         "losses": losses,
         "grad_norms": [1.0] * len(losses),
         "measured_from_step": 2,
@@ -374,10 +375,26 @@ def test_a_row_judges_each_signal_it_names_by_its_mean_over_every_step():
 
 
 def test_a_repeat_that_logged_no_signal_fails_the_signals_check():
-    base = [_recording(1000.0) | {"signals": {"logps/chosen": [-2100.0], "logps/rejected": [-2200.0]}}] * 3
-    head = [*base[:2], _recording(1000.0) | {"signals": {"logps/chosen": [-2100.0]}}]
+    base = [_recording(1000.0) | {"signals": {"logps/chosen": [-2100.0] * 3, "logps/rejected": [-2200.0] * 3}}] * 3
+    head = [*base[:2], _recording(1000.0) | {"signals": {"logps/chosen": [-2100.0] * 3}}]
     signals = judging.judge_point(Point(4096, 1), base, head, ["batch_digests", "signals"])["checks"]["signals"]
-    assert signals == {"pass": False, "outside": ["head repeat 3 logged no logps/rejected"]}
+    assert signals == {"pass": False, "outside": ["head repeat 3 logged logps/rejected at 0 of 3 steps"]}
+
+
+def test_a_repeat_that_logged_a_signal_at_some_steps_only_fails_before_any_mean_is_compared():
+    def run(values: list[float]) -> dict:
+        return _recording(1000.0) | {"signals": {"logps/chosen": values}}
+
+    base, checks = [run([-2100.0, -2101.0, -2099.0])] * 3, ["batch_digests", "signals"]
+    assert judging.judge_point(Point(4096, 1), base, base, checks)["checks"]["signals"]["pass"]
+    # Each short history's mean lies inside the band of the base's means: only its count can fail it.
+    short_head = judging.judge_point(Point(4096, 1), base, [run([-2100.0]), *base[:2]], checks)["checks"]
+    assert short_head["signals"] == {"pass": False, "outside": ["head repeat 1 logged logps/chosen at 1 of 3 steps"]}
+    short_base = judging.judge_point(Point(4096, 1), [run([-2100.0, -2101.0]), *base[1:]], base, checks)["checks"]
+    assert short_base["signals"]["outside"] == ["base repeat 1 logged logps/chosen at 2 of 3 steps"]
+    # A short history whose mean is outside too gives only its count: no mean is compared.
+    far = judging.judge_point(Point(4096, 1), base, [run([-2150.0]), *base[:2]], checks)["checks"]["signals"]
+    assert far == {"pass": False, "outside": ["head repeat 1 logged logps/chosen at 1 of 3 steps"]}
 
 
 @pytest.mark.parametrize("bad", [math.nan, math.inf])
@@ -388,8 +405,12 @@ def test_a_non_finite_loss_fails_every_training_row_whatever_its_checks(bad):
         verdict = judging.judge_point(Point(4096, 1), base, head, checks)
         assert verdict["checks"]["finite_loss"] == {"pass": False, "problems": [f"head repeat 3: step 2 logged {bad}"]}
         assert not judging.judge_row([verdict])["pass"]
-    no_loss = judging.judge_point(Point(4096, 1), [_recording(1000.0, [])] * 3, head[:1] * 3, ["batch_digests"])
-    assert no_loss["checks"]["finite_loss"]["problems"][0] == "base repeat 1: logged no loss"
+    for checks in (["batch_digests"], list(CHECKS)):
+        no_loss = judging.judge_point(Point(4096, 1), [_recording(1000.0, [])] * 3, head[:1] * 3, checks)
+        assert no_loss["checks"]["finite_loss"]["problems"][0] == "base repeat 1: logged no loss"
+        no_head_loss = judging.judge_point(Point(4096, 1), base, [*head[:2], _recording(2000.0, [])], checks)
+        assert no_head_loss["checks"]["finite_loss"] == {"pass": False, "problems": ["head repeat 3: logged no loss"]}
+        assert "step1_loss" not in no_head_loss["checks"] and not judging.judge_row([no_head_loss])["pass"]
     assert judging.judge_point(Point(4096, 1), base, head[:1] * 3, ["batch_digests"])["checks"]["finite_loss"]["pass"]
 
 
