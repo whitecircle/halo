@@ -1,0 +1,53 @@
+# gpt-oss-20b full SFT, EP8 x TP2 on 8 GPUs: the `make bench` row "gpt-oss-20b EP8 x TP2"
+# (tests/gpu/profiling/run_baseline_benchmarks.sh) on canonical rows, on the BF16 mirror it loads.
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+# aux_loss is what auto resolves to for gpt_oss; the hub config's router_aux_loss_coef of 0.9 would dominate the loss.
+moe_balancing: aux_loss
+model_init_kwargs:
+  output_router_logits: true
+  router_aux_loss_coef: 0.001
+reset_sinks: true
+use_liger_kernel: true
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+assistant_message_template: <|start|>assistant<|channel|>final<|message|>
+use_peft: false
+use_grouped_gemm: true
+save_sharded_ep: false
+expert_parallel_size: 8
+ep_scope: node
+tensor_parallel_size: 2
+ep_lazy_loading: true
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+# 1.0e-05 as in the Gemma 4 comparison protocol (scripts/benchmarks/gemma4_sft); the recipe trains at 2.0e-05.
+learning_rate: 1.0e-05
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

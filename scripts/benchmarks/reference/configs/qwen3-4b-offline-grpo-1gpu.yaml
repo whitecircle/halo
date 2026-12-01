@@ -1,0 +1,38 @@
+# Offline GRPO on Qwen3-4B on one GPU, full fine-tune. No Qwen3 dense offline recipe ships: the offline GRPO
+# keys of examples/grpo/offline/ministral3/offline-grpo-ministral3-8b-gsm8k.yaml, the dense recipe without EP.
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+use_peft: false
+loss_type: dapo
+initial_min_log_prob: -0.5
+max_prompt_length: 512
+max_completion_length: ${REF_SEQ}
+learning_rate: 5.0e-06
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true
