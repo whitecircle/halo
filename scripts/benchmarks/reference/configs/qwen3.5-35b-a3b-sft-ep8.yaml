@@ -1,0 +1,51 @@
+# Qwen3.5 35B-A3B full SFT, EP=8 on 8 GPUs. Derived from examples/sft/qwen3_5/qwen3.5-35b-a3b-ultrachat-ep.yaml.
+model_name_or_path: Qwen/Qwen3.5-35B-A3B
+model_revision: 59d61f3ce65a6d9863b86d2e96597125219dc754
+moe_balancing: bias_update_transient
+use_peft: false
+expert_parallel_size: 8
+fp32_router: true
+fp32_experts: true
+fp32_non_ep_params: true
+attn_implementation: flash_attention_2
+use_grouped_gemm: true
+ep_lazy_loading: true
+save_sharded_ep: false
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+assistant_message_template: "<|im_start|>assistant\n"
+pad_token: <|endoftext|>
+eos_token: <|im_end|>
+# ultrachat is multi-turn; the instruct template rejects more than one user turn.
+chat_template: jinja-templates/qwen3/qwen3-multiturn.jinja
+force_chat_template: true
+# 1.0e-05 as in the Gemma 4 comparison protocol (scripts/benchmarks/gemma4_sft); the recipe trains at 5.0e-06.
+learning_rate: 1.0e-05
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

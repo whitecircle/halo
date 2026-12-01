@@ -1,0 +1,42 @@
+# SMPO on gpt-oss-20b, EP=8 on 8 GPUs.
+# Derived from examples/preference/gptoss/smpo-gptoss-20b-tulu3-prefmix-ep.yaml: every key but its run keys.
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+attn_implementation: flash_attention_4
+expert_parallel_size: 8
+beta: 1.0
+target_margin: 0.4
+initial_margin: 0.2
+chosen_sft_ratio: 0.75
+loss_type: smooth_lower_bound
+gradient_checkpointing: false
+learning_rate: 5.0e-06
+max_length: ${REF_SEQ}
+max_prompt_length: 2048
+use_peft: false
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

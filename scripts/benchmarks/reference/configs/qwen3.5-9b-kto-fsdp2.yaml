@@ -1,0 +1,40 @@
+# KTO on Qwen3.5-9B, FSDP2 on 8 GPUs. The kto loss needs a batch of 2 or more (TRL raises at batch 1).
+# Derived from examples/preference/qwen3_5/kto-qwen3.5-9b-kto-mix-14k.yaml.
+model_name_or_path: Qwen/Qwen3.5-9B
+model_revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+use_peft: false
+attn_implementation: sdpa
+beta: 0.1
+desirable_weight: 1.0
+undesirable_weight: 1.0
+loss_type: kto
+max_length: ${REF_SEQ}
+remove_unused_columns: false
+learning_rate: 5.0e-07
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

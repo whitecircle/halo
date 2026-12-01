@@ -1,0 +1,40 @@
+# SDPG self-distillation on Gemma 4 26B-A4B, EP=8 on 8 GPUs.
+# Derived from examples/distillation/gemma4/self-distill-gemma4-26b-a4b.yaml: every key but its run keys.
+model_name_or_path: google/gemma-4-26B-A4B-it
+model_revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+attn_implementation: sdpa
+moe_balancing: none
+conversation_field: messages
+expert_parallel_size: 8
+sdpg_beta_warmup_steps: 50
+sdpg_beta_decay_steps: 100
+assistant_message_template: '<|turn>model
+
+  '
+learning_rate: 1.0e-05
+max_length: ${REF_SEQ}
+pad_token: <pad>
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true
