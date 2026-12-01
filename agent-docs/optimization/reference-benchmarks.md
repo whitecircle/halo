@@ -246,7 +246,8 @@ repeat, not only the median:
   It fails when a change alters which tokens a rank trains, their labels, their order or the row boundaries.
   Reference log-probabilities a run computes itself count by name only, so a head whose batches carry them where
   the base's do not, because it moved the reference forward out of the step, fails too.
-- `order` and `data`: every trained row is a canonical row, in the base's order, with its canonical labels.
+- `order` and `data`: every trained row is a canonical row, in the base's order, with its canonical labels and,
+  in a KTO row, its canonical desirability.
 - `step1_loss`: each head repeat's first loss lies inside the base repeats' range, widened by 1% of their median or
   twice their spread, whichever is larger. It fails when the forward computes something else.
 - `loss_band`: from step 2 on, each step lies inside the base's range at that step, widened by 5% or twice the spread.
