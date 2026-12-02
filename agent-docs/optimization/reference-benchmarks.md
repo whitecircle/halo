@@ -147,11 +147,15 @@ offline GRPO row on one GPU widened its point's noise margin to 16%. Every SFT r
 and warms up once per run.
 
 Every launch starts cold: its results, datasets cache and output directory are deleted first. A CPU row's launch
-also runs in an empty `HOME`, `XDG_CACHE_HOME` and `TMPDIR` of its own, the `TMPDIR` a short directory under the
-system temp directory, so it reads nothing an earlier launch wrote. A launch that runs out of GPU memory counts as
-"does not fit" for that side; any other failure stops the driver with the end of the log. Run the same command again
-to resume. A finished launch is read back when the commits, the head state, the kit files and the rendered config are
-unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
+also runs in an empty `HOME`, `XDG_CACHE_HOME` and `TMPDIR` of its own, with `HALO_DATA_ROOT` inside that `HOME`, and
+reads the sample through a hard link in its own directory, or a copy where the filesystem has no hard links. What an
+earlier launch wrote in those directories or beside its input is gone. Its `TMPDIR` is a short directory under the
+system temp directory. The rest of the machine is not reset, so a file a launch writes elsewhere, such as in
+`/var/tmp` or `/dev/shm`, is there for the launches after it. The `cold_launches` check under
+[How a point is judged](#how-a-point-is-judged) says which such caches a run shows. A launch that runs out of GPU
+memory counts as "does not fit" for that side; any other failure stops the driver with the end of the log. Run the
+same command again to resume. A finished launch is read back when the commits, the head state, the kit files and the
+rendered config are unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
 `TOKENIZERS_PARALLELISM`, `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` and the like) and, for a CPU row, the CPUs its
 launches pin.
 
@@ -159,10 +163,14 @@ Ctrl-C, or a SIGINT sent to the driver alone, stops the running launch and every
 workers included, before the driver exits. SIGTERM, which a plain `kill` sends, or SIGKILL ends the driver alone and
 leaves the launch running.
 
-After the last launch, `run` hashes the base tree and the row's data again, and the run fails when a launch changed
-either. It stops when the launches report another data-parallel size than the row's `dp`, because the rate counts
-each data-parallel rank's micro-batches once. `run` exits 0 when every check passed and writes `result.json` to
-`--out`.
+Every launch can write into the base tree under `--root`, so `run` hashes it again before each launch starts and after
+the last one. A launch that changed a file of the base tree, or added one Python could import there (a module,
+bytecode, a `.pth` file, a shared library or a symbolic link), stops the driver before the next launch, and a change
+by the last launch fails the run. After the last launch `run` hashes the row's data too, and a changed copy fails the run. Every
+launch and the data build run with `PYTHONDONTWRITEBYTECODE=1` and the driver writes no bytecode either, so the hash
+counts Python's bytecode caches. A `.pyc` file in the base tree was put there by a launch, and Python would load it.
+`run` stops when the launches report another data-parallel size than the row's `dp`, because the rate counts each
+data-parallel rank's micro-batches once. `run` exits 0 when every check passed and writes `result.json` to `--out`.
 
 `measure <row> --point <seq>x<batch>` launches the tree it runs from once, at one point with an integer batch. It
 needs no git and no base, and a CPU row takes no `--point`. It makes no warm-up launch, so the first `measure` in a
@@ -173,7 +181,7 @@ each with its own `--out` and `--root`, so neither reads the other's data or fil
 
 - the row, the point, the unit, the `rate` and the launch's `seconds`;
 - `batch_digests_sha256`, which two trees share when they trained the same rows;
-- the data's sha256 and the sha256 of every kit file;
+- the data's sha256 and the sha256 of every kit file, a link by the path it names;
 - for a training row, peak memory, time to the first step and the step-1 and last losses.
 
 ```bash
@@ -191,22 +199,26 @@ python scripts/benchmarks/reference/compare.py rl gpt-oss-20b-online-grpo-ep2 --
 `report <dir>` prints the result table of a `run` or `rl` again, then the result block, or the reasons there is none.
 The block exists only for a run that passed every check, measured every point of the row and no other, and used the
 base's copy of every kit file, the row's config among them: the base launches with the head's config, so a changed
-config would change the workload of both sides. An A/A run of a tokenization row on a shared host, whose other
-jobs widened the point's margin to 29%, past the 7% between the medians, printed:
+config would change the workload of both sides. The kit files are every file and symbolic link under
+`scripts/benchmarks/reference/` in either tree, bytecode caches aside, and the two helpers in `tests/common/` that
+export the base tree. A link counts by the path it names, and a file only the head has counts as a changed one. Both
+sides run the head's copy of `recording.py` or `preparation.py`, and Python imports a module or package beside a
+script before the standard library's. An A/A run of an 8-worker copy of `qwen3-4b-data-processing-cpu16` on a shared
+host, whose other jobs widened the point's margin to 9.6%, past the 3.9% between the medians, printed:
 
 ```text
-qwen3-4b-tokenization-cpu16: base 58069dee9b93, head 58069dee9b93
-CPU only: 16 map workers on CPUs 0-15
-point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   3,265,200.5         3,044,861.7    1.000  inputs ok, batch_digests ok (within noise)
+qwen3-4b-data-processing-cpu8: base f338907c1046, head f338907c1046
+CPU only: 8 map workers on CPUs 16-23
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       1,440.7             1,496.4    1.000  inputs ok, batch_digests ok, cold_launches ok (within noise)
 gain (geometric mean over 1 of 1 points): 1.000 (+0.0%, 0 points outside noise)
 
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: rows per second over the whole pinned text sample, on 8 pinned CPUs
+  unit: rows/s
   repeats: 3
-  baseline: 3265200.5
-  value: 3265200.5
+  baseline: 1440.7
+  value: 1440.7
   ...
 ```
 
@@ -215,7 +227,16 @@ none and its block has no `seed`. `baseline` is the geometric mean of the base m
 times the gain. `points` lists every point of the row that both sides fit, with both medians. `conditions` names the
 row, the repeats, the base commit, the gain, the points within noise, the points a side does not fit, the checks that
 passed and, for a training row, the peak memory and the median time from launch to the end of step 1 of both sides. A
-head that moves work out of the steps into its start shows there, since the rate counts only the measured window.
+head that moves work out of the steps into its start shows there, since the rate counts only the measured window. For
+a training row that lists neither `loss_band` nor `loss_mean`, `conditions` also says that none of its checks can see
+the optimizer update. Whoever judges the block then reads the diff for any change to what a training step computes
+after step 1.
+
+For a CPU row, `conditions` gives the median seconds from launch to exit of each side, the seconds of the head's
+warm-up launch, and the head's warm-up ratio in the clock (`cold_launches`). A launch's seconds include the tree's
+imports and its config parse, which run before the clock. A head whose clock reads far faster than its launches moved
+work out of the clock: on one such head the gain read 143.6 while the median launch took 85.7 s on the base and 91.0 s
+on the head. A head whose warm-up runs far longer than its measured launches keeps something between them.
 
 ## How a point is judged
 
@@ -238,7 +259,7 @@ slowdowns included. A point the base fits and the head does not fails the row, a
 some repeats only. A point only the head fits is listed in `points_fit_on_head_only` and stays out of the gain.
 
 A training row lists the checks its method supports, `batch_digests` always among them. Each check judges every
-repeat, not only the median:
+repeat, not only the median, and `loss_mean` judges the head's repeats together against the base's:
 
 - `batch_digests`: every repeat of both sides trains the same micro-batches as the first base repeat, rank by rank.
   The digest covers token ids and labels at attended positions with per-row counts, and float tensors from the
@@ -250,11 +271,17 @@ repeat, not only the median:
   in a KTO row, its canonical desirability.
 - `step1_loss`: each head repeat's first loss lies inside the base repeats' range, widened by 1% of their median or
   twice their spread, whichever is larger. It fails when the forward computes something else.
-- `loss_band`: from step 2 on, each step lies inside the base's range at that step, widened by 5% or twice the spread.
-  It fails when the update changes by more than that.
-- `loss_mean`: the mean loss of steps 2 to the end lies inside the range of the base repeats' means, widened by the
-  larger of 0.5% of their median and three times that range. It catches a small drift on every step that each
-  step's band admits.
+- `loss_band`: from step 2 on, each step lies inside the base's range at that step, widened by a share of the base's
+  median or a multiple of the range, whichever is larger. Step 2, the first loss an update shaped, takes 5% or twice
+  the range at every point. From step 3 on, a point that the row gives a `loss_band_floor` in `rows.yaml` takes that
+  floor or twice the range, and any other point takes 5% or 35 times the range. It fails when the update moves one
+  step by more than that.
+- `loss_mean`: the mean loss of steps 2 to the end, averaged over the head's repeats, may differ from the same average
+  over the base's repeats by 0.5% of the base's or by `k * s * sqrt(2 / n)`, whichever is larger. Here `n` is the
+  repeats per side, `s` pools the two sides' sample variances of their repeats' means, and `k` is 4.55 at 3 or 4
+  repeats per side and 3.2 from 5 on. It catches a small drift on every step that each step's band admits. Repeats
+  that agree to the bit give `s = 0`, so the 0.5% floor alone applies. The check refuses two sides of different sizes
+  or fewer than 3 repeats each, which `run` never gives.
 
 The offline GRPO rows list `step1_loss` and `loss_mean` but no `loss_band`, because their per-step loss sits near
 zero and changes sign: on gpt-oss-20b at EP8, identical launches differed by up to 0.07 at one step against a median
@@ -267,43 +294,91 @@ Its first loss is ln 2 on every launch whatever the forward computes, since fres
 sums themselves agreed to 0.6% between those launches, so a DPO row names them as `signals` (`logps/chosen` and
 `logps/rejected`) and lists the `signals` check: `recording.py` records each per step, and a launch that never logs
 one fails. A repeat of either side that did not log one once per step it trained fails the check before any mean is
-compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened as for
-`loss_mean`. The SMPO and KTO rows name the same two scalars, which their trainers log at every step. The reward
-rows log no scalar but the loss, so they check the data alone.
+compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened by 1.25% of
+their median or three times the range, whichever is larger. The SMPO and KTO rows name the same two scalars, which
+their trainers log at every step. The reward
+rows log no scalar but the loss. Two identical launches of `gpt-oss-20b-reward-ep8` gave the same first loss,
+2.85938, so that row lists `step1_loss`. `gemma4-26b-a4b-reward-ep8` has one GPU launch on record, so it checks the
+data alone.
 
-These signals follow the data more than the update. So the preference and reward rows hold the head to the base's
-data, a finite loss and, but for reward, the same logged log-probabilities, and none of them shows that a head trains
-the same way: a skipped or changed update can pass.
+These signals follow the data more than the update. The preference and reward rows hold the head to the base's data,
+a finite loss, the logged log-probabilities on the preference rows and the first loss on the gpt-oss-20b reward row.
+None of these shows that a head trains the same way, so a skipped or changed update can pass.
 
-The classification and embedding rows judge no loss either. Two identical launches of the gpt-oss-20b classification
-row gave mean losses of 0.524 and 0.620, and the classification rows check the data alone, as the reward rows do.
-Between two identical launches of the gpt-oss-20b embedding row, the mean loss moved 2.17% while `embed/mrr` and
-`embed/std`, which the embedding trainer logs at every step, agreed to 0.03% and 0.05%. The embedding rows name those
-two as `signals`. Both sit near saturation, so they guard the forward pass and not the update.
+The classification and embedding rows judge no loss after step 1 either. Two identical launches of the gpt-oss-20b
+classification row gave mean losses of 0.524 and 0.620 and the same first loss, 2.73420, so the row checks its data
+and `step1_loss`. Between two identical launches of the gpt-oss-20b embedding row, the mean loss moved 2.17% while
+`embed/mrr` and `embed/std`, which the embedding trainer logs at every step, agreed to 0.03% and 0.05%. The embedding
+rows name those two as `signals`. Both sit near saturation, so they guard the forward pass and not the update. Each
+embedding row's first loss repeated on identical code: 1.96239 on gpt-oss-20b and 2.38332 on Gemma 4, two launches
+each at the same Halo code and config. Both embedding rows list `step1_loss` too.
 
 Every training row also runs `finite_loss`, whatever its checks: each repeat of either side must log a finite loss
 at every step, and the check names the first step that does not. The gradient norm is reported per launch as
 `grad_norm_median` and never judged, because on identical code it spikes 1.1 to 3.3 times at single steps.
 
-How wide the loss checks are depends on the model, since each band widens with the base's own scatter. Between
-identical launches on one 8x B300 node, the mean loss over steps 2 to the end moved 0.09% on gpt-oss-20b at EP8, 0.03%
-on Nemotron 3.5 Lightning at EP8 and 0.02 to 0.08% on Qwen3-4B, so the 0.5% floor sets their `loss_mean` band. It
-moved 1.2 to 1.7% on Gemma 4 26B-A4B at EP8, which widens that row's band to about 5% on each side of the base range
-(three times 1.7%, computed).
+The loss checks are fitted to identical launches on one 8x B300 node in the Halo 1.3.0 image. The spread below is
+the largest value less the smallest over the median, and the worst step is the widest of steps 3 to the end:
 
-One step's loss moved up to 0.6% on gpt-oss-20b, 2.5% on Qwen3-4B and 5.1% on Gemma 4. `loss_band` therefore keeps
-its 5% floor on the first two and widens to about 10% on Gemma 4 (twice 5.1%, computed). On Gemma 4 the training
-checks rest on the first steps: a learning rate scaled by 1.25 on `gemma4-26b-a4b-sft-ep2` failed `loss_band` at step
-2 and passed `loss_mean`, so a change that acts only in later steps can pass there. `full_determinism` would narrow
-the scatter, but it measures a slower path, so the rows leave it off.
+| Row, point | Launches | Mean of steps 2 to the end | Step 2 | Worst step | `loss_band_floor` |
+|---|---|---|---|---|---|
+| `gemma4-26b-a4b-sft-ep2`, 1024x1 | 24 | 2.85% | 1.52% | 19.3% | 0.245 |
+| `gpt-oss-20b-sft-ep2`, 1024x1 | 24 | 1.17% | 1.10% | 7.0% | 0.09 |
+| `qwen3-4b-sft-1gpu`, 1024x1 | 19 | 0.30% | 0.27% | 8.3% | 0.105 |
+| `gpt-oss-20b-sft-ep8`, 1024x1 | 8 | 0.48% | 0.56% | 2.2% | 0.05 |
+| `gpt-oss-20b-sft-ep8`, 4096x1 | 27 | 0.15% | 0.28% | 0.70% | 0.05 |
+| `qwen3-4b-sft-1gpu`, 4096x1 | 74 | 0.08% | 0.32% | 2.8% | 0.05 |
+| `gemma4-26b-a4b-sft-ep8`, 4096x1 | 6 | 1.67% | 0.27% | 5.1% | none |
+| `gpt-oss-20b-offline-grpo-ep8`, 6144x8 | 12 | 1.73% | 0.61% | no band | none |
 
-On `qwen3-4b-sft-1gpu`, a learning rate scaled by 1.5, 1.25 or 1.1 failed `loss_mean`, a reversed data order failed
-`batch_digests`, `order`, `step1_loss` and `loss_band`, and another attention kernel that trained the same tokens
-passed every check.
+Each `loss_band_floor` is 1.25 times its row's worst step, rounded up to 0.5% and never under 5%. `k` is the 99th
+percentile of what draws of 3 and of 5 identical launches per side needed; at 3 against 3 it sits near Student's t at
+1% with 4 degrees of freedom, 4.60. Step 2 keeps one rule at every point, because it scatters 1.5% at most while a
+later step scatters up to 19%, and every learning-rate change tried at 1,024 tokens moved step 2 outside the range of
+the identical launches.
 
-A CPU row has two checks. `batch_digests` holds one digest per 256 output rows, so one changed id, a moved row
+Under these rules identical code failed `loss_mean` in under 1% of draws and `loss_band` in none, at every row and
+point above. The worst were Gemma 4 EP2 at 1,024 tokens, 0.5% of 20,000 draws of 3 repeats per side and 0.8% at 5,
+and the gpt-oss-20b offline GRPO row, 0.6% and 0.8% of every split. On 8 identical launches of the gpt-oss-20b
+embedding row, `embed/mrr` and `embed/std` spread 0.74% and 1.21%, and the log-probability sums of 8 SMPO launches
+0.78%. No split of 3 against 3 failed `signals`, where the 0.5% floor `loss_mean` uses failed 18.8% and 6.8% of them.
+
+Heads with a learning rate scaled by 1.1, 1.25 or 1.5, or with every second optimizer step skipped, failed a loss
+check in every draw on `qwen3-4b-sft-1gpu` at 1,024 and 4,096 tokens, `gemma4-26b-a4b-sft-ep2` at 1,024 and 4,096
+tokens and `gpt-oss-20b-sft-ep2` at 1,024 tokens, but for one. On `gpt-oss-20b-sft-ep2` at 1,024 tokens a learning
+rate scaled by 1.1 moved the mean loss 1.37%, about as far as identical launches scatter there, and failed in about
+three of four draws at 3 repeats and in every draw at 5. A reversed data order failed `batch_digests`, `order`,
+`step1_loss`, `loss_band` and `loss_mean`, and another attention kernel and a 20 ms sleep per step passed every
+check. Run `--repeats 5` when your change could move the loss by about as much as the row's identical launches
+scatter.
+
+The constants were fitted and verified on the same launches, all on one B300 node. Another GPU type or a busier host
+can scatter more, and identical code may then fail more often than 1 in 100. Only the six points the table gives a
+floor have one. At any other point the steps from 3 on get 35 base ranges, which leaves step 2 and `loss_mean` to
+catch a change. Judged as if their rows gave no floor, the controls above at 1,024 tokens failed in about the same
+share of draws, 76% for the learning rate scaled by 1.1 on `gpt-oss-20b-sft-ep2` and every draw for the rest. A
+learning rate scaled by 1.25 on `gemma4-26b-a4b-sft-ep2` at 4,096 tokens failed `loss_band` at step 2 alone and passed
+`loss_mean`, so on Gemma 4 a change that acts only in later steps can pass. No changed update was tried on an 8-GPU
+row, an offline GRPO row or a row that checks `signals`. `full_determinism` would narrow the scatter, but it
+measures a slower path, so the rows leave it off.
+
+A CPU row has three checks. `batch_digests` holds one digest per 256 output rows, so one changed id, a moved row
 boundary or a swapped row fails it. `inputs` fails unless every repeat used the same tokenizer, sample, worker count,
-pinned CPUs and digested columns.
+pinned CPUs and digested columns. `cold_launches` fails when the head's discarded warm-up launch, the first launch of
+the run, spent more than 4 times the median of the head's measured launches inside the clock. A cache that the
+warm-up pays for inside its clock and the measured launches read makes the warm-up the slow one. The base's ratio is
+recorded and not judged, because the base is the reference commit and a cache of its own would only lower the head's
+gain. A resumed run warms both sides up again before the first launch it runs, in `warm-up-<side>-resumed` for a side
+whose warm-up had started. The check judges the head's first warm-up, since a second one could read what the first
+left. A run stopped during the head's warm-up has none to judge and fails the check.
+
+The limit sits above what a busy host does to identical code. On a shared host, warm-ups of unchanged code on the
+Qwen3-4B CPU rows at 4 to 10 workers took 0.81 to 1.45 times their side's median in the clock. In two A/A runs, a
+co-tenant that loaded the SMT siblings of the pinned CPUs during both warm-ups raised the ratio to 1.77 and 2.03 on
+the head and to 2.15 and 2.71 on the base. Heads whose warm-up built a whole cache took 9.2 to 27.7 times. A smaller
+cache passes: one that saved about 30% of the tokenize stage read 1.30 and 1.29 times faster in two runs, with warm-up
+ratios of 1.42 and 1.58. So does a cache the warm-up builds before its clock starts, which only the warm-up's seconds
+from launch to exit in the result block show. `result.json` records each side's warm-up seconds, median and ratio.
 
 ## Rows
 
@@ -320,9 +395,10 @@ The step-time rows each run on one node:
   the Qwen3-4B rows 100, and check the data and the loss.
 - SMPO, DPO and reward on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning (EP8, no reward row on Nemotron), and KTO
   on Qwen3.5-9B (FSDP2): 4,096 tokens, 100 steps, at batch 4 on EP8 and from batch 2 up to the largest batch on
-  FSDP2. They check the data and, but for the reward rows, the logged signals.
+  FSDP2. They check the data and, but for the reward rows, the logged signals; the gpt-oss-20b reward row checks
+  its first loss.
 - Classification on gpt-oss-20b and embedding on gpt-oss-20b and Gemma 4 (EP8, batch 8 and the largest batch, 100
-  steps): data and, for embedding, the logged signals.
+  steps): data, the first loss and, for embedding, the logged signals.
 - Self-distillation on gpt-oss-20b and Gemma 4 (EP8, 4,096 and 16,384 tokens, 25 steps): data and loss.
 - Offline GRPO at 6,144 tokens and batch 8, 100 steps, on gpt-oss-20b, Gemma 4, Nemotron 3.5 Lightning and Mistral
   Small 4 (EP8), and on Qwen3-4B on one GPU (batch 1 and 8): data and loss.
@@ -336,9 +412,21 @@ one 8-GPU node unless ETP fills it
 
 Data-processing and tokenization rows run `preparation.py` on CPU over the same text sample, with the shared config
 `configs/preparation-fineweb-edu.yaml`: the packed raw-text bake of `scripts/before_training/prepare_dataset.py`.
-Data processing times the whole bake and reports input rows per second; tokenization times the tokenize stage alone
-and reports tokens per second. The row pins 16 map workers, and `preparation.py` holds the process to the first 16
-CPUs it may use, so both sides get the same cores.
+Data processing times the whole bake, until the kit has read the published artifact back, and reports input rows per
+second. Tokenization times the tree's tokenizer load, the sample's load and the tokenize stage together and reports
+tokens per second. Work moved from one of them into another changes nothing, and `load_s` records the loads' share.
+In both modes the tree loads its tokenizer inside the clock, and the kit reads the tokenizer's files and the sample
+once before it, so every launch finds them in the page cache. The tree's imports and its config parse, which already
+holds the sample's and the tokenizer's paths, run before the clock. Work done there is not in the rate, so the result
+block prints the seconds of the whole launches beside it.
+
+The row pins 16 map workers, and `preparation.py` holds the process to the first 16 CPUs it may use, so both sides
+get the same cores. A launch fails when the work inside its clock used more CPU seconds than its pinned CPUs give in
+that time, times 1.05, plus one second. The count takes the process, every worker it has reaped and every process
+still running below it when the clock stops, so a pool kept past the clock counts too. Only a process or thread that
+left the pinned CPUs can use more than one CPU second per second per pinned CPU. On a shared host, launches of
+unchanged code on the Qwen3-4B CPU rows at 4 and 8 workers used 0.56 to 0.94 of what their pinned CPUs give. Each
+launch's result records `cpu_seconds`.
 
 Each tokenizer has one row of each, `<model>-data-processing-cpu16` and `<model>-tokenization-cpu16`: gpt-oss-20b,
 gemma4-26b-a4b, mistral-small-4, nemotron-3.5-lightning, inkling2-small (whose tokenizer Inkling-2-Mini shares) and
@@ -398,8 +486,13 @@ launch in `launch_seconds`.
 - DPO and SMPO on a dense model. The kit covers them on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning instead.
 - A full fine-tune of Inkling-2-Mini. No recipe or measurement exists for it, so its row is LoRA.
 - The rows of 25 steps hold `loss_band` and `loss_mean` to steps 2 to 25 only. The preference, reward,
-  classification and embedding rows check their data, a finite loss and, but for reward and classification, their
-  logged signals: none of that shows a skipped or changed update.
+  classification and embedding rows check their data, a finite loss, the first loss where identical launches
+  repeated it and, but for reward and classification, their logged signals. None of that shows a skipped or changed
+  update, or any other change to what a step computes after step 1, and their result block says so.
+- A cache a CPU row's head keeps from one of its launches for the next, when it saves less than the `cold_launches`
+  limit or its cost lands before the warm-up's clock ([How a point is judged](#how-a-point-is-judged)). It lives
+  within one run, so a container per run does not clear it. The result block's launch seconds and warm-up ratio are
+  where it shows.
 - Teacher distillation. `scripts/training/distillation/teacher_distill.py` renders raw chat rows itself and cannot
   read the token rows the kit builds.
 - The rate of an RL row. Two identical launches of `gpt-oss-20b-online-grpo-ep2` repeated their seconds per sync to
@@ -410,6 +503,40 @@ launch in `launch_seconds`.
 - A busy GPU or host. The driver counts the GPUs and CPUs it may use, not the other processes on them.
 - Canonical data pinned per row. Only the offline GRPO rows pin their data's sha256 in `rows.yaml`; every other row
   holds its data to the record its own build wrote, so measure two trees with separate `--root` directories.
+
+### What a rerun has to isolate
+
+The kit judges what one run shows from inside one machine, and the code that does it is part of the tree it measures.
+It does not enforce the following, so a rerun on a clean machine sets each one up itself.
+
+- A container per run. The kit resets a launch's own directories but not the rest of the machine, and `cold_launches`
+  sees a cache only when the head's warm-up paid for it inside its clock. A rerun starts each run in a fresh container
+  that shares no IPC namespace with the host, so `/dev/shm` holds nothing from an earlier run. For a CPU row the
+  container's CPU set is exactly the row's worker count: the CPU-seconds count misses a process that has left the
+  launch's process tree, and its limit lets the measured work use 5% more than its pinned CPUs give, plus one CPU
+  second.
+- A fresh `--root`. `run` reuses a base tree, data and a sample it finds in the root when they match their records.
+- A fresh clone, mounted read-only. The kit hashes neither the Hugging Face cache nor the files git ignores in the
+  checkout, so a rerun mounts both read-only. A checkout that holds bytecode caches starts its launches sooner than
+  the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
+  without them and 17.8 s with them, 5 runs each.
+- Data built from the base. `run` builds missing data with the head's own Halo, and it accepts data already in the
+  root. A rerun builds the row's data with `compare.py data <row> --root <root>` from a checkout of the base commit
+  before it starts `run` from the head.
+- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, so a
+  rerun checks with its own git that `git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common`
+  prints nothing. The driver also runs code of the head's checkout outside those paths: `tests/__init__.py`, an
+  `__init__.py` the head adds to `scripts/` or `scripts/benchmarks/`, and `halo.env` and `halo.hardware` with what
+  they import. Whoever judges reads changes to those in the diff.
+- Five repeats. At 3 repeats per side a noisy point widens its own margin
+  ([How a point is judged](#how-a-point-is-judged)), so a rerun passes `--repeats 5` where the gain is under 5% or a
+  point's launches scatter.
+- A frozen reference scored before the measured window. On the DPO and KTO rows no check catches it: on a CPU
+  stand-in of a DPO row it read about 1.3 times faster, and it was not measured on a GPU. The result block's median
+  time from launch to the end of step 1 is where it shows.
+- Processes a launch leaves running. `run` waits for a launch's main process and stops nothing it leaves behind. Such
+  a process runs on through the later launches, outside every check: the CPU-seconds count misses it once it has left
+  the launch's process tree, and the base tree is hashed only between launches.
 
 ## Adding a row
 
@@ -423,4 +550,5 @@ launch in `launch_seconds`.
 4. Run `pytest -m cpu tests/cpu/benchmarks/` in the image. `test_reference_configs.py` parses every config with its
    script's own parser at the row's rank count and checks its layout, its recipe and its protocol block.
 5. Run `data`, then an A/A `run` with the base set to your own commit on the target GPUs: every check passes and every
-   speedup is 1.0.
+   speedup is 1.0. Where identical launches of a point fail `loss_band` after step 2, measure 8 or more of them and
+   give the point a `loss_band_floor` the way [How a point is judged](#how-a-point-is-judged) derives one.
