@@ -3,6 +3,7 @@ storage width or batching), Halo's packed raw-text bake and tokenize stage diges
 tokenizer backend that agrees, the refusals (no text column, no rows, a warm cache, a tampered sample) and the result
 keys the driver reads."""
 
+import itertools
 import json
 import os
 import random
@@ -10,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,7 +23,6 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import GraniteConfig, PreTrainedTokenizerFast
 
 from halo.data.preprocessed import prepare_dataset_tool
-from halo.hardware import available_cpu_count
 from scripts.benchmarks.reference import compare, judging, launching, preparation
 from scripts.benchmarks.reference.rows import CLOCK_KEYS, PREPARATION_UNITS, RATE_KEYS, sample_path
 from tests.cpu.benchmarks.reference_stand_ins import _apply_affinity
@@ -288,14 +290,14 @@ def test_work_held_to_its_pinned_cpus_passes_and_work_past_them_fails_loud():
         )
 
 
-# Workers that leave the pinned CPU for every CPU the test may use, each using 1.5 CPU seconds.
+# Four workers that leave the pinned CPU for every CPU the test may use, each using one CPU second.
 WIDENING_WORKERS = """
 import os, time
 os.sched_setaffinity(0, {cpus})
 children = []
-for _ in range({count}):
+for _ in range(4):
     if (pid := os.fork()) == 0:
-        while time.process_time() < 1.5:
+        while time.process_time() < 1.0:
             pass
         os._exit(0)
     children.append(pid)
@@ -307,21 +309,20 @@ for pid in children:
 def test_a_stage_whose_workers_widen_their_affinity_past_the_pin_fails_the_launch(
     runner, tmp_path, model_dir, sample, monkeypatch
 ):
-    """Workers that leave the pinned CPU for every CPU the process may use take more CPU seconds than one CPU gives,
-    which the launch refuses, naming the cause."""
-    # The quota counts, not the affinity set: workers held to one CPU's quota never pass what one CPU gives.
-    available = available_cpu_count()
-    if available < 3:
-        pytest.skip(f"this process may use {available} CPUs; widening past one pinned CPU needs three")
+    """Workers that leave the pinned CPU use more CPU seconds than one CPU gives in the clocked time, which the launch
+    refuses, naming the cause. The test's clock reads 1 s over the stage, so the four CPU seconds the workers use
+    decide, not how a busy host schedules them."""
     usable, tokenize = sorted(os.sched_getaffinity(0)), preparation.tokenize_dataset
 
     def widening(*args, **kwargs):
-        count = min(available, 4)
-        subprocess.run([sys.executable, "-c", WIDENING_WORKERS.format(cpus=usable, count=count)], check=True)
+        subprocess.run([sys.executable, "-c", WIDENING_WORKERS.format(cpus=usable)], check=True)
         return tokenize(*args, **kwargs)
 
+    ticks = itertools.count()
+    clock = SimpleNamespace(perf_counter=lambda: next(ticks) / 2, time=time.time)
+    monkeypatch.setattr(preparation, "time", clock)
     monkeypatch.setattr(preparation, "tokenize_dataset", widening)
-    with pytest.raises(SystemExit, match="widened its CPU affinity past the pin"):
+    with pytest.raises(SystemExit, match=r"in 1\.0 s, more than the 2\.0 its 1 pinned CPUs give: a worker widened"):
         runner.measure("tokenization", _config(tmp_path, model_dir, sample))
 
 
@@ -353,6 +354,38 @@ def test_the_cpu_seconds_count_a_worker_the_measured_work_has_not_joined():
     finally:
         worker.kill()
         worker.wait()
+
+
+# A child that uses 0.6 CPU seconds and exits.
+SPENT_CHILD = """
+import time
+while time.process_time() < 0.6:
+    pass
+"""
+
+
+@pytest.mark.parametrize("reaped", ["before", "after"])
+def test_a_child_reaped_while_the_cpu_seconds_are_read_counts_once(monkeypatch, reaped):
+    """A pool's thread may reap a worker while the CPU seconds are read, before the read of the live processes reaches
+    it or after: either way its CPU seconds count once, not nowhere and not twice."""
+    began = preparation.read_cpu_seconds()
+    child = subprocess.Popen([sys.executable, "-c", SPENT_CHILD])
+    while Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":  # exited, not reaped
+        time.sleep(0.01)
+    scan = preparation._descendant_cpu_seconds
+
+    def reaping_scan() -> float:
+        if child.returncode is not None:
+            return scan()
+        if reaped == "before":
+            child.wait()
+            return scan()
+        live = scan()
+        child.wait()
+        return live
+
+    monkeypatch.setattr(preparation, "_descendant_cpu_seconds", reaping_scan)
+    assert 0.55 <= preparation.read_cpu_seconds() - began < 0.9
 
 
 @pytest.mark.parametrize("mode", preparation.MODES)

@@ -78,6 +78,8 @@ RECORDED_ENV = ("HALO_DATASET_NUM_PROC", "TOKENIZERS_PARALLELISM", "RAYON_NUM_TH
 # accounting's grain on a short clock. Work held to its pinned CPUs cannot pass 1 per second per CPU.
 PINNED_CPU_LIMIT = 1.05
 CPU_SECONDS_SLACK = 1.0
+# The most times the CPU seconds are read while a child is reaped during the read; the last read then stands.
+CPU_READ_ATTEMPTS = 3
 
 
 class OperationClock(logging.Handler):
@@ -261,11 +263,22 @@ def _descendant_cpu_seconds() -> float:
     return total / os.sysconf("SC_CLK_TCK")
 
 
+def _rusage_seconds(who: int) -> float:
+    usage = resource.getrusage(who)
+    return usage.ru_utime + usage.ru_stime
+
+
 def read_cpu_seconds() -> float:
     """The CPU seconds this process, every child it has reaped and every live descendant have used
-    (:func:`_descendant_cpu_seconds`), so a pool's workers count whether or not the pool is joined when it is read."""
-    usage = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
-    return sum(item.ru_utime + item.ru_stime for item in usage) + _descendant_cpu_seconds()
+    (:func:`_descendant_cpu_seconds`), so a pool's workers count whether or not the pool is joined when it is read. A
+    child reaped while the live descendants are read is in neither count, so the read repeats until no child was
+    reaped during it, :data:`CPU_READ_ATTEMPTS` times at most; the last attempt can only count such a child twice."""
+    for _ in range(CPU_READ_ATTEMPTS):
+        reaped = _rusage_seconds(resource.RUSAGE_CHILDREN)
+        live = _descendant_cpu_seconds()
+        if (after := _rusage_seconds(resource.RUSAGE_CHILDREN)) == reaped:
+            break
+    return _rusage_seconds(resource.RUSAGE_SELF) + after + live
 
 
 def verify_cpu_seconds(cpu_seconds: float, seconds: float, pinned: int) -> None:

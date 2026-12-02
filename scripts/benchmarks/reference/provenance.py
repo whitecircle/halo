@@ -83,7 +83,7 @@ def head_state(repo: Path, exclude: Sequence[Path] = ()) -> dict:
     }
 
 
-def _entry_sha256(path: Path) -> str | None:
+def entry_sha256(path: Path) -> str | None:
     """:func:`file_sha256` of a file, or for a symbolic link the sha256 of the path it names: Python imports a module
     or package through a link, and a link to a directory holds no file the walk would reach."""
     if path.is_symlink():
@@ -111,16 +111,16 @@ def kit_files(*trees: Path) -> list[str]:
 
 
 def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:
-    """Per kit file or link, its sha256 in the head and in the base tree (:func:`_entry_sha256`; None where a tree
+    """Per kit file or link, its sha256 in the head and in the base tree (:func:`entry_sha256`; None where a tree
     lacks it)."""
-    return {path: {"head": _entry_sha256(head / path), "base": _entry_sha256(base / path)} for path in files}
+    return {path: {"head": entry_sha256(head / path), "base": entry_sha256(base / path)} for path in files}
 
 
 def tree_file_digests(tree: Path) -> dict[str, str]:
-    """The sha256 of every file and link under ``tree`` (:func:`_tree_entries`, :func:`_entry_sha256`) by its relative
+    """The sha256 of every file and link under ``tree`` (:func:`_tree_entries`, :func:`entry_sha256`) by its relative
     path, Python's bytecode caches included: no launch writes bytecode, so any a tree holds was planted there, and
     Python would load it."""
-    return {path.relative_to(tree).as_posix(): _entry_sha256(path) for path in _tree_entries(tree)}
+    return {path.relative_to(tree).as_posix(): entry_sha256(path) for path in _tree_entries(tree)}
 
 
 def _tree_record(tree: Path) -> Path:
