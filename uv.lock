@@ -1150,7 +1150,7 @@ requires-dist = [
     { name = "trl", specifier = ">=1.14.2,<1.15.0" },
     { name = "typer", specifier = ">=0.25.1,<0.26.0" },
     { name = "wandb", specifier = ">=0.25.0,<0.26.0" },
-    { name = "whitecircle", marker = "extra == 'whitecircle'", specifier = ">=0.1.0,<0.2.0" },
+    { name = "whitecircle", marker = "extra == 'whitecircle'", specifier = ">=0.1.0,<0.3.0" },
 ]
 provides-extras = ["flash-optimizers", "gigatoken", "modal", "whitecircle"]
 
