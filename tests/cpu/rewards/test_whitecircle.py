@@ -917,6 +917,33 @@ def test_resends_stop_after_max_retries_requests_get_nothing_through(server):
     assert verdict["policy"].score == 0.5 and len(service.requests) == 5
 
 
+class _AlternatingService(_LimitedService):
+    """Refuses every event of its first request and of every second one after it, and judges the others whole."""
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.limit = 0 if len(self.requests) % 2 == 0 else None
+        return await super().__call__(request)
+
+
+def test_a_request_judged_whole_starts_the_count_of_refused_requests_over(server):
+    service = _AlternatingService(None, _two_policies)
+    server(service)
+    # Requests of five events: each is refused whole once, then judged whole, so no two refusals are in a row.
+    [verdict] = _settle([_full(max_retries=1, events_per_second=5)], [_episode()])
+    assert verdict["policy"].score == 0.5, verdict["policy"].error
+    assert [n for _, n in service.requests] == [5] * 10 and service.refused == 25
+
+
+def test_the_wait_before_a_resend_starts_at_a_second_and_doubles_to_eight(server):
+    service = _LimitedService(0)
+    server(service)
+    [verdict] = _settle([WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=5)], [_sample()])
+    assert verdict["policy"].score is None and len(service.requests) == 6
+    waits = [later - earlier for (earlier, _), (later, _) in pairwise(service.requests)]
+    # Each wait is its base, up to a quarter longer.
+    assert all(base <= wait <= 1.25 * base for base, wait in zip((1, 2, 4, 8, 8), waits, strict=True)), waits
+
+
 def test_a_failure_other_than_the_rate_limit_is_not_resent(server):
     failed = {"status": "failed", "flagged": None, "note": "validation failed"}
     service = _LimitedService(None, lambda event: failed if event.get("role") == "assistant" else {})

@@ -229,9 +229,9 @@ class WhiteCircleScorer(Scorer):
             refused = [event for event in request if _is_rate_limited(answered.get(event.event_id))]
             results.update({event_id: result for event_id, result in answered.items() if not _is_rate_limited(result)})
             queue = refused + queue[len(request) :]
+            stalls = stalls + 1 if len(refused) == len(request) else 0
             if not refused:
                 continue
-            stalls = 0 if len(refused) < len(request) else stalls + 1
             if stalls > term.max_retries:
                 raise RuntimeError(
                     f"the project's per-second event limit refused every event of {stalls} requests in a row "
@@ -239,8 +239,10 @@ class WhiteCircleScorer(Scorer):
                     "limit over the processes that score), score fewer completions at once (max_concurrency), or "
                     "raise max_retries."
                 )
-            # Doubling from the counting window, jittered so the episodes refused together do not resend together.
-            await asyncio.sleep(min(_RATE_LIMIT_WINDOW_S * 2**stalls, _MAX_RETRY_DELAY_S) * random.uniform(1, 1.25))
+            # The counting window, doubled from the second stall in a row on, and jittered so the episodes refused
+            # together do not resend together.
+            wait = min(_RATE_LIMIT_WINDOW_S * 2 ** max(stalls - 1, 0), _MAX_RETRY_DELAY_S)
+            await asyncio.sleep(wait * random.uniform(1, 1.25))
         return results
 
     def _verdict(self, results: Sequence[EventResult | None]) -> ScoreResult:

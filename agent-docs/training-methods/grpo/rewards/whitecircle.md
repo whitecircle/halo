@@ -129,8 +129,8 @@ API answers the events past the limit inside an HTTP `200`, each `failed` with t
 reduce request frequency.`, and the SDK does not retry them. Halo recognizes them by that note, since the result
 carries no code for it, and sends them again under the same session, ahead of the rest of the conversation.
 
-Before a resend Halo waits 1 s, doubling up to 8 s with each request in a row that gets no event through, and each
-wait is up to a quarter longer at random. An event judged once is never sent again. After `max_retries + 1`
+Before a resend Halo waits 1 s. From the second request in a row that gets no event through, the wait doubles, up to
+8 s, and each wait is up to a quarter longer at random. An event judged once is never sent again. After `max_retries + 1`
 requests in a row with every event refused, the completion gets no score; a request that gets any event through
 starts the count over.
 
