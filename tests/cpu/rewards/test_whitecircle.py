@@ -364,6 +364,17 @@ def test_a_term_lists_policies_or_a_checklist_not_both():
         WhiteCircleTerm(name="t", environment_id="env_test", policies=["policy_a"], checklist=CHECKLIST)
     with pytest.raises(ValueError, match="checklist must be a list"):
         WhiteCircleTerm(name="t", environment_id="env_test", checklist="item_1")
+    with pytest.raises(ValueError, match="policies must be a list"):
+        WhiteCircleTerm(name="t", environment_id="env_test", policies=b"policy_a")
+    with pytest.raises(ValueError, match="without '/'"):
+        WhiteCircleTerm(name="t", environment_id="env_test", policies=["a/b"])
+    for leaf in ("flagged", "scored", "confidence"):
+        with pytest.raises(ValueError, match="metric keys"):
+            WhiteCircleTerm(name="t", environment_id="env_test", policies=[leaf])
+
+
+def test_max_retry_delay_matches_sdk_constant():
+    assert whitecircle._MAX_RETRY_DELAY_S == wc._constants.MAX_RETRY_DELAY
 
 
 def test_a_checklist_set_expands_into_items_named_under_it():

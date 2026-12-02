@@ -95,7 +95,7 @@ class WhiteCircleScorer(Scorer):
 
     def __init__(self, term: WhiteCircleTerm):
         super().__init__(term)
-        require_whitecircle()
+        self._wc = require_whitecircle()
         _api_key()
 
     @property
@@ -112,7 +112,6 @@ class WhiteCircleScorer(Scorer):
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
-            wc = require_whitecircle()
             client = self._connect()
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
@@ -124,7 +123,7 @@ class WhiteCircleScorer(Scorer):
                         batch = await client.events.check_many(chunk, external_session_id=session)
                 except TimeoutError:
                     raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
+                except self._wc.APIStatusError as e:
                     raise RuntimeError(
                         f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
                     ) from None
@@ -151,8 +150,7 @@ class WhiteCircleScorer(Scorer):
 
     def _connect(self) -> AsyncWhiteCircle:
         if self._client is None:
-            wc = require_whitecircle()
-            self._client = wc.AsyncWhiteCircle(
+            self._client = self._wc.AsyncWhiteCircle(
                 api_key=_api_key(),
                 environment_id=self.term.environment_id,
                 region=self.term.region,
