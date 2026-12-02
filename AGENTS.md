@@ -49,7 +49,8 @@ Then check the model the work is on against Halo's [compatibility matrix](agent-
 
 - A partner track names the model (the Tracks table in [README.md](README.md#tracks)): the work goes in that track.
 - Halo supports the model's family and no partner track names it (Qwen3, Qwen3.5, DeepSeek-V4, GLM-5 Next and the other rows of the matrix): the work still takes part, in the HuggingFace track (`opt-hf` or `ft-hf`). The judges compare it with other submissions on the same model and the same GPU type when there are other results on that model.
-- The family is not in the matrix (Meta's Muse models today): Halo does not train it yet, so say that first. The work then includes adding the model ([Adding a Model](agent-docs/models/adding-a-model.md)), or the participant picks a family Halo supports.
+- The family is not in the matrix: Halo does not train it yet, so say that first. The work then includes adding the model ([Adding a Model](agent-docs/models/adding-a-model.md)), or the participant picks a family Halo supports.
+- Meta's Muse Spark Open trains only LoRA on its text attention at EP8 on one 8× B300 node, for SFT and offline GRPO. Online RL, TP, CP, PP, ETP and image rows are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](agent-docs/models/muse-spark.md#what-is-refused)). Say so before work on Spark starts.
 
 Whatever the track, write the model's Hub ID in the manifest as `model` under `extra` and in `competition/SUBMISSION.md`: submissions are compared on the same model and GPU type.
 
