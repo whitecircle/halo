@@ -22,7 +22,7 @@ import argparse
 import json
 from collections import Counter
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from halo.env import env_str
 from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, require_whitecircle
@@ -30,18 +30,23 @@ from halo.rewards.terms import WhiteCircleRegion
 
 if TYPE_CHECKING:
     from whitecircle import EventSelector, Rule, WhiteCircle
-    from whitecircle.types import Policy
+    from whitecircle.types import Condition, Policy
 
 CONDITION_NAME = "halo-grpo"
 
 
 class SyncPlan(NamedTuple):
-    """What a run does with the file's policies, by name: ``reused`` and ``replaced`` map to the existing policy's id,
-    ``created`` names the ones no policy exists for."""
+    """What a run does with the file's policies and ``halo-grpo``: ``reused`` and ``replaced`` map to the existing
+    policy's id, ``created`` names new policies, ``dropped`` lists ``(name, id)`` pairs detached from ``halo-grpo``,
+    and ``environments_before`` / ``environments_after`` / ``condition_action`` describe the condition update."""
 
     reused: dict[str, str]
     replaced: dict[str, str]
     created: tuple[str, ...]
+    dropped: tuple[tuple[str, str], ...]
+    environments_before: tuple[str, ...]
+    environments_after: tuple[str, ...]
+    condition_action: Literal["create", "update"]
 
 
 def _rules(spec: dict) -> list[Rule]:
@@ -74,7 +79,14 @@ def _selector_keys(selectors: Sequence[EventSelector]) -> list[tuple[str, str, s
     return sorted((selector.type, selector.field or "", selector.kind or "") for selector in selectors)
 
 
-def plan_sync(specs: list[dict], existing: dict[str, Policy], owned: set[str]) -> SyncPlan:
+def plan_sync(
+    specs: list[dict],
+    existing: dict[str, Policy],
+    owned: set[str],
+    condition: Condition | None,
+    environment_id: str,
+    policies_by_id: dict[str, str],
+) -> SyncPlan:
     """Reads only. A same-named policy outside ``owned`` that differs stops the run, every such policy named."""
     reused: dict[str, str] = {}
     replaced: dict[str, str] = {}
@@ -103,7 +115,20 @@ def plan_sync(specs: list[dict], existing: dict[str, Policy], owned: set[str]) -
             "them in the file or in White Circle, or delete the existing ones"
         )
     created = tuple(dict.fromkeys(spec["name"] for spec in specs if spec["name"] not in existing))
-    return SyncPlan(reused, replaced, created)
+    if condition is None:
+        dropped: tuple[tuple[str, str], ...] = ()
+        environments_before: tuple[str, ...] = ()
+        environments_after = (environment_id,)
+        condition_action: Literal["create", "update"] = "create"
+    else:
+        kept_or_replaced = set(reused.values()) | set(replaced.values())
+        dropped = tuple(
+            (policies_by_id.get(pid, pid), pid) for pid in condition.policy_ids if pid not in kept_or_replaced
+        )
+        environments_before = tuple(sorted(condition.environment_ids))
+        environments_after = tuple(sorted(set(condition.environment_ids) | {environment_id}))
+        condition_action = "update"
+    return SyncPlan(reused, replaced, created, dropped, environments_before, environments_after, condition_action)
 
 
 def policy_specs(entry: list[dict] | dict) -> list[dict]:
@@ -154,7 +179,8 @@ def sync(
             f"multiple policies exist in White Circle for {ambiguous}; rename or delete the extras before syncing"
         )
     existing = {name: policies[0] for name, policies in by_name.items() if len(policies) == 1}
-    plan = plan_sync(specs, existing, owned)
+    policies_by_id = {policy.id: policy.name for policy in listed_policies}
+    plan = plan_sync(specs, existing, owned, condition, environment_id, policies_by_id)
     if dry_run:
         return plan
 
@@ -215,8 +241,16 @@ def main() -> None:
     except wc.APIError as e:
         raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}") from None
     if isinstance(outcome, SyncPlan):
-        for verb, names in (("reuse", outcome.reused), ("replace", outcome.replaced), ("create", outcome.created)):
-            print(f"{verb} ({len(names)}):", *names, sep="\n  ")
+        print(f"condition {CONDITION_NAME}: {outcome.condition_action}")
+        print(f"environments before ({len(outcome.environments_before)}):", *outcome.environments_before, sep="\n  ")
+        print(f"environments after ({len(outcome.environments_after)}):", *outcome.environments_after, sep="\n  ")
+        for verb, entries in (
+            ("reuse", outcome.reused),
+            ("replace (remove + recreate)", outcome.replaced),
+            ("create", outcome.created),
+            ("drop (detach from condition)", [f"{name} ({pid})" for name, pid in outcome.dropped]),
+        ):
+            print(f"{verb} ({len(entries)}):", *entries, sep="\n  ")
         return
 
     print("rewards:")

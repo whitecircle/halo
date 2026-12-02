@@ -740,13 +740,45 @@ def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
 
 def test_a_dry_run_reports_the_plan_and_writes_nothing():
     with _PolicyApi(
-        {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C")},
-        [_halo_condition("p_sql", "p_cmd")],
+        {
+            "p_sql": _policy("SQL injection", "S1"),
+            "p_cmd": _policy("Command injection", "C"),
+            "p_old": _policy("Dropped policy", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_old")],
     ) as api:
-        plan = sync(api.client, "env_a", _SETS, dry_run=True)
+        plan = sync(api.client, "env_b", _SETS, dry_run=True)
     assert all(api.states)
-    assert plan == SyncPlan({"Command injection": "p_cmd"}, {"SQL injection": "p_sql"}, ("Leaked secrets",))
+    assert plan == SyncPlan(
+        reused={"Command injection": "p_cmd"},
+        replaced={"SQL injection": "p_sql"},
+        created=("Leaked secrets",),
+        dropped=(("Dropped policy", "p_old"),),
+        environments_before=("env_a",),
+        environments_after=("env_a", "env_b"),
+        condition_action="update",
+    )
     assert api.writes == []
+
+    with _PolicyApi({}, []) as api:
+        create_plan = sync(api.client, "env_a", _SETS, dry_run=True)
+    assert all(api.states) and api.writes == []
+    assert create_plan.condition_action == "create"
+    assert create_plan.environments_before == () and create_plan.environments_after == ("env_a",)
+    assert create_plan.dropped == ()
+
+
+def test_sync_detaches_dropped_policies_without_deleting_them():
+    sets = {"security": [{"name": "Command injection", "flagged_content": ["C"]}]}
+    with _PolicyApi(
+        {"p_cmd": _policy("Command injection", "C"), "p_old": _policy("Dropped policy", "O")},
+        [_halo_condition("p_cmd", "p_old")],
+    ) as api:
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert ids == {"security": ["p_cmd"]}
+    assert api.conditions[0]["policy_ids"] == ["p_cmd"]
+    assert "p_old" in api.policies
 
 
 @pytest.mark.parametrize(
