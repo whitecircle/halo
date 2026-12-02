@@ -2,8 +2,7 @@
     renders alike on any day and states the level Halo hands it. The reasoning line takes reasoning_effort (a row's
     level, an episode's drawn one), then the hub's reasoning_strength, default high, in the model's own words:
     "Reasoning strength: <level>." The default system block states a date only from current_date, where the hub's
-    falls back to the day it renders (strftime_now). Everything else is the hub's, tool and channel spellings
-    included. -#}
+    falls back to the day it renders. Everything else is the hub's, tool and channel spellings included. -#}
 {%- macro render_content(content) -%}
     {%- if content is string -%}
         {{- content -}}

@@ -2,8 +2,8 @@
     meta-models/Muse-Spark-Open-816B-A42B; Copyright (c) 2026 Meta Platforms, Inc., under the Muse Model License,
     whose text and Usage Policy are in tests/common/hub_templates/muse-spark-open-LICENSE.txt) with one change, so a
     row renders alike on any day: the default system block states a date only from current_date, where the hub's
-    falls back to the day it renders (strftime_now). Everything else is the hub's, reasoning_effort (default xhigh)
-    and the tool and channel spellings included. -#}
+    falls back to the day it renders. Everything else is the hub's, reasoning_effort (default xhigh) and the tool and
+    channel spellings included. -#}
 {%- set tools = tools | default(none) -%}
 {%- set add_generation_prompt = add_generation_prompt | default(false) -%}
 {%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}

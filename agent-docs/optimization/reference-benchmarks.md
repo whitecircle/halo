@@ -388,9 +388,10 @@ The step-time rows each run on one node:
 
 - SFT, full or LoRA, on gpt-oss-20b (EP8, EP2, and EP8 with CP8), Gemma 4 26B-A4B (EP8, EP2), Mistral Small 4 (EP8),
   Nemotron 3.5 Lightning (EP8, full and LoRA), Qwen3.5-35B-A3B (EP8), Inkling-2-Small (LoRA, EP4), Inkling-2-Mini
-  (LoRA, one GPU), Qwen3-4B (full and LoRA, one GPU) and Qwen3-8B (FSDP2, CP2, TP2), plus six `-par-` layouts of
-  gpt-oss-20b on 8 GPUs. Each point is a length at batch 1 or at the largest batch that fits; they train 25 steps,
-  the Qwen3-4B rows 100, and check the data and the loss.
+  (LoRA, one GPU), Qwen3-4B (full and LoRA, one GPU), Qwen3-8B (FSDP2, CP2, TP2), Muse Glimmer 30B (LoRA on one
+  GPU; full on FSDP2, CP2 and TP2) and Muse Spark Open (LoRA, EP8), plus six `-par-` layouts of gpt-oss-20b on 8
+  GPUs. Each point is a length at batch 1 or at the largest batch that fits; they train 25 steps, the Qwen3-4B rows
+  100, and check the data and the loss.
 - SMPO, DPO and reward on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning (EP8, no reward row on Nemotron), and KTO
   on Qwen3.5-9B (FSDP2): 4,096 tokens, 100 steps, at batch 4 on EP8 and from batch 2 up to the largest batch on
   FSDP2. They check the data and, but for the reward rows, the logged signals; the gpt-oss-20b reward row checks
@@ -399,7 +400,9 @@ The step-time rows each run on one node:
   steps): data, the first loss and, for embedding, the logged signals.
 - Self-distillation on gpt-oss-20b and Gemma 4 (EP8, 4,096 and 16,384 tokens, 25 steps): data and loss.
 - Offline GRPO at 6,144 tokens and batch 8, 100 steps, on gpt-oss-20b, Gemma 4, Nemotron 3.5 Lightning and Mistral
-  Small 4 (EP8), and on Qwen3-4B on one GPU (batch 1 and 8): data and loss.
+  Small 4 (EP8), and on Qwen3-4B on one GPU (batch 1 and 8): data and loss. The two Muse rows train 100 steps at
+  their recipes' completion caps. Muse Glimmer 30B runs on FSDP2 at 4,096 tokens and batch 8, and Muse Spark Open at
+  EP8 at 3,584 tokens and batch 1, the only batch measured on it.
 
 The SFT rows sweep 1k to 32k tokens, each length at batch 1 and at the largest batch that fits;
 `gpt-oss-20b-sft-ep8-cp8` adds 64k and 128k. The Qwen3-8B rows and the `-par-` rows mirror the rows of `make bench`,
@@ -407,6 +410,14 @@ except `gpt-oss-20b-sft-par-ep8-cp2`, which adds the EP8 with CP2 shape of the
 [throughput page](throughput-benchmarks.md#120-against-110). EP4 alone is not a row, because Halo refuses EP4 on
 one 8-GPU node unless ETP fills it
 ([Single-domain pure EP](../parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs)).
+
+`muse-spark-open-sft-lora-ep8` stops at 4k and caps its largest batch at 4,096 tokens per micro-batch: rows of 8,192
+tokens ran out of memory on 8x B300 in the recipe's runs. Both Muse hub templates render today's date, so the Muse
+configs set the fixed-date templates their recipes pin,
+`jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja` and
+`jinja-templates/muse-spark/muse-spark-fixed-date.jinja`, with `force_chat_template: true`. No Muse training row has
+run twice on identical code, so none has a `loss_band_floor`, and their loss checks take the rules of a point without one
+([How a point is judged](#how-a-point-is-judged)).
 
 Data-processing and tokenization rows run `preparation.py` on CPU over the same text sample, with the shared config
 `configs/preparation-fineweb-edu.yaml`: the packed raw-text bake of `scripts/before_training/prepare_dataset.py`.
@@ -427,8 +438,10 @@ unchanged code on the Qwen3-4B CPU rows at 4 and 8 workers used 0.56 to 0.94 of 
 launch's result records `cpu_seconds`.
 
 Each tokenizer has one row of each, `<model>-data-processing-cpu16` and `<model>-tokenization-cpu16`: gpt-oss-20b,
-gemma4-26b-a4b, mistral-small-4, nemotron-3.5-lightning, inkling2-small (whose tokenizer Inkling-2-Mini shares) and
-qwen3-4b.
+gemma4-26b-a4b, mistral-small-4, nemotron-3.5-lightning, inkling2-small (whose tokenizer Inkling-2-Mini shares),
+qwen3-4b, muse-glimmer-30b and muse-spark-open. The two Muse tokenizers share their BPE vocabulary and merges and
+differ in their added special tokens and post-processor. On the sample they bake the same ids: both pairs gave the
+same batch digests, one run each.
 
 An RL row measures samples per second per GPU over a window of steps, and a weight-sync row measures weight pushes
 per second, so that a faster push reads as a gain under the same noise rule. For both, `run` prints the commands:
@@ -442,7 +455,9 @@ launches differ.
 
 The rl row is online GRPO on gpt-oss-20b on 2 trainer GPUs beside one server GPU, and its weight-sync row scores the
 same launches. The rl row's notes give the server command in two forms, for Docker Compose and as a plain
-`docker run`.
+`docker run`. `muse-glimmer-30b-weight-sync-fsdp2` scores online GRPO on Muse Glimmer 30B the same way, on 2 trainer
+GPUs beside one server GPU. It has no rl row beside it, so its own notes give the server, trainer and scoring
+commands.
 
 ## What a run costs
 
@@ -476,11 +491,19 @@ launch in `launch_seconds`.
   compares across GPU types or across hosts.
 - Multi-node layouts. Every row runs on one node, so there is no pipeline-parallel row: a pipeline stage has to be
   whole NVLink domains.
-- Online RL and weight sync on Mistral Small 4 and Nemotron 3.5 Lightning. Their RL work is the offline GRPO rows:
-  neither engine in Halo's images registers a Mistral 4 class, and no online or environmental GRPO recipe ships for
-  Nemotron. No row measures weight loading.
+- Online RL and weight sync on Mistral Small 4, Nemotron 3.5 Lightning and Muse Spark Open. Their RL work is the
+  offline GRPO rows: neither engine in Halo's images registers a Mistral 4 class, no online or environmental GRPO
+  recipe ships for Nemotron, and neither pinned engine serves Muse Spark
+  ([Muse Spark → Serving](../models/muse-spark.md#serving)).
+- Weight loading. The kit has no loading category, so no row measures it, on Muse Spark Open either; measure a
+  loading change with a command of your own. A Spark launch spends 57.6 to 58.6 s loading the model on 8x B300, on a
+  host that had read the 65 shards in earlier runs, and the rate counts only the steps.
 - Online GRPO and weight sync on Gemma 4 26B-A4B, and environmental GRPO and adapter sync on Inkling-2-Small. Their
   rows were not run on a GPU, so the kit has none.
+- Muse Spark Open's rows need 8x B300 and the 1,644 GB snapshot on a local disk before the first launch. The SFT
+  row stops at 4k, because rows of 8,192 tokens ran out of memory, so a change that makes them fit has no point that
+  shows it. At 4,096 tokens and batch 1 the row reserved 264.8 GiB of the GPU's 268.6 GiB in its one launch, so the
+  base already sits at the limit there.
 - DPO and SMPO on a dense model. The kit covers them on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning instead.
 - A full fine-tune of Inkling-2-Mini. No recipe or measurement exists for it, so its row is LoRA.
 - The rows of 25 steps hold `loss_band` and `loss_mean` to steps 2 to 25 only. The preference, reward,
