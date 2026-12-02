@@ -4,12 +4,15 @@ import logging
 from collections.abc import Callable
 
 import torch.nn as nn
+import triton
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
+from halo.kernels.gated_delta_backward import uses_torch_gated_backward
 from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
+from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
@@ -18,6 +21,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _warned_idle_tails: set[str] = set()
+_warned_torch_gated_backward: set[str] = set()
 
 
 def _retie_shared_weights(model: nn.Module) -> None:
@@ -59,6 +63,22 @@ def _warn_on_idle_mtp_tail(model: nn.Module) -> None:
         )
 
 
+def _warn_on_torch_gated_backward(model: nn.Module) -> None:
+    """fla refuses its Triton gated chunk backward on SM90 under Triton 3.4.0 to 3.7.0, which miscompile it there, so
+    a gated-delta-rule model trains that kernel in torch: slower, and worth naming once per run."""
+    if not has_gated_delta_net_layers(getattr(model, "config", None)) or not uses_torch_gated_backward():
+        return
+    if is_global_main_process():
+        warn_once(
+            logger,
+            _warned_torch_gated_backward,
+            "torch_gated_backward",
+            f"Triton {triton.__version__} miscompiles fla's gated delta-rule chunk backward (chunk_bwd_kernel_dqkwg) "
+            "on SM90 (fla #640), so fla refuses it: the linear-attention layers' backward runs that kernel in torch, "
+            "unless fla's TileLang backend accepts the call. An image with Triton >= 3.7.1 restores the fused kernel.",
+        )
+
+
 # The quantization Inkling-2-Mini's release declares, whose experts transformers dequantizes on load.
 _DEQUANTIZED_RELEASE_METHOD = "modelopt"
 
@@ -87,14 +107,16 @@ def finalize_loaded_model(
 ) -> None:
     """Post-load repair every load path must run. transformers 5 re-materializes non-persistent buffers as
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
-    degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options, attaches external tables and warms
-    the kernels the model's family registered and the q/k norm of its gated-delta-rule layers (rank-local, unfenced).
-    A config claiming experts the load dequantized loses its ``quantization_config``."""
+    degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
+    0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
+    gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
+    ``quantization_config``."""
     apply_buffer_repairs(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)
     apply_fla_launch_options()
+    _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)
