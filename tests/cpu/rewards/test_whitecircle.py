@@ -83,6 +83,7 @@ def server(monkeypatch):
     for name in ("WHITECIRCLE_BASE_URL", "WHITECIRCLE_REGION", "WHITECIRCLE_ENVIRONMENT_ID"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, KEY)
+    monkeypatch.setattr(whitecircle, "_pacers", {})
     requests: list[httpx2.Request] = []
     http_clients: list[httpx2.AsyncClient] = []
     state = {"handler": _verdicts()}

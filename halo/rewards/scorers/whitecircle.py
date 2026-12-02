@@ -47,6 +47,9 @@ _FULL_VIEW_PROBE_SAMPLE = ScoringSample(
     final_answer="ready",
 )
 
+# Per-process pacer registry keyed by (region, api_key) so multiple terms on one rank share an Event budget.
+_pacers: dict[tuple[str, str], _EventPacer] = {}
+
 
 def require_whitecircle():
     try:
@@ -100,7 +103,7 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
 
 
 class _EventPacer:
-    """Shared per-scorer sliding-window pacer for White Circle's per-second Event limit."""
+    """Per-process sliding-window pacer for White Circle's per-second Event limit."""
 
     def __init__(self) -> None:
         self._limit: int | None = None
@@ -163,6 +166,15 @@ class _EventPacer:
             self._timestamps.clear()
 
 
+def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
+    key = (region, api_key)
+    pacer = _pacers.get(key)
+    if pacer is None:
+        pacer = _EventPacer()
+        _pacers[key] = pacer
+    return pacer
+
+
 class WhiteCircleScorer(Scorer):
     """One request per sample, so no completion is checked against another's conversation; a conversation over
     :data:`MAX_EVENTS_PER_REQUEST` events goes in consecutive requests under one ``external_session_id``. The key is
@@ -175,8 +187,7 @@ class WhiteCircleScorer(Scorer):
     def __init__(self, term: WhiteCircleTerm):
         super().__init__(term)
         self._wc = require_whitecircle()
-        _api_key()
-        self._pacer = _EventPacer()
+        self._pacer = _resolve_pacer(term.region, _api_key())
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
