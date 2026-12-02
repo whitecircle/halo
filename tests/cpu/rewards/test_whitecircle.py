@@ -926,10 +926,17 @@ def test_a_checklist_set_expands_into_items_named_under_it():
 class _PolicyApi:
     """In-memory policy and condition endpoints behind an ``httpx2.MockTransport``-backed SDK client."""
 
-    def __init__(self, policies: dict[str, dict], conditions: list[dict], fail_create_of: str | None = None):
+    def __init__(
+        self,
+        policies: dict[str, dict],
+        conditions: list[dict],
+        fail_create_of: str | None = None,
+        fail_delete_of: str | None = None,
+    ):
         self.policies = policies
         self.conditions = conditions
         self.fail_create_of = fail_create_of
+        self.fail_delete_of = fail_delete_of
         self.writes: list[tuple[str, dict]] = []
         self.states: list[bool] = []
         self._http_client = httpx2.Client(transport=httpx2.MockTransport(self._handle))
@@ -990,8 +997,11 @@ class _PolicyApi:
             body = json.loads(request.content)
             self.writes.append((path, body))
             if path == "/api/policy/delete":
-                removed = self.policies.pop(body["id"])
-                response = httpx2.Response(200, json=self._policy_json(body["id"], removed))
+                if body["id"] == self.fail_delete_of:
+                    response = httpx2.Response(500, json={"error": "delete failed"})
+                else:
+                    removed = self.policies.pop(body["id"])
+                    response = httpx2.Response(200, json=self._policy_json(body["id"], removed))
             elif path == "/api/policy/create":
                 if body["name"] == self.fail_create_of:
                     response = httpx2.Response(500, json={"error": "create failed"})
@@ -1253,6 +1263,48 @@ def test_sync_that_fails_when_all_policies_are_replaced_detaches_before_delete()
     assert api.policies == {}
 
 
+def test_sync_restores_surviving_stale_policies_on_delete_failure_so_rerun_recovers():
+    # Single-policy condition: failing deletion reattaches the surviving policy so rerun retains ownership.
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S2"]}]}
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S1")},
+        [_halo_condition("p_sql")],
+        fail_delete_of="p_sql",
+    ) as api:
+        with pytest.raises(wc.InternalServerError, match="500"):
+            sync(api.client, "env_a", sets, dry_run=False)
+        assert all(api.states)
+        assert api.conditions[0]["policy_ids"] == ["p_sql"]
+        api.fail_delete_of = None
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert "p_sql" not in api.policies
+    assert api.conditions[0]["policy_ids"] == ids["security"]
+
+    # Partial deletion: only surviving stale policies are reattached, never the one already deleted.
+    two_sets = {
+        "security": [
+            {"name": "SQL injection", "flagged_content": ["S2"]},
+            {"name": "Command injection", "flagged_content": ["C2"]},
+        ]
+    }
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C1")},
+        [_halo_condition("p_sql", "p_cmd")],
+        fail_delete_of="p_cmd",
+    ) as api:
+        with pytest.raises(wc.InternalServerError, match="500"):
+            sync(api.client, "env_a", two_sets, dry_run=False)
+        assert all(api.states)
+        assert "p_sql" not in api.policies and "p_cmd" in api.policies
+        assert api.conditions[0]["policy_ids"] == ["p_cmd"]
+        api.fail_delete_of = None
+        ids = sync(api.client, "env_a", two_sets, dry_run=False)
+    assert all(api.states)
+    assert {"p_sql", "p_cmd"}.isdisjoint(api.policies)
+    assert api.conditions[0]["policy_ids"] == ids["security"]
+
+
 def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
     other = {"id": "condition_other", "name": "production", "environment_ids": ["env_p"], "policy_ids": ["p_cmd"]}
     with (
@@ -1393,10 +1445,10 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     us_out = capsys.readouterr().out
     assert "rewards:" in us_out and "region:" not in us_out
 
-    # APIError exits with method and path.
+    # APIError on write exits with method, path, and recovery guidance.
     with (
         _PolicyApi({}, [], fail_create_of="SQL injection") as api,
-        pytest.raises(SystemExit, match=r"POST /api/policy/create:.*500"),
+        pytest.raises(SystemExit, match=r"POST /api/policy/create:.*500.*incomplete.*rerun"),
     ):
         bind_api(api)
         create_policies_main()

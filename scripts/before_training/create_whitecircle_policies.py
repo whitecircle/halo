@@ -202,10 +202,22 @@ def sync(
     if stale:
         assert condition is not None
         kept = [policy_id for policy_id in condition.policy_ids if policy_id not in stale]
+        stale_in_order = [policy_id for policy_id in condition.policy_ids if policy_id in stale]
         client.conditions.update(condition.id, policy_ids=kept)
-        for policy_id in stale:
-            # Delete and recreate rather than update in place so a changed policy gets a new id.
-            client.policies.delete(policy_id)
+        try:
+            for policy_id in stale_in_order:
+                # Delete and recreate rather than update in place so a changed policy gets a new id.
+                client.policies.delete(policy_id)
+        except Exception:
+            # Reattach stale ids that still exist so the next run keeps ownership without referencing deleted ones.
+            try:
+                existing_ids = {policy.id for policy in client.policies.list()}
+                surviving = [policy_id for policy_id in stale_in_order if policy_id in existing_ids]
+                if surviving:
+                    client.conditions.update(condition.id, policy_ids=[*kept, *surviving])
+            except Exception:
+                pass
+            raise
     ids = dict(plan.reused)
     for spec in specs:
         if spec["name"] not in ids:
@@ -263,9 +275,15 @@ def main() -> None:
             region = _resolve_region(client, args.region)
             outcome = sync(client, args.environment_id, sets, dry_run=args.dry_run)
     except wc.APIError as e:
-        raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}") from None
+        suffix = (
+            f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)"
+            if not args.dry_run and e.request.method != "GET"
+            else ""
+        )
+        raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}{suffix}") from None
     except wc.WhiteCircleError as e:
-        raise SystemExit(str(e)) from None
+        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if not args.dry_run else ""
+        raise SystemExit(f"{e}{suffix}") from None
     if isinstance(outcome, SyncPlan):
         print(f"condition {CONDITION_NAME}: {outcome.condition_action}")
         print(f"environments before ({len(outcome.environments_before)}):", *outcome.environments_before, sep="\n  ")
