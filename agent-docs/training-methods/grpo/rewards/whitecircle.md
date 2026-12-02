@@ -117,13 +117,14 @@ Projects with a per-second Event limit count every Event sent to `POST /api/even
 all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
 `status: failed` and a `Rate limit exceeded` note. Because the batch endpoint evaluates a request's Events concurrently,
 a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
-attempt's results and paces the scorer to the learned per-second Event budget using jittered waits and smaller chunks.
-It then resends the whole completion under a fresh `external_session_id` up to `max_retries` times. Both SDK HTTP
-retries and per-Event resends nest within the completion deadline.
+attempt's results and paces that process's scorers for the same region and API key with jittered waits, smaller chunks,
+and AIMD rate halving. It then resends the whole completion under a fresh `external_session_id` up to `max_retries`
+times. Both SDK HTTP retries and per-Event resends nest within the completion deadline.
 
-On a rate-limited project, lower `max_concurrency` (down to `1`), consolidate `whitecircle` terms onto one environment,
-and raise `max_retries` and `episode_timeout` for long conversations. A 5 Events per second promo project cannot sustain
-multi-term, multi-rank concurrency without the pacer slowing it.
+Pacing is per process: multiple `whitecircle` terms on one rank share a pacer, while separate trainer ranks and Ray
+actors do not coordinate. On a rate-limited project, lower `max_concurrency` (down to `1`), consolidate `whitecircle`
+terms onto one environment, and raise `max_retries` and `episode_timeout` for long conversations. On a low project
+limit, multi-rank runs need a higher `max_retries` or a higher Event limit to avoid dropped completions.
 
 A completion gets no score when:
 
