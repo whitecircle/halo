@@ -31,6 +31,7 @@ _MAX_RETRY_DELAY_S = 8.0
 # Fixed one-second project Event rate-limit window and small jitter to clear boundary skew across scorers.
 _EVENT_RATE_LIMIT_WINDOW_S = 1.0
 _PACER_JITTER_RANGE_S = (0.05, 0.25)
+_CLEAN_WINDOWS_TO_INCREASE = 3
 _RATE_LIMIT_NOTE = "rate limit exceeded"
 # Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
 _FULL_VIEW_PROBE_SAMPLE = ScoringSample(
@@ -103,13 +104,19 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
 
 
 class _EventPacer:
-    """Per-process sliding-window pacer for White Circle's per-second Event limit."""
+    """Per-process AIMD sliding-window pacer for White Circle's per-second Event limit."""
 
     def __init__(self) -> None:
         self._limit: int | None = None
+        self._cap: int = MAX_EVENTS_PER_REQUEST
         self._window: float = _EVENT_RATE_LIMIT_WINDOW_S
+        self._pace_window: float = _EVENT_RATE_LIMIT_WINDOW_S
         self._timestamps: deque[float] = deque()
         self._blocked_until: float = 0.0
+        self._rate_limit_blocked_until: float = 0.0
+        self._rate_limit_streak: int = 0
+        self._clean_windows: int = 0
+        self._last_clean_window: int | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -128,7 +135,8 @@ class _EventPacer:
                 if now < self._blocked_until:
                     await asyncio.sleep(self._blocked_until - now)
                     continue
-                cutoff = now - self._window
+                window = self._pace_window
+                cutoff = now - window
                 while self._timestamps and self._timestamps[0] <= cutoff:
                     self._timestamps.popleft()
                 take = min(remaining, MAX_EVENTS_PER_REQUEST, limit)
@@ -136,34 +144,90 @@ class _EventPacer:
                     self._timestamps.extend([now] * take)
                     return take
                 needed = len(self._timestamps) + take - limit
-                wait = max(0.0, self._timestamps[needed - 1] + self._window - now) + random.uniform(
-                    *_PACER_JITTER_RANGE_S
-                )
+                wait = max(0.0, self._timestamps[needed - 1] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
                 await asyncio.sleep(wait)
 
     def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> None:
         """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count."""
         now = time.monotonic()
-        rate_limit = getattr(batch, "rate_limit", None)
-        if rate_limit is not None and rate_limit.limit > 0:
-            self._limit = int(rate_limit.limit)
-            if rate_limit.window > 0:
-                self._window = float(rate_limit.window)
-            if rate_limited or rate_limit.remaining == 0:
-                reset = float(rate_limit.reset) if rate_limit.reset > 0 else self._window
+        raw_rate_limit = getattr(batch, "rate_limit", None)
+        header = raw_rate_limit if raw_rate_limit is not None and raw_rate_limit.limit > 0 else None
+        if header is not None:
+            self._cap = min(MAX_EVENTS_PER_REQUEST, int(header.limit))
+            if header.window > 0:
+                self._window = float(header.window)
+                if self._pace_window < self._window:
+                    self._pace_window = self._window
+
+        if rate_limited:
+            if now < self._rate_limit_blocked_until:
+                return
+            self._clean_windows = 0
+            self._last_clean_window = None
+            self._rate_limit_streak += 1
+            was_unlimited = self._limit is None
+            sent_count = len(getattr(batch, "results", ()))
+            if header is not None:
+                if was_unlimited and sent_count > self._cap:
+                    self._limit = self._cap
+                    jitter_max = _PACER_JITTER_RANGE_S[1]
+                else:
+                    if was_unlimited:
+                        self._limit = max(1, self._cap // 2)
+                    elif self._limit is not None and self._limit > 1:
+                        self._limit = max(1, self._limit // 2)
+                    else:
+                        self._pace_window = min(_MAX_RETRY_DELAY_S, self._pace_window * 2.0)
+                    jitter_max = min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
+                base_wait = float(header.reset) if header.reset > 0 else self._window
+            else:
+                if was_unlimited:
+                    self._limit = max(1, ok_count)
+                elif self._limit is not None and self._limit > 1:
+                    self._limit = max(1, self._limit // 2)
+                else:
+                    self._pace_window = min(_MAX_RETRY_DELAY_S, self._pace_window * 2.0)
+                base_wait = self._window
+                jitter_max = (
+                    _PACER_JITTER_RANGE_S[1]
+                    if was_unlimited and ok_count > 0
+                    else min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
+                )
+            wait_base = self._pace_window if self._pace_window > self._window else base_wait
+            cooldown = wait_base + random.uniform(_PACER_JITTER_RANGE_S[0], jitter_max)
+            self._rate_limit_blocked_until = now + cooldown
+            self._blocked_until = max(self._blocked_until, self._rate_limit_blocked_until)
+            self._timestamps.clear()
+            return
+
+        if header is not None and self._limit is None:
+            self._limit = self._cap
+
+        if self._limit is not None and now >= self._rate_limit_blocked_until:
+            self._rate_limit_streak = 0
+            win = int(now / self._pace_window)
+            if self._last_clean_window != win:
+                self._last_clean_window = win
+                self._clean_windows += 1
+                if self._clean_windows >= _CLEAN_WINDOWS_TO_INCREASE:
+                    self._clean_windows = 0
+                    if self._pace_window > self._window:
+                        self._pace_window = max(self._window, self._pace_window / 2.0)
+                    elif self._limit < self._cap:
+                        self._limit = min(self._cap, self._limit + 1)
+
+        if header is not None:
+            if header.remaining == 0:
+                reset = float(header.reset) if header.reset > 0 else self._window
                 self._blocked_until = max(self._blocked_until, now + reset + random.uniform(*_PACER_JITTER_RANGE_S))
                 self._timestamps.clear()
             elif now >= self._blocked_until:
-                cutoff = now - self._window
+                cutoff = now - self._pace_window
                 while self._timestamps and self._timestamps[0] <= cutoff:
                     self._timestamps.popleft()
-                missing = max(0, self._limit - int(rate_limit.remaining)) - len(self._timestamps)
+                missing = max(0, int(header.limit) - int(header.remaining)) - len(self._timestamps)
                 if missing > 0:
                     self._timestamps.extend([now] * missing)
-        elif rate_limited:
-            self._limit = max(1, ok_count)
-            self._blocked_until = max(self._blocked_until, now + self._window + random.uniform(*_PACER_JITTER_RANGE_S))
-            self._timestamps.clear()
 
 
 def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
