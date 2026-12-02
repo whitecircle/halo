@@ -453,8 +453,7 @@ class _PolicyApi:
             elif path == "/api/policy/list":
                 response = httpx2.Response(200, json=[self._policy_json(pid, p) for pid, p in self.policies.items()])
             else:
-                pid = request.url.params["id"]
-                response = httpx2.Response(200, json=self._policy_json(pid, self.policies[pid]))
+                raise AssertionError(f"unexpected GET {path}")
         else:
             body = json.loads(request.content)
             self.writes.append((path, body))

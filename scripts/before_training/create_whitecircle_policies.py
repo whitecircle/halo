@@ -29,6 +29,7 @@ from halo.rewards.terms import WhiteCircleRegion
 
 if TYPE_CHECKING:
     from whitecircle import EventSelector, Rule, WhiteCircle
+    from whitecircle.types import Policy
 
 CONDITION_NAME = "halo-grpo"
 
@@ -72,7 +73,7 @@ def _selector_keys(selectors: Sequence[EventSelector]) -> list[tuple[str, str, s
     return sorted((selector.type, selector.field or "", selector.kind or "") for selector in selectors)
 
 
-def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], owned: set[str]) -> SyncPlan:
+def plan_sync(specs: list[dict], existing: dict[str, Policy], owned: set[str]) -> SyncPlan:
     """Reads only. A same-named policy outside ``owned`` that differs stops the run, every such policy named."""
     reused: dict[str, str] = {}
     replaced: dict[str, str] = {}
@@ -80,18 +81,17 @@ def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], 
     expected_selectors = _selector_keys(_event_selectors())
     for spec in specs:
         name = spec["name"]
-        policy_id = existing.get(name)
-        if policy_id is None:
+        current = existing.get(name)
+        if current is None:
             continue
-        current = client.policies.get(policy_id)
         if (
             _rule_texts(current.rules) == _rule_texts(_rules(spec))
             and _selector_keys(current.event_selector_list) == expected_selectors
             and not current.role_list
         ):
-            reused[name] = policy_id
-        elif policy_id in owned:
-            replaced[name] = policy_id
+            reused[name] = current.id
+        elif current.id in owned:
+            replaced[name] = current.id
         else:
             foreign.append(name)
     if foreign:
@@ -128,10 +128,10 @@ def sync(
     condition = next((c for c in conditions if c.name == CONDITION_NAME), None)
     borrowed = {policy_id for c in conditions if c is not condition for policy_id in c.policy_ids}
     owned = set(condition.policy_ids) - borrowed if condition else set()
-    existing = {policy.name: policy.id for policy in client.policies.list()}
+    existing = {policy.name: policy for policy in client.policies.list()}
     set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
     specs = [spec for members in set_specs.values() for spec in members]
-    plan = plan_sync(client, specs, existing, owned)
+    plan = plan_sync(specs, existing, owned)
     if dry_run:
         return plan
 
