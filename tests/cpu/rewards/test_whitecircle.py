@@ -512,7 +512,7 @@ def _policy(
         "name": name,
         "rules": [{"flagged_content": flagged}],
         "event_selector_list": _EXPECTED_SELECTORS if event_selector_list is None else event_selector_list,
-        "role_list": [] if role_list is None else role_list,
+        "role_list": ["assistant"] if role_list is None else role_list,
         "mode": mode,
         "state": state,
     }
@@ -552,7 +552,7 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
             "name": "SQL injection",
             "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
             "event_selector_list": _EXPECTED_SELECTORS,
-            "role_list": [],
+            "role_list": ["assistant"],
             "mode": "prod",
         },
     ) in api.writes
@@ -579,7 +579,7 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
     with _PolicyApi(
         {
             "p_sql": _policy("SQL injection", "S", event_selector_list=default_selectors),
-            "p_cmd": _policy("Command injection", "C", role_list=["assistant"]),
+            "p_cmd": _policy("Command injection", "C", role_list=[]),
             "p_leak": _policy("Leaked secrets", "L", event_selector_list=superset_selectors),
         },
         [_halo_condition("p_sql", "p_cmd", "p_leak")],
@@ -592,7 +592,7 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
     assert set(created) == {"SQL injection", "Command injection", "Leaked secrets"}
     for body in created.values():
         assert body["event_selector_list"] == _EXPECTED_SELECTORS
-        assert body["role_list"] == []
+        assert body["role_list"] == ["assistant"]
         assert "applies_to" not in body and "content_type" not in body
 
 
@@ -736,7 +736,7 @@ def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
             {
                 "p_sql": _policy("SQL injection", "S1"),
                 "p_cmd": _policy("Command injection", "other rules"),
-                "p_leak": _policy("Leaked secrets", "L2", role_list=["assistant"]),
+                "p_leak": _policy("Leaked secrets", "L2", role_list=[]),
             },
             # p_cmd is selected by halo-grpo and another condition, p_leak by none: neither is this tool's to replace.
             [_halo_condition("p_sql", "p_cmd"), other],

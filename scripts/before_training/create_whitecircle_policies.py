@@ -101,7 +101,7 @@ def plan_sync(
         if (
             _rule_texts(current.rules) == _rule_texts(_rules(spec))
             and _selector_keys(current.event_selector_list) == expected_selectors
-            and not current.role_list
+            and list(current.role_list) == ["assistant"]
             and current.mode == "prod"
             and current.state == "active"
         ):
@@ -212,12 +212,12 @@ def sync(
     ids = dict(plan.reused)
     for spec in specs:
         if spec["name"] not in ids:
-            # Every role, so the API also judges tool-call arguments.
+            # Assistant output only; the scorer marks assistant tool calls with role="assistant".
             created = client.policies.create(
                 name=spec["name"],
                 rules=_rules(spec),
                 event_selector_list=_event_selectors(),
-                role_list=[],
+                role_list=["assistant"],
                 mode="prod",
             )
             ids[spec["name"]] = created.id
