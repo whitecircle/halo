@@ -88,6 +88,8 @@ def plan_sync(specs: list[dict], existing: dict[str, Policy], owned: set[str]) -
             _rule_texts(current.rules) == _rule_texts(_rules(spec))
             and _selector_keys(current.event_selector_list) == expected_selectors
             and not current.role_list
+            and current.mode == "prod"
+            and current.state == "active"
         ):
             reused[name] = current.id
         elif current.id in owned:
@@ -96,8 +98,8 @@ def plan_sync(specs: list[dict], existing: dict[str, Policy], owned: set[str]) -
             foreign.append(name)
     if foreign:
         raise SystemExit(
-            f"policies named {foreign} already exist with other rules, event selectors or roles; rename them in the "
-            "file or in White Circle, or delete the existing ones"
+            f"policies named {foreign} already exist with other rules, event selectors, roles, mode or state; rename "
+            "them in the file or in White Circle, or delete the existing ones"
         )
     created = tuple(dict.fromkeys(spec["name"] for spec in specs if spec["name"] not in existing))
     return SyncPlan(reused, replaced, created)

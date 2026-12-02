@@ -424,9 +424,9 @@ class _PolicyApi:
             "event_selector_list": policy["event_selector_list"],
             "role_list": policy["role_list"],
             "applies_to": "any" if not policy["role_list"] else "output",
-            "mode": "prod",
+            "mode": policy.get("mode", "prod"),
             "created_at": _TIMESTAMP,
-            "state": "active",
+            "state": policy.get("state", "active"),
             "country_codes": [],
         }
 
@@ -497,12 +497,16 @@ def _policy(
     *,
     event_selector_list: list[dict] | None = None,
     role_list: list[str] | None = None,
+    mode: str = "prod",
+    state: str = "active",
 ) -> dict:
     return {
         "name": name,
         "rules": [{"flagged_content": flagged}],
         "event_selector_list": _EXPECTED_SELECTORS if event_selector_list is None else event_selector_list,
         "role_list": [] if role_list is None else role_list,
+        "mode": mode,
+        "state": state,
     }
 
 
@@ -575,6 +579,33 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
         assert body["event_selector_list"] == _EXPECTED_SELECTORS
         assert body["role_list"] == []
         assert "applies_to" not in body and "content_type" not in body
+
+
+def test_sync_replaces_shadow_and_inactive_policies_and_refuses_foreign_shadow():
+    sets = {
+        "security": [
+            {"name": "SQL injection", "flagged_content": ["S"]},
+            {"name": "Command injection", "flagged_content": ["C"]},
+        ],
+    }
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S", mode="shadow"),
+            "p_cmd": _policy("Command injection", "C", state="inactive"),
+        },
+        [_halo_condition("p_sql", "p_cmd")],
+    ) as api:
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert {"p_sql", "p_cmd"}.isdisjoint(api.policies)
+    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd"})
+
+    with (
+        _PolicyApi({"p_sql": _policy("SQL injection", "S", mode="shadow")}, []) as api,
+        pytest.raises(SystemExit, match=r"mode or state"),
+    ):
+        sync(api.client, "env_a", {"security": [{"name": "SQL injection", "flagged_content": ["S"]}]}, dry_run=False)
+    assert all(api.states) and api.writes == []
 
 
 def test_sync_creates_halo_condition_when_absent():
