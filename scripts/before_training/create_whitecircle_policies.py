@@ -139,12 +139,21 @@ def sync(
         )
     borrowed = {policy_id for c in conditions if c is not condition for policy_id in c.policy_ids}
     owned = set(condition.policy_ids) - borrowed if condition else set()
-    existing = {policy.name: policy for policy in client.policies.list()}
+    listed_policies = client.policies.list()
+    by_name: dict[str, list[Policy]] = {}
+    for policy in listed_policies:
+        by_name.setdefault(policy.name, []).append(policy)
     set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
     specs = [spec for members in set_specs.values() for spec in members]
     duplicates = [name for name, count in Counter(spec["name"] for spec in specs).items() if count > 1]
     if duplicates:
         raise SystemExit(f"duplicate policy names in input file: {duplicates}")
+    ambiguous = [spec["name"] for spec in specs if len(by_name.get(spec["name"], ())) > 1]
+    if ambiguous:
+        raise SystemExit(
+            f"multiple policies exist in White Circle for {ambiguous}; rename or delete the extras before syncing"
+        )
+    existing = {name: policies[0] for name, policies in by_name.items() if len(policies) == 1}
     plan = plan_sync(specs, existing, owned)
     if dry_run:
         return plan

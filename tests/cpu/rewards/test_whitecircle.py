@@ -650,6 +650,34 @@ def test_sync_activates_inactive_condition_and_rejects_duplicate_or_filtered_con
     assert all(api.states) and api.writes == []
 
 
+def test_sync_rejects_duplicate_policy_names_in_account_for_referenced_names_only():
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S"]}]}
+    with (
+        _PolicyApi(
+            {
+                "p_sql_1": _policy("SQL injection", "S"),
+                "p_sql_2": _policy("SQL injection", "other"),
+            },
+            [_halo_condition("p_sql_1")],
+        ) as api,
+        pytest.raises(SystemExit, match=r"SQL injection"),
+    ):
+        sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states) and api.writes == []
+
+    # Unrelated duplicate names in the account must not block syncing the file's policies.
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S"),
+            "p_other_1": _policy("Unrelated", "A"),
+            "p_other_2": _policy("Unrelated", "B"),
+        },
+        [_halo_condition("p_sql")],
+    ) as api:
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states) and ids == {"security": ["p_sql"]}
+
+
 def test_sync_creates_halo_condition_when_absent():
     with _PolicyApi({}, []) as api:
         ids = sync(api.client, "env_a", _SETS, dry_run=False)
