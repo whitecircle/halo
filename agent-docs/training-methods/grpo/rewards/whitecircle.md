@@ -64,7 +64,7 @@ for a separate fault, so that one fault matches one item.
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
 - A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events under the same session.
+  events under the same session, or of at most `events_per_second` events when that is set ([Rate limit](#rate-limit)).
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -90,8 +90,9 @@ for a separate fault, so that one fault matches one item.
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
 | `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
-| `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
+| `max_retries` | `4` | Number of retries of one request ([Failures](#failures)), and of requests in a row whose every event the rate limit refuses ([Rate limit](#rate-limit)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
+| `events_per_second` | unset | Events this process sends per second, shared by all its `whitecircle` terms ([Rate limit](#rate-limit)) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
 
 ## Failures
@@ -103,14 +104,15 @@ reaches the server. Client errors such as `400`, `401` and `403` also fail immed
 8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
-Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
-waits between attempts, and Halo caps each `POST /api/events` call across all retries at
-`request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
-counts against `episode_timeout` ([Settlement](README.md#settlement)).
+Ray actor on the environment arm. A completion keeps its slot while it waits between attempts and for the
+[rate limit](#rate-limit). Halo caps each `POST /api/events` call across all retries at
+`request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults), and the rate-limit waits fall
+outside that cap. On the environment arm both count against `episode_timeout` ([Settlement](README.md#settlement)).
 
 A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
+- the rate limit refuses every event of `max_retries + 1` requests in a row ([Rate limit](#rate-limit));
 - an event of the completion has no verdict (a status other than `completed`, or no `flagged` field);
 - the API returns no policy verdict for any event of the completion. For an event that no condition assigns a
   policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
@@ -119,6 +121,38 @@ A completion gets no score when:
 Each failure logs a warning and `whitecircle/<name>/scored` 0, and `on_error` sets the reward. The launch probe sends
 a one-line conversation, so the launch fails on a wrong key, an unknown environment, an environment that assigns no
 policy to an assistant message, or a listed policy id that no condition assigns.
+
+## Rate limit
+
+A White Circle project judges a limited number of events per second, and each event of a request counts once. The
+API answers the events past the limit inside an HTTP `200`, each `failed` with the note `Rate limit exceeded. Please
+reduce request frequency.`, and the SDK does not retry them. Halo recognizes them by that note, since the result
+carries no code for it, and sends them again under the same session, ahead of the rest of the conversation.
+
+Before a resend Halo waits 1 s, doubling up to 8 s with each request in a row that gets no event through, and each
+wait is up to a quarter longer at random. An event judged once is never sent again. After `max_retries + 1`
+requests in a row with every event refused, the completion gets no score; a request that gets any event through
+starts the count over.
+
+`events_per_second` paces the requests before they leave, with one budget for every `whitecircle` term and every
+completion of the process. The process sends at most `events_per_second` events within any one second, in requests
+of at most that many; below 1, it sends one event every `1 / events_per_second` seconds. Above 1 it must be a whole
+number. All `whitecircle` terms of a process set the same value, or none, and building a scorer with another
+raises. Unset, Halo sends as fast as `max_concurrency` allows and relies on the resends.
+
+Each process that scores keeps its own budget, and the processes do not coordinate:
+
+- online GRPO: each trainer rank;
+- environmental GRPO: each Ray environment actor, about `rollout_actor_budget` per node on a local Ray, or that
+  many in all on a shared cluster ([Pool sizing](../../../infrastructure/ray.md#pool-sizing));
+- `halo run score-offline-grpo`: one.
+
+Set `events_per_second` to the project's limit divided by that count, rounded down when the share is above 1. With a
+whole share the processes together stay within the limit in every second. With a share below 1 they stay within it
+on average, two of them can still send in the same second, and the resends absorb that. On the environment
+arm a completion of `n` events waits at least `n / events_per_second` s for its scoring, inside `episode_timeout`.
+With a limit of 5 events per second over the default 256 actors, a 25-event episode needs over 21 minutes, past the
+default 1200 s; lower `rollout_actor_budget` until an episode fits.
 
 ## Metrics
 

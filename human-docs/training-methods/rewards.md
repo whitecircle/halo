@@ -130,9 +130,9 @@ schedule ([Probe and retries](../../agent-docs/training-methods/grpo/rewards/REA
 In Async GRPO the scoring runs as the episode ends, inside its `episode_timeout`, so a scorer still retrying at
 that deadline loses the episode as an error, which `on_error` does not cover.
 
-Three mistakes stop the run instead: a `whitecircle` term without `WHITECIRCLE_API_KEY` on any node that
-scores it, a reward model whose tokenizer does not load at the launch probe, and `remove_unused_columns: true`
-in online GRPO, which hides the scorers' columns.
+Four mistakes stop the run instead: a `whitecircle` term without `WHITECIRCLE_API_KEY` on any node that
+scores it, two `whitecircle` terms with different `events_per_second`, a reward model whose tokenizer does not
+load at the launch probe, and `remove_unused_columns: true` in online GRPO, which hides the scorers' columns.
 
 ## The launch probe
 

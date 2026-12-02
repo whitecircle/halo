@@ -147,6 +147,12 @@ policy id fails before the first step. Each term logs its reward as `rewards/<na
 `whitecircle/<name>/confidence` in place of the per-policy keys. `max_concurrency: 16` caps each term's requests in
 flight on each trainer rank: the Gemma recipe can hold 96 at once over its three terms and two ranks.
 
+A White Circle project also caps the events it judges per second, and every message of the conversation counts.
+Halo sends the events refused over that cap again, so a short burst only delays the scores. On a project with a low
+cap, set `events_per_second` on all three terms to the cap divided by the number of trainer ranks, rounded down
+when it is above 1. The terms on a rank then share one pace and send no more than their part
+([Rate limit](../../agent-docs/training-methods/grpo/rewards/whitecircle.md#rate-limit) ↗).
+
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its
 group. Watch `whitecircle/<name>/scored`: below 1 means some replies trained without their check

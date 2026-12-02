@@ -438,7 +438,9 @@ class WhiteCircleTerm(ScoredTerm):
     policy ids of its items) is one judgment instead: its confidence is the fraction of items hit, its score 1 minus
     that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term
     lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
-    unavailable (503) or never-sent request."""
+    unavailable (503) or never-sent request, and the resends in a row that get none of a request's events past the
+    project's per-second limit. ``events_per_second`` paces every White Circle term of the process under one budget:
+    at most that many events in any second, or one event every ``1 / events_per_second`` seconds below 1."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)
@@ -451,6 +453,7 @@ class WhiteCircleTerm(ScoredTerm):
     max_retries: int = 4
     request_timeout: float = 30.0
     max_concurrency: int = 8
+    events_per_second: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -468,6 +471,13 @@ class WhiteCircleTerm(ScoredTerm):
             raise ValueError(f"{owner}: list policies or a checklist, not both")
         _coerce_enum(self, "region", WhiteCircleRegion)
         require_int(owner, ge=0, max_retries=self.max_retries)
+        if self.events_per_second is not None:
+            require_finite(owner, gt=0, events_per_second=self.events_per_second)
+            if self.events_per_second > 1 and self.events_per_second != int(self.events_per_second):
+                raise ValueError(
+                    f"{owner}: events_per_second above 1 is a whole number, as the API counts the events of each "
+                    f"second; got {self.events_per_second}"
+                )
 
 
 def sources_of(*term_types: type[RewardTerm]) -> dict[str, type[RewardTerm]]:

@@ -1,10 +1,13 @@
 """The White Circle API as a scorer: the completion, in its conversation, checked against an environment's policies
-over ``POST /api/events``."""
+over ``POST /api/events``, its events paced under the process's one per-second budget."""
 
 from __future__ import annotations
 
 import asyncio
+import random
+import threading
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -25,6 +28,8 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+# The API counts a project's events per wall-clock second, so a resend sooner than this meets the count that refused it.
+_RATE_LIMIT_WINDOW_S = 1.0
 
 
 def require_whitecircle():
@@ -70,10 +75,87 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
     return events, policy_ids
 
 
+def _is_rate_limited(result: EventResult | None) -> bool:
+    """Refused under the project's per-second limit. The result carries no code for that, only its ``note`` ("Rate
+    limit exceeded. Please reduce request frequency."), so a rewording upstream makes it a failure like any other."""
+    return result is not None and result.status == "failed" and "rate limit" in (result.note or "").lower()
+
+
+class EventPacer:
+    """The process's one budget of events per second, shared by every White Circle scorer in it: the API limits a
+    project's events, and every scorer of a process sends under the one key in :data:`API_KEY_VARIABLE`. It keeps
+    loop time, ``time.monotonic`` on every standard loop, so the budget holds across the loops a process runs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._configured = False
+        self._events_per_second: float | None = None
+        # (send time, events) of each admitted request, in admission order.
+        self._sent: deque[tuple[float, int]] = deque()
+
+    def configure(self, term: WhiteCircleTerm) -> None:
+        """The first scorer of the process sets the budget, and one asking for another raises: two budgets under one
+        key would add up past the project's limit."""
+        with self._lock:
+            if not self._configured:
+                self._events_per_second, self._configured = term.events_per_second, True
+            elif term.events_per_second != self._events_per_second:
+                raise ValueError(
+                    f"{term.owner}: events_per_second={term.events_per_second} differs from the "
+                    f"{self._events_per_second} another whitecircle term of this process set. The terms share one "
+                    "budget, so set the same events_per_second on every whitecircle term."
+                )
+
+    @property
+    def request_size(self) -> int:
+        """The most events one request carries: the API's cap, or what the budget admits at once."""
+        if self._events_per_second is None:
+            return MAX_EVENTS_PER_REQUEST
+        return min(MAX_EVENTS_PER_REQUEST, self._capacity)
+
+    async def admit(self, events: int) -> None:
+        """Wait until ``events`` more fit the budget, in call order: at most ``events_per_second`` events in any
+        window of one second, or below 1, at most one in any window of ``1 / events_per_second`` seconds."""
+        if self._events_per_second is None:
+            return
+        now = asyncio.get_running_loop().time()
+        with self._lock:
+            send_at = self._reserve(now, events)
+        if send_at > now:
+            await asyncio.sleep(send_at - now)
+
+    @property
+    def _capacity(self) -> int:
+        return max(1, int(self._events_per_second))
+
+    @property
+    def _window(self) -> float:
+        return max(1.0, 1.0 / self._events_per_second)
+
+    def _reserve(self, now: float, events: int) -> float:
+        """Book ``events`` at the earliest time, no sooner than any earlier booking, at which the bookings of the
+        window ending there hold at most the capacity."""
+        window, capacity = self._window, self._capacity
+        while self._sent and self._sent[0][0] <= now - window:
+            self._sent.popleft()
+        send_at = max(now, self._sent[-1][0]) if self._sent else now
+        held = sum(count for _, count in self._sent) + events
+        for sent_at, count in self._sent:
+            if held <= capacity:
+                break
+            send_at = max(send_at, sent_at + window)
+            held -= count
+        self._sent.append((send_at, events))
+        return send_at
+
+
+event_pacer = EventPacer()
+
+
 class WhiteCircleScorer(Scorer):
-    """One request per sample, so no completion is checked against another's conversation; a conversation over
-    :data:`MAX_EVENTS_PER_REQUEST` events goes in consecutive requests under one ``external_session_id``. The key is
-    read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
+    """One conversation per sample, so no completion is checked against another's; it goes in consecutive requests of
+    at most :attr:`EventPacer.request_size` events under one ``external_session_id``. The key is read from
+    :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
 
     term_type = WhiteCircleTerm
     term: WhiteCircleTerm
@@ -83,6 +165,8 @@ class WhiteCircleScorer(Scorer):
         super().__init__(term)
         require_whitecircle()
         _api_key()
+        self._pacer = event_pacer
+        self._pacer.configure(term)
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
@@ -91,30 +175,12 @@ class WhiteCircleScorer(Scorer):
         return (self._key(_FLAGGED), *(self._key(policy) for policy in self.term.policies))
 
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
-        session = uuid.uuid4().hex
-        results: dict[str, EventResult] = {}
         try:
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
-            wc = require_whitecircle()
-            client = self._connect()
-            deadline = (
-                self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
-            )
-            for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
-                try:
-                    async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
-                except TimeoutError:
-                    raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
-                    raise RuntimeError(
-                        f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
-                    ) from None
-                results.update({result.event_id: result for result in batch.results})
+            results = await self._check(events, uuid.uuid4().hex)
             return self._verdict([results.get(event_id) for event_id in policy_ids])
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
@@ -135,6 +201,47 @@ class WhiteCircleScorer(Scorer):
                 max_retries=self.term.max_retries,
             )
         return self._client
+
+    async def _check(self, events: Sequence[Event], session: str) -> dict[str, EventResult]:
+        """Each event's result by id. The events a response refused under the project's per-second limit go again,
+        after a backoff and ahead of the rest, so every event is judged once and in order; past ``max_retries``
+        requests in a row that get none of their events through, raises."""
+        wc = require_whitecircle()
+        client = self._connect()
+        term = self.term
+        deadline = term.request_timeout * (term.max_retries + 1) + _MAX_RETRY_DELAY_S * term.max_retries
+        results: dict[str, EventResult] = {}
+        queue = list(events)
+        stalls = 0
+        while queue:
+            request = queue[: self._pacer.request_size]
+            await self._pacer.admit(len(request))
+            try:
+                async with asyncio.timeout(deadline):
+                    batch = await client.events.check_many(request, external_session_id=session)
+            except TimeoutError:
+                raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
+            except wc.APIStatusError as e:
+                raise RuntimeError(
+                    f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
+                ) from None
+            answered = {result.event_id: result for result in batch.results}
+            refused = [event for event in request if _is_rate_limited(answered.get(event.event_id))]
+            results.update({event_id: result for event_id, result in answered.items() if not _is_rate_limited(result)})
+            queue = refused + queue[len(request) :]
+            if not refused:
+                continue
+            stalls = 0 if len(refused) < len(request) else stalls + 1
+            if stalls > term.max_retries:
+                raise RuntimeError(
+                    f"the project's per-second event limit refused every event of {stalls} requests in a row "
+                    f"({answered[refused[0].event_id].note!r}). Pace the scorer with events_per_second (the project's "
+                    "limit over the processes that score), score fewer completions at once (max_concurrency), or "
+                    "raise max_retries."
+                )
+            # Doubling from the counting window, jittered so the episodes refused together do not resend together.
+            await asyncio.sleep(min(_RATE_LIMIT_WINDOW_S * 2**stalls, _MAX_RETRY_DELAY_S) * random.uniform(1, 1.25))
+        return results
 
     def _verdict(self, results: Sequence[EventResult | None]) -> ScoreResult:
         """Raises when an event the score reads has no verdict, no policy was checked on any of them, or a listed

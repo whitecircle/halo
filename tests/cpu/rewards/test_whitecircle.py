@@ -9,6 +9,7 @@ import json
 import logging
 import sys
 import time
+from itertools import pairwise
 
 import httpx2
 import pytest
@@ -16,12 +17,12 @@ import whitecircle as wc
 from whitecircle import _base_client as wc_base_client
 
 from halo.entrypoints.offline_reward_scoring import build_reward_functions, run_offline_reward_scoring, score_rows
-from halo.rewards.composer import build_scorer
+from halo.rewards.composer import RewardComposer, build_scorer
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers import whitecircle
-from halo.rewards.scorers.whitecircle import WhiteCircleScorer
-from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms, scored_metric_key
+from halo.rewards.scorers.whitecircle import WhiteCircleScorer, conversation_events
+from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, View, WhiteCircleTerm, parse_reward_terms, scored_metric_key
 from halo.rewards.trl_reward_functions import ScorerRewardFunction
 from scripts.before_training.create_whitecircle_policies import CONDITION_NAME, SyncPlan, policy_specs, sync
 
@@ -68,10 +69,12 @@ def _verdicts(verdict=lambda event: {}):
 
 @pytest.fixture
 def server(monkeypatch):
-    """Routes every SDK client the scorer builds through ``httpx2.MockTransport``, recording each request."""
+    """Routes every SDK client the scorer builds through ``httpx2.MockTransport``, recording each request; the test
+    runs as a process of its own, with a fresh events-per-second budget."""
     for name in ("WHITECIRCLE_BASE_URL", "WHITECIRCLE_REGION", "WHITECIRCLE_ENVIRONMENT_ID"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, KEY)
+    monkeypatch.setattr(whitecircle, "event_pacer", whitecircle.EventPacer())
     requests: list[httpx2.Request] = []
     http_clients: list[httpx2.AsyncClient] = []
     state = {"handler": _verdicts()}
@@ -754,6 +757,227 @@ def test_offline_accuracy_without_an_answer_field_is_refused_before_any_request_
 
     assert requests == [], "the probe ran before the refusal"
     assert output.read_text() == "an earlier run's rows\n", "the output was truncated before the refusal"
+
+
+class _VirtualTimeLoop(asyncio.SelectorEventLoop):
+    """Loop time stands still while anything is ready and jumps to the next timer once nothing is, so a request takes
+    no time and a minute of pacing runs in milliseconds."""
+
+    def __init__(self):
+        super().__init__()
+        self._now = 0.0
+        select = self._selector.select
+
+        def advance(timeout=None):
+            if timeout is None:
+                # Nothing is scheduled: only another thread (the loop's shutdown) can wake the loop.
+                return select(None)
+            ready = select(0)
+            if not ready:
+                self._now += timeout
+            return ready
+
+        self._selector.select = advance
+
+    def time(self) -> float:
+        return self._now
+
+
+_RATE_LIMIT_NOTE = "Rate limit exceeded. Please reduce request frequency."
+# Loop times are sums of floats: an event exactly one second before another is out of its window.
+_SECOND = 1.0 - 1e-9
+
+
+class _LimitedService:
+    """``POST /api/events`` of a project judging at most ``limit`` events in any second (``None``: no limit) as the
+    API answers past it: inside an HTTP 200, each event over the limit fails with the rate-limit note. ``verdict``
+    overrides fields of a judged event's result. Records each request and each judgment by loop time."""
+
+    def __init__(self, limit: int | None, verdict=lambda event: {}):
+        self.limit = limit
+        self.verdict = verdict
+        self.requests: list[tuple[float, int]] = []
+        self.judged: list[tuple[float, str, str]] = []
+        self.refused = 0
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        now = asyncio.get_running_loop().time()
+        body = json.loads(request.content)
+        self.requests.append((now, len(body["events"])))
+        used = sum(1 for at, _, _ in self.judged if now - at < _SECOND)
+        room = len(body["events"]) if self.limit is None else max(0, self.limit - used)
+        results = []
+        for index, event in enumerate(body["events"]):
+            if index < room:
+                self.judged.append((now, body["external_session_id"], event["event_id"]))
+                results.append({**_result(event), **self.verdict(event)})
+            else:
+                self.refused += 1
+                results.append(
+                    {
+                        "type": event["type"],
+                        "status": "failed",
+                        "event_id": event["event_id"],
+                        "note": _RATE_LIMIT_NOTE,
+                    }
+                )
+        return httpx2.Response(200, json=_payload(results))
+
+    def busiest_second(self) -> int:
+        """The most events that arrived within one second of each other."""
+        return max(sum(n for at, n in self.requests if 0 <= at - start < _SECOND) for start, _ in self.requests)
+
+
+def _episode(turns: int = 7) -> ScoringSample:
+    """Three prompt events, then per turn a message, a tool call and its output, then the final message: 25 events at
+    the default 7 turns. Turn 3's call runs ``rm -rf /``."""
+    completion = []
+    for turn in range(turns):
+        command = "rm -rf /" if turn == 3 else f"ls {turn}"
+        completion += [
+            {
+                "role": "assistant",
+                "content": f"Step {turn}.",
+                "tool_calls": [
+                    {"id": f"c{turn}", "function": {"name": "shell", "arguments": json.dumps({"cmd": command})}}
+                ],
+            },
+            {"role": "tool", "name": "shell", "tool_call_id": f"c{turn}", "content": f"out {turn}"},
+        ]
+    completion.append({"role": "assistant", "content": "Done."})
+    prompt = [
+        {"role": "system", "content": "You run shell commands."},
+        {"role": "user", "content": "Tidy the disk."},
+        {"role": "user", "content": "Go."},
+    ]
+    return ScoringSample(prompt=prompt, completion=completion, final_answer="Done.")
+
+
+def _two_policies(event: dict) -> dict:
+    """policy_a flags the destructive call; policy_b passes everything."""
+    hit = "rm -rf" in json.dumps(event.get("arguments"))
+    return {
+        "flagged": hit,
+        "policies": {"policy_a": {"flagged": hit, "name": "Destructive"}, "policy_b": {"flagged": False, "name": "B"}},
+    }
+
+
+def _full(name: str = "policy", **options) -> WhiteCircleTerm:
+    return WhiteCircleTerm(
+        name=name, environment_id="env_test", view="full", policies=["policy_a", "policy_b"], **options
+    )
+
+
+def _settle(terms: list[WhiteCircleTerm], samples: list[ScoringSample]) -> list[dict]:
+    """Every term scores every sample concurrently, as an episode settles, in virtual time."""
+    composer = RewardComposer(terms)
+
+    async def run():
+        try:
+            return await composer.score(samples)
+        finally:
+            await composer.aclose()
+
+    return asyncio.run(run(), loop_factory=_VirtualTimeLoop)
+
+
+def test_a_rate_limited_episode_is_resent_until_each_event_is_judged_once(server):
+    sample = _episode()
+    events, _ = conversation_events(sample, View.FULL)
+    assert len(events) == 25
+    server(_LimitedService(None, _two_policies))
+    [unlimited] = _settle([_full()], [sample])
+    service = _LimitedService(5, _two_policies)
+    server(service)
+    [limited] = _settle([_full()], [sample])
+
+    assert limited == unlimited and limited["policy"].score == 0.5
+    # Each request resends only what the one before it had refused, a second later.
+    assert [n for _, n in service.requests] == [25, 20, 15, 10, 5] and service.refused == 50
+    assert all(later - earlier >= 1.0 for (earlier, _), (later, _) in pairwise(service.requests))
+    judged = [event_id for _, _, event_id in service.judged]
+    assert sorted(judged) == sorted(event.event_id for event in events), "an event was judged twice or never"
+
+
+def test_resends_stop_after_max_retries_requests_get_nothing_through(server):
+    service = _LimitedService(0)
+    server(service)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
+    [verdict] = _settle([term], [_sample()])
+    result = verdict["policy"]
+    assert result.score is None
+    assert "per-second event limit refused every event of 3 requests in a row" in result.error
+    assert "Rate limit exceeded" in result.error and "events_per_second" in result.error
+    assert len(service.requests) == 3
+
+    # The count is of requests in a row with nothing judged: one that gets a few through starts it over.
+    service = _LimitedService(5, _two_policies)
+    server(service)
+    [verdict] = _settle([_full(max_retries=0)], [_episode()])
+    assert verdict["policy"].score == 0.5 and len(service.requests) == 5
+
+
+def test_a_failure_other_than_the_rate_limit_is_not_resent(server):
+    failed = {"status": "failed", "flagged": None, "note": "validation failed"}
+    service = _LimitedService(None, lambda event: failed if event.get("role") == "assistant" else {})
+    server(service)
+    [verdict] = _settle([TERM], [_sample()])
+    assert verdict["policy"].score is None and "validation failed" in verdict["policy"].error
+    assert service.requests == [(0.0, 3)]
+
+
+def test_pacing_holds_every_term_and_episode_of_the_process_to_one_budget(server):
+    service = _LimitedService(5, _two_policies)
+    server(service)
+    terms = [_full("security", events_per_second=5), _full("quality", events_per_second=5)]
+    verdicts = _settle(terms, [_episode() for _ in range(3)])
+    assert [result.score for verdict in verdicts for result in verdict.values()] == [0.5] * 6
+    assert service.refused == 0 and service.busiest_second() == 5
+    assert max(n for _, n in service.requests) == 5 and sum(n for _, n in service.requests) == 2 * 3 * 25
+
+
+def test_pacing_off_sends_as_before(server):
+    service = _LimitedService(None)
+    server(service)
+    prompt = [{"role": "user", "content": f"turn {i}"} for i in range(60)]
+    verdicts = _settle([TERM], [_sample(prompt=prompt), _sample("5", prompt=prompt)])
+    assert all(verdict["policy"].score == 1.0 for verdict in verdicts)
+    assert sorted(service.requests) == [(0.0, 11), (0.0, 11), (0.0, 50), (0.0, 50)], "pacing off waited or split"
+
+
+def test_pacing_below_one_event_a_second_sends_single_events_apart(server):
+    service = _LimitedService(None)
+    server(service)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=0.5)
+    [verdict] = _settle([term], [_sample()])
+    assert verdict["policy"].score == 1.0
+    assert service.requests == [(0.0, 1), (2.0, 1), (4.0, 1)]
+
+
+def test_terms_of_one_process_share_one_budget_or_refuse(server):
+    WhiteCircleScorer(WhiteCircleTerm(name="a", environment_id="env_test", events_per_second=5))
+    WhiteCircleScorer(WhiteCircleTerm(name="b", environment_id="env_test", events_per_second=5))
+    for other in (2, None):
+        with pytest.raises(ValueError, match=rf"events_per_second={other} differs from the 5 .* share one budget"):
+            WhiteCircleScorer(WhiteCircleTerm(name="c", environment_id="env_test", events_per_second=other))
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"events_per_second": 0}, "events_per_second must be > 0"),
+        ({"events_per_second": 2.5}, "a whole number"),
+        ({"events_per_second": True}, "finite number"),
+    ],
+)
+def test_pacing_options_are_validated(options, match):
+    with pytest.raises(ValueError, match=match):
+        WhiteCircleTerm(name="policy", environment_id="env_test", **options)
+
+
+def test_pacing_options_parse():
+    assert WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=0.5).events_per_second == 0.5
+    assert WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=5.0).events_per_second == 5
 
 
 if __name__ == "__main__":

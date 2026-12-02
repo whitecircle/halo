@@ -57,9 +57,10 @@ A scorer never raises for a sample. A failed request, an unparseable reply or an
 
 On the environment arm, a second step in a row with no valid episode on any rank stops the run ([Batch construction](../../async-grpo/objective.md#batch-construction)). The online arm has no such halt: during an outage the term adds 0 beside the other terms, or, when every term missed, the row trains at advantage 0, and the run goes on. Watch `<source>/<name>/scored`.
 
-Three configuration faults raise instead of booking an outage:
+Four configuration faults raise instead of booking an outage:
 
 - a `whitecircle` term with `WHITECIRCLE_API_KEY` unset, when its scorer is built: at launch on every rank of the online arm; on the environment arm in rank 0's launch probe and as each Ray actor starts, which fails the run's start on every rank;
+- two `whitecircle` terms with different `events_per_second`, which share one budget per process ([Rate limit](whitecircle.md#rate-limit)), at the same points;
 - a reward model whose tokenizer does not load, at its first scoring: the launch probe, then each rank or Ray actor. A Ray actor whose node cannot load it raises in every settlement, each losing its episode as an error row (`episode/error_rate`);
 - on the online arm, a term whose dataset column TRL did not forward ([Rewards](../online.md#rewards)).
 
