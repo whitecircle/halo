@@ -66,7 +66,15 @@ def test_the_generic_eval_refuses_a_turn_cap_in_env_kwargs(monkeypatch):
     """``--env_kwargs`` is laid over the flags, so it would silently beat ``--max_turns``."""
     built = []
     monkeypatch.setattr(generic_env_eval, "build_environment", lambda *args: built.append(args) or _StopBuild.stop())
-    args = argparse.Namespace(training_config=None, env_type="exam_qa", max_turns=None, env_kwargs='{"max_turns": 3}')
+    args = argparse.Namespace(
+        training_config=None,
+        env_type="exam_qa",
+        max_turns=None,
+        env_kwargs='{"max_turns": 3}',
+        save_trajectories=None,
+        trajectory_dir=None,
+        save_reasoning=False,
+    )
     with pytest.raises(SystemExit, match="--max_turns, not --env_kwargs"):
         generic_env_eval.run_generic_env_eval(args)
     assert not built
