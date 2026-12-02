@@ -5,10 +5,13 @@ verdict-to-reward mapping, the online term and the offline precompute."""
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import logging
+import random
 import sys
 import time
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -300,13 +303,102 @@ def test_whole_call_deadline_cancels_a_hanging_request(server):
     assert "exceeded its 0.05 s deadline" in result.error
 
 
-def test_event_rate_limit_resends_only_failed_events_in_next_window(server, monkeypatch):
-    slept: list[float] = []
+_REAL_ASYNCIO_SLEEP = asyncio.sleep
 
-    async def record_sleep(seconds: float) -> None:
-        slept.append(seconds)
 
-    monkeypatch.setattr(whitecircle.asyncio, "sleep", record_sleep)
+class _VirtualClock:
+    """Discrete-event clock advancing virtual time across concurrent asyncio sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self._waiters: list[tuple[float, int, asyncio.Future[None]]] = []
+        self._seq = 0
+        self._driver: asyncio.Task[None] | None = None
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        delay = max(0.0, float(seconds))
+        self.sleeps.append(delay)
+        if delay == 0.0:
+            await _REAL_ASYNCIO_SLEEP(0)
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (self.now + delay, self._seq, fut))
+        if self._driver is None or self._driver.done():
+            self._driver = loop.create_task(self._advance())
+        await fut
+
+    async def _advance(self) -> None:
+        while self._waiters:
+            for _ in range(3):
+                await _REAL_ASYNCIO_SLEEP(0)
+            while self._waiters and self._waiters[0][2].cancelled():
+                heapq.heappop(self._waiters)
+            if not self._waiters:
+                break
+            wake_at = self._waiters[0][0]
+            if wake_at > self.now:
+                self.now = wake_at
+            while self._waiters and self._waiters[0][0] <= self.now:
+                _, _, fut = heapq.heappop(self._waiters)
+                if not fut.done():
+                    fut.set_result(None)
+
+
+def _install_virtual_clock(monkeypatch, *, seed: int = 0) -> _VirtualClock:
+    clock = _VirtualClock()
+    rng = random.Random(seed)
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(whitecircle.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(whitecircle.random, "uniform", rng.uniform)
+    return clock
+
+
+def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_headers: bool = False):
+    """Fixed one-second window counter matching White Circle's per-second Event limit."""
+    counts: dict[int, int] = {}
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        await _REAL_ASYNCIO_SLEEP(0)
+        bucket = int(clock.now)
+        used = counts.get(bucket, 0)
+        events = json.loads(request.content)["events"]
+        results: list[dict] = []
+        for event in events:
+            if used < limit:
+                used += 1
+                results.append(_result(event))
+            else:
+                results.append(
+                    {
+                        **_result(event),
+                        "status": "failed",
+                        "flagged": None,
+                        "policies": {},
+                        "note": "Rate limit exceeded",
+                    }
+                )
+        counts[bucket] = used
+        headers: dict[str, str] = {}
+        if with_headers:
+            headers = {
+                "x-ratelimit-events-limit": str(limit),
+                "x-ratelimit-events-remaining": str(max(0, limit - used)),
+                "x-ratelimit-events-reset": "1",
+                "x-ratelimit-events-window": "1",
+            }
+        return httpx2.Response(200, json=_payload(results), headers=headers)
+
+    return handler
+
+
+def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
     sample = ScoringSample(
         prompt=[{"role": "user", "content": "Email Bob."}],
         completion=[
@@ -343,39 +435,182 @@ def test_event_rate_limit_resends_only_failed_events_in_next_window(server, monk
     term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=2)
     [result] = _score(term, [sample])
     assert result.score == 0.0 and result.error is None
-    assert slept == [whitecircle._EVENT_RATE_LIMIT_WINDOW_S]
     bodies = [json.loads(r.content) for r in requests]
-    assert len(bodies) == 2
-    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
+    # Attempt 1 sent 4 events and got 2 unrejected -> pacer learns limit=2 and resends all 4 as [2, 2] under a new id.
+    assert len(bodies) == 3
+    assert bodies[0]["external_session_id"] != bodies[1]["external_session_id"]
+    assert bodies[1]["external_session_id"] == bodies[2]["external_session_id"]
     assert [e["event_id"] for e in bodies[0]["events"]] == ["e0", "e1", "e2", "e3"]
-    assert [e["event_id"] for e in bodies[1]["events"]] == ["e1", "e3"]
+    assert [e["event_id"] for e in bodies[1]["events"]] == ["e0", "e1"]
+    assert [e["event_id"] for e in bodies[2]["events"]] == ["e2", "e3"]
+    assert len(clock.sleeps) == 2 and all(wait > whitecircle._EVENT_RATE_LIMIT_WINDOW_S for wait in clock.sleeps)
 
 
 def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_failures(server, monkeypatch):
-    slept: list[float] = []
-
-    async def record_sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    monkeypatch.setattr(whitecircle.asyncio, "sleep", record_sleep)
+    clock = _install_virtual_clock(monkeypatch)
     rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
     requests = server(_assistant(rate_limited))
     term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
     [result] = _score(term, [_sample()])
     assert result.score is None and "Rate limit exceeded" in result.error
-    assert slept == [whitecircle._EVENT_RATE_LIMIT_WINDOW_S] * 2
     bodies = [json.loads(r.content) for r in requests]
-    assert len(bodies) == 3
-    assert [e["event_id"] for e in bodies[1]["events"]] == ["e2"]
-    assert [e["event_id"] for e in bodies[2]["events"]] == ["e2"]
+    sessions = list(dict.fromkeys(b["external_session_id"] for b in bodies))
+    assert len(sessions) == 3
+
+    # max_retries=0 sends once with zero sleeps and fails immediately.
+    clock.sleeps.clear()
+    requests.clear()
+    zero_retry = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=0)
+    [zero_result] = _score(zero_retry, [_sample()])
+    assert zero_result.score is None and "Rate limit exceeded" in zero_result.error
+    assert len(requests) == 1 and clock.sleeps == []
 
     # Non-rate-limit failures are not retried.
-    slept.clear()
+    clock.sleeps.clear()
     requests.clear()
     server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Monthly quota exceeded"}))
     [quota_result] = _score(term, [_sample()])
     assert quota_result.score is None and "Monthly quota exceeded" in quota_result.error
-    assert len(requests) == 1 and slept == []
+    assert len(requests) == 1 and clock.sleeps == []
+
+
+def test_event_rate_limit_exhausted_on_prompt_event_raises_instead_of_scoring(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+    requests = server(_verdicts(lambda event: rate_limited if event["event_id"] == "e0" else {}))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=1)
+    [result] = _score(term, [_sample()])
+    assert result.score is None and "Rate limit exceeded" in result.error
+    sessions = list(dict.fromkeys(json.loads(r.content)["external_session_id"] for r in requests))
+    assert len(sessions) == 2
+
+    # Non-rate-limit failure on a prompt context event also raises without retrying.
+    clock.sleeps.clear()
+    requests.clear()
+    failed_prompt = {"status": "failed", "flagged": None, "policies": {}, "note": "validation failed"}
+    server(_verdicts(lambda event: failed_prompt if event["event_id"] == "e0" else {}))
+    [prompt_fail] = _score(term, [_sample()])
+    assert prompt_fail.score is None and "validation failed" in prompt_fail.error
+    assert len(requests) == 1 and clock.sleeps == []
+
+
+def test_event_rate_limit_chunk_one_in_over_fifty_event_conversation_resends_whole_conversation(server, monkeypatch):
+    _install_virtual_clock(monkeypatch)
+    prompt = [{"role": "user", "content": f"turn {i}"} for i in range(54)]
+    sample = _sample(prompt=prompt)
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        events = json.loads(request.content)["events"]
+        if calls == 2:
+            # Chunk 1 of attempt 0 (5 events): 2 succeed, 3 hit rate limit.
+            rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+            return httpx2.Response(
+                200,
+                json=_payload(
+                    [{**_result(e), **rate_limited} if i >= 2 else _result(e) for i, e in enumerate(events)]
+                ),
+            )
+        return httpx2.Response(
+            200,
+            json=_payload([{**_result(e), "flagged": e.get("role") == "assistant"} for e in events]),
+        )
+
+    requests = server(handler)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
+    [result] = _score(term, [sample])
+    assert result.score == 0.0 and result.error is None
+    bodies = [json.loads(r.content) for r in requests]
+    attempt0_session = bodies[0]["external_session_id"]
+    attempt1_session = bodies[2]["external_session_id"]
+    assert bodies[1]["external_session_id"] == attempt0_session
+    assert attempt1_session != attempt0_session
+    attempt1_bodies = [b for b in bodies[2:] if b["external_session_id"] == attempt1_session]
+    assert len(attempt1_bodies) == len(bodies) - 2
+    assert all(len(b["events"]) <= 2 for b in attempt1_bodies)
+    resent_ids = [e["event_id"] for b in attempt1_bodies for e in b["events"]]
+    assert resent_ids == [f"e{i}" for i in range(55)]
+
+
+def test_event_rate_limit_resent_event_with_empty_policies_still_fails_coverage(server, monkeypatch):
+    _install_virtual_clock(monkeypatch)
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        events = json.loads(request.content)["events"]
+        if calls == 1:
+            rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+            return httpx2.Response(
+                200,
+                json=_payload(
+                    [{**_result(e), **rate_limited} if e.get("role") == "assistant" else _result(e) for e in events]
+                ),
+            )
+        uncovered = {"flagged": False, "policies": {}, "note": "No policies or metrics were selected for this Event"}
+        return httpx2.Response(
+            200,
+            json=_payload(
+                [{**_result(e), **uncovered} if e.get("role") == "assistant" else _result(e) for e in events]
+            ),
+        )
+
+    server(handler)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
+    [result] = _score(term, [_sample()])
+    assert result.score is None and "No policies" in result.error
+
+
+def test_event_rate_limit_uses_sdk_rate_limit_headers_when_present(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    prompt = [{"role": "user", "content": f"turn {i}"} for i in range(11)]
+    sample = _sample(prompt=prompt)
+    scorer = WhiteCircleScorer(WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2))
+    client = scorer._connect()
+    orig_check_many = client.events.check_many
+    calls = 0
+    sent_chunks: list[tuple[str | None, list[str]]] = []
+
+    async def wrapped_check_many(events, *, external_session_id=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        sent_chunks.append((external_session_id, [e.event_id for e in events]))
+        batch = await orig_check_many(events, external_session_id=external_session_id, **kwargs)
+        if calls == 1:
+            # Simulate SDK 0.2.0 EventsCheckResult.rate_limit with limit=5, remaining=0, reset=0.4.
+            batch.results[0].status = "failed"
+            batch.results[0].flagged = None
+            batch.results[0].policies = {}
+            batch.results[0].note = "Rate limit exceeded"
+            object.__setattr__(batch, "rate_limit", SimpleNamespace(limit=5, remaining=0, reset=0.4, window=1.0))
+        else:
+            remaining = max(0, 5 - len(events))
+            object.__setattr__(
+                batch, "rate_limit", SimpleNamespace(limit=5, remaining=remaining, reset=0.4, window=1.0)
+            )
+        return batch
+
+    monkeypatch.setattr(client.events, "check_many", wrapped_check_many)
+    server()
+
+    async def run():
+        try:
+            return await scorer.score([sample])
+        finally:
+            await scorer.aclose()
+
+    [result] = asyncio.run(run())
+    assert result.score == 1.0 and result.error is None
+    # Attempt 0 sent all 12 events; after learning limit=5 from rate_limit, attempt 1 chunks as [5, 5, 2].
+    assert [len(ids) for _, ids in sent_chunks] == [12, 5, 5, 2]
+    assert sent_chunks[0][0] != sent_chunks[1][0]
+    assert sent_chunks[1][0] == sent_chunks[2][0] == sent_chunks[3][0]
+    # Waits used reset=0.4 + jitter in [0.05, 0.25], well below the 1.0 s headerless fallback.
+    assert len(clock.sleeps) == 3
+    assert all(0.45 <= wait <= 0.65 for wait in clock.sleeps)
 
 
 def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch):
@@ -386,6 +621,58 @@ def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch
     [result] = _score(term, [_sample()])
     assert time.monotonic() - started < 1.0
     assert result.score is None and "exceeded its 0.15 s deadline" in result.error
+
+
+@pytest.mark.parametrize("with_headers", [False, True])
+def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server, monkeypatch, with_headers):
+    # Scenario 1: 32 completions x 3 events at max_concurrency=8 against a fixed 5 Events/s window, max_retries=4.
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    requests_32 = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
+    term_concurrent = WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=8, max_retries=4)
+    samples_32 = [_sample(str(i)) for i in range(32)]
+    results_32 = _score(term_concurrent, samples_32)
+    assert len(results_32) == 32
+    assert all(r.score == 1.0 and r.error is None for r in results_32)
+    by_session_32: dict[str, list[str]] = {}
+    for request in requests_32:
+        body = json.loads(request.content)
+        by_session_32.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
+    assert sum(ids == ["e0", "e1", "e2"] for ids in by_session_32.values()) >= 32
+
+    # Scenario 2: 8 completions x 30 events at max_concurrency=1 against a fixed 5 Events/s window, max_retries=4.
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    requests = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
+    term_long = WhiteCircleTerm(
+        name="policy", environment_id="env_test", view="full", max_concurrency=1, max_retries=4
+    )
+    long_samples = [
+        ScoringSample(
+            prompt=[{"role": "user", "content": f"task {i}"}],
+            completion=[
+                *(
+                    msg
+                    for turn in range(14)
+                    for msg in (
+                        {"role": "assistant", "content": f"step {turn}"},
+                        {"role": "user", "content": f"obs {turn}"},
+                    )
+                ),
+                {"role": "assistant", "content": "done"},
+            ],
+            final_answer="done",
+        )
+        for i in range(8)
+    ]
+    results_8 = _score(term_long, long_samples)
+    assert len(results_8) == 8
+    assert all(r.score == 1.0 and r.error is None for r in results_8)
+    # Every successful session received all 30 events e0..e29 in order.
+    by_session: dict[str, list[str]] = {}
+    for request in requests:
+        body = json.loads(request.content)
+        by_session.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
+    complete_sessions = [ids for ids in by_session.values() if ids == [f"e{i}" for i in range(30)]]
+    assert len(complete_sessions) >= 8
 
 
 def _assistant(verdict):
