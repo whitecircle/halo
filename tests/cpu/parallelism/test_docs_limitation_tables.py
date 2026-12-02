@@ -62,7 +62,7 @@ _CATCH_ALL_ROW = "anything else"
 
 # Spelled out, so the count is checked against the derivation.
 _EP_FLAG_COUNT_SENTENCE = re.compile(r"declares (\w+) capabilities")
-_NUMBER_WORDS = {word: n for n, word in enumerate(("four", "five", "six", "seven", "eight", "nine"), start=4)}
+_NUMBER_WORDS = {word: n for n, word in enumerate(("four", "five", "six", "seven", "eight", "nine", "ten"), start=4)}
 
 _FAMILY_AXES = ("EP", "ETP", "CP", "TP", "PP")
 

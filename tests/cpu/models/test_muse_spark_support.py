@@ -65,6 +65,7 @@ from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_lora_delta
 from halo.models.moe.family_specs import (
     MOE_FAMILY_SPECS,
     MUSE_SPARK,
+    MUSE_SPARK_ATTENTION_TARGETS,
     find_moe_family_spec,
     find_moe_family_spec_for_config,
 )
@@ -74,7 +75,13 @@ from halo.trainers.parallelism.adapter_rules import reject_peft_lora_in_ep_layer
 from tests.common.ep_reference import random_token_batch
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.flex_sliding import flex_sliding_on_cpu, no_device_check
-from tests.common.models import MUSE_SPARK_OPEN, PINNED_REVISIONS, TINY_MUSE_SPARK_TEXT_CONFIG
+from tests.common.models import (
+    MUSE_SPARK_OPEN,
+    MUSE_SPARK_OPEN_NVFP4,
+    MUSE_SPARK_OPEN_NVFP4_REVISION,
+    PINNED_REVISIONS,
+    TINY_MUSE_SPARK_TEXT_CONFIG,
+)
 from tests.common.numerics import fro_rel_err
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.repo import REPO_ROOT
@@ -110,6 +117,10 @@ _FAMILY = TINY_MOE_FAMILIES["muse_spark"]
 _EXAMPLES = REPO_ROOT / "examples"
 _SFT_RECIPE = _EXAMPLES / "sft" / "muse_spark" / "muse-spark-open-ep8-lora.yaml"
 _OFFLINE_GRPO_RECIPE = _EXAMPLES / "grpo" / "offline" / "muse_spark" / "offline-grpo-muse-spark-open-ep8.yaml"
+_NVFP4_SFT_RECIPE = _EXAMPLES / "sft" / "muse_spark" / "muse-spark-open-nvfp4-ep4-lora.yaml"
+# The size each recipe ran at: EP8 is the one size whose bf16 experts fit, and the NVFP4 release ran at EP4.
+_RECIPE_EP_SIZES = {_SFT_RECIPE: 8, _OFFLINE_GRPO_RECIPE: 8, _NVFP4_SFT_RECIPE: 4}
+_EACH_RECIPE = pytest.mark.parametrize("recipe", list(_RECIPE_EP_SIZES), ids=["sft", "offline_grpo", "nvfp4_sft"])
 _TEMPLATE_PATH = REPO_ROOT / "jinja-templates" / "muse-spark" / "muse-spark-fixed-date.jinja"
 _MARKER = "<|start|>assistant"
 _ATTENTION_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj")
@@ -739,12 +750,12 @@ def test_weight_sync_is_refused_off_the_config_and_on_the_built_model(backend):
         reject_unsyncable_model(model, backend)
 
 
-def test_text_only_and_frozen_quantized_experts_are_refused_by_name():
+def test_text_only_is_refused_by_name_and_frozen_quantized_experts_passes_the_family_gate():
     config = tiny_family_model(_FAMILY).config
     with pytest.raises(ValueError, match="text_only_model=True cannot load model_type='muse_spark'"):
         resolve_auto_model_class(config, text_only=True)
-    with pytest.raises(ValueError, match="this checkpoint is 'muse_spark'"):
-        reject_frozen_experts_family(config)
+    reject_frozen_experts_family(config)
+    reject_frozen_experts_family(config.text_config)
 
 
 def test_the_flex_sliding_model_matches_the_sdpa_model_at_fp64():
@@ -853,11 +864,11 @@ def _lora_targets(model: nn.Module) -> set[str]:
     return {name for name, module in model.named_modules() if isinstance(module, BaseTunerLayer)}
 
 
-@pytest.mark.parametrize("recipe", [_SFT_RECIPE, _OFFLINE_GRPO_RECIPE], ids=["sft", "offline_grpo"])
+@_EACH_RECIPE
 def test_the_recipes_target_the_text_attention_alone(recipe):
     """The vision tower names its own ``q/k/v_proj``, and the latent projections sit inside the EP layer."""
     targets = _recipe(recipe)["lora_target_modules"]
-    assert isinstance(targets, str), "a list of bare names also reaches the vision tower"
+    assert targets == MUSE_SPARK_ATTENTION_TARGETS, "the refusals name the declared pattern as the family's target"
     model = tiny_family_model(_FAMILY)
     apply_ep_layers(model, single_process_ep_config())
     peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=targets))
@@ -884,18 +895,27 @@ def test_an_adapter_on_a_latent_projection_is_refused_by_name():
         reject_peft_lora_in_ep_layers(peft_model)
 
 
-def test_the_recipes_keep_the_router_at_its_checkpoint_values():
-    for recipe in (_SFT_RECIPE, _OFFLINE_GRPO_RECIPE):
-        fields = _recipe(recipe)
-        assert fields["fp32_router"] is True, recipe.name
-        assert fields["expert_parallel_size"] == 8, recipe.name
-        assert fields["use_peft"] is True, recipe.name
+@_EACH_RECIPE
+def test_the_recipes_keep_the_router_at_its_checkpoint_values(recipe):
+    fields = _recipe(recipe)
+    assert fields["fp32_router"] is True
+    assert fields["expert_parallel_size"] == _RECIPE_EP_SIZES[recipe]
+    assert fields["use_peft"] is True
+
+
+def test_the_nvfp4_recipe_trains_the_pinned_release_over_frozen_banks():
+    fields = _recipe(_NVFP4_SFT_RECIPE)
+    assert (fields["model_name_or_path"], fields["model_revision"]) == (
+        MUSE_SPARK_OPEN_NVFP4,
+        MUSE_SPARK_OPEN_NVFP4_REVISION,
+    )
+    assert fields["frozen_quantized_experts"] is True
 
 
 # --- Chat template and labels ------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("recipe", [_SFT_RECIPE, _OFFLINE_GRPO_RECIPE], ids=["sft", "offline_grpo"])
+@_EACH_RECIPE
 def test_the_recipes_render_with_the_fixed_date_template(recipe):
     fields = _recipe(recipe)
     assert REPO_ROOT / fields["chat_template"] == _TEMPLATE_PATH and fields["force_chat_template"] is True

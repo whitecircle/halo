@@ -10,7 +10,7 @@ from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject
 from halo.env import env_str
 from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
-from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES
+from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
 
 
 @dataclass
@@ -168,8 +168,8 @@ class ParallelismArguments(ValidatedConfig):
         default=ParallelismConfig.frozen_quantized_experts,
         metadata={
             "help": "Keep a block-scaled release's routed experts in their shipped NVFP4/MXFP8 layout as a frozen "
-            "base, dequantized per expert GEMM, instead of a bf16 copy (Inkling 2). "
-            "See agent-docs/models/inkling2.md#frozen-quantized-experts."
+            "base, dequantized per expert GEMM, instead of a bf16 copy. "
+            "See agent-docs/optimization/low-precision-moe-kernels.md#frozen-expert-banks."
         },
     )
     ep_buffer_backend: EPBufferBackend = field(
@@ -382,8 +382,9 @@ def reject_frozen_experts_without_peft_adapters(dist_args, model_config) -> None
             "frozen_quantized_experts needs a LoRA target outside the routed experts, and lora_target_modules "
             f"{targets!r} names none: expert targets train as native expert adapters with no PEFT model beside them, "
             "which adapter sync and the export-engine-adapter tool serve only beside an attention adapter, and no "
-            "merge folds a delta into the packed experts. Add an attention target, such as the linear inside o_proj: "
-            f"lora_target_modules: [{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']}, gate_up_proj, down_proj]."
+            "merge folds a delta into the packed experts. Add an attention target as the family's recipes name it: "
+            f"{INKLING2_PRE_524_ATTENTION_NAMES['o_proj']} on Inkling 2, '{MUSE_SPARK_ATTENTION_TARGETS}' on Muse "
+            "Spark, which takes no expert target over its packed experts."
         )
 
 

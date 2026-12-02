@@ -508,6 +508,11 @@ a re-based key names nothing on the sliced stage. Both verdicts are stage-local,
 and raised on every rank. State the checkpoint does not carry (a `score` head on a base LM) is
 initialized as the EP lazy loader initializes it ([EP → Model loading](expert-parallelism.md#model-loading)).
 
+A stage's lazy load runs the EP loader's size check before it streams: its planned tensors above the device's total
+memory are refused on every rank, naming both sizes ([EP → Model loading](expert-parallelism.md#model-loading)). The
+embeddings, final norm and head it drops after the build count, as planned tensors. The empty storage it gives a
+cross-stage tensor whose shard this node lacks does not count.
+
 The stage loader reads configured FP32 masters (`fp32_non_ep_params`, `fp32_router`, `fp32_experts`)
 at FP32 ([Load precision](../models/README.md#load-precision)). PP **requires a safetensors
 checkpoint**, except under `init_from_scratch` ([Pre-training](../training-methods/pretraining.md#random-initialization)). QLoRA loading and `lowp_precision != bf16` are rejected. The stage

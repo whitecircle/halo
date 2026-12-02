@@ -683,9 +683,9 @@ The tool resolves everything it rewrites against the base before the first write
 - embedding LoRA, or a `training_provenance.json` recording neutralized GptOss sinks over a base that stores no
   sink tensor;
 - a tensor the base stores packed (a non-float stored dtype, such as NVFP4 nibbles or MXFP8 bytes): a delta folded
-  into the stored values gives no weight ([Inkling 2](../models/inkling2.md#frozen-quantized-experts)). An adapter
-  over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
-  gpt-oss's MXFP4 release is;
+  into the stored values gives no weight ([Frozen expert banks](low-precision-moe-kernels.md#frozen-expert-banks)). An
+  adapter over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
+  gpt-oss's MXFP4 release or Muse Spark's NVFP4 release is;
 - a balancing sidecar naming a module the base lacks, at another expert count, or in a config-gated slot the base
   does not build (LFM-2 under `use_expert_bias: false`).
 

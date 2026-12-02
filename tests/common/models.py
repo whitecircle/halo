@@ -40,6 +40,9 @@ INKLING_SMALL = "thinkingmachines/Inkling-Small"
 MUSE_GLIMMER_30B = "meta-models/Muse-Glimmer-30B"
 # The public bf16 mirror of meta-models/Muse-Spark-Open-816B-A42B, which is gated.
 MUSE_SPARK_OPEN = "unsloth/Muse-Spark-Open-816B-A42B"
+# Its NVFP4 release (ModelOpt), whose expert rows one test reads by byte range at this commit.
+MUSE_SPARK_OPEN_NVFP4 = "unsloth/Muse-Spark-Open-816B-A42B-NVFP4"
+MUSE_SPARK_OPEN_NVFP4_REVISION = "fc6908f53c6882d4ec48fca5ba144e41d21e1f92"
 
 # Local patch_vocab.py outputs under the toolkit scratch root; a suite defaulting to one skips when it is absent.
 

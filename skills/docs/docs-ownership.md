@@ -135,7 +135,7 @@ changes.
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/models/families/inkling2.py` | `agent-docs/models/inkling2.md` |
-| `halo/model_loading/parallel/frozen_experts.py` | `agent-docs/models/inkling2.md` |
+| `halo/model_loading/parallel/frozen_experts.py`, `halo/distributed/expert_parallel/moe_layer/frozen_banks.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Frozen expert banks); a family's release layout also its `agent-docs/models/` page |
 | `halo/model_loading/checkpoint_coverage.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`; the full-weight loads under accelerate FSDP also `agent-docs/parallelism/data-parallelism.md` |
 | `halo/model_loading/dtype.py` | `agent-docs/models/README.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/introspection/config_access.py` | `agent-docs/models/README.md`, `agent-docs/reference/checkpoints.md`, `agent-docs/training-methods/callbacks.md` |

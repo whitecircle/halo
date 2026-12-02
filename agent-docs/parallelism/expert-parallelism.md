@@ -66,7 +66,7 @@ explicit import of every family class.
 
 ### Per-family EP restrictions
 
-A family declares nine capabilities, eight on its `MoEFamilySpec` and one on its EP layer, all on by
+A family declares ten capabilities, nine on its `MoEFamilySpec` and one on its EP layer, all on by
 default; a family turning one off is the whole restriction. Every family absent from the table inherits the defaults and runs the full
 EP surface. The table is pinned against the specs and classes by
 `tests/cpu/parallelism/test_docs_limitation_tables.py`.
@@ -89,6 +89,7 @@ EP surface. The table is pinned against the specs and classes by
 | Qwen3-Next | RL weight sync — both pinned engines load the per-expert keys the gather emits, but no sync into either is validated | `FAMILY.weight_sync_refusal` |
 | Muse Spark Open | expert TP — `experts.post_expert_norm` normalizes each expert's whole output before its routing weight, so the sum of the shards' partial outputs after the combine is another function; refused at load ([Muse Spark](../models/muse-spark.md#what-is-refused)) | `FAMILY.expert_tp_refusal` |
 | Muse Spark Open | image rows — no row has carried `MuseSparkProcessor`'s pixel inputs to the vision tower; refused before the load ([Muse Spark](../models/muse-spark.md#what-is-refused)) | `FAMILY.image_rows_refusal` |
+| Muse Spark Open | expert LoRA over the NVFP4 release's frozen banks — no merge folds a delta into the packed experts and no pinned engine serves the family's adapters; refused off `config.json`, before the process groups ([NVFP4 release](../models/muse-spark.md#nvfp4-release)) | `FAMILY.frozen_expert_lora_refusal` |
 
 A second class of weight-sync restriction sits outside that table, keyed on the model type and
 the engine. Each client declares the model types its pinned release cannot take an online update for
@@ -515,6 +516,19 @@ whose shapes disagree with the config:
 The per-rank reads are fenced through the same rank-consensus seam the save side uses, so a torn
 shard on one rank fails the whole world with the real disk error instead of stranding peers at the
 next collective.
+
+The lazy load holds every planned tensor on the GPU until the FSDP2 wrap shards the non-expert ones. Before the
+stream, `reject_oversized_load` (`halo/model_loading/lazy_safetensors/materialization.py`) sums what the load leaves
+on the device: this rank's expert slices, the experts the fuser will stack from a checkpoint stored one tensor per
+expert, float parameters at the run's dtype or fp32 as masters, buffers at their dtype. When that sum is above the
+device's total memory (`torch.cuda.get_device_properties(...).total_memory`, which on a B300 is 267.7 GiB, where
+`nvidia-smi` shows 275,040 MiB) the load raises through the same fence on every rank, with both sizes, and asks for
+a larger `expert_parallel_size` (or `pipeline_parallel_size`). It refuses only a load that could not fit, so it takes
+no margin, and a load just under the total can still run out of memory while it streams.
+
+The sum leaves out heads initialized for keys the checkpoint lacks, storage a pipeline stage drops, transient read
+copies, and memory already on the device: other processes' and, for an [MTP head](../optimization/mtp-heads.md)'s
+lazy load, which runs the same check under EP and FSDP2 alike, the trunk loaded before it.
 
 ## Checkpointing
 

@@ -65,9 +65,77 @@ Against stock transformers, on the model Halo's loader built at EP8 with LoRA B 
 - **Forward.** On that input the loss sits +0.0005 (FA4), -0.0022 (SDPA) and +0.0148 (FA2) from stock's on the same backend; stock's own backends spread over 0.024. Before the fix the gaps were +0.052, +0.010 and +0.048.
 - **Training batch.** On the 64 micro-batches of the SFT recipe's first step, the per-micro-batch loss sits 0.0033 RMS from stock's (worst 0.0112).
 
+## NVFP4 release
+
+`unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (revision `fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, public, 127 shards, 496.4 GiB) is a ModelOpt NVFP4 export of the same weights. Its `config.json` declares `quant_method: modelopt`, which transformers 5.24.1 skips with a warning, and no transformers conversion dequantizes the family's experts. So Halo loads it only through [frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks): adapters on the text tower's attention over the packed experts.
+
+**Layout**, read from the safetensors headers. Only the routed experts of layers 1 to 60 are packed. Layers 0 and 61 keep bf16 banks, and every other tensor keeps the bf16 release's name, dtype and shape.
+
+| Tensor, layers 1–60 | Stored as | Shape |
+|---|---|---|
+| `gate_up_proj` | U8, two E2M1 codes per byte along K, low nibble first | `[256, 8192, 2048]` |
+| `gate_up_proj_weight_scale` | F8_E4M3, one per 16 elements along K | `[256, 8192, 256]` |
+| `gate_up_proj_weight_scale_2` | F32: column 0 for the gate rows, column 1 for the up rows | `[256, 2]` |
+| `gate_up_proj_input_scale` | F32, a static activation scale | `[256, 2]` |
+| `down_proj` | U8 | `[256, 4096, 2048]` |
+| `down_proj_weight_scale` | F8_E4M3 | `[256, 4096, 256]` |
+| `down_proj_weight_scale_2` | F32 | `[256]` |
+| `down_proj_input_scale` | F32 | `[256]` |
+
+An element is its E2M1 code times its block scale times the `weight_scale_2` of its expert and half. In layer 1 the gate and up globals differ on 221 of 256 experts.
+
+`MUSE_SPARK.frozen_expert_slots` declares this layout with `MODELOPT_SIDECARS`, which leaves `input_scale` unread. Layers 0 and 61 load as bf16 parameters beside the banks, and the EP layer runs them on its bf16 path. The wire and DeepEP's buffer take the latent's width from `down_proj`, whose rows a packed bank keeps (4096).
+
+**The trainer's function.** Each expert GEMM dequantizes its bank to bf16 and multiplies bf16 activations: the weights are 4-bit, the activations are not. The `input_scale` tensors serve an engine that also quantizes the activations to NVFP4, which computes another function. Neither pinned engine serves the family ([Serving](#serving)).
+
+**Decode on real rows.** On layer 1, Halo's bank decodes 32 rows to within relative L2 0.092 to 0.098 of the bf16 release's rows, cosine 0.995: the first four gate and four up rows of expert 0, and the first 16 and 8 down rows of experts 0 and 137. `tests/cpu/models/test_muse_spark_nvfp4_release_decode.py` reads four of those rows from both releases by HTTP range (opt-in: `HALO_TEST_MUSE_SPARK_NVFP4_READS=1`). It holds them under 0.1, and holds the two halves' scales swapped above 0.14.
+
+**Memory per rank**, computed from the headers:
+
+| | EP8 | EP4 | EP2 |
+|---|---|---|---|
+| Experts | 56.6 GiB | 113.3 GiB | 226.5 GiB |
+| Read before the FSDP2 wrap | 100.0 GiB | 156.7 GiB | 269.9 GiB |
+
+At EP2 a rank's 269.9 GiB is more than one B300's total memory as torch reports it, 267.7 GiB (`nvidia-smi` shows 275,040 MiB), which is what the lazy loader's size check reads, so it refuses that share before it streams ([Model loading](../parallelism/expert-parallelism.md#model-loading)). EP4 on one 8-GPU node is the [single-domain EP rejection](../parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs), so EP4 runs as a 4-GPU job.
+
+**Measured at EP4**, on four B300s of one node, one run of 10 steps: `examples/sft/muse_spark/muse-spark-open-nvfp4-ep4-lora.yaml` with a save at step 7 and `save_only_model: false`, the allocator at its default. The 10 steps sit inside the recipe's 32 warmup steps.
+
+| | Result |
+|---|---|
+| Load | Every rank planned 364 expert slices and 1,876 whole tensors, kept 60 expert containers packed and 2 in bf16, and logged no unexpected or missing key. The size check counted 156.65 GiB against the card's 267.69 GiB. `[EP] model load timing`: 39.8 s |
+| Memory | 130.46 GiB allocated per rank after the load and the FSDP2 wrap, 162.66 GiB at most during the load. Peak allocated 176.2 to 181.0 GiB; by `nvidia-smi` 198,105 to 201,319 MiB (193.5 to 196.6 GiB) |
+| Steps | Loss 0.91 at step 1 and 0.87 at step 10. 563 attended tokens/s per GPU over steps 2 to 10 without step 8, which held the save. 134,086,656 trainable parameters |
+| Banks | Each rank's 360 bank buffers (101.25 GiB) had the same checksums after training as before |
+
+The bf16 recipe's 1,020 to 1,030 tokens/s per GPU ran at EP8 on eight GPUs and other rows, so it is no baseline for this rate. The fused kernel takes 6.50 ms to dequantize one layer's 64 local experts on a B300. Over 60 packed layers, 8 micro-batches and three passes (forward, recompute, backward) that comes to about 9 s of a 19 s step, by arithmetic, not a profile.
+
+**Resume.** The step-7 checkpoint holds the adapter, four optimizer shards, the scheduler and each rank's RNG (797 MB, no bank). A run resumed from it repeated step 8's 32 micro-batch losses bit for bit, but not its gradient norm (0.8133 against 0.8181). The backward on the release does not repeat bit for bit from run to run: a second run from scratch matched the first one's losses through step 2 and already differed at step 1's gradient norm (0.6889 against 0.6885). With `full_determinism: true`, two runs from scratch matched each other's losses and gradient norms over all 10 steps, at the same step time.
+
+**Refused on the release**, each before any weight was read, 18 to 23 s after launch:
+
+- Without `frozen_quantized_experts`, at EP2: refused off `config.json`, naming the packed experts.
+- At EP2 with the option on: the size check refused 269.90 GiB against 267.69 GiB before the stream, on both ranks.
+- Expert LoRA (`down_proj` among the targets), at EP2: refused off `config.json`.
+- `expert_tensor_parallel_size: 2` at EP2 on four GPUs: refused when the parallelism config was built.
+
+**Limits.**
+
+- Attention LoRA only. Expert targets are refused at config time (`frozen_expert_lora_refusal`): no merge folds a delta into the packed experts and no pinned engine serves the family's adapters.
+- `use_peft: true` and `expert_parallel_size` ≥ 2, as for every frozen release; by the table above the release needs 4 or more on B300-class memory. What the bf16 release refuses stays refused ([What is refused](#what-is-refused)).
+- An attention adapter resumes a Halo run and merges into the NVFP4 release with `merge_peft_adapters.py --streaming`. The attention deltas fold. The packed experts, their scales, `config.json` with its `quantization_config` and `hf_quant_config.json` pass through unchanged, and the merged directory loads again under `frozen_quantized_experts`. The merge reads the base the adapter names, so it folds into the NVFP4 release, not the bf16 one.
+
+On the EP4 run's adapter, the streaming merge's plan over the release folds 310 attention tensors, all stored bf16, and touches no packed tensor. Three of the folded tensors, recomputed from the adapter file as W + (alpha/r)·B·A, match bit for bit.
+
+`tests/common/muse_spark_release.py` writes a tiny checkpoint in this layout with ModelOpt's max-calibration arithmetic: bf16 first and last layers, globals that are no power of two, in shards or in one unindexed file. The CPU tier runs the frozen path on it: the EP layer against stock `MuseSparkMoE` on the decoded weights (grouped and loop paths, output and input gradient), each rank's slice, the refusals and the merge. On two B300s, one run each:
+
+- `tests/gpu/parallelism/ep/test_lazy_load_inkling2_frozen.py --family muse_spark` loads the tiny release at EP2. Its loss sits 3.9e-4 from the bf16 reference's, and a training step leaves the banks bit-identical.
+- `tests/gpu/trainers/lora/test_lora_frozen_banks_resume.py --family muse_spark` saves an attention adapter and resumes it with losses identical to the uninterrupted run's.
+- `tests/gpu/kernels/test_frozen_bank_fused_dequant.py` decodes Spark's two-group gate/up and one-group down banks bit-identical to the eager path.
+
 ## LoRA
 
-The recipes target the text tower's attention by pattern: `.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)`. A list of bare names would also adapt the vision tower's `q_proj`, `k_proj` and `v_proj`, and `"gate_proj"` alone names the expert gate, which `split_expert_lora_targets` moves to the native expert adapters. `pre_expert_proj` and `post_expert_proj` sit inside the EP layer, where a PEFT adapter is refused by name. Expert names in `lora_target_modules` train native expert adapters, which pass through the post-expert norm like the base weights; no recipe ships them.
+The recipes target the text tower's attention by pattern, `MUSE_SPARK_ATTENTION_TARGETS` (`halo/models/moe/family_specs.py`): `.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)`. A list of bare names would also adapt the vision tower's `q_proj`, `k_proj` and `v_proj`, and `"gate_proj"` alone names the expert gate, which `split_expert_lora_targets` moves to the native expert adapters. `pre_expert_proj` and `post_expert_proj` sit inside the EP layer, where a PEFT adapter is refused by name. Expert names in `lora_target_modules` train native expert adapters, which pass through the post-expert norm like the base weights; no recipe ships them.
 
 ## Chat template
 
@@ -80,7 +148,7 @@ Every assistant segment opens `<|start|>assistant to=<recipient><|message|>`, an
 - **ETP.** Expert TP sums the partial outputs of an expert's intermediate-axis shards after the combine, and the post-expert norm over a partial output is not the norm of the sum. The spec's `expert_tp_refusal` makes `reject_unsupported_model` refuse `expert_tensor_parallel_size` > 1 off `config.json`.
 - **CP, TP, PP.** No Ulysses wrapper and no TP plan covers `MuseSparkTextAttention`, and no `PPFamilySpec` covers `MuseSparkTextModel`; the load stops on each, naming the module.
 - **`text_only_model`.** transformers maps no text-only class for `muse_spark`.
-- **The NVFP4 release** (`unsloth/Muse-Spark-Open-816B-A42B-NVFP4`). Its `quant_method: modelopt` is not one transformers 5.24.1 loads, and `frozen_quantized_experts` covers Inkling 2's layout only; it refuses `muse_spark` off `config.json`.
+- **The NVFP4 release without `frozen_quantized_experts`, and expert LoRA over it.** `reject_unsupported_model` refuses both off `config.json`, before the process groups ([NVFP4 release](#nvfp4-release)).
 - **Online and environmental GRPO.** See [Serving](#serving). Offline GRPO needs no server.
 - **Audio rows.** Halo's collators feed no audio to a processor, so a row with an `audio` content part raises, naming the part.
 - **Image rows.** No row has carried `MuseSparkProcessor`'s pixel inputs through Halo's VLM collator to the vision tower and projector. The spec's `image_rows_refusal` makes `resolve_vlm_run` refuse an image run (`images_field`, an image column or image content parts) before the load, for every method with a vision path; a text run trains the composite with its towers frozen.

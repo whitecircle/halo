@@ -84,7 +84,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²⁰ CP and TP stop at 2, the release's KV heads. On GPU, CP=2, TP=2 and a pp2 split each match the unsplit tiny model. On the release, the cp2 and tp2 recipes each ran once for 20 steps. A pp2 split ran once for 10 steps on one B300 host as two agents of two GPUs, and its first step matched the unsplit model ([Muse Glimmer](muse-glimmer.md#parallelism)).
 
-²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows, the NVFP4 release and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)).
+²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)). The NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only; its recipe trains at `expert_parallel_size: 4` as a four-GPU job, which ran once for 10 steps on four B300s ([NVFP4 release](muse-spark.md#nvfp4-release)).
 
 ## MoE knobs
 
@@ -125,8 +125,8 @@ A quantized base keeps packed bnb `Params4bit` storage, including floating `bnb_
 it is never a parameter master. FP8 weights are refused on every training loader that casts (all but the
 dense TP loader below): dequantize once to
 BF16 with the family's `scripts/before_training/convert_*_bf16.py` converter. Inkling 2 has no converter.
-Under `frozen_quantized_experts` the lazy EP loader keeps its NVFP4/MXFP8 experts packed as frozen buffers,
-which no cast reaches ([Inkling 2](inkling2.md#frozen-quantized-experts)). Three loads skip the
+Under `frozen_quantized_experts` the lazy EP loader keeps a release's NVFP4/MXFP8 experts packed as frozen buffers,
+which no cast reaches ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). Three loads skip the
 cast: the conversion tools, which keep the original pins; the deduplication embeddings tool, which
 loads at the checkpoint's dtype; and the dense TP loader, which loads straight into DTensors (no dense
 family pins a parameter). The reward-scoring tool casts the whole model, buffers included, to its

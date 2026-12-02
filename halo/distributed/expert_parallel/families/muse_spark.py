@@ -9,17 +9,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import MUSE_SPARK
 
 
-class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
+class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
     """EP layer for ``MuseSparkMoE``. ``MuseSparkTopkRouter`` scales its fp32 logits by ``output_multiplier``, selects
     top-k on ``sigmoid`` plus ``e_score_correction_bias`` and renormalizes the unbiased scores: the group-limited template
     at one group. Routing reads the hidden state; ``pre_expert_proj`` and ``pre_expert_norm`` take it to the latent the
     wire and the experts run at, and ``post_expert_proj`` takes the combine back. ``experts.post_expert_norm``, one weight
     shared by every expert, normalizes each (token, expert) output before its routing weight. It keeps its hub path under
-    an ``experts`` container of its own, which holds nothing else."""
+    an ``experts`` container of its own, which holds nothing else. Experts are bf16 parameters, or, under
+    ``frozen_quantized_experts``, frozen banks in the NVFP4 release's layout."""
 
     HF_MODULE_NAMES = ("MuseSparkMoE",)
     FAMILY = MUSE_SPARK
@@ -33,9 +35,9 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
-        """The latent ``gate_up_proj [E, 2M, H_moe]`` reads; the router's input width is the hidden state's, which
-        never reaches the wire."""
-        return cls._require_fused_experts(experts).gate_up_proj.shape[2]
+        """The latent ``down_proj [E, H_moe, M]`` writes, whose width a packed bank (``[E, H_moe, M/2]``) keeps; the
+        router's input width is the hidden state's, which never reaches the wire."""
+        return cls._require_fused_experts(experts).down_proj.shape[1]
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         super()._adopt_expert_compute(original_layer, experts)

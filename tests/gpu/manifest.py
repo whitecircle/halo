@@ -1127,7 +1127,11 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
-        args_matrix=("--family inkling2", "--family inkling2_loop"),
+        args_matrix=(
+            "--family inkling2",
+            "--family inkling2_loop",
+            Row("--family muse_spark", markers=("gpu", "full", "2gpu", "ep", "moe", "muse")),
+        ),
         timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
@@ -2119,7 +2123,10 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
     ),
     "trainers/lora/test_lora_frozen_banks_resume.py": TestSpec(
-        nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"), timeout=900
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"),
+        args_matrix=("", Row("--family muse_spark", markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "muse"))),
+        timeout=900,
     ),
     "trainers/lora/test_lora_ep1_fsdp_experts_resume.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800

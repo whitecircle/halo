@@ -121,9 +121,40 @@ The native path requires the `deep_gemm` wheel, built into the **Blackwell** ima
 
 ## Frozen expert banks
 
-Under `frozen_quantized_experts` an EP layer keeps a release's NVFP4/MXFP8 experts packed and dequantizes each bank to bf16 for every expert GEMM (`FrozenExpertBank`, `halo/kernels/lowp/frozen_bank.py`; [Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)). This is the release's own precision, not QAT, so low precision on those experts is refused: set `lowp_precision: bf16` or `lowp_apply_moe_experts: false`.
+`frozen_quantized_experts: true` keeps each rank's slice of a release's packed NVFP4 or MXFP8 experts in the shipped layout as a frozen base under LoRA. Each expert GEMM dequantizes its bank to bf16, forward and backward (`FrozenExpertBank`, `halo/kernels/lowp/frozen_bank.py`). No bf16 copy persists between GEMMs, and the banks take no gradient. This is the release's own precision, not QAT. The releases it reads: [Inkling 2](../models/inkling2.md#frozen-quantized-experts), Inkling-2-Mini's included, and [Muse Spark's NVFP4 release](../models/muse-spark.md#nvfp4-release).
 
-On CUDA a bank whose input width `K` is a multiple of 256 dequantizes in one fused Triton kernel, `dequantize_bank_triton` (`halo/kernels/lowp/dequant_triton.py`), bit-identical to the eager `dequantize`. `supports_fused_dequant` is the rule; a CUDA bank at any other `K` takes the eager path and logs one warning per format and `K`, and a CPU bank is always eager. The kernel has one binary per format and `K`, which the load-time warm-up (`warm_attention_kernels`) compiles on every rank behind its barrier, so no rank compiles between a dispatch and its combine. Timing: [Inkling 2 → Measured](../models/inkling2.md#measured).
+**Requirements**, enforced at config time:
+
+- `expert_parallel_size` ≥ 2 and `expert_tensor_parallel_size: 1`. A bank is sliced on the expert axis only, so every expert-TP rank would hold the full FFN width.
+- `ep_lazy_loading: true` and `merge_expert_lora_on_save: false`.
+- `use_peft: true` with a LoRA target outside the routed experts.
+- `lowp_precision: bf16` or `lowp_apply_moe_experts: false`. A bank's GEMM reads the packed weights, so the expert fake-quant would never run.
+
+`reject_unsupported_model` refuses three more cases off `config.json`, before the process groups:
+
+- `frozen_quantized_experts` on a family whose EP layer holds no banks;
+- expert LoRA targets on a family that declares `frozen_expert_lora_refusal` (Muse Spark);
+- with the option off, a release only banks can hold: its family declares slots for the `quant_method` its `quantization_config` names, and no transformers conversion for its model types dequantizes the experts. transformers would skip the quantization with a warning and fail after reading the checkpoint. Inkling-2-Mini's release has such a conversion and loads as bf16.
+
+**Declaring a release layout.** The family spec lists one `FrozenExpertSlot` per projection in `frozen_expert_slots`. A slot names the live weight, the release's stem and the sidecar scheme the release writes:
+
+- Each scheme names the `quant_method` its release declares (`modelopt` for both).
+- `AMAX_DENOMINATOR_SIDECARS` (Inkling 2) reads `_scale` block scales into transformers' `_scale_inv` target, and the global scale as `_amax` over a scalar `_outer_scale_denominator`.
+- `MODELOPT_SIDECARS` (Muse Spark) reads `_weight_scale` block scales and the global `_weight_scale_2` as stored. It leaves `_input_scale`, a static activation scale, unread: the planner loads it nowhere and reports it nowhere.
+
+The family's EP layer lists `EPFrozenBankMixin` (`halo/distributed/expert_parallel/moe_layer/frozen_banks.py`) before its base. The mixin sets `SUPPORTS_FROZEN_BANKS`, which `frozen_bank_families()` unions for the config gate and the lazy gate.
+
+**Loading.** Before the lazy plan runs, `apply_frozen_bank_slots` (`halo/model_loading/parallel/frozen_experts.py`) swaps each meta expert container's bf16 weights for buffers sized from the safetensors headers. Each rank reads only its expert rows, and every buffer keeps its stored dtype.
+
+- A container whose projections the release stores as floats (BF16, F16 or F32) keeps its parameters and takes the bf16 expert path.
+- A container that mixes packed and float projections is refused, and so is a checkpoint with no packed container.
+- An NVFP4 bank's global scale is per expert, `[E]`, or per expert and row group, `[E, G]`: `G` equal groups of rows in order. ModelOpt's fused gate/up stores one per half, and each row's block scales multiply its own group's global.
+
+**Gathers and export.** A frozen layer refuses every expert gather: a merged save, weight sync, a gathered export. The verdict reads the layer's kind, which every rank shares, so all ranks raise before a collective. The bank buffers are non-persistent: checkpoints never carry them, and every load reads them from the release.
+
+A run saves its adapters, and they resume a Halo run. `merge_peft_adapters.py` folds an adapter whose rewritten tensors the release stores as floats (attention), and refuses one that rewrites a packed tensor ([Streaming merge](peft.md#streaming-merge)). What serves each family's adapters is on its page. MFU and S-MFU count the banks as frozen expert weights.
+
+On CUDA a bank whose input width `K` is a multiple of 256 dequantizes in one fused Triton kernel, `dequantize_bank_triton` (`halo/kernels/lowp/dequant_triton.py`), bit-identical to the eager `dequantize`. The kernel reads a row's global scale at `row // (N / G)`, so a per-expert scale is the case `G = 1`. `supports_fused_dequant` is the rule. A CUDA bank at any other `K` takes the eager path and logs one warning per format and `K`, and a CPU bank is always eager. The kernel has one binary per format and `K`, which the load-time warm-up (`warm_attention_kernels`) compiles on every rank behind its barrier, so no rank compiles between a dispatch and its combine. Timing: [Inkling 2 → Measured](../models/inkling2.md#measured) and [Muse Spark → NVFP4 release](../models/muse-spark.md#nvfp4-release).
 
 ## Formats — MX vs NV
 

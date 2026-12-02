@@ -249,7 +249,7 @@ advanced parallelism. What each family is for:
 | Command A+ (Cohere2 MoE) | Yes | Yes | Yes | Yes | No | only EP8 ran on the 200B+ checkpoint, on Halo 1.0.0 or earlier; the other modes and LoRA on tiny models |
 | GLM-5 Next (GLM-5.3-Flash) | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; the fp8 release needs `halo run convert-glm5-bf16` first |
 | Step-3.7 Flash | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; sharded EP saves refused |
-| Muse Spark Open | Yes | No | No | No | No | the recipes train LoRA on the text tower's attention at EP8 (SFT and offline GRPO), and both ran twice on one 8× B300 node; text rows only; ETP is refused because each expert's output is normalized before its routing weight; no online RL ([details](../agent-docs/models/muse-spark.md) ↗) |
+| Muse Spark Open | Yes | No | No | No | No | the recipes train LoRA on the text tower's attention at EP8 (SFT and offline GRPO), and both ran twice on one 8× B300 node; text rows only; the NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only, and its EP4 recipe ran once for 10 steps on four B300s; ETP is refused because each expert's output is normalized before its routing weight; no online RL ([details](../agent-docs/models/muse-spark.md) ↗) |
 | Any other HF causal LM | — | — | No | if the model has a `tp_plan` | No | a dense model without a TP plan raises under TP |
 
 EP+CP runs where EP and CP both do, EP+TP where EP and TP both do. Online
