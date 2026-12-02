@@ -315,6 +315,9 @@ def test_a_preparation_launch_gets_a_short_empty_temp_dir_named_by_its_run_direc
         shutil.rmtree(temp)
     assert temp_dirs[0] == launching.resolve_launch_temp_dir(run_dir) and temp_dirs[0] != temp_dirs[1]
     assert len(os.fsencode(temp_dirs[0] / ("s" * 60))) <= 107, "a 60-byte socket name fits under the TMPDIR"
+    first, again = (
+        {key: value for key, value in launched.items() if key != "launch_seconds"} for launched in (first, again)
+    )
     assert first == again and first["left"] == [], "the same, emptied, directory for a relaunch of one run directory"
 
 
