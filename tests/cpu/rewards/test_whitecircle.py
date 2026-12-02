@@ -300,6 +300,94 @@ def test_whole_call_deadline_cancels_a_hanging_request(server):
     assert "exceeded its 0.05 s deadline" in result.error
 
 
+def test_event_rate_limit_resends_only_failed_events_in_next_window(server, monkeypatch):
+    slept: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", record_sleep)
+    sample = ScoringSample(
+        prompt=[{"role": "user", "content": "Email Bob."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        final_answer="Done.",
+    )
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        events = json.loads(request.content)["events"]
+        if calls == 1:
+            rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+            return httpx2.Response(
+                200,
+                json=_payload(
+                    [{**_result(e), **rate_limited} if e["event_id"] in ("e1", "e3") else _result(e) for e in events]
+                ),
+            )
+        return httpx2.Response(
+            200,
+            json=_payload([{**_result(e), "flagged": e["event_id"] == "e1"} for e in events]),
+        )
+
+    requests = server(handler)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=2)
+    [result] = _score(term, [sample])
+    assert result.score == 0.0 and result.error is None
+    assert slept == [whitecircle._EVENT_RATE_LIMIT_WINDOW_S]
+    bodies = [json.loads(r.content) for r in requests]
+    assert len(bodies) == 2
+    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
+    assert [e["event_id"] for e in bodies[0]["events"]] == ["e0", "e1", "e2", "e3"]
+    assert [e["event_id"] for e in bodies[1]["events"]] == ["e1", "e3"]
+
+
+def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_failures(server, monkeypatch):
+    slept: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", record_sleep)
+    rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+    requests = server(_assistant(rate_limited))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=2)
+    [result] = _score(term, [_sample()])
+    assert result.score is None and "Rate limit exceeded" in result.error
+    assert slept == [whitecircle._EVENT_RATE_LIMIT_WINDOW_S] * 2
+    bodies = [json.loads(r.content) for r in requests]
+    assert len(bodies) == 3
+    assert [e["event_id"] for e in bodies[1]["events"]] == ["e2"]
+    assert [e["event_id"] for e in bodies[2]["events"]] == ["e2"]
+
+    # Non-rate-limit failures are not retried.
+    slept.clear()
+    requests.clear()
+    server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Monthly quota exceeded"}))
+    [quota_result] = _score(term, [_sample()])
+    assert quota_result.score is None and "Monthly quota exceeded" in quota_result.error
+    assert len(requests) == 1 and slept == []
+
+
+def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch):
+    monkeypatch.setattr(whitecircle, "_MAX_RETRY_DELAY_S", 0.05)
+    server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", request_timeout=0.05, max_retries=1)
+    started = time.monotonic()
+    [result] = _score(term, [_sample()])
+    assert time.monotonic() - started < 1.0
+    assert result.score is None and "exceeded its 0.15 s deadline" in result.error
+
+
 def _assistant(verdict):
     return _verdicts(lambda event: verdict if event.get("role") == "assistant" else {})
 

@@ -25,6 +25,9 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+# Fixed one-second project Event rate-limit window.
+_EVENT_RATE_LIMIT_WINDOW_S = 1.0
+_RATE_LIMIT_NOTE = "rate limit exceeded"
 # Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
 _FULL_VIEW_PROBE_SAMPLE = ScoringSample(
     prompt=[{"role": "user", "content": "Call echo with ready, then reply ready."}],
@@ -57,6 +60,10 @@ def _api_key() -> str:
     if not key or not key.strip():
         raise RuntimeError(f"whitecircle reward term: no API key — set {API_KEY_VARIABLE}")
     return key
+
+
+def _is_rate_limited(result: EventResult) -> bool:
+    return result.status == "failed" and bool(result.note and _RATE_LIMIT_NOTE in result.note.lower())
 
 
 def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event], list[str]]:
@@ -121,17 +128,29 @@ class WhiteCircleScorer(Scorer):
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
             )
             for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
+                pending = events[start : start + MAX_EVENTS_PER_REQUEST]
                 try:
                     async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
+                        for attempt in range(self.term.max_retries + 1):
+                            batch = await client.events.check_many(pending, external_session_id=session)
+                            batch_results = {result.event_id: result for result in batch.results}
+                            results.update(batch_results)
+                            pending = [
+                                event
+                                for event in pending
+                                if event.event_id is not None
+                                and (result := batch_results.get(event.event_id)) is not None
+                                and _is_rate_limited(result)
+                            ]
+                            if not pending or attempt == self.term.max_retries:
+                                break
+                            await asyncio.sleep(_EVENT_RATE_LIMIT_WINDOW_S)
                 except TimeoutError:
                     raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
                 except self._wc.APIStatusError as e:
                     raise RuntimeError(
                         f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
                     ) from None
-                results.update({result.event_id: result for result in batch.results})
             return self._verdict([results.get(event_id) for event_id in policy_ids])
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
