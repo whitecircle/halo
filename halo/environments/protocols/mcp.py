@@ -19,6 +19,7 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from halo.config_validation import require_bool, require_text
 from halo.env import env_str
 from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnvironment
+from halo.environments.tools.accounting import validate_tool_budgets
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolParameter
 
 logger = logging.getLogger(__name__)
@@ -235,11 +236,13 @@ class NativeMCPClientEnvironment(AsyncNativeToolUseEnvironment):
         scratch_allowlist: bool = False,
         scratch_env: dict[str, str] | None = None,
         episode_scratch: bool = False,
+        tool_budgets: dict[str, int] | None = None,
         **kwargs,
     ):
         """``scratch_allowlist`` appends a fresh scratch directory to the server's arguments (the filesystem server's
         allowlist); ``scratch_env`` maps env vars to file names inside it (the memory server's graph).
-        ``episode_scratch`` gives each episode its own server and directory; otherwise one serves every episode."""
+        ``episode_scratch`` gives each episode its own server and directory; otherwise one serves every episode.
+        ``tool_budgets`` names the server's tools, so it is checked when they are discovered."""
         owner = type(self).__name__
         require_bool(owner, scratch_allowlist=scratch_allowlist, episode_scratch=episode_scratch)
         _require_transport(
@@ -253,7 +256,9 @@ class NativeMCPClientEnvironment(AsyncNativeToolUseEnvironment):
             scratch_env=scratch_env,
             episode_scratch=episode_scratch,
         )
+        # The registry is empty until the server lists its tools, so the budgets are checked in _register_tools.
         super().__init__(tool_registry=NativeToolRegistry(), **kwargs)
+        self._requested_tool_budgets = tool_budgets
         takes_scratch = scratch_allowlist or bool(scratch_env)
         if overlap := sorted(set(scratch_env or {}) & set(server_env or {})):
             raise ValueError(
@@ -307,6 +312,7 @@ class NativeMCPClientEnvironment(AsyncNativeToolUseEnvironment):
     async def _register_tools(self, session: ClientSession) -> None:
         for mcp_tool in (await session.list_tools()).tools:
             self.registry.register(self._build_mcp_tool(mcp_tool))
+        self.tool_budgets = validate_tool_budgets(self._requested_tool_budgets, self.registry)
         logger.info(f"MCP connected: {len(self.registry)} tools discovered")
 
     async def connect(self) -> None:

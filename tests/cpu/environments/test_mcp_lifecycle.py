@@ -291,6 +291,26 @@ async def test_a_failing_mcp_tool_is_logged_once_by_the_protocol(caplog):
     assert "server down" in env.get_trajectories(ids)[0].messages[-1].content
 
 
+async def test_tool_budgets_name_the_tools_the_server_lists():
+    """The server's tools are known only once it is up, so ``tool_budgets`` is checked against them at discovery: a
+    cap on a listed tool binds from the first episode, and a name the server does not list fails the connect."""
+    env = _StubMCPEnv(tool_budgets={"stub_tool": 1})
+    ids, _ = await env.reset_async(["task"])
+    call = {"id": "c1", "function": {"name": "stub_tool", "arguments": "{}"}}
+    for _ in range(2):
+        await env.step_async(ids, ["calling"], [{"finish_reason": "tool_calls", "tool_calls": [call]}])
+    await env.disconnect()
+    replies = [m.content for m in env.get_trajectories(ids)[0].messages if m.role == "tool"]
+    assert replies == ["served from None", "Error: Not executed: this task's budget for stub_tool is spent."]
+
+    env = _StubMCPEnv(tool_budgets={"read_file": 1})
+    with pytest.raises(
+        ValueError, match=r"tool_budgets names 'read_file', which is not a registered tool: \['stub_tool'\]"
+    ):
+        await env.connect()
+    assert not env._server.is_open
+
+
 async def test_an_mcp_property_without_a_declared_type_takes_any_value():
     """A property typed through ``anyOf`` declares no top-level ``type``; the engine is shown its alternatives as
     the server wrote them, and ``3`` and ``null`` both reach the server. Only a declared ``string`` is held to one."""
