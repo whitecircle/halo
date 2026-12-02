@@ -222,6 +222,7 @@ def test_numeric_match_pays_an_integer_gold_no_other_integer(predicted, expected
         ("901.9999999", "902", True),  # float noise
         ("50.4%", "50%", True),
         ("75.6%", "75%", False),  # 0.006 off, inside the 1% band and past the 0.005 cap
+        ("10.4", "10", False),  # a 1% band narrower than half a unit is kept
         ("4.0033", "4.003334361", True),  # a gold with a decimal point keeps the 1% band
         ("0.54", "0.5", False),
         ("12", "12.1", True),
@@ -245,6 +246,10 @@ def test_numeric_match_caps_only_a_gold_written_as_an_integer(predicted, expecte
         ("49.5%", "50%", True),
         ("50.5%", "50%", False),
         ("0.705", "70%", False),
+        ("56.5%", "56%", False),  # here the offset falls just under half a unit, so the upper allowance decides
+        ("56.5%", "57%", True),
+        ("0.9949999999999994", "99%", True),  # 99% and 100% read one allowance at the edge they share, just under 1.0
+        ("0.9949999999999994", "100%", False),
         ("140737488355327.4", "140737488355327", True),  # neighboring golds share an edge's allowance
         ("140737488355327.4", "140737488355328", False),
         ("1000000000000000.4", "1000000000000000", True),  # a plain integer's offset is exact, so no allowance
