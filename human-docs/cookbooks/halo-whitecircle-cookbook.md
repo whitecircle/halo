@@ -152,6 +152,11 @@ policy id fails before the first step. Each term logs its reward as `rewards/<na
 `whitecircle/<name>/confidence` in place of the per-policy keys. `max_concurrency: 16` caps each term's requests in
 flight on each trainer rank: the Gemma recipe can hold 96 at once over its three terms and two ranks.
 
+White Circle projects with a per-second Event limit count every Event in a batch across a fixed one-second window
+(promo projects allow 5 Events per second). When Events are rejected with `Rate limit exceeded`, Halo waits 1 s for the
+next window and resends only those Events up to `max_retries` times. On a rate-limited project, lower `max_concurrency`
+and the GRPO group size so the Events sent across concurrent completions and terms stay inside your per-second budget.
+
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its
 group. In the three-term online recipes, a transient failure on one term while sibling terms succeed therefore

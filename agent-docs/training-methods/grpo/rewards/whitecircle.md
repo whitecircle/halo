@@ -113,6 +113,12 @@ waits between attempts, and Halo caps each `POST /api/events` call across all re
 `request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
 counts against `episode_timeout` ([Settlement](README.md#settlement)).
 
+Projects with a per-second Event limit count every Event sent to `POST /api/events` in a fixed one-second window across
+all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
+`status: failed` and a `Rate limit exceeded` note. Halo waits 1 s for the next window and resends only those Events in
+the same session, up to `max_retries` times within the chunk deadline. Size `max_concurrency` and the GRPO group size
+so `events per completion × max_concurrency × terms × scorers` stays within your project's Event limit and retry budget.
+
 A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
