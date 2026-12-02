@@ -245,6 +245,11 @@ def test_numeric_match_caps_only_a_gold_written_as_an_integer(predicted, expecte
         ("49.5%", "50%", True),
         ("50.5%", "50%", False),
         ("0.705", "70%", False),
+        ("140737488355327.4", "140737488355327", True),  # neighboring golds share an edge's allowance
+        ("140737488355327.4", "140737488355328", False),
+        ("1000000000000000.4", "1000000000000000", True),  # a plain integer's offset is exact, so no allowance
+        ("1000000000000000.4", "1000000000000001", False),
+        ("1000000000000000%", "1000000000000000%", True),  # the allowance is capped below the band
     ],
 )
 def test_numeric_match_half_open_band_at_half_a_unit(predicted, expected, verdict):

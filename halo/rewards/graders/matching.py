@@ -197,14 +197,15 @@ def numeric_match(
     if "." in expected_number["value"] or "e" in expected_number["value"] or band < half_unit:
         return bool(values) and all(abs(value - target) <= max(band, atol) for value in values)
 
-    # Parsing a percent and subtracting leave a few ulps of error in the offset, which must not decide an edge; the
-    # allowance stays under a quarter of the band so the gold itself is always inside.
-    def edge_tolerance(value: float) -> float:
-        return min(4 * math.ulp(max(abs(value), abs(target))), half_unit / 4)
+    # Dividing a percent by 100 leaves a few ulps of error in the offset, which must not decide an edge; a plain
+    # integer's offset is exact. The allowance is read at the edge, so neighboring golds share it, and stays under a
+    # quarter of the band so the gold itself is always inside.
+    def edge_tolerance(edge: float) -> float:
+        return min(4 * math.ulp(edge), half_unit / 4) if expected_number["percent"] else 0.0
 
-    return bool(values) and all(
-        -half_unit - edge_tolerance(value) <= value - target < half_unit - edge_tolerance(value) for value in values
-    )
+    lower = -half_unit - edge_tolerance(target - half_unit)
+    upper = half_unit - edge_tolerance(target + half_unit)
+    return bool(values) and all(lower <= value - target < upper for value in values)
 
 
 def is_correct_answer(predicted: Any, expected: Any) -> bool:
