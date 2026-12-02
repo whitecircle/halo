@@ -35,10 +35,15 @@
 #   min_batch   the batch the search starts from, 1 unless set (a row whose method has no loss at batch 1)
 #   signals     scalars the trainer logs at every step that the signals check holds to the base, for a row whose loss
 #               scatters too much between identical launches to be judged
+#   loss_band_floor  {<seq>x<batch>: floor} at points of the row with a fixed batch: from step 3 on, loss_band widens
+#               each step's base range by this fraction of its median or twice the range, whichever is larger. A
+#               value comes from the row's own identical launches at that point, and a point without one widens by
+#               5% or 35 times the range (agent-docs/optimization/reference-benchmarks.md, How a point is judged)
 #   checks      what every repeat of the head must match on the base: batch_digests (each micro-batch trains what the
 #               base's did, and each trained row is a canonical row with its labels; for a preparation row, every
-#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the mean
-#               loss of steps 2 to the end) and signals (the mean of each signal over every step). An rl or
+#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the head
+#               launches' average mean loss of steps 2 to the end, against the base launches') and signals (the mean
+#               of each signal over every step). An rl or
 #               weight-sync row checks instead workload (every launch ran the same arguments), reward, logprob_gap
 #               (the trainer-engine gap) and generation_length (window means over the measured steps, each against
 #               the base's launches). Every repeat of a training row, either side, must also log a finite loss at
@@ -207,6 +212,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.05, 4096x1: 0.05}
     max_batch_tokens: 49152
     status: ready
     fits: >-
@@ -233,6 +239,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.09}
     status: ready
     fits: Not measured. The docs give no figure for ep2 on two GPUs with gradient checkpointing off.
     notes: >-
@@ -273,6 +280,7 @@ rows:
     model: {id: google/gemma-4-26B-A4B-it, revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.245}
     status: ready
     fits: >-
       2x B300, EP2, no gradient checkpointing, the protocol config this row derives from: 101.8 GiB at 2,048 tokens,
@@ -403,6 +411,7 @@ rows:
     model: {id: Qwen/Qwen3-4B-Instruct-2507, revision: cdbee75f17c01a7cc42f958dc650907174af0554}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.105, 4096x1: 0.05}
     status: ready
     fits: >-
       One B300 without gradient checkpointing, Liger and FA4, batch 4: 102 GiB at 4,096 tokens and 181 GiB at 8,192
