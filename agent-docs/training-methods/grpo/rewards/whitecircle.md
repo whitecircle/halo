@@ -35,10 +35,9 @@ needs; `--dry-run` shows what a run would change.
 Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. A
 flagged verdict on the prompt or on a tool output does not lower the score. Policies created by
 `halo run create-whitecircle-policies` select `message` `content`, `message` `delta` and `tool` `arguments` across all
-roles. A policy judges tool-call arguments only if it selects `tool` `arguments` and lists no roles; an unselected tool
-event produces no verdict and leaves the score unchanged on its own. Halo scores the completion only when the remaining
-verdicts satisfy the scorer's coverage checks ([Failures](#failures)); otherwise the scorer fails the check, records
-`whitecircle/<name>/scored` 0 and applies `on_error`.
+roles. A policy judges tool-call arguments only when it selects `tool` `arguments` and its `role_list` is empty or
+includes `user`. If no policy checks an assistant message or tool call of the completion, the scorer fails the check
+([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies `on_error`.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
@@ -117,13 +116,15 @@ A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
 - an event of the completion has no verdict (a status other than `completed`, or no `flagged` field);
-- the API returns no policy verdict for any event of the completion. For an event that no condition assigns a
-  policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
+- any assistant message or tool call of the completion comes back with no policy verdict. For an event that no
+  condition assigns a policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in
+  the error;
 - the API returns no verdict on the completion for a listed policy or checklist item.
 
 Each failure logs a warning and `whitecircle/<name>/scored` 0, and `on_error` sets the reward. The launch probe sends
 a one-line conversation, so the launch fails on a wrong key, an unknown environment, an environment that assigns no
-policy to an assistant message, or a listed policy id that no condition assigns.
+policy to an assistant message, or a listed policy id that no condition assigns. Under `view: full`, the probe also
+includes an assistant tool call so an environment that leaves tool arguments unchecked fails at launch.
 
 ## Metrics
 
