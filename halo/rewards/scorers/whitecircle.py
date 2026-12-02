@@ -144,7 +144,8 @@ class _EventPacer:
                     self._timestamps.extend([now] * take)
                     return take
                 needed = len(self._timestamps) + take - limit
-                wait = max(0.0, self._timestamps[needed - 1] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
+                expire_idx = min(needed, len(self._timestamps)) - 1
+                wait = max(0.0, self._timestamps[expire_idx] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
                 await asyncio.sleep(wait)
 
     def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> None:
@@ -295,7 +296,8 @@ class WhiteCircleScorer(Scorer):
     ) -> dict[str, EventResult]:
         try:
             async with asyncio.timeout(deadline):
-                for attempt in range(self.term.max_retries + 1):
+                attempt = 0
+                while True:
                     session = uuid.uuid4().hex
                     results: dict[str, EventResult] = {}
                     idx = 0
@@ -310,7 +312,7 @@ class WhiteCircleScorer(Scorer):
                             ok_count=len(batch.results) - len(rate_limited),
                         )
                         if rate_limited:
-                            if attempt == self.term.max_retries:
+                            if attempt >= self.term.max_retries:
                                 note = next((result.note for result in rate_limited if result.note), None)
                                 raise ValueError(f"no verdict (status 'failed'): {note}")
                             break
@@ -322,11 +324,11 @@ class WhiteCircleScorer(Scorer):
                         idx += take
                     else:
                         return results
+                    attempt += 1
         except TimeoutError:
             raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
         except self._wc.APIStatusError as e:
             raise RuntimeError(f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}") from None
-        raise ValueError("max_retries must be non-negative")
 
     def _connect(self) -> AsyncWhiteCircle:
         if self._client is None:
