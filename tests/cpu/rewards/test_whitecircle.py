@@ -649,7 +649,7 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     assert len(results_32) == 32
     assert all(r.score == 1.0 and r.error is None for r in results_32)
     if with_headers:
-        assert whitecircle._pacers[(term_concurrent.region, KEY)]._limit == 5
+        assert whitecircle._resolve_pacer(term_concurrent.region, KEY)._limit == 5
     by_session_32: dict[str, list[str]] = {}
     for request in requests_32:
         body = json.loads(request.content)
@@ -685,7 +685,7 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     assert len(results_8) == 8
     assert all(r.score == 1.0 and r.error is None for r in results_8)
     if with_headers:
-        assert whitecircle._pacers[(term_long.region, KEY)]._limit == 5
+        assert whitecircle._resolve_pacer(term_long.region, KEY)._limit == 5
     # Every successful session received all 30 events e0..e29 in order.
     by_session: dict[str, list[str]] = {}
     for request in requests:
@@ -701,6 +701,8 @@ def test_event_pacer_shared_per_process_by_region_and_api_key(server, monkeypatc
     scorer_eu = WhiteCircleScorer(WhiteCircleTerm(name="eu", environment_id="env_test", region="eu"))
     assert scorer_a._pacer is scorer_b._pacer
     assert scorer_a._pacer is not scorer_eu._pacer
+    # Registry keys hash the API key so no plaintext secret sits in module state.
+    assert all(KEY not in repr(k) for k in whitecircle._pacers)
 
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-other-key")
     scorer_other_key = WhiteCircleScorer(WhiteCircleTerm(name="c", environment_id="env_test", region="us"))
@@ -806,7 +808,7 @@ def test_event_pacer_headerless_recovers_above_one_on_twenty_events_per_second(s
     results = _score(term, [_sample(str(i)) for i in range(32)])
     assert len(results) == 32
     assert all(result.score == 1.0 and result.error is None for result in results)
-    pacer = whitecircle._pacers[(term.region, KEY)]
+    pacer = whitecircle._resolve_pacer(term.region, KEY)
     assert pacer._limit is not None and pacer._limit > 1
     assert clock.now < 30.0
 

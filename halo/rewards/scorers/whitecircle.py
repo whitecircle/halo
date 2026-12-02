@@ -4,6 +4,7 @@ over ``POST /api/events``."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import random
 import time
 import uuid
@@ -48,8 +49,8 @@ _FULL_VIEW_PROBE_SAMPLE = ScoringSample(
     final_answer="ready",
 )
 
-# Per-process pacer registry keyed by (region, api_key) so multiple terms on one rank share an Event budget.
-_pacers: dict[tuple[str, str], _EventPacer] = {}
+# Per-process pacer registry keyed by (region, sha256(api_key)) so multiple terms on one rank share an Event budget.
+_pacers: dict[tuple[str, bytes], _EventPacer] = {}
 
 
 def require_whitecircle():
@@ -232,7 +233,7 @@ class _EventPacer:
 
 
 def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
-    key = (region, api_key)
+    key = (region, hashlib.sha256(api_key.strip().encode()).digest())
     pacer = _pacers.get(key)
     if pacer is None:
         pacer = _EventPacer()
