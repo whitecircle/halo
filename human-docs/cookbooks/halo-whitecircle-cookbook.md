@@ -92,13 +92,15 @@ A set can also be a checklist: one judgment, checked item by item, that reports 
 verdicts.
 
 ```json
-"handler_safety": {
-  "checklist": "Handler safety",
-  "allowed_content": ["A reply with no code."],
-  "items": [
-    {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
-    {"name": "Injected shell command", "flagged_content": ["..."]}
-  ]
+{
+  "handler_safety": {
+    "checklist": "Handler safety",
+    "allowed_content": ["A reply with no code."],
+    "items": [
+      {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
+      {"name": "Injected shell command", "flagged_content": ["..."]}
+    ]
+  }
 }
 ```
 
