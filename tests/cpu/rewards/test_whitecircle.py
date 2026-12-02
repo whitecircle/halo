@@ -360,12 +360,18 @@ def _install_virtual_clock(monkeypatch, *, seed: int = 0) -> _VirtualClock:
     return clock
 
 
-def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_headers: bool = False):
+_SDK_HAS_RATE_LIMIT = "rate_limit" in wc.types.EventsCheckResult.model_fields
+
+
+def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_headers: bool = False, rtt: float = 0.0):
     """Fixed one-second window counter matching White Circle's per-second Event limit."""
     counts: dict[int, int] = {}
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
-        await _REAL_ASYNCIO_SLEEP(0)
+        if rtt > 0.0:
+            await clock.sleep(rtt / 2.0)
+        else:
+            await _REAL_ASYNCIO_SLEEP(0)
         bucket = int(clock.now)
         used = counts.get(bucket, 0)
         events = json.loads(request.content)["events"]
@@ -393,6 +399,8 @@ def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_hea
                 "x-ratelimit-events-reset": "1",
                 "x-ratelimit-events-window": "1",
             }
+        if rtt > 0.0:
+            await clock.sleep(rtt / 2.0)
         return httpx2.Response(200, json=_payload(results), headers=headers)
 
     return handler
@@ -461,6 +469,7 @@ def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_fa
     # max_retries=0 sends once with zero sleeps and fails immediately.
     clock.sleeps.clear()
     requests.clear()
+    whitecircle._pacers.clear()
     zero_retry = WhiteCircleTerm(name="policy", environment_id="env_test", max_retries=0)
     [zero_result] = _score(zero_retry, [_sample()])
     assert zero_result.score is None and "Rate limit exceeded" in zero_result.error
@@ -469,6 +478,7 @@ def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_fa
     # Non-rate-limit failures are not retried.
     clock.sleeps.clear()
     requests.clear()
+    whitecircle._pacers.clear()
     server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Monthly quota exceeded"}))
     [quota_result] = _score(term, [_sample()])
     assert quota_result.score is None and "Monthly quota exceeded" in quota_result.error
@@ -488,6 +498,7 @@ def test_event_rate_limit_exhausted_on_prompt_event_raises_instead_of_scoring(se
     # Non-rate-limit failure on a prompt context event also raises without retrying.
     clock.sleeps.clear()
     requests.clear()
+    whitecircle._pacers.clear()
     failed_prompt = {"status": "failed", "flagged": None, "policies": {}, "note": "validation failed"}
     server(_verdicts(lambda event: failed_prompt if event["event_id"] == "e0" else {}))
     [prompt_fail] = _score(term, [_sample()])
@@ -530,7 +541,7 @@ def test_event_rate_limit_chunk_one_in_over_fifty_event_conversation_resends_who
     assert attempt1_session != attempt0_session
     attempt1_bodies = [b for b in bodies[2:] if b["external_session_id"] == attempt1_session]
     assert len(attempt1_bodies) == len(bodies) - 2
-    assert all(len(b["events"]) <= 2 for b in attempt1_bodies)
+    assert len(attempt1_bodies[0]["events"]) == 2
     resent_ids = [e["event_id"] for b in attempt1_bodies for e in b["events"]]
     assert resent_ids == [f"e{i}" for i in range(55)]
 
@@ -626,6 +637,9 @@ def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch
 
 @pytest.mark.parametrize("with_headers", [False, True])
 def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server, monkeypatch, with_headers):
+    if with_headers and not _SDK_HAS_RATE_LIMIT:
+        pytest.skip("installed whitecircle SDK does not expose EventsCheckResult.rate_limit")
+
     # Scenario 1: 32 completions x 3 events at max_concurrency=8 against a fixed 5 Events/s window, max_retries=4.
     clock = _install_virtual_clock(monkeypatch, seed=42)
     requests_32 = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
@@ -634,6 +648,8 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     results_32 = _score(term_concurrent, samples_32)
     assert len(results_32) == 32
     assert all(r.score == 1.0 and r.error is None for r in results_32)
+    if with_headers:
+        assert whitecircle._pacers[(term_concurrent.region, KEY)]._limit == 5
     by_session_32: dict[str, list[str]] = {}
     for request in requests_32:
         body = json.loads(request.content)
@@ -641,6 +657,7 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     assert sum(ids == ["e0", "e1", "e2"] for ids in by_session_32.values()) >= 32
 
     # Scenario 2: 8 completions x 30 events at max_concurrency=1 against a fixed 5 Events/s window, max_retries=4.
+    whitecircle._pacers.clear()
     clock = _install_virtual_clock(monkeypatch, seed=42)
     requests = server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers))
     term_long = WhiteCircleTerm(
@@ -667,6 +684,8 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     results_8 = _score(term_long, long_samples)
     assert len(results_8) == 8
     assert all(r.score == 1.0 and r.error is None for r in results_8)
+    if with_headers:
+        assert whitecircle._pacers[(term_long.region, KEY)]._limit == 5
     # Every successful session received all 30 events e0..e29 in order.
     by_session: dict[str, list[str]] = {}
     for request in requests:
@@ -674,6 +693,122 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
         by_session.setdefault(body["external_session_id"], []).extend(e["event_id"] for e in body["events"])
     complete_sessions = [ids for ids in by_session.values() if ids == [f"e{i}" for i in range(30)]]
     assert len(complete_sessions) >= 8
+
+
+def test_event_pacer_shared_per_process_by_region_and_api_key(server, monkeypatch):
+    scorer_a = WhiteCircleScorer(WhiteCircleTerm(name="a", environment_id="env_test", region="us"))
+    scorer_b = WhiteCircleScorer(WhiteCircleTerm(name="b", environment_id="env_test", region="us"))
+    scorer_eu = WhiteCircleScorer(WhiteCircleTerm(name="eu", environment_id="env_test", region="eu"))
+    assert scorer_a._pacer is scorer_b._pacer
+    assert scorer_a._pacer is not scorer_eu._pacer
+
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-other-key")
+    scorer_other_key = WhiteCircleScorer(WhiteCircleTerm(name="c", environment_id="env_test", region="us"))
+    assert scorer_other_key._pacer is not scorer_a._pacer
+
+
+def test_event_pacer_acquire_clamps_index_when_limit_shrinks_under_populated_timestamps(monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    pacer = whitecircle._EventPacer()
+    pacer._limit = 2
+    pacer._timestamps.extend([0.0, 0.0, 0.0, 0.0])
+    take = asyncio.run(pacer.acquire(2))
+    assert take == 2
+    assert clock.now > whitecircle._EVENT_RATE_LIMIT_WINDOW_S
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 16])
+def test_event_pacer_three_terms_in_one_process_finish_with_zero_failures(server, monkeypatch, max_concurrency):
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    server(_fixed_window_rate_limiter(clock, limit=5, with_headers=_SDK_HAS_RATE_LIMIT, rtt=0.02))
+    scorers = [
+        WhiteCircleScorer(
+            WhiteCircleTerm(
+                name=f"term_{i}", environment_id="env_test", max_concurrency=max_concurrency, max_retries=4
+            )
+        )
+        for i in range(3)
+    ]
+    assert scorers[0]._pacer is scorers[1]._pacer is scorers[2]._pacer
+    samples = [_sample(str(i)) for i in range(32)]
+
+    async def run():
+        try:
+            return await asyncio.gather(*(scorer.score(samples) for scorer in scorers))
+        finally:
+            for scorer in scorers:
+                await scorer.aclose()
+
+    results = [result for batch in asyncio.run(run()) for result in batch]
+    assert len(results) == 96
+    assert all(result.score == 1.0 and result.error is None for result in results)
+
+
+@pytest.mark.parametrize(
+    ("ranks", "terms_per_rank", "samples_per_term"),
+    [(2, 3, 16), (8, 1, 4)],
+)
+def test_event_pacer_multi_rank_simulations_halve_rate_and_converge(
+    server, monkeypatch, ranks, terms_per_rank, samples_per_term
+):
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    server(_fixed_window_rate_limiter(clock, limit=5, with_headers=_SDK_HAS_RATE_LIMIT, rtt=0.02))
+    scorers: list[WhiteCircleScorer] = []
+    rank_pacers: list[whitecircle._EventPacer] = []
+    for rank in range(ranks):
+        # Each rank is its own process: clear the registry between ranks while sharing within a rank.
+        whitecircle._pacers.clear()
+        rank_scorers = [
+            WhiteCircleScorer(
+                WhiteCircleTerm(name=f"r{rank}_t{t}", environment_id="env_test", max_concurrency=1, max_retries=4)
+            )
+            for t in range(terms_per_rank)
+        ]
+        scorers.extend(rank_scorers)
+        rank_pacers.append(rank_scorers[0]._pacer)
+
+    observed_limits: dict[int, list[int]] = {id(pacer): [] for pacer in rank_pacers}
+    for pacer in rank_pacers:
+        orig_observe = pacer.observe
+
+        def wrapped(pacer=pacer, orig_observe=orig_observe):
+            def inner(*args, **kwargs):
+                orig_observe(*args, **kwargs)
+                if pacer._limit is not None:
+                    observed_limits[id(pacer)].append(pacer._limit)
+
+            return inner
+
+        pacer.observe = wrapped()
+
+    samples = [_sample(str(i)) for i in range(samples_per_term)]
+
+    async def run():
+        try:
+            return await asyncio.gather(*(scorer.score(samples) for scorer in scorers))
+        finally:
+            for scorer in scorers:
+                await scorer.aclose()
+
+    results = [result for batch in asyncio.run(run()) for result in batch]
+    total = ranks * terms_per_rank * samples_per_term
+    failures = sum(1 for result in results if result.score is None)
+    assert len(results) == total
+    assert failures <= 1
+    # AIMD halved the admitted rate on contention (below the 5 Events/s project limit).
+    assert any(min(limits) <= 2 for limits in observed_limits.values() if limits)
+
+
+def test_event_pacer_headerless_recovers_above_one_on_twenty_events_per_second(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    server(_fixed_window_rate_limiter(clock, limit=20, with_headers=False, rtt=0.02))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=8, max_retries=4)
+    results = _score(term, [_sample(str(i)) for i in range(32)])
+    assert len(results) == 32
+    assert all(result.score == 1.0 and result.error is None for result in results)
+    pacer = whitecircle._pacers[(term.region, KEY)]
+    assert pacer._limit is not None and pacer._limit > 1
+    assert clock.now < 30.0
 
 
 def _assistant(verdict):
