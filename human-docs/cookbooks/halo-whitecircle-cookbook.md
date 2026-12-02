@@ -69,8 +69,9 @@ rewards:
     policies: [<id>]
 ```
 
-Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. For an EU account, run the tool
-with `--region eu`; it then prints `region: eu` on each term, which the recipe needs too. Keep or change the `weight`
+Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. For an EU account, a `wceu-` key
+infers `region: eu` automatically (`--region eu` is still accepted), and the tool prints `region: eu` on each term,
+which the recipe needs too. Keep or change the `weight`
 and `max_concurrency` the recipe sets on each term. A term with `policies:` scores the fraction of its policies the
 completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
 with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
