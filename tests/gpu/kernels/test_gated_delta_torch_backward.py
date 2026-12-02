@@ -132,6 +132,17 @@ def _check_against_kernel(device) -> None:
         assert error < TOL_KERNEL_MAXREL, f"{name} max-rel {error:.2e} vs fla's kernel exceeds {TOL_KERNEL_MAXREL:.0e}"
 
 
+def _check_autocast_is_ignored(device) -> None:
+    """fla's backward restores the forward's autocast, under which a matmul of fp32 operands returns bf16."""
+    call = _kernel_call(device)
+    expected = chunk_bwd_dqkwg_torch(**call)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        got = chunk_bwd_dqkwg_torch(**call)
+    for name, want, have in zip(("dq", "dk", "dw", "dg"), expected, got, strict=True):
+        assert have.dtype == want.dtype, f"{name} came back {have.dtype} under autocast, {want.dtype} without"
+        assert torch.equal(have, want), f"{name} differs under bf16 autocast"
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="test_gated_delta_torch_backward")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -139,6 +150,8 @@ def run(ctx) -> dict:
     apply_fla_launch_options()
     leaves = _inputs(ctx.device)
     reference = _reference(leaves)
+    log("\n--- torch backward under bf16 autocast ---")
+    record_check(checks, "torch_backward_ignores_autocast", lambda: _check_autocast_is_ignored(ctx.device))
     if uses_torch_gated_backward():
         log("\n--- fla refuses its Triton kernel here: the op trains through the torch backward ---")
         record_check(checks, "refused_op_matches_recurrence", lambda: _check_op_against_recurrence(leaves, reference))
