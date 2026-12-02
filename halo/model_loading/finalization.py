@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import torch.nn as nn
 import triton
+from fla import backends as fla_backends
 
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
 from halo.kernels.gated_delta_backward import uses_torch_gated_backward
@@ -65,17 +66,24 @@ def _warn_on_idle_mtp_tail(model: nn.Module) -> None:
 
 def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     """fla refuses its Triton gated chunk backward on SM90 under Triton 3.4.0 to 3.7.0, which miscompile it there, so
-    a gated-delta-rule model trains that kernel in torch: slower, and worth naming once per run."""
+    a gated-delta-rule model trains that kernel in torch: slower, and worth naming once per run. With fla's dispatch
+    disabled at its import the torch kernel cannot run, and the warning says the backward will raise."""
     if not has_gated_delta_net_layers(getattr(model, "config", None)) or not uses_torch_gated_backward():
         return
     if is_global_main_process():
+        outcome = (
+            "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses the torch kernel Halo registers in its place, so the first "
+            "backward of a linear-attention layer raises: unset it to train."
+            if fla_backends._DISPATCH_DISABLED
+            else "the linear-attention layers' backward runs that kernel in torch, unless fla's TileLang backend "
+            "accepts the call."
+        )
         warn_once(
             logger,
             _warned_torch_gated_backward,
             "torch_gated_backward",
             f"Triton {triton.__version__} miscompiles fla's gated delta-rule chunk backward (chunk_bwd_kernel_dqkwg) "
-            "on SM90 (fla #640), so fla refuses it: the linear-attention layers' backward runs that kernel in torch, "
-            "unless fla's TileLang backend accepts the call. An image with Triton >= 3.7.1 restores the fused kernel.",
+            f"on SM90 (fla #640), so fla refuses it: {outcome} An image with Triton >= 3.7.1 restores the fused kernel.",
         )
 
 

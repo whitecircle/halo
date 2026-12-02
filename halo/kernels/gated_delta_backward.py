@@ -68,8 +68,8 @@ def chunk_bwd_dqkwg_torch(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """fla's gated ``chunk_bwd_kernel_dqkwg`` in torch: returns ``(dq, dk, dw, dg)`` as fla's ``chunk_bwd_dqkwg`` does,
     with the kernel's casts (``h`` to the input dtype in its matmuls, the intra-chunk score gradient to ``k``'s dtype)
-    and fp32 accumulation (the input's precision when wider). Raises without ``g`` or with ``g_gamma``, which the
-    verifier leaves to fla."""
+    and fp32 accumulation (the input's precision when wider), with autocast off as in the kernel. Raises without ``g``
+    or with ``g_gamma``, which the verifier leaves to fla."""
     if g is None or g_gamma is not None:
         raise ValueError("chunk_bwd_dqkwg_torch implements the per-token gate only: g set, g_gamma None")
     batch, length, heads, key_dim = k.shape
@@ -94,31 +94,33 @@ def chunk_bwd_dqkwg_torch(
     if dv is not None:
         flat["dv"] = dv.reshape(batch * length, value_heads, -1)
 
-    for start in range(0, index.shape[0], _CHUNKS_PER_SLICE):
-        rows, mask = index[start : start + _CHUNKS_PER_SLICE], valid[start : start + _CHUNKS_PER_SLICE]
-        result = _chunk_bwd_slice(
-            flat,
-            states[start : start + _CHUNKS_PER_SLICE],
-            state_grads[start : start + _CHUNKS_PER_SLICE],
-            rows,
-            mask,
-            group,
-            scale,
-            state_v_first,
-            torch.promote_types(q.dtype, torch.float32),
-        )
-        targets = rows[mask]
-        dq[targets] = result["dq"][mask].to(dq.dtype)
-        dk[targets] = result["dk"][mask].to(dk.dtype)
-        dg[targets] = result["dg"][mask]
-        if dw is not None:
-            dw[targets] = result["dw"][mask].to(dw.dtype)
+    # fla's backward restores the forward's autocast, which would round every matmul below to its dtype.
+    with torch.autocast(q.device.type, enabled=False):
+        for start in range(0, index.shape[0], _CHUNKS_PER_SLICE):
+            rows, mask = index[start : start + _CHUNKS_PER_SLICE], valid[start : start + _CHUNKS_PER_SLICE]
+            result = _chunk_bwd_slice(
+                flat,
+                states[start : start + _CHUNKS_PER_SLICE],
+                state_grads[start : start + _CHUNKS_PER_SLICE],
+                rows,
+                mask,
+                group,
+                scale,
+                state_v_first,
+                torch.promote_types(q.dtype, torch.float32),
+            )
+            targets = rows[mask]
+            dq[targets] = result["dq"][mask].to(dq.dtype)
+            dk[targets] = result["dk"][mask].to(dk.dtype)
+            dg[targets] = result["dg"][mask]
+            if dw is not None:
+                dw[targets] = result["dw"][mask].to(dw.dtype)
 
-    dq = dq.view(batch, length, value_heads, key_dim)
-    dk = dk.view(batch, length, value_heads, key_dim)
-    if group != 1:
-        dq = dq.view(batch, length, heads, group, key_dim).sum(3)
-        dk = dk.view(batch, length, heads, group, key_dim).sum(3)
+        dq = dq.view(batch, length, value_heads, key_dim)
+        dk = dk.view(batch, length, value_heads, key_dim)
+        if group != 1:
+            dq = dq.view(batch, length, heads, group, key_dim).sum(3)
+            dk = dk.view(batch, length, heads, group, key_dim).sum(3)
     return dq, dk, None if dw is None else dw.view_as(w), dg.view_as(g)
 
 

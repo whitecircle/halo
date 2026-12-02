@@ -145,6 +145,19 @@ def test_a_slice_boundary_changes_nothing(monkeypatch):
     _assert_matches(inputs, 8, 1.0, False, segments=[(0, 0, 50)])
 
 
+def test_the_autocast_flas_backward_restores_changes_nothing():
+    """Under bf16 autocast a matmul of fp32 operands returns bf16, and a sum of bf16 ones fp32."""
+    inputs = _inputs(batch=1, length=40, heads=1, value_heads=2, chunks=3, seed=5)
+    call = {name: inputs[name].bfloat16() for name in ("q", "k", "v", "do", "h", "dh", "w", "dv")}
+    call.update(g=inputs["g"].float() / math.log(2), scale=1.0, chunk_size=16)
+    expected = chunk_bwd_dqkwg_torch(**call)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        got = chunk_bwd_dqkwg_torch(**call)
+    for name, want, have in zip(("dq", "dk", "dw", "dg"), expected, got, strict=True):
+        assert have.dtype == want.dtype, f"{name} came back {have.dtype} under autocast, {want.dtype} without"
+        assert torch.equal(have, want), f"{name} differs under autocast"
+
+
 def test_strong_decay_beside_padding_rows_stays_finite_in_fp32():
     """Gates down to about -290 in log2 overflow fp32's exp2 between a padding row and a real one."""
     inputs = _inputs(batch=1, length=40, heads=1, value_heads=2, chunks=3, seed=4)
@@ -232,6 +245,7 @@ def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplo
     monkeypatch.setattr(finalization, "is_global_main_process", lambda: main)
     monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: refused)
     monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
+    monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
     model = _gated_delta_model() if gated_delta else torch.nn.Linear(2, 2)
     with caplog.at_level(logging.WARNING, logger=finalization.__name__):
         finalization._warn_on_torch_gated_backward(model)
@@ -240,6 +254,19 @@ def test_load_names_the_torch_backward_once_per_run_on_rank_0(monkeypatch, caplo
     assert len(warned) == (1 if warns else 0)
     if warns:
         assert "fla #640" in warned[0] and "3.7.1" in warned[0] and triton.__version__ in warned[0]
+        assert "runs that kernel in torch" in warned[0] and "FLA_DISABLE_BACKEND_DISPATCH" not in warned[0]
+
+
+def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkeypatch, caplog):
+    monkeypatch.setattr(finalization, "is_global_main_process", lambda: True)
+    monkeypatch.setattr(finalization, "uses_torch_gated_backward", lambda: True)
+    monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
+    monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", True)
+    with caplog.at_level(logging.WARNING, logger=finalization.__name__):
+        finalization._warn_on_torch_gated_backward(_gated_delta_model())
+    (warned,) = [record.getMessage() for record in caplog.records]
+    assert "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses" in warned and "raises: unset it" in warned
+    assert "runs that kernel in torch" not in warned
 
 
 def _rounded_call(seed: int) -> dict:
