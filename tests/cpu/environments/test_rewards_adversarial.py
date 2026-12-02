@@ -97,6 +97,10 @@ def test_numeric_match_leading_distractor_names_two_values():
         ("50% (0.5)", "0.5"),  # one value, restated
         ("3.000001", "3.0"),  # within rtol
         ("1e3", "1000"),
+        ("1.5e+3", "1500"),  # an exponent written with its plus is one number
+        ("1500", "1.5e+3"),
+        ("9.015E+2", "901.5"),
+        ("3.e+2", "300"),
         ("5.", "5"),
         ("9.8 m/s^2", "9.8"),  # a ^n after a letter is a unit exponent
         ("5 m^{2}", "5"),
@@ -179,6 +183,8 @@ def test_numeric_match_accepts_one_stated_value(predicted, expected):
         ("x ≤ 3", "3"),
         ("≥ 3", "3"),
         ("x ≠ 3", "3"),
+        ("2e + 3", "2000"),  # spaced, so two operands and not an exponent
+        ("e+3", "3"),
         ("v2", "2"),  # part of a token
         ("-5", "5"),
         ("\N{EN DASH}5", "5"),
