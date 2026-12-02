@@ -6,6 +6,7 @@ Where fla refuses its Triton kernel (SM90 under Triton 3.4.0 to 3.7.0, fla #640)
 backward and match the recurrence. Elsewhere the torch backward, forced, must match fla's kernel and the recurrence.
 """
 
+import os
 import sys
 
 import torch
@@ -16,9 +17,13 @@ from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 
 from halo.kernels import gated_delta_backward
 from halo.kernels.fla_launch import apply_fla_launch_options
-from halo.kernels.gated_delta_backward import chunk_bwd_dqkwg_torch, uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import (
+    TorchGatedBackwardBackend,
+    chunk_bwd_dqkwg_torch,
+    uses_torch_gated_backward,
+)
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import cos_sim, max_abs_rel_err
+from tests.common.numerics import cos_sim, max_abs_rel_err, worst_relative_l2
 from tests.common.rank_log import log
 
 SEED = 1234
@@ -30,6 +35,7 @@ OP_INPUTS = ("q", "k", "v", "beta", "g")
 GRADS = tuple(f"d{name}" for name in OP_INPUTS)
 # fla's restricted Blackwell op scores above 0.9999 against this recurrence (test_fla_blackwell_autotune).
 TOL_GRAD_COS = 0.9999
+TOL_GRAD_REL = 2e-2
 TOL_KERNEL_MAXREL = 2e-2
 
 
@@ -86,10 +92,20 @@ def _reference(leaves) -> dict[str, torch.Tensor]:
 
 
 def _check_op_against_recurrence(leaves, reference) -> None:
+    """The op's gradients through the torch backward alone, in direction and in size: fla's TileLang backend, where
+    one is installed, would take the call first."""
+    calls = []
+    kernel = TorchGatedBackwardBackend.chunk_bwd_dqkwg
+    counted = lambda *args, **kwargs: calls.append(1) or kernel(*args, **kwargs)  # noqa: E731
+    TorchGatedBackwardBackend.chunk_bwd_dqkwg = staticmethod(counted)
+    os.environ["FLA_TILELANG"] = "0"
     result = _run(leaves)
+    assert calls, "fla dispatched the gated chunk backward elsewhere: the torch backward never ran"
     worst = min(cos_sim(result[name], reference[name], label=name) for name in GRADS)
-    log(f"  torch backward: worst gradient cosine vs recurrence {worst:.6f}")
+    error, name = worst_relative_l2({name: result[name] for name in GRADS}, {name: reference[name] for name in GRADS})
+    log(f"  torch backward: worst gradient cosine vs recurrence {worst:.6f}, worst relative L2 {error:.2e} ({name})")
     assert worst > TOL_GRAD_COS, f"worst gradient cosine {worst:.6f} under {TOL_GRAD_COS}"
+    assert error < TOL_GRAD_REL, f"{name} is {error:.2e} from the recurrence in relative L2, over {TOL_GRAD_REL:.0e}"
 
 
 def _kernel_call(device) -> dict[str, torch.Tensor]:
