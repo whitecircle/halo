@@ -98,7 +98,7 @@ The KDA layers run fla's Triton kernels, whose autotuners re-benchmark on shape-
 
 Measured configs persist in the Triton disk cache, which `configure_training_run` anchors on `HF_HOME` (`TRITON_CACHE_DIR`), so the warm-up is paid once per volume and the slow-step pattern appears only against a fresh cache. Fresh caches can pick differently, which changes bf16 rounding ([Docker](../infrastructure/docker.md#baked-in-environment-variables)).
 
-On Blackwell the KDA path shares the delta-rule state kernel, which fla autotunes only over its `num_warps=2` configs there, so the restriction also covers the Ling 3.0 remote code's direct `fla` import ([Qwen3.5 linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)).
+On Blackwell the KDA path shares the delta-rule state kernel, which fla autotunes only over its `num_warps=2` configs there, so the restriction also covers the Ling 3.0 remote code's direct `fla` import ([Qwen3.5 linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). On Hopper, Ring's Lightning Attention-2 backward hands fla's gated chunk backward a per-token gate and keeps its state in fp32, which fla's TileLang kernel refuses, so it runs on the same torch backend there ([Qwen3.5 linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). The load warning that names that backend reads GatedDeltaNet layers off the config, which Ring's lacks, so Ring trains through it without the warning.
 
 ## Router balancing
 
