@@ -727,8 +727,10 @@ def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unc
 
 def test_an_empty_completion_scores_zero_without_a_request(server):
     requests = server()
-    [result] = _score(TERM, [_sample("")])
-    assert result.score == 0.0 and result.error is None and requests == []
+    for blank in ("", "   \n\t "):
+        [result] = _score(TERM, [_sample(blank)])
+        assert result.score == 0.0 and result.error is None
+    assert requests == []
 
 
 def test_a_malformed_tool_call_fails_its_own_sample_only(server):

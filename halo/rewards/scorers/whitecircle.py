@@ -72,7 +72,7 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
                 {"type": "tool", "name": message.get("name"), "call_id": message.get("tool_call_id"), "output": text}
             ]
         else:
-            items = [{"type": "message", "role": role, "content": text}] if text else []
+            items = [{"type": "message", "role": role, "content": text}] if text.strip() else []
         for call in message.get("tool_calls") or []:
             name = call.get("function", call).get("name")
             items.append({"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)})
