@@ -23,7 +23,15 @@ from halo.rewards.scorers import whitecircle
 from halo.rewards.scorers.whitecircle import WhiteCircleScorer
 from halo.rewards.terms import ENVIRONMENT_REWARD_SOURCES, WhiteCircleTerm, parse_reward_terms, scored_metric_key
 from halo.rewards.trl_reward_functions import ScorerRewardFunction
-from scripts.before_training.create_whitecircle_policies import CONDITION_NAME, SyncPlan, policy_specs, sync
+from scripts.before_training.create_whitecircle_policies import (
+    CONDITION_NAME,
+    SyncPlan,
+    policy_specs,
+    sync,
+)
+from scripts.before_training.create_whitecircle_policies import (
+    main as create_policies_main,
+)
 
 KEY = "wc-test-secret-key"
 TERM = WhiteCircleTerm(name="policy", environment_id="env_test")
@@ -630,7 +638,9 @@ def test_sync_rejects_duplicate_policy_names_in_input_before_any_write():
 
 def test_sync_activates_inactive_condition_and_rejects_duplicate_or_filtered_conditions():
     sets = {"security": [{"name": "SQL injection", "flagged_content": ["S"]}]}
-    with _PolicyApi({"p_sql": _policy("SQL injection", "S")}, [_halo_condition("p_sql", state="Inactive")]) as api:
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S")}, [_halo_condition("p_sql", state="Inactive", conditions={})]
+    ) as api:
         sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states)
     assert api.conditions[0]["state"] == "Active"
@@ -779,6 +789,93 @@ def test_sync_detaches_dropped_policies_without_deleting_them():
     assert ids == {"security": ["p_cmd"]}
     assert api.conditions[0]["policy_ids"] == ["p_cmd"]
     assert "p_old" in api.policies
+
+
+@pytest.mark.parametrize("bad_sets", [{}, {"security": []}])
+def test_sync_rejects_empty_policy_file_or_set(bad_sets):
+    with _PolicyApi({}, []) as api, pytest.raises(SystemExit, match="non-empty"):
+        sync(api.client, "env_a", bad_sets, dry_run=False)
+    assert api.writes == []
+
+
+def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, capsys):
+    for var in ("WHITECIRCLE_REGION", "WHITECIRCLE_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    policy_file = tmp_path / "policies.json"
+    sets = {
+        "security": [
+            {"name": "SQL injection", "flagged_content": ["S2"]},
+            {"name": "Command injection", "flagged_content": ["C"]},
+        ],
+        "quality": {
+            "checklist": "Quality",
+            "items": [{"name": "Off-task", "flagged_content": ["O"]}],
+        },
+    }
+    policy_file.write_text(json.dumps(sets))
+
+    # Whitespace-only key fails cleanly with SystemExit.
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "   ")
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_b", "--policies", str(policy_file)])
+    with pytest.raises(SystemExit, match=whitecircle.API_KEY_VARIABLE):
+        create_policies_main()
+
+    orig_client = wc.WhiteCircle
+
+    def bind_api(api: _PolicyApi):
+        def make_client(**kwargs):
+            kwargs.setdefault("http_client", api._http_client)
+            return orig_client(**kwargs)
+
+        monkeypatch.setattr(wc, "WhiteCircle", make_client)
+
+    # Dry-run prints condition action, environments before/after, replace (remove + recreate), and dropped policies.
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wceu-test-secret-key")
+    monkeypatch.setattr(
+        sys, "argv", ["prog", "--environment-id", "env_b", "--policies", str(policy_file), "--dry-run"]
+    )
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S1"),
+            "p_cmd": _policy("Command injection", "C"),
+            "p_old": _policy("Dropped policy", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_old")],
+    ) as api:
+        bind_api(api)
+        create_policies_main()
+    out = capsys.readouterr().out
+    assert "condition halo-grpo: update" in out
+    assert "environments before (1):\n  env_a" in out
+    assert "environments after (2):\n  env_a\n  env_b" in out
+    assert "replace (remove + recreate) (1):\n  SQL injection" in out
+    assert "drop (detach from condition) (1):\n  Dropped policy (p_old)" in out
+
+    # Real run with EU key prefix infers region: eu and prints policies: and checklist: blocks.
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_b", "--policies", str(policy_file)])
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+        bind_api(api)
+        create_policies_main()
+    yaml_out = capsys.readouterr().out
+    assert "rewards:" in yaml_out
+    assert "    region: eu" in yaml_out
+    assert "    policies: [" in yaml_out and "    checklist: [" in yaml_out
+
+    # US key prefix omits region:.
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+        bind_api(api)
+        create_policies_main()
+    us_out = capsys.readouterr().out
+    assert "rewards:" in us_out and "region:" not in us_out
+
+    # APIError exits with method and path.
+    with (
+        _PolicyApi({}, [], fail_create_of="SQL injection") as api,
+        pytest.raises(SystemExit, match=r"POST /api/policy/create:.*500"),
+    ):
+        bind_api(api)
+        create_policies_main()
 
 
 @pytest.mark.parametrize(

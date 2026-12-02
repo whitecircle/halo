@@ -146,12 +146,33 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     ]
 
 
+def _resolve_region(client: WhiteCircle, explicit_region: str | None) -> WhiteCircleRegion:
+    if explicit_region is not None:
+        return WhiteCircleRegion(explicit_region)
+    host = client.base_url.host
+    for region in WhiteCircleRegion:
+        if host == f"{region.value}.whitecircle.com":
+            return region
+    raise SystemExit(
+        f"cannot map client host {host!r} to a White Circle region ({[r.value for r in WhiteCircleRegion]}); "
+        "pass --region explicitly"
+    )
+
+
 def sync(
     client: WhiteCircle, environment_id: str, sets: dict[str, list[dict] | dict], *, dry_run: bool
 ) -> dict[str, list[str]] | SyncPlan:
     """Each set's policy ids once ``halo-grpo`` selects exactly the file's policies; a dry run returns the
     :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
     condition before its delete, and its replacement joins with the final update."""
+    set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
+    specs = [spec for members in set_specs.values() for spec in members]
+    if not sets or not specs or any(not members for members in set_specs.values()):
+        raise SystemExit("policy file must define at least one non-empty policy set")
+    duplicates = [name for name, count in Counter(spec["name"] for spec in specs).items() if count > 1]
+    if duplicates:
+        raise SystemExit(f"duplicate policy names in input file: {duplicates}")
+
     conditions = client.conditions.list()
     matching_conditions = [c for c in conditions if c.name == CONDITION_NAME]
     if len(matching_conditions) > 1:
@@ -168,11 +189,6 @@ def sync(
     by_name: dict[str, list[Policy]] = {}
     for policy in listed_policies:
         by_name.setdefault(policy.name, []).append(policy)
-    set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
-    specs = [spec for members in set_specs.values() for spec in members]
-    duplicates = [name for name, count in Counter(spec["name"] for spec in specs).items() if count > 1]
-    if duplicates:
-        raise SystemExit(f"duplicate policy names in input file: {duplicates}")
     ambiguous = [spec["name"] for spec in specs if len(by_name.get(spec["name"], ())) > 1]
     if ambiguous:
         raise SystemExit(
@@ -225,11 +241,16 @@ def main() -> None:
         "(checklist, allowed_content, items of name, flagged_content, allowed_content)",
     )
     regions = [region.value for region in WhiteCircleRegion]
-    parser.add_argument("--region", default=WhiteCircleRegion.US.value, choices=regions, help="API region")
+    parser.add_argument(
+        "--region",
+        default=None,
+        choices=regions,
+        help="API region (default: inferred from WHITECIRCLE_REGION or the key prefix)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print what a run would change, and change nothing")
     args = parser.parse_args()
 
-    key = env_str(API_KEY_VARIABLE)
+    key = (env_str(API_KEY_VARIABLE) or "").strip()
     if not key:
         raise SystemExit(f"set {API_KEY_VARIABLE}")
     wc = require_whitecircle()
@@ -237,9 +258,12 @@ def main() -> None:
         sets = json.load(fh)
     try:
         with wc.WhiteCircle(api_key=key, region=args.region) as client:
+            region = _resolve_region(client, args.region)
             outcome = sync(client, args.environment_id, sets, dry_run=args.dry_run)
     except wc.APIError as e:
         raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}") from None
+    except wc.WhiteCircleError as e:
+        raise SystemExit(str(e)) from None
     if isinstance(outcome, SyncPlan):
         print(f"condition {CONDITION_NAME}: {outcome.condition_action}")
         print(f"environments before ({len(outcome.environments_before)}):", *outcome.environments_before, sep="\n  ")
@@ -256,8 +280,8 @@ def main() -> None:
     print("rewards:")
     for name, ids in outcome.items():
         print(f"  - source: whitecircle\n    name: {name}\n    environment_id: {args.environment_id}")
-        if args.region != WhiteCircleRegion.US:
-            print(f"    region: {args.region}")
+        if region != WhiteCircleRegion.US:
+            print(f"    region: {region.value}")
         field = "policies" if isinstance(sets[name], list) else "checklist"
         print(f"    {field}: [{', '.join(ids)}]")
 
