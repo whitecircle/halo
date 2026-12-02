@@ -11,10 +11,10 @@ and its term lists them as ``checklist:``. The judge reads a policy's name, so a
         --environment-id <id> --policies examples/grpo/online/whitecircle/policies.json
 
 One condition, ``halo-grpo``, selects every policy of the file for the environment. A policy whose name already exists
-is reused when its rules match the file's, so a rerun creates nothing twice. With other rules, one that ``halo-grpo``
-alone selects (this tool's own) is replaced by the file's version; any other stops the run before it changes anything,
-naming every such policy, as they are not the file's to change. ``--dry-run`` prints what a run would reuse, replace
-and create, and changes nothing."""
+is reused when it matches the file's rules and the tool's targeting, so a rerun creates nothing twice. Otherwise, one
+that ``halo-grpo`` alone selects (this tool's own) is replaced by the file's version; any other stops the run before it
+changes anything, naming every such policy, as they are not the file's to change. ``--dry-run`` prints what a run would
+reuse, replace and create, and changes nothing."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, require_whitecirc
 from halo.rewards.terms import WhiteCircleRegion
 
 if TYPE_CHECKING:
-    from whitecircle import Rule, WhiteCircle
+    from whitecircle import EventSelector, Rule, WhiteCircle
 
 CONDITION_NAME = "halo-grpo"
 
@@ -59,18 +59,36 @@ def _rule_texts(rules: Sequence[Rule]) -> list[tuple[str, str]]:
     )
 
 
+def _event_selectors() -> list[EventSelector]:
+    selector_cls = require_whitecircle().EventSelector
+    return [
+        selector_cls(type="message", field="content"),
+        selector_cls(type="message", field="delta"),
+        selector_cls(type="tool", field="arguments"),
+    ]
+
+
+def _selector_keys(selectors: Sequence[EventSelector]) -> list[tuple[str, str, str]]:
+    return sorted((selector.type, selector.field or "", selector.kind or "") for selector in selectors)
+
+
 def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], owned: set[str]) -> SyncPlan:
-    """Reads only. A same-named policy outside ``owned`` with other rules stops the run, every such policy named."""
+    """Reads only. A same-named policy outside ``owned`` that differs stops the run, every such policy named."""
     reused: dict[str, str] = {}
     replaced: dict[str, str] = {}
     foreign: list[str] = []
+    expected_selectors = _selector_keys(_event_selectors())
     for spec in specs:
         name = spec["name"]
         policy_id = existing.get(name)
         if policy_id is None:
             continue
-        current = client.policies.get(policy_id).rules
-        if _rule_texts(current) == _rule_texts(_rules(spec)):
+        current = client.policies.get(policy_id)
+        if (
+            _rule_texts(current.rules) == _rule_texts(_rules(spec))
+            and _selector_keys(current.event_selector_list) == expected_selectors
+            and not current.role_list
+        ):
             reused[name] = policy_id
         elif policy_id in owned:
             replaced[name] = policy_id
@@ -78,8 +96,8 @@ def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], 
             foreign.append(name)
     if foreign:
         raise SystemExit(
-            f"policies named {foreign} already exist with other rules; rename them in the file or in White Circle, or "
-            "delete the existing ones"
+            f"policies named {foreign} already exist with other rules, event selectors or roles; rename them in the "
+            "file or in White Circle, or delete the existing ones"
         )
     created = tuple(dict.fromkeys(spec["name"] for spec in specs if spec["name"] not in existing))
     return SyncPlan(reused, replaced, created)
@@ -130,11 +148,12 @@ def sync(
     ids = dict(plan.reused)
     for spec in specs:
         if spec["name"] not in ids:
+            # Every role, so the API also judges tool-call arguments.
             created = client.policies.create(
                 name=spec["name"],
                 rules=_rules(spec),
-                content_type="any",
-                applies_to="output",
+                event_selector_list=_event_selectors(),
+                role_list=[],
                 mode="prod",
             )
             ids[spec["name"]] = created.id

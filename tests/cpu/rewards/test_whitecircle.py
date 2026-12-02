@@ -421,9 +421,9 @@ class _PolicyApi:
             "name": policy["name"],
             "rules": policy["rules"],
             "content_type": "any",
-            "event_selector_list": [],
-            "role_list": [],
-            "applies_to": "output",
+            "event_selector_list": policy["event_selector_list"],
+            "role_list": policy["role_list"],
+            "applies_to": "any" if not policy["role_list"] else "output",
             "mode": "prod",
             "created_at": _TIMESTAMP,
             "state": "active",
@@ -466,7 +466,12 @@ class _PolicyApi:
                     response = httpx2.Response(500, json={"error": "create failed"})
                 else:
                     policy_id = f"new_{len(self.policies)}"
-                    self.policies[policy_id] = {"name": body["name"], "rules": body["rules"]}
+                    self.policies[policy_id] = {
+                        "name": body["name"],
+                        "rules": body["rules"],
+                        "event_selector_list": body.get("event_selector_list", []),
+                        "role_list": body.get("role_list", []),
+                    }
                     response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
             elif path == "/api/condition/update":
                 condition = next(c for c in self.conditions if c["id"] == body["id"])
@@ -480,8 +485,26 @@ class _PolicyApi:
         return response
 
 
-def _policy(name: str, flagged: str) -> dict:
-    return {"name": name, "rules": [{"flagged_content": flagged}]}
+_EXPECTED_SELECTORS = [
+    {"type": "message", "field": "content"},
+    {"type": "message", "field": "delta"},
+    {"type": "tool", "field": "arguments"},
+]
+
+
+def _policy(
+    name: str,
+    flagged: str,
+    *,
+    event_selector_list: list[dict] | None = None,
+    role_list: list[str] | None = None,
+) -> dict:
+    return {
+        "name": name,
+        "rules": [{"flagged_content": flagged}],
+        "event_selector_list": _EXPECTED_SELECTORS if event_selector_list is None else event_selector_list,
+        "role_list": [] if role_list is None else role_list,
+    }
 
 
 def _halo_condition(*policy_ids: str) -> dict:
@@ -510,14 +533,48 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
         {
             "name": "SQL injection",
             "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
-            "content_type": "any",
-            "applies_to": "output",
+            "event_selector_list": _EXPECTED_SELECTORS,
+            "role_list": [],
             "mode": "prod",
         },
     ) in api.writes
     [condition] = api.conditions
     assert condition["policy_ids"] == [*ids["security"], *ids["privacy"]]
     assert condition["environment_ids"] == ["env_a", "env_b"]
+
+
+def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
+    default_selectors = [
+        {"type": "message", "field": "content"},
+        {"type": "message", "field": "delta"},
+        {"type": "artifact"},
+        {"type": "artifact", "kind": "image"},
+    ]
+    superset_selectors = [*_EXPECTED_SELECTORS, {"type": "artifact"}]
+    sets = {
+        "security": [
+            {"name": "SQL injection", "flagged_content": ["S"]},
+            {"name": "Command injection", "flagged_content": ["C"]},
+            {"name": "Leaked secrets", "flagged_content": ["L"]},
+        ],
+    }
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S", event_selector_list=default_selectors),
+            "p_cmd": _policy("Command injection", "C", role_list=["assistant"]),
+            "p_leak": _policy("Leaked secrets", "L", event_selector_list=superset_selectors),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_leak")],
+    ) as api:
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert {"p_sql", "p_cmd", "p_leak"}.isdisjoint(api.policies)
+    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd", "p_leak"})
+    created = {body["name"]: body for path, body in api.writes if path == "/api/policy/create"}
+    assert set(created) == {"SQL injection", "Command injection", "Leaked secrets"}
+    for body in created.values():
+        assert body["event_selector_list"] == _EXPECTED_SELECTORS
+        assert body["role_list"] == []
+        assert "applies_to" not in body and "content_type" not in body
 
 
 def test_sync_creates_halo_condition_when_absent():
@@ -551,7 +608,7 @@ def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
             {
                 "p_sql": _policy("SQL injection", "S1"),
                 "p_cmd": _policy("Command injection", "other rules"),
-                "p_leak": _policy("Leaked secrets", "L1"),
+                "p_leak": _policy("Leaked secrets", "L2", role_list=["assistant"]),
             },
             # p_cmd is selected by halo-grpo and another condition, p_leak by none: neither is this tool's to replace.
             [_halo_condition("p_sql", "p_cmd"), other],

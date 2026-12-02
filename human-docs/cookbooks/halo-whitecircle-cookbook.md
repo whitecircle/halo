@@ -75,10 +75,10 @@ and `max_concurrency` the recipe sets on each term. A term with `policies:` scor
 completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
 with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
 
-Rerunning the tool reuses each policy whose rules match the file. A policy whose rules changed is replaced only when
-the tool's own `halo-grpo` condition alone selects it: the old one is deleted and the new one gets a new id, so copy the printed block again. Any
-other same-named policy with other rules, whether another condition selects it or none does, stops the tool before it
-changes anything, and `--dry-run` prints what a run would reuse, replace and create.
+Rerunning the tool reuses each policy whose rules match the file and whose targeting matches the tool's event selectors
+across all roles. Any other policy that `halo-grpo` alone selects is replaced with a new id, so copy the printed block
+again. Any other same-named policy that differs, whether another condition selects it or none does, stops the tool
+before it changes anything, and `--dry-run` prints what a run would reuse, replace and create.
 
 The tool keeps every policy it creates in that one condition, `halo-grpo`, which it shares across environments and
 points at exactly the file's policies on each run. Running it for a second environment, or with an edited file,
