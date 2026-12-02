@@ -25,6 +25,20 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+# Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
+_FULL_VIEW_PROBE_SAMPLE = ScoringSample(
+    prompt=[{"role": "user", "content": "Call echo with ready, then reply ready."}],
+    completion=[
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "probe_call", "function": {"name": "echo", "arguments": '{"text": "ready"}'}}],
+        },
+        {"role": "tool", "name": "echo", "tool_call_id": "probe_call", "content": "ready"},
+        {"role": "assistant", "content": "ready"},
+    ],
+    final_answer="ready",
+)
 
 
 def require_whitecircle():
@@ -119,6 +133,17 @@ class WhiteCircleScorer(Scorer):
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
 
+    async def verify(self) -> None:
+        if self.term.view is not View.FULL:
+            await super().verify()
+            return
+        try:
+            result = await self.score_one(_FULL_VIEW_PROBE_SAMPLE)
+        finally:
+            await self.aclose()
+        if result.score is None:
+            raise RuntimeError(f"{self.term.owner} probe failed: {result.error}")
+
     async def aclose(self) -> None:
         client, self._client = self._client, None
         if client is not None:
@@ -137,8 +162,8 @@ class WhiteCircleScorer(Scorer):
         return self._client
 
     def _verdict(self, results: Sequence[EventResult | None]) -> ScoreResult:
-        """Raises when an event the score reads has no verdict, no policy was checked on any of them, or a listed
-        policy was checked on none of them."""
+        """Raises when any completion event the score reads has no verdict or no policy outcome, or a listed policy
+        was checked on none of them."""
         term = self.term
         checked: list[EventResult] = []
         for result in results:
@@ -147,15 +172,17 @@ class WhiteCircleScorer(Scorer):
             if result.status != "completed" or result.flagged is None:
                 raise ValueError(f"no verdict (status {result.status!r}): {result.note}")
             checked.append(result)
+        uncovered = [result for result in checked if not result.policies]
+        if uncovered:
+            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
+            note = next((result.note for result in uncovered if result.note), None)
+            raise ValueError(f"no policy was checked on an event of the completion: {note}")
         violated: dict[str, bool] = {}
         names: dict[str, str] = {}
         for result in checked:
             for policy, outcome in (result.policies or {}).items():
                 violated[policy] = violated.get(policy, False) or outcome.flagged
                 names[policy] = outcome.name
-        if not violated:
-            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
-            raise ValueError(f"no policy was checked on the completion: {checked[0].note}")
         listed = term.checklist or term.policies
         if listed:
             unchecked = [policy for policy in listed if policy not in violated]

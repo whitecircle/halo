@@ -682,6 +682,48 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     [tool_output_flagged] = _score(full_term, [sample])
     assert tool_output_flagged.score == 1.0
 
+    # Context events (prompt turns and tool outputs) may go unchecked without failing the score.
+    server(_verdicts(lambda event: {"policies": {}} if event.get("role") == "user" or "output" in event else {}))
+    [context_unchecked] = _score(full_term, [sample])
+    assert context_unchecked.score == 1.0
+
+    # An unchecked assistant tool call alongside a checked assistant message must fail, not silently score 1.0.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {}
+            )
+        )
+    )
+    [unchecked_tool_call] = _score(full_term, [sample])
+    assert unchecked_tool_call.score is None and "No policies" in unchecked_tool_call.error
+
+
+def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    requests = server(_verdicts(lambda event: {"policies": {}} if "output" in event else {}))
+    scorer = WhiteCircleScorer(full_term)
+    asyncio.run(scorer.verify())
+    assert scorer._client is None
+    events = json.loads(requests[-1].content)["events"]
+    assert any(e["type"] == "tool" and "arguments" in e for e in events)
+    assert any(e["type"] == "message" and e.get("role") == "assistant" for e in events)
+
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {}
+            )
+        )
+    )
+    with pytest.raises(RuntimeError, match="probe failed.*No policies"):
+        asyncio.run(scorer.verify())
+    assert scorer._client is None
+
 
 def test_an_empty_completion_scores_zero_without_a_request(server):
     requests = server()
