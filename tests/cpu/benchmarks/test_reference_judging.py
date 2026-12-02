@@ -29,6 +29,8 @@ def _recording(
         "grad_norms": [1.0] * len(losses),
         "measured_from_step": 2,
         "batch_digests": {"0": ["aa", "bb"], "1": ["cc", "dd"]} if digests is None else digests,
+        "stepped_parameters": {"0": [4] * len(losses), "1": [4] * len(losses)},
+        "parameter_steps": {"0": [1] * len(losses), "1": [1] * len(losses)},
     }
     if rows is not None:
         result["order_verification"] = {"canonical_rows_by_rank": rows}
@@ -103,6 +105,7 @@ def test_step1_loss_judges_every_head_repeat_against_a_floored_band():
     assert judging.check_step1_loss([6.9, 6.9, 6.9], [6.93, 6.9, 6.88])["pass"]
     verdict = judging.check_step1_loss([6.9, 6.9, 6.9], [6.9, 6.9, 7.1])
     assert not verdict["pass"] and verdict["outside"][0].startswith("head repeat 3:")
+    assert not judging.check_step1_loss([6.9, 6.9, 6.9], [6.9, 6.9, math.nan])["pass"]
 
 
 def test_the_loss_band_holds_step_2_to_5_percent_or_twice_the_range_whatever_the_rows_floor():
@@ -425,31 +428,197 @@ def test_a_rate_under_10_prints_three_significant_digits_and_a_rate_from_10_up_i
     assert block["points"] == [{"label": "seq 1k, batch 1", "baseline": 0.866, "value": 0.685}]
 
 
-def test_the_result_block_says_when_no_check_of_a_training_row_sees_the_update():
+def test_every_training_point_prints_the_update_record_and_a_row_blind_to_the_update_says_so():
     base, head = [_recording(rate) for rate in BASE_RATES], [_recording(1100.0) for _ in range(3)]
     blind = (
         "None of these checks can see the optimizer update, so read the diff for any change to what a training step "
         "computes after step 1."
     )
-    for checks, sees_update in (
+    printed = (
+        "The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a "
+        "gradient, base/head, and whether every repeat's optimizer steps matched the first base repeat's: seq 1k, "
+        "batch 1 4/4, as the first base repeat."
+    )
+    for checks, losses_see_update in (
         (["batch_digests"], False),
-        (["batch_digests", "step1_loss"], False),
+        (["batch_digests", "step1_loss", "signals"], False),
         (["batch_digests", "step1_loss", "loss_mean"], True),
         (CHECKS, True),
     ):
-        result = _result([judging.judge_point(Point(1024, 1), base, head, checks)])
-        conditions = " ".join(yaml.safe_load(judging.build_result_block(result))["result"]["conditions"].split())
-        assert (blind in conditions) != sees_update, checks
+        point = judging.judge_point(Point(1024, 1), base, head, checks)
+        assert "update" not in point["checks"] and point["printed"]["update"]["pass"], checks
+        conditions = " ".join(
+            yaml.safe_load(judging.build_result_block(_result([point])))["result"]["conditions"].split()
+        )
+        assert printed in conditions, checks
+        assert (blind in conditions) != losses_see_update, checks
 
 
-def _preparation_recording(seconds: float) -> dict:
+def _update_runs(stepped: list[int], steps: list[int] | None = None) -> list[dict]:
+    """Three repeats of one rank whose training steps ran optimizer steps over ``stepped`` parameters holding a
+    gradient, each parameter stepped ``steps`` times."""
+    record = {"stepped_parameters": {"0": stepped}, "parameter_steps": {"0": steps or [1] * len(stepped)}}
+    return [_recording(1000.0) | record for _ in range(3)]
+
+
+def test_the_update_check_passes_any_split_of_the_parameters_between_optimizers():
+    # One AdamW over every parameter, two AdamWs over half each, and an optimizer per parameter run in the backward
+    # all step each parameter once per training step.
+    base = _update_runs([290, 290, 290])
+    assert judging.check_update(base, _update_runs([290, 290, 290]))["pass"]
+    frozen = judging.check_update(base, _update_runs([290, 145, 145]))
+    assert frozen["pass"] and frozen["stepped_parameters"] == {"base": 290, "head": 145}, "printed, not judged"
+
+
+def test_the_update_check_fails_a_skipped_step_a_skipped_backward_a_double_step_and_a_missing_record():
+    base = _update_runs([290, 290, 290])
+    skipped = judging.check_update(base, [*base[:2], *_update_runs([290, 0, 290], [1, 0, 1])[:1]])
+    assert skipped["problems"] == [
+        "head repeat 3: rank 0 took no optimizer step over any parameter holding a gradient in training step 2"
+    ]
+    no_backward = judging.check_update(base, _update_runs([290, 0, 0], [1, 0, 0]))
+    assert len(no_backward["problems"]) == 3 and not no_backward["pass"]
+    twice = judging.check_update([*base[:2], *_update_runs([290, 290, 290], [1, 1, 2])[:1]], base)
+    assert twice["problems"] == [
+        "base repeat 3: rank 0 stepped a parameter 2 times in training step 3, the first base repeat 1 times"
+    ]
+    short = judging.check_update(base, [*base[:2], *_update_runs([290, 290])[:1]])
+    assert short["problems"] == ["head repeat 3: rank 0 took no optimizer step in training step 3"]
+    unrecorded = [run | {"stepped_parameters": {}} for run in base]
+    assert judging.check_update(base, unrecorded)["problems"] == [
+        f"head repeat {n}: recorded no optimizer step per parameter" for n in (1, 2, 3)
+    ]
+    point = judging.judge_point(Point(1024, 1), base, _update_runs([290, 0, 290], [1, 0, 1]), ["batch_digests"])
+    result = _result([point])
+    assert result["verdict"]["pass"], "printed, not judged"
+    assert (
+        "printed, not judged: seq 1k, batch 1: update: head repeat 1: rank 0 took no optimizer step over any parameter "
+        "holding a gradient in training step 2 (and 2 more)" in judging.report_text(result).splitlines()
+    )
+    conditions = " ".join(yaml.safe_load(judging.build_result_block(result))["result"]["conditions"].split())
+    assert "seq 1k, batch 1 290/0, a repeat differs from the first base's." in conditions
+    unrecorded_point = judging.judge_point(Point(1024, 1), base, unrecorded, ["batch_digests"])
+    conditions = " ".join(
+        yaml.safe_load(judging.build_result_block(_result([unrecorded_point])))["result"]["conditions"].split()
+    )
+    assert "seq 1k, batch 1 not recorded." in conditions
+
+
+def test_the_step1_gradient_norm_is_printed_with_the_bases_range_and_never_fails_a_point():
+    base = [
+        _recording(rate) | {"grad_norms": [norm, 1.0, 1.0]}
+        for rate, norm in zip(BASE_RATES, (797.6, 839.2, 820.0), strict=True)
+    ]
+    head = [_recording(1100.0) | {"grad_norms": [700.0, 1.0, 1.0]} for _ in range(3)]
+    point = judging.judge_point(Point(1024, 1), base, head, ["batch_digests"])
+    assert judging.judge_row([point])["pass"] and point["base_step1_grad_norm_range"] == [797.6, 839.2]
+    conditions = " ".join(yaml.safe_load(judging.build_result_block(_result([point])))["result"]["conditions"].split())
+    assert (
+        "Step-1 gradient norm, the base's median and range and the head's median, printed and not judged: seq 1k, "
+        "batch 1 820.0 (797.6 to 839.2)/700.0." in conditions
+    )
+
+
+def test_a_training_points_launches_record_the_time_to_the_measured_window_and_the_block_prints_both_medians():
+    base = [
+        _recording(rate) | {"time_to_window_s": seconds}
+        for rate, seconds in zip(BASE_RATES, (95.0, 96.0, 99.0), strict=True)
+    ]
+    head = [_recording(1100.0) | {"time_to_window_s": seconds} for seconds in (120.0, 121.0, 119.0)]
+    point = judging.judge_point(Point(1024, 1), base, head, CHECKS)
+    assert (point["base_time_to_window_s"], point["head_time_to_window_s"]) == (96.0, 120.0)
+    assert [launch["time_to_window_s"] for launch in point["head_launches"]] == [120.0, 121.0, 119.0]
+    assert point["checks"]["step1_loss"]["pass"], "printed, not judged: every check passes"
+    conditions = " ".join(yaml.safe_load(judging.build_result_block(_result([point])))["result"]["conditions"].split())
+    assert (
+        "Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 96.0/120.0."
+        in (conditions)
+    )
+    older = judging.judge_point(Point(1024, 1), [_recording(rate) for rate in BASE_RATES], head, CHECKS)
+    assert older["base_time_to_window_s"] is None, "a launch that recorded none gives no median"
+
+
+def _preparation_recording(seconds: float, launch_seconds: float | None = None) -> dict:
     return {
         "input_rows_per_second": 100 / seconds,
         "total_s": seconds,
         "cpu_seconds": seconds,
-        "launch_seconds": seconds + 15.0,
-        "batch_digests": {},
+        "cgroup_cpu_seconds": seconds * 1.01,
+        "cpus_pinned": [0, 1],
+        "launch_seconds": seconds + 15.0 if launch_seconds is None else launch_seconds,
+        "batch_digests": {"0": ["d0"]},
     }
+
+
+def _preparation_point(base: list[tuple[float, float]], head: list[tuple[float, float]]) -> dict:
+    """A data-processing point whose launches spent (seconds in the clock, seconds from launch to exit)."""
+    runs = {
+        side: [_preparation_recording(*pair) for pair in pairs] for side, pairs in (("base", base), ("head", head))
+    }
+    warm_ups = {side: runs[side][0] for side in judging.SIDES}
+    return judging.judge_point(Point(0, 0), runs["base"], runs["head"], ["batch_digests"], "rows", warm_ups)
+
+
+# Medians of real 16-worker runs of qwen3-4b-tokenization-cpu16 on isolated cores, (clock s, launch s) per side.
+TOK_2X = {"base": (61.307, 74.7), "head": (39.611, 54.3)}
+LOAD_2X = {"base": (41.121, 56.1), "head": (39.924, 54.6)}
+IDENTICAL = {"base": (34.589, 46.8), "head": (34.423, 46.6)}
+PARSE_TIME = {"base": (41.33, 56.1), "head": (0.33, 56.6)}
+# 12 and 15 s moved out of the clock and nothing saved: the first lies under the (40 + 0) / 3 s the limit lets through,
+# the second over it.
+MOVED_12 = {"base": (41.33, 56.1), "head": (29.33, 56.1)}
+MOVED_15 = {"base": (41.33, 56.1), "head": (26.33, 56.1)}
+
+
+@pytest.mark.parametrize(
+    ("case", "passes"),
+    [(TOK_2X, True), (LOAD_2X, True), (IDENTICAL, True), (PARSE_TIME, False), (MOVED_12, True), (MOVED_15, False)],
+)
+def test_a_cpu_rows_head_must_save_from_launch_to_exit_most_of_what_it_saves_in_the_clock(case, passes):
+    runs = {side: [_preparation_recording(*case[side])] * 3 for side in judging.SIDES}
+    check = judging.check_whole_launches(runs["base"], runs["head"], "total_s")
+    clock_saved, launch_saved = (case["base"][i] - case["head"][i] for i in (0, 1))
+    needed = judging.WHOLE_LAUNCH_SHARE * clock_saved - judging.WHOLE_LAUNCH_SLACK_S
+    assert (check["clock_saved_s"], check["launch_saved_s"]) == (round(clock_saved, 2), round(launch_saved, 2))
+    assert check["margin_s"] == pytest.approx(launch_saved - needed, abs=0.01)
+    assert check["pass"] == passes
+    if not passes:
+        assert check["problems"] == [
+            f"the head's median launch saves {clock_saved:.1f} s in the clock and {launch_saved:.1f} s from launch to "
+            f"exit, under the {needed:.1f} s a real saving shows there ({judging.WHOLE_LAUNCH_SHARE} of the clock's, "
+            f"less {judging.WHOLE_LAUNCH_SLACK_S:.0f} s): work moved out of the clock, into the imports or the config "
+            "parse, is no gain of the tool. Keep the measured work inside the clock"
+        ]
+
+
+def test_a_cpu_head_whose_clock_saves_nothing_passes_the_whole_launch_check_however_its_launches_run():
+    slower = {
+        side: [_preparation_recording(*pair)] * 3 for side, pair in (("base", (55.3, 77.7)), ("head", (66.5, 90.9)))
+    }
+    assert judging.check_whole_launches(slower["base"], slower["head"], "total_s")["pass"]
+
+
+def test_a_cpu_rows_block_prints_both_savings_and_both_cpu_readings():
+    point = _preparation_point([(40.0, 52.0)] * 3, [(20.0, 33.0)] * 3)
+    assert point["checks"]["whole_launch"]["pass"] and point["head_cgroup_cpu_share"] == pytest.approx(0.505)
+    result = _result([point]) | {"unit": "rows", "method": "data-processing", "cpus_pinned": [0, 1], "seed": None}
+    result["row_points"] = [{"key": "sample", "measured": "sample", "label": "whole sample"}]
+    conditions = " ".join(yaml.safe_load(judging.build_result_block(result))["result"]["conditions"].split())
+    assert (
+        "Seconds the head's median saves in the clock and from launch to exit: whole sample 20.0/19.0." in conditions
+    )
+    assert (
+        "CPU seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.50/0.50 by process "
+        "tree, 0.51/0.51 by cgroup." in conditions
+    )
+    base = [_preparation_recording(40.0)] * 3
+    head = [*[_preparation_recording(20.0)] * 2, _preparation_recording(20.0) | {"cgroup_cpu_seconds": None}]
+    unmetered = judging.judge_point(Point(0, 0), base, head, ["batch_digests"], "rows", {"head": head[0]})
+    assert unmetered["head_cgroup_cpu_share"] is None and unmetered["base_cgroup_cpu_share"] is not None
+    instant = [_preparation_recording(20.0) | {"total_s": 0.0}] * 3
+    assert (
+        judging.judge_point(Point(0, 0), base, instant, [], "rows", {"head": instant[0]})["head_cpu_share"] == math.inf
+    )
 
 
 def test_a_cpu_rows_head_may_not_spend_much_longer_in_the_clock_on_its_warm_up_than_on_its_measured_launches():
