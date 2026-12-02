@@ -37,19 +37,23 @@ from halo.models.introspection.module_tree import embedding_module, media_module
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.distributed import shared_output_dir
 from tests.common.harness import gpu_test_main
-from tests.common.models import GEMMA4_26B_A4B_PATCHED, QWEN3_5_2B, QWEN3_6_MOE_35B, QWEN3_VL_2B
+from tests.common.models import GEMMA4_26B_A4B_PATCHED, MUSE_GLIMMER_30B, QWEN3_5_2B, QWEN3_6_MOE_35B, QWEN3_VL_2B
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, build_tiny_family_checkpoint
 from tests.common.tiny_processors import tiny_processor
 from tests.common.training_checks import training_run_checks
 
-# Each family's checkpoint and the expert parallelism it trains at. Nemotron-H's is written here at its tiny shape.
+# Each family's checkpoint and the expert parallelism it trains at. Nemotron-H's and Muse Glimmer's tiny ones are
+# written here.
 FAMILIES = {
     "qwen3_vl": (QWEN3_VL_2B, 1),
     "qwen3_5": (QWEN3_5_2B, 1),
     "qwen3_5_moe": (QWEN3_6_MOE_35B, 2),
     "gemma4": (GEMMA4_26B_A4B_PATCHED, 2),
     "nemotron_h_omni": (None, 2),
+    "muse_glimmer": (None, 1),
+    "muse_glimmer_30b": (MUSE_GLIMMER_30B, 1),
 }
 STEPS = 12
 IMAGE_SIDE = 64
@@ -87,7 +91,17 @@ def _rows(count: int) -> Dataset:
 def _written_checkpoint(ctx) -> str:
     directory = Path(shared_output_dir(ctx)) / "checkpoint"
     if ctx.rank == 0:
-        write_tiny_hub_checkpoint(directory, weights_dtype=torch.bfloat16, processor=tiny_processor(ARGS.family))
+        processor = tiny_processor(ARGS.family)
+        if ARGS.family == "nemotron_h_omni":
+            write_tiny_hub_checkpoint(directory, weights_dtype=torch.bfloat16, processor=processor)
+        else:
+            build_tiny_family_checkpoint(
+                TINY_DENSE_FAMILIES[ARGS.family],
+                str(directory),
+                processor.tokenizer,
+                edit=lambda model: setattr(model.config, "image_token_id", processor.image_token_id),
+            )
+            processor.save_pretrained(directory)
     dist.barrier()
     return str(directory)
 

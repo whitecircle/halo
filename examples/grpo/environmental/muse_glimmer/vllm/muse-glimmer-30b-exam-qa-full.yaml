@@ -1,0 +1,86 @@
+# Environmental GRPO — Muse Glimmer 30B full fine-tune on WebInstruct-verified (exam QA, closed-book), dense FSDP2
+# on 4 train GPUs, KL-free.
+# NOT VALIDATED: 2 steps on the release scored all 48 episodes 0 (prose answers the exam-QA grader rejects, cause
+# not established), so no step had a gradient: agent-docs/models/muse-glimmer.md#rollout-engines.
+# Serve with: --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer
+#   --return-tokens-as-token-ids --chat-template /jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja (the file
+#   chat_template: pins below).
+# Launch: start 2 vLLM servers on GPUs 4-7 with --weight-transfer-config '{"backend":"nccl"}', then
+#   CUDA_VISIBLE_DEVICES=0,1,2,3 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=4 scripts/training/grpo/environmental.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja  # states the episode's reasoning effort as the model's reasoning strength and no render date
+force_chat_template: true             # the checkpoint ships the stock template; serve with the same file
+# train_on_sampled_tokens (default on) needs the server to return the sampled token ids.
+
+# --- Environment ---
+environment_type: exam_qa
+max_turns: 5
+environment_kwargs:
+  reasoning_effort: random   # drawn once per generation group from low, medium and high
+
+# --- Ray Workers ---
+rollout_actor_budget: 64
+
+# --- Rollout Servers ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+- url: "http://localhost:8001"
+  group_port: 51217
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0
+rollout_max_tokens: 8192
+rollout_reasoning_end_token: "<|eom|>"  # closes Glimmer's to=self reasoning message; no thinking budget is set
+
+# --- Prefetch ---
+enable_prefetch: false    # each round rolls out, then trains on-policy
+
+# --- Dataset ---
+dataset:
+- TIGER-Lab/WebInstruct-verified
+test_size: 0.01
+prompt_field: question
+
+# --- Sequence Lengths ---
+max_prompt_length: null  # prompt filter (drop over-long rows), not a truncation length; null = keep all
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: batch     # global batch std — never per-group (degenerate-group noise inflation)
+
+# --- Training ---
+per_device_train_batch_size: 1
+use_chunked_grpo_logprobs: true  # 202k-row vocabulary; the head transform (multiplier, then the cap) is declared
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 1.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Optimization ---
+fsdp_reshard_after_forward: true   # ZeRO-3: 30B of full-fine-tune state on 4 GPUs
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-muse-glimmer-30b-exam-qa-full-vllm
+save_steps: 100
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_completions: true
+num_completions_to_print: 3
+
+# --- PEFT ---
+use_peft: false

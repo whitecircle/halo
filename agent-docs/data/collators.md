@@ -226,6 +226,7 @@ row index. A crossing RL step corrupts the policy gradient without a trace ([Pac
 | Zaya | isolated — flash needs `patch_zaya_packed_document_isolation` | CCA convolution + delayed-value recurrence — isolated exactly by the same patch, which restarts both at every document start ([Zaya](../models/zaya.md#document-isolation-under-packing)) |
 | Cohere2 MoE | isolated on every backend, no patch needed — the forward feeds `position_ids` into mask construction and through layer kwargs to the attention interface | — |
 | Nemotron-H | isolated on FA4, FA2 and SDPA | the Mamba conv and scan are isolated exactly: the collators and SMPO's padding-free forward emit `seq_idx` for the family, and Halo's scan runs each document from a zero state ([Nemotron-H](../models/nemotron-h.md#mamba-layers)) |
+| Muse Glimmer | isolated on FA4, FA2 and SDPA, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); measured on CPU (SDPA) and on GPU (FA4, FA2 and plain SDPA). Training path only: a live cache suppresses the packed mask (`use_cache=False`) | — |
 | Step-3.7 Flash | isolated on SDPA and eager, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); bit-exact through dense layers, MoE layers add expert-summation reduction noise (~1e-7 fp32). Training path only: a live cache suppresses the packed mask (`use_cache=False`, as DeepSeek-V4) | — |
 
 `select_data_collator` refuses these families' multi-document rows. Its checks read the text sub-config
@@ -452,6 +453,31 @@ terminator, which no reply holds. Every completion route takes both bounds: the 
 collators, the VLM and self-distillation collators, tree rows and both offline bakes. A template that
 opens a new turn for the answer, or renders no tool round, yields no block, and its spans end at their
 terminators alone.
+
+A turn the template writes in segments trains whole. Muse Glimmer opens each segment at the marker and
+closes all but the turn's last with `<|eom|>`, which ends no turn:
+`<|start|>assistant to=self<|message|>REASONING<|eom|><|start|>assistant to=user<|message|>ANSWER<|eot|>`.
+Every tool call but a turn's last closes the same way. Muse Spark's template does too, and also closes a
+commentary before a call with `<|eom|>`. Inkling and Inkling 2 open each segment of a model message at
+`<|message_model|>` and close its thinking, its text before a call and every call but the last with
+`<|end_message|>`, so those train with the answer too. Under
+`assistant_message_template: <|start|>assistant`, gpt-oss's templates close an analysis channel with
+`<|end|>` and open the final channel at the marker, so that analysis trains with the answer: the last
+turn's on the hub template and `gpt-oss-harmony.jinja`, and the empty analysis segment that
+`gpt-oss-multiturn.jinja` writes before every turn's answer
+([GPT-OSS → Chat template](../models/gpt-oss.md#chat-template)). Served, the model writes the whole run,
+the inner markers included.
+
+`resolve_span_bounds` reads that closer as a third bound (`find_segment_closer`). Its probe renders one
+reply with its reasoning (`reasoning_content`), and the closer is the special token right before a second
+marker that no terminator and no other role's turn precede. Under the padded and packed policies a span
+that no terminator closes runs on through the next marker where the closer stands right before it, so the
+turn is one span, under `train_on_last_assistant_only` too. The span's marker must open a message, at the
+row's start or right after a terminator or the closer, and the span must hold no earlier closer, so text
+that spells the marker joins nothing. A closer before another role's turn ends
+nothing, and a turn whose last segment has no terminator trains nothing. The self-distillation policy's
+single scan already runs through a turn's markers. Every other recipe's template writes a reply as one
+segment and yields no closer, and so does gpt-oss under the final-channel marker its recipes pass.
 
 Every completion mask locates its spans with `resolve_completion_spans` in `halo/data/completion_spans.py`, under one
 of three declared policies:

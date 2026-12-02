@@ -95,7 +95,7 @@ EP mechanics are in the [Expert Parallelism guide](../parallelism/expert-paralle
 
 `tests/cpu/models/test_moe_family_specs.py` holds every spec to exactly one family class, and the spec index refuses a `model_type` two specs claim.
 
-**1. Write the EP layer.** Subclass `EPSharedExpertsMoELayerBase` when the forward is the routed template (route the flattened tokens, then run routed plus shared experts), and supply `route_tokens_to_experts` over the fp32 router logits (LFM-2, Cohere2 MoE) or override `_route_hidden_states` where the router routes itself (Qwen3, Qwen3.5, Bailing, and DeepSeek-V4, whose hash layers route by input id). `EPGroupLimitedMoELayerBase` sits on top of it when routing carries the six DeepSeek-V3 group-limited knobs (GLM-4, Laguna, Mistral4, GLM-5 Next, Step-3.7, Nemotron-H, Inkling 2). Subclass `EPMoELayerBase` directly only for a forward of another shape (GPT-OSS, Gemma4, Inkling, Zaya). Crib the closest layout:
+**1. Write the EP layer.** Subclass `EPSharedExpertsMoELayerBase` when the forward is the routed template (route the flattened tokens, then run routed plus shared experts), and supply `route_tokens_to_experts` over the fp32 router logits (LFM-2, Cohere2 MoE) or override `_route_hidden_states` where the router routes itself (Qwen3, Qwen3.5, Bailing, and DeepSeek-V4, whose hash layers route by input id). `EPGroupLimitedMoELayerBase` sits on top of it when routing carries the six DeepSeek-V3 group-limited knobs (GLM-4, Laguna, Mistral4, GLM-5 Next, Step-3.7, Nemotron-H, Inkling 2, Muse Spark). Subclass `EPMoELayerBase` directly only for a forward of another shape (GPT-OSS, Gemma4, Inkling, Zaya). Crib the closest layout:
 
 | Layout | Closest EP layer |
 |---|---|
@@ -110,6 +110,7 @@ EP mechanics are in the [Expert Parallelism guide](../parallelism/expert-paralle
 | Top-1 + discard slot, cross-layer router state | `EPZayaMoELayer` |
 | Top-k on raw logits then activate selected, averaged shared expert | `EPCohere2MoELayer` |
 | Gateless experts on a latent, projected in and out around the dispatch | `EPNemotronHMoELayer` |
+| Experts on a latent, each expert's output normalized before its routing weight | `EPMuseSparkMoELayer` |
 | Identical to a shipped family bar a routing default or a key spelling | subclass that EP layer — `EPLagunaMoELayer(EPGlm4MoELayer)`, `EPQwen3NextMoELayer(EPQwen3_5MoELayer)`, `EPQwen4ExpMoELayer(EPQwen3NextMoELayer)` |
 
 The base (`moe_layer/layer.py`, with its compute, routing, grad-sync, expert-LoRA, gather and balancing-bias mixins) owns dispatch, compute and combine, the GC dispatch replay, the grad-sync hooks, grouped-GEMM and loop compute, fused-GLU parameter init, and `__init__` itself. That template resolves the router and the expert container off the declarations below, builds the EP state, adopts the router, then calls one hook per construction step. A family overrides a hook, never the sequence.
@@ -118,10 +119,10 @@ The base (`moe_layer/layer.py`, with its compute, routing, grad-sync, expert-LoR
 
 | Hook | Default | Overridden by |
 |---|---|---|
-| `_detect_hidden_dim(router, experts)` | the router projection's input width, else `gate_up_proj`'s | Nemotron-H, whose wire carries the experts' width, the latent where a release has one; Gemma4 and Zaya reach the fallback by having no bare router projection |
+| `_detect_hidden_dim(router, experts)` | the router projection's input width, else `gate_up_proj`'s | Nemotron-H and Muse Spark, whose wire carries the experts' width, the latent where a release has one; Gemma4 and Zaya reach the fallback by having no bare router projection |
 | `_adopt_routing(block)` | `self.top_k = self._find_top_k(block)` | every family with more knobs: a selection function, a correction-bias buffer. Group-limited families inherit `EPGroupLimitedMoELayerBase`, whose `_adopt_routing` resolves the DeepSeek-V3 knobs off block → gate → config |
 | `_adopt_shared_experts(block)` | adopt `FAMILY.shared_expert_attrs` | Cohere2 (combination strategy), Qwen3.5/3.6 (a second gate module) |
-| `_adopt_expert_compute(block, experts)` | `_resolve_activation` off the container | families owning their combine: GptOss (`alpha`/`limit`), DeepSeek-V4, GLM-5 Next, Step-3.7 (clamp bounds), Bailing (activation on the per-expert module), Inkling 2 (softcapped SwiGLU); Nemotron-H adds its latent projections |
+| `_adopt_expert_compute(block, experts)` | `_resolve_activation` off the container | families owning their combine: GptOss (`alpha`/`limit`), DeepSeek-V4, GLM-5 Next, Step-3.7 (clamp bounds), Bailing (activation on the per-expert module), Inkling 2 (softcapped SwiGLU); Nemotron-H and Muse Spark add their latent projections |
 | `_adopt_expert_params(experts, weights_already_sharded)` | `_init_fused_glu_params`, which stores a `SEPARATE_GLU` family's halves apart (Qwen3) | Bailing (stack), GptOss (interleave), Nemotron-H (no gate), Inkling 2 (frozen quantized banks) |
 | `_init_summary_extras(block)` | `()`; the group-limited base adds its resolved knobs, and every line already prints `wire_width`, and `top_k` where the layer has one | any family with a field worth printing at construction, extending `super()` |
 
@@ -130,12 +131,13 @@ The forward's seams, each overridden only where the family differs:
 | Hook | Default | Overridden by |
 |---|---|---|
 | `_route_hidden_states(flat, **kwargs)` | `route_tokens_to_experts` over `_router_logits` | a router that selects itself: Qwen3, Qwen3.5/3.6, Bailing, DeepSeek-V4 |
-| `_router_logits(flat)` | the gate's logits | a router whose forward also selects: LFM-2; Nemotron-H, Inkling 2 (fp32) |
+| `_router_logits(flat)` | the gate's logits | a router whose forward also selects: LFM-2; Nemotron-H, Inkling 2 (fp32); Muse Spark (fp32, times `output_multiplier`) |
 | `_gate_weights_at(logits, indices)` | required where routing replay or `_biased_route` runs | Qwen3, Qwen3.5/3.6, Qwen3-Next, Bailing, GPT-OSS and Cohere2 MoE, with the router's own arithmetic |
 | `_routing_scores(logits)` | sigmoid, on the group-limited base | Mistral4 (softmax) |
 | `_shared_expert_output(hidden)` | the shared expert | Qwen3.5/3.6 (sigmoid gate) |
-| `_dispatch_compute_combine(...)` | dispatch, compute, combine; records the expert load | Nemotron-H (latent projections around it) |
-| `_glu_ffn(x, proj)` / `_grouped_expert_ffn(...)` | the GLU FFN on either stored layout | Nemotron-H (no gate) / GptOss (three GEMMs with biases) |
+| `_dispatch_compute_combine(...)` | dispatch, compute, combine; records the expert load | Nemotron-H, Muse Spark (latent projections around it) |
+| `_compute_experts(...)` | grouped GEMM or the per-expert loop over the receive | Muse Spark (a zero term reading its trainable post-expert norm, so an empty receive reduces it) |
+| `_glu_ffn(x, proj)` / `_grouped_expert_ffn(...)` | the GLU FFN on either stored layout | Nemotron-H (no gate), Muse Spark (a norm on each expert's output) / GptOss (three GEMMs with biases) |
 | `_warm_expert_activation(gate_up)` | the combine over a synthetic `[T, 2M]` | GptOss, Nemotron-H |
 | `_glu_combine_name()` | read off the `_fused_glu_mul` latch | GptOss, Nemotron-H |
 
@@ -161,8 +163,10 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 - `fp8_rollout_refusal`: why no block-FP8 rollout server is validated for the family (default `UNVALIDATED_FP8_ROLLOUT`), `None` once a GPU row passed.
 - `text_only_layout`: a composite transformers' CausalLM mapping does not name ([Text-only load of a composite](#text-only-load-of-a-composite)).
 - `refuses_trl_image_rows`: why TRL's own vision collator and loss (DPO, KTO) do not train the family on images, refused before the load.
+- `image_rows_refusal`: why no method trains the family on images, for a composite whose vision inputs no row has carried. `resolve_vlm_run` (`halo/entrypoints/data_setup.py`) refuses an image run before the load (Muse Spark).
 - `remote_composite_refusal`: why the composite of the release's own modeling file does not train, for a family transformers also ships natively, refused at the load unless a text-only route narrows it away.
 - `ep_layer_needs_remote_code`: why the family's EP layer needs the release's own modeling file, for a family whose native class builds a block no EP layer claims (Ling 3.0). `reject_ep_without_family` refuses an EP group on the native class before the process groups.
+- `expert_tp_refusal`: why expert TP computes another function for the family, which sums the partial outputs of an expert's intermediate-axis shards after the combine: a nonlinearity between `down_proj` and the routing weight breaks that sum (Muse Spark's post-expert norm). `reject_unsupported_model` refuses `expert_tensor_parallel_size` > 1 off `config.json`, and the per-family ETP rows skip the family (`_ETP_REFUSED_FAMILIES` in `tests/gpu/manifest.py`, held to the specs).
 - `supports_lazy_loading` / `supports_gradient_checkpointing` / `supports_routing_replay` / `supports_fp32_non_ep_params`: each defaults to `True`. Set `supports_lazy_loading` to `False` and the EP loader falls back to `from_pretrained`, logging `lazy_family_unverified`; set any of the others to `False` and the owning gate rejects the run instead of corrupting it silently.
 - `weight_sync_refusal`: `None`, or the reason no end-to-end weight sync into the family's served model is validated.
 - `adapter_sync_backends`: the rollout backends an engine run validated `rollout_adapter_sync` on for the family, where it lifts that refusal and the engine client's `ADAPTER_SYNC_REFUSAL`; empty by default.
@@ -187,7 +191,7 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
     | Kind | Hub layout | Families |
     |---|---|---|
-    | `FUSED` (default) | fused `experts.gate_up_proj` / `down_proj`, `F.linear` convention; `key_prefix=""` drops `experts.` where the EP layer replaces the container itself | Cohere2 MoE, DeepSeek-V4, Qwen3.5/3.6, Qwen3.8-Flash-Next, Mistral4, Inkling, Inkling 2, Step-3.7, Zaya; Gemma4 bare |
+    | `FUSED` (default) | fused `experts.gate_up_proj` / `down_proj`, `F.linear` convention; `key_prefix=""` drops `experts.` where the EP layer replaces the container itself | Cohere2 MoE, DeepSeek-V4, Qwen3.5/3.6, Qwen3.8-Flash-Next, Mistral4, Inkling, Inkling 2, Muse Spark, Step-3.7, Zaya; Gemma4 bare |
     | `FUSED_SPLIT_PER_EXPERT` | the fused bank split into `experts.{i}.<gate\|up\|down>.weight` | GLM-4, GLM-5 Next, Laguna, Qwen3-Next, LFM-2 (`w1`/`w3`/`w2`) |
     | `SEPARATE_GLU` | gate/up/down stored apart, written per expert | Qwen3, Bailing |
     | `SEPARATE_MLP` | up and down of a gateless expert, written per expert under those names | Nemotron-H |
@@ -207,12 +211,12 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
 - `MoEFamilySpec.balancing_slot`: the family's exported balancing slot: its first spelling is the live-tree path the layer adopts, so the sign-updates land in exported state (`bias_update_transient` is the user's explicit opt-in where there is none), and its `config_flag` the field flipped for a slot the config gates. A config-gated slot also implements the `_materialize_native_balancing_slot` hook (LFM-2).
 
-- `SEVERS_AUX_LOSS`: `True` when `outputs.router_logits` stays empty under EP, so the HF aux-loss path is dead (Bailing, DeepSeek-V4, Inkling, Nemotron-H). `moe_balancing: auto` then resolves the family to `bias_update` where a slot exports the bias, else to `none` with a warning (`resolve_balancing_mode` in `halo/models/moe/balancing.py`; [`auto` resolution per family](../training-methods/callbacks.md#auto-resolution-per-family)).
+- `SEVERS_AUX_LOSS`: `True` when `outputs.router_logits` stays empty under EP, so the HF aux-loss path is dead (Bailing, DeepSeek-V4, Inkling, Nemotron-H, Muse Spark). `moe_balancing: auto` then resolves the family to `bias_update` where a slot exports the bias, else to `none` with a warning (`resolve_balancing_mode` in `halo/models/moe/balancing.py`; [`auto` resolution per family](../training-methods/callbacks.md#auto-resolution-per-family)).
 - `_SHARED_EXPERT_REQUIRED`: `True` by default: a declared shared expert the block does not carry raises as a rename instead of dropping the FFN from every output. `False` only where the block may lack one: a config flag decides (Bailing, Cohere2 MoE) or upstream ships none (LFM-2, Inkling 2).
 
-    `replicated_named_params()` is derived from the adopted name, so a family with the ordinary single shared expert writes no override. Replicated submodules are FSDP-ignored and DP-averaged by the router hook, and an undeclared one trips the same construction-time scan. Override `replicated_named_params()` only when the replicated set has a different shape: Qwen3.5/3.6, whose gate is a second module, and Nemotron-H, with its latent projections.
+    `replicated_named_params()` is derived from the adopted name, so a family with the ordinary single shared expert writes no override. Replicated submodules are FSDP-ignored and DP-averaged by the router hook, and an undeclared one trips the same construction-time scan. Override `replicated_named_params()` only when the replicated set has a different shape: Qwen3.5/3.6, whose gate is a second module, Nemotron-H, with its latent projections, and Muse Spark, with its latent projections and its norms.
 
-- `_TOPK_WEIGHT_NORM_EPS`: the floor the family's router adds to a top-k weight sum before dividing by it (default DeepSeek-V3's `1e-20`). Read it off the router: Qwen3, Qwen3.5/3.6, Cohere2 MoE, Laguna and Step-3.7 say `0.0`, LFM-2 `1e-6`.
+- `_TOPK_WEIGHT_NORM_EPS`: the floor the family's router adds to a top-k weight sum before dividing by it (default DeepSeek-V3's `1e-20`). Read it off the router: Qwen3, Qwen3.5/3.6, Cohere2 MoE, Laguna and Step-3.7 say `0.0`, LFM-2 `1e-6`, Muse Spark `1e-15`.
 - `_ROUTER_ATTR`: the attribute the router hangs off on both the block and the EP layer (default `gate`; GptOss says `router`).
 
     The expert activation has no such declaration: `_resolve_activation` reads `act_fn` off the expert container, then `hidden_act` off the block, then off its config, and raises when none names one.
@@ -227,7 +231,7 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
 - `_OPTIONAL_ROUTING_KNOBS`: for a `EPGroupLimitedMoELayerBase` family only: the routing knobs (any spelling) its block, router and config genuinely do not declare, so the shared `_adopt_routing` may substitute a neutral default.
 
-    Everything else is required, so an upstream rename raises instead of silently under-scaling every routed weight. Laguna, Step-3.7 and Inkling 2 carry no group limiting and no `norm_topk_prob`; no family opts out of `routed_scaling_factor`.
+    Everything else is required, so an upstream rename raises instead of silently under-scaling every routed weight. Laguna, Step-3.7, Inkling 2 and Muse Spark carry no group limiting and no `norm_topk_prob`; no family opts out of `routed_scaling_factor`.
 
 **4. Expert LoRA.** A new stored weight root needs a `LORA_PROJECTION_COVERAGE` entry (`halo/models/moe/expert_lora_spec.py`) mapping it to the logical `gate`/`up`/`down` projection. Without it `expert_lora` never adapts that weight, with no error (`tests/cpu/peft/test_expert_lora_projection_coverage.py` fails on any registered non-bias root missing an entry).
 

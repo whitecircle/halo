@@ -1,0 +1,53 @@
+# Sequence classification — Muse Glimmer 30B, 2-class AI-vs-human text detection on MAGE, FSDP2 on one 8-GPU node
+# (MuseGlimmerForSequenceClassification).
+# Ran 20 steps on 4x B300 on a stand-in dataset (one run): agent-docs/models/muse-glimmer.md#status.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/classification.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset ---
+# The pipeline reads the label column by the hardcoded name `label`, so the dataset must carry
+# `text` + int `label` columns.
+dataset: yaful/MAGE
+text_field: text
+test_size: 0.1   # the loader pools the train and test splits and re-splits them by this ratio; other splits are dropped
+
+# --- Training ---
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+num_train_epochs: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.0e-05
+weight_decay: 0.05
+lr_scheduler_type: cosine
+warmup_steps: 32
+
+# --- Sequence Length ---
+max_length: 2048
+
+# --- Output ---
+output_dir: checkpoints/clf-muse-glimmer-30b-mage
+eval_strategy: steps
+eval_steps: 500
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: true
+
+# --- PEFT (optional) ---
+use_peft: false
+lora_task_type: SEQ_CLS   # read once use_peft is on: PEFT then trains and saves the score head
+

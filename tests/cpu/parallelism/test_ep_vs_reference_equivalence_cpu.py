@@ -31,6 +31,8 @@ from transformers.models.lfm2_moe.configuration_lfm2_moe import Lfm2MoeConfig
 from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeSparseMoeBlock
 from transformers.models.mistral4.configuration_mistral4 import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4MoE
+from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
+from transformers.models.muse_spark.modeling_muse_spark import MuseSparkMoE
 from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
 from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMoE
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
@@ -56,6 +58,7 @@ from halo.distributed.expert_parallel.families.inkling import EPInklingMoELayer
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer, EPInkling2MoELayer
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
+from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
@@ -87,6 +90,13 @@ _STEP3P7_SHARED_SWIGLU_LIMIT = 0.4
 # either, or swapped them, diverges.
 _INKLING2_GATE_SOFTCAP = 0.5
 _INKLING2_UP_SOFTCAP = 0.3
+
+# Muse Spark's experts run on a latent narrower than the hidden state and than their own width, so a wrapper running them
+# at either width cannot build, and one transposing ``down_proj`` cannot either.
+_MUSE_SPARK_LATENT = H // 2
+# Its router multiplies the logits before the sigmoid. The release's 0.18 would leave the scores so close that the
+# fixture's bias alone picks every expert; this one keeps them competing.
+_MUSE_SPARK_OUTPUT_MULTIPLIER = 2.0
 
 _COMMON = {
     "hidden_size": H,
@@ -266,6 +276,20 @@ def _inkling2_loop() -> Inkling2LoopSparseMoeBlock:
     return _inkling2(Inkling2LoopSparseMoeBlock, Inkling2LoopTextConfig)
 
 
+def _muse_spark() -> MuseSparkMoE:
+    """Routed scaling is non-neutral, and ``_build`` takes the norms off their zero init."""
+    return MuseSparkMoE(
+        MuseSparkTextConfig(
+            num_local_experts=E,
+            num_experts_per_tok=K,
+            moe_hidden_size=_MUSE_SPARK_LATENT,
+            output_multiplier=_MUSE_SPARK_OUTPUT_MULTIPLIER,
+            routed_scaling_factor=_ROUTING_KNOBS["routed_scaling_factor"],
+            **_COMMON,
+        )
+    )
+
+
 def _step3p7() -> Step3p7SparseMoeBlock:
     """Bounds and scaling are non-neutral so a wrapper dropping any diverges; the family has no ``norm_topk_prob``
     knob and no group limiting."""
@@ -326,6 +350,7 @@ FAMILIES = [
     ("glm5_next", EPGlm5NextMoELayer, _glm5_next, _block_inputs),
     ("lfm2_moe", EPLfm2MoELayer, _lfm2_moe, _block_inputs),
     ("mistral4", EPMistral4MoELayer, _mistral4, _block_inputs),
+    ("muse_spark", EPMuseSparkMoELayer, _muse_spark, _block_inputs),
     ("nemotron_h", EPNemotronHMoELayer, _nemotron_h, _block_inputs),
     ("nemotron_h_no_latent", EPNemotronHMoELayer, _nemotron_h_no_latent, _block_inputs),
     ("gemma4", EPGemma4MoELayer, _gemma4_experts, _experts_inputs),
@@ -496,6 +521,10 @@ def test_the_fixtures_carry_non_neutral_routing_knobs():
     assert step3p7.experts.limit == _STEP3P7_SWIGLU_LIMIT < 1.0
     assert step3p7.shared_experts.limit == _STEP3P7_SHARED_SWIGLU_LIMIT < 1.0
     assert step3p7.routed_scaling_factor == _ROUTING_KNOBS["routed_scaling_factor"]
+    muse_spark = _muse_spark()
+    assert muse_spark.gate.routed_scaling_factor == _ROUTING_KNOBS["routed_scaling_factor"]
+    assert muse_spark.gate.output_multiplier == _MUSE_SPARK_OUTPUT_MULTIPLIER != 1.0
+    assert len({H, _MUSE_SPARK_LATENT, M}) == 3
 
 
 @pytest.mark.parametrize(_FIELDS, FAMILIES, ids=_IDS)

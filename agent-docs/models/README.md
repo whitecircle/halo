@@ -28,19 +28,21 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [LFM-2 MoE](lfm2.md) | `lfm2_moe` | Yes | Yes | No | Yes | No | `examples/sft/lfm2/*` |
 | [Mistral4 MoE](mistral4.md) | `mistral4` | Yes | Yes | Yes ⁸ | Yes | No | `examples/sft/mistral4/*` |
 | [Ministral 3 (dense)](ministral3.md) | `ministral3` | — | — | No | Yes ¹⁹ | No | `examples/*/ministral3/*`, `examples/grpo/offline/ministral3/*` |
+| [Muse Glimmer (dense)](muse-glimmer.md) | `muse_glimmer` | — | — | Yes ²⁰ | Yes ²⁰ | Yes ²⁰ | `examples/*/muse_glimmer/*`, `examples/grpo/*/muse_glimmer/*` |
 | [DeepSeek-V4](deepseek-v4.md) | `deepseek_v4` | Yes | Yes ⁶ | No | No | Yes | `examples/sft/deepseek_v4/*` |
 | [Nemotron-H (Nemotron 3.5 Super VL, Lightning)](nemotron-h.md) | `nemotron_h` | Yes ¹⁵ | Yes ¹⁵ | No | No | Yes ¹⁰ ¹³ | `examples/sft/nemotron_h/*` |
 | [Zaya (ZAYA1)](zaya.md) | `zaya` | Yes ⁹ | Yes ⁹ | No | No | No | `examples/sft/zaya/*` |
 | [Command A+ (Cohere2 MoE)](cohere2-moe.md) | `cohere2_moe` | Yes | Yes ⁶ | Yes ⁶ | Yes ⁶ | No | `examples/sft/cohere2_moe/*` |
 | [GLM-5 Next (GLM-5.3-Flash)](glm5-next.md) | `glm5_next` | Yes | Yes | No | No | Yes ¹⁰ | `examples/sft/glm5_next/*` |
 | [Step-3.7 Flash](step3p7.md) | `step3p7` | Yes | Yes | No | No | Yes ¹⁰ | `examples/sft/step3p7/*` |
+| [Muse Spark Open](muse-spark.md) | `muse_spark` | Yes ²¹ | No | No | No | No | `examples/sft/muse_spark/*`, `examples/grpo/offline/muse_spark/*` |
 | Any other HF model with a `tp_plan` (Llama, Mistral, Phi, …) | — | — | — | No | Yes | No | — |
 
-The combined modes follow the columns: EP+CP runs where EP and CP both do, EP+TP where EP and TP do, EP+ETP on every EP family; their topology rules are in [Supported combinations](../parallelism/README.md#supported-combinations). Why a family drops an axis is on its page; trainer support is in [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
+The combined modes follow the columns: EP+CP runs where EP and CP both do, EP+TP where EP and TP do, EP+ETP where ETP does; their topology rules are in [Supported combinations](../parallelism/README.md#supported-combinations). Why a family drops an axis is on its page; trainer support is in [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
-LoRA adapters train under FSDP/DP and on every axis a row runs except TP, EP+TP, PP and hybrid CP, which reject them; expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next.
+LoRA adapters train under FSDP/DP and on every axis a row runs except TP, EP+TP, PP and hybrid CP, which reject them; expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next; Muse Spark takes no expert TP.
 
-LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
+LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8) and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
 
 ¹ The tied 0.6B, 1.7B and 4B checkpoints are refused by the tie gate; 8B and up split.
 
@@ -79,6 +81,10 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 ¹⁸ `from_pretrained` dequantizes the release's experts to bf16, so LoRA trains at EP1 on one card ([One card](inkling2.md#inkling-2-mini)), and over frozen quantized experts at `expert_parallel_size` ≥ 2 as Inkling-2-Small does. ETP runs on tiny bf16 models only.
 
 ¹⁹ From the text config's `base_model_tp_plan`. TP has not run on a Ministral 3 release; its recipes train under FSDP2.
+
+²⁰ CP and TP stop at 2, the release's KV heads. On GPU, CP=2, TP=2 and a pp2 split each match the unsplit tiny model. On the release, the cp2 and tp2 recipes each ran once for 20 steps. A pp2 split ran once for 10 steps on one B300 host as two agents of two GPUs, and its first step matched the unsplit model ([Muse Glimmer](muse-glimmer.md#parallelism)).
+
+²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows, the NVFP4 release and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)).
 
 ## MoE knobs
 
@@ -149,12 +155,14 @@ Each family page covers its model-specific caveats (attention quirks, checkpoint
 - [LFM-2 MoE](lfm2.md): sigmoid routing with optional expert-bias buffer.
 - [Mistral4 MoE](mistral4.md): Mistral3 VLM text backbone, MLA attention.
 - [Ministral 3](ministral3.md): dense `mistral3` composites (Pixtral + `ministral3`), loaded whole; LoRA targets the language model by regex.
+- [Muse Glimmer](muse-glimmer.md): Meta's dense composite, sliding RoPE layers and full NoPE ones over two KV heads, an attention output gate and a scaled, capped head; loaded whole, LoRA targets the language model by regex. Each of its SFT, preference, reward, classification and offline GRPO recipes ran once for 20 steps on the release, those past SFT on 4 GPUs with local copies of their datasets; the reward run's collapse is not explained ([Known limits](muse-glimmer.md#known-limits)).
 - [DeepSeek-V4](deepseek-v4.md): hash-routing bootstrap + top-k MoE, compressed sparse attention, eager-only.
 - [Nemotron-H](nemotron-h.md): NVIDIA Nemotron 3.5 Super VL, a composite VLM with a text-only route, whose text model mixes Mamba-2, MoE and attention layers and runs gateless experts on a latent. Nemotron 3.5 Lightning is the text class alone, with no latent.
 - [Zaya](zaya.md): CCA-augmented MoE with cross-layer router state.
 - [Cohere2 MoE](cohere2-moe.md): Command A+ VLM text backbone; interleaved sliding/NoPE attention, averaged shared expert.
 - [GLM-5 Next](glm5-next.md): GLM-5.3-Flash composite VLM; KDA + DeepSeek sparse attention, hyper-connections, 288 routed experts.
 - [Step-3.7 Flash](step3p7.md): StepFun composite VLM; full/sliding attention interleave with per-layer head counts and per-head sigmoid gates, 288 routed experts.
+- [Muse Spark Open](muse-spark.md): Meta's composite with vision and audio towers; 256 sigmoid-routed experts on a latent, each expert's output normalized before its routing weight. LoRA on the text attention at EP8; its SFT and offline GRPO recipes ran twice each on one 8× B300 node.
 - [Adding a new model](adding-a-model.md): per-mode checklists for EP, CP, TP, or vendoring.
 
 Which layout to pick per sequence length and memory budget: [Parallelism → Recommendations](../parallelism/README.md#recommendations).

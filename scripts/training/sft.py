@@ -404,7 +404,11 @@ def main():
         is_vlm = False
     else:
         is_vlm = resolve_vlm_run(
-            args, model_config, ds, text_only_model=args.text_only_model, vlm_checkpoint=is_vlm_checkpoint
+            args,
+            model_config,
+            ds,
+            text_only_model=args.text_only_model,
+            checkpoint_probe=(checkpoint_config, is_vlm_checkpoint),
         )
     if is_vlm:
         reject_unsupported_vlm_sft_options(args, sft_config, preprocessed=is_preprocessed)

@@ -37,6 +37,9 @@ COMMAND_A_PLUS = "CohereLabs/command-a-plus-05-2026-bf16"
 ZAYA_8B = "Zyphra/ZAYA1-8B"
 STEP3P7_FLASH = "stepfun-ai/Step-3.7-Flash"
 INKLING_SMALL = "thinkingmachines/Inkling-Small"
+MUSE_GLIMMER_30B = "meta-models/Muse-Glimmer-30B"
+# The public bf16 mirror of meta-models/Muse-Spark-Open-816B-A42B, which is gated.
+MUSE_SPARK_OPEN = "unsloth/Muse-Spark-Open-816B-A42B"
 
 # Local patch_vocab.py outputs under the toolkit scratch root; a suite defaulting to one skips when it is absent.
 
@@ -676,6 +679,51 @@ TINY_STEP3P7_VISION_CONFIG = {
     "max_position_embeddings": 16,
 }
 
+# Muse Spark's text tower in small. Its layer types and NoPE layers derive from the config's own rule, which on six
+# layers gives the release's first six (full attention without RoPE at 1 and 5). The latent (moe_hidden_size) differs
+# from both the hidden size and the expert width, which the release's 4096/4096 does not, so a layer running its experts
+# at the wrong width, or a transposed down_proj, cannot build or match. Routed scaling is non-neutral. The release's
+# output_multiplier (0.18) on a random router leaves the scores so close that the release-scale bias alone picks the
+# experts, and a 64-token row reaches only some EP ranks; at 2.0 every rank receives tokens in every layer.
+TINY_MUSE_SPARK_TEXT_CONFIG = {
+    "vocab_size": 2048,
+    "hidden_size": 128,
+    "intermediate_size": 256,
+    "moe_hidden_size": 64,
+    "moe_intermediate_size": 96,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 64,
+    "sliding_window": 32,
+    "num_local_experts": 8,
+    "num_experts_per_tok": 2,
+    "routed_scaling_factor": 2.5,
+    "output_multiplier": 2.0,
+    "max_position_embeddings": 4096,
+    "tie_word_embeddings": False,
+}
+TINY_MUSE_SPARK_VISION_CONFIG = {
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_attention_heads": 2,
+    "num_hidden_layers": 2,
+    "pos_emb_height": 8,
+    "pos_emb_width": 8,
+    "max_position_embeddings": 64,
+}
+# The vision adapter's input is the merged patch width, 4 x the tower's hidden size.
+TINY_MUSE_SPARK_PROJECTOR = {"out_hidden_size": 128, "projector_hidden_size": 32}
+# Two stages over 4 samples per token; ``out_hidden_size`` follows the text tower's hidden size.
+TINY_MUSE_SPARK_AUDIO_CONFIG = {
+    "patch_sizes": [2, 2],
+    "hidden_sizes": [16, 32],
+    "depths": [1, 1],
+    "num_hidden_layers": 2,
+    "mlp_ratio": 2.0,
+    "conv_kernel_size": 3,
+}
+
 # MLA attention, a shared expert with group routing, YARN rope with llama-4 scaling. 8 Q / 8 KV heads so cp8 and tp8
 # shard evenly; 16 experts split evenly at every EP size up to 8.
 TINY_MISTRAL4_CONFIG = {
@@ -929,6 +977,40 @@ TINY_LLAMA4_VISION_CONFIG = {
     "projector_output_dim": 64,
 }
 
+# Muse Glimmer's release layout in small: period-4 sliding RoPE, sliding RoPE, sliding RoPE, full NoPE (the config's
+# own default from num_hidden_layers, the stride rule the engines derive too), an untied head and two KV heads under
+# 2:1 GQA. Two periods, so a pp2 split lands on one; a window every row crosses; the release's image and video ids.
+TINY_MUSE_GLIMMER_TEXT_CONFIG = {
+    "vocab_size": 1024,
+    "hidden_size": 128,
+    "intermediate_size": 256,
+    "num_hidden_layers": 8,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 32,
+    "max_position_embeddings": 512,
+    "sliding_window": 3,
+    "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+    "tie_word_embeddings": False,
+}
+# Both tower layer kinds (window, then full), at the release's patch, merge and temporal geometry; a 4x4 position table
+# keeps one window to a 56-pixel side.
+TINY_MUSE_GLIMMER_VISION_CONFIG = {
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "pos_emb_height": 4,
+    "pos_emb_width": 4,
+    "max_position_embeddings": 16,
+}
+TINY_MUSE_GLIMMER_WRAPPER_CONFIG = {
+    "out_hidden_size": TINY_MUSE_GLIMMER_VISION_CONFIG["hidden_size"] * 4,
+    "projector_hidden_size": 64,
+    "image_token_id": 200092,
+    "video_token_id": 200091,
+}
+
 QWEN3_5_VLM_4B = "Qwen/Qwen3.5-4B"  # Natively multimodal
 PARAPHRASE_MINILM = "sentence-transformers/paraphrase-MiniLM-L3-v2"
 
@@ -944,6 +1026,8 @@ QWEN3_VL_2B = "Qwen/Qwen3-VL-2B-Instruct"
 PINNED_REVISIONS = {
     BAILING_MOE_LING_MINI: "a810f6416bc4e1e29c9d7f271dd2fa7e56e71eab",
     GLM5_3_FLASH: "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    MUSE_GLIMMER_30B: "1297fd7dfeac4598948a5d15886968435c81c2b7",
+    MUSE_SPARK_OPEN: "49cade7b0c6ed297f0434229ac67eea5f9ae1220",
     QWEN2_5_VL_3B: "66285546d2b821cf421d4f5eb2576359d3770cd3",
     QWEN3_VL_2B: "89644892e4d85e24eaac8bacfd4f463576704203",
     STEP3P7_FLASH: "5f6244077ac62e04eec3f320501ff8c2b293373a",

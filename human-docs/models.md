@@ -16,6 +16,7 @@ recipe and GPU-validated coverage, except where a row says otherwise.
 | [Gemma 4 MoE](cookbooks/halo-gemma4-moe-cookbook.md) | `google/gemma-4-26B-A4B-it` | MoE | no flash kernel (SDPA, FlexAttention on sliding layers); no router balancing |
 | [Mistral 4 MoE](cookbooks/halo-mistral4-moe-cookbook.md) | `mistralai/Mistral-Small-4-119B-2603` | MoE | convert the fp8 release to bf16 first |
 | [Ministral 3](../agent-docs/models/ministral3.md) ↗ | `mistralai/Ministral-3-8B-Instruct-2512-BF16` | dense | composite VLM loaded whole; LoRA targets the language model by regex; the recipes run unpacked |
+| [Muse Glimmer](../agent-docs/models/muse-glimmer.md) ↗ | `meta-models/Muse-Glimmer-30B` | dense | composite VLM loaded whole; TP and CP stop at 2; each SFT, preference, reward, classification and offline GRPO recipe ran once for 20 steps, those past SFT on 4 GPUs; the reward run's loss collapsed after one update, not explained; environmental GRPO is not validated |
 | [Laguna 2.1](cookbooks/halo-laguna-2.1-cookbook.md) | `poolside/Laguna-S-2.1` | MoE | SDPA through `trust_remote_code: true`, and a flash pin is refused |
 | [LFM-2 MoE](cookbooks/halo-lfm2-moe-cookbook.md) | `LiquidAI/LFM2-24B-A2B` | MoE | hybrid short-convolution layers |
 | [ZAYA1](cookbooks/halo-zaya1-cookbook.md) | `Zyphra/ZAYA1-8B` | MoE | trains without gradient checkpointing, always |
@@ -28,6 +29,7 @@ recipe and GPU-validated coverage, except where a row says otherwise.
 | [DeepSeek-V4](../agent-docs/models/deepseek-v4.md) ↗ | `deepseek-ai/DeepSeek-V4-Flash` | MoE | eager attention only; one document per row (`packing` and `padding_free` refused); convert to bf16 first |
 | [GLM-5 Next](../agent-docs/models/glm5-next.md) ↗ | `zai-org/GLM-5.3-Flash` | MoE | convert fp8 to bf16 first; SDPA only; LoRA fits one 8-GPU machine, a full fine-tune takes two |
 | [Step-3.7 Flash](../agent-docs/models/step3p7.md) ↗ | `stepfun-ai/Step-3.7-Flash` | MoE | composite VLM; SDPA only |
+| [Muse Spark Open](../agent-docs/models/muse-spark.md) ↗ | `unsloth/Muse-Spark-Open-816B-A42B` | MoE | bf16 experts fit only at EP8 on one 8× B300 node, so the recipes train LoRA on the text tower's attention there, and both ran twice on the release; the public mirror of the gated `meta-models` release, under the Muse Model License |
 | [Qwen3-Next](../agent-docs/models/qwen3-next.md) ↗ | `Qwen/Qwen3-Next-80B-A3B-Instruct` | MoE | hybrid linear attention; tiny-model GPU tests only |
 | [Qwen3.8-Flash-Next](../agent-docs/models/qwen4_exp.md) ↗ | `Qwen/Qwen3.8-Flash-Next` | MoE | experimental: text tower under EP, ETP and PP; 95 GiB n-gram table in host memory |
 | [Qwen3.8-27B](../agent-docs/models/qwen3_5.md#qwen38-27b) ↗ | `Qwen/Qwen3.8-27B` | dense | the Qwen3.5 dense path; no recipe and no GPU run |
@@ -46,9 +48,9 @@ LoRA and RL variants the family supports. If your family has one, start there.
 
 ## Multimodal checkpoints
 
-Gemma 4, Mistral 4, Ministral 3, Command A+, Inkling, Inkling 2, GLM-5 Next, Step-3.7 Flash,
-Nemotron 3.5 Super VL, Qwen3.5/3.6, Qwen3.8-Flash-Next and Qwen3-VL are natively
-multimodal. Halo loads the full vision-and-text model and picks the data path from your
+Gemma 4, Mistral 4, Ministral 3, Muse Glimmer, Command A+, Inkling, Inkling 2, GLM-5 Next,
+Step-3.7 Flash, Nemotron 3.5 Super VL, Qwen3.5/3.6, Qwen3.8-Flash-Next and Qwen3-VL are
+natively multimodal. Halo loads the full vision-and-text model and picks the data path from your
 dataset, not the checkpoint:
 
 - Rows with images train through the VLM pipeline, with standard padding.

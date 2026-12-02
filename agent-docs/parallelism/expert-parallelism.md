@@ -47,6 +47,7 @@ the gather and in `merge_ep_shards.py` alike. Callers reach the layers through `
 | GLM-5 Next | `Glm5NextTextMoE` | `EPGlm5NextMoELayer` | [glm5-next.md](../models/glm5-next.md) |
 | Step-3.7 Flash | `Step3p7SparseMoeBlock` | `EPStep3p7MoELayer` | [step3p7.md](../models/step3p7.md) |
 | Nemotron-H | `NemotronHMoE` | `EPNemotronHMoELayer` | [nemotron-h.md](../models/nemotron-h.md) |
+| Muse Spark Open | `MuseSparkMoE` | `EPMuseSparkMoELayer` | [muse-spark.md](../models/muse-spark.md) |
 
 Source of truth: `MOE_LAYER_MAP` in `halo/distributed/expert_parallel/families/roster.py`, built from its
 explicit import of every family class.
@@ -65,7 +66,7 @@ explicit import of every family class.
 
 ### Per-family EP restrictions
 
-A family declares seven capabilities, six on its `MoEFamilySpec` and one on its EP layer, all on by
+A family declares nine capabilities, eight on its `MoEFamilySpec` and one on its EP layer, all on by
 default; a family turning one off is the whole restriction. Every family absent from the table inherits the defaults and runs the full
 EP surface. The table is pinned against the specs and classes by
 `tests/cpu/parallelism/test_docs_limitation_tables.py`.
@@ -86,6 +87,8 @@ EP surface. The table is pinned against the specs and classes by
 | Nemotron-H | RL weight sync — both pinned engines serve the release, but no sync into either is validated | `FAMILY.weight_sync_refusal` |
 | Nemotron-H | training the composite through the release's modeling file — its forward hands the text tower no `seq_idx` and reads no `image_grid_hw` | `FAMILY.remote_composite_refusal` |
 | Qwen3-Next | RL weight sync — both pinned engines load the per-expert keys the gather emits, but no sync into either is validated | `FAMILY.weight_sync_refusal` |
+| Muse Spark Open | expert TP — `experts.post_expert_norm` normalizes each expert's whole output before its routing weight, so the sum of the shards' partial outputs after the combine is another function; refused at load ([Muse Spark](../models/muse-spark.md#what-is-refused)) | `FAMILY.expert_tp_refusal` |
+| Muse Spark Open | image rows — no row has carried `MuseSparkProcessor`'s pixel inputs to the vision tower; refused before the load ([Muse Spark](../models/muse-spark.md#what-is-refused)) | `FAMILY.image_rows_refusal` |
 
 A second class of weight-sync restriction sits outside that table, keyed on the model type and
 the engine. Each client declares the model types its pinned release cannot take an online update for

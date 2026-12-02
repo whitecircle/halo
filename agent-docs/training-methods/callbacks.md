@@ -77,7 +77,7 @@ It emits nothing in three cases:
 - Under pipeline parallelism, where it is not wired: the stage forwards return bare tensors without `router_logits`, so `bias_update`, on a family whose EP layers export the bias, is the route to load metrics there.
 - Where `output_router_logits` is off, stamped forced-off by the balancing strategy or just unset. The flag costs a `[B*S, num_experts]` tensor per MoE layer per forward and adds the aux loss, so metrics never enable it; opt in via `model_init_kwargs`.
 
-Two live paths bypass the hooks even when wired: an EP layer routing without the HF router module (`SEVERS_AUX_LOSS`: Bailing/Ling, Inkling, DeepSeek-V4, Nemotron-H), and a GRPO trainer taking log-probs from the backbone alone. Both warn once after the first step; use `bias_update` there.
+Two live paths bypass the hooks even when wired: an EP layer routing without the HF router module (`SEVERS_AUX_LOSS`: Bailing/Ling, Inkling, DeepSeek-V4, Nemotron-H, Muse Spark), and a GRPO trainer taking log-probs from the backbone alone. Both warn once after the first step; use `bias_update` there.
 
 ### Expert token counts over the run
 
@@ -108,7 +108,7 @@ The mode holds an **export contract**: `bias_update` is accepted only where the 
 |---|---|
 | Zaya | Native persistent `balancing_biases` buffer, in every parallelism mode |
 | GPT-OSS | `router.bias`, the hub router's own logit-space bias |
-| GLM-4, Laguna, GLM-5 Next, Inkling, Inkling 2, DeepSeek-V4, Step-3.7, Nemotron-H | `gate.e_score_correction_bias` (Laguna's hub spelling: `experts.e_score_correction_bias`) |
+| GLM-4, Laguna, GLM-5 Next, Inkling, Inkling 2, DeepSeek-V4, Step-3.7, Nemotron-H, Muse Spark | `gate.e_score_correction_bias` (Laguna's hub spelling: `experts.e_score_correction_bias`) |
 | Bailing / Ling | The hub gate's persistent `expert_bias`, adopted whole, with no side-buffer fallback |
 | LFM-2 | The block's `expert_bias`, materialized with `use_expert_bias` flipped on for the export |
 | Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE | None — `bias_update_transient` only |
@@ -190,7 +190,7 @@ Every case the hooks cannot route raises instead of dropping the gradient: a kep
 
 ### `auto` resolution per family
 
-`auto` proposes `bias_update` on three signals: a native `balancing_biases` router (Zaya); EP layers that sever the aux-loss path (DeepSeek-V4, Bailing, Inkling, Nemotron-H); or a `forward` taking no `output_router_logits` while an EP layer accepts the bias.
+`auto` proposes `bias_update` on three signals: a native `balancing_biases` router (Zaya); EP layers that sever the aux-loss path (DeepSeek-V4, Bailing, Inkling, Nemotron-H, Muse Spark); or a `forward` taking no `output_router_logits` while an EP layer accepts the bias.
 
 It commits only where the bias would land in exported state. GLM-4 MoE Lite, LFM-2 and Step-3.7 qualify on the third signal, since none of their modelings has aux-loss machinery. GLM-5 Next does not: its forward honors the flag, so `auto` gives `aux_loss` while the exported slot still serves an explicit `bias_update`, the Laguna shape.
 

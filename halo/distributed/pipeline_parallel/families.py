@@ -271,14 +271,16 @@ def _reject_severed_dsa_chains(model: nn.Module, partition: list[tuple[int, int]
 # A backbone no spec claims: the default probes, unregistered.
 GENERIC_PP = PPFamilySpec()
 # The registered families whose upstream forward splits contiguously as-is: the per-layer inputs are built once
-# before the loop, and its only list-position read is ``config.layer_types[i]``, which validate_partition holds to
-# whole periods. Inkling's embedding module carries ``embed_norm``, so a later stage drops the norm with it.
+# before the loop, and its list-position reads are ``config.layer_types[i]`` and Muse Glimmer's
+# ``config.layer_rope_theta[i]``, which validate_partition holds to whole periods. Inkling's embedding module carries
+# ``embed_norm``, so a later stage drops the norm with it.
 STOCK_FORWARD_PP = PPFamilySpec(
     hf_module_names=(
         "Glm4MoeLiteModel",
         "GptOssModel",
         "InklingTextModel",
         "LagunaModel",
+        "MuseGlimmerTextModel",
         "Qwen3Model",
         "Qwen3MoeModel",
         "Qwen3_5TextModel",

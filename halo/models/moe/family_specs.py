@@ -121,6 +121,9 @@ class MoEFamilySpec:
     supports_fp32_non_ep_params: bool = True
     supports_routing_replay: bool = True
     supports_gradient_checkpointing: bool = True
+    # Why expert TP computes another function for the family: it sums the partial outputs of an expert's
+    # intermediate-axis shards after the combine, which holds only while the expert is linear past its activation.
+    expert_tp_refusal: str | None = None
     # The special token that ends a rendered tool call, declared where it is no eos of the family's own
     # ``generation_config``, so a served turn runs past the call unless a request stops on it.
     tool_call_terminator: str | None = None
@@ -139,6 +142,8 @@ class MoEFamilySpec:
     engine_loaded_buffers: EngineLoadedBuffers | None = None
     # Why TRL's own vision collator and loss (DPO, KTO) do not train the family on images.
     refuses_trl_image_rows: str | None = None
+    # Why no method trains the family on images: its composite's vision inputs reach no validated row.
+    image_rows_refusal: str | None = None
     # Why the composite of the family's own remote modeling file does not train, where transformers' class does.
     remote_composite_refusal: str | None = None
     # Why its EP layer needs the release's own modeling file: transformers' class builds a block no EP layer claims.
@@ -360,6 +365,21 @@ MISTRAL4 = MoEFamilySpec(
     # is the same tower, admitted by type with no row run on it.
     synced_dense_towers=("ministral3",),
 )
+# Muse Spark: 256 sigmoid-routed experts on a latent, no shared expert. The composite spells ``muse_spark``, the text
+# tower ``muse_spark_text``; transformers ships no text-only CausalLM for it. Neither engine client takes it
+# (``UNSERVABLE_MODEL_TYPES``), which refuses online RL before any family refusal could.
+MUSE_SPARK = MoEFamilySpec(
+    model_types=("muse_spark", "muse_spark_text"),
+    balancing_slot=_E_SCORE_CORRECTION_BIAS,
+    expert_tp_refusal=(
+        "each expert's output passes experts.post_expert_norm, an RMS norm over the whole latent, before its routing "
+        "weight, so a norm over one expert-TP shard's partial output is not the norm of their sum"
+    ),
+    image_rows_refusal=(
+        "no row has carried MuseSparkProcessor's pixel inputs through Halo's VLM collator to its vision tower and "
+        "projector, so nothing shows an image row would train the function the release computes"
+    ),
+)
 # Gateless experts on a latent, stored per expert; no ``per_expert_keys``, as there is no gate half to name. Both engines
 # parse the release's own config schema (``llm_config``, ``vit_hidden_size``), which transformers absorbs at load.
 NEMOTRON_H = MoEFamilySpec(
@@ -444,6 +464,7 @@ MOE_FAMILY_SPECS: tuple[MoEFamilySpec, ...] = (
     LAGUNA,
     LFM2,
     MISTRAL4,
+    MUSE_SPARK,
     NEMOTRON_H,
     QWEN3,
     QWEN3_5,
