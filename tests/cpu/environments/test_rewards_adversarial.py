@@ -234,6 +234,23 @@ def test_numeric_match_caps_only_a_gold_written_as_an_integer(predicted, expecte
     assert numeric_match(predicted, expected) is verdict
 
 
+@pytest.mark.parametrize(
+    ("predicted", "expected", "verdict"),
+    [
+        ("902.5", "902", False),  # the upper edge of an integer gold is outside
+        ("902.5", "903", True),  # the lower edge is inside, so a halfway value pays one gold
+        ("901.5", "902", True),
+        ("70.5%", "70%", False),  # an integer percent, where the offset carries float error
+        ("69.5%", "70%", True),
+        ("49.5%", "50%", True),
+        ("50.5%", "50%", False),
+        ("0.705", "70%", False),
+    ],
+)
+def test_numeric_match_half_open_band_at_half_a_unit(predicted, expected, verdict):
+    assert numeric_match(predicted, expected) is verdict
+
+
 @pytest.mark.parametrize("predicted", ["5", "1.26765e430", "inf"])
 def test_numeric_match_rejects_a_non_finite_gold(predicted):
     assert numeric_match(predicted, "1.26765e430") is False
