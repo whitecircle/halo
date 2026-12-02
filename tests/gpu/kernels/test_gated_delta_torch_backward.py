@@ -117,6 +117,8 @@ def _kernel_call(device) -> dict[str, torch.Tensor]:
     call = {name: tensor.to(device, torch.bfloat16) for name, tensor in call.items()}
     call["g"] = (gates / torch.log(torch.tensor(2.0))).to(device)
     call["cu_seqlens"] = torch.tensor(CU_SEQLENS, device=device, dtype=torch.long)
+    # fla's Triton kernel compiles only with the scale passed; the layers pass their own.
+    call["scale"] = HEAD_DIM**-0.5
     return call
 
 
