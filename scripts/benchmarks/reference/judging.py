@@ -295,7 +295,8 @@ def check_cold_launches(
     if (head := results.get("head")) is None:
         problems.append(
             "the head's warm-up launch left no result under this run's settings, so nothing shows its launches ran "
-            "cold: run again with a new --out"
+            "cold: a warm-up stopped or failed before it finished keeps none, since what it left could speed up the "
+            "launches after it. Run again with a new --out, in a fresh container"
         )
     elif head["ratio"] > WARM_UP_LIMIT:
         problems.append(

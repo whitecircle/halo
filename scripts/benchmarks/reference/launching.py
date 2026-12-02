@@ -55,9 +55,11 @@ OOM_PATTERN = re.compile(
     re.IGNORECASE,
 )
 FITS, DOES_NOT_FIT, FAILED, TIMED_OUT = "fits", "does not fit", "failed", "timed out"
+# The outcome a launch's record holds from its start until it finishes; a launch stopped or failed keeps it.
+STARTED = "started"
 LOG_TAIL_LINES = 40
 # Inside a launch's directory: recording.py's or preparation.py's result (REF_OUT) and the driver's record of the
-# finished launch.
+# launch.
 RECORDING_RESULT = "recording.json"
 LAUNCH_RECORD = "launch.json"
 
@@ -312,10 +314,17 @@ def _read_recording(run_dir: Path, seconds: float) -> dict | None:
     return json.loads(recording.read_text()) | {"launch_dir": str(run_dir), "launch_seconds": seconds}
 
 
-def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | None, float] | None:
-    """A launch of ``run_dir`` that finished under ``identity``, with its result and duration, or None."""
+def _find_launch_record(run_dir: Path, identity: str) -> dict | None:
+    """The record of the launch of ``run_dir`` that started under ``identity``, finished or not, or None."""
     record = run_dir / LAUNCH_RECORD
     if not record.is_file() or (saved := json.loads(record.read_text()))["identity"] != identity:
+        return None
+    return saved
+
+
+def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | None, float] | None:
+    """A launch of ``run_dir`` that finished under ``identity``, with its result and duration, or None."""
+    if (saved := _find_launch_record(run_dir, identity)) is None or saved["outcome"] == STARTED:
         return None
     if saved["outcome"] == DOES_NOT_FIT:
         return DOES_NOT_FIT, None, saved["seconds"]
@@ -405,8 +414,8 @@ def _warm_up_dir(point_dir: Path, side: str) -> Path:
 
 
 def find_warm_up(job: Job, point: Point, side: str) -> dict | None:
-    """The result of the discarded launch that warmed ``side`` up before the measured launches of ``point``, when it
-    finished under this job's identity, in this run or in the run it resumes; None otherwise."""
+    """The result of the first discarded launch that warmed ``side`` up before the measured launches of ``point`` under
+    this job's identity, in this run or in a run it resumes; None when there was none or it did not finish."""
     run_dir = _warm_up_dir(job.out / point.key, side)
     finished = _find_finished_launch(run_dir, _launch_settings(job, point, side, run_dir)[3])
     return None if finished is None else finished[1]
@@ -419,7 +428,8 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     directory and path to its sample, so it runs cold and a stale result is never read, and it starts only while the
     base tree holds what it held at the run's start (:func:`verify_base_tree_unchanged`); under ``job.warm_up`` the
     first such launch of the run, or of the point, follows one discarded launch of every side in ``warm-up-<side>``
-    beside ``run_dir``, its own side's last."""
+    beside ``run_dir``, its own side's last. Where a warm-up started there under this identity, finished or not, the
+    discarded launch goes to ``warm-up-<side>-resumed``, so :func:`find_warm_up` reads the first one."""
     env, variables, config_text, identity = _launch_settings(job, point, side, run_dir)
     if job.resume and (finished := _find_finished_launch(run_dir, identity)) is not None:
         print(f"[compare] {job.row['id']} {point.label} {side}: finished before in {run_dir}, read back", flush=True)
@@ -434,6 +444,9 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     order = [*(name for name in job.trees if name != side), side] if job.warm_up else []
     for warm_side in [name for name in order if (name, scope) not in job.warmed]:
         warm_up = _warm_up_dir(run_dir.parent, warm_side)
+        # A warm-up run again after a stop could read what the first one left, so the first one stays the judged one.
+        if _find_launch_record(warm_up, _launch_settings(job, point, warm_side, warm_up)[3]) is not None:
+            warm_up = warm_up.with_name(f"{warm_up.name}-resumed")
         outcome = launch(replace(job, resume=False, warm_up=""), point, warm_side, warm_up)[0]
         if outcome not in (FITS, DOES_NOT_FIT):
             raise RuntimeError(f"{warm_up}: the warm-up launch {outcome}:\n{log_tail(warm_up / 'launch.log')}")
@@ -458,6 +471,7 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     command = launch_command(job.row, config, job.overrides)
     if job.base_digests is not None:
         verify_base_tree_unchanged(job)
+    record.write_text(json.dumps({"identity": identity, "outcome": STARTED}))
     started = time.monotonic()
     outcome = run_launch(command, job.trees[side], variables, run_dir / "launch.log", job.timeout)
     job.seconds.append(seconds := round(time.monotonic() - started, 1))

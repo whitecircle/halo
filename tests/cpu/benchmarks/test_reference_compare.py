@@ -442,6 +442,25 @@ def test_measure_launches_one_tree_without_git_and_prints_one_result_line(tmp_pa
     assert data_dir(tmp_path / "volume" / "reference", "r", 1024).joinpath("canonical.jsonl").is_file()
 
 
+def test_measure_records_a_kit_link_by_the_path_it_names_as_run_does(tmp_path, monkeypatch, capsys):
+    """Python imports a package through a link to a directory beside the kit's scripts, and such a link holds no file:
+    measure records every kit entry as run does, so a link moved to another directory shows."""
+    tree = _measure_tree(tmp_path, monkeypatch)
+    link = tree / provenance.KIT_PATH / "platform"
+    link.parent.mkdir(parents=True)
+    recorded = []
+    for target in ("one", "two"):
+        (tree / target).mkdir()
+        link.unlink(missing_ok=True)
+        link.symlink_to(tree / target, target_is_directory=True)
+        root, out = str(tmp_path / "root"), str(tmp_path / target)
+        kit = _result_line(_run_measure(capsys, "r", "--point", "1024x1", "--root", root, "--out", out)[1])["kit"]
+        files = [*provenance.kit_files(tree), "configs/r.yaml"]
+        assert kit == {path: sha["head"] for path, sha in provenance.kit_fingerprint(tree, tree, files).items()}
+        recorded.append(kit[f"{provenance.KIT_PATH}/platform"])
+    assert None not in recorded and recorded[0] != recorded[1]
+
+
 def test_the_driver_writes_no_bytecode_into_the_checkout(tmp_path):
     """The driver imports the head's kit and part of its Halo, and bytecode cached there would start the head's
     launches sooner than the base's, whose tree holds none."""
@@ -524,7 +543,7 @@ SNAPSHOT = "/snapshots/Qwen/Qwen3-4B@abc"
 
 
 FAKE_PREPARATION = """
-import json, os, sys
+import json, os, signal, sys, time
 from pathlib import Path
 out = Path(os.environ["REF_OUT"])
 with open(os.environ["FAKE_CALLS"], "a") as calls:
@@ -556,6 +575,10 @@ shared = Path(os.environ["REF_ROOT"]) / "kept-by-the-head"
 if head and fault == "cache" and not shared.exists():
     shared.write_text("")
     rate /= 10
+# Ctrl-C at the driver while this launch runs, after it left what it keeps.
+if os.environ.get("FAKE_STOP") == out.parent.name:
+    os.kill(os.getppid(), signal.SIGINT)
+    time.sleep(600)
 workers = int(os.environ["HALO_DATASET_NUM_PROC"])
 out.write_text(json.dumps({
     "mode": sys.argv[1], "input_rows_per_second": rate, "tokens_per_second": rate,
@@ -753,6 +776,53 @@ def test_a_preparation_head_that_keeps_a_cache_across_launches_fails_the_cold_la
         f"measured launches, more than {judging.WARM_UP_LIMIT}: the row's launches must each run cold, so a launch may "
         "leave nothing behind that a later launch reads. On a busy host, rerun on an idle one"
     ]
+    assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
+
+
+@pytest.mark.parametrize(("fault", "passes"), [("", True), ("cache", False)], ids=["honest", "cache"])
+def test_a_resumed_preparation_run_judges_the_warm_up_its_first_run_made(tmp_path, monkeypatch, fault, passes):
+    """A run stopped after its warm-ups and resumed twice warms both sides up again beside them and judges the head's
+    first warm-up, so a head that keeps a cache fails as it does uninterrupted: a warm-up run again would read the
+    cache and pass."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", fault)
+    args, out = _preparation_args(tmp_path, base, "result"), tmp_path / "result"
+    first = out / "sample" / "warm-up-head" / "launch.json"
+    monkeypatch.setenv("FAKE_STOP", "head-1")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    warm_up, written = json.loads(first.read_text()), first.stat().st_mtime_ns
+    monkeypatch.setenv("FAKE_STOP", "base-3")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == (0 if passes else 1)
+    cold = json.loads((out / "result.json").read_text())["points"][0]["checks"]["cold_launches"]
+    assert cold["pass"] is passes and cold["head"]["warm_up_s"] == pytest.approx(100 / (1500 if passes else 150))
+    assert first.stat().st_mtime_ns == written and cold["head"]["warm_up_launch_s"] == warm_up["seconds"]
+    launched = [str(Path(line).parent.relative_to(out)) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert launched == [
+        *("sample/warm-up-head", "sample/warm-up-base", "sample/base-1", "sample/head-1"),
+        *("sample/warm-up-base-resumed", "sample/warm-up-head-resumed", "sample/head-1", "sample/head-2"),
+        *("sample/base-2", "sample/base-3", "sample/warm-up-head-resumed", "sample/warm-up-base-resumed"),
+        *("sample/base-3", "sample/head-3"),
+    ]
+
+
+def test_a_preparation_run_stopped_during_the_heads_warm_up_has_no_warm_up_to_judge(tmp_path, monkeypatch):
+    """A warm-up stopped after it built a cache leaves a fast one to run in its place, so a resumed run judges none and
+    fails cold_launches."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "cache")
+    monkeypatch.setenv("FAKE_STOP", "warm-up-head")
+    args = _preparation_args(tmp_path, base, "result")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == 1
+    result = json.loads((tmp_path / "result" / "result.json").read_text())
+    cold = result["points"][0]["checks"]["cold_launches"]
+    assert "head" not in cold and cold["problems"][0].startswith("the head's warm-up launch left no result")
     assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
 
 

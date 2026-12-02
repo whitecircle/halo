@@ -59,6 +59,7 @@ from scripts.benchmarks.reference.provenance import (  # noqa: E402
     REQUIRED_KIT_FILES,
     create_base_tree,
     ensure_git_trusts_checkout,
+    entry_sha256,
     file_sha256,
     head_state,
     kit_files,
@@ -446,7 +447,7 @@ def measure(args) -> int:
         outcome, recording = launch(job, point, "tree", out)
         if outcome != FITS:
             raise RuntimeError(f"{row['id']} {point.label}: the launch {outcome}. The end of {log}:\n{log_tail(log)}")
-        kit = {path: file_sha256(REPO_ROOT / path) for path in [*kit_files(REPO_ROOT), row["config"]]}
+        kit = {path: entry_sha256(REPO_ROOT / path) for path in [*kit_files(REPO_ROOT), row["config"]]}
         result = build_measurement(row, point, recording, job.seconds[-1], data_sha256, kit)
     except (RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from error

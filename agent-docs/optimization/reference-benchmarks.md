@@ -181,7 +181,7 @@ each with its own `--out` and `--root`, so neither reads the other's data or fil
 
 - the row, the point, the unit, the `rate` and the launch's `seconds`;
 - `batch_digests_sha256`, which two trees share when they trained the same rows;
-- the data's sha256 and the sha256 of every kit file;
+- the data's sha256 and the sha256 of every kit file, a link by the path it names;
 - for a training row, peak memory, time to the first step and the step-1 and last losses.
 
 ```bash
@@ -368,7 +368,9 @@ pinned CPUs and digested columns. `cold_launches` fails when the head's discarde
 the run, spent more than 4 times the median of the head's measured launches inside the clock. A cache that the
 warm-up pays for inside its clock and the measured launches read makes the warm-up the slow one. The base's ratio is
 recorded and not judged, because the base is the reference commit and a cache of its own would only lower the head's
-gain.
+gain. A resumed run warms both sides up again before the first launch it runs, in `warm-up-<side>-resumed` for a side
+whose warm-up had started. The check judges the head's first warm-up, since a second one could read what the first
+left. A run stopped during the head's warm-up has none to judge and fails the check.
 
 The limit sits above what a busy host does to identical code. On a shared host, warm-ups of unchanged code on the
 Qwen3-4B CPU rows at 4 to 10 workers took 0.81 to 1.45 times their side's median in the clock. In two A/A runs, a

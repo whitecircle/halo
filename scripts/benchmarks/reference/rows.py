@@ -280,11 +280,11 @@ def _check_problems(row: Mapping) -> list[str]:
 def _loss_band_floor_problems(row: Mapping, points: Sequence[Point]) -> list[str]:
     """A row's ``loss_band_floor`` maps the key of one of its points with a fixed batch to a fraction of the loss, and
     only a row that lists loss_band declares one: a ``batch: max`` point is judged under the batch the search finds."""
-    floors = row.get("loss_band_floor")
-    if floors is None:
+    if "loss_band_floor" not in row:
         return []
+    floors = row["loss_band_floor"]
     if not isinstance(floors, Mapping) or not floors:
-        return [f"loss_band_floor {floors!r} is not a mapping of point keys to floors"]
+        return [f"loss_band_floor {floors!r} is not a mapping of point keys to floors: leave it out for no floor"]
     problems = [] if "loss_band" in row["checks"] else ["loss_band_floor is set on a row that does not list loss_band"]
     fixed = [point.key for point in points if point.batch != "max"]
     for key, floor in floors.items():

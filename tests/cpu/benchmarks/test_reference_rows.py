@@ -149,6 +149,7 @@ def test_a_loss_band_floor_names_points_of_the_row_with_a_fixed_batch_on_a_row_t
         "loss_band_floor at 1024x1 is '0.1'": _row(**banded, loss_band_floor={"1024x1": "0.1"}),
         "loss_band_floor [0.1] is not a mapping": _row(**banded, loss_band_floor=[0.1]),
         "loss_band_floor {} is not a mapping": _row(**banded, loss_band_floor={}),
+        "loss_band_floor None is not a mapping": _row(**banded, loss_band_floor=None),
         "on a row that does not list loss_band": _row(points=points, loss_band_floor={"1024x1": 0.1}),
     }
     for message, row in cases.items():
