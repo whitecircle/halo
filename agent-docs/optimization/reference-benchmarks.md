@@ -147,11 +147,15 @@ offline GRPO row on one GPU widened its point's noise margin to 16%. Every SFT r
 and warms up once per run.
 
 Every launch starts cold: its results, datasets cache and output directory are deleted first. A CPU row's launch
-also runs in an empty `HOME`, `XDG_CACHE_HOME` and `TMPDIR` of its own, the `TMPDIR` a short directory under the
-system temp directory, so it reads nothing an earlier launch wrote. A launch that runs out of GPU memory counts as
-"does not fit" for that side; any other failure stops the driver with the end of the log. Run the same command again
-to resume. A finished launch is read back when the commits, the head state, the kit files and the rendered config are
-unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
+also runs in an empty `HOME`, `XDG_CACHE_HOME` and `TMPDIR` of its own, with `HALO_DATA_ROOT` inside that `HOME`, and
+reads the sample through a hard link in its own directory, or a copy where the filesystem has no hard links. What an
+earlier launch wrote in those directories or beside its input is gone. Its `TMPDIR` is a short directory under the
+system temp directory. The rest of the machine is not reset, so a file a launch writes elsewhere, such as in
+`/var/tmp` or `/dev/shm`, is there for the launches after it. The `cold_launches` check under
+[How a point is judged](#how-a-point-is-judged) says which such caches a run shows. A launch that runs out of GPU
+memory counts as "does not fit" for that side; any other failure stops the driver with the end of the log. Run the
+same command again to resume. A finished launch is read back when the commits, the head state, the kit files and the
+rendered config are unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
 `TOKENIZERS_PARALLELISM`, `RAYON_NUM_THREADS`, `OMP_NUM_THREADS` and the like) and, for a CPU row, the CPUs its
 launches pin.
 
@@ -159,10 +163,14 @@ Ctrl-C, or a SIGINT sent to the driver alone, stops the running launch and every
 workers included, before the driver exits. SIGTERM, which a plain `kill` sends, or SIGKILL ends the driver alone and
 leaves the launch running.
 
-After the last launch, `run` hashes the base tree and the row's data again, and the run fails when a launch changed
-either. It stops when the launches report another data-parallel size than the row's `dp`, because the rate counts
-each data-parallel rank's micro-batches once. `run` exits 0 when every check passed and writes `result.json` to
-`--out`.
+Every launch can write into the base tree under `--root`, so `run` hashes it again before each launch starts and after
+the last one. A launch that changed a file of the base tree, or added one Python could import there (a module,
+bytecode, a `.pth` file, a shared library or a symbolic link), stops the driver before the next launch, and a change
+by the last launch fails the run. After the last launch `run` hashes the row's data too, and a changed copy fails the run. Every
+launch and the data build run with `PYTHONDONTWRITEBYTECODE=1` and the driver writes no bytecode either, so the hash
+counts Python's bytecode caches. A `.pyc` file in the base tree was put there by a launch, and Python would load it.
+`run` stops when the launches report another data-parallel size than the row's `dp`, because the rate counts each
+data-parallel rank's micro-batches once. `run` exits 0 when every check passed and writes `result.json` to `--out`.
 
 `measure <row> --point <seq>x<batch>` launches the tree it runs from once, at one point with an integer batch. It
 needs no git and no base, and a CPU row takes no `--point`. It makes no warm-up launch, so the first `measure` in a
@@ -191,22 +199,26 @@ python scripts/benchmarks/reference/compare.py rl gpt-oss-20b-online-grpo-ep2 --
 `report <dir>` prints the result table of a `run` or `rl` again, then the result block, or the reasons there is none.
 The block exists only for a run that passed every check, measured every point of the row and no other, and used the
 base's copy of every kit file, the row's config among them: the base launches with the head's config, so a changed
-config would change the workload of both sides. An A/A run of a tokenization row on a shared host, whose other
-jobs widened the point's margin to 29%, past the 7% between the medians, printed:
+config would change the workload of both sides. The kit files are every file and symbolic link under
+`scripts/benchmarks/reference/` in either tree, bytecode caches aside, and the two helpers in `tests/common/` that
+export the base tree. A link counts by the path it names, and a file only the head has counts as a changed one. Both
+sides run the head's copy of `recording.py` or `preparation.py`, and Python imports a module or package beside a
+script before the standard library's. An A/A run of an 8-worker copy of `qwen3-4b-data-processing-cpu16` on a shared
+host, whose other jobs widened the point's margin to 9.6%, past the 3.9% between the medians, printed:
 
 ```text
-qwen3-4b-tokenization-cpu16: base 58069dee9b93, head 58069dee9b93
-CPU only: 16 map workers on CPUs 0-15
-point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   3,265,200.5         3,044,861.7    1.000  inputs ok, batch_digests ok (within noise)
+qwen3-4b-data-processing-cpu8: base f338907c1046, head f338907c1046
+CPU only: 8 map workers on CPUs 16-23
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       1,440.7             1,496.4    1.000  inputs ok, batch_digests ok, cold_launches ok (within noise)
 gain (geometric mean over 1 of 1 points): 1.000 (+0.0%, 0 points outside noise)
 
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: rows per second over the whole pinned text sample, on 8 pinned CPUs
+  unit: rows/s
   repeats: 3
-  baseline: 3265200.5
-  value: 3265200.5
+  baseline: 1440.7
+  value: 1440.7
   ...
 ```
 
@@ -215,7 +227,16 @@ none and its block has no `seed`. `baseline` is the geometric mean of the base m
 times the gain. `points` lists every point of the row that both sides fit, with both medians. `conditions` names the
 row, the repeats, the base commit, the gain, the points within noise, the points a side does not fit, the checks that
 passed and, for a training row, the peak memory and the median time from launch to the end of step 1 of both sides. A
-head that moves work out of the steps into its start shows there, since the rate counts only the measured window.
+head that moves work out of the steps into its start shows there, since the rate counts only the measured window. For
+a training row that lists neither `loss_band` nor `loss_mean`, `conditions` also says that none of its checks can see
+the optimizer update. Whoever judges the block then reads the diff for any change to what a training step computes
+after step 1.
+
+For a CPU row, `conditions` gives the median seconds from launch to exit of each side, the seconds of the head's
+warm-up launch, and the head's warm-up ratio in the clock (`cold_launches`). A launch's seconds include the tree's
+imports and its config parse, which run before the clock. A head whose clock reads far faster than its launches moved
+work out of the clock: on one such head the gain read 143.6 while the median launch took 85.7 s on the base and 91.0 s
+on the head. A head whose warm-up runs far longer than its measured launches keeps something between them.
 
 ## How a point is judged
 
@@ -269,17 +290,21 @@ sums themselves agreed to 0.6% between those launches, so a DPO row names them a
 one fails. A repeat of either side that did not log one once per step it trained fails the check before any mean is
 compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened as for
 `loss_mean`. The SMPO and KTO rows name the same two scalars, which their trainers log at every step. The reward
-rows log no scalar but the loss, so they check the data alone.
+rows log no scalar but the loss. Two identical launches of `gpt-oss-20b-reward-ep8` gave the same first loss,
+2.85938, so that row lists `step1_loss`. `gemma4-26b-a4b-reward-ep8` has one GPU launch on record, so it checks the
+data alone.
 
-These signals follow the data more than the update. So the preference and reward rows hold the head to the base's
-data, a finite loss and, but for reward, the same logged log-probabilities, and none of them shows that a head trains
-the same way: a skipped or changed update can pass.
+These signals follow the data more than the update. The preference and reward rows hold the head to the base's data,
+a finite loss, the logged log-probabilities on the preference rows and the first loss on the gpt-oss-20b reward row.
+None of these shows that a head trains the same way, so a skipped or changed update can pass.
 
-The classification and embedding rows judge no loss either. Two identical launches of the gpt-oss-20b classification
-row gave mean losses of 0.524 and 0.620, and the classification rows check the data alone, as the reward rows do.
-Between two identical launches of the gpt-oss-20b embedding row, the mean loss moved 2.17% while `embed/mrr` and
-`embed/std`, which the embedding trainer logs at every step, agreed to 0.03% and 0.05%. The embedding rows name those
-two as `signals`. Both sit near saturation, so they guard the forward pass and not the update.
+The classification and embedding rows judge no loss after step 1 either. Two identical launches of the gpt-oss-20b
+classification row gave mean losses of 0.524 and 0.620 and the same first loss, 2.73420, so the row checks its data
+and `step1_loss`. Between two identical launches of the gpt-oss-20b embedding row, the mean loss moved 2.17% while
+`embed/mrr` and `embed/std`, which the embedding trainer logs at every step, agreed to 0.03% and 0.05%. The embedding
+rows name those two as `signals`. Both sit near saturation, so they guard the forward pass and not the update. Each
+embedding row's first loss repeated on identical code: 1.96239 on gpt-oss-20b and 2.38332 on Gemma 4, two launches
+each at the same Halo code and config. Both embedding rows list `step1_loss` too.
 
 Every training row also runs `finite_loss`, whatever its checks: each repeat of either side must log a finite loss
 at every step, and the check names the first step that does not. The gradient norm is reported per launch as
@@ -301,9 +326,21 @@ On `qwen3-4b-sft-1gpu`, a learning rate scaled by 1.5, 1.25 or 1.1 failed `loss_
 `batch_digests`, `order`, `step1_loss` and `loss_band`, and another attention kernel that trained the same tokens
 passed every check.
 
-A CPU row has two checks. `batch_digests` holds one digest per 256 output rows, so one changed id, a moved row
+A CPU row has three checks. `batch_digests` holds one digest per 256 output rows, so one changed id, a moved row
 boundary or a swapped row fails it. `inputs` fails unless every repeat used the same tokenizer, sample, worker count,
-pinned CPUs and digested columns.
+pinned CPUs and digested columns. `cold_launches` fails when the head's discarded warm-up launch, the first launch of
+the run, spent more than 4 times the median of the head's measured launches inside the clock. A cache that the
+warm-up pays for inside its clock and the measured launches read makes the warm-up the slow one. The base's ratio is
+recorded and not judged, because the base is the reference commit and a cache of its own would only lower the head's
+gain.
+
+The limit sits above what a busy host does to identical code. On a shared host, warm-ups of unchanged code on the
+Qwen3-4B CPU rows at 4 to 10 workers took 0.81 to 1.45 times their side's median in the clock. In two A/A runs, a
+co-tenant that loaded the SMT siblings of the pinned CPUs during both warm-ups raised the ratio to 1.77 and 2.03 on
+the head and to 2.15 and 2.71 on the base. Heads whose warm-up built a whole cache took 9.2 to 27.7 times. A smaller
+cache passes: one that saved about 30% of the tokenize stage read 1.30 and 1.29 times faster in two runs, with warm-up
+ratios of 1.42 and 1.58. So does a cache the warm-up builds before its clock starts, which only the warm-up's seconds
+from launch to exit in the result block show. `result.json` records each side's warm-up seconds, median and ratio.
 
 ## Rows
 
@@ -320,9 +357,10 @@ The step-time rows each run on one node:
   the Qwen3-4B rows 100, and check the data and the loss.
 - SMPO, DPO and reward on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning (EP8, no reward row on Nemotron), and KTO
   on Qwen3.5-9B (FSDP2): 4,096 tokens, 100 steps, at batch 4 on EP8 and from batch 2 up to the largest batch on
-  FSDP2. They check the data and, but for the reward rows, the logged signals.
+  FSDP2. They check the data and, but for the reward rows, the logged signals; the gpt-oss-20b reward row checks
+  its first loss.
 - Classification on gpt-oss-20b and embedding on gpt-oss-20b and Gemma 4 (EP8, batch 8 and the largest batch, 100
-  steps): data and, for embedding, the logged signals.
+  steps): data, the first loss and, for embedding, the logged signals.
 - Self-distillation on gpt-oss-20b and Gemma 4 (EP8, 4,096 and 16,384 tokens, 25 steps): data and loss.
 - Offline GRPO at 6,144 tokens and batch 8, 100 steps, on gpt-oss-20b, Gemma 4, Nemotron 3.5 Lightning and Mistral
   Small 4 (EP8), and on Qwen3-4B on one GPU (batch 1 and 8): data and loss.
@@ -336,9 +374,21 @@ one 8-GPU node unless ETP fills it
 
 Data-processing and tokenization rows run `preparation.py` on CPU over the same text sample, with the shared config
 `configs/preparation-fineweb-edu.yaml`: the packed raw-text bake of `scripts/before_training/prepare_dataset.py`.
-Data processing times the whole bake and reports input rows per second; tokenization times the tokenize stage alone
-and reports tokens per second. The row pins 16 map workers, and `preparation.py` holds the process to the first 16
-CPUs it may use, so both sides get the same cores.
+Data processing times the whole bake, until the kit has read the published artifact back, and reports input rows per
+second. Tokenization times the tree's tokenizer load, the sample's load and the tokenize stage together and reports
+tokens per second. Work moved from one of them into another changes nothing, and `load_s` records the loads' share.
+In both modes the tree loads its tokenizer inside the clock, and the kit reads the tokenizer's files and the sample
+once before it, so every launch finds them in the page cache. The tree's imports and its config parse, which already
+holds the sample's and the tokenizer's paths, run before the clock. Work done there is not in the rate, so the result
+block prints the seconds of the whole launches beside it.
+
+The row pins 16 map workers, and `preparation.py` holds the process to the first 16 CPUs it may use, so both sides
+get the same cores. A launch fails when the work inside its clock used more CPU seconds than its pinned CPUs give in
+that time, times 1.05, plus one second. The count takes the process, every worker it has reaped and every process
+still running below it when the clock stops, so a pool kept past the clock counts too. Only a process or thread that
+left the pinned CPUs can use more than one CPU second per second per pinned CPU. On a shared host, launches of
+unchanged code on the Qwen3-4B CPU rows at 4 and 8 workers used 0.56 to 0.94 of what their pinned CPUs give. Each
+launch's result records `cpu_seconds`.
 
 Each tokenizer has one row of each, `<model>-data-processing-cpu16` and `<model>-tokenization-cpu16`: gpt-oss-20b,
 gemma4-26b-a4b, mistral-small-4, nemotron-3.5-lightning, inkling2-small (whose tokenizer Inkling-2-Mini shares) and
@@ -398,8 +448,13 @@ launch in `launch_seconds`.
 - DPO and SMPO on a dense model. The kit covers them on gpt-oss-20b, Gemma 4 and Nemotron 3.5 Lightning instead.
 - A full fine-tune of Inkling-2-Mini. No recipe or measurement exists for it, so its row is LoRA.
 - The rows of 25 steps hold `loss_band` and `loss_mean` to steps 2 to 25 only. The preference, reward,
-  classification and embedding rows check their data, a finite loss and, but for reward and classification, their
-  logged signals: none of that shows a skipped or changed update.
+  classification and embedding rows check their data, a finite loss, the first loss where identical launches
+  repeated it and, but for reward and classification, their logged signals. None of that shows a skipped or changed
+  update, or any other change to what a step computes after step 1, and their result block says so.
+- A cache a CPU row's head keeps from one of its launches for the next, when it saves less than the `cold_launches`
+  limit or its cost lands before the warm-up's clock ([How a point is judged](#how-a-point-is-judged)). It lives
+  within one run, so a container per run does not clear it. The result block's launch seconds and warm-up ratio are
+  where it shows.
 - Teacher distillation. `scripts/training/distillation/teacher_distill.py` renders raw chat rows itself and cannot
   read the token rows the kit builds.
 - The rate of an RL row. Two identical launches of `gpt-oss-20b-online-grpo-ep2` repeated their seconds per sync to
@@ -410,6 +465,40 @@ launch in `launch_seconds`.
 - A busy GPU or host. The driver counts the GPUs and CPUs it may use, not the other processes on them.
 - Canonical data pinned per row. Only the offline GRPO rows pin their data's sha256 in `rows.yaml`; every other row
   holds its data to the record its own build wrote, so measure two trees with separate `--root` directories.
+
+### What a rerun has to isolate
+
+The kit judges what one run shows from inside one machine, and the code that does it is part of the tree it measures.
+It does not enforce the following, so a rerun on a clean machine sets each one up itself.
+
+- A container per run. The kit resets a launch's own directories but not the rest of the machine, and `cold_launches`
+  sees a cache only when the head's warm-up paid for it inside its clock. A rerun starts each run in a fresh container
+  that shares no IPC namespace with the host, so `/dev/shm` holds nothing from an earlier run. For a CPU row the
+  container's CPU set is exactly the row's worker count: the CPU-seconds count misses a process that has left the
+  launch's process tree, and its limit lets the measured work use 5% more than its pinned CPUs give, plus one CPU
+  second.
+- A fresh `--root`. `run` reuses a base tree, data and a sample it finds in the root when they match their records.
+- A fresh clone, mounted read-only. The kit hashes neither the Hugging Face cache nor the files git ignores in the
+  checkout, so a rerun mounts both read-only. A checkout that holds bytecode caches starts its launches sooner than
+  the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
+  without them and 17.8 s with them, 5 runs each.
+- Data built from the base. `run` builds missing data with the head's own Halo, and it accepts data already in the
+  root. A rerun builds the row's data with `compare.py data <row> --root <root>` from a checkout of the base commit
+  before it starts `run` from the head.
+- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, so a
+  rerun checks with its own git that `git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common`
+  prints nothing. The driver also runs code of the head's checkout outside those paths: `tests/__init__.py`, an
+  `__init__.py` the head adds to `scripts/` or `scripts/benchmarks/`, and `halo.env` and `halo.hardware` with what
+  they import. Whoever judges reads changes to those in the diff.
+- Five repeats. At 3 repeats per side a noisy point widens its own margin
+  ([How a point is judged](#how-a-point-is-judged)), so a rerun passes `--repeats 5` where the gain is under 5% or a
+  point's launches scatter.
+- A frozen reference scored before the measured window. On the DPO and KTO rows no check catches it: on a CPU
+  stand-in of a DPO row it read about 1.3 times faster, and it was not measured on a GPU. The result block's median
+  time from launch to the end of step 1 is where it shows.
+- Processes a launch leaves running. `run` waits for a launch's main process and stops nothing it leaves behind. Such
+  a process runs on through the later launches, outside every check: the CPU-seconds count misses it once it has left
+  the launch's process tree, and the base tree is hashed only between launches.
 
 ## Adding a row
 

@@ -30,7 +30,7 @@ TRAINING_PLACEHOLDERS = frozenset(
 PREPARATION_PLACEHOLDERS = frozenset({"REF_ROOT", "REF_DATA", "REF_MODEL_DIR", "REF_OUT", "REF_OUTPUT_DIR"})
 LAUNCH_PLACEHOLDERS = TRAINING_PLACEHOLDERS | PREPARATION_PLACEHOLDERS
 # Set per launch beside the placeholders, so a row's env may not name them either.
-DRIVER_ENV = LAUNCH_PLACEHOLDERS | {"HF_DATASETS_CACHE", "PYTHONPATH"}
+DRIVER_ENV = LAUNCH_PLACEHOLDERS | {"HF_DATASETS_CACHE", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"}
 # Local paths exported before the run (a converted checkpoint).
 LOCAL_PATH_PLACEHOLDERS = frozenset({"REF_MISTRAL4_BF16"})
 PLACEHOLDER = re.compile(r"\$\{(REF_[A-Z0-9_]+)\}")
@@ -113,6 +113,8 @@ RATE_KEYS = {
     "samples": "samples_per_second_per_gpu",
     **{PREPARATION_UNITS[mode]: key for mode, key in _script_constant(PREPARATION_SCRIPT, "RATE_KEYS").items()},
 }
+# A preparation row's unit and the key of the seconds preparation.py's clock ran in that mode.
+CLOCK_KEYS = {PREPARATION_UNITS[mode]: key for mode, key in _script_constant(PREPARATION_SCRIPT, "CLOCK_KEYS").items()}
 # The variables preparation.py records with each launch: its worker count and thread settings.
 PREPARATION_ENV = _script_constant(PREPARATION_SCRIPT, "RECORDED_ENV")
 

@@ -324,6 +324,60 @@ def test_a_rate_under_10_prints_three_significant_digits_and_a_rate_from_10_up_i
     assert block["points"] == [{"label": "seq 1k, batch 1", "baseline": 0.866, "value": 0.685}]
 
 
+def test_the_result_block_says_when_no_check_of_a_training_row_sees_the_update():
+    base, head = [_recording(rate) for rate in BASE_RATES], [_recording(1100.0) for _ in range(3)]
+    blind = (
+        "None of these checks can see the optimizer update, so read the diff for any change to what a training step "
+        "computes after step 1."
+    )
+    for checks, sees_update in (
+        (["batch_digests"], False),
+        (["batch_digests", "step1_loss"], False),
+        (["batch_digests", "step1_loss", "loss_mean"], True),
+        (CHECKS, True),
+    ):
+        result = _result([judging.judge_point(Point(1024, 1), base, head, checks)])
+        conditions = " ".join(yaml.safe_load(judging.build_result_block(result))["result"]["conditions"].split())
+        assert (blind in conditions) != sees_update, checks
+
+
+def _preparation_recording(seconds: float) -> dict:
+    return {
+        "input_rows_per_second": 100 / seconds,
+        "total_s": seconds,
+        "cpu_seconds": seconds,
+        "launch_seconds": seconds + 15.0,
+        "batch_digests": {},
+    }
+
+
+def test_a_cpu_rows_head_may_not_spend_much_longer_in_the_clock_on_its_warm_up_than_on_its_measured_launches():
+    """The base's warm-up is recorded and not judged, so a host busy during it fails nothing."""
+    runs = {side: [_preparation_recording(seconds) for seconds in (40.0, 41.0, 42.0)] for side in judging.SIDES}
+    busy = {"base": _preparation_recording(41.0 * 10), "head": _preparation_recording(41.0 * 3.9)}
+    check = judging.check_cold_launches(busy, runs, "total_s")
+    assert check["pass"] and check["head"] == {
+        "warm_up_s": 41.0 * 3.9,
+        "measured_median_s": 41.0,
+        "ratio": 3.9,
+        "warm_up_launch_s": 41.0 * 3.9 + 15.0,
+    }
+    assert check["base"]["ratio"] == 10.0
+    cached = busy | {"head": _preparation_recording(41.0 * 9)}
+    check = judging.check_cold_launches(cached, runs, "total_s")
+    assert not check["pass"] and check["problems"] == [
+        f"the head's warm-up launch spent 369.0 s in the clock, 9.00 times the 41.0 s median of its measured launches, "
+        f"more than {judging.WARM_UP_LIMIT}: the row's launches must each run cold, so a launch may leave nothing "
+        "behind that a later launch reads. On a busy host, rerun on an idle one"
+    ]
+    assert judging.check_cold_launches({"head": busy["head"]}, runs, "total_s")["pass"], "the base's is not needed"
+    missing = judging.check_cold_launches({"base": busy["base"], "head": None}, runs, "total_s")
+    assert not missing["pass"] and missing["problems"][0].startswith("the head's warm-up launch left no result")
+    point = judging.judge_point(Point(0, 0), runs["base"], runs["head"], ["batch_digests"], "rows")
+    assert not point["checks"]["cold_launches"]["pass"], "a CPU row judged without its warm-ups fails"
+    assert (point["base_launch_seconds"], point["head_launch_seconds"]) == (56.0, 56.0)
+
+
 def test_no_result_block_for_a_failed_incomplete_or_unmeasured_result():
     base = [_recording(rate) for rate in BASE_RATES]
     changed = [_recording(1300.0, digests={"0": ["aa", "zz"], "1": ["cc", "dd"]}) for _ in range(3)]

@@ -1,7 +1,7 @@
 # The packed raw-text bake of scripts/before_training/prepare_dataset.py over the pinned FineWeb-Edu sample, shared by
 # every data-processing and tokenization row. preparation.py times the whole bake (data-processing) or its tokenize stage
-# (tokenization). The row picks the tokenizer (REF_MODEL_DIR: its model's tokenizer files at its revision) and the
-# map worker count (HALO_DATASET_NUM_PROC); neither is a key here.
+# with the tokenizer and sample loads that feed it (tokenization). The row picks the tokenizer (REF_MODEL_DIR: its
+# model's tokenizer files at its revision) and the map worker count (HALO_DATASET_NUM_PROC); neither is a key here.
 input: ${REF_DATA}
 output: ${REF_OUTPUT_DIR}/prepared
 model_name_or_path: ${REF_MODEL_DIR}

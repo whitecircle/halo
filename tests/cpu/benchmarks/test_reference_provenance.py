@@ -90,29 +90,61 @@ def test_tree_changes_name_every_changed_or_missing_file_and_every_added_importa
     for name in ("a.py", "b.py", "c.yaml"):
         (tmp_path / "pkg" / name).write_text(name)
     exported = provenance.tree_file_digests(tmp_path)
-    (tmp_path / "pkg" / "__pycache__").mkdir()
-    (tmp_path / "pkg" / "__pycache__" / "a.cpython-312.pyc").write_text("")
     (tmp_path / "run.log").write_text("")
     assert provenance.tree_changes(tmp_path, exported) == []
     (tmp_path / "pkg" / "a.py").write_text("changed")
     (tmp_path / "pkg" / "c.yaml").unlink()
     (tmp_path / "sitecustomize.py").write_text("")
     (tmp_path / "hook.pth").write_text("")
+    # A link to a package imports like the package, and the walk does not follow it.
+    (tmp_path / "json").symlink_to(tmp_path / "pkg", target_is_directory=True)
+    # No launch writes bytecode, so a cached module in the tree was planted, and Python would load it.
+    (tmp_path / "pkg" / "__pycache__").mkdir()
+    (tmp_path / "pkg" / "__pycache__" / "b.cpython-312.pyc").write_text("")
     assert provenance.tree_changes(tmp_path, exported) == [
         "hook.pth: added",
+        "json: added",
+        "pkg/__pycache__/b.cpython-312.pyc: added",
         "pkg/a.py: changed",
         "pkg/c.yaml: missing",
         "sitecustomize.py: added",
     ]
 
 
-def test_the_kit_fingerprint_covers_every_kit_module_and_the_tree_helpers():
-    assert [Path(path).name for path in provenance.KIT_FILES] == [
+def test_a_base_needs_every_kit_module_and_the_tree_helpers():
+    assert [Path(path).name for path in provenance.REQUIRED_KIT_FILES] == [
         *("compare.py", "rows.py", "provenance.py", "launching.py", "judging.py", "recording.py", "data.py"),
         *("canonical.py", "preference_data.py", "labelled_data.py", "rollouts.py", "preparation.py", "rl_metrics.py"),
         *("rows.yaml", "revisions.py", "ports.py"),
     ]
-    assert [path for path in provenance.KIT_FILES if not (REPO_ROOT / path).is_file()] == []
+    assert [path for path in provenance.REQUIRED_KIT_FILES if not (REPO_ROOT / path).is_file()] == []
+
+
+def test_the_kit_fingerprint_covers_every_file_under_the_kit_directory_of_either_tree(tmp_path):
+    head, base = tmp_path / "head", tmp_path / "base"
+    for tree in (head, base):
+        (tree / provenance.KIT_PATH / "configs").mkdir(parents=True)
+        (tree / provenance.KIT_PATH / "compare.py").write_text("")
+    (head / provenance.KIT_PATH / "configs" / "row.yaml").write_text("")
+    (head / provenance.KIT_PATH / "json.py").write_text("")
+    (base / provenance.KIT_PATH / "removed.py").write_text("")
+    (head / provenance.KIT_PATH / "__pycache__").mkdir()
+    (head / provenance.KIT_PATH / "__pycache__" / "compare.cpython-312.pyc").write_text("")
+    # Python imports a package through a link beside the kit's scripts, which holds no file of its own.
+    (tmp_path / "package").mkdir()
+    (tmp_path / "package" / "__init__.py").write_text("")
+    (head / provenance.KIT_PATH / "platform").symlink_to(tmp_path / "package", target_is_directory=True)
+    kit = f"{provenance.KIT_PATH}/"
+    files = provenance.kit_files(head, base)
+    assert files == [
+        *(f"{kit}{name}" for name in ("compare.py", "configs/row.yaml", "json.py", "platform", "removed.py")),
+        *provenance.KIT_HELPERS,
+    ]
+    linked = provenance.kit_fingerprint(head, base, files)[f"{kit}platform"]
+    assert linked["base"] is None and linked["head"] is not None
+    shipped = provenance.kit_files(REPO_ROOT)
+    assert set(provenance.REQUIRED_KIT_FILES) <= set(shipped)
+    assert f"{kit}configs/preparation-fineweb-edu.yaml" in shipped
 
 
 def test_git_is_told_once_to_trust_the_checkout(monkeypatch, tmp_path):

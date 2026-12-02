@@ -30,7 +30,6 @@ from scripts.benchmarks.reference.rows import (
     WORKERS_ENV,
     Point,
     load_rows,
-    sample_path,
 )
 from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.cpu.config.test_examples_parse import (
@@ -62,7 +61,6 @@ CONFIGS_BY_KIND = {
 ONE_ROW_PER_SCRIPT = list({row["script"]: row for row in LAUNCHED_ROWS + RL_ROWS}.values())
 STAND_IN_POINT = Point(4096, 1)
 STAND_IN_MODEL_DIR = "/ref/models/converted"
-STAND_IN_TOKENIZER_DIR = "/ref/models/tokenizer"
 
 
 def _training_script(row: dict) -> str:
@@ -111,10 +109,12 @@ def _rendered(row: dict, tmp_path, extra: str = "") -> str:
 
 def _preparation_parsed(row: dict, tmp_path, extra: str = ""):
     """The row's preparation config rendered as a launch renders it, then parsed by preparation.py's own parser with
-    the row's worker count; the stand-in sample exists, since that parser refuses a missing input."""
-    root = tmp_path / "ref"
-    values = launching.launch_env(root, row, WHOLE_SAMPLE, row["steps"], tmp_path / "run", STAND_IN_TOKENIZER_DIR)
-    sample = sample_path(root, row)
+    the row's worker count; the launch's stand-in sample and tokenizer directory exist, since that parser refuses a
+    missing input or tokenizer directory."""
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    values = launching.launch_env(tmp_path / "ref", row, WHOLE_SAMPLE, row["steps"], tmp_path / "run", str(tokenizer))
+    sample = Path(values["REF_DATA"])
     sample.parent.mkdir(parents=True)
     sample.touch()
     config = tmp_path / "config.yaml"

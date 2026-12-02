@@ -24,7 +24,7 @@ import torch
 from huggingface_hub import snapshot_download
 
 from halo.hardware import available_cpu_count
-from scripts.benchmarks.reference.provenance import head_state
+from scripts.benchmarks.reference.provenance import head_state, tree_changes
 from scripts.benchmarks.reference.rows import (
     CANONICAL_FILE,
     FIXED_LENGTH_METHODS,
@@ -67,10 +67,11 @@ class Job:
     """What every launch of one ``run`` or ``measure`` shares. ``identity`` fingerprints the base commit, the head's
     state, the kit's files and a preparation row's pinned CPUs: with ``resume``, a finished launch with the same
     identity is read back instead of run again. ``head`` is the state of ``repo`` at the start, held before each new
-    launch (None: a tree measured without git). ``model_dir`` is a preparation row's tokenizer snapshot. ``warm_up``
-    (:func:`resolve_warm_up`) precedes the first measured launch that runs, of the run or of each point, with one
-    discarded launch of each side; ``warmed`` holds the (side, point) pairs done, ``seconds`` every launch's
-    duration."""
+    launch (None: a tree measured without git), and ``base_digests`` the base tree's :func:`tree_file_digests` at the
+    start, held before each new launch starts (None: no base tree). ``model_dir`` is a preparation row's tokenizer
+    snapshot. ``warm_up`` (:func:`resolve_warm_up`) precedes the first measured launch that runs, of the run or of each
+    point, with one discarded launch of each side; ``warmed`` holds the (side, point) pairs done, ``seconds`` every
+    launch's duration."""
 
     row: Mapping
     template: str
@@ -82,6 +83,7 @@ class Job:
     identity: str
     repo: Path
     head: Mapping | None
+    base_digests: Mapping[str, str] | None = None
     model_dir: str | None = None
     resume: bool = True
     warm_up: str = ""
@@ -100,13 +102,15 @@ def launch_env(
     root: Path, row: Mapping, point: Point, steps: int, run_dir: Path, model_dir: str | None = None
 ) -> dict[str, str]:
     """The ``REF_*`` values of one launch: a training row's shape and data at ``point``, a rollout row's canonical file
-    as its data, or a preparation row's text sample and its tokenizer snapshot ``model_dir``."""
+    as its data, or a preparation row's text sample, read through the launch's own path to it
+    (:func:`create_private_input`), and its tokenizer snapshot ``model_dir``."""
     out, output_dir = run_dir / RECORDING_RESULT, run_dir / "output"
     values = {"REF_ROOT": str(root), "REF_OUT": str(out), "REF_OUTPUT_DIR": str(output_dir)}
     if row["launcher"] == "preparation":
         if model_dir is None:
             raise ValueError(f"{row['id']} reads its tokenizer from REF_MODEL_DIR: pass the snapshot of its model")
-        return values | {"REF_DATA": str(sample_path(root, row)), "REF_MODEL_DIR": model_dir}
+        private = run_dir / "input" / sample_path(root, row).name
+        return values | {"REF_DATA": str(private), "REF_MODEL_DIR": model_dir}
     data = data_dir(root, row["id"], point.seq)
     values |= {"REF_SEQ": str(point.seq), "REF_BATCH": str(point.batch), "REF_STEPS": str(steps)}
     if signals := row.get("signals"):
@@ -261,7 +265,8 @@ def run_launch(
     :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. Any other
     exception during the wait, KeyboardInterrupt included, stops them the same way and then propagates."""
     log.parent.mkdir(parents=True, exist_ok=True)
-    environment = {**os.environ, **env, "PYTHONPATH": str(tree)}
+    # No launch writes bytecode, so any a base tree holds was planted there.
+    environment = {**os.environ, **env, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
     with log.open("w") as handle:
         process = subprocess.Popen(command, cwd=tree, env=environment, stdout=handle, stderr=subprocess.STDOUT)
         try:
@@ -299,9 +304,12 @@ def search_max_batch(fits: Callable[[int], bool], max_probes: int, limit: int | 
     return low
 
 
-def _read_recording(run_dir: Path) -> dict | None:
+def _read_recording(run_dir: Path, seconds: float) -> dict | None:
+    """The launch's result with its directory and its ``seconds`` from start to exit."""
     recording = run_dir / RECORDING_RESULT
-    return json.loads(recording.read_text()) | {"launch_dir": str(run_dir)} if recording.is_file() else None
+    if not recording.is_file():
+        return None
+    return json.loads(recording.read_text()) | {"launch_dir": str(run_dir), "launch_seconds": seconds}
 
 
 def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | None, float] | None:
@@ -311,7 +319,7 @@ def _find_finished_launch(run_dir: Path, identity: str) -> tuple[str, dict | Non
         return None
     if saved["outcome"] == DOES_NOT_FIT:
         return DOES_NOT_FIT, None, saved["seconds"]
-    recording = _read_recording(run_dir)
+    recording = _read_recording(run_dir, saved["seconds"])
     return (FITS, recording, saved["seconds"]) if recording is not None else None
 
 
@@ -335,6 +343,17 @@ def verify_head_unchanged(job: Job) -> None:
         )
 
 
+def verify_base_tree_unchanged(job: Job) -> None:
+    """Raise when the base tree differs from ``job.base_digests`` (:func:`tree_changes`), naming what changed: an
+    earlier launch wrote into it, and the next base launch would run what it wrote."""
+    if changes := tree_changes(job.trees["base"], job.base_digests):
+        raise RuntimeError(
+            f"a launch changed the base tree {job.trees['base']} during the run: {', '.join(changes[:10])}. A launch "
+            "may write nothing the base imports into the base tree; delete it and its .files.json record, and run "
+            "again once the head's launches leave it alone"
+        )
+
+
 def log_tail(log: Path) -> str:
     return "\n".join(log.read_text(errors="replace").splitlines()[-LOG_TAIL_LINES:])
 
@@ -346,24 +365,62 @@ def resolve_launch_temp_dir(run_dir: Path) -> Path:
     return Path(tempfile.gettempdir()) / f"ref-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:12]}"
 
 
-def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict | None]:
-    """One launch's outcome and ``recording.py`` or ``preparation.py`` result. With ``job.resume``, a launch that
-    finished under this job's identity is read back. Any other starts with its result files, its datasets cache and its
-    output directory deleted, so it runs cold and a stale result is never read; under ``job.warm_up`` the first such
-    launch of the run, or of the point, follows one discarded launch of every side in ``warm-up-<side>`` beside
-    ``run_dir``, its own side's last."""
+def create_private_input(source: Path, destination: Path) -> None:
+    """``source`` at ``destination``, a hard link where the filesystem allows one and a copy otherwise: a launch reads
+    its input through a path of its own, so nothing it writes beside its input is there for the next launch."""
+    destination.parent.mkdir(parents=True)
+    try:
+        os.link(source, destination)
+    except OSError:  # another filesystem, or one without hard links
+        shutil.copyfile(source, destination)
+
+
+def _launch_settings(
+    job: Job, point: Point, side: str, run_dir: Path
+) -> tuple[dict[str, str], dict[str, str], str, str]:
+    """One launch's ``REF_*`` values, its variables, its rendered config and its identity, which a finished launch in
+    ``run_dir`` must share to be read back."""
     env = launch_env(job.root, job.row, point, job.row["steps"], run_dir, job.model_dir)
     local = {name: os.environ[name] for name in LOCAL_PATH_PLACEHOLDERS if name in os.environ}
     config_text = render_config(job.template, local | env)
-    cache, home, temp = run_dir / "datasets-cache", run_dir / "home", resolve_launch_temp_dir(run_dir)
-    variables = {**job.row.get("env", {}), **env, "HF_DATASETS_CACHE": str(cache)}
-    # A preparation launch reads its tokenizer from REF_MODEL_DIR, so it runs in an empty home and temporary directory
-    # of its own: nothing an earlier launch wrote, in a cache or a temporary file, is there to read back.
+    variables = {**job.row.get("env", {}), **env, "HF_DATASETS_CACHE": str(run_dir / "datasets-cache")}
+    # A preparation launch reads its tokenizer from REF_MODEL_DIR, so it runs in an empty home, temporary directory and
+    # Halo scratch root of its own: nothing an earlier launch wrote, in a cache or a temporary file, is there to read
+    # back.
     if job.row["launcher"] == "preparation":
-        variables |= {"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"), "TMPDIR": str(temp)}
+        home = run_dir / "home"
+        variables |= {
+            "HOME": str(home),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "HALO_DATA_ROOT": str(home / ".cache" / "halo"),
+            "TMPDIR": str(resolve_launch_temp_dir(run_dir)),
+        }
     process = launch_identity_env(os.environ)
     identity = json.dumps([job.identity, side, config_text, variables, job.overrides, process], sort_keys=True)
-    identity = hashlib.sha256(identity.encode()).hexdigest()
+    return env, variables, config_text, hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _warm_up_dir(point_dir: Path, side: str) -> Path:
+    return point_dir / f"warm-up-{side}"
+
+
+def find_warm_up(job: Job, point: Point, side: str) -> dict | None:
+    """The result of the discarded launch that warmed ``side`` up before the measured launches of ``point``, when it
+    finished under this job's identity, in this run or in the run it resumes; None otherwise."""
+    run_dir = _warm_up_dir(job.out / point.key, side)
+    finished = _find_finished_launch(run_dir, _launch_settings(job, point, side, run_dir)[3])
+    return None if finished is None else finished[1]
+
+
+def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict | None]:
+    """One launch's outcome and ``recording.py`` or ``preparation.py`` result, with its seconds from start to exit.
+    With ``job.resume``, a launch that finished under this job's identity is read back. Any other starts with its result
+    files, its datasets cache and its output directory deleted, and a preparation launch with a new home, temporary
+    directory and path to its sample, so it runs cold and a stale result is never read, and it starts only while the
+    base tree holds what it held at the run's start (:func:`verify_base_tree_unchanged`); under ``job.warm_up`` the
+    first such launch of the run, or of the point, follows one discarded launch of every side in ``warm-up-<side>``
+    beside ``run_dir``, its own side's last."""
+    env, variables, config_text, identity = _launch_settings(job, point, side, run_dir)
     if job.resume and (finished := _find_finished_launch(run_dir, identity)) is not None:
         print(f"[compare] {job.row['id']} {point.label} {side}: finished before in {run_dir}, read back", flush=True)
         *finished, seconds = finished
@@ -376,7 +433,7 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     scope = point.key if job.warm_up == "point" else ""
     order = [*(name for name in job.trees if name != side), side] if job.warm_up else []
     for warm_side in [name for name in order if (name, scope) not in job.warmed]:
-        warm_up = run_dir.parent / f"warm-up-{warm_side}"
+        warm_up = _warm_up_dir(run_dir.parent, warm_side)
         outcome = launch(replace(job, resume=False, warm_up=""), point, warm_side, warm_up)[0]
         if outcome not in (FITS, DOES_NOT_FIT):
             raise RuntimeError(f"{warm_up}: the warm-up launch {outcome}:\n{log_tail(warm_up / 'launch.log')}")
@@ -384,21 +441,28 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     record = run_dir / LAUNCH_RECORD
     record.unlink(missing_ok=True)
     Path(env["REF_OUT"]).unlink(missing_ok=True)
-    for scratch in (cache, Path(env["REF_OUTPUT_DIR"]), home, temp):
-        shutil.rmtree(scratch, ignore_errors=True)
-    if job.row["launcher"] == "preparation":
-        home.mkdir(parents=True)
-        temp.mkdir(parents=True)
+    preparation = job.row["launcher"] == "preparation"
+    scratch = [Path(variables["HF_DATASETS_CACHE"]), Path(env["REF_OUTPUT_DIR"])]
+    if preparation:
+        scratch += [Path(variables["HOME"]), Path(variables["TMPDIR"]), Path(env["REF_DATA"]).parent]
+    for directory in scratch:
+        shutil.rmtree(directory, ignore_errors=True)
+    if preparation:
+        Path(variables["HOME"]).mkdir(parents=True)
+        Path(variables["TMPDIR"]).mkdir(parents=True)
+        create_private_input(sample_path(job.root, job.row), Path(env["REF_DATA"]))
     config = run_dir / "config.yaml"
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(config_text)
     print(f"[compare] {job.row['id']} {point.label} {side} in {run_dir}", flush=True)
     command = launch_command(job.row, config, job.overrides)
+    if job.base_digests is not None:
+        verify_base_tree_unchanged(job)
     started = time.monotonic()
     outcome = run_launch(command, job.trees[side], variables, run_dir / "launch.log", job.timeout)
     job.seconds.append(seconds := round(time.monotonic() - started, 1))
     recording = None
-    if outcome == FITS and (recording := _read_recording(run_dir)) is None:
+    if outcome == FITS and (recording := _read_recording(run_dir, seconds)) is None:
         raise RuntimeError(
             f"{run_dir / 'launch.log'}: the launch exited 0 without writing {env['REF_OUT']}: the script trained no "
             f"step, or built its callbacks outside configure_balancing_and_build_callbacks"

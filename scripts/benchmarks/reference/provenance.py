@@ -31,13 +31,10 @@ KIT_MODULES = (
     "rl_metrics.py",
 )
 KIT_PATH = KIT_DIR.relative_to(REPO_ROOT).as_posix()
-# The kit's own files and the helpers that build the base tree, recorded per run with the row's config, so the
-# result shows whether they differ from the base's.
-KIT_FILES = (
-    *(f"{KIT_PATH}/{name}" for name in (*KIT_MODULES, ROWS_FILE.name)),
-    "tests/common/equivalence/revisions.py",
-    "tests/common/ports.py",
-)
+# The helpers outside the kit's directory that build the base tree.
+KIT_HELPERS = ("tests/common/equivalence/revisions.py", "tests/common/ports.py")
+# What a base commit must hold to be measured: the kit's modules and rows, and its helpers.
+REQUIRED_KIT_FILES = (*(f"{KIT_PATH}/{name}" for name in (*KIT_MODULES, ROWS_FILE.name)), *KIT_HELPERS)
 
 
 def file_sha256(path: Path) -> str | None:
@@ -86,18 +83,44 @@ def head_state(repo: Path, exclude: Sequence[Path] = ()) -> dict:
     }
 
 
+def _entry_sha256(path: Path) -> str | None:
+    """:func:`file_sha256` of a file, or for a symbolic link the sha256 of the path it names: Python imports a module
+    or package through a link, and a link to a directory holds no file the walk would reach."""
+    if path.is_symlink():
+        return hashlib.sha256(b"symlink\0" + os.readlink(path).encode()).hexdigest()
+    return file_sha256(path)
+
+
+def _tree_entries(directory: Path) -> list[Path]:
+    """Every file and symbolic link under ``directory``, links to directories included and not followed."""
+    return sorted(path for path in directory.rglob("*") if path.is_file() or path.is_symlink())
+
+
+def kit_files(*trees: Path) -> list[str]:
+    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`), and
+    :data:`KIT_HELPERS`, by path relative to the tree. The launches run the head's copy of the kit's scripts, and Python
+    finds a module beside a script before the standard library's, so an entry added there changes what both sides run.
+    Bytecode caches are left out: importing the kit writes them into the head's directory."""
+    found = {
+        path.relative_to(tree).as_posix()
+        for tree in trees
+        for path in _tree_entries(tree / KIT_PATH)
+        if "__pycache__" not in path.parts
+    }
+    return [*sorted(found), *KIT_HELPERS]
+
+
 def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:
-    """Per kit file, its sha256 in the head and in the base tree (None where a tree lacks it)."""
-    return {path: {"head": file_sha256(head / path), "base": file_sha256(base / path)} for path in files}
+    """Per kit file or link, its sha256 in the head and in the base tree (:func:`_entry_sha256`; None where a tree
+    lacks it)."""
+    return {path: {"head": _entry_sha256(head / path), "base": _entry_sha256(base / path)} for path in files}
 
 
 def tree_file_digests(tree: Path) -> dict[str, str]:
-    """The sha256 of every file under ``tree`` by its relative path, Python's bytecode caches left out."""
-    return {
-        path.relative_to(tree).as_posix(): file_sha256(path)
-        for path in sorted(tree.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts
-    }
+    """The sha256 of every file and link under ``tree`` (:func:`_tree_entries`, :func:`_entry_sha256`) by its relative
+    path, Python's bytecode caches included: no launch writes bytecode, so any a tree holds was planted there, and
+    Python would load it."""
+    return {path.relative_to(tree).as_posix(): _entry_sha256(path) for path in _tree_entries(tree)}
 
 
 def _tree_record(tree: Path) -> Path:
@@ -105,13 +128,15 @@ def _tree_record(tree: Path) -> Path:
 
 
 def tree_changes(tree: Path, exported: Mapping[str, str]) -> list[str]:
-    """The files of ``tree`` that differ from ``exported`` (:func:`tree_file_digests`): changed, missing, or added
-    where Python could import them; a launch may leave caches and logs in its working directory."""
+    """The files and links of ``tree`` that differ from ``exported`` (:func:`tree_file_digests`): changed, missing, or
+    added where Python could import them, bytecode and links included; a launch may leave caches and logs in its working
+    directory."""
     now = tree_file_digests(tree)
     return [
         f"{path}: {'added' if path not in exported else 'missing' if path not in now else 'changed'}"
         for path in sorted(exported.keys() | now.keys())
-        if exported.get(path) != now.get(path) and (path in exported or path.endswith((".py", ".pth", ".so")))
+        if exported.get(path) != now.get(path)
+        and (path in exported or path.endswith((".py", ".pyc", ".pth", ".so")) or (tree / path).is_symlink())
     ]
 
 
