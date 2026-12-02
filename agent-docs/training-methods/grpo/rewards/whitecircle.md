@@ -69,7 +69,7 @@ for a separate fault, so that one fault matches one item.
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
 - A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events under the same session.
+  events (or fewer once a lower project Event limit is observed) under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -108,21 +108,28 @@ reaches the server. Client errors such as `400`, `401` and `403` also fail immed
 8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
-Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
-waits between attempts, and Halo caps each `POST /api/events` call across all retries at
+Ray actor on the environment arm. A completion keeps its slot while it waits between attempts, and Halo caps a
+completion's `POST /api/events` calls and rate-limit waits across all retries at
 `request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
 counts against `episode_timeout` ([Settlement](README.md#settlement)).
 
 Projects with a per-second Event limit count every Event sent to `POST /api/events` in a fixed one-second window across
 all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
-`status: failed` and a `Rate limit exceeded` note. Halo waits 1 s for the next window and resends only those Events in
-the same session, up to `max_retries` times within the chunk deadline. Size `max_concurrency` and the GRPO group size
-so `events per completion × max_concurrency × terms × scorers` stays within your project's Event limit and retry budget.
+`status: failed` and a `Rate limit exceeded` note. Because the batch endpoint evaluates a request's Events concurrently,
+a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
+attempt's results and paces the scorer to the learned per-second Event budget using jittered waits and smaller chunks.
+It then resends the whole completion under a fresh `external_session_id` up to `max_retries` times. Both SDK HTTP
+retries and per-Event resends nest within the completion deadline.
+
+On a rate-limited project, lower `max_concurrency` (down to `1`), consolidate `whitecircle` terms onto one environment,
+and raise `max_retries` and `episode_timeout` for long conversations. A 5 Events per second promo project cannot sustain
+multi-term, multi-rank concurrency without the pacer slowing it.
 
 A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
-- an event of the completion has no verdict (a status other than `completed`, or no `flagged` field);
+- any event of the request fails (`status: failed`), or an event of the completion has no verdict (a status other than
+  `completed`, or no `flagged` field);
 - any assistant message or tool call of the completion comes back with no policy verdict. For an event that no
   condition assigns a policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in
   the error;

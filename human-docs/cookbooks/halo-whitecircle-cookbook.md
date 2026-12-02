@@ -153,9 +153,11 @@ policy id fails before the first step. Each term logs its reward as `rewards/<na
 flight on each trainer rank: the Gemma recipe can hold 96 at once over its three terms and two ranks.
 
 White Circle projects with a per-second Event limit count every Event in a batch across a fixed one-second window
-(promo projects allow 5 Events per second). When Events are rejected with `Rate limit exceeded`, Halo waits 1 s for the
-next window and resends only those Events up to `max_retries` times. On a rate-limited project, lower `max_concurrency`
-and the GRPO group size so the Events sent across concurrent completions and terms stay inside your per-second budget.
+(promo projects allow 5 Events per second). When any Event comes back with `Rate limit exceeded`, Halo discards that
+attempt, paces the scorer to the project's per-second Event budget, and resends the whole completion under a fresh
+session id up to `max_retries` times. On a rate-limited project, lower `max_concurrency` (down to `1`), consolidate
+`whitecircle` terms onto one environment, and raise `max_retries` and `episode_timeout` for long conversations. A 5
+Events per second promo project cannot sustain multi-term, multi-rank concurrency without the pacer slowing it.
 
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its
