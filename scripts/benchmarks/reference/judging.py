@@ -32,13 +32,19 @@ NOISE_DEVIATIONS = 4
 # bf16 kernels move the step-1 loss by about 1% (scripts/benchmarks/gemma4_sft/PROTOCOL.txt), and later losses more.
 STEP1_LOSS_FLOOR = 0.01
 LOSS_SERIES_FLOOR = 0.05
+LOSS_SPREAD_FACTOR = 2
 # The loss band starts at the first step an update shaped, not at the throughput window.
 LOSS_BAND_FROM_STEP = 2
-# The mean loss from LOSS_BAND_FROM_STEP on moves far less between runs than one step's loss; on a model whose mean
-# scatters past the floor, the band widens by LOSS_MEAN_SPREADS times the base repeats' range.
+# The base ranges each step's band widens by after LOSS_BAND_FROM_STEP at a point whose row declares no
+# loss_band_floor for it: on identical code a later step scattered up to 19% at 1,024 tokens, step 2 at most 1.5%.
+LOSS_BAND_LATE_SPREADS = 35
+# The two sides' mean losses from LOSS_BAND_FROM_STEP on may differ by LOSS_MEAN_FLOOR of the base's, or by k standard
+# errors of the difference: (fewest launches a side, k), each k the 99th percentile of identical code on one B300 node.
 LOSS_MEAN_FLOOR = 0.005
-LOSS_MEAN_SPREADS = 3
-LOSS_SPREAD_FACTOR = 2
+LOSS_MEAN_SE_K = ((3, 4.55), (5, 3.2))
+# A logged signal's mean scatters more than the loss's: 1.21% over 8 identical launches of the embedding row.
+SIGNAL_FLOOR = 0.0125
+SIGNAL_SPREADS = 3
 
 
 def repeat_deviation(base: Sequence[float], head: Sequence[float]) -> float:
@@ -97,17 +103,20 @@ def compare_digests(base: Mapping[str, list[str]], head: Mapping[str, list[str]]
     return problems
 
 
-def _relative_band(values: Sequence[float], floor: float) -> tuple[float, float]:
-    """The repeats' range widened by the larger of ``floor`` times their median and :data:`LOSS_SPREAD_FACTOR`
-    spreads."""
+def _relative_band(values: Sequence[float], floor: float, spreads: float) -> tuple[float, float]:
+    """The repeats' range widened by the larger of ``floor`` times their median and ``spreads`` times that range."""
     median = statistics.median(values)
-    width = max(floor * abs(median), LOSS_SPREAD_FACTOR * (max(values) - min(values)))
+    width = max(floor * abs(median), spreads * (max(values) - min(values)))
     return min(values) - width, max(values) + width
+
+
+def _has_finite_window(windows: Sequence[Sequence[float | None]]) -> bool:
+    return all(window and None not in window and all(math.isfinite(value) for value in window) for window in windows)
 
 
 def check_step1_loss(base: Sequence[float], head: Sequence[float]) -> dict:
     """Every head repeat's step-1 loss inside the band of the base repeats'."""
-    low, high = _relative_band(base, STEP1_LOSS_FLOOR)
+    low, high = _relative_band(base, STEP1_LOSS_FLOOR, LOSS_SPREAD_FACTOR)
     outside = [
         f"head repeat {index + 1}: {loss:.4f} outside {low:.4f} .. {high:.4f}"
         for index, loss in enumerate(head)
@@ -116,19 +125,20 @@ def check_step1_loss(base: Sequence[float], head: Sequence[float]) -> dict:
     return {"head": list(head), "band": [low, high], "outside": outside, "pass": not outside}
 
 
-def check_series(
-    base: Sequence[Sequence[float | None]],
-    head: Sequence[float | None],
-    first_step: int,
-    floor: float,
+def check_loss_band(
+    base: Sequence[Sequence[float | None]], head: Sequence[float | None], row_floor: float | None
 ) -> dict:
-    """Each step from ``first_step`` (1-based) of one head repeat's series held to the band of the base repeats'
-    values at that step, ``floor`` wide. A series of another length, or a step where a repeat logged no value or a
-    non-finite one, fails."""
+    """Each step of one head repeat's loss from :data:`LOSS_BAND_FROM_STEP` on held to the base repeats' range at that
+    step, widened by the larger of a floor times their median and a multiple of that range: the first such step by
+    :data:`LOSS_SERIES_FLOOR` and :data:`LOSS_SPREAD_FACTOR`, every later one by ``row_floor`` (the row's
+    ``loss_band_floor`` at this point) and :data:`LOSS_SPREAD_FACTOR`, or with no row floor by
+    :data:`LOSS_SERIES_FLOOR` and :data:`LOSS_BAND_LATE_SPREADS`. A series of another length, or a step where a repeat
+    logged no value or a non-finite one, fails."""
     if any(len(series) != len(head) for series in base):
         return {"pass": False, "outside": [f"the base logged {[len(s) for s in base]} values, the head {len(head)}"]}
+    later = (LOSS_SERIES_FLOOR, LOSS_BAND_LATE_SPREADS) if row_floor is None else (row_floor, LOSS_SPREAD_FACTOR)
     outside = []
-    for index in range(first_step - 1, len(head)):
+    for index in range(LOSS_BAND_FROM_STEP - 1, len(head)):
         values = [series[index] for series in base]
         if head[index] is None or None in values:
             outside.append(f"step {index + 1}: a repeat logged no value")
@@ -136,24 +146,60 @@ def check_series(
         if not all(math.isfinite(value) for value in (head[index], *values)):
             outside.append(f"step {index + 1}: a non-finite value (base {values}, head {head[index]})")
             continue
-        low, high = _relative_band(values, floor)
+        first = index == LOSS_BAND_FROM_STEP - 1
+        low, high = _relative_band(values, *((LOSS_SERIES_FLOOR, LOSS_SPREAD_FACTOR) if first else later))
         if not low <= head[index] <= high:
             outside.append(f"step {index + 1}: {head[index]:.4f} outside {low:.4f} .. {high:.4f}")
     return {"pass": not outside, "outside": outside}
 
 
-def check_window_mean(
-    base: Sequence[Sequence[float | None]], head: Sequence[float | None], first_step: int, floor: float
-) -> dict:
-    """One head repeat's mean over the steps from ``first_step`` (1-based) held to the range of the base repeats'
-    means, widened by the larger of ``floor`` times their median and :data:`LOSS_MEAN_SPREADS` times that range. A
-    step with no value or a non-finite one fails."""
-    windows = [list(series[first_step - 1 :]) for series in (*base, head)]
-    if any(not window or None in window or not all(math.isfinite(value) for value in window) for window in windows):
+def check_loss_mean(base: Sequence[Sequence[float | None]], head: Sequence[Sequence[float | None]]) -> dict:
+    """The head launches' average of each launch's mean loss from :data:`LOSS_BAND_FROM_STEP` to the end against the
+    base launches'. The two may differ by the larger of :data:`LOSS_MEAN_FLOOR` times the base's and k standard errors
+    of the difference, s * sqrt(2 / n): n is the launches a side, s pools the two sides' sample variances of their
+    launches' means and k is :data:`LOSS_MEAN_SE_K`'s for n. Launches that agree to the bit add no error, so the floor
+    alone then holds. A launch with a step of no finite value fails. Raises ValueError for sides of unequal size or of
+    fewer launches than the smallest count k is calibrated for."""
+    n, fewest = len(base), LOSS_MEAN_SE_K[0][0]
+    if len(head) != n or n < fewest:
+        raise ValueError(
+            f"loss_mean compares {len(base)} base launches with {len(head)} head launches: its k is calibrated for "
+            f"sides of equal size, at least {fewest} launches each, which compare.py run gives"
+        )
+    windows = [list(series[LOSS_BAND_FROM_STEP - 1 :]) for series in (*base, *head)]
+    if not _has_finite_window(windows):
+        return {"pass": False, "outside": ["a launch has a step with no finite value"]}
+    means = [statistics.fmean(window) for window in windows]
+    base_mean, head_mean = statistics.fmean(means[:n]), statistics.fmean(means[n:])
+    k = next(k for least, k in reversed(LOSS_MEAN_SE_K) if n >= least)
+    deviation = math.sqrt((statistics.variance(means[:n]) + statistics.variance(means[n:])) / 2)
+    allowed = max(LOSS_MEAN_FLOOR * abs(base_mean), k * deviation * math.sqrt(2 / n))
+    verdict = {"base_mean": base_mean, "head_mean": head_mean, "allowed": allowed, "outside": []}
+    if abs(head_mean - base_mean) > allowed:
+        most = LOSS_MEAN_SE_K[-1][0]
+        remedy = (
+            f"identical code fails this in under 1 of 100 runs, so if the change should train the same, rerun with "
+            f"--repeats {most}: more launches a side shrink the standard error"
+            if n < most
+            else "the head trains differently from the base after step 1"
+        )
+        verdict["outside"].append(
+            f"the head launches' mean loss {head_mean:.5f} is {head_mean - base_mean:+.5f} from the base's "
+            f"{base_mean:.5f}, past the {allowed:.5f} allowed: the larger of {LOSS_MEAN_FLOOR:.1%} of the base's and "
+            f"{k} standard errors of the difference at {n} launches a side; {remedy}"
+        )
+    return {"pass": not verdict["outside"], **verdict}
+
+
+def check_signal_mean(base: Sequence[Sequence[float | None]], head: Sequence[float | None]) -> dict:
+    """One head repeat's mean of a signal over every step held to the range of the base repeats' means, widened by the
+    larger of :data:`SIGNAL_FLOOR` times their median and :data:`SIGNAL_SPREADS` times that range. A step with no value
+    or a non-finite one fails."""
+    windows = [list(series) for series in (*base, head)]
+    if not _has_finite_window(windows):
         return {"pass": False, "outside": ["a repeat has a step with no finite value"]}
     *base_means, head_mean = (statistics.fmean(window) for window in windows)
-    width = max(floor * abs(statistics.median(base_means)), LOSS_MEAN_SPREADS * (max(base_means) - min(base_means)))
-    low, high = min(base_means) - width, max(base_means) + width
+    low, high = _relative_band(base_means, SIGNAL_FLOOR, SIGNAL_SPREADS)
     outside = [] if low <= head_mean <= high else [f"mean {head_mean:.5f} outside {low:.5f} .. {high:.5f}"]
     return {"pass": not outside, "outside": outside}
 
@@ -320,9 +366,7 @@ def _signal_outside(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> lis
         f"head repeat {index + 1}: {name} {problem}"
         for name in names
         for index, run in enumerate(head_runs)
-        for problem in check_window_mean(
-            [r["signals"][name] for r in base_runs], run["signals"][name], 1, LOSS_MEAN_FLOOR
-        )["outside"]
+        for problem in check_signal_mean([r["signals"][name] for r in base_runs], run["signals"][name])["outside"]
     ]
 
 
@@ -333,15 +377,18 @@ def judge_point(
     checks: Sequence[str],
     unit: str = "tokens",
     warm_ups: Mapping[str, Mapping | None] | None = None,
+    loss_band_floor: float | None = None,
 ) -> dict:
     """One point's verdict from its launches' ``recording.py`` or ``preparation.py`` results (None for a launch that
     did not fit), its rate in ``unit`` per second, per GPU for a training row. Every repeat is judged: one head repeat
-    outside a check fails the point. A side fits when every repeat fits and does not fit when none does; a side that
-    fits in some repeats only is listed in ``fit_problems``, which fail the point. A training row's point holds every
-    repeat to a finite loss at every step (check ``finite_loss``) whatever ``checks`` lists. A preparation row's point
-    records each side's median seconds per whole launch instead of memory and time to first step, its launches must
-    share their :func:`preparation_inputs` (check ``inputs``), and the head's warm-up result in ``warm_ups`` must show
-    its launches ran cold (check ``cold_launches``, :func:`check_cold_launches`)."""
+    outside a check fails the point, and ``loss_mean`` holds the head's launches together to the base's
+    (:func:`check_loss_mean`). ``loss_band_floor`` is the row's floor for this point from step 3 on, None where the row
+    declares none (:func:`check_loss_band`). A side fits when every repeat fits and does not fit when none does; a side
+    that fits in some repeats only is listed in ``fit_problems``, which fail the point. A training row's point holds
+    every repeat to a finite loss at every step (check ``finite_loss``) whatever ``checks`` lists. A preparation row's
+    point records each side's median seconds per whole launch instead of memory and time to first step, its launches
+    must share their :func:`preparation_inputs` (check ``inputs``), and the head's warm-up result in ``warm_ups`` must
+    show its launches ran cold (check ``cold_launches``, :func:`check_cold_launches`)."""
     gpu = unit not in CPU_UNITS
     verdict = {"point": point.label, "key": point.key, "fit_problems": []}
     fitting = {side: [r for r in results if r is not None] for side, results in (("base", base), ("head", head))}
@@ -388,21 +435,15 @@ def judge_point(
             [r["losses"][0] for r in base_runs], [r["losses"][0] for r in head_runs]
         )
     # Read only for a listed loss check: a preparation launch logs no loss.
-    loss_checks = {
-        "loss_band": lambda losses: check_series(
-            [r["losses"] for r in base_runs], losses, LOSS_BAND_FROM_STEP, LOSS_SERIES_FLOOR
-        ),
-        "loss_mean": lambda losses: check_window_mean(
-            [r["losses"] for r in base_runs], losses, LOSS_BAND_FROM_STEP, LOSS_MEAN_FLOOR
-        ),
-    }
-    for name in (name for name in loss_checks if name in checks):
+    if "loss_band" in checks:
         outside = [
             f"head repeat {index + 1}: {problem}"
             for index, run in enumerate(head_runs)
-            for problem in loss_checks[name](run["losses"])["outside"]
+            for problem in check_loss_band([r["losses"] for r in base_runs], run["losses"], loss_band_floor)["outside"]
         ]
-        results[name] = {"pass": not outside, "outside": outside}
+        results["loss_band"] = {"pass": not outside, "outside": outside}
+    if "loss_mean" in checks:
+        results["loss_mean"] = check_loss_mean([r["losses"] for r in base_runs], [r["losses"] for r in head_runs])
     if "signals" in checks:
         outside = _signal_outside(base_runs, head_runs)
         results["signals"] = {"pass": not outside, "outside": outside}

@@ -132,6 +132,30 @@ def test_validate_rows_names_every_problem(tmp_path):
     assert set(RATE_KEYS) == set(UNITS) - {"seconds"}
 
 
+def test_a_loss_band_floor_names_points_of_the_row_with_a_fixed_batch_on_a_row_that_lists_loss_band(tmp_path):
+    root = _tree(tmp_path, {"r.yaml": "model_name_or_path: Qwen/Qwen3-4B\n"})
+    points = [{"seq": 1024, "batch": 1}, {"seq": 1024, "batch": "max"}, {"seq": 4096, "batch": 1}]
+    banded = {"points": points, "checks": ["batch_digests", "loss_band"]}
+    rows = validate_rows([_row(**banded, loss_band_floor={"1024x1": 0.245, "4096x1": 0.05})], root)
+    assert rows["r"]["loss_band_floor"] == {"1024x1": 0.245, "4096x1": 0.05}
+    cases = {
+        "loss_band_floor names '2048x1', not one of the row's points with a fixed batch ['1024x1', '4096x1']": _row(
+            **banded, loss_band_floor={"2048x1": 0.1}
+        ),
+        "loss_band_floor names '1024xmax'": _row(**banded, loss_band_floor={"1024xmax": 0.1}),
+        "loss_band_floor at 1024x1 is 0, not a fraction": _row(**banded, loss_band_floor={"1024x1": 0}),
+        "loss_band_floor at 1024x1 is 1.5": _row(**banded, loss_band_floor={"1024x1": 1.5}),
+        "loss_band_floor at 1024x1 is True": _row(**banded, loss_band_floor={"1024x1": True}),
+        "loss_band_floor at 1024x1 is '0.1'": _row(**banded, loss_band_floor={"1024x1": "0.1"}),
+        "loss_band_floor [0.1] is not a mapping": _row(**banded, loss_band_floor=[0.1]),
+        "loss_band_floor {} is not a mapping": _row(**banded, loss_band_floor={}),
+        "on a row that does not list loss_band": _row(points=points, loss_band_floor={"1024x1": 0.1}),
+    }
+    for message, row in cases.items():
+        with pytest.raises(ValueError, match=message.replace("[", r"\[").replace("(", r"\(")):
+            validate_rows([row], root)
+
+
 def test_the_measured_window_is_read_from_recording_py():
     assert f"\nMEASURED_FROM_STEP = {MEASURED_FROM_STEP}\n" in RECORDING_SCRIPT.read_text()
 

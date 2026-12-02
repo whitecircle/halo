@@ -313,6 +313,7 @@ def run(args) -> int:
             row["checks"],
             row["unit"],
             warm_ups={side: find_warm_up(job, p, side) for side in SIDES} if preparation else None,
+            loss_band_floor=row.get("loss_band_floor", {}).get(p.key),
         )
         for p in points
     ]

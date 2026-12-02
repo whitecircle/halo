@@ -120,6 +120,8 @@ tail = out.parent.name.rpartition("-")[2]
 repeat = int(tail) if tail.isdigit() else 0
 parallel = 2 if head and os.environ.get("FAKE_HEAD") == "dp" else 1
 losses = [] if head and os.environ.get("FAKE_HEAD") == "no-loss" else [7.0] * 8
+if head and os.environ.get("FAKE_HEAD") == "late-loss":
+    losses[2] = 7.7
 out.write_text(json.dumps({
     "tokens_per_second_per_gpu": (1500.0 if head else 1000.0) + repeat,
     "peak_mem_allocated_gib": 10.0, "peak_mem_reserved_gib": 12.0, "time_to_first_step_s": 5.0,
@@ -326,6 +328,16 @@ def test_run_writes_the_failed_verdict_of_a_head_that_logged_no_loss(tmp_path, m
     assert point["checks"]["finite_loss"]["problems"] == [
         f"head repeat {index}: logged no loss" for index in (1, 2, 3)
     ]
+
+
+def test_run_holds_the_band_from_step_3_to_the_floor_the_row_gives_the_measured_point(tmp_path, monkeypatch):
+    _, base, _ = _checkout(tmp_path, monkeypatch, loss_band_floor={"1024x1": 0.2})
+    monkeypatch.setenv("FAKE_HEAD", "late-loss")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "late"))) == 1
+    points = json.loads((tmp_path / "late" / "result.json").read_text())["points"]
+    bands = {point["key"]: point["checks"]["loss_band"] for point in points}
+    assert bands["1024x1"]["pass"], "step 3 at +10% lies inside the row's 20% floor"
+    assert bands["1024x4"]["outside"][0] == "head repeat 1: step 3: 7.7000 outside 6.6500 .. 7.3500"
 
 
 def test_run_refuses_too_few_repeats_and_a_base_without_the_kit_before_any_launch(tmp_path, monkeypatch):

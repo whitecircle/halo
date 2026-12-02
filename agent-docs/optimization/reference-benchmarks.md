@@ -259,7 +259,7 @@ slowdowns included. A point the base fits and the head does not fails the row, a
 some repeats only. A point only the head fits is listed in `points_fit_on_head_only` and stays out of the gain.
 
 A training row lists the checks its method supports, `batch_digests` always among them. Each check judges every
-repeat, not only the median:
+repeat, not only the median, and `loss_mean` judges the head's repeats together against the base's:
 
 - `batch_digests`: every repeat of both sides trains the same micro-batches as the first base repeat, rank by rank.
   The digest covers token ids and labels at attended positions with per-row counts, and float tensors from the
@@ -271,11 +271,17 @@ repeat, not only the median:
   in a KTO row, its canonical desirability.
 - `step1_loss`: each head repeat's first loss lies inside the base repeats' range, widened by 1% of their median or
   twice their spread, whichever is larger. It fails when the forward computes something else.
-- `loss_band`: from step 2 on, each step lies inside the base's range at that step, widened by 5% or twice the spread.
-  It fails when the update changes by more than that.
-- `loss_mean`: the mean loss of steps 2 to the end lies inside the range of the base repeats' means, widened by the
-  larger of 0.5% of their median and three times that range. It catches a small drift on every step that each
-  step's band admits.
+- `loss_band`: from step 2 on, each step lies inside the base's range at that step, widened by a share of the base's
+  median or a multiple of the range, whichever is larger. Step 2, the first loss an update shaped, takes 5% or twice
+  the range at every point. From step 3 on, a point that the row gives a `loss_band_floor` in `rows.yaml` takes that
+  floor or twice the range, and any other point takes 5% or 35 times the range. It fails when the update moves one
+  step by more than that.
+- `loss_mean`: the mean loss of steps 2 to the end, averaged over the head's repeats, may differ from the same average
+  over the base's repeats by 0.5% of the base's or by `k * s * sqrt(2 / n)`, whichever is larger. Here `n` is the
+  repeats per side, `s` pools the two sides' sample variances of their repeats' means, and `k` is 4.55 at 3 or 4
+  repeats per side and 3.2 from 5 on. It catches a small drift on every step that each step's band admits. Repeats
+  that agree to the bit give `s = 0`, so the 0.5% floor alone applies. The check refuses two sides of different sizes
+  or fewer than 3 repeats each, which `run` never gives.
 
 The offline GRPO rows list `step1_loss` and `loss_mean` but no `loss_band`, because their per-step loss sits near
 zero and changes sign: on gpt-oss-20b at EP8, identical launches differed by up to 0.07 at one step against a median
@@ -288,8 +294,9 @@ Its first loss is ln 2 on every launch whatever the forward computes, since fres
 sums themselves agreed to 0.6% between those launches, so a DPO row names them as `signals` (`logps/chosen` and
 `logps/rejected`) and lists the `signals` check: `recording.py` records each per step, and a launch that never logs
 one fails. A repeat of either side that did not log one once per step it trained fails the check before any mean is
-compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened as for
-`loss_mean`. The SMPO and KTO rows name the same two scalars, which their trainers log at every step. The reward
+compared, and each head repeat's mean over every step must lie inside the base repeats' range, widened by 1.25% of
+their median or three times the range, whichever is larger. The SMPO and KTO rows name the same two scalars, which
+their trainers log at every step. The reward
 rows log no scalar but the loss. Two identical launches of `gpt-oss-20b-reward-ep8` gave the same first loss,
 2.85938, so that row lists `step1_loss`. `gemma4-26b-a4b-reward-ep8` has one GPU launch on record, so it checks the
 data alone.
@@ -310,21 +317,50 @@ Every training row also runs `finite_loss`, whatever its checks: each repeat of 
 at every step, and the check names the first step that does not. The gradient norm is reported per launch as
 `grad_norm_median` and never judged, because on identical code it spikes 1.1 to 3.3 times at single steps.
 
-How wide the loss checks are depends on the model, since each band widens with the base's own scatter. Between
-identical launches on one 8x B300 node, the mean loss over steps 2 to the end moved 0.09% on gpt-oss-20b at EP8, 0.03%
-on Nemotron 3.5 Lightning at EP8 and 0.02 to 0.08% on Qwen3-4B, so the 0.5% floor sets their `loss_mean` band. It
-moved 1.2 to 1.7% on Gemma 4 26B-A4B at EP8, which widens that row's band to about 5% on each side of the base range
-(three times 1.7%, computed).
+The loss checks are fitted to identical launches on one 8x B300 node in the Halo 1.3.0 image. The spread below is
+the largest value less the smallest over the median, and the worst step is the widest of steps 3 to the end:
 
-One step's loss moved up to 0.6% on gpt-oss-20b, 2.5% on Qwen3-4B and 5.1% on Gemma 4. `loss_band` therefore keeps
-its 5% floor on the first two and widens to about 10% on Gemma 4 (twice 5.1%, computed). On Gemma 4 the training
-checks rest on the first steps: a learning rate scaled by 1.25 on `gemma4-26b-a4b-sft-ep2` failed `loss_band` at step
-2 and passed `loss_mean`, so a change that acts only in later steps can pass there. `full_determinism` would narrow
-the scatter, but it measures a slower path, so the rows leave it off.
+| Row, point | Launches | Mean of steps 2 to the end | Step 2 | Worst step | `loss_band_floor` |
+|---|---|---|---|---|---|
+| `gemma4-26b-a4b-sft-ep2`, 1024x1 | 24 | 2.85% | 1.52% | 19.3% | 0.245 |
+| `gpt-oss-20b-sft-ep2`, 1024x1 | 24 | 1.17% | 1.10% | 7.0% | 0.09 |
+| `qwen3-4b-sft-1gpu`, 1024x1 | 19 | 0.30% | 0.27% | 8.3% | 0.105 |
+| `gpt-oss-20b-sft-ep8`, 1024x1 | 8 | 0.48% | 0.56% | 2.2% | 0.05 |
+| `gpt-oss-20b-sft-ep8`, 4096x1 | 27 | 0.15% | 0.28% | 0.70% | 0.05 |
+| `qwen3-4b-sft-1gpu`, 4096x1 | 74 | 0.08% | 0.32% | 2.8% | 0.05 |
+| `gemma4-26b-a4b-sft-ep8`, 4096x1 | 6 | 1.67% | 0.27% | 5.1% | none |
+| `gpt-oss-20b-offline-grpo-ep8`, 6144x8 | 12 | 1.73% | 0.61% | no band | none |
 
-On `qwen3-4b-sft-1gpu`, a learning rate scaled by 1.5, 1.25 or 1.1 failed `loss_mean`, a reversed data order failed
-`batch_digests`, `order`, `step1_loss` and `loss_band`, and another attention kernel that trained the same tokens
-passed every check.
+Each `loss_band_floor` is 1.25 times its row's worst step, rounded up to 0.5% and never under 5%. `k` is the 99th
+percentile of what draws of 3 and of 5 identical launches per side needed; at 3 against 3 it sits near Student's t at
+1% with 4 degrees of freedom, 4.60. Step 2 keeps one rule at every point, because it scatters 1.5% at most while a
+later step scatters up to 19%, and every learning-rate change tried at 1,024 tokens moved step 2 outside the range of
+the identical launches.
+
+Under these rules identical code failed `loss_mean` in under 1% of draws and `loss_band` in none, at every row and
+point above. The worst were Gemma 4 EP2 at 1,024 tokens, 0.5% of 20,000 draws of 3 repeats per side and 0.8% at 5,
+and the gpt-oss-20b offline GRPO row, 0.6% and 0.8% of every split. On 8 identical launches of the gpt-oss-20b
+embedding row, `embed/mrr` and `embed/std` spread 0.74% and 1.21%, and the log-probability sums of 8 SMPO launches
+0.78%. No split of 3 against 3 failed `signals`, where the 0.5% floor `loss_mean` uses failed 18.8% and 6.8% of them.
+
+Heads with a learning rate scaled by 1.1, 1.25 or 1.5, or with every second optimizer step skipped, failed a loss
+check in every draw on `qwen3-4b-sft-1gpu` at 1,024 and 4,096 tokens, `gemma4-26b-a4b-sft-ep2` at 1,024 and 4,096
+tokens and `gpt-oss-20b-sft-ep2` at 1,024 tokens, but for one. On `gpt-oss-20b-sft-ep2` at 1,024 tokens a learning
+rate scaled by 1.1 moved the mean loss 1.37%, about as far as identical launches scatter there, and failed in about
+three of four draws at 3 repeats and in every draw at 5. A reversed data order failed `batch_digests`, `order`,
+`step1_loss`, `loss_band` and `loss_mean`, and another attention kernel and a 20 ms sleep per step passed every
+check. Run `--repeats 5` when your change could move the loss by about as much as the row's identical launches
+scatter.
+
+The constants were fitted and verified on the same launches, all on one B300 node. Another GPU type or a busier host
+can scatter more, and identical code may then fail more often than 1 in 100. Only the six points the table gives a
+floor have one. At any other point the steps from 3 on get 35 base ranges, which leaves step 2 and `loss_mean` to
+catch a change. Judged as if their rows gave no floor, the controls above at 1,024 tokens failed in about the same
+share of draws, 76% for the learning rate scaled by 1.1 on `gpt-oss-20b-sft-ep2` and every draw for the rest. A
+learning rate scaled by 1.25 on `gemma4-26b-a4b-sft-ep2` at 4,096 tokens failed `loss_band` at step 2 alone and passed
+`loss_mean`, so on Gemma 4 a change that acts only in later steps can pass. No changed update was tried on an 8-GPU
+row, an offline GRPO row or a row that checks `signals`. `full_determinism` would narrow the scatter, but it
+measures a slower path, so the rows leave it off.
 
 A CPU row has three checks. `batch_digests` holds one digest per 256 output rows, so one changed id, a moved row
 boundary or a swapped row fails it. `inputs` fails unless every repeat used the same tokenizer, sample, worker count,
@@ -512,4 +548,5 @@ It does not enforce the following, so a rerun on a clean machine sets each one u
 4. Run `pytest -m cpu tests/cpu/benchmarks/` in the image. `test_reference_configs.py` parses every config with its
    script's own parser at the row's rank count and checks its layout, its recipe and its protocol block.
 5. Run `data`, then an A/A `run` with the base set to your own commit on the target GPUs: every check passes and every
-   speedup is 1.0.
+   speedup is 1.0. Where identical launches of a point fail `loss_band` after step 2, measure 8 or more of them and
+   give the point a `loss_band_floor` the way [How a point is judged](#how-a-point-is-judged) derives one.
