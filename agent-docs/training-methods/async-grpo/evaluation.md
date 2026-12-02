@@ -90,7 +90,7 @@ A score left with no sample reads `nan`.
 
 `--output_path <path.json>` dumps per-example results: `group`, `id`, and per sample `reward`, `success`, `stats`, `error` or `generation_error` where set, plus any recorded trajectory.
 
-`--save_trajectories <path.jsonl>` records the full run; `--trajectory_dir <folder>`, which it excludes, auto-names one file per run: `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (other than `harness`) and any contest selection.
+`--save_trajectories <path.jsonl>` records the full run, each assistant turn without its reasoning unless `--save_reasoning` keeps it under both `thinking` and `reasoning_content` (the meta line records which); `--trajectory_dir <folder>`, which it excludes, auto-names one file per run: `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (other than `harness`) and any contest selection. Either flag given an empty path, or `--save_reasoning` with neither, stops the run before its environment is built.
 
 Line 1 is a `meta` record of the run's contract: model, env type, dataset/config/split, effective `max_turns`, `rollout`, `training_config`, `system_prompt`, tool schemas, and for coding the adapter, contest `selection`, language, `eval_protocol`, effort and `env_grading`.
 

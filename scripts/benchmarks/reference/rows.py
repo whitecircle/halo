@@ -30,7 +30,7 @@ TRAINING_PLACEHOLDERS = frozenset(
 PREPARATION_PLACEHOLDERS = frozenset({"REF_ROOT", "REF_DATA", "REF_MODEL_DIR", "REF_OUT", "REF_OUTPUT_DIR"})
 LAUNCH_PLACEHOLDERS = TRAINING_PLACEHOLDERS | PREPARATION_PLACEHOLDERS
 # Set per launch beside the placeholders, so a row's env may not name them either.
-DRIVER_ENV = LAUNCH_PLACEHOLDERS | {"HF_DATASETS_CACHE", "PYTHONPATH"}
+DRIVER_ENV = LAUNCH_PLACEHOLDERS | {"HF_DATASETS_CACHE", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"}
 # Local paths exported before the run (a converted checkpoint).
 LOCAL_PATH_PLACEHOLDERS = frozenset({"REF_MISTRAL4_BF16"})
 PLACEHOLDER = re.compile(r"\$\{(REF_[A-Z0-9_]+)\}")
@@ -58,8 +58,9 @@ ROW_FIELDS = (
     "status",
     "notes",
 )
-# Fields a row may leave out: the variables its launch sets, and the bounds of its largest-batch search.
-OPTIONAL_ROW_FIELDS = ("env", "max_batch_tokens", "min_batch", "signals")
+# Fields a row may leave out: the variables its launch sets, the bounds of its largest-batch search, the scalars of its
+# signals check and the floors of its loss band from step 3 at the points its own identical launches measured.
+OPTIONAL_ROW_FIELDS = ("env", "max_batch_tokens", "min_batch", "signals", "loss_band_floor")
 CATEGORIES = ("step-time", "data-processing", "tokenization", "rl", "weight-sync")
 # preparation: one CPU process of preparation.py, which times Halo's data preparation; it trains nothing and uses no
 # GPU. compose: a trainer beside rollout servers a person starts; the row's notes are its commands.
@@ -113,6 +114,8 @@ RATE_KEYS = {
     "samples": "samples_per_second_per_gpu",
     **{PREPARATION_UNITS[mode]: key for mode, key in _script_constant(PREPARATION_SCRIPT, "RATE_KEYS").items()},
 }
+# A preparation row's unit and the key of the seconds preparation.py's clock ran in that mode.
+CLOCK_KEYS = {PREPARATION_UNITS[mode]: key for mode, key in _script_constant(PREPARATION_SCRIPT, "CLOCK_KEYS").items()}
 # The variables preparation.py records with each launch: its worker count and thread settings.
 PREPARATION_ENV = _script_constant(PREPARATION_SCRIPT, "RECORDED_ENV")
 
@@ -274,6 +277,24 @@ def _check_problems(row: Mapping) -> list[str]:
     return problems
 
 
+def _loss_band_floor_problems(row: Mapping, points: Sequence[Point]) -> list[str]:
+    """A row's ``loss_band_floor`` maps the key of one of its points with a fixed batch to a fraction of the loss, and
+    only a row that lists loss_band declares one: a ``batch: max`` point is judged under the batch the search finds."""
+    if "loss_band_floor" not in row:
+        return []
+    floors = row["loss_band_floor"]
+    if not isinstance(floors, Mapping) or not floors:
+        return [f"loss_band_floor {floors!r} is not a mapping of point keys to floors: leave it out for no floor"]
+    problems = [] if "loss_band" in row["checks"] else ["loss_band_floor is set on a row that does not list loss_band"]
+    fixed = [point.key for point in points if point.batch != "max"]
+    for key, floor in floors.items():
+        if key not in fixed:
+            problems.append(f"loss_band_floor names {key!r}, not one of the row's points with a fixed batch {fixed}")
+        if isinstance(floor, bool) or not isinstance(floor, int | float) or not 0 < floor < 1:
+            problems.append(f"loss_band_floor at {key} is {floor!r}, not a fraction of the loss between 0 and 1")
+    return problems
+
+
 def _dataset_problems(dataset: Mapping, method: str) -> list[str]:
     """A training row's dataset may name one ``file`` of its repo and pin the ``sha256`` of the row's canonical file;
     a rollout row pins it, since its canonical file is the training set."""
@@ -341,6 +362,7 @@ def _row_problems(row: Mapping, root: Path) -> list[str]:
     except (TypeError, ValueError) as error:
         problems.append(str(error))
     else:
+        problems += _loss_band_floor_problems(row, points)
         limit = row.get("max_batch_tokens")
         searched = [point.seq for point in points if point.batch == "max"]
         if limit is not None and (not isinstance(limit, int) or any(seq > limit for seq in searched)):
@@ -363,8 +385,9 @@ def _row_problems(row: Mapping, root: Path) -> list[str]:
 def validate_rows(entries: Sequence[Mapping], root: Path = REPO_ROOT) -> dict[str, dict]:
     """The rows by id. A missing or unknown field, a duplicate id, an unknown category, launcher, status or
     placeholder, checks the row's kind does not know or that lack the one it always lists, a malformed dataset file or
-    sha256, too few steps for a measured window, an env that sets a per-launch variable, a malformed point, a missing
-    script or config, a config that loads another model or pins another revision, or a preparation row that breaks
+    sha256, too few steps for a measured window, an env that sets a per-launch variable, a malformed point, a
+    ``loss_band_floor`` that breaks :func:`_loss_band_floor_problems`'s rules, a missing script or config, a config
+    that loads another model or pins another revision, or a preparation row that breaks
     :func:`_preparation_row_problems`'s rules raises, naming every problem."""
     rows, problems = {}, []
     for index, row in enumerate(entries):

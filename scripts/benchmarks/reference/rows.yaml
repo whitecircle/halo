@@ -35,10 +35,15 @@
 #   min_batch   the batch the search starts from, 1 unless set (a row whose method has no loss at batch 1)
 #   signals     scalars the trainer logs at every step that the signals check holds to the base, for a row whose loss
 #               scatters too much between identical launches to be judged
+#   loss_band_floor  {<seq>x<batch>: floor} at points of the row with a fixed batch: from step 3 on, loss_band widens
+#               each step's base range by this fraction of its median or twice the range, whichever is larger. A
+#               value comes from the row's own identical launches at that point, and a point without one widens by
+#               5% or 35 times the range (agent-docs/optimization/reference-benchmarks.md, How a point is judged)
 #   checks      what every repeat of the head must match on the base: batch_digests (each micro-batch trains what the
 #               base's did, and each trained row is a canonical row with its labels; for a preparation row, every
-#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the mean
-#               loss of steps 2 to the end) and signals (the mean of each signal over every step). An rl or
+#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the head
+#               launches' average mean loss of steps 2 to the end, against the base launches') and signals (the mean
+#               of each signal over every step). An rl or
 #               weight-sync row checks instead workload (every launch ran the same arguments), reward, logprob_gap
 #               (the trainer-engine gap) and generation_length (window means over the measured steps, each against
 #               the base's launches). Every repeat of a training row, either side, must also log a finite loss at
@@ -207,6 +212,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.05, 4096x1: 0.05}
     max_batch_tokens: 49152
     status: ready
     fits: >-
@@ -233,6 +239,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.09}
     status: ready
     fits: Not measured. The docs give no figure for ep2 on two GPUs with gradient checkpointing off.
     notes: >-
@@ -273,6 +280,7 @@ rows:
     model: {id: google/gemma-4-26B-A4B-it, revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.245}
     status: ready
     fits: >-
       2x B300, EP2, no gradient checkpointing, the protocol config this row derives from: 101.8 GiB at 2,048 tokens,
@@ -403,6 +411,7 @@ rows:
     model: {id: Qwen/Qwen3-4B-Instruct-2507, revision: cdbee75f17c01a7cc42f958dc650907174af0554}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.105, 4096x1: 0.05}
     status: ready
     fits: >-
       One B300 without gradient checkpointing, Liger and FA4, batch 4: 102 GiB at 4,096 tokens and 181 GiB at 8,192
@@ -789,7 +798,7 @@ rows:
     points:
       - {seq: 4096, batch: 4}
     steps: 100
-    checks: [batch_digests]
+    checks: [batch_digests, step1_loss]
     status: ready
     fits: Not measured.
     notes: >-
@@ -813,7 +822,7 @@ rows:
       - {seq: 2048, batch: max}
     max_batch_tokens: 49152
     steps: 100
-    checks: [batch_digests]
+    checks: [batch_digests, step1_loss]
     status: ready
     fits: Not measured.
     notes: >-
@@ -840,7 +849,7 @@ rows:
     steps: 100
     max_batch_tokens: 24576
     signals: [embed/mrr, embed/std]
-    checks: [batch_digests, signals]
+    checks: [batch_digests, step1_loss, signals]
     status: ready
     fits: Not measured.
     notes: >-
@@ -993,7 +1002,7 @@ rows:
     steps: 100
     max_batch_tokens: 24576
     signals: [embed/mrr, embed/std]
-    checks: [batch_digests, signals]
+    checks: [batch_digests, step1_loss, signals]
     status: ready
     fits: Not measured.
     notes: As gpt-oss-20b-embedding-ep8, with the recipe's SDPA and moe_balancing none.
@@ -1219,7 +1228,8 @@ rows:
 
   # ---------------- data-processing and tokenization: CPU rows, one pair per tokenizer ----------------
   # Figures: preparation.py in the Halo 1.3.0 image, 16 workers on 16 pinned CPUs of a busy shared host, cold every
-  # run.
+  # run. The tokenization figures are over the tokenize stage alone; the clock also takes in the tokenizer and sample
+  # loads, 1.7 to 3.3 s per launch at 8 workers.
   - id: gpt-oss-20b-data-processing-cpu16
     <<: *preparation_row
     category: data-processing
@@ -1231,10 +1241,11 @@ rows:
       21,652 packed rows, 88,351,955 tokens.
     notes: >-
       The whole bake of prepare_dataset.py --mode text --pack_sequences (bfd) over the 100,000 sample rows at
-      max_length 4,096, in one process. The clock runs from the call into Halo's preparation to the published
-      artifact, the sample's load included; imports, the tokenizer load and a first read of the file that warms the
-      page cache come before it. Judged by input rows per second. The digest covers input_ids and seq_lengths of
-      every output row in order. Text mode applies no chat template: it tokenizes raw text and appends EOS.
+      max_length 4,096, in one process. The clock runs from the call into Halo's preparation until the kit has read
+      the published artifact back, the tokenizer and sample loads included; imports, the config parse and a first
+      read of the sample and tokenizer files that warms the page cache come before it. Judged by input rows per
+      second. The digest covers input_ids and seq_lengths of every output row in order. Text mode applies no chat
+      template: it tokenizes raw text and appends EOS.
 
   - id: gpt-oss-20b-tokenization-cpu16
     <<: *preparation_row
@@ -1246,11 +1257,12 @@ rows:
       CPU only. 3 runs: 4.98 to 5.71 M tokens/s (spread 12.7%), 17.6 to 20.2 s per tokenize stage, about 32 s per
       launch. 100,674,116 tokens.
     notes: >-
-      Halo's tokenize stage alone (tokenize_dataset: the text-mode row map and the rejected-row filter) over the same
-      sample and config as the data-processing row. The clock runs around that call only; the sample's load is timed
-      apart (load_s) and is not in the rate. Judged by tokens per second. The digest covers every row's input_ids in
-      order, so a faster path must emit the same ids bit for bit. tokenizer_backend gigatoken gave the same digest
-      as hf at 20,000 rows, and was not faster.
+      Halo's tokenize stage (tokenize_dataset: the text-mode row map and the rejected-row filter) over the same
+      sample and config as the data-processing row. The clock covers the tree's tokenizer load, the sample's load
+      and that call together, so work moved between them changes nothing; load_s records the loads' share. Imports,
+      the config parse and a first read of the sample and tokenizer files come before it. Judged by tokens per
+      second. The digest covers every row's input_ids in order, so a faster path must emit the same ids bit for bit.
+      tokenizer_backend gigatoken gave the same digest as hf at 20,000 rows, and was not faster.
 
   - id: gemma4-26b-a4b-data-processing-cpu16
     <<: *preparation_row

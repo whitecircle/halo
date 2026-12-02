@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from scripts.benchmarks.reference import launching, provenance
-from scripts.benchmarks.reference.rows import WHOLE_SAMPLE, Point
+from scripts.benchmarks.reference.rows import WHOLE_SAMPLE, Point, sample_path
 from tests.cpu.benchmarks.reference_stand_ins import _calls, _git, _preparation_row, _row
 
 
@@ -166,6 +166,31 @@ def test_stopping_a_launch_whose_child_was_reaped_signals_no_process_that_reuses
     assert _alive(bystander.pid)
 
 
+def test_a_launch_writes_no_bytecode_into_its_tree(tmp_path, monkeypatch):
+    """Bytecode in a tree after a run was then planted there, which the base tree's digests see."""
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    (tmp_path / "module.py").write_text("VALUE = 1\n")
+    command = [sys.executable, "-c", "import module"]
+    assert launching.run_launch(command, tmp_path, {}, tmp_path / "log", timeout=30) == launching.FITS
+    assert not (tmp_path / "__pycache__").exists()
+
+
+def test_a_private_input_is_a_hard_link_or_else_a_copy(tmp_path, monkeypatch):
+    source = tmp_path / "sample.parquet"
+    source.write_bytes(b"rows")
+    linked = tmp_path / "linked" / "input" / source.name
+    launching.create_private_input(source, linked)
+    assert linked.samefile(source)
+
+    def refuse(source, destination):
+        raise OSError(18, "Invalid cross-device link")
+
+    monkeypatch.setattr(launching.os, "link", refuse)
+    copied = tmp_path / "copied" / "input" / source.name
+    launching.create_private_input(source, copied)
+    assert copied.read_bytes() == b"rows" and not copied.samefile(source)
+
+
 def test_render_config_fills_known_placeholders_and_refuses_a_missing_value():
     text = "max_length: ${REF_SEQ}\ndataset: ${REF_DATA}\n"
     assert launching.render_config(text, {"REF_SEQ": "4096", "REF_DATA": "/d"}) == "max_length: 4096\ndataset: /d\n"
@@ -276,6 +301,9 @@ def test_a_preparation_launch_gets_a_short_empty_temp_dir_named_by_its_run_direc
     fake.write_text(FAKE_PREPARATION)
     monkeypatch.setattr(launching, "PREPARATION_SCRIPT", fake)
     job = replace(_job(tmp_path, monkeypatch), row=_preparation_row(), template="", model_dir="/s", resume=False)
+    sample = sample_path(tmp_path, job.row)
+    sample.parent.mkdir(parents=True)
+    sample.write_bytes(b"rows")
     run_dir = tmp_path / "out"
     run_dir = run_dir / ("r" * (150 - len(str(run_dir)) - 1))
     assert len(str(run_dir)) == 150
@@ -287,6 +315,9 @@ def test_a_preparation_launch_gets_a_short_empty_temp_dir_named_by_its_run_direc
         shutil.rmtree(temp)
     assert temp_dirs[0] == launching.resolve_launch_temp_dir(run_dir) and temp_dirs[0] != temp_dirs[1]
     assert len(os.fsencode(temp_dirs[0] / ("s" * 60))) <= 107, "a 60-byte socket name fits under the TMPDIR"
+    first, again = (
+        {key: value for key, value in launched.items() if key != "launch_seconds"} for launched in (first, again)
+    )
     assert first == again and first["left"] == [], "the same, emptied, directory for a relaunch of one run directory"
 
 

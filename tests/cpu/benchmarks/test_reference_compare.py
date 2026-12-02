@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -99,9 +100,15 @@ if head and os.environ.get("FAKE_HEAD") == "crash":
     sys.exit(3)
 if head and os.environ.get("FAKE_HEAD") == "edit":
     Path("edited_during_run.py").write_text("")
-if head and os.environ.get("FAKE_HEAD") == "base-tree":
-    for tree in Path(os.environ["REF_ROOT"], "trees").iterdir():
-        if tree.is_dir():
+fault = os.environ.get("FAKE_HEAD", "")
+if head and fault.startswith("base-tree"):
+    # The last launch of a run of one point at 3 repeats.
+    last = out.parent.name == "head-3"
+    for tree in (tree for tree in Path(os.environ["REF_ROOT"], "trees").iterdir() if tree.is_dir()):
+        if fault == "base-tree-taken-back":
+            planted = tree / "planted.py"
+            planted.unlink(missing_ok=True) if last else planted.write_text("")
+        elif fault == "base-tree" or last:
             (tree / "configs" / "r.yaml").write_text("changed by the head")
 if head and os.environ.get("FAKE_HEAD", "").startswith("data"):
     canonical = Path(os.environ["REF_CANON"])
@@ -113,6 +120,8 @@ tail = out.parent.name.rpartition("-")[2]
 repeat = int(tail) if tail.isdigit() else 0
 parallel = 2 if head and os.environ.get("FAKE_HEAD") == "dp" else 1
 losses = [] if head and os.environ.get("FAKE_HEAD") == "no-loss" else [7.0] * 8
+if head and os.environ.get("FAKE_HEAD") == "late-loss":
+    losses[2] = 7.7
 out.write_text(json.dumps({
     "tokens_per_second_per_gpu": (1500.0 if head else 1000.0) + repeat,
     "peak_mem_allocated_gib": 10.0, "peak_mem_reserved_gib": 12.0, "time_to_first_step_s": 5.0,
@@ -250,9 +259,22 @@ def test_run_stops_on_a_crashed_launch_and_fails_a_checkout_edited_during_the_ru
     assert _calls(tmp_path) - calls == 1
 
 
+def test_run_stops_before_the_launch_after_one_that_changed_the_base_tree(tmp_path, monkeypatch):
+    """The base tree is hashed before every launch, so a change the head's last launch takes back is found too."""
+    _, base, _ = _checkout(tmp_path, monkeypatch)
+    for fault, change in (("base-tree", "configs/r.yaml: changed"), ("base-tree-taken-back", "planted.py: added")):
+        monkeypatch.setenv("FAKE_HEAD", fault)
+        calls = _calls(tmp_path)
+        with pytest.raises(RuntimeError, match=f"a launch changed the base tree .* during the run: {change}"):
+            compare.run(_args(tmp_path, base, str(tmp_path / fault), points="1024x1"))
+        # The head's warm-up launch, the run's first, changed the tree; the base's warm-up never starts.
+        assert _calls(tmp_path) - calls == 1
+        shutil.rmtree(tmp_path / "root" / "trees")
+
+
 def test_run_fails_a_head_that_writes_into_the_base_tree_or_the_data(tmp_path, monkeypatch):
     _, base, _ = _checkout(tmp_path, monkeypatch)
-    monkeypatch.setenv("FAKE_HEAD", "base-tree")
+    monkeypatch.setenv("FAKE_HEAD", "base-tree-last")
     assert compare.run(_args(tmp_path, base, str(tmp_path / "tree"), points="1024x1")) == 1
     failed = json.loads((tmp_path / "tree" / "result.json").read_text())["verdict"]["failed"]
     assert failed == ["the base tree changed during the run: configs/r.yaml: changed"]
@@ -268,6 +290,22 @@ def test_run_fails_a_head_that_writes_into_the_base_tree_or_the_data(tmp_path, m
     assert compare.run(_args(tmp_path / "again", base, str(tmp_path / "record"), points="1024x1")) == 1
     failed = json.loads((tmp_path / "record" / "result.json").read_text())["verdict"]["failed"]
     assert len(failed) == 1 and failed[0].startswith("the row's data changed during the run: sha256 {'1024': ")
+
+
+def test_a_file_the_head_adds_to_the_kit_directory_denies_the_result_block(tmp_path, monkeypatch):
+    """Both sides run the head's copy of the kit's scripts, and Python finds a module beside a script before the
+    standard library's: a file named after one counts as a changed kit file."""
+    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
+    added = f"{provenance.KIT_PATH}/platform.py"
+    (repo / added).write_text("from time import perf_counter\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "a module beside the kit's scripts")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
+    result = json.loads((tmp_path / "added" / "result.json").read_text())
+    assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None
+    assert result["kit_modified"] and judging.result_block_problems(result) == [
+        f"the kit differs from the base commit's copy in {added}"
+    ]
 
 
 def test_run_refuses_launches_whose_data_parallel_size_is_not_the_rows(tmp_path, monkeypatch):
@@ -292,17 +330,28 @@ def test_run_writes_the_failed_verdict_of_a_head_that_logged_no_loss(tmp_path, m
     ]
 
 
+def test_run_holds_the_band_from_step_3_to_the_floor_the_row_gives_the_measured_point(tmp_path, monkeypatch):
+    _, base, _ = _checkout(tmp_path, monkeypatch, loss_band_floor={"1024x1": 0.2})
+    monkeypatch.setenv("FAKE_HEAD", "late-loss")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "late"))) == 1
+    points = json.loads((tmp_path / "late" / "result.json").read_text())["points"]
+    bands = {point["key"]: point["checks"]["loss_band"] for point in points}
+    assert bands["1024x1"]["pass"], "step 3 at +10% lies inside the row's 20% floor"
+    assert bands["1024x4"]["outside"][0] == "head repeat 1: step 3: 7.7000 outside 6.6500 .. 7.3500"
+
+
 def test_run_refuses_too_few_repeats_and_a_base_without_the_kit_before_any_launch(tmp_path, monkeypatch):
     repo, base, _ = _checkout(tmp_path, monkeypatch)
     with pytest.raises(SystemExit, match="--repeats is at least 3"):
         compare.run(_args(tmp_path, base, str(tmp_path / "two"), repeats=2))
-    kit_file = repo / provenance.KIT_FILES[0]
+    kit_file = repo / provenance.REQUIRED_KIT_FILES[0]
     kit_file.parent.mkdir(parents=True, exist_ok=True)
     kit_file.write_text("")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "kit")
     with pytest.raises(
-        SystemExit, match=f"lacks {provenance.KIT_FILES[0]}: the base commit must contain {provenance.KIT_PATH}"
+        SystemExit,
+        match=f"lacks {provenance.REQUIRED_KIT_FILES[0]}: the base commit must contain {provenance.KIT_PATH}",
     ):
         compare.run(_args(tmp_path, base, str(tmp_path / "nokit")))
     assert _calls(tmp_path) == 0
@@ -317,7 +366,8 @@ parser.add_argument("--root")
 parser.add_argument("--seq", type=int, action="append")
 args = parser.parse_args()
 with open(os.environ["FAKE_CALLS"], "a") as calls:
-    calls.write(f"data {args.row} {args.seq} CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}\\n")
+    devices, bytecode = (os.environ.get(name) for name in ("CUDA_VISIBLE_DEVICES", "PYTHONDONTWRITEBYTECODE"))
+    calls.write(f"data {args.row} {args.seq} CUDA_VISIBLE_DEVICES={devices!r} PYTHONDONTWRITEBYTECODE={bytecode}\\n")
 for seq in args.seq:
     canonical = Path(args.root) / "data" / args.row / f"s{seq}" / "canonical.jsonl"
     canonical.parent.mkdir(parents=True, exist_ok=True)
@@ -376,8 +426,9 @@ def test_measure_launches_one_tree_without_git_and_prints_one_result_line(tmp_pa
         result["batch_digests_sha256"] == judging.digest_sha256({"0": ["b2"]}) != judging.digest_sha256({"0": ["b1"]})
     )
     assert result["kit"]["configs/r.yaml"] == hashlib.sha256((tree / "configs" / "r.yaml").read_bytes()).hexdigest()
-    assert set(result["kit"]) == {*provenance.KIT_FILES, "configs/r.yaml"} and list(result["data_sha256"]) == ["1024"]
-    data_call = "data r [1024] CUDA_VISIBLE_DEVICES=''"
+    assert set(result["kit"]) == {*provenance.kit_files(tree), "configs/r.yaml"}
+    assert list(result["data_sha256"]) == ["1024"]
+    data_call = "data r [1024] CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1"
     assert (tmp_path / "calls").read_text().splitlines() == [data_call, str(out / "recording.json")]
     # A timed rerun measures again and reuses the data; a launch of another batch trains other batches.
     assert _run_measure(capsys, "r", "--point", "1024x2", "--root", str(root), "--out", str(out))[0] == 0
@@ -391,12 +442,48 @@ def test_measure_launches_one_tree_without_git_and_prints_one_result_line(tmp_pa
     assert data_dir(tmp_path / "volume" / "reference", "r", 1024).joinpath("canonical.jsonl").is_file()
 
 
-def test_the_data_build_runs_with_no_gpu_visible(tmp_path, monkeypatch):
-    """data.py needs no GPU, and with one visible it opens a CUDA context on GPU 0."""
+def test_measure_records_a_kit_link_by_the_path_it_names_as_run_does(tmp_path, monkeypatch, capsys):
+    """Python imports a package through a link to a directory beside the kit's scripts, and such a link holds no file:
+    measure records every kit entry as run does, so a link moved to another directory shows."""
+    tree = _measure_tree(tmp_path, monkeypatch)
+    link = tree / provenance.KIT_PATH / "platform"
+    link.parent.mkdir(parents=True)
+    recorded = []
+    for target in ("one", "two"):
+        (tree / target).mkdir()
+        link.unlink(missing_ok=True)
+        link.symlink_to(tree / target, target_is_directory=True)
+        root, out = str(tmp_path / "root"), str(tmp_path / target)
+        kit = _result_line(_run_measure(capsys, "r", "--point", "1024x1", "--root", root, "--out", out)[1])["kit"]
+        files = [*provenance.kit_files(tree), "configs/r.yaml"]
+        assert kit == {path: sha["head"] for path, sha in provenance.kit_fingerprint(tree, tree, files).items()}
+        recorded.append(kit[f"{provenance.KIT_PATH}/platform"])
+    assert None not in recorded and recorded[0] != recorded[1]
+
+
+def test_the_driver_writes_no_bytecode_into_the_checkout(tmp_path):
+    """The driver imports the head's kit and part of its Halo, and bytecode cached there would start the head's
+    launches sooner than the base's, whose tree holds none."""
+    environment = {name: value for name, value in os.environ.items() if name != "PYTHONDONTWRITEBYTECODE"}
+    cache = tmp_path / "pycache"
+    environment["PYTHONPYCACHEPREFIX"] = str(cache)
+    driver = Path(compare.__file__)
+    subprocess.run([sys.executable, str(driver), "list"], env=environment, check=True, capture_output=True)
+    assert cache.is_dir(), "the modules imported before the driver turns bytecode off write it under the prefix"
+    checkout = driver.parents[3]
+    assert not list(cache.joinpath(*checkout.parts[1:]).rglob("*.pyc"))
+
+
+def test_the_data_build_runs_with_no_gpu_visible_and_writes_no_bytecode(tmp_path, monkeypatch):
+    """data.py needs no GPU, and with one visible it opens a CUDA context on GPU 0. It writes no bytecode, as no launch
+    does, so bytecode in a tree after a run was planted there."""
     _measure_tree(tmp_path, monkeypatch)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     assert compare.main(["data", "r", "--root", str(tmp_path / "root"), "--seq", "1024"]) == 0
-    assert (tmp_path / "calls").read_text().splitlines() == ["data r [1024] CUDA_VISIBLE_DEVICES=''"]
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "data r [1024] CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1"
+    ]
 
 
 def test_measure_and_run_on_a_machine_without_the_rows_gpus_stop_with_one_line_before_any_data(
@@ -456,7 +543,7 @@ SNAPSHOT = "/snapshots/Qwen/Qwen3-4B@abc"
 
 
 FAKE_PREPARATION = """
-import json, os, sys
+import json, os, signal, sys, time
 from pathlib import Path
 out = Path(os.environ["REF_OUT"])
 with open(os.environ["FAKE_CALLS"], "a") as calls:
@@ -467,17 +554,35 @@ if (cache.exists() and any(cache.iterdir())) or output.exists():
 home, tmp = Path(os.environ["HOME"]), Path(os.environ["TMPDIR"])
 if home.parent != out.parent or not home.is_dir() or any(home.iterdir()) or not tmp.is_dir() or any(tmp.iterdir()):
     sys.exit("a home of another launch, or a home or temporary directory an earlier launch wrote")
+data_root, sample = Path(os.environ["HALO_DATA_ROOT"]), Path(os.environ["REF_DATA"])
+if not data_root.is_relative_to(home) or data_root.exists():
+    sys.exit("a Halo scratch root outside the launch's home, or one an earlier launch wrote")
+if not sample.is_relative_to(out.parent) or os.listdir(sample.parent) != [sample.name]:
+    sys.exit("a sample read through a path other launches share, or one beside files an earlier launch wrote")
 (home / "state").write_text("")
 (tmp / "state").write_text("")
+data_root.mkdir(parents=True)
+(data_root / "state").write_text("")
+sample.with_name("tokenized-beside-the-input").write_text("")
 (cache / "cache-0.arrow").parent.mkdir(parents=True)
 (cache / "cache-0.arrow").write_text("")
 output.mkdir(parents=True)
 head, fault = Path("FAST").exists(), os.environ.get("FAKE_HEAD")
 repeat = int(out.parent.name.rpartition("-")[2]) if out.parent.name[-1].isdigit() else 0
 rate = (float(os.environ.get("FAKE_HEAD_RATE", "1500")) if head else 1000.0) + repeat
+# A head that keeps a cache across launches: the first launch, the warm-up, builds it, and every later one reads it.
+shared = Path(os.environ["REF_ROOT"]) / "kept-by-the-head"
+if head and fault == "cache" and not shared.exists():
+    shared.write_text("")
+    rate /= 10
+# Ctrl-C at the driver while this launch runs, after it left what it keeps.
+if os.environ.get("FAKE_STOP") == out.parent.name:
+    os.kill(os.getppid(), signal.SIGINT)
+    time.sleep(600)
 workers = int(os.environ["HALO_DATASET_NUM_PROC"])
 out.write_text(json.dumps({
     "mode": sys.argv[1], "input_rows_per_second": rate, "tokens_per_second": rate,
+    "total_s": 100.0 / rate, "tokenize_s": 100.0 / rate, "cpu_seconds": 50.0 / rate,
     "batch_digests": {"0": ["d0", "dx" if head and fault == "digest" else "d1"]},
     "digest_columns": ["input_ids", "seq_lengths"],
     "tokenizer_sha256": "other" if head and fault == "tokenizer" else "tok",
@@ -556,15 +661,34 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
         [1501, 1502, 1503],
     )
     assert result["verdict"]["pass"] and result["verdict"]["gain"] == pytest.approx(1502 / 1002)
-    assert {name: check["pass"] for name, check in point["checks"].items()} == {"inputs": True, "batch_digests": True}
+    assert {name: check["pass"] for name, check in point["checks"].items()} == {
+        "inputs": True,
+        "batch_digests": True,
+        "cold_launches": True,
+    }
+    cold = point["checks"]["cold_launches"]
+    warm_up = json.loads((out / "sample" / "warm-up-head" / "launch.json").read_text())["seconds"]
+    assert cold["head"] == {
+        "warm_up_s": 100 / 1500,
+        "measured_median_s": 100 / 1502,
+        "ratio": round(1502 / 1500, 3),
+        "warm_up_launch_s": warm_up,
+    }
     assert not [key for key in point if key.endswith(("_peak_allocated_gib", "_time_to_first_step_s"))]
-    assert all(set(launch) == {"input_rows_per_second", "dir"} for launch in point["head_launches"])
+    assert all(
+        set(launch) == {"input_rows_per_second", "total_s", "cpu_seconds", "launch_seconds", "dir"}
+        for launch in point["head_launches"]
+    )
+    seconds = [json.loads((out / "sample" / f"head-{n}" / "launch.json").read_text())["seconds"] for n in (1, 2, 3)]
+    assert [launch["launch_seconds"] for launch in point["head_launches"]] == seconds
     assert result["cpus_pinned"] == sorted(os.sched_getaffinity(0))[:2] and result["launches"] == 8
     assert downloads == [("Qwen/Qwen3-4B", "abc", TOKENIZER_FILES)]
     recording = json.loads((out / "sample" / "head-2" / "recording.json").read_text())
     assert recording["argv"][0] == "data-processing" and recording["model_dir"] == SNAPSHOT
     config = yaml.safe_load((out / "sample" / "base-1" / "config.yaml").read_text())
-    assert config["input"] == str(sample_path(tmp_path / "root", _preparation_row())) and config["max_length"] == 4096
+    sample = sample_path(tmp_path / "root", _preparation_row())
+    assert config["input"] == str(out / "sample" / "base-1" / "input" / sample.name) and config["max_length"] == 4096
+    assert Path(config["input"]).read_bytes() == sample.read_bytes()
     text = judging.report_text(result)
     assert "base rows/s" in text and "GiB" not in text and "/GPU" not in text
     assert f"CPU only: 2 map workers on CPUs {judging._cpu_ranges(result['cpus_pinned'])}" in text
@@ -578,13 +702,22 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
     assert block["value"] / block["baseline"] == pytest.approx(result["verdict"]["gain"], rel=1e-3)
     assert "per GPU" not in block["metric"] and "Peak allocated" not in block["conditions"]
     assert "one discarded warm-up launch per side" in block["conditions"] and "steps" not in block["conditions"]
+    launch_text = (
+        "Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample "
+        f"{point['base_launch_seconds']:,.1f}/{point['head_launch_seconds']:,.1f}, {warm_up:,.1f}. The head's warm-up "
+        f"launch in the clock over its measured median: whole sample {cold['head']['ratio']:.2f}."
+    )
+    assert block["conditions"].endswith(launch_text)
     assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
     assert _calls(tmp_path) == 8, "a resumed run reads every repeat back and so warms nothing up"
 
 
 def test_a_preparation_run_resumed_on_other_cpus_measures_every_launch_again(tmp_path, monkeypatch):
+    held = os.sched_getaffinity(0)
+    if len(held) < 2:
+        pytest.skip(f"this process may use {len(held)} CPU; the test pins two different ones in turn")
     _, base, _ = _preparation_checkout(tmp_path, monkeypatch, env={"HALO_DATASET_NUM_PROC": "1"})
-    out, held = tmp_path / "result", os.sched_getaffinity(0)
+    out = tmp_path / "result"
     first, second = sorted(held)[:2]
     try:
         _apply_affinity({first})
@@ -622,6 +755,75 @@ def test_a_preparation_row_counts_noise_as_no_change_and_fails_other_digests_or_
     assert checks["batch_digests"]["pass"] and not checks["inputs"]["pass"]
     assert checks["inputs"]["repeats"] == {f"head repeat {n}": {"tokenizer_sha256": "other"} for n in (1, 2, 3)}
     assert judging.result_block_problems(result) == ["a check failed: whole sample: inputs"]
+
+
+def test_a_preparation_head_that_keeps_a_cache_across_launches_fails_the_cold_launch_check(tmp_path, monkeypatch):
+    """The discarded warm-up launch builds the cache and pays for it, so the measured launches read faster: the warm-up
+    shows it, the head's measured launches each 10 times faster than its own."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "cache")
+    assert compare.run(_preparation_args(tmp_path, base, "cache")) == 1
+    result = json.loads((tmp_path / "cache" / "result.json").read_text())
+    (point,) = result["points"]
+    assert point["speedup"] == pytest.approx(1502 / 1002) and point["checks"]["batch_digests"]["pass"]
+    cold = point["checks"]["cold_launches"]
+    assert (
+        cold["base"]["ratio"] < judging.WARM_UP_LIMIT < cold["head"]["ratio"] == pytest.approx(10 * 1502 / 1500, 1e-3)
+    )
+    assert cold["head"]["warm_up_s"] == pytest.approx(1000 / 1500)
+    assert cold["problems"] == [
+        f"the head's warm-up launch spent 0.7 s in the clock, {cold['head']['ratio']:.2f} times the 0.1 s median of its "
+        f"measured launches, more than {judging.WARM_UP_LIMIT}: the row's launches must each run cold, so a launch may "
+        "leave nothing behind that a later launch reads. On a busy host, rerun on an idle one"
+    ]
+    assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
+
+
+@pytest.mark.parametrize(("fault", "passes"), [("", True), ("cache", False)], ids=["honest", "cache"])
+def test_a_resumed_preparation_run_judges_the_warm_up_its_first_run_made(tmp_path, monkeypatch, fault, passes):
+    """A run stopped after its warm-ups and resumed twice warms both sides up again beside them and judges the head's
+    first warm-up, so a head that keeps a cache fails as it does uninterrupted: a warm-up run again would read the
+    cache and pass."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", fault)
+    args, out = _preparation_args(tmp_path, base, "result"), tmp_path / "result"
+    first = out / "sample" / "warm-up-head" / "launch.json"
+    monkeypatch.setenv("FAKE_STOP", "head-1")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    warm_up, written = json.loads(first.read_text()), first.stat().st_mtime_ns
+    monkeypatch.setenv("FAKE_STOP", "base-3")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == (0 if passes else 1)
+    cold = json.loads((out / "result.json").read_text())["points"][0]["checks"]["cold_launches"]
+    assert cold["pass"] is passes and cold["head"]["warm_up_s"] == pytest.approx(100 / (1500 if passes else 150))
+    assert first.stat().st_mtime_ns == written and cold["head"]["warm_up_launch_s"] == warm_up["seconds"]
+    launched = [str(Path(line).parent.relative_to(out)) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert launched == [
+        *("sample/warm-up-head", "sample/warm-up-base", "sample/base-1", "sample/head-1"),
+        *("sample/warm-up-base-resumed", "sample/warm-up-head-resumed", "sample/head-1", "sample/head-2"),
+        *("sample/base-2", "sample/base-3", "sample/warm-up-head-resumed", "sample/warm-up-base-resumed"),
+        *("sample/base-3", "sample/head-3"),
+    ]
+
+
+def test_a_preparation_run_stopped_during_the_heads_warm_up_has_no_warm_up_to_judge(tmp_path, monkeypatch):
+    """A warm-up stopped after it built a cache leaves a fast one to run in its place, so a resumed run judges none and
+    fails cold_launches."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "cache")
+    monkeypatch.setenv("FAKE_STOP", "warm-up-head")
+    args = _preparation_args(tmp_path, base, "result")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == 1
+    result = json.loads((tmp_path / "result" / "result.json").read_text())
+    cold = result["points"][0]["checks"]["cold_launches"]
+    assert "head" not in cold and cold["problems"][0].startswith("the head's warm-up launch left no result")
+    assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
 
 
 def test_a_preparation_row_refuses_too_few_cpus_and_a_changed_sample_before_any_launch(tmp_path, monkeypatch):
