@@ -23,6 +23,13 @@ from halo.kernels.gated_delta_backward import (
     uses_torch_gated_backward,
 )
 from halo.model_loading import finalization
+from halo.models.attention.layout import declares_linear_layer_groups
+from tests.common.tiny_models import (
+    TINY_BAILING_LING3_MLA_FAMILY,
+    TINY_BAILING_RING_FAMILY,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+)
 
 # fla's own flags for its #640 check, as on an H100 under the images' Triton 3.6.
 HOPPER_TRITON_3_6 = {"IS_NVIDIA_HOPPER": True, "TRITON_ABOVE_3_4_0": True, "TRITON_ABOVE_3_7_1": False}
@@ -267,6 +274,37 @@ def test_load_says_the_backward_will_raise_when_flas_dispatch_is_disabled(monkey
     (warned,) = [record.getMessage() for record in caplog.records]
     assert "FLA_DISABLE_BACKEND_DISPATCH=1 bypasses" in warned and "raises: unset it" in warned
     assert "runs that kernel in torch" not in warned
+
+
+@pytest.mark.parametrize(
+    ("family", "overrides", "groups", "main", "hopper", "warns"),
+    [
+        (TINY_BAILING_RING_FAMILY, {}, True, True, True, True),
+        (TINY_BAILING_RING_FAMILY, {}, True, False, True, False),
+        (TINY_BAILING_RING_FAMILY, {}, True, True, False, False),
+        (TINY_BAILING_LING3_MLA_FAMILY, {"layer_group_size": 2}, True, True, True, False),
+        (TINY_MOE_FAMILIES["bailing_moe"], {}, False, True, True, False),
+    ],
+    ids=["ring_main_rank", "ring_other_rank", "ring_not_hopper", "ling3_kda_layers", "ling2_softmax_attention"],
+)
+def test_load_names_the_torch_backward_for_rings_lightning_attention(
+    monkeypatch, caplog, family, overrides, groups, main, hopper, warns
+):
+    """Ring's config declares no layer types. Ling 3.0's KDA layers (``layer_group_size: 2``) sit in the same layer
+    groups, and their backward never calls the kernel."""
+    model = tiny_family_model(family, overrides=overrides)
+    assert declares_linear_layer_groups(model.config) is groups
+    monkeypatch.setattr(finalization, "is_global_main_process", lambda: main)
+    monkeypatch.setattr(finalization, "_warned_torch_gated_backward", set())
+    monkeypatch.setattr(fla_backends, "_DISPATCH_DISABLED", False)
+    _set_fla_flags(monkeypatch, **{**HOPPER_TRITON_3_6, "IS_NVIDIA_HOPPER": hopper})
+    with caplog.at_level(logging.WARNING, logger=finalization.__name__):
+        finalization._warn_on_torch_gated_backward(model)
+        finalization._warn_on_torch_gated_backward(model)
+    warned = [record.getMessage() for record in caplog.records if record.name == finalization.__name__]
+    assert len(warned) == (1 if warns else 0)
+    if warns:
+        assert "fla #640" in warned[0] and "runs that kernel in torch" in warned[0]
 
 
 def _rounded_call(seed: int) -> dict:
