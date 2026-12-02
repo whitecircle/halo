@@ -1,7 +1,8 @@
 """Halo's own data preparation measured on CPU, cold on every run: the packed raw-text bake of ``prepare_dataset.py
---mode text --pack_sequences`` (``data-processing``) or its tokenize stage alone (``tokenization``), timed, with a
-digest of every output row. ``fetch`` writes the pinned text sample. Run from the measured tree: ``preparation.py
-<mode> <config.yaml> [--key=value ...]`` (the result goes to ``REF_OUT``) or ``preparation.py fetch <out.parquet>``.
+--mode text --pack_sequences`` (``data-processing``) or its tokenize stage with the loads that feed it
+(``tokenization``), timed and held to the pinned CPUs, with a digest of every output row. ``fetch`` writes the pinned
+text sample. Run from the measured tree: ``preparation.py <mode> <config.yaml> [--key=value ...]`` (the result goes to
+``REF_OUT``) or ``preparation.py fetch <out.parquet>``.
 """
 
 import argparse
@@ -11,9 +12,11 @@ import logging
 import os
 import platform
 import re
+import resource
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -45,8 +48,9 @@ from halo.data.preprocessed.tokenization import tokenize_dataset  # noqa: E402
 from halo.hardware import available_cpu_count  # noqa: E402
 from halo.log import configure_cli_logging  # noqa: E402
 
-# Each mode and the key of the rate it is judged by.
+# Each mode and the key of the rate it is judged by, and of the seconds its clock ran.
 RATE_KEYS = {"data-processing": "input_rows_per_second", "tokenization": "tokens_per_second"}
+CLOCK_KEYS = {"data-processing": "total_s", "tokenization": "tokenize_s"}
 MODES = tuple(RATE_KEYS)
 PREPARATION_SCRIPT = "scripts/before_training/prepare_dataset.py"
 # Map workers when HALO_DATASET_NUM_PROC is unset. Rows per second scales with cores, so a row pins the count and
@@ -70,6 +74,10 @@ SAMPLE_ROWS = 100_000
 OPERATION_LOG = re.compile(r"^\[(?P<operation>.+)\] Main \(rank \d+\)(?P<end>\.\.\.| completed)$")
 READ_CHUNK_BYTES = 1 << 24
 RECORDED_ENV = ("HALO_DATASET_NUM_PROC", "TOKENIZERS_PARALLELISM", "RAYON_NUM_THREADS", "OMP_NUM_THREADS")
+# The CPU seconds the clocked work may use: this many per second per pinned CPU, plus CPU_SECONDS_SLACK for the
+# accounting's grain on a short clock. Work held to its pinned CPUs cannot pass 1 per second per CPU.
+PINNED_CPU_LIMIT = 1.05
+CPU_SECONDS_SLACK = 1.0
 
 
 class OperationClock(logging.Handler):
@@ -233,6 +241,45 @@ def apply_cpu_pin(count: int) -> list[int]:
     return chosen
 
 
+def _descendant_cpu_seconds() -> float:
+    """The CPU seconds every live descendant of this process has used, each with the children it has reaped, from
+    /proc: a worker the measured work has not joined yet. A process that left the tree, by a double fork, is not one."""
+    children, used = defaultdict(list), {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:  # exited between the listing and the read
+            continue
+        pid = int(stat.parent.name)
+        children[int(fields[1])].append(pid)
+        used[pid] = sum(int(ticks) for ticks in fields[11:15])
+    total, pending = 0, list(children[os.getpid()])
+    while pending:
+        pid = pending.pop()
+        total += used[pid]
+        pending += children[pid]
+    return total / os.sysconf("SC_CLK_TCK")
+
+
+def read_cpu_seconds() -> float:
+    """The CPU seconds this process, every child it has reaped and every live descendant have used
+    (:func:`_descendant_cpu_seconds`), so a pool's workers count whether or not the pool is joined when it is read."""
+    usage = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    return sum(item.ru_utime + item.ru_stime for item in usage) + _descendant_cpu_seconds()
+
+
+def verify_cpu_seconds(cpu_seconds: float, seconds: float, pinned: int) -> None:
+    """Raise SystemExit when the clocked work used more CPU seconds than ``pinned`` CPUs give in ``seconds``
+    (:data:`PINNED_CPU_LIMIT`, :data:`CPU_SECONDS_SLACK`): a process or thread of it ran on CPUs past the pin."""
+    limit = PINNED_CPU_LIMIT * pinned * seconds + CPU_SECONDS_SLACK
+    if cpu_seconds > limit:
+        raise SystemExit(
+            f"the measured work used {cpu_seconds:.1f} CPU seconds in {seconds:.1f} s, more than the {limit:.1f} its "
+            f"{pinned} pinned CPUs give: a worker widened its CPU affinity past the pin, so the rate bought more cores "
+            "than the row pins. Keep every process and thread on the CPUs the process starts with"
+        )
+
+
 def require_cold_cache() -> Path:
     """``HF_DATASETS_CACHE``, which must name an absent or empty directory: a cache any earlier run wrote would turn
     the input load and the maps warm."""
@@ -249,7 +296,8 @@ def parse_preparation_config(
     config: str, overrides: Sequence[str], workers: int
 ) -> tuple[PrepareDatasetArguments, PreprocessingConfig]:
     """``prepare_dataset.py``'s arguments from ``config`` and its ``--key=value`` overrides, as its parser reads
-    them, with ``num_proc`` set to ``workers``. Only the packed raw-text bake of a local parquet file is measured."""
+    them, with ``num_proc`` set to ``workers``. Only the packed raw-text bake of a local parquet file with a local
+    tokenizer directory is measured."""
     parser = HaloArgumentParser((PrepareDatasetArguments, PreprocessingConfig))
     values = parser.load_values([config, *overrides])
     if "num_proc" in values:
@@ -261,6 +309,11 @@ def parse_preparation_config(
     if not str(values.get("input", "")).endswith(".parquet") or not Path(values["input"]).is_file():
         raise ValueError(
             f"input must be a local .parquet file (preparation.py fetch writes one), got {values.get('input')!r}"
+        )
+    if not Path(str(values.get("model_name_or_path", ""))).is_dir():
+        raise ValueError(
+            "model_name_or_path must be a local directory of the tokenizer's files (the driver passes the row's "
+            f"snapshot as REF_MODEL_DIR), got {values.get('model_name_or_path')!r}"
         )
     return parser.parse_dict(values | {"num_proc": workers})
 
@@ -286,22 +339,27 @@ def read_artifact(output: str, config: PreprocessingConfig) -> Dataset:
 
 
 def measure_data_processing(args: PrepareDatasetArguments, config: PreprocessingConfig) -> dict:
-    """The whole bake of ``prepare_dataset.py``, timed from its call to its published output, then digested."""
+    """The whole bake of ``prepare_dataset.py``, timed from its call until its published output is read back, so the
+    clock waits for whatever the bake left to finish; then digested."""
     clock = OperationClock()
     halo_logger = logging.getLogger("halo")
     halo_logger.addHandler(clock)
     try:
-        start, began = time.time(), time.perf_counter()
+        start, cpu_began = time.time(), read_cpu_seconds()
+        began = time.perf_counter()
         run_dataset_preparation(args, config)
-        seconds, end = time.perf_counter() - began, time.time()
+        train = read_artifact(args.output, config)
+        ended, end = time.perf_counter(), time.time()
+        cpu_ended = read_cpu_seconds()
     finally:
         halo_logger.removeHandler(clock)
-    train = read_artifact(args.output, config)
+    seconds = ended - began
     digest = digest_rows(train, [column for column in TRAINED_COLUMNS if column in train.column_names])
     rows = digest.pop("rows")
     tokens = digest.pop("tokens")
     return {
         "total_s": round(seconds, 3),
+        "cpu_seconds": round(cpu_ended - cpu_began, 3),
         "stage_seconds": resolve_stage_seconds(clock.spans, start, end),
         "output_rows": rows,
         "output_tokens": tokens,
@@ -311,25 +369,27 @@ def measure_data_processing(args: PrepareDatasetArguments, config: Preprocessing
     }
 
 
-def measure_tokenization(
-    args: PrepareDatasetArguments, config: PreprocessingConfig, tokenizer: PreTrainedTokenizerBase, cache: Path
-) -> dict:
-    """Halo's tokenize stage alone (``tokenize_dataset``) over the loaded sample, timed, then digested. The load is
-    timed too, so work moved out of the stage into the load shows."""
+def measure_tokenization(args: PrepareDatasetArguments, config: PreprocessingConfig, cache: Path) -> dict:
+    """Halo's tokenize stage (``tokenize_dataset``) over the sample, timed together with the tokenizer and sample loads
+    that feed it, so no work moves out of the clock into them; then digested. ``load_s`` is the loads' share."""
+    cpu_began = read_cpu_seconds()
     began = time.perf_counter()
+    tokenizer = load_tokenizer(config)
     dataset = load_input_dataset(args)
     load_seconds = time.perf_counter() - began
     require_declared_columns(dataset, config, args.input)
     with scratch_dataset_maps(str(cache / "tokenization-maps")):
-        began = time.perf_counter()
         tokenized = tokenize_dataset(dataset["train"], tokenizer, config, "train")
-        seconds = time.perf_counter() - began
+        ended = time.perf_counter()
+        cpu_ended = read_cpu_seconds()
         digest = digest_rows(tokenized, TOKEN_COLUMNS)
+    seconds = ended - began
     rows = digest.pop("rows")
     tokens = digest.pop("tokens")
     return {
         "tokenize_s": round(seconds, 3),
         "load_s": round(load_seconds, 3),
+        "cpu_seconds": round(cpu_ended - cpu_began, 3),
         "tokenized_rows": rows,
         "total_tokens": tokens,
         "tokens_per_second": tokens / seconds,
@@ -352,14 +412,20 @@ def measure(mode: str, config: str, overrides: Sequence[str]) -> dict:
     input_rows = pq.ParquetFile(sample).metadata.num_rows
     if input_rows == 0:
         raise ValueError(f"the sample {sample} holds no row: fetch it again")
-    # Loaded before the clock starts in either mode, so its files are in the page cache for every run alike.
-    tokenizer = load_tokenizer(preparation)
+    # Read before the clock starts in either mode, so the tokenizer's files are in the page cache for every run alike;
+    # the measured tree loads its tokenizer inside the clock.
+    for path in sorted(Path(preparation.model_name_or_path).iterdir()):
+        if path.is_file():
+            file_sha256(path)
     load_start = os.getloadavg()
     if mode == "data-processing":
         measured = measure_data_processing(args, preparation)
         measured["input_rows_per_second"] = input_rows / measured["total_s"]
     else:
-        measured = measure_tokenization(args, preparation, tokenizer, cache)
+        measured = measure_tokenization(args, preparation, cache)
+    verify_cpu_seconds(measured["cpu_seconds"], measured[CLOCK_KEYS[mode]], len(cpus))
+    # Loaded again for the record only, once the clock has stopped.
+    tokenizer = load_tokenizer(preparation)
     return {
         "mode": mode,
         **measured,

@@ -14,10 +14,13 @@ import yaml
 
 from scripts.benchmarks.reference import rl_metrics
 from scripts.benchmarks.reference.launching import DOES_NOT_FIT
-from scripts.benchmarks.reference.rows import CPU_UNITS, RATE_KEYS, Point
+from scripts.benchmarks.reference.rows import CLOCK_KEYS, CPU_UNITS, RATE_KEYS, Point
 
 # What a training launch records beside its rate, and a preparation launch does not.
 GPU_RECORD_KEYS = ("peak_mem_allocated_gib", "peak_mem_reserved_gib", "time_to_first_step_s")
+# The most a CPU row's head may spend in the clock on its warm-up launch, as a multiple of its measured median: a cache
+# that launch leaves for the measured ones makes it the slow one, and a busy host slows an honest one far less.
+WARM_UP_LIMIT = 4.0
 # What an RL point keeps of each launch's rl_metrics.py result beside its rate.
 RL_LAUNCH_KEYS = ("reward_window_mean", "logprob_gap_window_mean", "generation_length_window_mean", "seconds_per_sync")
 SIDES = ("base", "head")
@@ -177,11 +180,13 @@ def _window_statistic(values: Sequence[float | None], statistic: Callable[[Seque
     return statistic(window) if window else None
 
 
-def _repeat_record(run: Mapping, key: str) -> dict:
-    """One repeat's rate and launch directory, with the memory and time to first step of a training launch and its
-    loss statistics. The gradient norm is reported, not judged: on identical code it spikes severalfold at single
-    steps."""
-    record = {key: run[key]} | {name: run[name] for name in GPU_RECORD_KEYS if name in run}
+def _repeat_record(run: Mapping, unit: str) -> dict:
+    """One repeat's rate in ``unit`` and launch directory, with the memory and time to first step of a training launch
+    and its loss statistics, or the clock's seconds, the CPU seconds and the whole launch's seconds of a preparation
+    launch. The gradient norm is reported, not judged: on identical code it spikes severalfold at single steps."""
+    record = {RATE_KEYS[unit]: run[RATE_KEYS[unit]]} | {name: run[name] for name in GPU_RECORD_KEYS if name in run}
+    if unit in CPU_UNITS:
+        record |= {name: run[name] for name in (CLOCK_KEYS[unit], "cpu_seconds", "launch_seconds")}
     if run.get("losses"):
         record |= {
             "step1_loss": run["losses"][0],
@@ -220,6 +225,40 @@ def _preparation_inputs_check(base_runs: Sequence[dict], head_runs: Sequence[dic
         if changed := {key: value for key, value in inputs.items() if value != reference[key]}:
             differing[name] = changed
     return {"pass": not differing, "base": reference, "repeats": differing}
+
+
+def check_cold_launches(
+    warm_ups: Mapping[str, Mapping | None], runs: Mapping[str, Sequence[Mapping]], key: str
+) -> dict:
+    """The head's warm-up launch spent at most :data:`WARM_UP_LIMIT` times the median of the head's measured launches
+    in the clock (``key``): a launch that leaves a cache behind for the later ones is the slow one. A head whose warm-up
+    left no result fails, since then no launch shows that its launches ran cold. The base's ratio is recorded and not
+    judged: the base is the reference commit, and a cache of its own would only lower the head's gain. Each side's
+    record holds its warm-up's seconds from launch to exit too."""
+    results = {}
+    for side in (side for side in SIDES if warm_ups.get(side) is not None):
+        seconds, median = warm_ups[side][key], statistics.median(run[key] for run in runs[side])
+        ratio = seconds / median if median > 0 else math.inf
+        results[side] = {
+            "warm_up_s": seconds,
+            "measured_median_s": median,
+            "ratio": round(ratio, 3),
+            "warm_up_launch_s": warm_ups[side]["launch_seconds"],
+        }
+    problems = []
+    if (head := results.get("head")) is None:
+        problems.append(
+            "the head's warm-up launch left no result under this run's settings, so nothing shows its launches ran "
+            "cold: run again with a new --out"
+        )
+    elif head["ratio"] > WARM_UP_LIMIT:
+        problems.append(
+            f"the head's warm-up launch spent {head['warm_up_s']:.1f} s in the clock, {head['ratio']:.2f} times the "
+            f"{head['measured_median_s']:.1f} s median of its measured launches, more than {WARM_UP_LIMIT}: the row's "
+            "launches must each run cold, so a launch may leave nothing behind that a later launch reads. On a busy "
+            "host, rerun on an idle one"
+        )
+    return {"limit": WARM_UP_LIMIT, **results, "problems": problems, "pass": not problems}
 
 
 def _digest_and_order_checks(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> dict:
@@ -288,15 +327,21 @@ def _signal_outside(base_runs: Sequence[dict], head_runs: Sequence[dict]) -> lis
 
 
 def judge_point(
-    point: Point, base: Sequence[dict | None], head: Sequence[dict | None], checks: Sequence[str], unit: str = "tokens"
+    point: Point,
+    base: Sequence[dict | None],
+    head: Sequence[dict | None],
+    checks: Sequence[str],
+    unit: str = "tokens",
+    warm_ups: Mapping[str, Mapping | None] | None = None,
 ) -> dict:
     """One point's verdict from its launches' ``recording.py`` or ``preparation.py`` results (None for a launch that
     did not fit), its rate in ``unit`` per second, per GPU for a training row. Every repeat is judged: one head repeat
     outside a check fails the point. A side fits when every repeat fits and does not fit when none does; a side that
     fits in some repeats only is listed in ``fit_problems``, which fail the point. A training row's point holds every
     repeat to a finite loss at every step (check ``finite_loss``) whatever ``checks`` lists. A preparation row's point
-    records no memory or time to first step, and its launches must share their :func:`preparation_inputs` (check
-    ``inputs``)."""
+    records each side's median seconds per whole launch instead of memory and time to first step, its launches must
+    share their :func:`preparation_inputs` (check ``inputs``), and the head's warm-up result in ``warm_ups`` must show
+    its launches ran cold (check ``cold_launches``, :func:`check_cold_launches`)."""
     gpu = unit not in CPU_UNITS
     verdict = {"point": point.label, "key": point.key, "fit_problems": []}
     fitting = {side: [r for r in results if r is not None] for side, results in (("base", base), ("head", head))}
@@ -318,7 +363,9 @@ def judge_point(
         if gpu:
             first_steps = [r["time_to_first_step_s"] for r in fitting[side]]
             verdict[f"{side}_time_to_first_step_s"] = None if None in first_steps else statistics.median(first_steps)
-        verdict[f"{side}_launches"] = [_repeat_record(run, RATE_KEYS[unit]) for run in fitting[side]]
+        else:
+            verdict[f"{side}_launch_seconds"] = statistics.median(r["launch_seconds"] for r in fitting[side])
+        verdict[f"{side}_launches"] = [_repeat_record(run, unit) for run in fitting[side]]
     if verdict["fit_problems"] or len(rates) < len(SIDES):
         return verdict
     verdict["noise_margin"] = noise_margin(rates["base"], rates["head"])
@@ -332,6 +379,9 @@ def judge_point(
     )
     if "batch_digests" in checks:
         results |= _digest_and_order_checks(base_runs, head_runs)
+    if not gpu:
+        runs = {"base": base_runs, "head": head_runs}
+        results["cold_launches"] = check_cold_launches(warm_ups or {}, runs, CLOCK_KEYS[unit])
     # A repeat that logged no loss fails finite_loss, which names it.
     if "step1_loss" in checks and all(r["losses"] for r in (*base_runs, *head_runs)):
         results["step1_loss"] = check_step1_loss(
@@ -566,15 +616,17 @@ def build_result_block(result: Mapping) -> str:
     row point both sides fit, and the conditions name the others. ``value`` over ``baseline`` is the gain, and so is
     the geometric mean of value over baseline over the points, with the points the conditions name as within noise
     counted as 1.0. ``seed`` is the one the result records, and a row without one (a preparation row) has no ``seed``.
-    A preparation row has one point, the whole sample, and its conditions name the CPUs instead of the steps and
-    memory; an RL row has one, its measured window of steps, and no memory."""
+    A preparation row has one point, the whole sample, and its conditions name the CPUs, each side's median seconds per
+    whole launch and the head's warm-up ratio (:func:`check_cold_launches`) instead of the steps and memory; an RL row
+    has one, its measured window of steps, and no memory. The conditions of a training row with no ``loss_band`` or
+    ``loss_mean`` say that none of its checks can see the optimizer update."""
     if problems := result_block_problems(result):
         raise ValueError("no result block: " + "; ".join(problems))
     memory, unit = _records_memory(result), result["unit"]
     by_key = {p["key"]: p for p in result["points"]}
     measured, gain = _measured(result["points"]), result["verdict"]["gain"]
     baseline = geometric_mean([p["base_rate"] for p in measured])
-    entries, noise, unmeasured, peaks, starts = [], [], [], [], []
+    entries, noise, unmeasured, peaks, starts, launches, warm_ups = [], [], [], [], [], [], []
     for row_point in result["row_points"]:
         p, label = by_key[row_point["measured"]], row_point["label"]
         if missing := [side for side in SIDES if not p[f"{side}_fits"]]:
@@ -587,6 +639,11 @@ def build_result_block(result: Mapping) -> str:
                     "value": _rounded_rate(p["head_rate"], unit),
                 }
             )
+            if unit in CPU_UNITS:
+                warm_up = p["checks"]["cold_launches"]["head"]
+                seconds = [_number(p[f"{side}_launch_seconds"]) for side in SIDES]
+                launches.append(f"{label} {seconds[0]}/{seconds[1]}, {_number(warm_up['warm_up_launch_s'])}")
+                warm_ups.append(f"{label} {warm_up['ratio']:.2f}")
         if p.get("within_noise"):
             noise.append(label)
         if memory:
@@ -595,11 +652,25 @@ def build_result_block(result: Mapping) -> str:
             first = [_number(p.get(f"{side}_time_to_first_step_s")) for side in SIDES]
             starts.append(f"{label} {first[0]}/{first[1]}")
     metric, workload = _measurement_terms(result)
-    checks = ", ".join(dict.fromkeys(name for p in measured for name in p["checks"]))
+    checks = list(dict.fromkeys(name for p in measured for name in p["checks"]))
+    # A training row whose checks hold no loss after step 1 shows nothing of how it updates the model.
+    update_text = (
+        " None of these checks can see the optimizer update, so read the diff for any change to what a training step "
+        "computes after step 1."
+        if memory and not {"loss_band", "loss_mean"} & set(checks)
+        else ""
+    )
     memory_text = (
         f" Peak allocated GiB, base/head: {'; '.join(peaks)}. Median seconds from launch to the end of step 1, "
         f"base/head: {'; '.join(starts)}."
         if memory
+        else ""
+    )
+    # The clock of a CPU row starts after the tree's imports and config parse, which the whole launch includes.
+    cpu_text = (
+        f" Seconds from launch to exit, the median base/head and the head's warm-up launch: {'; '.join(launches)}. "
+        f"The head's warm-up launch in the clock over its measured median: {'; '.join(warm_ups)}."
+        if unit in CPU_UNITS
         else ""
     )
     seed = {} if result["seed"] is None else {"seed": result["seed"]}
@@ -616,7 +687,8 @@ def build_result_block(result: Mapping) -> str:
                 f"{result['repeats']} interleaved repeats per side, base {result['base_commit']}, gain {gain:.4f} "
                 f"({gain - 1:+.2%}): the geometric mean of the speedups of the {len(measured)} points both sides "
                 f"fit, a point within noise counted as 1.0 ({'; '.join(noise) or 'none'}). Not measured: "
-                f"{'; '.join(unmeasured) or 'none'}. Checks passed on every repeat: {checks}.{memory_text}"
+                f"{'; '.join(unmeasured) or 'none'}. Checks passed on every repeat: {', '.join(checks)}.{update_text}"
+                f"{memory_text}{cpu_text}"
             ),
             "points": entries,
         }

@@ -37,7 +37,8 @@ from tests.cpu.benchmarks.reference_stand_ins import (
 
 LOG_PROBABILITIES = ["logps/chosen", "logps/rejected"]
 # The checks and signals of every row of a training method: a loss that scatters between identical launches is left
-# unjudged, and offline GRPO's per-step loss sits near zero and changes sign.
+# unjudged, and offline GRPO's per-step loss sits near zero and changes sign. The reward, classification and embedding
+# rows hold their first loss, which two identical launches repeated bit for bit.
 METHOD_CHECKS = {
     "sft": (list(CHECKS), None),
     "self-distill": (list(CHECKS), None),
@@ -45,10 +46,13 @@ METHOD_CHECKS = {
     "dpo": (["batch_digests", "signals"], LOG_PROBABILITIES),
     "smpo": (["batch_digests", "signals"], LOG_PROBABILITIES),
     "kto": (["batch_digests", "signals"], LOG_PROBABILITIES),
-    "embedding": (["batch_digests", "signals"], ["embed/mrr", "embed/std"]),
-    "reward": (["batch_digests"], None),
-    "classification": (["batch_digests"], None),
+    "embedding": (["batch_digests", "step1_loss", "signals"], ["embed/mrr", "embed/std"]),
+    "reward": (["batch_digests", "step1_loss"], None),
+    "classification": (["batch_digests", "step1_loss"], None),
 }
+# A row launched once on its GPUs has no identical pair to show that its first loss repeats, so it leaves step1_loss
+# out.
+ROW_CHECKS = {"gemma4-26b-a4b-reward-ep8": (["batch_digests"], None)}
 
 
 def test_points_parse_select_and_label():
@@ -261,8 +265,10 @@ def test_the_shipped_row_table_is_valid():
 def test_every_training_method_has_rows_that_list_its_settled_checks():
     rows = [row for row in load_rows().values() if row["launcher"] in ("torchrun", "python")]
     assert sorted({row["method"] for row in rows}) == sorted(METHOD_CHECKS)
+    assert set(ROW_CHECKS) <= {row["id"] for row in rows}
     for row in rows:
-        assert (row["checks"], row.get("signals")) == METHOD_CHECKS[row["method"]], row["id"]
+        expected = ROW_CHECKS.get(row["id"], METHOD_CHECKS[row["method"]])
+        assert (row["checks"], row.get("signals")) == expected, row["id"]
 
 
 def test_the_embedding_signals_are_metrics_the_embedding_trainer_logs_for_a_pair():

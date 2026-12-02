@@ -23,6 +23,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # `python scripts/benchmarks/reference/compare.py` puts only this folder on the import path.
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+# The driver imports from the head's checkout, and bytecode it cached there would start the head's launches sooner
+# than the base's, which find none.
+sys.dont_write_bytecode = True
 
 from scripts.benchmarks.reference import rl_metrics  # noqa: E402
 from scripts.benchmarks.reference.judging import (  # noqa: E402
@@ -41,6 +44,7 @@ from scripts.benchmarks.reference.launching import (  # noqa: E402
     FITS,
     TIMED_OUT,
     Job,
+    find_warm_up,
     launch,
     launch_overrides,
     log_tail,
@@ -51,12 +55,13 @@ from scripts.benchmarks.reference.launching import (  # noqa: E402
     search_max_batch,
 )
 from scripts.benchmarks.reference.provenance import (  # noqa: E402
-    KIT_FILES,
     KIT_PATH,
+    REQUIRED_KIT_FILES,
     create_base_tree,
     ensure_git_trusts_checkout,
     file_sha256,
     head_state,
+    kit_files,
     kit_fingerprint,
     require_data,
     tree_changes,
@@ -115,8 +120,9 @@ def build_data(root: Path, row: Mapping, lengths: Sequence[int]) -> dict[str, st
         command = [sys.executable, str(PREPARATION_SCRIPT), "fetch", str(sample_path(root, row)), f"--rows={rows}"]
     else:
         command = [sys.executable, str(DATA_SCRIPT), row["id"], f"--root={root}", *(f"--seq={n}" for n in lengths)]
-    # With a GPU visible, the build opens a CUDA context on GPU 0 that it never uses.
-    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    # With a GPU visible, the build opens a CUDA context on GPU 0 that it never uses. It writes no bytecode, as no
+    # launch does.
+    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
     if code := subprocess.run(command, cwd=REPO_ROOT, env=environment, check=False).returncode:
         raise SystemExit(f"building the data of {row['id']} failed with exit status {code}; its output is above")
     return require_data(root, row, lengths)
@@ -189,16 +195,18 @@ def _same_in_every_launch(recordings: Sequence[Mapping], key: str):
 
 
 def _base_tree_and_kit(base_commit: str, root: Path, config: str) -> tuple[Path, dict[str, dict[str, str | None]]]:
-    """The base commit's tree under ``root`` and :func:`kit_fingerprint` of the kit files and ``config``. A base that
-    lacks a kit file the head holds raises SystemExit, since every change between the two would count as the
-    head's."""
+    """The base commit's tree under ``root`` and :func:`kit_fingerprint` of every kit file of either tree
+    (:func:`kit_files`) and ``config``. A base that lacks one of :data:`REQUIRED_KIT_FILES` the head holds, or
+    ``config``, raises SystemExit, since every change between the two would count as the head's; any other file only
+    one tree holds counts as a changed kit file."""
     base_tree = create_base_tree(REPO_ROOT, base_commit, root / "trees" / base_commit)
-    files = [*KIT_FILES, config]
-    if missing := [path for path in files if (REPO_ROOT / path).is_file() and not (base_tree / path).is_file()]:
+    required = [*REQUIRED_KIT_FILES, config]
+    if missing := [path for path in required if (REPO_ROOT / path).is_file() and not (base_tree / path).is_file()]:
         raise SystemExit(
             f"the base commit {base_commit[:12]} lacks {', '.join(missing)}: the base commit must contain {KIT_PATH} "
             "with the head's kit files and the row's config, or every change between the two counts as the head's"
         )
+    files = list(dict.fromkeys([*kit_files(REPO_ROOT, base_tree), config]))
     return base_tree, kit_fingerprint(REPO_ROOT, base_tree, files)
 
 
@@ -286,6 +294,7 @@ def run(args) -> int:
         identity=json.dumps({"base": base_commit, "head": head, "kit": kit, "cpus": cpus}, sort_keys=True),
         repo=REPO_ROOT,
         head=head,
+        base_digests=exported,
         model_dir=resolve_model_dir(row),
         warm_up=resolve_warm_up(row),
     )
@@ -295,8 +304,17 @@ def run(args) -> int:
     launches: dict[tuple[str, str], list[dict | None]] = {}
     for point, side, repeat in launch_plan(points, args.repeats):
         launches.setdefault((point.key, side), []).append(_measure(job, point, side, repeat))
+    preparation = row["launcher"] == "preparation"
     judged = [
-        judge_point(p, launches[p.key, "base"], launches[p.key, "head"], row["checks"], row["unit"]) for p in points
+        judge_point(
+            p,
+            launches[p.key, "base"],
+            launches[p.key, "head"],
+            row["checks"],
+            row["unit"],
+            warm_ups={side: find_warm_up(job, p, side) for side in SIDES} if preparation else None,
+        )
+        for p in points
     ]
     verdict = judge_row(judged)
     changed = head_state(REPO_ROOT, exclude=(root, out)) != head
@@ -427,7 +445,7 @@ def measure(args) -> int:
         outcome, recording = launch(job, point, "tree", out)
         if outcome != FITS:
             raise RuntimeError(f"{row['id']} {point.label}: the launch {outcome}. The end of {log}:\n{log_tail(log)}")
-        kit = {path: file_sha256(REPO_ROOT / path) for path in [*KIT_FILES, row["config"]]}
+        kit = {path: file_sha256(REPO_ROOT / path) for path in [*kit_files(REPO_ROOT), row["config"]]}
         result = build_measurement(row, point, recording, job.seconds[-1], data_sha256, kit)
     except (RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from error
