@@ -11,10 +11,11 @@ and its term lists them as ``checklist:``. The judge reads a policy's name, so a
         --environment-id <id> --policies examples/grpo/online/whitecircle/policies.json
 
 One condition, ``halo-grpo``, selects every policy of the file for the environment. A policy whose name already exists
-is reused when it matches the file's rules and the tool's targeting, so a rerun creates nothing twice. Otherwise, one
-that ``halo-grpo`` alone selects (this tool's own) is replaced by the file's version; any other stops the run before it
-changes anything, naming every such policy, as they are not the file's to change. ``--dry-run`` prints what a run would
-reuse, replace and create, and changes nothing."""
+is reused when it is active in ``prod`` mode and matches the file's rules and the tool's targeting, so a rerun creates
+nothing twice. Otherwise, one that ``halo-grpo`` alone selects (this tool's own) is replaced by deleting the old policy
+and creating a new one; any other stops the run before it changes anything, naming every such policy, as they are not
+the file's to change. ``--dry-run`` prints the condition action, environments before and after, and policies to reuse,
+replace (remove + recreate), create or drop, and changes nothing."""
 
 from __future__ import annotations
 
@@ -247,7 +248,11 @@ def main() -> None:
         choices=regions,
         help="API region (default: inferred from WHITECIRCLE_REGION or the key prefix)",
     )
-    parser.add_argument("--dry-run", action="store_true", help="print what a run would change, and change nothing")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print condition changes and policies to reuse, replace (remove + recreate), create or drop, without writing",
+    )
     args = parser.parse_args()
 
     key = (env_str(API_KEY_VARIABLE) or "").strip()
