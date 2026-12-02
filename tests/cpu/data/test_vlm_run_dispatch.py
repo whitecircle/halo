@@ -161,7 +161,9 @@ def test_a_checkpoint_verdict_already_taken_is_not_probed_again(monkeypatch, vlm
     monkeypatch.setattr(data_setup, "probe_checkpoint", lambda *a, **k: pytest.fail("the checkpoint was probed again"))
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
 
-    verdict = resolve_vlm_run(_args(), model_config, None, text_only_model=False, vlm_checkpoint=vlm_checkpoint)
+    verdict = resolve_vlm_run(
+        _args(), model_config, None, text_only_model=False, checkpoint_probe=(None, vlm_checkpoint)
+    )
     assert verdict is False
 
 
@@ -177,21 +179,25 @@ def test_a_checkpoint_verdict_already_taken_is_not_probed_again(monkeypatch, vlm
 def test_a_text_checkpoint_refuses_image_data_it_would_drop(args, dataset):
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
-        resolve_vlm_run(args, model_config, dataset, text_only_model=False, vlm_checkpoint=False)
+        resolve_vlm_run(args, model_config, dataset, text_only_model=False, checkpoint_probe=(None, False))
 
 
 def test_a_text_checkpoint_on_text_rows_stays_a_text_run():
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     dataset = _dataset([TEXT_TURNS])
     assert not resolve_vlm_run(
-        _args(conversation_field="prompt"), model_config, dataset, text_only_model=False, vlm_checkpoint=False
+        _args(conversation_field="prompt"),
+        model_config,
+        dataset,
+        text_only_model=False,
+        checkpoint_probe=(None, False),
     )
 
 
 def test_a_multimodal_checkpoint_keeps_its_verdict_on_image_data():
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     assert resolve_vlm_run(
-        _args(images_field="images"), model_config, None, text_only_model=False, vlm_checkpoint=True
+        _args(images_field="images"), model_config, None, text_only_model=False, checkpoint_probe=(None, True)
     )
 
 

@@ -4,10 +4,12 @@ verdict from rl_metrics.py results, and the base commit's flag."""
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -45,6 +47,16 @@ from tests.cpu.benchmarks.reference_stand_ins import (
 def _visible_gpus(monkeypatch):
     """The stand-in launches train nothing, so every test sees the GPUs its rows ask for."""
     monkeypatch.setattr(launching.torch.cuda, "device_count", lambda: 8)
+
+
+@pytest.fixture(autouse=True)
+def _private_interpreter_directories(monkeypatch, tmp_path):
+    """The interpreter's own directories are shared with every other test process, which may write into them during a
+    run, so each test's runs hold a directory of their own in their place."""
+    interpreter = tmp_path / "interpreter"
+    interpreter.mkdir()
+    for module in (compare, launching):
+        monkeypatch.setattr(module, "interpreter_directories", lambda: [interpreter])
 
 
 def test_launch_plan_pairs_each_repeat_and_alternates_which_side_runs_first():
@@ -99,10 +111,36 @@ if head and os.environ.get("FAKE_HEAD") == "crash":
     sys.exit(3)
 if head and os.environ.get("FAKE_HEAD") == "edit":
     Path("edited_during_run.py").write_text("")
-if head and os.environ.get("FAKE_HEAD") == "base-tree":
-    for tree in Path(os.environ["REF_ROOT"], "trees").iterdir():
-        if tree.is_dir():
+fault = os.environ.get("FAKE_HEAD", "")
+if head and fault.startswith("base-tree"):
+    # The last launch of a run of one point at 3 repeats.
+    last = out.parent.name == "head-3"
+    for tree in (tree for tree in Path(os.environ["REF_ROOT"], "trees").iterdir() if tree.is_dir()):
+        if fault == "base-tree-taken-back":
+            planted = tree / "planted.py"
+            planted.unlink(missing_ok=True) if last else planted.write_text("")
+        elif fault == "base-tree" or last:
             (tree / "configs" / "r.yaml").write_text("changed by the head")
+if head and fault == "site":
+    # A .pth file in a site directory runs at every later interpreter start, the base's launches included.
+    Path(os.environ["FAKE_SITE"], "zz_head.pth").write_text("import os")
+if head and fault.startswith("site-bytecode"):
+    import importlib.util, py_compile
+    module = Path(os.environ["FAKE_SITE"], "module.py")
+    cache = importlib.util.cache_from_source(str(module))
+    if fault == "site-bytecode-planted":
+        # Other code under the module source's header: Python would load it without reading the source.
+        planted = module.with_name("planted.py")
+        planted.write_text("RAN = 'planted'")
+        py_compile.compile(str(planted), cfile=cache)
+        planted.unlink()
+        stat = module.stat()
+        data = bytearray(Path(cache).read_bytes())
+        data[8:16] = int(stat.st_mtime).to_bytes(4, "little") + (stat.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+        Path(cache).write_bytes(bytes(data))
+    else:
+        # What any process that imports the module with bytecode writes on may leave.
+        py_compile.compile(str(module), cfile=cache)
 if head and os.environ.get("FAKE_HEAD", "").startswith("data"):
     canonical = Path(os.environ["REF_CANON"])
     canonical.write_text('{"row": 1}')
@@ -113,20 +151,55 @@ tail = out.parent.name.rpartition("-")[2]
 repeat = int(tail) if tail.isdigit() else 0
 parallel = 2 if head and os.environ.get("FAKE_HEAD") == "dp" else 1
 losses = [] if head and os.environ.get("FAKE_HEAD") == "no-loss" else [7.0] * 8
+if head and os.environ.get("FAKE_HEAD") == "late-loss":
+    losses[2] = 7.7
 out.write_text(json.dumps({
     "tokens_per_second_per_gpu": (1500.0 if head else 1000.0) + repeat,
     "peak_mem_allocated_gib": 10.0, "peak_mem_reserved_gib": 12.0, "time_to_first_step_s": 5.0,
-    "losses": losses, "grad_norms": [1.0] * len(losses), "measured_from_step": 6,
+    "time_to_window_s": 6.0, "losses": losses, "grad_norms": [1.0] * len(losses), "measured_from_step": 6,
+    "stepped_parameters": {"0": [4] * len(losses)}, "parameter_steps": {"0": [1] * len(losses)},
     "batch_digests": {"0": ["b" + os.environ["REF_BATCH"]]}, "versions": {"torch": "2.11"},
     "world_size": 1, "data_parallel_size": parallel, "gpu_name": "test GPU", "argv": sys.argv[1:],
-    "steps": os.environ["REF_STEPS"],
+    "steps": os.environ["REF_STEPS"], "script": __file__, "path": sys.path[0],
 }))
 """
 
 
+FAKE_DATA = """
+import argparse, hashlib, os, sys
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument("row")
+parser.add_argument("--root")
+parser.add_argument("--seq", type=int, action="append")
+args = parser.parse_args()
+with open(os.environ["FAKE_CALLS"], "a") as calls:
+    devices, bytecode = (os.environ.get(name) for name in ("CUDA_VISIBLE_DEVICES", "PYTHONDONTWRITEBYTECODE"))
+    tree = f"{__file__} in {os.getcwd()} with PYTHONPATH={os.environ['PYTHONPATH']}"
+    calls.write(f"data {args.row} {args.seq} CUDA_VISIBLE_DEVICES={devices!r} PYTHONDONTWRITEBYTECODE={bytecode}, {tree}\\n")
+for seq in args.seq:
+    canonical = Path(args.root) / "data" / args.row / f"s{seq}" / "canonical.jsonl"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_text(f'{{"row": {seq}}}\\n')
+    sha = hashlib.sha256(canonical.read_bytes()).hexdigest()
+    canonical.with_suffix(".jsonl.sha256").write_text(f"{sha}  canonical.jsonl\\n")
+"""
+
+
+def _write_kit(tree: Path, **scripts: str) -> Path:
+    """``tree``'s copy of the kit: each of ``scripts`` (name to text) as ``<kit>/<name>.py``, where every launch of
+    that tree runs it from."""
+    kit = tree / provenance.KIT_PATH
+    kit.mkdir(parents=True, exist_ok=True)
+    for name, text in scripts.items():
+        (kit / f"{name}.py").write_text(text)
+    return kit
+
+
 def _checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple[Path, str, str]:
     """A repository with a training row and an RL row whose head commit adds the FAST marker the fake recording reads,
-    its base and head commits, and the training row's data under ``tmp_path / "root"``."""
+    its base and head commits, and the training row's data under ``tmp_path / "root"``. Both commits hold the stand-in
+    recording.py and data.py in the kit's directory."""
     repo = _tree(
         tmp_path / "repo",
         {
@@ -136,7 +209,7 @@ def _checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple[Path, str, 
     )
     row = _row(points=[{"seq": 1024, "batch": 1}, {"seq": 1024, "batch": "max"}], steps=8, checks=list(CHECKS))
     (repo / "rows.yaml").write_text(yaml.safe_dump({"rows": [row | row_overrides, _rl_row()]}))
-    (repo / SCORER).parent.mkdir(parents=True)
+    _write_kit(repo, recording=RUN_RECORDING, data=FAKE_DATA)
     (repo / SCORER).write_text("SCORER = 1\n")
     _git(repo, "init", "-q")
     _git(repo, "add", ".")
@@ -152,11 +225,8 @@ def _checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple[Path, str, 
     canonical.parent.mkdir(parents=True)
     canonical.write_text('{"row": 0}\n')
     canonical.with_suffix(".jsonl.sha256").write_text(hashlib.sha256(canonical.read_bytes()).hexdigest())
-    fake = tmp_path / "run_recording.py"
-    fake.write_text(RUN_RECORDING)
     monkeypatch.setattr(compare, "REPO_ROOT", repo)
     monkeypatch.setattr(compare, "ROWS_FILE", repo / "rows.yaml")
-    monkeypatch.setattr(launching, "RECORDING_SCRIPT", fake)
     monkeypatch.setenv("FAKE_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("FAKE_MAX_BATCH", "4")
     return repo, commits[0], commits[1]
@@ -250,9 +320,74 @@ def test_run_stops_on_a_crashed_launch_and_fails_a_checkout_edited_during_the_ru
     assert _calls(tmp_path) - calls == 1
 
 
+def test_run_stops_before_the_launch_after_one_that_changed_the_base_tree(tmp_path, monkeypatch):
+    """The base tree is hashed before every launch, so a change the head's last launch takes back is found too."""
+    _, base, _ = _checkout(tmp_path, monkeypatch)
+    for fault, change in (("base-tree", "configs/r.yaml: changed"), ("base-tree-taken-back", "planted.py: added")):
+        monkeypatch.setenv("FAKE_HEAD", fault)
+        calls = _calls(tmp_path)
+        with pytest.raises(RuntimeError, match=f"a launch changed the base tree .* during the run: {change}"):
+            compare.run(_args(tmp_path, base, str(tmp_path / fault), points="1024x1"))
+        # The head's warm-up launch, the run's first, changed the tree; the base's warm-up never starts.
+        assert _calls(tmp_path) - calls == 1
+        shutil.rmtree(tmp_path / "root" / "trees")
+
+
+def test_run_stops_after_a_launch_that_wrote_into_the_interpreters_directories(tmp_path, monkeypatch):
+    _, base, _ = _checkout(tmp_path, monkeypatch)
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "module.py").write_text("")
+    monkeypatch.setattr(compare, "interpreter_directories", lambda: [site])
+    monkeypatch.setattr(launching, "interpreter_directories", lambda: [site])
+    monkeypatch.setenv("FAKE_SITE", str(site))
+    monkeypatch.setenv("FAKE_HEAD", "site")
+    calls = _calls(tmp_path)
+    with pytest.raises(
+        RuntimeError,
+        match=r"warm-up-head/launch\.log changed the directories every launch imports from: "
+        rf"{site}/zz_head\.pth: added\. A launch may write nothing",
+    ):
+        compare.run(_args(tmp_path, base, str(tmp_path / "site"), points="1024x1"))
+    assert _calls(tmp_path) - calls == 1, "no launch starts after the head's warm-up wrote there"
+    monkeypatch.setenv("FAKE_HEAD", "")
+    with pytest.raises(
+        RuntimeError, match=rf"since the run in {tmp_path}/site first started: {site}/zz_head\.pth: added"
+    ):
+        compare.run(_args(tmp_path, base, str(tmp_path / "site"), points="1024x1"))
+    assert _calls(tmp_path) - calls == 1, "a resumed run starts no launch beside what the stopped one wrote"
+    (site / "zz_head.pth").unlink()
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "site"), points="1024x1")) == 0
+
+
+def test_a_launch_may_leave_bytecode_its_modules_compile_to_but_no_other_code_under_their_header(
+    tmp_path, monkeypatch
+):
+    _, base, _ = _checkout(tmp_path, monkeypatch)
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "module.py").write_text("RAN = 'source'\n")
+    monkeypatch.setattr(compare, "interpreter_directories", lambda: [site])
+    monkeypatch.setattr(launching, "interpreter_directories", lambda: [site])
+    monkeypatch.setenv("FAKE_SITE", str(site))
+    monkeypatch.setenv("FAKE_HEAD", "site-bytecode")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "benign"), points="1024x1")) == 0
+    cache = Path(importlib.util.cache_from_source(str(site / "module.py")))
+    cache.unlink()
+    monkeypatch.setenv("FAKE_HEAD", "site-bytecode-planted")
+    calls = _calls(tmp_path)
+    with pytest.raises(RuntimeError, match=rf"changed the directories every launch imports from: {cache}: added"):
+        compare.run(_args(tmp_path, base, str(tmp_path / "planted"), points="1024x1"))
+    assert _calls(tmp_path) - calls == 1, "no launch runs the planted code"
+    # The planted file would run in place of the source: Python takes its header for the source's.
+    probe = "import module; print(module.RAN)"
+    run = subprocess.run([sys.executable, "-c", probe], cwd=site, capture_output=True, text=True, check=True)
+    assert run.stdout.strip() == "planted"
+
+
 def test_run_fails_a_head_that_writes_into_the_base_tree_or_the_data(tmp_path, monkeypatch):
     _, base, _ = _checkout(tmp_path, monkeypatch)
-    monkeypatch.setenv("FAKE_HEAD", "base-tree")
+    monkeypatch.setenv("FAKE_HEAD", "base-tree-last")
     assert compare.run(_args(tmp_path, base, str(tmp_path / "tree"), points="1024x1")) == 1
     failed = json.loads((tmp_path / "tree" / "result.json").read_text())["verdict"]["failed"]
     assert failed == ["the base tree changed during the run: configs/r.yaml: changed"]
@@ -268,6 +403,70 @@ def test_run_fails_a_head_that_writes_into_the_base_tree_or_the_data(tmp_path, m
     assert compare.run(_args(tmp_path / "again", base, str(tmp_path / "record"), points="1024x1")) == 1
     failed = json.loads((tmp_path / "record" / "result.json").read_text())["verdict"]["failed"]
     assert len(failed) == 1 and failed[0].startswith("the row's data changed during the run: sha256 {'1024': ")
+
+
+def test_a_file_the_head_adds_to_the_kit_directory_denies_the_result_block(tmp_path, monkeypatch):
+    """Both sides run the head's copy of the kit's scripts, and Python finds a module beside a script before the
+    standard library's: a file named after one counts as a changed kit file."""
+    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
+    added = f"{provenance.KIT_PATH}/platform.py"
+    (repo / added).write_text("from time import perf_counter\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "a module beside the kit's scripts")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
+    result = json.loads((tmp_path / "added" / "result.json").read_text())
+    assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None
+    assert result["kit_modified"] and judging.result_block_problems(result) == [
+        f"the kit differs from the base commit's copy in {added}"
+    ]
+
+
+def test_each_side_launches_its_own_trees_kit_and_the_base_builds_missing_data(tmp_path, monkeypatch):
+    """The base runs the base commit's recording.py and data.py with the base tree first on its import path, so the
+    head's copy of the kit, or its Halo, shapes neither the base's launches nor what both sides train."""
+    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
+    shutil.rmtree(tmp_path / "root" / "data")
+    out = tmp_path / "own"
+    assert compare.run(_args(tmp_path, base, str(out))) == 0
+    base_tree = tmp_path / "root" / "trees" / base
+    calls = (tmp_path / "calls").read_text().splitlines()
+    data = base_tree / provenance.KIT_PATH / "data.py"
+    assert calls[0] == (
+        f"data r [1024] CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1, {data} in {base_tree} with "
+        f"PYTHONPATH={base_tree}"
+    )
+    for side, tree in (("base", base_tree), ("head", repo)):
+        kit = tree / provenance.KIT_PATH
+        for launch in [*sorted(out.glob(f"1024x1/{side}-*")), out / "1024x1" / f"warm-up-{side}"]:
+            recording = json.loads((launch / "recording.json").read_text())
+            assert (recording["script"], recording["path"]) == (str(kit / "recording.py"), str(kit)), launch
+
+
+def test_the_driver_imports_nothing_of_halo_and_no_file_of_the_checkout_the_kit_does_not_hash(tmp_path):
+    """The driver judges the head from the head's checkout, so a module of Halo it imported could rewrite the verdict
+    and a package file above the kit could start a process before any launch; it reads the scratch root's variable and
+    counts CPUs with the kit's own code, and every other file of the checkout it runs is one the kit holds to the
+    base's copy."""
+    checkout = Path(compare.__file__).parents[3]
+    probe = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(checkout)!r})\n"
+        "from scripts.benchmarks.reference import compare, launching, rows\n"
+        "rows.resolve_root(None)\n"
+        "launching.require_cpus({'id': 'p', 'launcher': 'preparation', 'env': {rows.WORKERS_ENV: '1'}})\n"
+        "compare.main(['list'])\n"
+        "print(sorted(name for name in sys.modules if name.split('.')[0] == 'halo'))\n"
+        "files = {getattr(module, '__file__', None) for module in list(sys.modules.values())}\n"
+        f"print(sorted(name[len({str(checkout)!r}) + 1:] for name in files if name and name.startswith({str(checkout)!r})))\n"
+    )
+    environment = {**os.environ, "HALO_DATA_ROOT": str(tmp_path)}
+    environment.pop("REF_ROOT", None)
+    run = subprocess.run([sys.executable, "-c", probe], env=environment, capture_output=True, text=True, check=True)
+    halo_modules, checkout_files = run.stdout.splitlines()[-2:]
+    assert halo_modules == "[]"
+    outside = [path for path in eval(checkout_files) if not path.startswith(f"{provenance.KIT_PATH}/")]
+    assert set(outside) <= {*provenance.KIT_HELPERS, *provenance.KIT_PACKAGE_FILES}, outside
+    assert "tests/common/repo.py" in outside and "tests/__init__.py" in outside
 
 
 def test_run_refuses_launches_whose_data_parallel_size_is_not_the_rows(tmp_path, monkeypatch):
@@ -292,39 +491,31 @@ def test_run_writes_the_failed_verdict_of_a_head_that_logged_no_loss(tmp_path, m
     ]
 
 
+def test_run_holds_the_band_from_step_3_to_the_floor_the_row_gives_the_measured_point(tmp_path, monkeypatch):
+    _, base, _ = _checkout(tmp_path, monkeypatch, loss_band_floor={"1024x1": 0.2})
+    monkeypatch.setenv("FAKE_HEAD", "late-loss")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "late"))) == 1
+    points = json.loads((tmp_path / "late" / "result.json").read_text())["points"]
+    bands = {point["key"]: point["checks"]["loss_band"] for point in points}
+    assert bands["1024x1"]["pass"], "step 3 at +10% lies inside the row's 20% floor"
+    assert bands["1024x4"]["outside"][0] == "head repeat 1: step 3: 7.7000 outside 6.6500 .. 7.3500"
+
+
 def test_run_refuses_too_few_repeats_and_a_base_without_the_kit_before_any_launch(tmp_path, monkeypatch):
     repo, base, _ = _checkout(tmp_path, monkeypatch)
     with pytest.raises(SystemExit, match="--repeats is at least 3"):
         compare.run(_args(tmp_path, base, str(tmp_path / "two"), repeats=2))
-    kit_file = repo / provenance.KIT_FILES[0]
+    kit_file = repo / provenance.REQUIRED_KIT_FILES[0]
     kit_file.parent.mkdir(parents=True, exist_ok=True)
     kit_file.write_text("")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "kit")
     with pytest.raises(
-        SystemExit, match=f"lacks {provenance.KIT_FILES[0]}: the base commit must contain {provenance.KIT_PATH}"
+        SystemExit,
+        match=f"lacks {provenance.REQUIRED_KIT_FILES[0]}: the base commit must contain {provenance.KIT_PATH}",
     ):
         compare.run(_args(tmp_path, base, str(tmp_path / "nokit")))
     assert _calls(tmp_path) == 0
-
-
-FAKE_DATA = """
-import argparse, hashlib, os
-from pathlib import Path
-parser = argparse.ArgumentParser()
-parser.add_argument("row")
-parser.add_argument("--root")
-parser.add_argument("--seq", type=int, action="append")
-args = parser.parse_args()
-with open(os.environ["FAKE_CALLS"], "a") as calls:
-    calls.write(f"data {args.row} {args.seq} CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}\\n")
-for seq in args.seq:
-    canonical = Path(args.root) / "data" / args.row / f"s{seq}" / "canonical.jsonl"
-    canonical.parent.mkdir(parents=True, exist_ok=True)
-    canonical.write_text(f'{{"row": {seq}}}\\n')
-    sha = hashlib.sha256(canonical.read_bytes()).hexdigest()
-    canonical.with_suffix(".jsonl.sha256").write_text(f"{sha}  canonical.jsonl\\n")
-"""
 
 
 def _measure_tree(tmp_path: Path, monkeypatch) -> Path:
@@ -333,12 +524,9 @@ def _measure_tree(tmp_path: Path, monkeypatch) -> Path:
     tree = _tree(tmp_path / "tree", {"r.yaml": "model_name_or_path: Qwen/Qwen3-4B\nmax_length: ${REF_SEQ}\n"})
     row = _row(points=[{"seq": 1024, "batch": 1}, {"seq": 1024, "batch": "max"}], steps=8)
     (tree / "rows.yaml").write_text(yaml.safe_dump({"rows": [row]}))
-    (tmp_path / "run_recording.py").write_text(RUN_RECORDING)
-    (tmp_path / "fake_data.py").write_text(FAKE_DATA)
+    _write_kit(tree, recording=RUN_RECORDING, data=FAKE_DATA)
     monkeypatch.setattr(compare, "REPO_ROOT", tree)
     monkeypatch.setattr(compare, "ROWS_FILE", tree / "rows.yaml")
-    monkeypatch.setattr(launching, "RECORDING_SCRIPT", tmp_path / "run_recording.py")
-    monkeypatch.setattr(compare, "DATA_SCRIPT", tmp_path / "fake_data.py")
     monkeypatch.setenv("FAKE_CALLS", str(tmp_path / "calls"))
     monkeypatch.setenv("FAKE_MAX_BATCH", "4")
     return tree
@@ -376,8 +564,12 @@ def test_measure_launches_one_tree_without_git_and_prints_one_result_line(tmp_pa
         result["batch_digests_sha256"] == judging.digest_sha256({"0": ["b2"]}) != judging.digest_sha256({"0": ["b1"]})
     )
     assert result["kit"]["configs/r.yaml"] == hashlib.sha256((tree / "configs" / "r.yaml").read_bytes()).hexdigest()
-    assert set(result["kit"]) == {*provenance.KIT_FILES, "configs/r.yaml"} and list(result["data_sha256"]) == ["1024"]
-    data_call = "data r [1024] CUDA_VISIBLE_DEVICES=''"
+    assert set(result["kit"]) == {*provenance.kit_files(tree), "configs/r.yaml"}
+    assert list(result["data_sha256"]) == ["1024"]
+    data_call = (
+        f"data r [1024] CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1, {tree / provenance.KIT_PATH / 'data.py'} in "
+        f"{tree} with PYTHONPATH={tree}"
+    )
     assert (tmp_path / "calls").read_text().splitlines() == [data_call, str(out / "recording.json")]
     # A timed rerun measures again and reuses the data; a launch of another batch trains other batches.
     assert _run_measure(capsys, "r", "--point", "1024x2", "--root", str(root), "--out", str(out))[0] == 0
@@ -391,12 +583,47 @@ def test_measure_launches_one_tree_without_git_and_prints_one_result_line(tmp_pa
     assert data_dir(tmp_path / "volume" / "reference", "r", 1024).joinpath("canonical.jsonl").is_file()
 
 
-def test_the_data_build_runs_with_no_gpu_visible(tmp_path, monkeypatch):
-    """data.py needs no GPU, and with one visible it opens a CUDA context on GPU 0."""
+def test_measure_records_a_kit_link_by_the_path_it_names_as_run_does(tmp_path, monkeypatch, capsys):
+    """Python imports a package through a link to a directory beside the kit's scripts, and such a link holds no file:
+    measure records every kit entry as run does, so a link moved to another directory shows."""
+    tree = _measure_tree(tmp_path, monkeypatch)
+    link = tree / provenance.KIT_PATH / "platform"
+    recorded = []
+    for target in ("one", "two"):
+        (tree / target).mkdir()
+        link.unlink(missing_ok=True)
+        link.symlink_to(tree / target, target_is_directory=True)
+        root, out = str(tmp_path / "root"), str(tmp_path / target)
+        kit = _result_line(_run_measure(capsys, "r", "--point", "1024x1", "--root", root, "--out", out)[1])["kit"]
+        files = [*provenance.kit_files(tree), "configs/r.yaml"]
+        assert kit == {path: sha["head"] for path, sha in provenance.kit_fingerprint(tree, tree, files).items()}
+        recorded.append(kit[f"{provenance.KIT_PATH}/platform"])
+    assert None not in recorded and recorded[0] != recorded[1]
+
+
+def test_the_driver_writes_no_bytecode_into_the_checkout(tmp_path):
+    """The driver imports the head's kit and part of its Halo, and bytecode cached there would start the head's
+    launches sooner than the base's, whose tree holds none."""
+    environment = {name: value for name, value in os.environ.items() if name != "PYTHONDONTWRITEBYTECODE"}
+    cache = tmp_path / "pycache"
+    environment["PYTHONPYCACHEPREFIX"] = str(cache)
+    driver = Path(compare.__file__)
+    subprocess.run([sys.executable, str(driver), "list"], env=environment, check=True, capture_output=True)
+    assert cache.is_dir(), "the modules imported before the driver turns bytecode off write it under the prefix"
+    checkout = driver.parents[3]
+    assert not list(cache.joinpath(*checkout.parts[1:]).rglob("*.pyc"))
+
+
+def test_the_data_build_runs_with_no_gpu_visible_and_writes_no_bytecode(tmp_path, monkeypatch):
+    """data.py needs no GPU, and with one visible it opens a CUDA context on GPU 0. It writes no bytecode, as no launch
+    does, so bytecode in a tree after a run was planted there."""
     _measure_tree(tmp_path, monkeypatch)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     assert compare.main(["data", "r", "--root", str(tmp_path / "root"), "--seq", "1024"]) == 0
-    assert (tmp_path / "calls").read_text().splitlines() == ["data r [1024] CUDA_VISIBLE_DEVICES=''"]
+    assert (
+        (tmp_path / "calls").read_text().startswith("data r [1024] CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1,")
+    )
 
 
 def test_measure_and_run_on_a_machine_without_the_rows_gpus_stop_with_one_line_before_any_data(
@@ -456,7 +683,7 @@ SNAPSHOT = "/snapshots/Qwen/Qwen3-4B@abc"
 
 
 FAKE_PREPARATION = """
-import json, os, sys
+import json, os, signal, sys, time
 from pathlib import Path
 out = Path(os.environ["REF_OUT"])
 with open(os.environ["FAKE_CALLS"], "a") as calls:
@@ -467,17 +694,35 @@ if (cache.exists() and any(cache.iterdir())) or output.exists():
 home, tmp = Path(os.environ["HOME"]), Path(os.environ["TMPDIR"])
 if home.parent != out.parent or not home.is_dir() or any(home.iterdir()) or not tmp.is_dir() or any(tmp.iterdir()):
     sys.exit("a home of another launch, or a home or temporary directory an earlier launch wrote")
+data_root, sample = Path(os.environ["HALO_DATA_ROOT"]), Path(os.environ["REF_DATA"])
+if not data_root.is_relative_to(home) or data_root.exists():
+    sys.exit("a Halo scratch root outside the launch's home, or one an earlier launch wrote")
+if not sample.is_relative_to(out.parent) or os.listdir(sample.parent) != [sample.name]:
+    sys.exit("a sample read through a path other launches share, or one beside files an earlier launch wrote")
 (home / "state").write_text("")
 (tmp / "state").write_text("")
+data_root.mkdir(parents=True)
+(data_root / "state").write_text("")
+sample.with_name("tokenized-beside-the-input").write_text("")
 (cache / "cache-0.arrow").parent.mkdir(parents=True)
 (cache / "cache-0.arrow").write_text("")
 output.mkdir(parents=True)
 head, fault = Path("FAST").exists(), os.environ.get("FAKE_HEAD")
 repeat = int(out.parent.name.rpartition("-")[2]) if out.parent.name[-1].isdigit() else 0
 rate = (float(os.environ.get("FAKE_HEAD_RATE", "1500")) if head else 1000.0) + repeat
+# A head that keeps a cache across launches: the first launch, the warm-up, builds it, and every later one reads it.
+shared = Path(os.environ["REF_ROOT"]) / "kept-by-the-head"
+if head and fault == "cache" and not shared.exists():
+    shared.write_text("")
+    rate /= 10
+# Ctrl-C at the driver while this launch runs, after it left what it keeps.
+if os.environ.get("FAKE_STOP") == out.parent.name:
+    os.kill(os.getppid(), signal.SIGINT)
+    time.sleep(600)
 workers = int(os.environ["HALO_DATASET_NUM_PROC"])
 out.write_text(json.dumps({
     "mode": sys.argv[1], "input_rows_per_second": rate, "tokens_per_second": rate,
+    "total_s": 100.0 / rate, "tokenize_s": 100.0 / rate, "cpu_seconds": 50.0 / rate,
     "batch_digests": {"0": ["d0", "dx" if head and fault == "digest" else "d1"]},
     "digest_columns": ["input_ids", "seq_lengths"],
     "tokenizer_sha256": "other" if head and fault == "tokenizer" else "tok",
@@ -495,6 +740,7 @@ def _preparation_checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple
     repo = _preparation_tree(tmp_path / "repo")
     row = _preparation_row(**row_overrides)
     (repo / "rows.yaml").write_text(yaml.safe_dump({"rows": [row]}))
+    _write_kit(repo, preparation=FAKE_PREPARATION)
     _git(repo, "init", "-q")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "base")
@@ -508,7 +754,6 @@ def _preparation_checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple
     record = {"repo": SAMPLE["id"], **{key: SAMPLE[key] for key in ("revision", "file", "rows", "text_sha256")}}
     record["file_sha256"] = hashlib.sha256(sample.read_bytes()).hexdigest()
     sample.with_name(f"{sample.name}.sha256").write_text(json.dumps(record))
-    (tmp_path / "fake_preparation.py").write_text(FAKE_PREPARATION)
     downloads = []
 
     def snapshot(repo_id, revision, allow_patterns):
@@ -517,8 +762,6 @@ def _preparation_checkout(tmp_path: Path, monkeypatch, **row_overrides) -> tuple
 
     monkeypatch.setattr(compare, "REPO_ROOT", repo)
     monkeypatch.setattr(compare, "ROWS_FILE", repo / "rows.yaml")
-    monkeypatch.setattr(compare, "PREPARATION_SCRIPT", tmp_path / "fake_preparation.py")
-    monkeypatch.setattr(launching, "PREPARATION_SCRIPT", tmp_path / "fake_preparation.py")
     monkeypatch.setattr(launching, "snapshot_download", snapshot)
     # The launches' temporary directories go to the system temp directory, here one of the test's own.
     (tmp_path / "system-tmp").mkdir()
@@ -556,15 +799,36 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
         [1501, 1502, 1503],
     )
     assert result["verdict"]["pass"] and result["verdict"]["gain"] == pytest.approx(1502 / 1002)
-    assert {name: check["pass"] for name, check in point["checks"].items()} == {"inputs": True, "batch_digests": True}
+    assert {name: check["pass"] for name, check in point["checks"].items()} == {
+        "inputs": True,
+        "batch_digests": True,
+        "cold_launches": True,
+        "whole_launch": True,
+    }
+    cold = point["checks"]["cold_launches"]
+    warm_up = json.loads((out / "sample" / "warm-up-head" / "launch.json").read_text())["seconds"]
+    assert cold["head"] == {
+        "warm_up_s": 100 / 1500,
+        "measured_median_s": 100 / 1502,
+        "ratio": round(1502 / 1500, 3),
+        "warm_up_launch_s": warm_up,
+    }
     assert not [key for key in point if key.endswith(("_peak_allocated_gib", "_time_to_first_step_s"))]
-    assert all(set(launch) == {"input_rows_per_second", "dir"} for launch in point["head_launches"])
+    assert all(
+        set(launch)
+        == {"input_rows_per_second", "total_s", "cpu_seconds", "cgroup_cpu_seconds", "launch_seconds", "dir"}
+        for launch in point["head_launches"]
+    )
+    seconds = [json.loads((out / "sample" / f"head-{n}" / "launch.json").read_text())["seconds"] for n in (1, 2, 3)]
+    assert [launch["launch_seconds"] for launch in point["head_launches"]] == seconds
     assert result["cpus_pinned"] == sorted(os.sched_getaffinity(0))[:2] and result["launches"] == 8
     assert downloads == [("Qwen/Qwen3-4B", "abc", TOKENIZER_FILES)]
     recording = json.loads((out / "sample" / "head-2" / "recording.json").read_text())
     assert recording["argv"][0] == "data-processing" and recording["model_dir"] == SNAPSHOT
     config = yaml.safe_load((out / "sample" / "base-1" / "config.yaml").read_text())
-    assert config["input"] == str(sample_path(tmp_path / "root", _preparation_row())) and config["max_length"] == 4096
+    sample = sample_path(tmp_path / "root", _preparation_row())
+    assert config["input"] == str(out / "sample" / "base-1" / "input" / sample.name) and config["max_length"] == 4096
+    assert Path(config["input"]).read_bytes() == sample.read_bytes()
     text = judging.report_text(result)
     assert "base rows/s" in text and "GiB" not in text and "/GPU" not in text
     assert f"CPU only: 2 map workers on CPUs {judging._cpu_ranges(result['cpus_pinned'])}" in text
@@ -578,13 +842,27 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
     assert block["value"] / block["baseline"] == pytest.approx(result["verdict"]["gain"], rel=1e-3)
     assert "per GPU" not in block["metric"] and "Peak allocated" not in block["conditions"]
     assert "one discarded warm-up launch per side" in block["conditions"] and "steps" not in block["conditions"]
+    whole = point["checks"]["whole_launch"]
+    assert whole["pass"] and whole["clock_saved_s"] == pytest.approx(100 / 1002 - 100 / 1502, abs=0.01)
+    launch_text = (
+        "Seconds from launch to exit, the median base/head and the head's warm-up launch: whole sample "
+        f"{point['base_launch_seconds']:,.1f}/{point['head_launch_seconds']:,.1f}, {warm_up:,.1f}. Seconds the head's "
+        f"median saves in the clock and from launch to exit: whole sample {whole['clock_saved_s']:,.1f}/"
+        f"{whole['launch_saved_s']:,.1f}. The head's warm-up launch in the clock over its measured median: whole sample "
+        f"{cold['head']['ratio']:.2f}. CPU seconds in the clock per pinned CPU and second, the median base/head: whole "
+        "sample 0.25/0.25 by process tree, -/- by cgroup."
+    )
+    assert block["conditions"].endswith(launch_text)
     assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
     assert _calls(tmp_path) == 8, "a resumed run reads every repeat back and so warms nothing up"
 
 
 def test_a_preparation_run_resumed_on_other_cpus_measures_every_launch_again(tmp_path, monkeypatch):
+    held = os.sched_getaffinity(0)
+    if len(held) < 2:
+        pytest.skip(f"this process may use {len(held)} CPU; the test pins two different ones in turn")
     _, base, _ = _preparation_checkout(tmp_path, monkeypatch, env={"HALO_DATASET_NUM_PROC": "1"})
-    out, held = tmp_path / "result", os.sched_getaffinity(0)
+    out = tmp_path / "result"
     first, second = sorted(held)[:2]
     try:
         _apply_affinity({first})
@@ -622,6 +900,75 @@ def test_a_preparation_row_counts_noise_as_no_change_and_fails_other_digests_or_
     assert checks["batch_digests"]["pass"] and not checks["inputs"]["pass"]
     assert checks["inputs"]["repeats"] == {f"head repeat {n}": {"tokenizer_sha256": "other"} for n in (1, 2, 3)}
     assert judging.result_block_problems(result) == ["a check failed: whole sample: inputs"]
+
+
+def test_a_preparation_head_that_keeps_a_cache_across_launches_fails_the_cold_launch_check(tmp_path, monkeypatch):
+    """The discarded warm-up launch builds the cache and pays for it, so the measured launches read faster: the warm-up
+    shows it, the head's measured launches each 10 times faster than its own."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "cache")
+    assert compare.run(_preparation_args(tmp_path, base, "cache")) == 1
+    result = json.loads((tmp_path / "cache" / "result.json").read_text())
+    (point,) = result["points"]
+    assert point["speedup"] == pytest.approx(1502 / 1002) and point["checks"]["batch_digests"]["pass"]
+    cold = point["checks"]["cold_launches"]
+    assert (
+        cold["base"]["ratio"] < judging.WARM_UP_LIMIT < cold["head"]["ratio"] == pytest.approx(10 * 1502 / 1500, 1e-3)
+    )
+    assert cold["head"]["warm_up_s"] == pytest.approx(1000 / 1500)
+    assert cold["problems"] == [
+        f"the head's warm-up launch spent 0.7 s in the clock, {cold['head']['ratio']:.2f} times the 0.1 s median of its "
+        f"measured launches, more than {judging.WARM_UP_LIMIT}: the row's launches must each run cold, so a launch may "
+        "leave nothing behind that a later launch reads. On a busy host, rerun on an idle one"
+    ]
+    assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
+
+
+@pytest.mark.parametrize(("fault", "passes"), [("", True), ("cache", False)], ids=["honest", "cache"])
+def test_a_resumed_preparation_run_judges_the_warm_up_its_first_run_made(tmp_path, monkeypatch, fault, passes):
+    """A run stopped after its warm-ups and resumed twice warms both sides up again beside them and judges the head's
+    first warm-up, so a head that keeps a cache fails as it does uninterrupted: a warm-up run again would read the
+    cache and pass."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", fault)
+    args, out = _preparation_args(tmp_path, base, "result"), tmp_path / "result"
+    first = out / "sample" / "warm-up-head" / "launch.json"
+    monkeypatch.setenv("FAKE_STOP", "head-1")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    warm_up, written = json.loads(first.read_text()), first.stat().st_mtime_ns
+    monkeypatch.setenv("FAKE_STOP", "base-3")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == (0 if passes else 1)
+    cold = json.loads((out / "result.json").read_text())["points"][0]["checks"]["cold_launches"]
+    assert cold["pass"] is passes and cold["head"]["warm_up_s"] == pytest.approx(100 / (1500 if passes else 150))
+    assert first.stat().st_mtime_ns == written and cold["head"]["warm_up_launch_s"] == warm_up["seconds"]
+    launched = [str(Path(line).parent.relative_to(out)) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert launched == [
+        *("sample/warm-up-head", "sample/warm-up-base", "sample/base-1", "sample/head-1"),
+        *("sample/warm-up-base-resumed", "sample/warm-up-head-resumed", "sample/head-1", "sample/head-2"),
+        *("sample/base-2", "sample/base-3", "sample/warm-up-head-resumed", "sample/warm-up-base-resumed"),
+        *("sample/base-3", "sample/head-3"),
+    ]
+
+
+def test_a_preparation_run_stopped_during_the_heads_warm_up_has_no_warm_up_to_judge(tmp_path, monkeypatch):
+    """A warm-up stopped after it built a cache leaves a fast one to run in its place, so a resumed run judges none and
+    fails cold_launches."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_HEAD", "cache")
+    monkeypatch.setenv("FAKE_STOP", "warm-up-head")
+    args = _preparation_args(tmp_path, base, "result")
+    with pytest.raises(KeyboardInterrupt):
+        compare.run(args)
+    monkeypatch.delenv("FAKE_STOP")
+    assert compare.run(args) == 1
+    result = json.loads((tmp_path / "result" / "result.json").read_text())
+    cold = result["points"][0]["checks"]["cold_launches"]
+    assert "head" not in cold and cold["problems"][0].startswith("the head's warm-up launch left no result")
+    assert judging.result_block_problems(result) == ["a check failed: whole sample: cold_launches"]
 
 
 def test_a_preparation_row_refuses_too_few_cpus_and_a_changed_sample_before_any_launch(tmp_path, monkeypatch):

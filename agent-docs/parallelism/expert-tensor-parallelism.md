@@ -196,7 +196,9 @@ The result is a standard HuggingFace checkpoint; ETP sharding is re-applied at m
 [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
 **Models.** Every EP-capable MoE family
-([roster](expert-parallelism.md#supported-models)). ETP shards expert FFN
+([roster](expert-parallelism.md#supported-models)) but one whose spec sets `expert_tp_refusal`
+([restrictions](expert-parallelism.md#per-family-ep-restrictions)), which `reject_unsupported_model` refuses off
+`config.json`. ETP shards expert FFN
 weights only: the router stays replicated in every family, whether it sits outside the EP layer
 and is FSDP-managed (Gemma 4) or inside it and is synced by the EP router hook (everyone else,
 including Zaya). A dense model raises at load: pure ETP has `ep_group_size > 1`, which

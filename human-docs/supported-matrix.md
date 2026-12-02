@@ -122,6 +122,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Inkling 2 | Adapter sync only, from `halo:vllm-0.1.dev25249` | No | No | On 1.3.0rc2, Inkling-2-Small on 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 steps each ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
 | Inkling-2-Mini | No: its spec lists no adapter-sync backend, as no engine run has served it | No | No | |
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
+| Muse Spark | No: neither pinned engine registers it | No | No | |
 
 A MoE with no family in this table, such as full GLM-4.5 or GLM-4.7 (`glm4_moe`), has
 no validated expert layout on either engine and is refused too. Offline GRPO needs no
@@ -148,6 +149,10 @@ Ministral 3, a `mistral3` composite over a dense `ministral3` tower, is the
 exception: both engines take its full-weight sync, SGLang from the 1.3.0 image or
 later. Train it with `rollout_adapter_sync: false`
 ([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
+Muse Glimmer is a dense family too, and its full-weight push passed on both
+engines on 8× B300, one run each. Its environmental GRPO recipes are not validated: on exam QA
+every reward was 0
+([Muse Glimmer](../agent-docs/models/muse-glimmer.md#rollout-engines) ↗).
 
 **Ran** means the code admits it and a row passed against a live server on Halo
 1.2.0, on at least one family; **Yes** means the code admits it. The Offline
@@ -237,12 +242,14 @@ advanced parallelism. What each family is for:
 | LFM-2 MoE | Yes | Yes | No | Yes | No | |
 | Mistral4 MoE | Yes | Yes | Yes | Yes | No | EP+CP on a tiny-model LoRA test only |
 | Ministral 3 (dense) | — | — | No | Yes | No | composite VLM loaded whole under FSDP2; the SFT and preference recipes ran 20 steps each on 8× H200, the SFT ones also on 8× B300; TP not run on a release ([details](../agent-docs/models/ministral3.md) ↗) |
+| Muse Glimmer (dense) | — | — | Yes | Yes | Yes | composite VLM loaded whole under FSDP2; TP and CP stop at 2, the release's KV heads; each SFT recipe, tp2 and cp2 included, ran once for 20 steps on B300; PP takes the text tower and ran once for 10 steps as a two-node simulation on one host; in bf16 a single row's gradient is unstable on every attention backend ([details](../agent-docs/models/muse-glimmer.md) ↗) |
 | DeepSeek-V4 | Yes | Yes | No | No | Yes | eager only; `packing` and `padding_free` refused; ETP on tiny models only; LoRA skips the grouped `o_a_proj` |
 | Nemotron-H (Nemotron 3.5 Super VL, Lightning) | Yes | Yes | No | No | Yes | EP8 on B300; Super VL's recipes, image SFT included, ran 5–20 steps on that release, PP ran Super VL's text tower for 13 steps with checkpointing on, the other modes and image SMPO on tiny models only; Lightning ran 20 steps at EP8 and served an untrained export on both engines; no video; no online RL; PP takes the text tower |
 | Zaya (ZAYA1) | Yes | Yes | No | No | No | always without gradient checkpointing |
 | Command A+ (Cohere2 MoE) | Yes | Yes | Yes | Yes | No | only EP8 ran on the 200B+ checkpoint, on Halo 1.0.0 or earlier; the other modes and LoRA on tiny models |
 | GLM-5 Next (GLM-5.3-Flash) | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; the fp8 release needs `halo run convert-glm5-bf16` first |
 | Step-3.7 Flash | Yes | Yes | No | No | Yes | composite VLM, SDPA only; PP takes the text tower; sharded EP saves refused |
+| Muse Spark Open | Yes | No | No | No | No | the recipes train LoRA on the text tower's attention at EP8 (SFT and offline GRPO), and both ran twice on one 8× B300 node; text rows only; the NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only, and its EP4 recipe ran once for 10 steps on four B300s; ETP is refused because each expert's output is normalized before its routing weight; no online RL ([details](../agent-docs/models/muse-spark.md) ↗) |
 | Any other HF causal LM | — | — | No | if the model has a `tp_plan` | No | a dense model without a TP plan raises under TP |
 
 EP+CP runs where EP and CP both do, EP+TP where EP and TP both do. Online

@@ -35,14 +35,21 @@
 #   min_batch   the batch the search starts from, 1 unless set (a row whose method has no loss at batch 1)
 #   signals     scalars the trainer logs at every step that the signals check holds to the base, for a row whose loss
 #               scatters too much between identical launches to be judged
+#   loss_band_floor  {<seq>x<batch>: floor} at points of the row with a fixed batch: from step 3 on, loss_band widens
+#               each step's base range by this fraction of its median or twice the range, whichever is larger. A
+#               value comes from the row's own identical launches at that point, and a point without one widens by
+#               5% or 35 times the range (agent-docs/optimization/reference-benchmarks.md, How a point is judged)
 #   checks      what every repeat of the head must match on the base: batch_digests (each micro-batch trains what the
 #               base's did, and each trained row is a canonical row with its labels; for a preparation row, every
-#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the mean
-#               loss of steps 2 to the end) and signals (the mean of each signal over every step). An rl or
+#               block of 256 output rows), step1_loss, loss_band (each step from 2 to the end), loss_mean (the head
+#               launches' average mean loss of steps 2 to the end, against the base launches') and signals (the mean
+#               of each signal over every step). An rl or
 #               weight-sync row checks instead workload (every launch ran the same arguments), reward, logprob_gap
 #               (the trainer-engine gap) and generation_length (window means over the measured steps, each against
 #               the base's launches). Every repeat of a training row, either side, must also log a finite loss at
-#               every step (finite_loss), whatever checks lists.
+#               every step (finite_loss), whatever checks lists. Every training launch records the parameters each
+#               training step's optimizer steps ran over while they held a gradient (update), which the result block
+#               prints and no row judges.
 #   fits        memory the docs measured at the row's own settings, with the page, or "Not measured."; a preparation
 #               row gives what its cold runs measured on CPU
 #   status      ready (compare.py runs and checks it) | manual (compare.py prints the row's notes; a person starts the
@@ -207,6 +214,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.05, 4096x1: 0.05}
     max_batch_tokens: 49152
     status: ready
     fits: >-
@@ -233,6 +241,7 @@ rows:
     model: {id: openai/gpt-oss-20b, revision: 6cee5e81ee83917806bbde320786a8fb61efebee}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.09}
     status: ready
     fits: Not measured. The docs give no figure for ep2 on two GPUs with gradient checkpointing off.
     notes: >-
@@ -273,6 +282,7 @@ rows:
     model: {id: google/gemma-4-26B-A4B-it, revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.245}
     status: ready
     fits: >-
       2x B300, EP2, no gradient checkpointing, the protocol config this row derives from: 101.8 GiB at 2,048 tokens,
@@ -403,6 +413,7 @@ rows:
     model: {id: Qwen/Qwen3-4B-Instruct-2507, revision: cdbee75f17c01a7cc42f958dc650907174af0554}
     dataset: *ultrachat
     points: *sweep
+    loss_band_floor: {1024x1: 0.105, 4096x1: 0.05}
     status: ready
     fits: >-
       One B300 without gradient checkpointing, Liger and FA4, batch 4: 102 GiB at 4,096 tokens and 181 GiB at 8,192
@@ -511,6 +522,154 @@ rows:
       the protocol saves nothing. CP, TP and ep4 on 8 GPUs are refused for the family. batch: max is capped at 49,152
       tokens per micro-batch: elastic ep8 deadlocks from about 64k tokens per rank
       (agent-docs/infrastructure/deepep.md, Transport backend).
+
+  # Muse Glimmer 30B and Muse Spark Open. Both hub chat templates render today's date, which data.py refuses, so every
+  # config pins the fixed-date template its recipes pin, with force_chat_template.
+  - id: muse-glimmer-30b-sft-lora-1gpu
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml
+    launcher: python
+    nproc: 1
+    dp: 1
+    unit: tokens
+    max_batch_tokens: 65536
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *ultrachat
+    points: *sweep
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 1 on one B300, the first in a fresh container: 4,283 tokens/s/GPU, 71.2 GiB
+      peak allocated and 73.6 GiB reserved, 81 s from start to exit. The bf16 weights alone are 55.5 GiB. The other
+      points are not measured.
+    notes: >-
+      LoRA r64 on the language model's q, k, v, o, gate, up and down projections, 383,385,600 trainable parameters; the
+      recipe's pattern leaves the vision tower and the attention's output gate (self_attn.gate_proj) without adapters.
+      The composite loads whole and no row reaches its tower. Liger is off and the attention is left to auto-selection,
+      as the recipe runs: FA4 on B200 and B300. In bf16 a single row's gradient is unstable on every attention kernel
+      (agent-docs/models/muse-glimmer.md, Known limits), and the kit reports grad_norm_median and never judges it.
+      batch: max is capped at 65,536 tokens per micro-batch, as on the other one-GPU rows.
+
+  - id: muse-glimmer-30b-sft-fsdp2
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-full.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-fsdp2.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 8
+    unit: tokens
+    max_batch_tokens: 65536
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *ultrachat
+    points: *sweep
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 1 on 8x B300, the first in a fresh container: 3,320 tokens/s/GPU, 90.3 GiB
+      peak allocated and 106.9 GiB reserved on the highest rank, more than an 80 GB or 96 GB card holds, 151 s from
+      start to exit. The other points are not measured.
+    notes: >-
+      Full fine-tune of the language model under FSDP2; the vision tower loads with the composite and gets no
+      gradient. Liger off and attention auto-selected, as the recipe runs. The learning rate is the recipe's 1.0e-05.
+      batch: max is capped at 65,536 tokens per micro-batch.
+
+  - id: muse-glimmer-30b-sft-cp2
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-cp2.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-cp2.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 4
+    unit: tokens
+    max_batch_tokens: 65536
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *ultrachat
+    points: *sweep
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 1 on 8x B300, the first in a fresh container: 2,658 tokens/s/GPU, 82.7 GiB
+      peak allocated and 97.8 GiB reserved on the highest rank, more than an 80 GB or 96 GB card holds, 134 s from
+      start to exit. The other points are not measured.
+    notes: >-
+      Ulysses CP=2 with FSDP2 over the 4 data-parallel ranks; the release's two KV heads cap CP at 2. CP runs
+      reentrant checkpointing, which the config writes where the recipe writes false. With 4 data-parallel ranks it
+      trains the same rows as muse-glimmer-30b-sft-tp2: in one launch each at 4,096 tokens and batch 1 the two gave
+      the same batch digests and step-1 losses of 0.8744 and 0.8749. Carries the 1k to 32k sweep, as qwen3-8b-sft-cp2
+      does, though the config allows 131,072 positions. batch: max is capped at 65,536 tokens per micro-batch.
+
+  - id: muse-glimmer-30b-sft-tp2
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-tp2.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-tp2.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 4
+    unit: tokens
+    max_batch_tokens: 65536
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *ultrachat
+    points: *sweep
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 1 on 8x B300, the first in a fresh container: 1,809 tokens/s/GPU, 64.5 GiB
+      peak allocated and 78.6 GiB reserved on the highest rank, 116 s from start to exit. The other points are not
+      measured.
+    notes: >-
+      TP=2 with FSDP2 over the 4 data-parallel ranks; the release's two KV heads cap TP at 2, and TP refuses
+      adapters. It trains the same rows as muse-glimmer-30b-sft-cp2 (see there). batch: max is capped at 65,536 tokens
+      per micro-batch.
+
+  - id: muse-spark-open-sft-lora-ep8
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_spark/muse-spark-open-ep8-lora.yaml
+    config: scripts/benchmarks/reference/configs/muse-spark-open-sft-lora-ep8.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 8
+    unit: tokens
+    model: {id: unsloth/Muse-Spark-Open-816B-A42B, revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220}
+    dataset: *ultrachat
+    points:
+      - {seq: 1024, batch: 1}
+      - {seq: 1024, batch: max}
+      - {seq: 2048, batch: 1}
+      - {seq: 2048, batch: max}
+      - {seq: 4096, batch: 1}
+    max_batch_tokens: 4096
+    max_batch_probe: 3
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 1 on 8x B300, the first in a fresh container: 1,157 tokens/s/GPU, 260.9 GiB
+      peak allocated and 264.8 GiB reserved on the highest rank of the GPU's 268.6 GiB, and 270,295 to 273,741 MiB of
+      275,040 in use on the eight GPUs in nvidia-smi during its first steps, so the point sits at the memory limit of a
+      B300. The load took 58.6 s, on a host that had read the 65 shards in earlier runs; the first step came 186 s
+      after the start, and the launch took 280 s. A load from a cold disk has not been timed. The other points are not
+      measured.
+    notes: >-
+      LoRA r32 on the text tower's q, k, v, o and gate projections, 134,086,656 trainable parameters; the 256 routed
+      experts of each layer stay frozen in bf16, 32 per rank, and route from the release's fp32 router (fp32_router),
+      as stock transformers does. moe_balancing none, as the recipe sets it. The composite loads whole and no row
+      reaches its vision or audio tower. The points stop at 4,096 tokens and batch: max is capped at 4,096 tokens per
+      micro-batch, three probes at most, because the recipe's packed rows of 8,192 tokens ran out of memory in step
+      1's forward on 8x B300; a head that makes 8,192 fit has no point here to show it. The row needs 8x B300: the
+      bf16 experts take 186 GiB per GPU at EP8, computed, and EP8 is the only size that fits them on one node
+      (agent-docs/models/muse-spark.md, Memory and loading). It loads the public mirror, since the meta-models release
+      is gated. Download the 1,644 GB snapshot at the pinned revision before the first launch (hf download
+      unsloth/Muse-Spark-Open-816B-A42B --revision 49cade7b0c6ed297f0434229ac67eea5f9ae1220). The kit has no
+      weight-loading row, so a loading change is measured with a command of your own.
 
   # ---------------- the layouts of `make bench` on canonical rows ----------------
   - id: qwen3-8b-sft-fsdp2
@@ -789,7 +948,7 @@ rows:
     points:
       - {seq: 4096, batch: 4}
     steps: 100
-    checks: [batch_digests]
+    checks: [batch_digests, step1_loss]
     status: ready
     fits: Not measured.
     notes: >-
@@ -813,7 +972,7 @@ rows:
       - {seq: 2048, batch: max}
     max_batch_tokens: 49152
     steps: 100
-    checks: [batch_digests]
+    checks: [batch_digests, step1_loss]
     status: ready
     fits: Not measured.
     notes: >-
@@ -840,7 +999,7 @@ rows:
     steps: 100
     max_batch_tokens: 24576
     signals: [embed/mrr, embed/std]
-    checks: [batch_digests, signals]
+    checks: [batch_digests, step1_loss, signals]
     status: ready
     fits: Not measured.
     notes: >-
@@ -993,7 +1152,7 @@ rows:
     steps: 100
     max_batch_tokens: 24576
     signals: [embed/mrr, embed/std]
-    checks: [batch_digests, signals]
+    checks: [batch_digests, step1_loss, signals]
     status: ready
     fits: Not measured.
     notes: As gpt-oss-20b-embedding-ep8, with the recipe's SDPA and moe_balancing none.
@@ -1217,9 +1376,75 @@ rows:
       and 1,083 at most, and 125 prompt texts pass the 512-token prompt cap. Batch 8 is 8 completion rows per step in
       the order of the group sampler's shuffle at data_seed 42. The rate is trained completions per second per GPU.
 
+  # ---------------- offline GRPO on Muse Glimmer 30B and Muse Spark Open ----------------
+  - id: muse-glimmer-30b-offline-grpo-fsdp2
+    category: step-time
+    method: grpo-offline
+    script: scripts/training/grpo/offline.py
+    recipe: examples/grpo/offline/muse_glimmer/offline-grpo-muse-glimmer-30b-gsm8k.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-offline-grpo-fsdp2.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 8
+    unit: samples
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *ultrafeedback_rollouts
+    points:
+      - {seq: 4096, batch: 8}
+    steps: 100
+    checks: [batch_digests, step1_loss, loss_mean]
+    status: ready
+    fits: >-
+      One launch at 4,096 tokens and batch 8 on 8x B300, the first in a fresh container: 3.01 samples/s/GPU, 94.7 GiB
+      peak allocated and 112.0 GiB reserved on the highest rank, 106,935 to 116,539 MiB in use in nvidia-smi in three
+      samples between steps 1 and 68, more than an 80 GB or 96 GB card holds. The launch took 422 s.
+    notes: >-
+      Full fine-tune under FSDP2 with the recipe's full-logits loss (it sets no use_chunked_grpo_logprobs), dapo,
+      Liger off, on the reference rollout set (see gpt-oss-20b-offline-grpo-ep8). The vision tower loads with the
+      composite and gets no gradient. seq is the recipe's completion cap (max_completion_length, 4,096) over a
+      512-token prompt. With this tokenizer the completion texts run 323 tokens at the median and 1,042 at most, so
+      none is cut, and 136 of the 2,048 prompts, rendered with the row's chat template and the generation prompt, pass
+      the 512-token prompt cap. Batch 8 and 100 steps, as on the EP8 offline rows, since the completions vary in
+      length. The order is the group sampler's shuffle at data_seed 42, the same on both sides. The rate is trained
+      completions per second per GPU.
+
+  - id: muse-spark-open-offline-grpo-ep8
+    category: step-time
+    method: grpo-offline
+    script: scripts/training/grpo/offline.py
+    recipe: examples/grpo/offline/muse_spark/offline-grpo-muse-spark-open-ep8.yaml
+    config: scripts/benchmarks/reference/configs/muse-spark-open-offline-grpo-ep8.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 8
+    unit: samples
+    model: {id: unsloth/Muse-Spark-Open-816B-A42B, revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220}
+    dataset: *ultrafeedback_rollouts
+    points:
+      - {seq: 3584, batch: 1}
+    steps: 100
+    checks: [batch_digests, step1_loss, loss_mean]
+    status: ready
+    fits: >-
+      One launch at 3,584 tokens and batch 1 on 8x B300, the first in a fresh container: 0.937 samples/s/GPU, 239.5 GiB
+      peak allocated and 256.6 GiB reserved on the highest rank of the GPU's 268.6 GiB. The load took 57.6 s, the
+      first step came 150 s after the start, and the launch took 262 s. A larger batch is not measured.
+    notes: >-
+      LoRA on the text tower's attention and its output gate, as muse-spark-open-sft-lora-ep8 trains it, with the
+      recipe's chunked log-probs (use_chunked_grpo_logprobs) and dapo loss, on the reference rollout set (see
+      gpt-oss-20b-offline-grpo-ep8). seq is the recipe's completion cap (max_completion_length, 3,584) over a 512-token
+      prompt. With this tokenizer the completion texts run 323 tokens at the median and 1,042 at most, so none is cut,
+      and 175 of the 2,048 prompts, rendered with the row's chat template and the generation prompt, pass the
+      512-token prompt cap. Batch 1 is the recipe's micro-batch. 100 steps, since the completions vary in length, in
+      the order of the group sampler's shuffle at data_seed 42. The rate is trained completions per second per GPU.
+      Hardware and download as muse-spark-open-sft-lora-ep8. No pinned rollout engine serves Muse Spark, so it has no
+      online RL or weight-sync row.
+
   # ---------------- data-processing and tokenization: CPU rows, one pair per tokenizer ----------------
   # Figures: preparation.py in the Halo 1.3.0 image, 16 workers on 16 pinned CPUs of a busy shared host, cold every
-  # run.
+  # run. The tokenization figures are over the tokenize stage alone; the clock also takes in the tokenizer and sample
+  # loads, 1.7 to 3.3 s per launch at 8 workers.
   - id: gpt-oss-20b-data-processing-cpu16
     <<: *preparation_row
     category: data-processing
@@ -1231,10 +1456,11 @@ rows:
       21,652 packed rows, 88,351,955 tokens.
     notes: >-
       The whole bake of prepare_dataset.py --mode text --pack_sequences (bfd) over the 100,000 sample rows at
-      max_length 4,096, in one process. The clock runs from the call into Halo's preparation to the published
-      artifact, the sample's load included; imports, the tokenizer load and a first read of the file that warms the
-      page cache come before it. Judged by input rows per second. The digest covers input_ids and seq_lengths of
-      every output row in order. Text mode applies no chat template: it tokenizes raw text and appends EOS.
+      max_length 4,096, in one process. The clock runs from the call into Halo's preparation until the kit has read
+      the published artifact back, the tokenizer and sample loads included; imports, the config parse and a first
+      read of the sample and tokenizer files that warms the page cache come before it. Judged by input rows per
+      second. The digest covers input_ids and seq_lengths of every output row in order. Text mode applies no chat
+      template: it tokenizes raw text and appends EOS.
 
   - id: gpt-oss-20b-tokenization-cpu16
     <<: *preparation_row
@@ -1246,11 +1472,12 @@ rows:
       CPU only. 3 runs: 4.98 to 5.71 M tokens/s (spread 12.7%), 17.6 to 20.2 s per tokenize stage, about 32 s per
       launch. 100,674,116 tokens.
     notes: >-
-      Halo's tokenize stage alone (tokenize_dataset: the text-mode row map and the rejected-row filter) over the same
-      sample and config as the data-processing row. The clock runs around that call only; the sample's load is timed
-      apart (load_s) and is not in the rate. Judged by tokens per second. The digest covers every row's input_ids in
-      order, so a faster path must emit the same ids bit for bit. tokenizer_backend gigatoken gave the same digest
-      as hf at 20,000 rows, and was not faster.
+      Halo's tokenize stage (tokenize_dataset: the text-mode row map and the rejected-row filter) over the same
+      sample and config as the data-processing row. The clock covers the tree's tokenizer load, the sample's load
+      and that call together, so work moved between them changes nothing; load_s records the loads' share. Imports,
+      the config parse and a first read of the sample and tokenizer files come before it. Judged by tokens per
+      second. The digest covers every row's input_ids in order, so a faster path must emit the same ids bit for bit.
+      tokenizer_backend gigatoken gave the same digest as hf at 20,000 rows, and was not faster.
 
   - id: gemma4-26b-a4b-data-processing-cpu16
     <<: *preparation_row
@@ -1359,6 +1586,52 @@ rows:
     fits: CPU only. One run, 4.36 M tokens/s, 23.8 s per tokenize stage, about 38 s per launch. 103,997,880 tokens.
     notes: As gpt-oss-20b-tokenization-cpu16, with Qwen3's tokenizer.
 
+  - id: muse-glimmer-30b-data-processing-cpu16
+    <<: *preparation_row
+    category: data-processing
+    method: data-processing
+    unit: rows
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    fits: >-
+      CPU only. One run: 4,298 input rows/s, 23.3 s per bake, about 38 s per launch. 21,713 packed rows, 88,599,483
+      tokens.
+    notes: >-
+      As gpt-oss-20b-data-processing-cpu16, with Muse Glimmer's tokenizer. Muse Spark's tokenizer.json has the same BPE
+      model, normalizer, pre-tokenizer and decoder and differs in its added special tokens and its post-processor, so
+      its tokenizer sha256 differs too. On the sample the two gave the same batch digests in both modes, one run each.
+
+  - id: muse-glimmer-30b-tokenization-cpu16
+    <<: *preparation_row
+    category: tokenization
+    method: tokenization
+    unit: text-tokens
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    fits: CPU only. One run, 4.72 M tokens/s, 21.4 s per tokenize stage, about 39 s per launch. 100,954,325 tokens.
+    notes: As gpt-oss-20b-tokenization-cpu16, with Muse Glimmer's tokenizer.
+
+  - id: muse-spark-open-data-processing-cpu16
+    <<: *preparation_row
+    category: data-processing
+    method: data-processing
+    unit: rows
+    model: {id: unsloth/Muse-Spark-Open-816B-A42B, revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220}
+    fits: >-
+      CPU only. One run: 3,973 input rows/s, 25.2 s per bake, about 39 s per launch. 21,713 packed rows, 88,599,483
+      tokens.
+    notes: >-
+      As gpt-oss-20b-data-processing-cpu16, with Muse Spark's tokenizer from the public mirror: only tokenizer,
+      config and template files are read, so the 1,644 GB of weights are not downloaded. It bakes the same ids as
+      muse-glimmer-30b-data-processing-cpu16 (see there).
+
+  - id: muse-spark-open-tokenization-cpu16
+    <<: *preparation_row
+    category: tokenization
+    method: tokenization
+    unit: text-tokens
+    model: {id: unsloth/Muse-Spark-Open-816B-A42B, revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220}
+    fits: CPU only. One run, 5.31 M tokens/s, 19.0 s per tokenize stage, about 35 s per launch. 100,954,325 tokens.
+    notes: As gpt-oss-20b-tokenization-cpu16, with Muse Spark's tokenizer.
+
   # ---------------- rl and weight-sync: a person starts the server; rl_metrics.py reads each launch ----------------
   # Every launch: a freshly started server, an empty output directory, base and head alternating, base first, 3
   # launches a side on one node and one image. Score each launch with the base commit's rl_metrics.py, so the head's
@@ -1436,3 +1709,54 @@ rows:
       tests/gpu/trainers/grpo/test_weight_push_exact.py --family gpt_oss --backend vllm --ep-size 2 with
       HALO_TEST_PUSH_EXACT_FRESH=1 and the variables its docstring gives (without that variable it prints SKIP and
       exits 0).
+
+  - id: muse-glimmer-30b-weight-sync-fsdp2
+    category: weight-sync
+    method: grpo-online
+    script: scripts/training/grpo/online.py
+    recipe: examples/grpo/online/muse_glimmer/online-grpo-muse-glimmer-30b-gsm8k-smoke.yaml
+    config: scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml
+    launcher: compose
+    nproc: 2
+    dp: 2
+    unit: seconds
+    steps: 20
+    model: {id: meta-models/Muse-Glimmer-30B, revision: 1297fd7dfeac4598948a5d15886968435c81c2b7}
+    dataset: *gsm8k
+    points: []
+    checks: *rl_checks
+    status: manual
+    fits: >-
+      The recipe this config derives from, on this layout of 2 trainer B300s beside one server B300, for 6 steps over
+      Docker's bridge network, one run: 191.7 GiB per trainer GPU at peak in nvidia-smi, more than a B200 has; the
+      server at --gpu-memory-utilization 0.85 held 236.0 GiB. The server reported healthy 2.5 min after it started, and
+      the 6 steps took 178 s, 22 to 41 s each. No launch of this row's 20 steps has been timed, and neither have its
+      pushes.
+    notes: >-
+      Full weight push of the dense model into vLLM after every step: 3 GPUs, the server on GPU 0 and the trainer on
+      GPUs 1 and 2. The recipe's header launches 4 trainer GPUs; 2 is the layout that ran. From the checkout on the
+      host, start a fresh server for each launch: HALO_SCRATCH=<large dir> HF_HOME=<large dir>/hf
+      VLLM_MODEL=meta-models/Muse-Glimmer-30B VLLM_EXTRA_ARGS="--revision 1297fd7dfeac4598948a5d15886968435c81c2b7"
+      VLLM_TOOL_PARSER=muse_glimmer VLLM_REASONING_PARSER=muse_glimmer
+      VLLM_CHAT_TEMPLATE=/jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja VLLM_CUDA_DEVICES=0 docker
+      compose -f docker-compose.vllm.yml up -d vllm-server, stopped with docker compose -f docker-compose.vllm.yml down.
+      The server serves the config's own chat template; without the reasoning parser the model's to=self channel header
+      lands in the completion text (agent-docs/models/muse-glimmer.md, Rollout engines). Wait for
+      http://127.0.0.1:8000/health, then train: docker run --rm --gpus all --ipc=host --network host --ulimit memlock=-1
+      --ulimit stack=67108864 --shm-size=128g --cap-add=SYS_PTRACE -e CUDA_VISIBLE_DEVICES=1,2 -e
+      PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e HF_HOME=<large dir>/hf -e HF_DATASETS_CACHE=<large
+      dir>/hf/datasets -e HALO_DATA_ROOT=<large dir> -e NCCL_IB_DISABLE=1 -e NCCL_NET=Socket -e
+      "NCCL_SOCKET_IFNAME=^docker,veth" -v "$PWD":/workspace -v <large dir>:<large dir> -w /workspace halo:blackwell
+      bash -lc "torchrun --nproc_per_node=2 scripts/training/grpo/online.py
+      scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --output_dir=<empty dir>", where the
+      output directory is new or empty and sits on the large dir. Then, in the Halo image: python <base
+      checkout>/scripts/benchmarks/reference/rl_metrics.py grpo-online <empty dir> --config
+      scripts/benchmarks/reference/configs/muse-glimmer-30b-weight-sync-fsdp2.yaml --gpus 3 --log <empty
+      dir>/log/run.log --out <empty dir>/result.json --tree <measured tree> --sync. Seconds per sync: the median of
+      Halo's push span over steps 3 to 20; step 1's push and the load line are reported apart. The checks hold the
+      workload, the reward, the trainer-engine gap and the mean completion length to the base's launches, as on
+      gpt-oss-20b-weight-sync-ep2. Bit-identical serving after an unchanged push is the exact-push GPU test on a
+      freshly started server, which passed on this release: torchrun --nproc_per_node=2
+      tests/gpu/trainers/grpo/test_weight_push_exact.py --family muse_glimmer --backend vllm with
+      HALO_TEST_PUSH_EXACT_FRESH=1 and the variables its docstring gives (without that variable it prints SKIP and exits
+      0).

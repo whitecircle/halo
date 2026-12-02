@@ -3,7 +3,12 @@ files it covers, the base tree's export and its changes, each length's data sha2
 checkout."""
 
 import hashlib
+import importlib.util
 import os
+import py_compile
+import site
+import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -85,34 +90,154 @@ def test_kit_fingerprint_marks_a_file_that_differs_from_the_base(tmp_path):
     assert kit["absent.py"] == {"head": None, "base": None}
 
 
+def test_directory_changes_name_every_added_changed_or_missing_file_and_link(tmp_path):
+    site, other = tmp_path / "site", tmp_path / "other"
+    (site / "package").mkdir(parents=True)
+    other.mkdir()
+    (site / "package" / "__init__.py").write_text("x = 1\n")
+    (site / "kept.py").write_text("")
+    (site / "linked").symlink_to(other)
+    (other / "behind_the_link.py").write_text("")
+    recorded = provenance.directory_stats([site])
+    assert sorted(recorded) == sorted(str(site / name) for name in ("package/__init__.py", "kept.py", "linked"))
+    assert provenance.directory_changes(recorded, [site]) == []
+    (site / "zz.pth").write_text("import os\n")
+    (site / "package" / "__init__.py").write_text("x = 2\n")
+    (site / "kept.py").unlink()
+    (other / "unseen.py").write_text("")
+    assert provenance.directory_changes(recorded, [site]) == [
+        f"{site}/kept.py: missing",
+        f"{site}/package/__init__.py: changed",
+        f"{site}/zz.pth: added",
+    ]
+
+
+@pytest.mark.parametrize("optimize", [-1, 1])
+def test_bytecode_its_source_compiles_to_is_no_change_and_other_bytecode_under_its_name_is(tmp_path, optimize):
+    site = tmp_path / "site"
+    (site / "package").mkdir(parents=True)
+    module = site / "package" / "module.py"
+    module.write_text("def f():\n    return 'source'\n")
+    recorded = provenance.directory_stats([site])
+    cache = importlib.util.cache_from_source(str(module), optimization="" if optimize == -1 else optimize)
+    py_compile.compile(str(module), cfile=cache, optimize=optimize)
+    assert provenance.directory_changes(recorded, [site]) == [], "what importing the module with bytecode on writes"
+    other = tmp_path / "other.py"
+    other.write_text("def f():\n    return 'planted'\n")
+    py_compile.compile(str(other), cfile=cache, optimize=optimize)
+    assert provenance.directory_changes(recorded, [site]) == [f"{cache}: added"]
+    Path(cache).write_bytes(b"garbage")
+    assert provenance.directory_changes(recorded, [site]) == [f"{cache}: added"]
+    orphan = site / "package" / "__pycache__" / f"gone.{sys.implementation.cache_tag}.pyc"
+    orphan.write_bytes(b"")
+    assert f"{orphan}: added" in provenance.directory_changes(recorded, [site]), "bytecode with no source beside it"
+    # Names the import system never reads: pytest's rewritten module, another interpreter's, an atomic write's temp.
+    for name in (
+        f"module.{sys.implementation.cache_tag}-pytest-9.0.3.pyc",
+        "module.cpython-310.pyc",
+        "module.pyc.1234",
+    ):
+        (site / "package" / "__pycache__" / name).write_bytes(b"other code")
+    assert len(provenance.directory_changes(recorded, [site])) == 2
+
+
+def test_every_other_file_a_launch_adds_or_changes_is_a_change(tmp_path):
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "module.py").write_text("x = 1\n")
+    recorded = provenance.directory_stats([site])
+    (site / "zz.pth").write_text("import module\n")
+    (site / "module.py").write_text("x = 2\n")
+    (site / "_fast.cpython-312-x86_64-linux-gnu.so").write_bytes(b"\x7fELF")
+    (site / "module.pyc").write_bytes(b"")  # outside __pycache__, Python imports it as a module of its own
+    assert provenance.directory_changes(recorded, [site]) == [
+        f"{site}/_fast.cpython-312-x86_64-linux-gnu.so: added",
+        f"{site}/module.py: changed",
+        f"{site}/module.pyc: added",
+        f"{site}/zz.pth: added",
+    ]
+
+
+def test_the_interpreters_directories_hold_its_site_directories_and_standard_library():
+    directories = provenance.interpreter_directories()
+    for name in (*site.getsitepackages(), sysconfig.get_paths()["stdlib"]):
+        if Path(name).is_dir():
+            assert any(Path(name).resolve().is_relative_to(directory) for directory in directories), name
+    assert len(directories) == len(set(directories))
+
+
 def test_tree_changes_name_every_changed_or_missing_file_and_every_added_importable_one(tmp_path):
     (tmp_path / "pkg").mkdir()
     for name in ("a.py", "b.py", "c.yaml"):
         (tmp_path / "pkg" / name).write_text(name)
     exported = provenance.tree_file_digests(tmp_path)
-    (tmp_path / "pkg" / "__pycache__").mkdir()
-    (tmp_path / "pkg" / "__pycache__" / "a.cpython-312.pyc").write_text("")
     (tmp_path / "run.log").write_text("")
     assert provenance.tree_changes(tmp_path, exported) == []
     (tmp_path / "pkg" / "a.py").write_text("changed")
     (tmp_path / "pkg" / "c.yaml").unlink()
     (tmp_path / "sitecustomize.py").write_text("")
     (tmp_path / "hook.pth").write_text("")
+    # A link to a package imports like the package, and the walk does not follow it.
+    (tmp_path / "json").symlink_to(tmp_path / "pkg", target_is_directory=True)
+    # No launch writes bytecode, so a cached module in the tree was planted, and Python would load it.
+    (tmp_path / "pkg" / "__pycache__").mkdir()
+    (tmp_path / "pkg" / "__pycache__" / "b.cpython-312.pyc").write_text("")
     assert provenance.tree_changes(tmp_path, exported) == [
         "hook.pth: added",
+        "json: added",
+        "pkg/__pycache__/b.cpython-312.pyc: added",
         "pkg/a.py: changed",
         "pkg/c.yaml: missing",
         "sitecustomize.py: added",
     ]
 
 
-def test_the_kit_fingerprint_covers_every_kit_module_and_the_tree_helpers():
-    assert [Path(path).name for path in provenance.KIT_FILES] == [
-        *("compare.py", "rows.py", "provenance.py", "launching.py", "judging.py", "recording.py", "data.py"),
+def test_a_base_needs_every_kit_module_and_the_tree_helpers():
+    assert [Path(path).name for path in provenance.REQUIRED_KIT_FILES] == [
+        *("compare.py", "rows.py", "provenance.py", "host.py", "launching.py", "judging.py", "recording.py"),
+        "data.py",
         *("canonical.py", "preference_data.py", "labelled_data.py", "rollouts.py", "preparation.py", "rl_metrics.py"),
-        *("rows.yaml", "revisions.py", "ports.py"),
+        *("rows.yaml", "revisions.py", "ports.py", "repo.py"),
     ]
-    assert [path for path in provenance.KIT_FILES if not (REPO_ROOT / path).is_file()] == []
+    assert [path for path in provenance.REQUIRED_KIT_FILES if not (REPO_ROOT / path).is_file()] == []
+
+
+def test_the_kit_fingerprint_covers_every_file_under_the_kit_directory_of_either_tree(tmp_path):
+    head, base = tmp_path / "head", tmp_path / "base"
+    for tree in (head, base):
+        (tree / provenance.KIT_PATH / "configs").mkdir(parents=True)
+        (tree / provenance.KIT_PATH / "compare.py").write_text("")
+    (head / provenance.KIT_PATH / "configs" / "row.yaml").write_text("")
+    (head / provenance.KIT_PATH / "json.py").write_text("")
+    (base / provenance.KIT_PATH / "removed.py").write_text("")
+    (head / provenance.KIT_PATH / "__pycache__").mkdir()
+    (head / provenance.KIT_PATH / "__pycache__" / "compare.cpython-312.pyc").write_text("")
+    # Python imports a package through a link beside the kit's scripts, which holds no file of its own.
+    (tmp_path / "package").mkdir()
+    (tmp_path / "package" / "__init__.py").write_text("")
+    (head / provenance.KIT_PATH / "platform").symlink_to(tmp_path / "package", target_is_directory=True)
+    kit = f"{provenance.KIT_PATH}/"
+    files = provenance.kit_files(head, base)
+    assert files == [
+        *(f"{kit}{name}" for name in ("compare.py", "configs/row.yaml", "json.py", "platform", "removed.py")),
+        *provenance.KIT_HELPERS,
+        *provenance.KIT_PACKAGE_FILES,
+    ]
+    fingerprint = provenance.kit_fingerprint(head, base, files)
+    linked = fingerprint[f"{kit}platform"]
+    assert linked["base"] is None and linked["head"] is not None
+    # A package file the head adds above the kit runs at the driver's import, before any launch. The packages above
+    # the kit and its helpers each hold one, which the base may lack.
+    packages = ("scripts", "scripts/benchmarks", "tests", "tests/common", "tests/common/equivalence")
+    assert tuple(f"{package}/__init__.py" for package in packages) == provenance.KIT_PACKAGE_FILES
+    top = provenance.KIT_PACKAGE_FILES[0]
+    assert fingerprint[top] == {"head": None, "base": None}
+    (head / top).write_text("import os\n")
+    added = provenance.kit_fingerprint(head, base, files)[top]
+    assert added["base"] is None and added["head"] is not None
+    shipped = provenance.kit_files(REPO_ROOT)
+    assert set(provenance.REQUIRED_KIT_FILES) <= set(shipped)
+    assert f"{kit}configs/preparation-fineweb-edu.yaml" in shipped
 
 
 def test_git_is_told_once_to_trust_the_checkout(monkeypatch, tmp_path):

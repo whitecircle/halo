@@ -37,7 +37,8 @@ from tests.cpu.benchmarks.reference_stand_ins import (
 
 LOG_PROBABILITIES = ["logps/chosen", "logps/rejected"]
 # The checks and signals of every row of a training method: a loss that scatters between identical launches is left
-# unjudged, and offline GRPO's per-step loss sits near zero and changes sign.
+# unjudged, and offline GRPO's per-step loss sits near zero and changes sign. The reward, classification and embedding
+# rows hold their first loss, which two identical launches repeated bit for bit.
 METHOD_CHECKS = {
     "sft": (list(CHECKS), None),
     "self-distill": (list(CHECKS), None),
@@ -45,10 +46,13 @@ METHOD_CHECKS = {
     "dpo": (["batch_digests", "signals"], LOG_PROBABILITIES),
     "smpo": (["batch_digests", "signals"], LOG_PROBABILITIES),
     "kto": (["batch_digests", "signals"], LOG_PROBABILITIES),
-    "embedding": (["batch_digests", "signals"], ["embed/mrr", "embed/std"]),
-    "reward": (["batch_digests"], None),
-    "classification": (["batch_digests"], None),
+    "embedding": (["batch_digests", "step1_loss", "signals"], ["embed/mrr", "embed/std"]),
+    "reward": (["batch_digests", "step1_loss"], None),
+    "classification": (["batch_digests", "step1_loss"], None),
 }
+# A row launched once on its GPUs has no identical pair to show that its first loss repeats, so it leaves step1_loss
+# out.
+ROW_CHECKS = {"gemma4-26b-a4b-reward-ep8": (["batch_digests"], None)}
 
 
 def test_points_parse_select_and_label():
@@ -126,6 +130,31 @@ def test_validate_rows_names_every_problem(tmp_path):
     manual = _row(launcher="torchrun", nproc=8, dp=8, unit="seconds", status="manual", steps=1)
     assert validate_rows([manual, _row(id="one-file", dataset=DATASET | {"file": "data/train.jsonl"})], root)
     assert set(RATE_KEYS) == set(UNITS) - {"seconds"}
+
+
+def test_a_loss_band_floor_names_points_of_the_row_with_a_fixed_batch_on_a_row_that_lists_loss_band(tmp_path):
+    root = _tree(tmp_path, {"r.yaml": "model_name_or_path: Qwen/Qwen3-4B\n"})
+    points = [{"seq": 1024, "batch": 1}, {"seq": 1024, "batch": "max"}, {"seq": 4096, "batch": 1}]
+    banded = {"points": points, "checks": ["batch_digests", "loss_band"]}
+    rows = validate_rows([_row(**banded, loss_band_floor={"1024x1": 0.245, "4096x1": 0.05})], root)
+    assert rows["r"]["loss_band_floor"] == {"1024x1": 0.245, "4096x1": 0.05}
+    cases = {
+        "loss_band_floor names '2048x1', not one of the row's points with a fixed batch ['1024x1', '4096x1']": _row(
+            **banded, loss_band_floor={"2048x1": 0.1}
+        ),
+        "loss_band_floor names '1024xmax'": _row(**banded, loss_band_floor={"1024xmax": 0.1}),
+        "loss_band_floor at 1024x1 is 0, not a fraction": _row(**banded, loss_band_floor={"1024x1": 0}),
+        "loss_band_floor at 1024x1 is 1.5": _row(**banded, loss_band_floor={"1024x1": 1.5}),
+        "loss_band_floor at 1024x1 is True": _row(**banded, loss_band_floor={"1024x1": True}),
+        "loss_band_floor at 1024x1 is '0.1'": _row(**banded, loss_band_floor={"1024x1": "0.1"}),
+        "loss_band_floor [0.1] is not a mapping": _row(**banded, loss_band_floor=[0.1]),
+        "loss_band_floor {} is not a mapping": _row(**banded, loss_band_floor={}),
+        "loss_band_floor None is not a mapping": _row(**banded, loss_band_floor=None),
+        "on a row that does not list loss_band": _row(points=points, loss_band_floor={"1024x1": 0.1}),
+    }
+    for message, row in cases.items():
+        with pytest.raises(ValueError, match=message.replace("[", r"\[").replace("(", r"\(")):
+            validate_rows([row], root)
 
 
 def test_the_measured_window_is_read_from_recording_py():
@@ -261,8 +290,10 @@ def test_the_shipped_row_table_is_valid():
 def test_every_training_method_has_rows_that_list_its_settled_checks():
     rows = [row for row in load_rows().values() if row["launcher"] in ("torchrun", "python")]
     assert sorted({row["method"] for row in rows}) == sorted(METHOD_CHECKS)
+    assert set(ROW_CHECKS) <= {row["id"] for row in rows}
     for row in rows:
-        assert (row["checks"], row.get("signals")) == METHOD_CHECKS[row["method"]], row["id"]
+        expected = ROW_CHECKS.get(row["id"], METHOD_CHECKS[row["method"]])
+        assert (row["checks"], row.get("signals")) == expected, row["id"]
 
 
 def test_the_embedding_signals_are_metrics_the_embedding_trainer_logs_for_a_pair():

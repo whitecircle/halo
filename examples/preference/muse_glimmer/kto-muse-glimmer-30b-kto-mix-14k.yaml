@@ -1,0 +1,61 @@
+# KTO — Muse Glimmer 30B on unpaired {prompt, completion, bool label} triples, FSDP2 on one 8-GPU node.
+# Ran 20 steps on 4x B300 (one run): agent-docs/models/muse-glimmer.md#status.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/preference/kto.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset (unpaired: prompt / completion / label) ---
+# Any paired preference set also works — TRL's KTOTrainer auto-converts chosen/rejected pairs to unpaired True/False rows.
+dataset: trl-lib/kto-mix-14k
+test_size: 0.05
+
+# --- KTO Hyperparameters (trl KTOConfig) ---
+beta: 0.1
+desirable_weight: 1.0
+undesirable_weight: 1.0
+loss_type: kto
+
+# --- Training ---
+# batch > 1 is a KTO requirement, not a preference: the default `kto` loss builds each row's KL
+# completion by cycling its neighbours in the batch, so at batch 1 the KL term collapses onto the
+# implied reward — TRL raises at construction. (Only the KL-free apo_zero_unpaired loss is exempt.)
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 1
+gradient_accumulation_steps: 4   # 2 x 4 = 8 sequences/device/step
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-07
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Sequence Lengths (KTOConfig uses max_length only) ---
+max_length: 4096
+
+# --- Output ---
+output_dir: checkpoints/kto-muse-glimmer-30b-kto-mix-14k
+save_steps: 200
+eval_strategy: steps
+eval_steps: 200
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+
+# --- PEFT (optional) ---
+use_peft: false
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true

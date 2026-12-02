@@ -3,10 +3,17 @@ storage width or batching), Halo's packed raw-text bake and tokenize stage diges
 tokenizer backend that agrees, the refusals (no text column, no rows, a warm cache, a tampered sample) and the result
 keys the driver reads."""
 
+import ast
+import itertools
 import json
 import os
 import random
 import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,8 +23,9 @@ from datasets import Dataset, Features, Sequence, Value
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import GraniteConfig, PreTrainedTokenizerFast
 
+from halo.data.preprocessed import prepare_dataset_tool
 from scripts.benchmarks.reference import compare, judging, launching, preparation
-from scripts.benchmarks.reference.rows import PREPARATION_UNITS, RATE_KEYS, sample_path
+from scripts.benchmarks.reference.rows import CLOCK_KEYS, PREPARATION_UNITS, RATE_KEYS, sample_path
 from tests.cpu.benchmarks.reference_stand_ins import _apply_affinity
 
 WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "lambda", "sigma", "omega", "theta", "zeta", "rho", "tau"]
@@ -227,6 +235,211 @@ def test_tokenization_digest_is_the_same_for_every_backend_and_batching_that_agr
     assert gigatoken["tokenizer_backend"] == "gigatoken"
 
 
+SLOW_S = 0.5
+
+
+def _slow(function, calls: list[str], name: str, first_only: bool = False):
+    """``function`` that takes :data:`SLOW_S` longer, on its first call only when ``first_only``, as a tree that does
+    work in a load, or remembers a load, would; ``calls`` gets ``name`` per call."""
+
+    def slow(*args, **kwargs):
+        if not first_only or name not in calls:
+            time.sleep(SLOW_S)
+        calls.append(name)
+        return function(*args, **kwargs)
+
+    return slow
+
+
+def test_the_tokenization_clock_covers_the_trees_tokenizer_and_sample_loads(
+    runner, tmp_path, model_dir, sample, monkeypatch
+):
+    """Work a tree moves from the tokenize stage into its tokenizer or sample load, or a tokenizer it remembers from a
+    load before the clock, stays inside the clock."""
+    calls = []
+    loader = _slow(prepare_dataset_tool.load_tokenizer, calls, "tokenizer", first_only=True)
+    monkeypatch.setattr(preparation, "load_tokenizer", loader)
+    monkeypatch.setattr(preparation, "load_input_dataset", _slow(preparation.load_input_dataset, calls, "sample"))
+    result = runner.measure("tokenization", _config(tmp_path, model_dir, sample))
+    assert result["tokenize_s"] >= result["load_s"] >= 2 * SLOW_S
+    assert result["tokens_per_second"] == pytest.approx(result["total_tokens"] / result["tokenize_s"], rel=0.01)
+    assert calls == ["tokenizer", "sample", "tokenizer"], "the record's tokenizer is loaded after the clock"
+
+
+def test_the_data_processing_clock_waits_for_the_artifact_to_be_read_back(
+    runner, tmp_path, model_dir, sample, monkeypatch
+):
+    """A bake that returns before its output is complete, with the tree's reader waiting for it, and a tokenizer the
+    tree remembers from a load before the clock, both stay inside the clock."""
+    calls = []
+    loader = _slow(prepare_dataset_tool.load_tokenizer, calls, "tokenizer", first_only=True)
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", loader)
+    monkeypatch.setattr(preparation, "load_tokenizer", loader)
+    reader = _slow(preparation.load_preprocessed_metadata, calls, "reader")
+    monkeypatch.setattr(preparation, "load_preprocessed_metadata", reader)
+    result = runner.measure("data-processing", _config(tmp_path, model_dir, sample))
+    assert result["total_s"] >= 2 * SLOW_S
+    assert result["input_rows_per_second"] == pytest.approx(ROWS / result["total_s"], rel=0.01)
+    assert calls[:2] == ["tokenizer", "reader"]
+
+
+def test_work_held_to_its_pinned_cpus_passes_and_work_past_them_fails_loud():
+    preparation.verify_cpu_seconds(preparation.PINNED_CPU_LIMIT * 8 * 30.0, 30.0, 8)
+    with pytest.raises(SystemExit, match="widened its CPU affinity past the pin"):
+        preparation.verify_cpu_seconds(
+            preparation.PINNED_CPU_LIMIT * 8 * 30.0 + preparation.CPU_SECONDS_SLACK + 0.1, 30.0, 8
+        )
+
+
+# Four workers that leave the pinned CPU for every CPU the test may use, each using one CPU second.
+WIDENING_WORKERS = """
+import os, time
+os.sched_setaffinity(0, {cpus})
+children = []
+for _ in range(4):
+    if (pid := os.fork()) == 0:
+        while time.process_time() < 1.0:
+            pass
+        os._exit(0)
+    children.append(pid)
+for pid in children:
+    os.waitpid(pid, 0)
+"""
+
+
+def test_a_stage_whose_workers_widen_their_affinity_past_the_pin_fails_the_launch(
+    runner, tmp_path, model_dir, sample, monkeypatch
+):
+    """Workers that leave the pinned CPU use more CPU seconds than one CPU gives in the clocked time, which the launch
+    refuses, naming the cause. The test's clock reads 1 s over the stage, so the four CPU seconds the workers use
+    decide, not how a busy host schedules them."""
+    usable, tokenize = sorted(os.sched_getaffinity(0)), preparation.tokenize_dataset
+
+    def widening(*args, **kwargs):
+        subprocess.run([sys.executable, "-c", WIDENING_WORKERS.format(cpus=usable)], check=True)
+        return tokenize(*args, **kwargs)
+
+    ticks = itertools.count()
+    clock = SimpleNamespace(perf_counter=lambda: next(ticks) / 2, time=time.time)
+    monkeypatch.setattr(preparation, "time", clock)
+    monkeypatch.setattr(preparation, "tokenize_dataset", widening)
+    with pytest.raises(SystemExit, match=r"in 1\.0 s, more than the 2\.0 its 1 pinned CPUs give: a worker widened"):
+        runner.measure("tokenization", _config(tmp_path, model_dir, sample))
+
+
+# A worker that uses 0.6 CPU seconds in a child it reaps and 0.6 itself, says so, and stays alive.
+KEPT_WORKER = """
+import os, time
+def burn():
+    began = time.process_time()
+    while time.process_time() - began < 0.6:
+        pass
+if (pid := os.fork()) == 0:
+    burn()
+    os._exit(0)
+os.waitpid(pid, 0)
+burn()
+print("done", flush=True)
+time.sleep(600)
+"""
+
+
+def test_the_cpu_seconds_count_a_worker_the_measured_work_has_not_joined():
+    """A pool kept until the interpreter exits is never reaped inside the clock, and its workers' CPU seconds count
+    all the same, with what each reaped of its own children."""
+    began = preparation.read_cpu_seconds()
+    worker = subprocess.Popen([sys.executable, "-c", KEPT_WORKER], stdout=subprocess.PIPE, text=True)
+    try:
+        assert worker.stdout.readline() == "done\n"
+        assert preparation.read_cpu_seconds() - began >= 1.1
+    finally:
+        worker.kill()
+        worker.wait()
+
+
+# A child that uses 0.6 CPU seconds and exits.
+SPENT_CHILD = """
+import time
+while time.process_time() < 0.6:
+    pass
+"""
+
+
+@pytest.mark.parametrize("reaped", ["before", "after"])
+def test_a_child_reaped_while_the_cpu_seconds_are_read_counts_once(monkeypatch, reaped):
+    """A pool's thread may reap a worker while the CPU seconds are read, before the read of the live processes reaches
+    it or after: either way its CPU seconds count once, not nowhere and not twice."""
+    began = preparation.read_cpu_seconds()
+    child = subprocess.Popen([sys.executable, "-c", SPENT_CHILD])
+    while Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":  # exited, not reaped
+        time.sleep(0.01)
+    scan = preparation._descendant_cpu_seconds
+
+    def reaping_scan() -> float:
+        if child.returncode is not None:
+            return scan()
+        if reaped == "before":
+            child.wait()
+            return scan()
+        live = scan()
+        child.wait()
+        return live
+
+    monkeypatch.setattr(preparation, "_descendant_cpu_seconds", reaping_scan)
+    assert 0.55 <= preparation.read_cpu_seconds() - began < 0.9
+
+
+def test_the_cgroup_reading_counts_the_cgroups_cpu_time_across_the_clock_only_while_it_holds_this_run_alone(
+    tmp_path, monkeypatch
+):
+    """A process that left the measured tree uses CPU time the process-tree count misses and its cgroup counts.
+    Another job's process in the cgroup would count too, so then the cgroup is not read."""
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    (cgroup / "cpu.stat").write_text("usage_usec 1000000\n")
+    outside: list[list[int]] = [[], []]
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: cgroup)
+    monkeypatch.setattr(preparation, "resolve_cgroup_processes_outside", lambda found, pid: outside.pop(0))
+    meter = preparation.CpuMeter()
+    meter.start()
+    (cgroup / "cpu.stat").write_text("usage_usec 41500000\n")
+    reading = meter.stop()
+    assert (reading["cgroup_cpu_seconds"], reading["cgroup_outside_run"]) == (40.5, [])
+    assert reading["cpu_seconds"] >= 0
+    outside[:] = [[], [4242]]
+    meter = preparation.CpuMeter()
+    meter.start()
+    assert meter.stop() | {"cpu_seconds": None} == {
+        "cpu_seconds": None,
+        "cgroup_cpu_seconds": None,
+        "cgroup_outside_run": [4242],
+    }
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: None)
+    meter = preparation.CpuMeter()
+    meter.start()
+    assert (stopped := meter.stop())["cgroup_cpu_seconds"] is None and stopped["cgroup_outside_run"] is None
+
+
+def test_a_launch_whose_cgroup_used_more_cpu_seconds_than_its_pinned_cpus_give_fails(
+    runner, tmp_path, model_dir, sample, monkeypatch
+):
+    """A worker that left the measured process tree escapes the process-tree count; its cgroup's count holds it to the
+    same limit."""
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    readings = iter([0.0, 10_000.0])
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: cgroup)
+    monkeypatch.setattr(preparation, "resolve_cgroup_processes_outside", lambda found, pid: [])
+    monkeypatch.setattr(preparation, "read_cgroup_cpu_seconds", lambda found: next(readings))
+    with pytest.raises(
+        SystemExit, match=r"the processes of the launch's cgroup, one that left the measured process tree"
+    ):
+        runner.measure("tokenization", _config(tmp_path, model_dir, sample))
+    readings = iter([0.0, 0.5])
+    result = runner.measure("tokenization", _config(tmp_path, model_dir, sample, name="again.yaml"))
+    assert (result["cgroup_cpu_seconds"], result["cgroup_outside_run"]) == (0.5, [])
+
+
 @pytest.mark.parametrize("mode", preparation.MODES)
 def test_a_sample_without_its_text_column_fails_loud(runner, tmp_path, model_dir, mode):
     sample = _sample(tmp_path / "body.parquet", _texts(), column="body")
@@ -326,16 +539,18 @@ def test_the_result_file_holds_every_key_the_driver_reads(tmp_path, monkeypatch,
         preparation.main([mode, str(_config(tmp_path, model_dir, sample, "flat.yaml", pack_sequences=False))])
     assert not stale.exists()
     assert first.keys() >= {rate, "batch_digests", "world_size", "gpu_name", "halo_commit", "script", "config_sha256"}
+    assert first["cpu_seconds"] > 0 and first[preparation.CLOCK_KEYS[mode]] > 0
     assert first["mode"] == mode and first[rate] > 0 and first["world_size"] is None and first["gpu_name"] is None
     assert judging.compare_digests(first["batch_digests"], second["batch_digests"]) == []
     tampered = {"0": [*first["batch_digests"]["0"][:-1], "0" * preparation.DIGEST_HEX_CHARS]}
     assert judging.compare_digests(first["batch_digests"], tampered) != []
 
 
-def test_the_driver_judges_each_preparation_mode_by_the_key_preparation_py_names():
+def test_the_driver_judges_each_preparation_mode_by_the_keys_preparation_py_names():
     assert set(PREPARATION_UNITS) == set(preparation.MODES)
     units = PREPARATION_UNITS.items()
     assert {mode: RATE_KEYS[unit] for mode, unit in units} == preparation.RATE_KEYS
+    assert {mode: CLOCK_KEYS[unit] for mode, unit in units} == preparation.CLOCK_KEYS
 
 
 def test_measure_launches_the_real_preparation_py_on_a_preparation_row(
@@ -410,6 +625,20 @@ def test_measure_launches_the_real_preparation_py_on_a_preparation_row(
         result["sample_sha256"] == preparation.file_sha256(sample)
         and result["digest_columns"] == direct["digest_columns"]
     )
+
+
+def test_preparation_makes_itself_the_subreaper_before_any_code_of_the_measured_tree_runs():
+    """Halo's imports are the first code of the tree a launch runs; a process it double-forks before the call would
+    leave the measuring process's tree."""
+    with open(preparation.__file__) as source:
+        body = ast.parse(source.read()).body
+    first_halo = next(
+        index
+        for index, node in enumerate(body)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "halo"
+    )
+    calls = [index for index, node in enumerate(body) if "ensure_child_subreaper()" in ast.unparse(node)]
+    assert calls and calls[0] < first_halo
 
 
 if __name__ == "__main__":

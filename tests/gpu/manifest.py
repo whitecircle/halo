@@ -72,6 +72,7 @@ _TINY_MOE_FAMILY_MARKERS = {
     "laguna": "laguna",
     "lfm2_moe": "lfm2",
     "mistral4": "mistral4",
+    "muse_spark": "muse",
     "nemotron_h": "nemotron",
     "qwen3_5_moe_text": "qwen3",
     "qwen3_moe": "qwen3",
@@ -81,6 +82,9 @@ _TINY_MOE_FAMILY_MARKERS = {
     "zaya": "zaya",
 }
 _TINY_MOE_FAMILIES = tuple(_TINY_MOE_FAMILY_MARKERS)
+# Families whose spec refuses expert TP (``expert_tp_refusal``), which the per-family ETP rows skip; the roster test holds
+# this to the specs.
+_ETP_REFUSED_FAMILIES = ("muse_spark",)
 # The families test_family_packing_isolation.py holds on the kernel a packed run resolves, past its original rows.
 _PACKED_DEFAULT_FAMILIES = (
     "cohere2_moe",
@@ -166,6 +170,7 @@ _CP_MOE_FAMILIES = (
 _CP_ROSTER_ROWS = (
     "--family qwen3",
     Row("--family qwen3_vl", markers=("gpu", "core", "2gpu", "cp", "vlm", "qwen3")),
+    Row("--family muse_glimmer", markers=("gpu", "core", "2gpu", "cp", "vlm", "muse")),
     *(
         Row(f"--family {family}", markers=("gpu", "core", "2gpu", "cp", "moe", _TINY_MOE_FAMILY_MARKERS[family]))
         for family in _CP_MOE_FAMILIES
@@ -194,7 +199,7 @@ _PRECOMPUTE_FAMILY_ROWS = tuple(
         ("dpo", ""),
         ("dpo", " --mode ep1"),
         ("kto", ""),
-        ("dpo", " --mode etp2"),
+        *((("dpo", " --mode etp2"),) if family not in _ETP_REFUSED_FAMILIES else ()),
         *((("dpo", " --mode tp2"), ("dpo", " --mode ep2tp2")) if family in _TP_FAMILIES else ()),
     )
 )
@@ -271,6 +276,17 @@ _PUSH_EXACT_DENSE_ROWS = (
         )
         for backend in ("vllm", "sglang")
         for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
+    ),
+    # Muse Glimmer 30B, a dense composite no family spec claims, whose engines rename the attention gate and the
+    # sandwich norms; the reach rows push each forwarded name in turn.
+    *(
+        Row(
+            f"--family muse_glimmer --backend {backend}{reach}",
+            markers=("gpu", "full", "2gpu", "vlm", "muse", f"{backend}_server"),
+            timeout=3600,
+        )
+        for backend in ("vllm", "sglang")
+        for reach in ("", " --reach")
     ),
     # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
     *(
@@ -393,6 +409,10 @@ MANIFEST: dict[str, TestSpec] = {
             Row("--family qwen3", markers=("gpu", "core", "1gpu", "qwen3")),
             *(
                 Row(f"--family ministral3{attn}", markers=("gpu", "core", "1gpu", "vlm", "ministral3"))
+                for attn in ("", " --attn flash_attention_2", " --attn sdpa")
+            ),
+            *(
+                Row(f"--family muse_glimmer{attn}", markers=("gpu", "core", "1gpu", "vlm", "muse"))
                 for attn in ("", " --attn flash_attention_2", " --attn sdpa")
             ),
             Row("--family qwen3_5", markers=("gpu", "core", "1gpu", "qwen3")),
@@ -542,7 +562,7 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1,
         markers=("gpu", "core", "1gpu"),
         args_matrix=(
-            Row("--heads 32 --kv-heads 2", markers=("gpu", "core", "1gpu", "nemotron")),
+            Row("--heads 32 --kv-heads 2", markers=("gpu", "core", "1gpu", "nemotron", "muse")),
             "--heads 64 --kv-heads 4",
             "--heads 16 --kv-heads 1",
         ),
@@ -599,6 +619,9 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=300
     ),
     "kernels/test_fla_blackwell_autotune.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600),
+    "kernels/test_gated_delta_torch_backward.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=600
+    ),
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
@@ -898,7 +921,11 @@ MANIFEST: dict[str, TestSpec] = {
                 ),
             ),
             *_rows(
-                (f"--trainer dpo --family {family} --mode ep2etp2" for family in _TINY_MOE_FAMILIES),
+                (
+                    f"--trainer dpo --family {family} --mode ep2etp2"
+                    for family in _TINY_MOE_FAMILIES
+                    if family not in _ETP_REFUSED_FAMILIES
+                ),
                 nproc=4,
                 markers=("gpu", "full", "4gpu", "ep", "etp", "moe", *_family_markers(_TINY_MOE_FAMILIES)),
             ),
@@ -1060,6 +1087,8 @@ MANIFEST: dict[str, TestSpec] = {
             ),
             # No latent, the shape of Nemotron-H's Lightning release, on the wire and through the expert split.
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
+            # Every pick on rank 0's experts: rank 1 reduces Muse Spark's post-expert norm from an empty receive.
+            Row("--family muse_spark --empty-rank", markers=("gpu", "core", "2gpu", "ep", "moe", "muse")),
             Row(
                 "--family nemotron_h --no-latent --expert-tp-size 2",
                 nproc=4,
@@ -1071,9 +1100,13 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/ep/test_ep_chunked_head_path.py": TestSpec(
         nproc=2,
-        markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron"),
+        markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron", "muse"),
         timeout=600,
-        args_matrix=("--family nemotron_h", "--family nemotron_h_omni"),
+        args_matrix=(
+            Row("--family nemotron_h", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
+            Row("--family nemotron_h_omni", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
+            Row("--family muse_spark", markers=("gpu", "core", "2gpu", "ep", "moe", "muse")),
+        ),
     ),
     "parallelism/ep/test_ep_vlm_composites.py": TestSpec(
         nproc=2,
@@ -1094,7 +1127,11 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
-        args_matrix=("--family inkling2", "--family inkling2_loop"),
+        args_matrix=(
+            "--family inkling2",
+            "--family inkling2_loop",
+            Row("--family muse_spark", markers=("gpu", "full", "2gpu", "ep", "moe", "muse")),
+        ),
         timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
@@ -1210,7 +1247,14 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=4,
         markers=("gpu", "core", "4gpu", "pp", "qwen3"),
         timeout=900,
-        args_matrix=("", "--attn sdpa", "--positions", "--attn flash_attention_4", "--family qwen3_5"),
+        args_matrix=(
+            "",
+            "--attn sdpa",
+            "--positions",
+            "--attn flash_attention_4",
+            "--family qwen3_5",
+            Row("--family muse_glimmer", markers=("gpu", "full", "4gpu", "pp", "vlm", "muse")),
+        ),
     ),
     "parallelism/pp/test_pp_ep_vs_unsplit.py": TestSpec(
         nproc=4,
@@ -1428,6 +1472,13 @@ MANIFEST: dict[str, TestSpec] = {
                 for family in _REENTRANT_SWEEP_FAMILIES
                 for layout, nproc in (("ep1", 2), ("ep_multi", 4))
             ),
+            # One EP group of four, its router and replicated parameters synced by in-backward hooks: Muse Spark's
+            # post-expert norm trains on the expert side, where a rank receiving no token must still reduce it.
+            Row(
+                "--family muse_spark --layout ep_single --adapter full",
+                nproc=4,
+                markers=("gpu", "full", "4gpu", "ep", "moe", "muse"),
+            ),
             # The PLE layer recomputes from the first pass's n-gram rows, which ZeRO-3's reshard and an adapter run reach.
             *(
                 Row(
@@ -1510,6 +1561,7 @@ MANIFEST: dict[str, TestSpec] = {
                 for family in ("cohere2", "gemma2", "gemma3_text", "llama", "mistral", "olmo3", "qwen2")
             ),
             Row("--family qwen3_5 --mode tp2", markers=("gpu", "full", "2gpu", "tp", "qwen3")),
+            Row("--family muse_glimmer --mode tp2", markers=("gpu", "full", "2gpu", "tp", "vlm", "muse")),
             *(
                 Row(
                     f"--family {family} --mode {mode}",
@@ -2071,7 +2123,10 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
     ),
     "trainers/lora/test_lora_frozen_banks_resume.py": TestSpec(
-        nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"), timeout=900
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"),
+        args_matrix=("", Row("--family muse_spark", markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "muse"))),
+        timeout=900,
     ),
     "trainers/lora/test_lora_ep1_fsdp_experts_resume.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
@@ -2098,6 +2153,7 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "2gpu", "lora", "ep", "etp", "moe", "qwen3"),
         args_matrix=(
             "--family qwen3 --mode fsdp",
+            Row("--family muse_glimmer --mode fsdp", markers=("gpu", "core", "2gpu", "lora", "vlm", "muse")),
             "--family qwen3_moe --mode ep1 --adapters peft",
             "--family qwen3_moe --mode ep1 --adapters mixed",
             "--family qwen3_moe --mode ep2 --adapters peft",
@@ -2532,6 +2588,7 @@ MANIFEST: dict[str, TestSpec] = {
                 "cohere2_moe",
                 "deepseek_v4",
                 "glm5_next",
+                "muse_spark",
                 "nemotron_h",
                 "qwen3_next",
                 "qwen4_exp_text",
@@ -2995,6 +3052,19 @@ MANIFEST: dict[str, TestSpec] = {
                 "--family nemotron_h_omni --data mixed --tower-adapters",
                 markers=("gpu", "core", "2gpu", "vlm", "nemotron"),
             ),
+            Row("--family muse_glimmer --data all", markers=("gpu", "core", "2gpu", "vlm", "muse")),
+            Row("--family muse_glimmer --data mixed", markers=("gpu", "core", "2gpu", "vlm", "muse")),
+            Row("--family muse_glimmer --data mixed --freeze-tower", markers=("gpu", "core", "2gpu", "vlm", "muse")),
+            Row(
+                "--family muse_glimmer --data mixed --freeze-embedding",
+                markers=("gpu", "core", "2gpu", "vlm", "muse"),
+            ),
+            Row("--family muse_glimmer --data mixed --zero3", markers=("gpu", "core", "2gpu", "vlm", "muse")),
+            Row("--family muse_glimmer --data mixed --tower-adapters", markers=("gpu", "core", "2gpu", "vlm", "muse")),
+            "--family muse_glimmer_30b --data all",
+            "--family muse_glimmer_30b --data mixed --freeze-tower",
+            "--family muse_glimmer_30b --data mixed",
+            "--family muse_glimmer_30b --data mixed --tower-adapters",
         ),
     ),
     "trainers/sft/test_sft_vlm.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "vlm", "qwen3"), timeout=600),
@@ -3035,6 +3105,7 @@ ALL_MARKERS = (
     "gemma4",
     "mistral4",
     "ministral3",
+    "muse",
     "nemotron",
     "bailing",
     "lfm2",

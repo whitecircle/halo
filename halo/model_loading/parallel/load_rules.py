@@ -20,7 +20,11 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
 )
 from halo.env import is_accelerate_launch
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
-from halo.model_loading.parallel.frozen_experts import reject_frozen_experts_family
+from halo.model_loading.parallel.frozen_experts import (
+    reject_frozen_expert_lora,
+    reject_frozen_experts_family,
+    reject_packed_release_without_frozen_experts,
+)
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.tp import uses_attention_only_tp
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks, uses_gpt_oss_sinks
@@ -105,6 +109,9 @@ def reject_unsupported_model(
         )
     if pc.frozen_quantized_experts:
         reject_frozen_experts_family(model_config)
+        reject_frozen_expert_lora(model_config, pc.expert_lora)
+    else:
+        reject_packed_release_without_frozen_experts(model_config)
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:
@@ -117,6 +124,13 @@ def reject_unsupported_model(
                 f"(the topology gates narrow this further — a single-domain job takes 2 or the "
                 f"domain width)."
             )
+    spec = find_moe_family_spec_for_config(model_config)
+    if pc.expert_tp_size > 1 and spec is not None and spec.expert_tp_refusal is not None:
+        raise ValueError(
+            f"expert_tensor_parallel_size={pc.expert_tp_size} cannot train {model_config.model_type!r}: expert TP sums "
+            f"the partial outputs of an expert's shards after the combine, and {spec.expert_tp_refusal}. Set "
+            f"expert_tensor_parallel_size: 1 and shard the experts with expert_parallel_size."
+        )
     if pc.expert_tp_size > 1:
         width = resolve_expert_ffn_width(model_config)
         if width and width % pc.expert_tp_size != 0:
@@ -168,7 +182,6 @@ def reject_unsupported_model(
             "softmax normalization in every layer."
         )
     # Declared on the family spec (``supports_fp32_non_ep_params``); else DeepEP's C++ assert fires at first dispatch.
-    spec = find_moe_family_spec_for_config(model_config)
     if pc.fp32_non_ep_params and pc.ep_size > 1 and spec is not None and not spec.supports_fp32_non_ep_params:
         family = "/".join(spec.model_types)
         raise ValueError(

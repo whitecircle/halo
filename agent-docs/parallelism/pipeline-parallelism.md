@@ -37,12 +37,13 @@ rank, before a weight is read.
 
 Launch one `torchrun` per node (`halo launch` is single-node). Every stage is a whole number of NVLink
 domains holding at least two ranks, so a run spans at least two domains, which is two nodes at the
-default domain sizing. Two recipes ship, both one stage per node on 2 × 8 GPUs:
+default domain sizing. Three recipes ship, each one stage per node on 2 × 8 GPUs:
 
 | Recipe | Shape |
 |---|---|
 | `examples/sft/qwen3/qwen3-8b-multinode-pp2.yaml` | Qwen3-8B, `pp2`, FSDP2 inside each stage |
 | `examples/sft/gptoss/gptoss-20b-multinode-pp2-ep8.yaml` | gpt-oss-20b, `pp2` × `ep8`, `moe_balancing: bias_update` |
+| `examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-multinode-pp2.yaml` | Muse Glimmer 30B, `pp2`, FSDP2 inside each stage; ran as a two-node simulation on one host |
 
 A per-node output filesystem leaves each node only its own stage's parts; merge the node
 directories with `scripts/after_training/merge_pp_stages.py` before `from_pretrained`
@@ -139,6 +140,7 @@ reason first.
 | GLM-5 Next text tower (`Glm5NextTextModel`) | registered | hyper-connection boundary, any split offset; a stage may not begin on a `shared` DSA indexer layer (`indexer_types`; GLM-5.3-Flash ships all `full`). The composite `Glm5NextForConditionalGeneration` trains text-only, as Step-3.7's does; packing is refused ([Packing](#packing)). `auto` resolves to `aux_loss` and is refused at a live `router_aux_loss_coef`; `bias_update` balances and exports through `gate.e_score_correction_bias` |
 | Qwen3.8-Flash-Next text tower (`Qwen4ExpTextModel`) | registered | hyper-connection boundary, any split offset; later stages take the token ids their PLE layers read ([Token ids on later stages](#token-ids-on-later-stages)), and each stage saves its own n-gram tables ([Checkpoints and resume](#checkpoints-and-resume)). `text_only_model: true`, or the composite text-only; full fine-tuning with `moe_balancing: none` ([Qwen3.8-Flash-Next](../models/qwen4_exp.md#pipeline-parallelism)) |
 | Nemotron-H text class (`NemotronHModel`) | registered | any split offset, as its blocks follow no period and each reads its mask by its own `block_type`; without a cache every Mamba layer scans from a zero state. `text_only_model: true`, since the composite keeps its head below its root and is refused. `auto` resolves to `bias_update` on the EP layers. The hub's `num_nextn_predict_layers: 1` is metadata and passes |
+| Muse Glimmer text tower (`MuseGlimmerTextModel`) | registered | period 4 over both `layer_types` and `layer_rope_theta`, so `pp_size` ≤ 13 on 52 layers. A text-only run of the composite is admitted and image data refused, and so is a row holding a `<|patch|>` or `<|video|>` id: its forward replaces placeholder ids and embeds id 0's row there, where stage 0 embeds the placeholder's own ([Muse Glimmer](../models/muse-glimmer.md#parallelism)) |
 | Zaya (`ZayaModel`) | refused | two tensors cross every layer boundary — the fp32 residual stream and the accumulating EDA router state (`prev_router_hidden_states`) — a mixed-dtype boundary the single-activation contract does not carry; the loop also selects `layer_types` by list position |
 | Gemma 4 (`Gemma4TextModel`) | refused | per-layer embeddings sliced by enumerate position, and the trailing KV-shared layers read an earlier layer's K/V through a forward-threaded dict |
 | Inkling 2 (`Inkling2TextModel`) | refused | each decoder layer reads a learned mix of every completed residual block before it (`block_states`), a stack the loop grows layer by layer, which one activation at a stage boundary does not carry |
@@ -192,11 +194,12 @@ sending at once (776 GB/s in total). The EFA column above uses those rates.
 ### Split-offset constraint
 
 GptOss, Qwen3, Qwen3.5/3.6, Step-3.7, Laguna and Inkling select each layer's attention mask by *position in the
-layer list*. A stage starting off a whole number of `layer_types` periods would give sliding-window layers a
-full causal mask, so `validate_partition` (`partition.py`) raises at split time, on every rank; the
-hyper-connection families (`layer_types_rebase_safe`) are exempt. The period is the
-smallest shift `p` with `layer_types[p:] == layer_types[:-p]`, so a ragged list (Step-3.7-Flash: 45
-layers = 11 whole `full,s,s,s` periods plus one) still has period 4.
+layer list*. Muse Glimmer also picks its NoPE layers that way, off `layer_rope_theta[i]`. The lists read so are
+`POSITION_INDEXED_LAYER_FIELDS` (`partition.py`). A stage starting off a whole number of periods of them would give
+sliding-window layers a full causal mask, or rotate a NoPE layer. `validate_partition` therefore raises at split
+time, on every rank; the hyper-connection families (`layer_types_rebase_safe`) are exempt. The period is the
+smallest shift `p` that leaves every such list unchanged (`layer_types[p:] == layer_types[:-p]`). A ragged list
+still has one: Step-3.7-Flash's 45 layers are 11 whole `full,s,s,s` periods plus one, period 4.
 
 That caps the stage count at `pp_size <= num_layers // period`. The default splitter snaps every
 boundary to the period and leaves the ragged tail on the last stage, so `pp2` splits 45 layers at period 4
@@ -289,6 +292,7 @@ before any rank math; the rest by their own gate.
 | PP + padding-free collators | Their flattened width varies per batch while the P2P buffers are frozen, and the single row cannot be microbatched. Use [packing](#packing). |
 | PP + `activation_offloading` | TRL implements it by wrapping `training_step`, which the PP schedule never calls. |
 | PP + image-bearing VLM training | The vision tower and projector sit in no stage. Refused on image evidence (a dataset image column, embedded image parts, or a collator declaring image columns); a text-only run of a composite checkpoint is admitted and re-emits the tower unchanged, and `text_only_model: true` drops it from the build. |
+| PP + a row holding a media placeholder id, on a composite whose forward replaces placeholder ids | Stage 0 embeds the raw ids, each placeholder with its own row, while such a composite's forward embeds a placeholder as another id even when the batch holds no media (`replaces_media_placeholder_ids`, `halo/models/media_placeholders.py`). Of these, PP loads only Muse Glimmer whole; its forward embeds each as id 0. For such a model, `run_trainer` refuses a train or eval row whose token-id columns hold an id the model config names as `image_token_id`, `video_token_id`, `audio_token_id`, `image_token_index` or `video_token_index`, naming the token, the column and the row, once the trainer has tokenized and before the first step (`reject_pp_media_placeholder_rows`, `halo/entrypoints/data_setup.py`). Only a map-style `datasets.Dataset` split is scanned: a streaming split or a datatrove token source is not read. Text that spells a placeholder tokenizes to its id. Every other composite PP loads whole embeds a quoted placeholder with its own row on both paths, so its rows are not read. |
 | PP + layer-indexed `freeze_layers_patterns` / `unfreeze_layers_patterns` | Each stage's layers are re-based to index 0, so a global index selects the wrong layer ([Configuration](../reference/configuration-reference.md#commonscriptarguments)). |
 | PP + a stage that is not a whole number of NVLink domains, or a one-rank stage | Every intra-stage group must stay inside one stage, and the stage FSDP wrap assumes DP ≥ 2 ([Rank layout](#rank-layout)). |
 | PP + `fsdp_defer_grad_sync`, or `fsdp_shard_ep1_experts: false` where EP layers meet `ep_group_size == 1` | The schedule already reduces once per step; with ep1 experts unsharded, a MoE stage and a dense stage run different collective programs and deadlock at the gradient norm ([PP + EP](#pp--ep-moe)). |
@@ -503,6 +507,11 @@ alike. The coverage gate raises if any parameter or persistent buffer is left on
 a re-based key names nothing on the sliced stage. Both verdicts are stage-local, so they are joined
 and raised on every rank. State the checkpoint does not carry (a `score` head on a base LM) is
 initialized as the EP lazy loader initializes it ([EP → Model loading](expert-parallelism.md#model-loading)).
+
+A stage's lazy load runs the EP loader's size check before it streams: its planned tensors above the device's total
+memory are refused on every rank, naming both sizes ([EP → Model loading](expert-parallelism.md#model-loading)). The
+embeddings, final norm and head it drops after the build count, as planned tensors. The empty storage it gives a
+cross-stage tensor whose shard this node lacks does not count.
 
 The stage loader reads configured FP32 masters (`fp32_non_ep_params`, `fp32_router`, `fp32_experts`)
 at FP32 ([Load precision](../models/README.md#load-precision)). PP **requires a safetensors

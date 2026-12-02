@@ -20,6 +20,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import transformers
+from torch.optim.optimizer import register_optimizer_step_pre_hook
+from torch.utils.hooks import RemovableHandle
 from transformers import TrainerCallback
 
 # The measured tree is the working directory, so a base tree measured with the head's copy of this file imports the
@@ -355,6 +357,7 @@ def summarize(
         step_times, samples, world_size, measured_from_step
     )
     ages = [None if r["first_step_end"] is None else r["first_step_end"] - r["process_start"] for r in records]
+    windows = [None if r["window_start"] is None else r["window_start"] - r["process_start"] for r in records]
     return {
         "num_steps": len(step_times),
         "measured_from_step": measured_from_step,
@@ -373,10 +376,13 @@ def summarize(
         "peak_mem_allocated_gib": max(record["peak_allocated_gib"] for record in records),
         "peak_mem_reserved_gib": max(record["peak_reserved_gib"] for record in records),
         "time_to_first_step_s": None if None in ages else max(ages),
+        "time_to_window_s": None if None in windows else max(windows),
         "world_size": world_size,
         "data_parallel_size": len(distinct),
         "batch_digests": {str(record["rank"]): record["batch_digests"] for record in records},
         "layout_digests": {str(record["rank"]): record["layout_digests"] for record in records},
+        "stepped_parameters": {str(record["rank"]): record["stepped_parameters"] for record in records},
+        "parameter_steps": {str(record["rank"]): record["parameter_steps"] for record in records},
     }
 
 
@@ -387,9 +393,10 @@ def _host_copy(tensor: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class BatchRecorder:
-    """One rank's record of what it trained: per optimizer step its tokens and samples, per micro-batch the batch
-    digest and, given canonical keys, each row's token and label digests. A micro-batch is copied to the host as it
-    arrives and read at the step's end, after the CUDA sync, so the hashing stays out of the timed step."""
+    """One rank's record of what it trained: per training step its tokens, samples, the parameters an optimizer step
+    ran over while they held a gradient and the most optimizer steps one of them took, per micro-batch the batch digest
+    and, given canonical keys, each row's token and label digests. A micro-batch is copied to the host as it arrives and
+    read at the step's end, after the CUDA sync, so the hashing stays out of the timed step."""
 
     canonical_keys: tuple[str, ...] | None = None
     model_outputs: frozenset[str] = frozenset()
@@ -401,7 +408,10 @@ class BatchRecorder:
     layout_digests: list[str] = field(default_factory=list)
     row_digests: list[list[str]] = field(default_factory=list)
     label_digests: list[list[str | None]] = field(default_factory=list)
+    stepped_parameters: list[int] = field(default_factory=list)
+    parameter_steps: list[int] = field(default_factory=list)
     pending: list[dict[str, torch.Tensor]] = field(default_factory=list)
+    pending_parameter_steps: dict[int, int] = field(default_factory=dict)
 
     def record(self, trainer, inputs) -> None:
         """Queue one micro-batch of ``trainer``. Raises for a batch with no token ids, such as online GRPO's prompt
@@ -421,8 +431,18 @@ class BatchRecorder:
             {key: _host_copy(value) for key, value in inputs.items() if isinstance(value, torch.Tensor)}
         )
 
+    def count_optimizer_step(self, optimizer: torch.optim.Optimizer) -> None:
+        """Count a step of ``optimizer`` for each of its parameters that holds a gradient as the step starts."""
+        for group in optimizer.param_groups:
+            for parameter in group["params"]:
+                if parameter.grad is not None:
+                    self.pending_parameter_steps[id(parameter)] = (
+                        self.pending_parameter_steps.get(id(parameter), 0) + 1
+                    )
+
     def close_step(self) -> None:
-        """Count and digest the micro-batches of the optimizer step that just ended; call after a CUDA sync."""
+        """Count and digest the micro-batches of the training step that just ended, and record the parameters its
+        optimizer steps ran over; call after a CUDA sync."""
         tokens = samples = 0
         for batch in self.pending:
             batch_tokens, batch_samples = count_batch(batch)
@@ -435,7 +455,17 @@ class BatchRecorder:
                 self.label_digests.append(label_digests(batch, len(rows)))
         self.step_tokens.append(tokens)
         self.step_samples.append(samples)
+        self.stepped_parameters.append(len(self.pending_parameter_steps))
+        self.parameter_steps.append(max(self.pending_parameter_steps.values(), default=0))
         self.pending.clear()
+        self.pending_parameter_steps.clear()
+
+
+def install_optimizer_step_hook(recorder: BatchRecorder) -> RemovableHandle:
+    """Count every optimizer step into ``recorder`` (:meth:`BatchRecorder.count_optimizer_step`): torch runs a global
+    pre-step hook before the step of every ``torch.optim.Optimizer``, however the tree splits its parameters between
+    optimizers. A step before training counts into the first."""
+    return register_optimizer_step_pre_hook(lambda optimizer, args, kwargs: recorder.count_optimizer_step(optimizer))
 
 
 def build_recording_training_step(original: Callable, recorder: BatchRecorder) -> Callable:
@@ -470,7 +500,8 @@ def require_logged_signals(signals: Mapping[str, list[float]]) -> dict[str, list
 
 class RecordingCallback(TrainerCallback):
     """Per optimizer step: wall time between CUDA-synchronized step ends, loss, grad norm and peak memory; the
-    recorder's counts and digests are closed after the step's end mark."""
+    recorder's counts and digests are closed after the step's end mark. Also the wall-clock ends of step 1 and of the
+    step before the measured window."""
 
     def __init__(
         self, recorder: BatchRecorder, script: str, config: str, process_start: float, signals: Sequence[str] = ()
@@ -485,6 +516,7 @@ class RecordingCallback(TrainerCallback):
         self.signals: dict[str, list[float]] = {name: [] for name in signals}
         self.peaks = [0.0, 0.0]
         self.first_step_end: float | None = None
+        self.window_start: float | None = None
         self._previous_end: float | None = None
 
     def on_train_begin(self, args, state, control, **kwargs):
@@ -502,6 +534,8 @@ class RecordingCallback(TrainerCallback):
         self.peaks[1] = max(self.peaks[1], torch.cuda.max_memory_reserved() / 2**30)
         self.recorder.close_step()
         self._previous_end = time.perf_counter()
+        if len(self.step_times) == MEASURED_FROM_STEP - 1:
+            self.window_start = time.time()
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if logs and "loss" in logs:
@@ -528,7 +562,10 @@ class RecordingCallback(TrainerCallback):
             "peak_allocated_gib": self.peaks[0],
             "peak_reserved_gib": self.peaks[1],
             "first_step_end": self.first_step_end,
+            "window_start": self.window_start,
             "process_start": self.process_start,
+            "stepped_parameters": recorder.stepped_parameters,
+            "parameter_steps": recorder.parameter_steps,
             "gpu_name": torch.cuda.get_device_name(),
         }
         records = [record]
@@ -591,6 +628,7 @@ def main() -> None:
         ]
 
     script_runner.configure_balancing_and_build_callbacks = build_callbacks
+    install_optimizer_step_hook(recorder)
     DistributedTrainerMixin.training_step = build_recording_training_step(
         DistributedTrainerMixin.training_step, recorder
     )

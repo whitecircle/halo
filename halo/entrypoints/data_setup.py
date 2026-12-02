@@ -1,5 +1,6 @@
 """Script-side dataset loading (datatrove token sources included), the run's VLM verdict and vision options (the tower
-freeze, the FSDP2 refusal of a batch holding no image), shared prepare steps and switches for TRL's dataset prep."""
+freeze, the FSDP2 refusal of a batch holding no image), the pipeline-parallel refusal of a row holding a media
+placeholder the composite would replace, shared prepare steps and switches for TRL's dataset prep."""
 
 import logging
 import os
@@ -7,6 +8,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset
 from transformers import PreTrainedTokenizer
 
@@ -51,6 +54,7 @@ from halo.models.introspection.module_tree import (
     media_module_names,
 )
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
+from halo.models.media_placeholders import media_placeholder_ids, replaces_media_placeholder_ids
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.consensus import refusal_text, reject_across_ranks, run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import is_fs_save_rank
@@ -59,6 +63,9 @@ from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
+
+# Rows read per batch when a split is scanned for media placeholder ids.
+PLACEHOLDER_SCAN_ROWS = 4096
 
 
 def reject_trl_dataset_prep_args(
@@ -149,21 +156,37 @@ def reject_image_data_on_text_checkpoint(args, model_name_or_path: str, datasets
         )
 
 
+def _reject_family_image_rows(checkpoint_config, model_name_or_path: str) -> None:
+    family = find_moe_family_spec_for_config(checkpoint_config)
+    if family is not None and family.image_rows_refusal is not None:
+        raise ValueError(
+            f"Image data cannot train {model_name_or_path!r} (model_type={checkpoint_config.model_type!r}): "
+            f"{family.image_rows_refusal}. Train it on text rows: drop images_field, the image column and any image "
+            f"content parts."
+        )
+
+
 def resolve_vlm_run(
-    args, model_config, datasets, *, text_only_model: bool, vlm_checkpoint: bool | None = None
+    args, model_config, datasets, *, text_only_model: bool, checkpoint_probe: tuple[Any, bool] | None = None
 ) -> bool:
     """Whether the run takes the VLM data path, decided before the model load, which needs the checkpoint's processor
-    for an image run. Without ``vlm_checkpoint``, :func:`probe_checkpoint` reads the checkpoint as the load does."""
+    for an image run. ``checkpoint_probe`` is the ``(config, verdict)`` :func:`probe_checkpoint` already returned for
+    this checkpoint; without it the checkpoint is probed as the load reads it. Raises for a family that refuses image
+    rows."""
     _reject_images_under_text_only_model(args, datasets, text_only_model=text_only_model)
-    if vlm_checkpoint is None:
-        _, vlm_checkpoint = probe_checkpoint(
+    if checkpoint_probe is None:
+        checkpoint_probe = probe_checkpoint(
             model_config.model_name_or_path,
             revision=model_config.model_revision,
             trust_remote_code=model_config.trust_remote_code,
         )
+    checkpoint_config, vlm_checkpoint = checkpoint_probe
     if not vlm_checkpoint:
         reject_image_data_on_text_checkpoint(args, model_config.model_name_or_path, datasets)
-    return is_vlm_run_across_ranks(args, model_config.model_name_or_path, datasets, vlm_checkpoint=vlm_checkpoint)
+    is_vlm = is_vlm_run_across_ranks(args, model_config.model_name_or_path, datasets, vlm_checkpoint=vlm_checkpoint)
+    if is_vlm:
+        _reject_family_image_rows(checkpoint_config, model_config.model_name_or_path)
+    return is_vlm
 
 
 def reject_prefix_lm_image_preference(checkpoint_config, model_name_or_path: str, method: str) -> None:
@@ -196,13 +219,14 @@ def resolve_preference_vlm_run(
 ) -> bool:
     """As :func:`resolve_vlm_run`, off one probe that also refuses an image run on a prefix-LM checkpoint, and with
     ``trl_renders_rows`` one on a family TRL's vision path does not carry."""
-    checkpoint_config, vlm_checkpoint = probe_checkpoint(
+    checkpoint_probe = probe_checkpoint(
         model_config.model_name_or_path,
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
+    checkpoint_config = checkpoint_probe[0]
     is_vlm = resolve_vlm_run(
-        args, model_config, datasets, text_only_model=text_only_model, vlm_checkpoint=vlm_checkpoint
+        args, model_config, datasets, text_only_model=text_only_model, checkpoint_probe=checkpoint_probe
     )
     if is_vlm:
         reject_prefix_lm_image_preference(checkpoint_config, model_config.model_name_or_path, method)
@@ -275,6 +299,65 @@ def carry_image_refusal_above_adapters(model) -> None:
         and _refuse_a_batch_holding_no_image in peft_model.get_base_model()._forward_pre_hooks.values()
     ):
         peft_model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
+
+
+def _first_row_holding(dataset: Dataset, token_ids: Mapping[int, str]) -> tuple[str, int, int] | None:
+    """The first ``(column, row, token id)`` at which a token-id column of ``dataset`` (a flat list of integers whose
+    name holds ``input_ids``) holds one of ``token_ids``, or ``None``."""
+    schema = dataset.data.schema
+    columns = [
+        name
+        for name in dataset.column_names
+        if "input_ids" in name
+        and (pa.types.is_list(kind := schema.field(name).type) or pa.types.is_large_list(kind))
+        and pa.types.is_integer(kind.value_type)
+    ]
+    if not columns:
+        return None
+    start = 0
+    for batch in dataset.select_columns(columns).with_format("arrow").iter(batch_size=PLACEHOLDER_SCAN_ROWS):
+        for name in columns:
+            rows = batch.column(name).combine_chunks()
+            # Widened, so a placeholder id past the stored width matches nothing instead of failing the cast.
+            values = rows.flatten().cast(pa.int64())
+            hit = pc.is_in(values, value_set=pa.array(sorted(token_ids), type=pa.int64())).index(True).as_py()
+            if hit >= 0:
+                return name, start + pc.list_parent_indices(rows)[hit].as_py(), values[hit].as_py()
+        start += batch.num_rows
+    return None
+
+
+def reject_pp_media_placeholder_rows(datasets, model_config, processing_class) -> None:
+    """COLLECTIVE where :func:`replaces_media_placeholder_ids` holds for ``model_config``, a no-op elsewhere: a verdict
+    off the config alone, so every rank takes the same branch. Under pipeline parallelism, refuse a row of ``datasets``
+    (map-style splits, ``None`` or a mapping of eval splits; a streaming split is not read) whose token ids hold a
+    media placeholder id ``model_config`` names: that composite's forward embeds the placeholder as another id even
+    with no media, while stage 0 runs the text model on the raw ids and embeds the placeholder's own row."""
+    if not replaces_media_placeholder_ids(model_config):
+        return
+    placeholders = media_placeholder_ids(model_config)
+    splits = [split for item in datasets for split in (item.values() if isinstance(item, Mapping) else (item,))]
+    found = next(
+        (
+            hit
+            for split in splits
+            if placeholders and isinstance(split, Dataset) and (hit := _first_row_holding(split, placeholders))
+        ),
+        None,
+    )
+    reason = None
+    if found is not None:
+        column, row, token_id = found
+        token = getattr(processing_class, "tokenizer", processing_class).convert_ids_to_tokens(token_id)
+        reason = (
+            f"Row {row} of the {column!r} column holds {token!r} (id {token_id}, the model config's "
+            f"{placeholders[token_id]}), a media placeholder with no media behind it. The {model_config.model_type} "
+            f"composite's forward embeds a media placeholder as another id even when the batch holds no media, while "
+            f"under pipeline parallelism stage 0 runs the text model on the raw ids and embeds the placeholder's own "
+            f"row, so the row would train another function than the unsplit model. Text that spells the placeholder "
+            f"tokenizes to its id: drop or rewrite those rows, or train without pipeline parallelism."
+        )
+    reject_across_ranks(reason, "Checking the rows for media placeholders under pipeline parallelism", ValueError)
 
 
 def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool) -> None:

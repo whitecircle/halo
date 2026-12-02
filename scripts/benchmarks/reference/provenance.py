@@ -1,16 +1,22 @@
 """What code and data a launch ran: a file's sha256, the state of the checkout, the kit's files in the head and the
-base, the base commit's tree exported and hashed, a row's data checked against its records, and git told to trust the
-checkout."""
+base, the base commit's tree exported and hashed, the interpreter's own directories, a row's data checked against its
+records, and git told to trust the checkout."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 import shutil
+import site
 import subprocess
+import sysconfig
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from scripts.benchmarks.reference.rows import CANONICAL_FILE, KIT_DIR, REPO_ROOT, ROWS_FILE, data_dir, sample_path
 from tests.common.equivalence.revisions import export_tree, resolve_commit
@@ -19,6 +25,7 @@ KIT_MODULES = (
     "compare.py",
     "rows.py",
     "provenance.py",
+    "host.py",
     "launching.py",
     "judging.py",
     "recording.py",
@@ -31,13 +38,19 @@ KIT_MODULES = (
     "rl_metrics.py",
 )
 KIT_PATH = KIT_DIR.relative_to(REPO_ROOT).as_posix()
-# The kit's own files and the helpers that build the base tree, recorded per run with the row's config, so the
-# result shows whether they differ from the base's.
-KIT_FILES = (
-    *(f"{KIT_PATH}/{name}" for name in (*KIT_MODULES, ROWS_FILE.name)),
-    "tests/common/equivalence/revisions.py",
-    "tests/common/ports.py",
+# The helpers outside the kit's directory that build the base tree.
+KIT_HELPERS = ("tests/common/equivalence/revisions.py", "tests/common/ports.py", "tests/common/repo.py")
+# The package files above the kit's directory and its helpers, which the driver's imports run first: one the head adds
+# or changes runs the head's code in the driver, before any launch.
+KIT_PACKAGE_FILES = tuple(
+    sorted(
+        f"{parent}/__init__.py"
+        for parent in {parent for path in (KIT_PATH, *KIT_HELPERS) for parent in PurePosixPath(path).parents}
+        if parent != PurePosixPath(".")
+    )
 )
+# What a base commit must hold to be measured: the kit's modules and rows, and its helpers.
+REQUIRED_KIT_FILES = (*(f"{KIT_PATH}/{name}" for name in (*KIT_MODULES, ROWS_FILE.name)), *KIT_HELPERS)
 
 
 def file_sha256(path: Path) -> str | None:
@@ -86,18 +99,44 @@ def head_state(repo: Path, exclude: Sequence[Path] = ()) -> dict:
     }
 
 
+def entry_sha256(path: Path) -> str | None:
+    """:func:`file_sha256` of a file, or for a symbolic link the sha256 of the path it names: Python imports a module
+    or package through a link, and a link to a directory holds no file the walk would reach."""
+    if path.is_symlink():
+        return hashlib.sha256(b"symlink\0" + os.readlink(path).encode()).hexdigest()
+    return file_sha256(path)
+
+
+def _tree_entries(directory: Path) -> list[Path]:
+    """Every file and symbolic link under ``directory``, links to directories included and not followed."""
+    return sorted(path for path in directory.rglob("*") if path.is_file() or path.is_symlink())
+
+
+def kit_files(*trees: Path) -> list[str]:
+    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`),
+    :data:`KIT_HELPERS` and :data:`KIT_PACKAGE_FILES`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
+    Python finds a module beside a script before the standard library's, so an entry added there changes what that side
+    runs. Bytecode caches are left out: importing the kit writes them into the head's directory."""
+    found = {
+        path.relative_to(tree).as_posix()
+        for tree in trees
+        for path in _tree_entries(tree / KIT_PATH)
+        if "__pycache__" not in path.parts
+    }
+    return [*sorted(found), *KIT_HELPERS, *KIT_PACKAGE_FILES]
+
+
 def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:
-    """Per kit file, its sha256 in the head and in the base tree (None where a tree lacks it)."""
-    return {path: {"head": file_sha256(head / path), "base": file_sha256(base / path)} for path in files}
+    """Per kit file or link, its sha256 in the head and in the base tree (:func:`entry_sha256`; None where a tree
+    lacks it)."""
+    return {path: {"head": entry_sha256(head / path), "base": entry_sha256(base / path)} for path in files}
 
 
 def tree_file_digests(tree: Path) -> dict[str, str]:
-    """The sha256 of every file under ``tree`` by its relative path, Python's bytecode caches left out."""
-    return {
-        path.relative_to(tree).as_posix(): file_sha256(path)
-        for path in sorted(tree.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts
-    }
+    """The sha256 of every file and link under ``tree`` (:func:`_tree_entries`, :func:`entry_sha256`) by its relative
+    path, Python's bytecode caches included: no launch writes bytecode, so any a tree holds was planted there, and
+    Python would load it."""
+    return {path.relative_to(tree).as_posix(): entry_sha256(path) for path in _tree_entries(tree)}
 
 
 def _tree_record(tree: Path) -> Path:
@@ -105,14 +144,96 @@ def _tree_record(tree: Path) -> Path:
 
 
 def tree_changes(tree: Path, exported: Mapping[str, str]) -> list[str]:
-    """The files of ``tree`` that differ from ``exported`` (:func:`tree_file_digests`): changed, missing, or added
-    where Python could import them; a launch may leave caches and logs in its working directory."""
+    """The files and links of ``tree`` that differ from ``exported`` (:func:`tree_file_digests`): changed, missing, or
+    added where Python could import them, bytecode and links included; a launch may leave caches and logs in its working
+    directory."""
     now = tree_file_digests(tree)
     return [
         f"{path}: {'added' if path not in exported else 'missing' if path not in now else 'changed'}"
         for path in sorted(exported.keys() | now.keys())
-        if exported.get(path) != now.get(path) and (path in exported or path.endswith((".py", ".pth", ".so")))
+        if exported.get(path) != now.get(path)
+        and (path in exported or path.endswith((".py", ".pyc", ".pth", ".so")) or (tree / path).is_symlink())
     ]
+
+
+def interpreter_directories() -> list[Path]:
+    """The directories every launch imports from besides its tree: the standard library and the site directories
+    (``site.getsitepackages()`` and the user site), each that exists, once."""
+    paths = sysconfig.get_paths()
+    found: list[Path] = []
+    for name in sorted({paths["stdlib"], paths["platstdlib"], *site.getsitepackages(), site.getusersitepackages()}):
+        directory = Path(name).resolve()
+        if directory.is_dir() and not any(directory.is_relative_to(other) for other in found):
+            found.append(directory)
+    return found
+
+
+def directory_stats(directories: Sequence[Path]) -> dict[str, tuple[int, int]]:
+    """The size and modification time in nanoseconds of every file and symbolic link under ``directories``, links to
+    directories included and not followed, by path. A stat rather than a hash keeps a walk of the site directories
+    short: a write moves a file's modification time, and only a writer that sets it back on a file of the same size
+    escapes it."""
+    stats = {}
+    for directory in directories:
+        for parent, folders, files in os.walk(directory):
+            for name in (*files, *(folder for folder in folders if os.path.islink(os.path.join(parent, folder)))):
+                path = os.path.join(parent, name)
+                with contextlib.suppress(FileNotFoundError):  # removed during the walk
+                    entry = os.lstat(path)
+                    stats[path] = (entry.st_size, entry.st_mtime_ns)
+    return stats
+
+
+@functools.cache
+def _compiled_source(source: str, size: int, mtime_ns: int, optimize: int):
+    """The code object compiling ``source`` gives at ``optimize``, as the import system compiles a module; None when it
+    does not compile. ``size`` and ``mtime_ns`` key the cache to the source's state."""
+    try:
+        return compile(Path(source).read_bytes(), source, "exec", dont_inherit=True, optimize=optimize)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _is_inert_bytecode(path: str) -> bool:
+    """Whether ``path``, a file of a ``__pycache__`` directory, cannot change what an import runs. The import system
+    reads only ``<module>.<cache tag>.pyc`` and its ``.opt-<n>`` forms, and only beside the module's source, so another
+    name is never read: pytest's rewritten modules, another interpreter's tag, a temporary file of an atomic write. A
+    file it reads must hold the code compiling the source gives, as any process that imports the module with bytecode
+    on writes it: Python loads a cached file whose header matches the source without reading its code."""
+    cached = Path(path)
+    source = cached.parent.parent / f"{cached.name.split('.')[0]}.py"
+    read = {Path(importlib.util.cache_from_source(str(source), optimization=level)).name for level in ("", 1, 2)}
+    if cached.name not in read:
+        return True
+    try:
+        data, stat = cached.read_bytes(), source.stat()
+    except OSError:  # no source beside it
+        return False
+    level = next((int(part[4:]) for part in cached.name.split(".") if part.startswith("opt-")), 0)
+    compiled = _compiled_source(str(source), stat.st_size, stat.st_mtime_ns, level)
+    if compiled is None or data[:4] != importlib.util.MAGIC_NUMBER:
+        return False
+    try:
+        return marshal.loads(data[16:]) == compiled
+    except (EOFError, TypeError, ValueError):
+        return False
+
+
+def directory_changes(recorded: Mapping[str, tuple[int, int]], directories: Sequence[Path]) -> list[str]:
+    """The files and links under ``directories`` added, missing or changed since ``recorded``
+    (:func:`directory_stats`), but for a file of a ``__pycache__`` directory that cannot change what an import runs
+    (:func:`_is_inert_bytecode`) and a file added and gone again by the time it is read."""
+    now = directory_stats(directories)
+    changes = []
+    for path in sorted(recorded.keys() | now.keys()):
+        if recorded.get(path) == now.get(path):
+            continue
+        if path in now and not os.path.lexists(path) and path not in recorded:
+            continue
+        if path in now and "__pycache__" in Path(path).parts and _is_inert_bytecode(path):
+            continue
+        changes.append(f"{path}: {'added' if path not in recorded else 'missing' if path not in now else 'changed'}")
+    return changes
 
 
 def create_base_tree(repo: Path, commit: str, destination: Path) -> Path:

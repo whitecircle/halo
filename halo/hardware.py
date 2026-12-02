@@ -23,6 +23,14 @@ def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
 
+def device_total_bytes(device: str) -> int | None:
+    """Total memory of a ``cuda:N`` device (``N`` as this process numbers its visible devices), None for any other
+    device or without CUDA."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10

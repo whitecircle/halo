@@ -39,6 +39,7 @@ from tests.common.models import (
     LAGUNA_XS_2_1,
     LFM2_24B_A2B,
     MINISTRAL_3_3B,
+    MUSE_GLIMMER_30B,
     QWEN3_0_6B,
     QWEN3_5_MOE_35B,
     QWEN3_6_MOE_35B,
@@ -79,8 +80,9 @@ _GATHERED_TINY_CHECKPOINTS = {
         {"output_gate_type": "sigmoid", "indexer_budget": 2048, "hidden_size": 512},
     )
 }
-# Every serving family plus Qwen3.6, a second release of Qwen3.5's block, and the dense towers a MoE family's composite
-# spelling wraps that a sync is validated for (Ministral 3 under ``mistral3``).
+# Every serving family plus Qwen3.6, a second release of Qwen3.5's block, the dense towers a MoE family's composite
+# spelling wraps that a sync is validated for (Ministral 3 under ``mistral3``), and Muse Glimmer's release, whose layer
+# layout the engines derive by a stride rule no hub tiny checkpoint meets.
 CHECKPOINTS: dict[str, str | None] = {
     "bailing_moe": BAILING_MOE_LING_MINI,
     "gemma4_text": GEMMA4_26B_A4B,
@@ -89,6 +91,7 @@ CHECKPOINTS: dict[str, str | None] = {
     "laguna": LAGUNA_XS_2_1,
     "lfm2_moe": LFM2_24B_A2B,
     "mistral3": MINISTRAL_3_3B,
+    "muse_glimmer": MUSE_GLIMMER_30B,
     "qwen3": QWEN3_0_6B,
     "qwen3_5_moe_text": QWEN3_5_MOE_35B,
     "qwen3_6_moe_text": QWEN3_6_MOE_35B,

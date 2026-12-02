@@ -4,6 +4,7 @@ end in one shared protocol block; a preparation config reads what the driver giv
 each mode. Every recipe exists, and each row's longest length fits the model's positions."""
 
 import ast
+import json
 from pathlib import Path
 
 import pytest
@@ -30,9 +31,7 @@ from scripts.benchmarks.reference.rows import (
     WORKERS_ENV,
     Point,
     load_rows,
-    sample_path,
 )
-from tests.common.nemotron_h import nemotron_h_lightning_config
 from tests.cpu.config.test_examples_parse import (
     TRAINING_ROOT,
     # An autouse fixture, imported so the configs validate as on a training host.
@@ -42,10 +41,16 @@ from tests.cpu.config.test_examples_parse import (
 )
 
 ROWS = list(load_rows().values())
-# Hub configs the offline image cache lacks, served from tests/common's verbatim copy at the revision the rows pin.
+# Hub configs the offline image cache lacks: tests/common's verbatim copy of each, at the revision the rows pin. Muse
+# Spark's is a configuration file of the Muse Model License's Software, whose notice, text and Usage Policy are in
+# tests/common/hub_templates/muse-spark-open-LICENSE.txt.
 VERBATIM_HUB_CONFIGS = {
     ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"): (
-        nemotron_h_lightning_config
+        "nemotron_h_lightning_config.json"
+    ),
+    ("meta-models/Muse-Glimmer-30B", "1297fd7dfeac4598948a5d15886968435c81c2b7"): "muse_glimmer_release_config.json",
+    ("unsloth/Muse-Spark-Open-816B-A42B", "49cade7b0c6ed297f0434229ac67eea5f9ae1220"): (
+        "muse_spark_release_config.json"
     ),
 }
 KIT_CONFIG_DIR = KIT_DIR / "configs"
@@ -62,7 +67,6 @@ CONFIGS_BY_KIND = {
 ONE_ROW_PER_SCRIPT = list({row["script"]: row for row in LAUNCHED_ROWS + RL_ROWS}.values())
 STAND_IN_POINT = Point(4096, 1)
 STAND_IN_MODEL_DIR = "/ref/models/converted"
-STAND_IN_TOKENIZER_DIR = "/ref/models/tokenizer"
 
 
 def _training_script(row: dict) -> str:
@@ -111,10 +115,12 @@ def _rendered(row: dict, tmp_path, extra: str = "") -> str:
 
 def _preparation_parsed(row: dict, tmp_path, extra: str = ""):
     """The row's preparation config rendered as a launch renders it, then parsed by preparation.py's own parser with
-    the row's worker count; the stand-in sample exists, since that parser refuses a missing input."""
-    root = tmp_path / "ref"
-    values = launching.launch_env(root, row, WHOLE_SAMPLE, row["steps"], tmp_path / "run", STAND_IN_TOKENIZER_DIR)
-    sample = sample_path(root, row)
+    the row's worker count; the launch's stand-in sample and tokenizer directory exist, since that parser refuses a
+    missing input or tokenizer directory."""
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    values = launching.launch_env(tmp_path / "ref", row, WHOLE_SAMPLE, row["steps"], tmp_path / "run", str(tokenizer))
+    sample = Path(values["REF_DATA"])
     sample.parent.mkdir(parents=True)
     sample.touch()
     config = tmp_path / "config.yaml"
@@ -130,22 +136,30 @@ def _longest_length(row: dict) -> int | None:
     return max((point["seq"] for point in row["points"]), default=None)
 
 
+def _find_verbatim_config(model_id: str, revision: str | None):
+    """The model's Hub config at ``revision`` from :data:`VERBATIM_HUB_CONFIGS`, else ``None``."""
+    name = VERBATIM_HUB_CONFIGS.get((model_id, revision))
+    if name is None:
+        return None
+    verbatim = json.loads((REPO_ROOT / "tests" / "common" / name).read_text())
+    readable = {key: value for key, value in verbatim.items() if key != "time_step_limit"}
+    return CONFIG_MAPPING[readable["model_type"]](**readable)
+
+
 def _find_hub_config(model: dict):
-    """The model's Hub config at the row's revision when the local cache holds it, else ``None``."""
-    if model["revision"] is None or not isinstance(
+    """The model's Hub config at the row's revision from the local cache, else from :data:`VERBATIM_HUB_CONFIGS`,
+    else ``None``."""
+    if model["revision"] is not None and isinstance(
         try_to_load_from_cache(model["id"], "config.json", revision=model["revision"]), str
     ):
-        return None
-    return AutoConfig.from_pretrained(model["id"], revision=model["revision"], local_files_only=True)
+        return AutoConfig.from_pretrained(model["id"], revision=model["revision"], local_files_only=True)
+    return _find_verbatim_config(model["id"], model["revision"])
 
 
 def _fetch_checkpoint_config(model_config, *, tag: str):
     """The checkpoint config the launch reads, from :data:`VERBATIM_HUB_CONFIGS` when the row pins one of them."""
-    verbatim = VERBATIM_HUB_CONFIGS.get((model_config.model_name_or_path, model_config.model_revision))
-    if verbatim is None:
-        return fetch_checkpoint_config(model_config, tag=tag)
-    readable = {key: value for key, value in verbatim().items() if key != "time_step_limit"}
-    return CONFIG_MAPPING[readable["model_type"]](**readable)
+    verbatim = _find_verbatim_config(model_config.model_name_or_path, model_config.model_revision)
+    return fetch_checkpoint_config(model_config, tag=tag) if verbatim is None else verbatim
 
 
 def _launch_checks(row: dict, config: str, monkeypatch):
@@ -200,14 +214,23 @@ def test_row_config_parses_and_matches_its_row(row, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("row", ROWS, ids=[row["id"] for row in ROWS])
 def test_row_names_an_existing_recipe_and_fits_its_positions(row):
+    """A row of a model tests/common vendors pins the vendored revision, so its positions are checked, not skipped."""
     assert (REPO_ROOT / row["recipe"]).is_file(), f"{row['id']}: recipe {row['recipe']} does not exist"
+    model = row["model"]
+    vendored = sorted(revision for model_id, revision in VERBATIM_HUB_CONFIGS if model_id == model["id"])
+    assert not vendored or model["revision"] in vendored, (
+        f"{row['id']}: pins {model['id']} at {model['revision']}, but tests/common holds its config at {vendored}; "
+        "vendor the config at the row's revision"
+    )
     longest = _longest_length(row)
     if longest is None:
         return
-    hub_config = _find_hub_config(row["model"])
+    hub_config = _find_hub_config(model)
     if hub_config is None:
-        model = row["model"]
-        pytest.skip(f"the Hub cache holds no config of {model['id']} at {model['revision']}: positions not checked")
+        pytest.skip(
+            f"neither the Hub cache nor tests/common holds a config of {model['id']} at {model['revision']}: "
+            "positions not checked"
+        )
     limit = hub_config.get_text_config().max_position_embeddings
     assert longest <= limit, f"{row['id']}: a {longest}-token row is past the model's {limit} positions"
 

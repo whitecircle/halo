@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 from halo.checkpoint.reading import find_checkpoint_config
-from halo.models.moe.family_specs import QWEN4_EXP, STEP3P7
+from halo.models.moe.family_specs import MUSE_SPARK, QWEN4_EXP, STEP3P7
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -94,6 +94,11 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
         "deepseek_v4": (
             f"{ENGINE_RELEASE}'s deepseek_v4 loader maps per-expert w1/w3/w2 names where the gather emits the "
             "fused pair, and no end-to-end sync has been validated for the family"
+        ),
+        **dict.fromkeys(
+            MUSE_SPARK.model_types,
+            f"{ENGINE_RELEASE} registers no Muse Spark model class; train it with offline GRPO, which needs no server "
+            "(agent-docs/models/muse-spark.md#serving)",
         ),
     }
     REQUIRED_PATCHES = {

@@ -77,6 +77,9 @@ class _FamilyRow:
     # What a packed run with attention unset resolves on a Blackwell GPU.
     packed_default: str = FA4
     documents: tuple[int, int] = DOCUMENTS
+    # Where a packed run asking for ``sdpa`` resolves Halo's flex label, which serves the family's sliding layers: that
+    # row expects the label and packs documents past one FlexAttention tile.
+    sdpa_runs_flex: bool = False
     isolates: bool = True
     fp32_isolated_rel_max: float = FP32_ISOLATED_REL_MAX
     after_randomize: Callable | None = None
@@ -133,6 +136,11 @@ FAMILIES = {
     "qwen2": _FamilyRow(
         TINY_DENSE_ATTENTION_FAMILIES["qwen2"],
         {**SHORT_WINDOW, "hidden_size": 256, "use_sliding_window": True, "max_window_layers": 0},
+    ),
+    # What the Muse Glimmer recipes load: its decoder through the composite's forward, sliding RoPE layers and full
+    # NoPE ones alike.
+    "muse_glimmer": _FamilyRow(
+        TINY_DENSE_FAMILIES["muse_glimmer"], {**SHORT_WINDOW, "head_dim": 64}, sdpa_runs_flex=True
     ),
     "nemotron_h": _FamilyRow(TINY_MOE_FAMILIES["nemotron_h"], after_randomize=_scale_mamba_inputs),
     # Its text tower through the composite's forward, whose kwargs carry the markers past the tower to the loss too.
@@ -250,7 +258,9 @@ def run(ctx) -> dict:
     log(f"=== {ARGS.family} ep{ARGS.ep}: requested {ARGS.attn!r}, resolved {label!r}")
 
     g = torch.Generator().manual_seed(1 + ctx.rank)
-    doc_a_length, doc_b_length = row.documents
+    flex_sdpa = row.sdpa_runs_flex and ARGS.attn == "sdpa"
+    documents = FLEX_DOCUMENTS if flex_sdpa else row.documents
+    doc_a_length, doc_b_length = documents
     doc_a, doc_a_variant, doc_b = (
         torch.randint(2, len(tokenizer), (n,), generator=g).tolist()
         for n in (doc_a_length, doc_a_length, doc_b_length)
@@ -263,7 +273,7 @@ def run(ctx) -> dict:
         allow_cross_document_linear_attention=not row.isolates,
     )
     batches = [
-        collator.torch_call([{"input_ids": a + doc_b, "labels": a + doc_b, "seq_lengths": list(row.documents)}])
+        collator.torch_call([{"input_ids": a + doc_b, "labels": a + doc_b, "seq_lengths": list(documents)}])
         for a in (doc_a, doc_a_variant)
     ]
 
@@ -272,7 +282,8 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     if ARGS.attn or is_blackwell_gpu():
-        checks["resolves_the_expected_backend"] = label == (ARGS.attn or row.packed_default)
+        expected = SDPA_FLEX_SLIDING if flex_sdpa else ARGS.attn or row.packed_default
+        checks["resolves_the_expected_backend"] = label == expected
     if is_flash_attn_implementation(label):
         sdpa_alone = _one_document_logits(_load(ckpt, "sdpa"), doc_b, ctx.device)
         metrics["flash_vs_sdpa_rel"] = world_max((alone - sdpa_alone).abs().max().item() / scale)

@@ -3,7 +3,8 @@
 gradient.
 
 ``--expert-tp-size 2`` also splits each expert FFN two ways. ``--no-latent`` runs Nemotron-H's experts on the hidden state,
-as its Lightning release does. A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
+as its Lightning release does. ``--empty-rank`` lifts the bias of EP rank 0's experts so every pick lands there and rank
+1's experts receive no token. A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
 which must be the stock router's own up to bf16 near-ties.
 """
 
@@ -24,7 +25,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.moe.balancing import resolve_balancing_mode
 from halo.models.moe.expert_layout import SEPARATE_GLU_PROJECTIONS
-from tests.common.distributed import world_spread
+from tests.common.distributed import world_max, world_min, world_spread
 from tests.common.ep_reference import (
     random_token_batch,
     score_ep_grad_pairs,
@@ -140,7 +141,8 @@ def _compare_blocks(model, reference, ep_cls: type, ep_size: int, metrics: dict,
                 pairs[".".join(filter(None, (path, prefix, key)))] = (gathered.get(key), grad)
         ep_params = dict(layer.named_parameters())
         for name, param in block.named_parameters():
-            if param.grad is not None and prefix and not name.startswith(f"{prefix}."):
+            # Past the banks, one the layer keeps at its stock path (Muse Spark's post-expert norm under ``experts``).
+            if param.grad is not None and prefix and (not name.startswith(f"{prefix}.") or name in ep_params):
                 pairs[f"{path}.{name}"] = (getattr(ep_params.get(name), "grad", None), param.grad)
     checks["expert_bank_split_ep_way"] = bool(split) and all(split)
     if etp_split:
@@ -215,17 +217,34 @@ def _step3p7_checks(model, layers, input_ids) -> dict[str, bool]:
     }
 
 
+def _bias_at_release_scale(layers) -> bool:
+    """Every layer's correction bias in fp32 at the release's scale, finer than bf16 can hold."""
+    return all(
+        bias.dtype == torch.float32 and bias.min() > 40.0 and not torch.equal(bias, bias.bfloat16().float())
+        for bias in (layer.gate.e_score_correction_bias for layer in layers)
+    )
+
+
 def _nemotron_h_checks(model, layers, input_ids) -> dict[str, bool]:
     """Each mechanism its row exists for: the grouped path, whose kernel refuses the fp32 an autocast relu2 returns;
     the expert width on the wire; the bias at the release's scale, finer than bf16 can hold."""
-    biases = [layer.gate.e_score_correction_bias for layer in layers]
     latent = None if ARGS.no_latent else TINY_NEMOTRON_H_CONFIG["moe_latent_size"]
     return wire_width_checks(layers, hidden_size=model.config.hidden_size, latent=latent) | {
         "grouped_path_ran": all(layer._use_grouped_mm and layer._expert_kernels_warmed for layer in layers),
-        "bias_at_release_scale": all(
-            bias.dtype == torch.float32 and bias.min() > 40.0 and not torch.equal(bias, bias.bfloat16().float())
-            for bias in biases
+        "bias_at_release_scale": _bias_at_release_scale(layers),
+        "auto_balancing_is_bias_update": resolve_balancing_mode("auto", model, is_moe=True) == "bias_update",
+    }
+
+
+def _muse_spark_checks(model, layers, input_ids) -> dict[str, bool]:
+    """The latent on the wire, the grouped path that runs the post-expert norm, and the bias at the release's scale."""
+    text = model.config.get_text_config()
+    return {
+        "latent_on_the_wire": all(
+            layer.dispatcher.hidden_dim == text.moe_hidden_size != text.hidden_size for layer in layers
         ),
+        "grouped_path_ran": all(layer._use_grouped_mm and layer._expert_kernels_warmed for layer in layers),
+        "bias_at_release_scale": _bias_at_release_scale(layers),
         "auto_balancing_is_bias_update": resolve_balancing_mode("auto", model, is_moe=True) == "bias_update",
     }
 
@@ -234,6 +253,7 @@ def _nemotron_h_checks(model, layers, input_ids) -> dict[str, bool]:
 FAMILY_CHECKS = {
     "bailing_moe": _bailing_v3_block_checks,
     "deepseek_v4": _deepseek_v4_checks,
+    "muse_spark": _muse_spark_checks,
     "nemotron_h": _nemotron_h_checks,
     "step3p7": _step3p7_checks,
 }
@@ -244,9 +264,36 @@ FAMILY_CHECKS = {
 # cosine down to 0.70 at ep2 x etp2) with no parallelism bug.
 PINNED_ROUTING_FAMILIES = frozenset({"gpt_oss"})
 # A router bias the release stores in fp32, which the row's bf16 cast would round past its spread.
-FP32_BIAS_FAMILIES = frozenset({"nemotron_h"})
+FP32_BIAS_FAMILIES = frozenset({"muse_spark", "nemotron_h"})
 # The one tiny model that spells a latent; its Lightning release has none.
 NO_LATENT_FAMILY = "nemotron_h"
+# Its router picks top-k on sigmoid plus bias with no group limit, so a lift past the scores' range decides every pick;
+# its post-expert norm trains on the expert side, where an empty receive must still reduce it.
+EMPTY_RANK_FAMILY = "muse_spark"
+EMPTY_RANK_BIAS_LIFT = 1.0
+
+
+def _send_every_pick_to_rank0(model, ep_size: int) -> None:
+    """Lift EP rank 0's experts' bias past the sigmoid scores' whole range, so every top-k pick lands there."""
+    for router in (module for module in model.modules() if hasattr(module, "e_score_correction_bias")):
+        local = router.e_score_correction_bias.shape[0] // ep_size
+        if router.top_k > local:
+            raise ValueError(f"top_k={router.top_k} picks more experts than EP rank 0 holds ({local})")
+        router.e_score_correction_bias[:local] += EMPTY_RANK_BIAS_LIFT
+
+
+def _count_received_tokens(layers) -> list[int]:
+    """Each EP layer's expert compute appends the rows this rank received, one entry per call."""
+    received = []
+    for layer in layers:
+        compute = layer._compute_experts
+
+        def counting(tokens, *args, compute=compute, **kwargs):
+            received.append(tokens.shape[0])
+            return compute(tokens, *args, **kwargs)
+
+        layer._compute_experts = counting
+    return received
 
 
 def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, overrides: dict | None = None) -> dict:
@@ -259,6 +306,8 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
     apply_family_patches(reference.config, None)
     if family in FP32_BIAS_FAMILIES:
         fill_release_scale_bias(reference)
+        if ARGS.empty_rank:
+            _send_every_pick_to_rank0(reference, pc.ep_size)
         reference.to(ctx.device)
     pin_fla_autotune_first_fit(ctx)
     model = apply_ep_layers(copy.deepcopy(reference), pc.ep_config())
@@ -266,6 +315,7 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
     input_ids, labels = random_token_batch(vocab, BATCH, SEQ, ctx.device, seed=SEED)
     layers = [layer for _, layer in named_ep_layers(model)]
     pinned_routing = family in PINNED_ROUTING_FAMILIES
+    received = _count_received_tokens(layers) if ARGS.empty_rank else None
 
     def train_step(module) -> float:
         module.train()
@@ -303,6 +353,13 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
         # A token naming one expert twice falls short by nothing, so duplicates are counted apart.
         duplicated = metrics["pinned_duplicate_pick_tokens"] = routed.duplicate_pick_tokens()
         checks["ep_picks_are_distinct_experts"] = duplicated == 0
+    if received is not None:
+        # COLLECTIVE: every rank reads both extremes.
+        on_rank0 = layers[0].ep_rank == 0
+        fewest_on_rank0 = world_min(min(received) if on_rank0 else math.inf, ctx.device)
+        most_elsewhere = world_max(0 if on_rank0 else max(received), ctx.device)
+        checks["rank0_received_tokens_in_every_layer"] = fewest_on_rank0 > 0 and len(received) == len(layers)
+        checks["other_ranks_received_none"] = most_elsewhere == 0
     ep_cls = ep_layer_class_by_model_type()[family]
     checks |= _compare_blocks(model, reference, ep_cls, pc.ep_size, metrics, cos_min=cos_min)
     if family in FAMILY_CHECKS:
@@ -314,9 +371,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), required=True)
 parser.add_argument("--expert-tp-size", type=int, choices=(1, 2), default=1)
 parser.add_argument("--no-latent", action="store_true", help=f"{NO_LATENT_FAMILY} with moe_latent_size unset")
+parser.add_argument("--empty-rank", action="store_true", help=f"{EMPTY_RANK_FAMILY} with every pick on EP rank 0")
 ARGS = parser.parse_args()
 if ARGS.no_latent and ARGS.family != NO_LATENT_FAMILY:
     parser.error(f"--no-latent takes --family {NO_LATENT_FAMILY}")
+if ARGS.empty_rank and (ARGS.family != EMPTY_RANK_FAMILY or ARGS.expert_tp_size != 1):
+    parser.error(f"--empty-rank takes --family {EMPTY_RANK_FAMILY} at expert TP 1")
 
 
 @gpu_test_main(

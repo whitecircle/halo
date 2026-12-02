@@ -173,6 +173,16 @@ if [ -d "$dir/.git" ]; then
     "$login/$name"|"$UPSTREAM") copy=reuse ;;
     *) stop "nothing was changed. $shown is another git repository (origin: ${origin_url:-none}). Choose another folder with --dir." ;;
   esac
+  # A partial or shallow clone lacks objects of Halo's history, and git cannot push that history from it
+  q=$(printf %q "$dir"); full=""
+  if [ "$(git -C "$dir" config --get remote.origin.promisor)" = true ]; then
+    kind=partial; full="git -C $q fetch --refetch https://github.com/$UPSTREAM.git main $BRANCH && git -C $q config --unset remote.origin.promisor && git -C $q config --unset remote.origin.partialclonefilter"
+  elif [ "$(git -C "$dir" rev-parse --is-shallow-repository)" = true ]; then
+    kind=shallow; full="git -C $q fetch --unshallow https://github.com/$UPSTREAM.git main $BRANCH"
+  fi
+  if [ -n "$full" ] && ! gh api "repos/$login/$name/branches/main" --silent 2>/dev/null; then
+    stop "nothing was changed. $shown is a $kind clone, so git cannot copy Halo's history from it to $login/$name. Make it a full clone, then run the script again: $full"
+  fi
 else
   [ ! -e "$dir" ] || stop "nothing was changed. $shown exists and is not a git repository. Choose another folder with --dir."
   copy=new
@@ -302,7 +312,12 @@ else
   git checkout --quiet -b work "$base"
 fi
 if [ -z "$(git_gh ls-remote --heads origin main)" ]; then
-  git_gh push --quiet origin "main:refs/heads/main"
+  main=main
+  if ! git rev-parse --verify --quiet refs/heads/main >/dev/null; then  # a clone of another branch has no local main
+    git_gh fetch --quiet "https://github.com/$UPSTREAM.git" main
+    main=$(git rev-parse FETCH_HEAD)
+  fi
+  git_gh push --quiet origin "$main:refs/heads/main"
   ok "pushed Halo's history to $login/$name"
 else
   skip "branch main of $login/$name"
