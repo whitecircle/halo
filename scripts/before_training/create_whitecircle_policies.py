@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -133,6 +134,9 @@ def sync(
     existing = {policy.name: policy for policy in client.policies.list()}
     set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
     specs = [spec for members in set_specs.values() for spec in members]
+    duplicates = [name for name, count in Counter(spec["name"] for spec in specs).items() if count > 1]
+    if duplicates:
+        raise SystemExit(f"duplicate policy names in input file: {duplicates}")
     plan = plan_sync(specs, existing, owned)
     if dry_run:
         return plan

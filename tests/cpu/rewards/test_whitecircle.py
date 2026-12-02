@@ -608,6 +608,19 @@ def test_sync_replaces_shadow_and_inactive_policies_and_refuses_foreign_shadow()
     assert all(api.states) and api.writes == []
 
 
+def test_sync_rejects_duplicate_policy_names_in_input_before_any_write():
+    dup_sets = {
+        "a": [{"name": "SQL injection", "flagged_content": ["S1"]}],
+        "b": [{"name": "SQL injection", "flagged_content": ["S2"]}],
+    }
+    with (
+        _PolicyApi({"p_sql": _policy("SQL injection", "S1")}, [_halo_condition("p_sql")]) as api,
+        pytest.raises(SystemExit, match=r"SQL injection"),
+    ):
+        sync(api.client, "env_a", dup_sets, dry_run=False)
+    assert all(api.states) and api.writes == []
+
+
 def test_sync_creates_halo_condition_when_absent():
     with _PolicyApi({}, []) as api:
         ids = sync(api.client, "env_a", _SETS, dry_run=False)
