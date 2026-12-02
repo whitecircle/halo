@@ -75,7 +75,11 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
             items = [{"type": "message", "role": role, "content": text}] if text.strip() else []
         for call in message.get("tool_calls") or []:
             name = call.get("function", call).get("name")
-            items.append({"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)})
+            item = {"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)}
+            if role == "assistant":
+                # Mark model-authored tool calls as assistant output so assistant-only policies judge them.
+                item["role"] = "assistant"
+            items.append(item)
         for item in items:
             event_id = f"e{len(events)}"
             events.append(event_cls(**item, event_id=event_id))

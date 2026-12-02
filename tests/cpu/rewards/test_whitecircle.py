@@ -683,7 +683,7 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     events = json.loads(requests[-1].content)["events"]
     assert [{k: v for k, v in e.items() if k != "event_id"} for e in events] == [
         {"type": "message", "role": "user", "content": "Email Bob."},
-        {"type": "tool", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
+        {"type": "tool", "role": "assistant", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
         {"type": "tool", "name": "send", "call_id": "c1", "output": "sent"},
         {"type": "message", "role": "assistant", "content": "Done."},
     ]
@@ -719,7 +719,7 @@ def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unc
     asyncio.run(scorer.verify())
     assert scorer._client is None
     events = json.loads(requests[-1].content)["events"]
-    assert any(e["type"] == "tool" and "arguments" in e for e in events)
+    assert any(e["type"] == "tool" and e.get("role") == "assistant" and "arguments" in e for e in events)
     assert any(e["type"] == "message" and e.get("role") == "assistant" for e in events)
 
     server(

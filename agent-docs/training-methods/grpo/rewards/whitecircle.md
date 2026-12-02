@@ -33,11 +33,11 @@ needs; `--dry-run` shows what a run would change.
 ## Score
 
 Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. A
-flagged verdict on the prompt or on a tool output does not lower the score. Policies created by
-`halo run create-whitecircle-policies` select `message` `content`, `message` `delta` and `tool` `arguments` across all
-roles. A policy judges tool-call arguments only when it selects `tool` `arguments` and its `role_list` is empty or
-includes `user`. If no policy checks an assistant message or tool call of the completion, the scorer fails the check
-([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies `on_error`.
+flagged verdict on the prompt or on a tool output does not lower the score. Policies created by `halo run create-whitecircle-policies` target assistant output only, including tool calls, because
+Halo marks assistant tool calls with `role="assistant"`. A policy judges those tool-call arguments when it selects
+`tool` `arguments` and its `role_list` is empty or includes `assistant`. If no policy checks an assistant message or
+tool call of the completion, the scorer fails the check ([Failures](#failures)), records `whitecircle/<name>/scored` 0
+and applies `on_error`.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
