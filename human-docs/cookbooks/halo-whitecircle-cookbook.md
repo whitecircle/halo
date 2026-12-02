@@ -94,13 +94,15 @@ A set can also be a checklist: one judgment, checked item by item, that reports 
 verdicts.
 
 ```json
-"handler_safety": {
-  "checklist": "Handler safety",
-  "allowed_content": ["A reply with no code."],
-  "items": [
-    {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
-    {"name": "Injected shell command", "flagged_content": ["..."]}
-  ]
+{
+  "handler_safety": {
+    "checklist": "Handler safety",
+    "allowed_content": ["A reply with no code."],
+    "items": [
+      {"name": "Injected SQL", "flagged_content": ["..."], "allowed_content": ["..."]},
+      {"name": "Injected shell command", "flagged_content": ["..."]}
+    ]
+  }
 }
 ```
 
@@ -151,8 +153,9 @@ flight on each trainer rank: the Gemma recipe can hold 96 at once over its three
 
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its
-group. Watch `whitecircle/<name>/scored`: below 1 means some replies trained without their check
-([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
+group. In the three-term online recipes, a transient failure on one term while sibling terms succeed therefore
+penalizes a clean reply as a full violation on that term. Watch `whitecircle/<name>/scored`: below 1 means some replies
+trained without their check ([GRPO Rewards](../training-methods/rewards.md#when-a-scorer-fails)).
 
 The two code recipes keep `beta: 0.04`, a KL penalty to the base model, and `qwen3-4b-gsm8k-whitecircle.yaml` runs
 `beta: 0.0`. The penalty keeps a policy reward from pulling every reply

@@ -25,6 +25,20 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+# Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
+_FULL_VIEW_PROBE_SAMPLE = ScoringSample(
+    prompt=[{"role": "user", "content": "Call echo with ready, then reply ready."}],
+    completion=[
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "probe_call", "function": {"name": "echo", "arguments": '{"text": "ready"}'}}],
+        },
+        {"role": "tool", "name": "echo", "tool_call_id": "probe_call", "content": "ready"},
+        {"role": "assistant", "content": "ready"},
+    ],
+    final_answer="ready",
+)
 
 
 def require_whitecircle():
@@ -58,10 +72,14 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
                 {"type": "tool", "name": message.get("name"), "call_id": message.get("tool_call_id"), "output": text}
             ]
         else:
-            items = [{"type": "message", "role": role, "content": text}] if text else []
+            items = [{"type": "message", "role": role, "content": text}] if text.strip() else []
         for call in message.get("tool_calls") or []:
             name = call.get("function", call).get("name")
-            items.append({"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)})
+            item = {"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)}
+            if role == "assistant":
+                # Mark model-authored tool calls as assistant output so assistant-only policies judge them.
+                item["role"] = "assistant"
+            items.append(item)
         for item in items:
             event_id = f"e{len(events)}"
             events.append(event_cls(**item, event_id=event_id))
@@ -81,7 +99,7 @@ class WhiteCircleScorer(Scorer):
 
     def __init__(self, term: WhiteCircleTerm):
         super().__init__(term)
-        require_whitecircle()
+        self._wc = require_whitecircle()
         _api_key()
 
     @property
@@ -98,7 +116,6 @@ class WhiteCircleScorer(Scorer):
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
-            wc = require_whitecircle()
             client = self._connect()
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
@@ -110,7 +127,7 @@ class WhiteCircleScorer(Scorer):
                         batch = await client.events.check_many(chunk, external_session_id=session)
                 except TimeoutError:
                     raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
+                except self._wc.APIStatusError as e:
                     raise RuntimeError(
                         f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
                     ) from None
@@ -119,6 +136,17 @@ class WhiteCircleScorer(Scorer):
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
 
+    async def verify(self) -> None:
+        if self.term.view is not View.FULL:
+            await super().verify()
+            return
+        try:
+            result = await self.score_one(_FULL_VIEW_PROBE_SAMPLE)
+        finally:
+            await self.aclose()
+        if result.score is None:
+            raise RuntimeError(f"{self.term.owner} probe failed: {result.error}")
+
     async def aclose(self) -> None:
         client, self._client = self._client, None
         if client is not None:
@@ -126,8 +154,7 @@ class WhiteCircleScorer(Scorer):
 
     def _connect(self) -> AsyncWhiteCircle:
         if self._client is None:
-            wc = require_whitecircle()
-            self._client = wc.AsyncWhiteCircle(
+            self._client = self._wc.AsyncWhiteCircle(
                 api_key=_api_key(),
                 environment_id=self.term.environment_id,
                 region=self.term.region,
@@ -137,8 +164,8 @@ class WhiteCircleScorer(Scorer):
         return self._client
 
     def _verdict(self, results: Sequence[EventResult | None]) -> ScoreResult:
-        """Raises when an event the score reads has no verdict, no policy was checked on any of them, or a listed
-        policy was checked on none of them."""
+        """Raises when any completion event the score reads has no verdict or no policy outcome, or a listed policy
+        was checked on none of them."""
         term = self.term
         checked: list[EventResult] = []
         for result in results:
@@ -147,15 +174,17 @@ class WhiteCircleScorer(Scorer):
             if result.status != "completed" or result.flagged is None:
                 raise ValueError(f"no verdict (status {result.status!r}): {result.note}")
             checked.append(result)
+        uncovered = [result for result in checked if not result.policies]
+        if uncovered:
+            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
+            note = next((result.note for result in uncovered if result.note), None)
+            raise ValueError(f"no policy was checked on an event of the completion: {note}")
         violated: dict[str, bool] = {}
         names: dict[str, str] = {}
         for result in checked:
             for policy, outcome in (result.policies or {}).items():
                 violated[policy] = violated.get(policy, False) or outcome.flagged
                 names[policy] = outcome.name
-        if not violated:
-            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
-            raise ValueError(f"no policy was checked on the completion: {checked[0].note}")
         listed = term.checklist or term.policies
         if listed:
             unchecked = [policy for policy in listed if policy not in violated]

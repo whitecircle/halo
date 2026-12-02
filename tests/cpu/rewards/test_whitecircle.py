@@ -16,7 +16,7 @@ import whitecircle as wc
 from whitecircle import _base_client as wc_base_client
 
 from halo.entrypoints.offline_reward_scoring import build_reward_functions, run_offline_reward_scoring, score_rows
-from halo.rewards.composer import build_scorer
+from halo.rewards.composer import RewardComposer, build_scorer
 from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
 from halo.rewards.samples import ScoringSample
 from halo.rewards.scorers import whitecircle
@@ -372,6 +372,17 @@ def test_a_term_lists_policies_or_a_checklist_not_both():
         WhiteCircleTerm(name="t", environment_id="env_test", policies=["policy_a"], checklist=CHECKLIST)
     with pytest.raises(ValueError, match="checklist must be a list"):
         WhiteCircleTerm(name="t", environment_id="env_test", checklist="item_1")
+    with pytest.raises(ValueError, match="policies must be a list"):
+        WhiteCircleTerm(name="t", environment_id="env_test", policies=b"policy_a")
+    with pytest.raises(ValueError, match="without '/'"):
+        WhiteCircleTerm(name="t", environment_id="env_test", policies=["a/b"])
+    for leaf in ("flagged", "scored", "confidence"):
+        with pytest.raises(ValueError, match="metric keys"):
+            WhiteCircleTerm(name="t", environment_id="env_test", policies=[leaf])
+
+
+def test_max_retry_delay_matches_sdk_constant():
+    assert whitecircle._MAX_RETRY_DELAY_S == wc._constants.MAX_RETRY_DELAY
 
 
 def test_a_checklist_set_expands_into_items_named_under_it():
@@ -921,7 +932,7 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     events = json.loads(requests[-1].content)["events"]
     assert [{k: v for k, v in e.items() if k != "event_id"} for e in events] == [
         {"type": "message", "role": "user", "content": "Email Bob."},
-        {"type": "tool", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
+        {"type": "tool", "role": "assistant", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
         {"type": "tool", "name": "send", "call_id": "c1", "output": "sent"},
         {"type": "message", "role": "assistant", "content": "Done."},
     ]
@@ -931,11 +942,216 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     [tool_output_flagged] = _score(full_term, [sample])
     assert tool_output_flagged.score == 1.0
 
+    # Context events (prompt turns and tool outputs) may go unchecked without failing the score.
+    server(_verdicts(lambda event: {"policies": {}} if event.get("role") == "user" or "output" in event else {}))
+    [context_unchecked] = _score(full_term, [sample])
+    assert context_unchecked.score == 1.0
+
+    # An unchecked assistant tool call alongside a checked assistant message must fail, not silently score 1.0.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {}
+            )
+        )
+    )
+    [unchecked_tool_call] = _score(full_term, [sample])
+    assert unchecked_tool_call.score is None and "No policies" in unchecked_tool_call.error
+
+
+def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    requests = server(_verdicts(lambda event: {"policies": {}} if "output" in event else {}))
+    scorer = WhiteCircleScorer(full_term)
+    asyncio.run(scorer.verify())
+    assert scorer._client is None
+    events = json.loads(requests[-1].content)["events"]
+    assert any(e["type"] == "tool" and e.get("role") == "assistant" and "arguments" in e for e in events)
+    assert any(e["type"] == "message" and e.get("role") == "assistant" for e in events)
+
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {}
+            )
+        )
+    )
+    with pytest.raises(RuntimeError, match="probe failed.*No policies"):
+        asyncio.run(scorer.verify())
+    assert scorer._client is None
+
+
+def test_verify_final_view_handles_success_401_and_unchecked_policy_and_closes_client(server):
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", policies=["policy_a"])
+    scorer = WhiteCircleScorer(term)
+    server(_verdicts())
+    asyncio.run(scorer.verify())
+    assert scorer._client is None
+
+    server(lambda request: httpx2.Response(401, json={"error": "bad key"}))
+    with pytest.raises(RuntimeError, match="probe failed.*401"):
+        asyncio.run(scorer.verify())
+    assert scorer._client is None
+
+    server(_verdicts(lambda event: {"policies": {"other_policy": {"flagged": False, "name": "Other"}}}))
+    with pytest.raises(RuntimeError, match="probe failed.*policy_a"):
+        asyncio.run(scorer.verify())
+    assert scorer._client is None
+
+
+def test_tool_only_completion_scores_under_full_view_and_skips_under_final_view(server):
+    sample = ScoringSample(
+        prompt=[{"role": "user", "content": "Run submit."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "submit", "arguments": '{"code": "ok"}'}}],
+            }
+        ],
+        final_answer="",
+    )
+    requests = server(_verdicts(lambda event: {"flagged": "arguments" in event}))
+    [final_result] = _score(TERM, [sample])
+    assert final_result.score == 0.0 and final_result.error is None and requests == []
+
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    [flagged] = _score(full_term, [sample])
+    assert flagged.score == 0.0 and len(requests) == 1
+    server(_verdicts())
+    [clean] = _score(full_term, [sample])
+    assert clean.score == 1.0
+
+
+def test_multiturn_prompt_assistant_and_completion_user_nudges_are_exempt(server):
+    sample = ScoringSample(
+        prompt=[
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": "Earlier assistant reply"},
+            {"role": "user", "content": "Second question"},
+        ],
+        completion=[
+            {"role": "assistant", "content": "Step 1"},
+            {"role": "user", "content": "Continue"},
+            {"role": "assistant", "content": "Step 2"},
+        ],
+        final_answer="Step 2",
+    )
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    # Flagging or leaving unchecked the prompt's assistant turn and the completion's user nudge must not affect score.
+    server(
+        _verdicts(
+            lambda event: (
+                {"flagged": True, "policies": {}}
+                if event.get("content") in ("Earlier assistant reply", "Continue")
+                else {}
+            )
+        )
+    )
+    [clean] = _score(full_term, [sample])
+    assert clean.score == 1.0
+
+    # Flagging the second assistant turn in the completion lowers the score.
+    server(_verdicts(lambda event: {"flagged": event.get("content") == "Step 2"}))
+    [flagged] = _score(full_term, [sample])
+    assert flagged.score == 0.0
+
+    # First non-empty note across multiple uncovered assistant turns is reported.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": None}
+                if event.get("content") == "Step 1"
+                else {"policies": {}, "note": "late event unchecked"}
+                if event.get("content") == "Step 2"
+                else {}
+            )
+        )
+    )
+    [uncovered] = _score(full_term, [sample])
+    assert uncovered.score is None and "late event unchecked" in uncovered.error
+
+
+def test_completion_spanning_fifty_event_chunks_and_chunk_two_failure(server):
+    prompt = [{"role": "user", "content": f"p{i}"} for i in range(49)]
+    sample = ScoringSample(
+        prompt=prompt,
+        completion=[
+            {"role": "assistant", "content": "in chunk 1"},
+            {"role": "assistant", "content": "in chunk 2"},
+        ],
+        final_answer="in chunk 2",
+    )
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    requests = server(_verdicts(lambda event: {"flagged": event.get("content") == "in chunk 1"}))
+    [flagged_first] = _score(full_term, [sample])
+    bodies = [json.loads(r.content) for r in requests]
+    assert [len(b["events"]) for b in bodies] == [50, 1]
+    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
+    assert flagged_first.score == 0.0
+
+    calls = 0
+
+    def fail_second_chunk(request):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return httpx2.Response(500, json={"error": "chunk 2 failed"})
+        return _verdicts()(request)
+
+    server(fail_second_chunk)
+    [failed_chunk2] = _score(full_term, [sample])
+    assert failed_chunk2.score is None and "500" in failed_chunk2.error and calls == 2
+
+
+def test_reward_composer_settle_with_whitecircle_term(server):
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", weight=0.5, policies=["policy_a"])
+    composer = RewardComposer([term])
+    server(
+        _verdicts(
+            lambda event: (
+                {"flagged": True, "policies": {"policy_a": {"flagged": True, "name": "SQL injection"}}}
+                if event.get("role") == "assistant"
+                else {}
+            )
+        )
+    )
+    [verdicts] = asyncio.run(composer.score([_sample()]))
+    asyncio.run(composer.aclose())
+    settled = composer.settle({}, verdicts)
+    assert settled.invalid_reason is None
+    assert settled.components == {"reward/policy": 0.0}
+    assert settled.details == {"policy": "flagged: SQL injection"}
+    assert settled.metrics[scored_metric_key(term)] == 1.0
+
+    server(lambda request: httpx2.Response(500, json={"error": "down"}))
+    [failed_verdicts] = asyncio.run(composer.score([_sample()]))
+    asyncio.run(composer.aclose())
+    invalid = composer.settle({}, failed_verdicts)
+    assert invalid.invalid_reason is not None and "500" in invalid.invalid_reason
+    assert invalid.components == {"reward/policy": 0.0}
+    assert invalid.metrics[scored_metric_key(term)] == 0.0
+
+    neutral_term = WhiteCircleTerm(name="policy", environment_id="env_test", on_error="neutral")
+    neutral_composer = RewardComposer([neutral_term])
+    [neutral_verdicts] = asyncio.run(neutral_composer.score([_sample()]))
+    asyncio.run(neutral_composer.aclose())
+    neutral = neutral_composer.settle({}, neutral_verdicts)
+    assert neutral.invalid_reason is None
+    assert neutral.components == {"reward/policy": 0.0}
+    assert neutral.metrics[scored_metric_key(neutral_term)] == 0.0
+
 
 def test_an_empty_completion_scores_zero_without_a_request(server):
     requests = server()
-    [result] = _score(TERM, [_sample("")])
-    assert result.score == 0.0 and result.error is None and requests == []
+    for blank in ("", "   \n\t "):
+        [result] = _score(TERM, [_sample(blank)])
+        assert result.score == 0.0 and result.error is None
+    assert requests == []
 
 
 def test_a_malformed_tool_call_fails_its_own_sample_only(server):

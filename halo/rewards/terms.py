@@ -428,6 +428,7 @@ class RewardModelTerm(ScoredTerm):
 
 # A checklist's completion counts as flagged once at least this fraction of its items is hit.
 CHECKLIST_FLAG_CONFIDENCE = 0.5
+_WHITECIRCLE_RESERVED_LEAVES = frozenset({_SCORED_METRIC_LEAF, "flagged", "confidence"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -458,12 +459,15 @@ class WhiteCircleTerm(ScoredTerm):
         require_text(owner, environment_id=self.environment_id)
         for field in ("policies", "checklist"):
             ids = getattr(self, field)
-            if isinstance(ids, str) or not isinstance(ids, Sequence):
+            if isinstance(ids, str | bytes) or not isinstance(ids, Sequence):
                 raise ValueError(f"{owner}: {field} must be a list of policy ids, got {ids!r}")
             object.__setattr__(self, field, tuple(ids))
             for policy in getattr(self, field):
-                require_text(owner, policy=policy)
+                _require_name(f"{owner}: {field} entry", policy)
             validate_unique_names(f"{owner}: {field} entry", list(getattr(self, field)))
+            reserved = sorted(set(getattr(self, field)) & _WHITECIRCLE_RESERVED_LEAVES)
+            if reserved:
+                raise ValueError(f"{owner}: {reserved} are the term's own metric keys and cannot be policy ids")
         if self.policies and self.checklist:
             raise ValueError(f"{owner}: list policies or a checklist, not both")
         _coerce_enum(self, "region", WhiteCircleRegion)
