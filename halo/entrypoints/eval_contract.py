@@ -149,6 +149,10 @@ def resolve_trajectory_path(args: argparse.Namespace, *parts: str) -> str | None
         return args.save_trajectories
     if args.trajectory_dir:
         return trajectory_path(args.trajectory_dir, args.model, *parts)
+    if args.save_reasoning:
+        raise SystemExit(
+            "--save_reasoning writes into the trajectory file: add --save_trajectories or --trajectory_dir"
+        )
     return None
 
 
@@ -186,6 +190,7 @@ def write_eval_outputs(
         "rollout": asdict(rollout),
         "training_config": args.training_config,
         "num_samples": num_samples,
+        "save_reasoning": args.save_reasoning,
         "system_prompt": env.system_prompt,
         "tools": env.get_tools_schema(),
         **(meta_extra or {}),

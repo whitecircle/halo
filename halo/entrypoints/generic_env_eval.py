@@ -107,6 +107,7 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
                 success_threshold=args.success_threshold,
                 max_workers=args.max_workers,
                 collect_trajectories=bool(traj_path),
+                include_reasoning=args.save_reasoning,
             )
         )
     finally:
