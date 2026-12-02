@@ -139,9 +139,7 @@ def sync(
     if stale:
         assert condition is not None
         kept = [policy_id for policy_id in condition.policy_ids if policy_id not in stale]
-        # With every selected policy stale there is nothing to keep, and the final update is the one that repoints.
-        if kept:
-            client.conditions.update(condition.id, policy_ids=kept)
+        client.conditions.update(condition.id, policy_ids=kept)
         for policy_id in stale:
             # Delete and recreate rather than update in place so a changed policy gets a new id.
             client.policies.delete(policy_id)

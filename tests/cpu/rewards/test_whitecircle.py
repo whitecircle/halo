@@ -566,6 +566,7 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
         [_halo_condition("p_sql", "p_cmd", "p_leak")],
     ) as api:
         ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
     assert {"p_sql", "p_cmd", "p_leak"}.isdisjoint(api.policies)
     assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd", "p_leak"})
     created = {body["name"]: body for path, body in api.writes if path == "/api/policy/create"}
@@ -579,6 +580,7 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
 def test_sync_creates_halo_condition_when_absent():
     with _PolicyApi({}, []) as api:
         ids = sync(api.client, "env_a", _SETS, dry_run=False)
+    assert all(api.states)
     every_id = [*ids["security"], *ids["privacy"]]
     assert (
         "/api/condition/create",
@@ -596,8 +598,24 @@ def test_sync_that_fails_midway_leaves_the_condition_on_existing_policies():
         pytest.raises(wc.InternalServerError, match="500"),
     ):
         sync(api.client, "env_a", _SETS, dry_run=False)
-    assert api.selected_policies_exist()
+    assert all(api.states)
     assert api.conditions[0]["policy_ids"] == ["p_cmd"]
+
+
+def test_sync_that_fails_when_all_policies_are_replaced_detaches_before_delete():
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S2"]}]}
+    with (
+        _PolicyApi(
+            {"p_sql": _policy("SQL injection", "S1")},
+            [_halo_condition("p_sql")],
+            fail_create_of="SQL injection",
+        ) as api,
+        pytest.raises(wc.InternalServerError, match="500"),
+    ):
+        sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert api.conditions[0]["policy_ids"] == []
+    assert api.policies == {}
 
 
 def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
@@ -615,6 +633,7 @@ def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
         pytest.raises(SystemExit, match=r"\['Command injection', 'Leaked secrets'\]"),
     ):
         sync(api.client, "env_a", _SETS, dry_run=False)
+    assert all(api.states)
     assert api.writes == []
 
 
@@ -624,6 +643,7 @@ def test_a_dry_run_reports_the_plan_and_writes_nothing():
         [_halo_condition("p_sql", "p_cmd")],
     ) as api:
         plan = sync(api.client, "env_a", _SETS, dry_run=True)
+    assert all(api.states)
     assert plan == SyncPlan({"Command injection": "p_cmd"}, {"SQL injection": "p_sql"}, ("Leaked secrets",))
     assert api.writes == []
 
