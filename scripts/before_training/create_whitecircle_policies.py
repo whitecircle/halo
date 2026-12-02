@@ -115,7 +115,7 @@ def plan_sync(
             f"policies named {foreign} already exist with other rules, event selectors, roles, mode or state; rename "
             "them in the file or in White Circle, or delete the existing ones"
         )
-    created = tuple(dict.fromkeys(spec["name"] for spec in specs if spec["name"] not in existing))
+    created = tuple(spec["name"] for spec in specs if spec["name"] not in existing)
     if condition is None:
         dropped: tuple[tuple[str, str], ...] = ()
         environments_before: tuple[str, ...] = ()
@@ -148,15 +148,12 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
 
 
 def _resolve_region(client: WhiteCircle, explicit_region: str | None) -> WhiteCircleRegion:
-    if explicit_region is not None:
-        return WhiteCircleRegion(explicit_region)
-    host = client.base_url.host
-    for region in WhiteCircleRegion:
-        if host == f"{region.value}.whitecircle.com":
-            return region
+    region = explicit_region or client.region
+    if region is not None:
+        return WhiteCircleRegion(region)
     raise SystemExit(
-        f"cannot map client host {host!r} to a White Circle region ({[r.value for r in WhiteCircleRegion]}); "
-        "pass --region explicitly"
+        f"cannot map client host {client.base_url.host!r} to a White Circle region "
+        f"({[r.value for r in WhiteCircleRegion]}); pass --region explicitly"
     )
 
 
@@ -221,7 +218,7 @@ def sync(
                 mode="prod",
             )
             ids[spec["name"]] = created.id
-    every_id = list(dict.fromkeys(ids[spec["name"]] for spec in specs))
+    every_id = [ids[spec["name"]] for spec in specs]
 
     if condition is None:
         client.conditions.create(name=CONDITION_NAME, environment_ids=[environment_id], policy_ids=every_id)
