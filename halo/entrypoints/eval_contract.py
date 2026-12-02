@@ -201,6 +201,7 @@ def write_eval_outputs(
         "training_config": args.training_config,
         "num_samples": num_samples,
         "save_reasoning": args.save_reasoning,
+        "seed": args.seed,
         "system_prompt": env.system_prompt,
         "tools": env.get_tools_schema(),
         **(meta_extra or {}),
