@@ -436,8 +436,8 @@ class _PolicyApi:
             "revision_id": f"rev_{condition['id']}",
             "name": condition["name"],
             "description": "",
-            "conditions": None,
-            "state": "Active",
+            "conditions": condition.get("conditions"),
+            "state": condition.get("state", "Active"),
             "created_at": _TIMESTAMP,
             "updated_at": _TIMESTAMP,
             "environment_ids": condition["environment_ids"],
@@ -510,8 +510,15 @@ def _policy(
     }
 
 
-def _halo_condition(*policy_ids: str) -> dict:
-    return {"id": "condition_halo", "name": CONDITION_NAME, "environment_ids": ["env_a"], "policy_ids": [*policy_ids]}
+def _halo_condition(*policy_ids: str, state: str = "Active", conditions: dict | None = None) -> dict:
+    return {
+        "id": "condition_halo",
+        "name": CONDITION_NAME,
+        "environment_ids": ["env_a"],
+        "policy_ids": [*policy_ids],
+        "state": state,
+        "conditions": conditions,
+    }
 
 
 _SETS = {
@@ -618,6 +625,28 @@ def test_sync_rejects_duplicate_policy_names_in_input_before_any_write():
         pytest.raises(SystemExit, match=r"SQL injection"),
     ):
         sync(api.client, "env_a", dup_sets, dry_run=False)
+    assert all(api.states) and api.writes == []
+
+
+def test_sync_activates_inactive_condition_and_rejects_duplicate_or_filtered_conditions():
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S"]}]}
+    with _PolicyApi({"p_sql": _policy("SQL injection", "S")}, [_halo_condition("p_sql", state="Inactive")]) as api:
+        sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert api.conditions[0]["state"] == "Active"
+    assert any(path == "/api/condition/update" and body.get("state") == "Active" for path, body in api.writes)
+
+    second = {**_halo_condition(), "id": "condition_halo_2"}
+    with (
+        _PolicyApi({}, [_halo_condition(), second]) as api,
+        pytest.raises(SystemExit, match=r"multiple conditions"),
+    ):
+        sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states) and api.writes == []
+
+    filtered = _halo_condition(conditions={"field": "user.id", "operator": "exists"})
+    with _PolicyApi({}, [filtered]) as api, pytest.raises(SystemExit, match=r"metadata filter"):
+        sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states) and api.writes == []
 
 

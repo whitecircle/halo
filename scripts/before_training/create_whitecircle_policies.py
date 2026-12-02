@@ -128,7 +128,15 @@ def sync(
     :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
     condition before its delete, and its replacement joins with the final update."""
     conditions = client.conditions.list()
-    condition = next((c for c in conditions if c.name == CONDITION_NAME), None)
+    matching_conditions = [c for c in conditions if c.name == CONDITION_NAME]
+    if len(matching_conditions) > 1:
+        ids_list = [c.id for c in matching_conditions]
+        raise SystemExit(f"multiple conditions named {CONDITION_NAME!r} exist ({ids_list}); delete or rename extras")
+    condition = matching_conditions[0] if matching_conditions else None
+    if condition is not None and condition.conditions:
+        raise SystemExit(
+            f"condition {CONDITION_NAME!r} ({condition.id}) has a metadata filter; remove it before syncing"
+        )
     borrowed = {policy_id for c in conditions if c is not condition for policy_id in c.policy_ids}
     owned = set(condition.policy_ids) - borrowed if condition else set()
     existing = {policy.name: policy for policy in client.policies.list()}
@@ -168,7 +176,7 @@ def sync(
     else:
         # The condition selects exactly the file's policies, so one the file dropped stops scoring.
         environment_ids = sorted(set(condition.environment_ids) | {environment_id})
-        client.conditions.update(condition.id, policy_ids=every_id, environment_ids=environment_ids)
+        client.conditions.update(condition.id, policy_ids=every_id, environment_ids=environment_ids, state="Active")
     return {name: [ids[spec["name"]] for spec in members] for name, members in set_specs.items()}
 
 
