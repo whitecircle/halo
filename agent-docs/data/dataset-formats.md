@@ -170,6 +170,8 @@ Audio rows leave bare `{"type": "audio"}` parts in the conversation and hold the
 
 A hub `Audio` column, or a list of them, is cast to `Audio(decode=False)` at load, before any row access, so its storage bytes or paths are read without torchcodec. The row map keeps the clips as WAV bytes, and the collator decodes each one and hands the batch's clips to the processor's `audio=` as one list in row order (`run_vlm_processor`, `halo/data/vlm_render.py`).
 
+The map cache keys path-backed WAVs by their contents. Replacing a WAV between runs refreshes the affected split even if its path does not change. Keep the clips stable while dataset preparation runs.
+
 The row map refuses a clip that is not a complete mono 16-bit PCM WAV file (`validate_wav_clip`), a part count that differs from the row's clip count and an audio part carrying a source of its own. The over-length filter then refuses a clip at another rate than the processor's `feature_extractor.sampling_rate`, since the feature extractor does not resample, and one longer than `audio_seq_length * audio_ms_per_token`, rather than relying on processor truncation. Both raise before the first step. The audio placeholder and the markers opening and closing its span never train.
 
 Audio trains only on the raw VLM path SFT and distillation share (`prepare_vlm_dataset`, `VLMDataCollator`). Both the processor's feature extractor and the checkpoint's `audio_config` must declare audio support. Every other training method and offline VLM preprocessing refuse an `audios` column rather than dropping it or training its placeholders as text.

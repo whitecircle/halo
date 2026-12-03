@@ -6,6 +6,7 @@ audio span's ids kept out of the labels. A stand-in processor expands placeholde
 import io
 import json
 import math
+import os
 import wave
 from dataclasses import replace
 from types import SimpleNamespace
@@ -304,22 +305,39 @@ def test_audio_storage_cast_preserves_selected_rows_and_extends_the_cache_stamp(
     assert split.features["audios"].feature.decode
 
 
-def test_a_clip_stored_by_path_is_read_from_the_working_directory(monkeypatch, tmp_path):
-    """JSON cannot hold bytes, so a JSON-lines dataset names each clip by path."""
+def test_a_clip_stored_by_path_refreshes_the_cache_when_its_contents_change(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
     monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
     monkeypatch.chdir(tmp_path)
+    path = tmp_path / "clip.wav"
     clip = _wav(np.arange(800))
-    (tmp_path / "clip.wav").write_bytes(clip)
+    path.write_bytes(clip)
     source = tmp_path / "rows.jsonl"
     source.write_text(json.dumps({"messages": _audio_turns(), VLM_AUDIO_COLUMN: [{"path": "clip.wav"}]}) + "\n")
-    loaded = load_datasets(str(source), None, None, conversation_field="messages")
     args = SFTScriptArguments(conversation_field="messages", assistant_message_template="model")
-    mapped = prepare_vlm_dataset(
-        DatasetDict({"train": loaded["train"]}), args, None, None, 128, 1, eos_token_ids=frozenset()
-    )
-    assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
+
+    def prepare():
+        loaded = load_datasets(str(source), None, None, conversation_field="messages")
+        train = DatasetDict({"train": loaded["train"]})
+        return prepare_vlm_dataset(train, args, None, None, 128, 1, eos_token_ids=frozenset())["train"]
+
+    first = prepare()
+    assert first[0][VLM_AUDIO_COLUMN] == [clip]
+    first_key = rank_stable_dataset_id(first)
+    assert (tmp_path / "cache" / first_key).is_file()
+    assert rank_stable_dataset_id(prepare()) == first_key
+
+    # Same path, size and mtime; only the WAV bytes change.
+    stat = path.stat()
+    replacement = _wav(-np.arange(800))
+    path.write_bytes(replacement)
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert path.stat().st_size == stat.st_size and path.stat().st_mtime_ns == stat.st_mtime_ns
+
+    refreshed = prepare()
+    assert refreshed[0][VLM_AUDIO_COLUMN] == [replacement]
+    assert rank_stable_dataset_id(refreshed) != first_key
 
 
 def _prepare_one_clip(monkeypatch, tmp_path, clip: bytes, processor=None):

@@ -1,6 +1,7 @@
 """VLM row processors: hub-shape normalization, the placeholder history, images and audio clips, and the raw-VLM
 training map."""
 
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
@@ -33,7 +34,7 @@ from halo.data.vlm_render import (
     vlm_row_template_kwargs,
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, store_join_recorded_failure
 
 # A row's history to the longest conversation its collator renders from it, for the over-length filter.
 _MeasuredHistory = Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]]
@@ -116,6 +117,11 @@ def build_vlm_history(
     )
 
 
+def _audio_clips(clips):
+    """The clips of a row, including a singleton storage dict or WAV payload."""
+    return (clips,) if isinstance(clips, (bytes, dict)) else clips or ()
+
+
 def _audio_clip_bytes(clip) -> bytes:
     """One clip from a binary column or a hub ``Audio(decode=False)`` storage dict, never torchcodec-decoded."""
     if isinstance(clip, bytes):
@@ -132,6 +138,30 @@ def _audio_clip_bytes(clip) -> bytes:
         return handle.read()
 
 
+def _audio_path_digest(split: datasets.Dataset) -> str | None:
+    """Hash each external clip once per split. Inline bytes are already in the dataset identity."""
+    feature = split.features.get(VLM_AUDIO_COLUMN)
+    if isinstance(feature, (datasets.List, datasets.LargeList)):
+        feature = feature.feature
+    if feature is None or isinstance(feature, datasets.Value) or (isinstance(feature, dict) and "path" not in feature):
+        return None
+
+    digest = hashlib.sha256()
+    seen = set()
+    for clips in split[VLM_AUDIO_COLUMN]:
+        for clip in _audio_clips(clips):
+            if not isinstance(clip, dict) or clip.get("bytes") is not None:
+                continue
+            path = clip.get("path")
+            if path is None or path in seen:
+                continue
+            with xopen(path, "rb") as handle:
+                digest.update(hashlib.sha256(path.encode()).digest())
+                digest.update(hashlib.file_digest(handle, "sha256").digest())
+            seen.add(path)
+    return digest.hexdigest() if seen else None
+
+
 def build_vlm_row_processor(
     conversation_field: str,
     system_prompt: str | None = None,
@@ -143,11 +173,7 @@ def build_vlm_row_processor(
     """Extract images, reshape the conversation into history, and validate and retain the WAV clips without a processor."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        clips = row.get(VLM_AUDIO_COLUMN)
-        # A column of one clip per row.
-        if isinstance(clips, (bytes, dict)):
-            clips = [clips]
-        audios = [_audio_clip_bytes(clip) for clip in clips or ()]
+        audios = [_audio_clip_bytes(clip) for clip in _audio_clips(row.get(VLM_AUDIO_COLUMN))]
         for clip in audios:
             validate_wav_clip(clip)
         history, images = build_vlm_history(
@@ -278,8 +304,16 @@ def prepare_vlm_dataset(
         or next((column for column in VLM_RAW_IMAGE_COLUMNS if column in ds["train"].column_names), None),
     }
     process_row = build_vlm_row_processor(**cache_key_extras)
+    ds = cast_audio_to_storage(ds)
+    audio_digests, failure = {}, None
+    try:
+        audio_digests = {name: _audio_path_digest(split) for name, split in ds.items()}
+    except BaseException as error:
+        failure = error
+    store_join_recorded_failure("vlm_audio_paths", failure, "Hashing path-backed WAV clips")
+
     mapped = {}
-    for name, split in cast_audio_to_storage(ds).items():
+    for name, split in ds.items():
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
         dropped = sorted(set(split.column_names) - set(_VLM_SIGNATURE_COLUMNS) - set(keep))
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
@@ -290,7 +324,7 @@ def prepare_vlm_dataset(
             num_proc=num_proc,
             remove_columns=dropped,
             desc=desc,
-            cache_key_extras=cache_key_extras,
+            cache_key_extras={**cache_key_extras, "audio_path_digest": audio_digests[name]},
             features=datasets.Features({**passed, **vlm_map_features()}),
         )[name]
     return _filter_vlm_over_length(
