@@ -57,7 +57,8 @@ The response must commit to one value. These grade 0:
 
 Not operands: a power after a letter is a unit exponent (`9.8 m/s^2`), and a digit after a letter is part of a token
 (`H2O`), not a number. A number before a letter reads as a number plus a unit, so `2x` is not caught, nor are word
-forms (`square root of 2`).
+forms (`square root of 2`). An exponent belongs to its number under either sign (`1.5e+3`, `1.5e-3`), while
+`2e + 3`, written with spaces, is an expression.
 
 ### Normalization
 
