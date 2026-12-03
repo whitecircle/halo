@@ -188,6 +188,48 @@ The VLM path refuses an image part with no payload, and every path refuses video
 
 Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
 
+### Training rows on a chat server
+
+vLLM 0.32.0's `/v1/chat/completions` answers a training row's image part with HTTP 400 (`Unsupported chat content part type: 'image'`). It takes an image as `{"type": "image_url", "image_url": {"url": ...}}`, where the URL is an `http(s)` URL the server downloads, a `data:` URI, or a `file://` path under the directory the server names in `--allowed-local-media-path`. A bare path is refused.
+
+A row loaded through `datasets` carries every key that any part of its column holds, so a text part reads `{"type": "text", "image": null, "text": ...}` and an image part gains `"text": null`. vLLM passes a text part's extra keys on to the template, and Qwen3-VL's template renders a user or tool part that holds an `image` key as an image, null or not. A row whose image parts are converted and whose nulls are kept therefore renders each user text part as one more image slot, with its text gone. The conversion has to drop null keys too, as training does.
+
+This converter runs wherever Halo is installed. It rebuilds the messages as training reads them, from a conversation stored as a JSON string, the `images` column and HuggingFaceM4 pairs too, and drops null keys. It writes each image as a PNG `data:` URI in the mode training decoded it in, and a CMYK image, which PNG cannot hold, as RGBA. On every payload form above, and for RGBA, LA, L, P, 1-bit and CMYK images, vLLM loads from the URI the RGB pixels that Qwen3-VL's processor took from the same row in training, since both flatten transparency onto white:
+
+```python
+import base64
+import io
+
+from halo.data.conversation import resolve_json_value
+from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
+from halo.data.vlm_render import decode_image_part
+
+
+def image_url_part(part):
+    image = decode_image_part(part)
+    if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        image = image.convert("RGBA")  # a mode PNG cannot hold, such as CMYK
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def to_chat_messages(conversation, images=None):
+    """A training row's messages as /v1/chat/completions takes them; images is the row's images column."""
+    messages = normalize_vlm_conversation(resolve_json_value(conversation), images)
+    for message in messages:
+        if isinstance(message["content"], list):
+            message["content"] = [
+                image_url_part(part) if part.get("type") == "image"
+                else {key: value for key, value in part.items() if value is not None}
+                for part in message["content"]
+            ]
+    return messages
+```
+
+Training adds a run's `system_prompt` to each row and the converter does not, so add it yourself.
+
 ## Preference (DPO/SMPO)
 
 DPO and SMPO share the format below; full history goes in `prompt`.

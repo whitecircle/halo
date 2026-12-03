@@ -135,10 +135,51 @@ only where the pinned engine reads that family's layout:
   ([per-engine loaders](../agent-docs/reference/checkpoints.md#serving-on-vllm--sglang) ↗).
 - **Sharded EP saves** need `merge-ep-shards` first, and per-node PP saves
   `merge-pp-stages`.
-- **LoRA runs** serve as base plus adapter, or merged.
+- **LoRA runs** serve as base plus adapter, or merged
+  ([A LoRA adapter on vLLM](#a-lora-adapter-on-vllm)).
 
 Serving during training, for the RL methods, is
 [Rollout Servers](rollout-servers.md).
+
+### A LoRA adapter on vLLM
+
+vLLM serves a LoRA adapter beside the base it was trained on, so one server
+answers for both. Start it from the
+[vLLM image](rollout-servers.md#start-a-vllm-server) of your Halo release, here
+for a Qwen3-VL adapter trained with `lora_r: 64`:
+
+```bash
+vllm serve Qwen/Qwen3-VL-4B-Instruct \
+    --enable-lora --max-lora-rank 64 --lora-modules my-adapter=/path/to/checkpoint-500 \
+    --enable-auto-tool-choice --tool-call-parser hermes
+```
+
+- Send `"model": "my-adapter"` to run the adapter, and the base's name to run
+  the base.
+- `--max-lora-rank` defaults to 16 and takes only some values, so set it to
+  your `lora_r` or the next one up: `lora_r: 24` needs 32
+  ([values](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
+- The tool parser depends on the family
+  ([Tool parsers](rollout-servers.md#tool-parsers)). Qwen3-VL writes its calls
+  in the `<tool_call>` form that `hermes` reads.
+
+The server stops at startup on an adapter trained with `use_dora: true` or
+`lora_modules_to_save`, or by a run that grew its vocabulary. Merge such an
+adapter with `merge-peft-adapters` and serve the merged directory.
+
+On a vision model, `lora_target_modules: all-linear` adapts the vision tower
+too. vLLM applies the tower's adapters only with
+`--enable-tower-connector-lora`, which it marks experimental. Without the flag
+the tower runs its base weights and nothing fails. The startup warnings about
+tower modules come whatever your adapter holds, so check the adapter itself:
+on Qwen3-VL its tower weights are the keys in `adapter_model.safetensors`
+whose names hold `model.visual.`. To serve what you trained, merge the
+adapter, or keep `lora_target_modules` on the language model as the
+Ministral 3 LoRA recipe does.
+
+To score a vision model on training rows, convert their image parts first.
+The server answers HTTP 400 to the image part a training row holds
+([conversion](../agent-docs/data/dataset-formats.md#training-rows-on-a-chat-server) ↗).
 
 ## Uploading to the HuggingFace Hub
 
