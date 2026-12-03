@@ -1,0 +1,228 @@
+"""Two tokenizations of one text aligned by UTF-8 bytes, for distilling a student from a teacher of another tokenizer:
+each token's byte span and the groups of tokens whose spans close at the same byte on both sides. The span rules
+follow TRL's GOLD (``trl.experimental.utils``, TRL 1.17 and later), so Halo and GOLD align a pair the same way."""
+
+import re
+from collections.abc import Sequence
+from typing import Any
+
+from tokenizers.models import BPE
+from transformers import PreTrainedTokenizerBase
+from transformers.convert_slow_tokenizer import bytes_to_unicode
+
+from halo.data.chat_render import tokenize_rendered, tokenize_training_conversation
+
+# The columns a teacher-aligned row adds beside the student's: the teacher's ids for the text the student's ids spell,
+# and each side's group index per token, -1 for a token in no group.
+ALIGNED_ROW_COLUMNS = ("teacher_input_ids", "student_group_ids", "teacher_group_ids")
+_BYTE_LEVEL_DECODER = {char: byte for byte, char in bytes_to_unicode().items()}
+_BYTE_FALLBACK_SPACE = "▁"
+_UNICODE_FORM = re.compile(r"\b(NFK?[CD])\(\)")
+
+
+def _is_byte_level(backend) -> bool:
+    """Whether ``backend``'s pieces spell bytes one character each (ByteLevel BPE: Llama 3, Qwen, LFM2)."""
+    return "ByteLevel" in repr(backend.pre_tokenizer) or "ByteLevel" in repr(backend.decoder)
+
+
+def supports_byte_offsets(tokenizer: PreTrainedTokenizerBase) -> bool:
+    """Whether a byte span can be read off each token of ``tokenizer``: a fast ByteLevel BPE, or a byte-fallback BPE
+    (Gemma) whose decoder keeps the leading space. A ``Strip`` decoder (Llama 2, Mistral v0.1) drops it, so its pieces
+    would not spell the text."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        return False
+    if _is_byte_level(backend):
+        return True
+    return (
+        isinstance(backend.model, BPE) and bool(backend.model.byte_fallback) and "Strip" not in repr(backend.decoder)
+    )
+
+
+def reject_tokenizer_without_byte_offsets(tokenizer: PreTrainedTokenizerBase, role: str) -> None:
+    """Refuse a ``role`` tokenizer whose tokens carry no byte span (:func:`supports_byte_offsets`). Reads the tokenizer
+    files only, so every rank reaches the same verdict."""
+    if not supports_byte_offsets(tokenizer):
+        raise ValueError(
+            f"The {role} tokenizer {getattr(tokenizer, 'name_or_path', type(tokenizer).__name__)!r} is not a fast "
+            f"ByteLevel BPE or byte-fallback BPE tokenizer whose decoder keeps the leading space, so its tokens carry "
+            f"no byte span to align the two models by. A slow tokenizer and a Strip decoder (Llama 2, Mistral v0.1) "
+            f"are refused; use a teacher and student whose fast tokenizers are ByteLevel BPE, or byte-fallback BPE "
+            f"(Gemma 4)."
+        )
+
+
+def resolve_unicode_form(tokenizer: PreTrainedTokenizerBase, teacher_tokenizer: PreTrainedTokenizerBase) -> str | None:
+    """The Unicode normalization form (``NFC``, ``NFD``, ``NFKC``, ``NFKD``) either tokenizer's normalizer applies, or
+    ``None``. Such a tokenizer reads the normalized text, so its tokens spell bytes the raw text lacks wherever the
+    form changes it (Qwen's NFC on a combining accent). Raises where the two apply different forms."""
+    forms = {
+        form
+        for role_tokenizer in (tokenizer, teacher_tokenizer)
+        for form in _UNICODE_FORM.findall(repr(role_tokenizer.backend_tokenizer.normalizer))
+    }
+    if len(forms) > 1:
+        raise ValueError(
+            f"The student and teacher tokenizers normalize Unicode to different forms {sorted(forms)}, so no one text "
+            f"reads the same bytes on both sides for a byte alignment. Use a teacher and student whose tokenizers "
+            f"apply the same form, or none."
+        )
+    return next(iter(forms), None)
+
+
+def _piece_byte_length(piece: str, byte_level: bool) -> int:
+    """A byte-fallback piece is ``<0xXX>`` (one byte) or UTF-8 text with ``▁`` for a space."""
+    if byte_level:
+        return len(piece)
+    if len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+        return 1
+    return len(piece.replace(_BYTE_FALLBACK_SPACE, " ").encode("utf-8"))
+
+
+def _byte_level_piece_length(piece: str, text_bytes: bytes, start: int) -> int | None:
+    """The bytes a ByteLevel piece spells from ``start``, its leading space dropped where the text has none there;
+    ``None`` for a piece holding a character outside the byte alphabet (an added token's own text)."""
+    piece_bytes = [_BYTE_LEVEL_DECODER.get(char) for char in piece]
+    if None in piece_bytes:
+        return None
+    if piece_bytes and piece_bytes[0] == ord(" ") and text_bytes[start : start + 1] != b" ":
+        piece_bytes = piece_bytes[1:]
+    return len(piece_bytes)
+
+
+def _split_shared_spans(spans: list[tuple[int, int]], pieces: list[str], byte_level: bool) -> list[tuple[int, int]]:
+    """A run of tokens reporting one span is one character split across them (a byte-fallback emoji, a ByteLevel CJK
+    character): each takes its own bytes of it, where their lengths add up to the span."""
+    split = list(spans)
+    i = 0
+    while i < len(spans):
+        j = i + 1
+        while j < len(spans) and spans[j] == spans[i]:
+            j += 1
+        start, end = spans[i]
+        lengths = [_piece_byte_length(piece, byte_level) for piece in pieces[i:j]]
+        if j - i > 1 and sum(lengths) == end - start:
+            for index, length in enumerate(lengths, start=i):
+                split[index] = (start, start + length)
+                start += length
+        i = j
+    return split
+
+
+def _normalized_byte_spans(
+    spans: list[tuple[int, int]], pieces: list[str], text_bytes: bytes, byte_level: bool
+) -> list[tuple[int, int]]:
+    """Monotonic byte spans: shared spans split, and a ByteLevel piece that overlaps its neighbour cut to its own
+    bytes. Raises where no cut makes them monotonic."""
+    spans = _split_shared_spans(spans, pieces, byte_level)
+    normalized = []
+    cursor = 0
+    for index, (start, end) in enumerate(spans):
+        if start == end:
+            normalized.append((cursor, cursor))
+            continue
+        piece_length = _byte_level_piece_length(pieces[index], text_bytes, start) if byte_level else None
+        next_start = spans[index + 1][0] if index + 1 < len(spans) else None
+        overlaps = start < cursor or (next_start is not None and next_start < end)
+        if piece_length is not None and (overlaps or piece_length == end - start):
+            candidate = max(start, cursor)
+            if candidate + piece_length <= end:
+                start, end = candidate, candidate + piece_length
+        if start < cursor or end < start:
+            raise ValueError(
+                f"Token {index} ({pieces[index]!r}) spans bytes [{start}, {end}) behind the previous token's end at "
+                f"{cursor}, so the tokenizer's offsets cannot be made monotonic for a byte alignment."
+            )
+        normalized.append((start, end))
+        cursor = end
+    return normalized
+
+
+def token_byte_spans(
+    tokenizer: PreTrainedTokenizerBase, input_ids: Sequence[int], char_spans: Sequence[Sequence[int]], text: str
+) -> list[tuple[int, int]]:
+    """Each token's ``[start, end)`` UTF-8 byte span in ``text`` from its character span, a zero-width token at
+    ``(cursor, cursor)``. Raises unless the tokens of nonzero width cover ``text``'s bytes in order, with no gap and no
+    overlap: a trimmed offset (``trim_offsets``) or a normalizer that moves characters would leave text in no group."""
+    char_to_byte = [0]
+    for char in text:
+        char_to_byte.append(char_to_byte[-1] + len(char.encode("utf-8")))
+    text_bytes = text.encode("utf-8")
+    pieces = tokenizer.convert_ids_to_tokens(list(input_ids))
+    spans = [(char_to_byte[start], char_to_byte[end]) for start, end in char_spans]
+    spans = _normalized_byte_spans(spans, pieces, text_bytes, _is_byte_level(tokenizer.backend_tokenizer))
+    covered = 0
+    for start, end in spans:
+        if end > start:
+            if start != covered:
+                break
+            covered = end
+    else:
+        if covered == len(text_bytes):
+            return spans
+    raise ValueError(
+        f"The {getattr(tokenizer, 'name_or_path', type(tokenizer).__name__)!r} tokens cover the text's bytes only up "
+        f"to byte {covered} of {len(text_bytes)} before a gap or an overlap ({text_bytes[covered : covered + 24]!r} "
+        f"onward), so that text would sit in no aligned group. Its offsets are trimmed or normalized away from the "
+        f"text; use a tokenizer whose offsets map one-to-one to the text."
+    )
+
+
+def align_byte_spans(
+    student_spans: Sequence[tuple[int, int]], teacher_spans: Sequence[tuple[int, int]]
+) -> tuple[list[int], list[int]]:
+    """``(student_group_ids, teacher_group_ids)``: a group closes wherever both sides have a token boundary at the same
+    byte, numbered from 0 in text order; a zero-width token is in no group, ``-1``. Both sides must cover the same
+    bytes (:func:`token_byte_spans`)."""
+    student_groups = [-1] * len(student_spans)
+    teacher_groups = [-1] * len(teacher_spans)
+    student = [index for index, (start, end) in enumerate(student_spans) if end > start]
+    teacher = [index for index, (start, end) in enumerate(teacher_spans) if end > start]
+    s = t = group = 0
+    while s < len(student) and t < len(teacher):
+        student_groups[student[s]] = teacher_groups[teacher[t]] = group
+        student_end, teacher_end = student_spans[student[s]][1], teacher_spans[teacher[t]][1]
+        if student_end <= teacher_end:
+            s += 1
+        if teacher_end <= student_end:
+            t += 1
+        if student_end == teacher_end:
+            group += 1
+    if s < len(student) or t < len(teacher):
+        raise ValueError("The two tokenizations cover different bytes, so their last tokens close no common group.")
+    return student_groups, teacher_groups
+
+
+def tokenize_aligned_training_conversation(
+    tokenizer: PreTrainedTokenizerBase,
+    teacher_tokenizer: PreTrainedTokenizerBase,
+    conversation: list[dict[str, Any]],
+    row: dict[str, Any],
+    eos_token_ids: frozenset[int],
+    **render_kwargs,
+) -> dict[str, list[int]]:
+    """The student's training row (:func:`~halo.data.chat_render.tokenize_training_conversation`) plus
+    :data:`ALIGNED_ROW_COLUMNS`. The teacher tokenizes the text the student's ids spell, the closer of an open last turn
+    included, so it reads the student's chat markup as plain text unless its own vocabulary holds the same marker. The
+    render is first normalized to the form either tokenizer applies (:func:`resolve_unicode_form`)."""
+    encoded, text = tokenize_training_conversation(
+        tokenizer,
+        conversation,
+        row,
+        eos_token_ids,
+        return_offsets_mapping=True,
+        unicode_form=resolve_unicode_form(tokenizer, teacher_tokenizer),
+        **render_kwargs,
+    )
+    teacher = tokenize_rendered(teacher_tokenizer, text, truncation=False, padding=False, return_offsets_mapping=True)
+    student_ids, teacher_ids = list(encoded["input_ids"]), list(teacher["input_ids"])
+    student_groups, teacher_groups = align_byte_spans(
+        token_byte_spans(tokenizer, student_ids, encoded["offset_mapping"], text),
+        token_byte_spans(teacher_tokenizer, teacher_ids, teacher["offset_mapping"], text),
+    )
+    return {
+        **{name: list(column) for name, column in encoded.items() if name != "offset_mapping"},
+        "teacher_input_ids": teacher_ids,
+        "student_group_ids": student_groups,
+        "teacher_group_ids": teacher_groups,
+    }

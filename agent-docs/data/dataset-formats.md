@@ -398,6 +398,9 @@ appends a trailing `<|im_end|>` instead of prepending BOS.
   the same terminator sequence (Zaya), which strips the duplicate.
 - They are always stripped from generation prompts (`for_generation=True`), so a prompt never ends
   with a turn terminator.
+- An `offset_mapping` it returns indexes the text it was given: the prepended BOS spans the stripped
+  BOS text, so a [cross-tokenizer](../training-methods/distillation/teacher-distillation.md#cross-tokenizer)
+  teacher-distillation row covers every byte of the render.
 
 This seam covers SFT (runtime and offline), classification, reward-model scoring (`encode_for_scoring`),
 teacher/self-distillation, and generation-eval prompts. The SMPO, text DPO and offline-GRPO prompt paths use

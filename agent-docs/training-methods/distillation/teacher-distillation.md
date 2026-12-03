@@ -1,10 +1,10 @@
 # Teacher Distillation
 
-Fit a student to a separate, frozen teacher's token-level distribution over a fixed dataset. Use it when a stronger model of the same tokenizer family is available; without one, distill the model against its own hinted forward with [self-distillation](self-distillation.md).
+Fit a student to a separate, frozen teacher's token-level distribution over a fixed dataset. Use it when a stronger model is available, of the student's tokenizer or of another one ([Cross-tokenizer](#cross-tokenizer)); without one, distill the model against its own hinted forward with [self-distillation](self-distillation.md).
 
 Trainer `DistributedTeacherDistillationTrainer`, script `scripts/training/distillation/teacher_distill.py` (text or VLM). EP, TP and ETP apply to the student. CP and PP are rejected, since every loss needs a second whole-model forward through the teacher, which no stage or sequence shard holds ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
 
-Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). It raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
+Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). Every loss but `uld` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
 
 ## Configuration
 
@@ -53,6 +53,7 @@ Each term is one mean over the micro-batch's supervised tokens, so a short row's
 | `cosine_similarity` | `1 - cos(teacher_logits, student_logits)`; tolerant of logit-scale differences |
 | `jensen_shannon` | Generalized JSD at `distill_jsd_beta` ([below](#generalized-jsd)); symmetric at the default `0.5` |
 | `slim` | `KL(teacher ‖ student)` weighted per token by `1 - exp(-teacher_prob[label] / student_prob[label])`, a detached weight |
+| `uld` | Teacher of another tokenizer: L1 between the two sides' sorted probabilities per aligned token group ([below](#cross-tokenizer)) |
 
 `slim` takes the weighting that [SLIM](https://openreview.net/forum?id=2fc5GOPYip)'s text describes, larger where the teacher is more confident in the gold token than the student. It does not take the paper's loss. The paper's Eq. 4 prints the inverse ratio, `1 − exp(−s/t)`, and adds the weighted soft cross-entropy over a top-5% teacher to a unit-weight CE term. Here the full teacher distribution is used, and CLM keeps its `1 − distill_alpha` weight.
 
@@ -71,6 +72,20 @@ The loss shrinks toward the endpoints, to about `β·KL(q ‖ p)` near 0 and `(1
 `distill_topk: k` scores the loss on the teacher's top-k tokens plus one tail bin holding the rest of each distribution's mass. The config refuses it with any loss but `kl_divergence` and `soft_cross_entropy`, the two weighted by the teacher's probabilities alone. `k` must be below the compared vocabulary width: the script refuses one that covers it before any teacher weight loads, and the trainer again at construction, since `null` is the full-vocabulary loss.
 
 It approximates the full-vocabulary objective. Merging tokens into one bin never increases a divergence, so the top-k loss is a lower bound on the full-vocabulary loss. The teacher's top k are picked from its full-vocabulary logits, so it saves no memory. The tail bin sums the off-support probabilities instead of taking one minus the support mass, which keeps its gradient where a student's support mass rounds to 1 in fp32. The sum builds an extra fp32 copy of each side's log-probs, one token chunk at a time.
+
+### Cross-tokenizer
+
+`uld` distills from a teacher whose tokenizer differs from the student's ([ULD](https://arxiv.org/abs/2402.12030); TRL GOLD's `ULDLoss` with `uld_token_merge_strategy: bayesian`, whose values on one row a test pins at TRL 1.19.0). A teacher of the student's tokenizer is refused: the token-level losses compare it exactly.
+
+The data map renders each conversation with the student's chat template and hands the teacher the text the student's ids spell, the token that closes an open last turn included (GLM's `<|user|>`). The teacher reads the student's chat markup as plain text: a marker its vocabulary also holds as a special token, as `<|im_end|>` with two ChatML models, tokenizes to that one token. Each side's tokens get byte spans from the fast tokenizer's offsets (the span rules of TRL's `trl.experimental.utils`), and a group closes wherever both sides end a token on the same byte.
+
+A tokenizer that normalizes Unicode reads bytes the raw text lacks (Qwen's NFC composes `u` and a combining accent into `ú`), so where either side's normalizer applies NFC, NFD, NFKC or NFKD the render is normalized to that form before either side tokenizes it, and the student trains on that text. Two tokenizers of different forms are refused at the first row. A row over `max_length` on either side is dropped.
+
+Per group, each side's distribution merges by the chain rule: the softened log-probs at the group's last token plus the log-probs of its earlier tokens, so a one-token group keeps its plain distribution. A group is compared when every student token in it is supervised and neither side holds the row's first token, which no logit predicts. `distillation_loss` is one mean over the micro-batch's compared groups, and `sft_loss` stays the mean over its supervised tokens.
+
+`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. It is not scaled by `distill_temperature²`, as in GOLD.
+
+The script refuses, before the teacher's weights load: an image run (the processor renders those rows), `tokenizer_backend: gigatoken` (it returns no offsets), and a tokenizer that is not a fast ByteLevel BPE or a byte-fallback BPE whose decoder keeps the leading space (Llama 2 and Mistral v0.1 strip it). The config refuses `apply_hard_labels`, whose gate is per student token. `use_chunked_distillation_loss` applies: the teacher's backbone runs on its own ids and each side is projected at its own group rows, every chunk of the merge and the sort under a checkpoint.
 
 ### Chunked loss
 
@@ -134,7 +149,7 @@ torchrun --nproc_per_node=2 scripts/training/distillation/teacher_distill.py <co
     --max_steps=5 --save_strategy=no --report_to=none
 ```
 
-Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`), `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
+Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`, the GOLD values in `test_uld_distillation.py`), `tests/cpu/data/test_token_alignment.py`, `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
 
 ## What to watch
 
@@ -143,10 +158,11 @@ Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the
 | `distillation_loss` | The divergence term; should fall as the student matches the teacher |
 | `sft_loss` | Hard-label CE, logged at every alpha — a metric only when `distill_alpha: 1.0` |
 | `distillation_coef` | The mean gold-token gate; logged with `apply_hard_labels` |
+| `aligned_token_frac` | `uld`: the share of supervised student tokens in a compared group; a low value means most groups straddle the prompt's end |
 
 Failure signatures:
 
-- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer.
+- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer. Set `distill_loss: uld` for a teacher of another tokenizer.
 - A raise naming fewer logit rows than the tokenizer means one model's embedding is smaller than the tokenizer.
 - An OOM on the first step comes from both models being resident beside the student's and the teacher's `[tokens, vocab]` logits ([memory](README.md)). Set `use_chunked_distillation_loss: true` ([Chunked loss](#chunked-loss)), use PEFT on the student and gradient checkpointing, or lower `max_length`.
 - Most rows dropped at prep means `max_length` is below many conversations, which are dropped, not truncated.
