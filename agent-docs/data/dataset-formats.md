@@ -286,10 +286,44 @@ file whatever worker count it maps with.
 The key (`halo/data/pipeline/map_cache_key.py`) hashes the callable's source plus the source of every
 first-party module-level function it calls by bare name, so editing such a helper re-maps. A helper
 reached as a module attribute or a method stays out of the key, and editing it reuses stale rows: call
-helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure.
+helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure. A map
+over a dataset with a `Json` column in any split also hashes the source of the `Json` typing described
+below, whatever the map returns, unless it is given `features=`. A change to that typing maps such a
+dataset once more, every split of it; a dataset with no `Json` column keeps its cache files.
 
-Those two helpers carry their own rank ordering and must never be nested in a main-first block
-([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
+`coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
+a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
+
+The JSON loader types a column whose dicts differ in keys as `Json`. Messages where one turn carries
+`thinking` or `tool_calls` and another does not load as `List(Json)`, and each message reads back with
+only its own keys. `datasets` picks that type from the first 10 MB of the first file, so a key
+difference that first shows later fails the load with `DatasetGenerationError`.
+
+`datasets` first tries the input column's feature for a column a map returns under the same name, and
+a `Json` leaf takes any value, so that try never fails. Left to `datasets`, a rendered prompt over
+`List(Json)` is stored as its characters and a dict as its keys, and a string of JSON text such as
+`"7"` reads back as the value it parses to.
+
+A coordinated map retypes only input columns whose feature holds a `Json` leaf
+(`halo/data/pipeline/map_column_types.py`). A returned value whose lists and dicts match that feature
+down to its `Json` leaves stays under it, and a string of JSON text at a leaf reads back unchanged. Any
+other value takes the type `datasets` infers for it, under the column's name: a rendered string, a list
+of them over message lists, a dict over a list. Every other column is written as `datasets` writes it,
+so `"12"` returned over an `int64` column reads back as `12`. A map given `features=` writes that
+schema instead.
+
+A `Json` column returned in both shapes raises a `TypeError` that names it, across workers and splits.
+A returned None fits either shape, and so does an empty list or a list of None beside other lists. A
+row that leaves the column out keeps the input's value and counts as the feature's shape, even when
+that value is an empty list. An input None counts as neither, except in a map given `input_columns`,
+whose function never sees the row. Return one shape per column, or write the other values under a new
+column name.
+
+The other shape goes to a new column, whose type `datasets` fixes at the first batch a worker writes:
+its first `writer_batch_size` rows, 1,000 by default, or the first batch of a batched map. A column that
+holds only None or empty lists there and the other shape after it raises a `TypeError` that names it,
+though at more workers the same map can pass. Return that shape from the first row on, such as `""` for
+a dropped prompt, or pass `features=` to such a map.
 
 ## Chat templates
 

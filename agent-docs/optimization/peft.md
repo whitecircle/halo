@@ -9,7 +9,8 @@ Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense 
 Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
 
 Offline GRPO under CP is full fine-tuning only and rejects every adapter shape; SFT and SMPO keep
-their CP adapter support. Most other configurations take it. The embedding trainer
+their CP adapter support. Most other configurations take it; a random-weight SFT run (`init_from_scratch`)
+does not ([Pre-training](../training-methods/pretraining.md#random-initialization)). The embedding trainer
 accepts LoRA and DoRA, not QLoRA ([Embedding — PEFT / LoRA](../training-methods/embedding.md#peft--lora)).
 
 ## Supported methods

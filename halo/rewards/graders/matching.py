@@ -67,10 +67,10 @@ _OPERATORS = re.escape("-" + _NON_MINUS_OPERATORS)
 _OPERATOR_GAP_RE = re.compile(rf"[\s()\[\]$]*[{_OPERATORS}][{_OPERATORS}\s()\[\]$]*")
 # A number joined by an operator to a one-letter variable is an operand as well (``1/x``, ``2^n``,
 # ``n+1``). Longer words stay units or names (``$5/hour``), and ``-`` is left out, since ``5 - a``
-# reads as prose.
+# reads as prose. The ``e`` of an exponent written with its plus (``1.5e+3``) belongs to the number.
 _VARIABLE_OPERAND_RE = re.compile(
     rf"\d\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[a-z](?![a-z])"
-    rf"|(?<![a-z])[a-z]\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[-+]?\.?\d"
+    rf"|(?<![a-z])(?!(?<=[\d.])e\+\d)[a-z]\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[-+]?\.?\d"
 )
 
 
