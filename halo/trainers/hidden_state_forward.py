@@ -74,23 +74,16 @@ class HiddenStateForwardMixin:
                 router.expert_load_counter = None
         barrier()
 
-    @property
-    def _chunked_forward_redirection(self) -> _ForwardRedirection:
-        """Reuse TRL's ``_forward_redirection`` if built (only when ``use_liger_kernel``), else make one. A call
-        through it runs inside the wrapper's forward, so FSDP2 has gathered the root parameters, ``lm_head``
-        included, and gathers them again before the backward reaches what the call returned."""
+    def _redirect_hidden_state_forward(self, model, original_module, forward, *args, **kwargs):
+        """Run through the root wrapper's hooks, restoring its forward if a pre-hook fails."""
         fr = getattr(self, "_forward_redirection", None)
         if fr is None:
             fr = _ForwardRedirection()
             self._forward_redirection = fr
-        return fr
-
-    def _redirect_hidden_state_forward(self, model, original_module, forward, *args, **kwargs):
-        """Run a redirected forward and restore the original if a wrapper pre-hook fails before TRL can."""
         had_instance_forward = "forward" in vars(original_module)
         original_forward = original_module.forward
         try:
-            return self._chunked_forward_redirection(model, original_module, forward, *args, **kwargs)
+            return fr(model, original_module, forward, *args, **kwargs)
         except BaseException:
             if had_instance_forward:
                 vars(original_module)["forward"] = original_forward

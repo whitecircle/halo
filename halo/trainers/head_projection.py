@@ -112,8 +112,9 @@ def _active_adapters(tuner: LoraLinear) -> list[str]:
 
 @dataclass(frozen=True)
 class OutputEmbedding:
-    """A model's output embedding as :class:`HeadProjector` reads it: the base linear, the plain LoRA layer wrapping it
-    (``None`` without one) and the family's head transform. Holds modules, never tensors, so it outlives a step."""
+    """A model's output embedding as :class:`HeadProjector` reads it: a plain linear or a stateful
+    ``ModulesToSaveWrapper``, the plain LoRA layer wrapping it (``None`` without one), and the family's head transform.
+    Holds modules, never tensors, so it outlives a step."""
 
     linear: nn.Module
     tuner: LoraLinear | None
@@ -178,12 +179,16 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
     if head is None:
         raise ValueError(f"{type(base).__name__} reports no output embedding (get_output_embeddings() is None).")
     if isinstance(head, ModulesToSaveWrapper):
-        active = head.active_adapters
-        head = (
-            head.modules_to_save[active[0]]
-            if not head.disable_adapters and active and all(name in head.modules_to_save for name in active)
-            else head.original_module
-        )
+        # Keep the wrapper: its weight follows the adapter state at projection time.
+        for candidate in (head.original_module, *head.modules_to_save.values()):
+            if not isinstance(candidate, nn.Linear) or (
+                getattr(candidate.forward, "__func__", None) is not nn.Linear.forward
+                and not runs_local_forward(candidate)
+            ):
+                raise ValueError(
+                    f"Chunked head projection cannot reproduce the {type(candidate).__name__} output embedding "
+                    "inside ModulesToSaveWrapper. Use an unmodified plain Linear lm_head, or disable chunked scoring."
+                )
     tuner = _head_tuner(base, head)
     if tuner is not None and type(tuner) is not LoraLinear:
         raise ValueError(
@@ -192,10 +197,14 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
             f"lora_target_modules."
         )
     linear = head if tuner is None else tuner.get_base_layer()
-    if not isinstance(linear, nn.Linear) or (
-        getattr(linear.forward, "__func__", None) is not nn.Linear.forward and not runs_local_forward(linear)
+    if not isinstance(linear, ModulesToSaveWrapper) and (
+        not isinstance(linear, nn.Linear)
+        or (getattr(linear.forward, "__func__", None) is not nn.Linear.forward and not runs_local_forward(linear))
     ):
-        raise ValueError("Chunked head projection needs an unadapted plain Linear output embedding.")
+        raise ValueError(
+            f"Chunked head projection cannot reproduce the {type(linear).__name__} output embedding. "
+            "Use an unmodified plain Linear lm_head, or disable chunked scoring."
+        )
     if tuner is None:
         return OutputEmbedding(linear, None, transform)
     variants = [adapter for adapter in _active_adapters(tuner) if adapter in tuner.lora_variant]

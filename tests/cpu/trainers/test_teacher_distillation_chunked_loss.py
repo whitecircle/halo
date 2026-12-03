@@ -603,7 +603,7 @@ def test_dora_on_the_head_is_refused():
 def test_replaced_plain_output_head_forward_is_refused():
     model = tiny_family_model(TINY_DENSE_FAMILY, overrides=TINY)
     model.get_output_embeddings().forward = lambda hidden: hidden
-    with pytest.raises(ValueError, match="plain Linear output embedding"):
+    with pytest.raises(ValueError, match="unmodified plain Linear lm_head"):
         resolve_output_embedding(model, IDENTITY_HEAD_TRANSFORM)
 
 
