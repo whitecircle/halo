@@ -93,7 +93,7 @@ class HiddenStateForwardMixin:
             return self._chunked_forward_redirection(model, original_module, forward, *args, **kwargs)
         except BaseException:
             if had_instance_forward:
-                original_module.forward = original_forward
+                vars(original_module)["forward"] = original_forward
             else:
                 vars(original_module).pop("forward", None)
             raise
