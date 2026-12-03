@@ -27,6 +27,9 @@ their moments are DTensor shards rather than the ``ep`` row's plain FSDP-ignored
 Different shard layout and a different save gather (``full_tensor()``, not an EP all-gather), same
 contract. No mismatch phase: save and resume run the same topology by construction.
 
+``--mode mok`` (4 GPUs) runs phases 1-3 at ``ep_size=4`` on ``moe_backend: mok``, the whole SFT step: MoK's kernels
+beside FSDP2's collectives and under the gradient-checkpointed recompute, with experts 256 wide as MoK takes them.
+
 ``--mode ep_cp`` overlays EP and CP on the same two ranks. ``--mode cp`` uses dense Qwen3 with
 cp_size=2, ``--mode tp`` uses dense Qwen3 with native TP2, and ``--mode fsdp`` uses FSDP2 alone.
 Each runs phases 1-3.
@@ -74,13 +77,14 @@ from tests.common.tolerances import TOL
 from tests.common.training_checks import snapshot_trainable, step_losses
 
 # The only modes with expert weights to gather on save.
-MOE_MODES = ("ep", "ep1", "ep_cp")
+MOE_MODES = ("ep", "ep1", "ep_cp", "mok")
 # Each mode's groups keep fp32 masters under --fp32-masters. An ep1 row takes it only with --unsharded-ep1-experts:
 # FSDP-managed ep1 experts and fp32_non_ep_params refuse each other.
 FP32_MASTER_GROUPS = {
     "ep": {"expert", "router", "non_expert"},
     "ep1": {"expert", "router", "non_expert"},
     "ep_cp": {"expert", "router", "non_expert"},
+    "mok": set(),
     "cp": {"non_expert"},
     "tp": {"non_expert"},
     "fsdp": {"non_expert"},
@@ -99,7 +103,7 @@ LOSS_TOL = TOL.replayed_resume_loss_abs
 
 def optimizer_resume_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["ep", "ep1", "ep_cp", "cp", "tp", "fsdp"], default="ep")
+    parser.add_argument("--mode", choices=["ep", "ep1", "ep_cp", "mok", "cp", "tp", "fsdp"], default="ep")
     parser.add_argument("--fp32-masters", action="store_true", help="enable all three configured master flags")
     parser.add_argument("--eager-loading", action="store_true", help="load EP weights through from_pretrained")
     parser.add_argument(
@@ -124,8 +128,12 @@ def _parallelism_config(
         raise ValueError("--unsharded-ep1-experts applies only to --mode ep1")
     if fused_adamw and not fp32_masters:
         raise ValueError("--fused-adamw needs --fp32-masters, the shape that builds the tensor-type-grouped optimizer")
+    if mode == "mok" and (fp32_masters or world_size != 4):
+        raise ValueError("--mode mok runs bf16 masters on exactly 4 GPUs")
+    mok = {"moe_backend": "mok", "ep_rows_per_device": BATCH_SIZE, "ep_declared_max_length": MAX_SEQ_LENGTH}
     return ParallelismConfig(
-        ep_size=world_size if mode in ("ep", "ep_cp") else 1,
+        **(mok if mode == "mok" else {}),
+        ep_size=world_size if mode in ("ep", "ep_cp", "mok") else 1,
         cp_size=world_size if mode in ("cp", "ep_cp") else 1,
         tp_size=world_size if mode == "tp" else 1,
         ep_fp32_router=fp32_masters and mode in MOE_MODES,
@@ -314,7 +322,9 @@ def run(ctx):
 
     if ctx.rank == 0:
         release_tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B, trust_remote_code=True)
-        build_tied_qwen3_checkpoint(tiny_dir, release_tokenizer, moe=mode in MOE_MODES, seed=SEED)
+        build_tied_qwen3_checkpoint(
+            tiny_dir, release_tokenizer, moe=mode in MOE_MODES, seed=SEED, expert_width=256 if mode == "mok" else None
+        )
     ctx.barrier()
 
     pc = _parallelism_config(
@@ -325,7 +335,7 @@ def run(ctx):
         unsharded_ep1_experts=args.unsharded_ep1_experts,
         fused_adamw=args.fused_adamw,
     )
-    if pc.ep_size > 1:
+    if pc.ep_size > 1 and mode != "mok":
         pin_deterministic_ep_dispatch()
     tokenizer = AutoTokenizer.from_pretrained(tiny_dir, trust_remote_code=True)
     if tokenizer.pad_token is None:
@@ -340,6 +350,8 @@ def run(ctx):
     continuous_final = _trainable_weights(trainer.model)
     log(f"continuous losses: {[f'{loss:.4f}' for loss in continuous_losses]}")
     checks["continuous_ran_all_steps"] = len(continuous_losses) == TOTAL_STEPS
+    if mode == "mok":
+        checks["gradient_checkpointing_on"] = trainer.model.is_gradient_checkpointing
     del trainer
     cleanup_memory()
     ctx.barrier()

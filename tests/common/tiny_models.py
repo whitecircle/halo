@@ -323,13 +323,16 @@ def remote_config(repo: str, **overrides) -> PretrainedConfig:
     return AutoConfig.from_pretrained(repo, trust_remote_code=True, **overrides)
 
 
-def build_tied_qwen3_checkpoint(target_dir: str, tokenizer, *, moe: bool, seed: int) -> None:
-    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer.
-    Rank 0 only."""
+def build_tied_qwen3_checkpoint(
+    target_dir: str, tokenizer, *, moe: bool, seed: int, expert_width: int | None = None
+) -> None:
+    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer;
+    ``expert_width`` replaces the MoE's expert intermediate size. Rank 0 only."""
     torch.manual_seed(seed)
     fields = {**TINY_TIED_QWEN3_CONFIG, "vocab_size": padded_vocab_size(tokenizer)}
     if moe:
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**fields, **TINY_TIED_QWEN3_MOE_FIELDS))
+        width = {} if expert_width is None else {"moe_intermediate_size": expert_width}
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**{**fields, **TINY_TIED_QWEN3_MOE_FIELDS, **width}))
     else:
         model = Qwen3ForCausalLM(Qwen3Config(**fields))
     model.to(torch.bfloat16).save_pretrained(target_dir)
