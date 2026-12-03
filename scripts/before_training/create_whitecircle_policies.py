@@ -147,6 +147,24 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     ]
 
 
+def _validate_spec(spec: object) -> None:
+    if not isinstance(spec, dict):
+        raise SystemExit("each policy spec must be a JSON object")
+    name = spec.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise SystemExit("each policy spec must define a non-empty string 'name'")
+    flagged = spec.get("flagged_content")
+    if not isinstance(flagged, list) or not flagged or not all(isinstance(t, str) and t.strip() for t in flagged):
+        raise SystemExit(f"policy {name!r} must define a non-empty list of strings 'flagged_content'")
+    allowed = spec.get("allowed_content", [])
+    if not isinstance(allowed, list) or not all(isinstance(t, str) and t.strip() for t in allowed):
+        raise SystemExit(f"policy {name!r} 'allowed_content' must be a list of non-empty strings")
+    try:
+        _rules(spec)
+    except Exception as exc:
+        raise SystemExit(f"invalid rules for policy {name!r}: {exc}") from None
+
+
 def _resolve_region(client: WhiteCircle, explicit_region: str | None) -> WhiteCircleRegion:
     region = explicit_region or client.region
     if region is not None:
@@ -163,10 +181,15 @@ def sync(
     """Each set's policy ids once ``halo-grpo`` selects exactly the file's policies; a dry run returns the
     :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
     condition before its delete, and its replacement joins with the final update."""
-    set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
+    try:
+        set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise SystemExit(f"invalid policy set definition: {exc}") from None
     specs = [spec for members in set_specs.values() for spec in members]
     if not sets or not specs or any(not members for members in set_specs.values()):
         raise SystemExit("policy file must define at least one non-empty policy set")
+    for spec in specs:
+        _validate_spec(spec)
     duplicates = [name for name, count in Counter(spec["name"] for spec in specs).items() if count > 1]
     if duplicates:
         raise SystemExit(f"duplicate policy names in input file: {duplicates}")

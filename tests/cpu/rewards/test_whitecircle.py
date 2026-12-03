@@ -1440,6 +1440,27 @@ def test_sync_rejects_empty_policy_file_or_set(bad_sets):
     assert api.writes == []
 
 
+@pytest.mark.parametrize(
+    "bad_spec",
+    [
+        {"name": "Broken"},
+        {"name": "Broken", "flagged_content": []},
+        {"name": "   ", "flagged_content": ["S"]},
+        {"name": "Broken", "flagged_content": ["S"], "allowed_content": [""]},
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sync_rejects_invalid_policy_specs_before_any_write_or_dry_run(bad_spec, dry_run):
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S2"]}, bad_spec]}
+    with (
+        _PolicyApi({"p_sql": _policy("SQL injection", "S1")}, [_halo_condition("p_sql")]) as api,
+        pytest.raises(SystemExit),
+    ):
+        sync(api.client, "env_a", sets, dry_run=dry_run)
+    assert api.writes == []
+    assert "p_sql" in api.policies and api.conditions[0]["policy_ids"] == ["p_sql"]
+
+
 def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, capsys):
     for var in ("WHITECIRCLE_REGION", "WHITECIRCLE_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
