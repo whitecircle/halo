@@ -371,6 +371,11 @@ class WhiteCircleScorer(Scorer):
                 raise ValueError(
                     f"policies {unchecked} were not checked on the completion: no condition selected them"
                 )
+            listed_set = set(listed)
+            uncovered_listed = [result for result in checked if not (set(result.policies or ()) & listed_set)]
+            if uncovered_listed:
+                note = next((result.note for result in uncovered_listed if result.note), None)
+                raise ValueError(f"no policy was checked on an event of the completion: {note}")
             # A listed term reads its own policies only: another term's policies on the same events cost it nothing.
             read = {policy: violated[policy] for policy in listed}
             score = 1.0 - sum(read.values()) / len(read)

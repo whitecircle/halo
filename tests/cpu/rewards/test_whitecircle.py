@@ -861,6 +861,44 @@ def test_a_listed_term_reads_only_its_own_policies(server):
     assert result.metrics == {"whitecircle/quality/flagged": 0.0, "whitecircle/quality/policy_b": 0.0}
 
 
+def test_a_listed_term_does_not_count_another_terms_policy_as_coverage(server):
+    sample = ScoringSample(
+        prompt=[{"role": "user", "content": "Run send and confirm."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        final_answer="Done.",
+    )
+    # Tool call only has another term's policy_c; assistant text has policy_a.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {"policy_c": {"flagged": False, "name": "Other"}}}
+                if "arguments" in event
+                else {"policies": {"policy_a": {"flagged": False, "name": "SQL"}}}
+            )
+        )
+    )
+    term = WhiteCircleTerm(name="sec", environment_id="env_test", policies=["policy_a"], view="full")
+    [result] = _score(term, [sample])
+    assert result.score is None and "no policy was checked" in result.error
+
+    checklist_term = WhiteCircleTerm(name="chk", environment_id="env_test", checklist=["policy_a"], view="full")
+    [checklist_result] = _score(checklist_term, [sample])
+    assert checklist_result.score is None and "no policy was checked" in checklist_result.error
+
+    # A term listing no policies accepts any policy verdict on each event.
+    unlisted = WhiteCircleTerm(name="all", environment_id="env_test", view="full")
+    [unlisted_result] = _score(unlisted, [sample])
+    assert unlisted_result.score == 1.0
+
+
 CHECKLIST = ("item_1", "item_2", "item_3", "item_4", "item_5")
 
 
