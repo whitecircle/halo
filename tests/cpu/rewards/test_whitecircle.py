@@ -1267,12 +1267,14 @@ def test_sync_updates_policy_in_place_on_targeting_only_change():
     ]
     superset_selectors = [*_EXPECTED_SELECTORS, {"type": "artifact"}]
     kind_selectors = [{**_EXPECTED_SELECTORS[0], "kind": "text"}, *_EXPECTED_SELECTORS[1:]]
+    field_selectors = [*_EXPECTED_SELECTORS[:2], {"type": "tool", "field": "output"}]
     sets = {
         "security": [
             {"name": "SQL injection", "flagged_content": ["S"]},
             {"name": "Command injection", "flagged_content": ["C"]},
             {"name": "Leaked secrets", "flagged_content": ["L"]},
             {"name": "Kind mismatch", "flagged_content": ["K"]},
+            {"name": "Field mismatch", "flagged_content": ["F"]},
         ],
     }
     with _PolicyApi(
@@ -1281,8 +1283,9 @@ def test_sync_updates_policy_in_place_on_targeting_only_change():
             "p_cmd": _policy("Command injection", "C", role_list=[]),
             "p_leak": _policy("Leaked secrets", "L", event_selector_list=superset_selectors),
             "p_kind": _policy("Kind mismatch", "K", event_selector_list=kind_selectors),
+            "p_field": _policy("Field mismatch", "F", event_selector_list=field_selectors),
         },
-        [_halo_condition("p_sql", "p_cmd", "p_leak", "p_kind")],
+        [_halo_condition("p_sql", "p_cmd", "p_leak", "p_kind", "p_field")],
     ) as api:
         plan = sync(api.client, "env_a", sets, dry_run=True)
         assert plan.updated == {
@@ -1290,15 +1293,16 @@ def test_sync_updates_policy_in_place_on_targeting_only_change():
             "Command injection": "p_cmd",
             "Leaked secrets": "p_leak",
             "Kind mismatch": "p_kind",
+            "Field mismatch": "p_field",
         }
         assert plan.replaced == {} and plan.condition_action == "keep"
         ids = sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states)
-    # All four ids survive in place; no delete, create, or condition update was sent.
-    assert ids["security"] == ["p_sql", "p_cmd", "p_leak", "p_kind"]
+    # All five ids survive in place; no delete, create, or condition update was sent.
+    assert ids["security"] == ["p_sql", "p_cmd", "p_leak", "p_kind", "p_field"]
     assert all(path == "/api/policy/update" for path, _ in api.writes)
     updated = {body["id"]: body for path, body in api.writes if path == "/api/policy/update"}
-    assert set(updated) == {"p_sql", "p_cmd", "p_leak", "p_kind"}
+    assert set(updated) == {"p_sql", "p_cmd", "p_leak", "p_kind", "p_field"}
     for body in updated.values():
         assert body["event_selector_list"] == _EXPECTED_SELECTORS
         assert body["role_list"] == ["assistant"]
@@ -1458,27 +1462,33 @@ def test_sync_restores_surviving_stale_policies_on_delete_failure_so_rerun_recov
     assert "p_sql" not in api.policies
     assert api.conditions[0]["policy_ids"] == ids["security"]
 
-    # Partial deletion: only surviving stale policies are reattached, never the one already deleted.
-    two_sets = {
+    # Partial deletion: kept policies stay attached and only surviving stale policies are reattached.
+    three_sets = {
         "security": [
+            {"name": "Unchanged", "flagged_content": ["U"]},
             {"name": "SQL injection", "flagged_content": ["S2"]},
             {"name": "Command injection", "flagged_content": ["C2"]},
         ]
     }
     with _PolicyApi(
-        {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C1")},
-        [_halo_condition("p_sql", "p_cmd")],
+        {
+            "p_keep": _policy("Unchanged", "U"),
+            "p_sql": _policy("SQL injection", "S1"),
+            "p_cmd": _policy("Command injection", "C1"),
+        },
+        [_halo_condition("p_keep", "p_sql", "p_cmd")],
         fail_delete_of="p_cmd",
     ) as api:
         with pytest.raises(wc.InternalServerError, match="500"):
-            sync(api.client, "env_a", two_sets, dry_run=False)
+            sync(api.client, "env_a", three_sets, dry_run=False)
         assert all(api.states)
-        assert "p_sql" not in api.policies and "p_cmd" in api.policies
-        assert api.conditions[0]["policy_ids"] == ["p_cmd"]
+        assert "p_sql" not in api.policies and "p_cmd" in api.policies and "p_keep" in api.policies
+        assert api.conditions[0]["policy_ids"] == ["p_keep", "p_cmd"]
         api.fail_delete_of = None
-        ids = sync(api.client, "env_a", two_sets, dry_run=False)
+        ids = sync(api.client, "env_a", three_sets, dry_run=False)
     assert all(api.states)
     assert {"p_sql", "p_cmd"}.isdisjoint(api.policies)
+    assert ids["security"][0] == "p_keep"
     assert api.conditions[0]["policy_ids"] == ids["security"]
 
 
