@@ -113,13 +113,14 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
 
 
 def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None) -> np.ndarray:
-    """A mono 16-bit PCM WAV clip as float32 samples in [-1, 1). Raises on any other encoding, an empty clip, a rate
+    """A mono 16-bit PCM WAV clip as float32 samples in [-1, 1). Raises on any other encoding, an empty or truncated clip, a rate
     other than ``sampling_rate``, or more than ``max_samples``: extractors do not resample, and this model's processor
     does not truncate by default."""
     try:
         with wave.open(io.BytesIO(data)) as clip:
             channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
-            frames = clip.readframes(clip.getnframes())
+            declared = clip.getnframes()
+            frames = clip.readframes(declared)
     except (wave.Error, EOFError) as exc:
         raise ValueError(
             f"An audio clip is not a PCM WAV file ({exc}). Store each clip as mono 16-bit PCM WAV bytes."
@@ -129,6 +130,12 @@ def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None
             f"An audio clip holds {len(frames) // max(channels * width, 1)} frames of {channels} channel(s) at "
             f"{8 * width} bits and {rate} Hz, while the processor's feature extractor reads mono 16-bit PCM at "
             f"{sampling_rate} Hz as it comes. Re-encode the clips to mono 16-bit PCM WAV at {sampling_rate} Hz."
+        )
+    if len(frames) != declared * channels * width:
+        raise ValueError(
+            f"An audio clip's header declares {declared} frames, but its data holds {len(frames) // (channels * width)}, "
+            f"so the file is truncated and would train against its full transcript. Re-export the clip as a complete "
+            f"mono 16-bit PCM WAV file."
         )
     samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768
     if max_samples is not None and len(samples) > max_samples:

@@ -341,9 +341,10 @@ def test_a_pcm16_mono_clip_decodes_to_unit_range_floats():
         (_wav(np.zeros(16, dtype=np.uint8), width=1), "at 8 bits"),
         (_wav(np.zeros(16), width=4), "at 32 bits"),
         (_wav(np.zeros(0)), "holds 0 frames"),
+        (_wav(np.zeros(2000))[:-2000], "declares 2000 frames, but its data holds 1000"),
         (b"not a wav", "not a PCM WAV file"),
     ],
-    ids=["stereo", "wrong-rate", "pcm8", "pcm32", "empty", "garbage"],
+    ids=["stereo", "wrong-rate", "pcm8", "pcm32", "empty", "truncated", "garbage"],
 )
 def test_a_clip_the_feature_extractor_would_misread_is_refused(clip, match):
     with pytest.raises(ValueError, match=match):
