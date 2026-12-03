@@ -124,10 +124,13 @@ attempt's results and paces that process's scorers for the same region and API k
 and AIMD rate halving. It then resends the whole completion under a fresh `external_session_id` up to `max_retries`
 times. Both SDK HTTP retries and per-Event resends nest within the completion deadline.
 
-Pacing is per process: multiple `whitecircle` terms on one rank share a pacer, while separate trainer ranks and Ray
-actors do not coordinate. On a rate-limited project, lower `max_concurrency` (down to `1`), consolidate `whitecircle`
-terms onto one environment, and raise `max_retries` and `episode_timeout` for long conversations. On a low project
-limit, multi-rank runs need a higher `max_retries` or a higher Event limit to avoid dropped completions.
+Pacing is per process, keyed on region and API key: multiple `whitecircle` terms on one trainer rank share a pacer,
+while separate trainer ranks do not coordinate. On the environment arm, each `EnvironmentActor` runs in its own process
+and paces on its own, so actors do not coordinate and `max_concurrency` bounds only one actor's scorer. On a
+rate-limited project, lower `max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where
+possible, and raise `max_retries` (and `episode_timeout` on the environment arm) for long conversations. On a low
+project limit, multi-rank and multi-actor runs need a higher `max_retries` or a higher Event limit to avoid dropped
+completions.
 
 A completion gets no score when:
 
