@@ -975,11 +975,13 @@ class _PolicyApi:
         conditions: list[dict],
         fail_create_of: str | None = None,
         fail_delete_of: str | None = None,
+        drop_next_condition_update: bool = False,
     ):
         self.policies = policies
         self.conditions = conditions
         self.fail_create_of = fail_create_of
         self.fail_delete_of = fail_delete_of
+        self.drop_next_condition_update = drop_next_condition_update
         self.writes: list[tuple[str, dict]] = []
         self.states: list[bool] = []
         self._http_client = httpx2.Client(transport=httpx2.MockTransport(self._handle))
@@ -1060,6 +1062,10 @@ class _PolicyApi:
             elif path == "/api/condition/update":
                 condition = next(c for c in self.conditions if c["id"] == body["id"])
                 condition.update(body)
+                if self.drop_next_condition_update:
+                    self.drop_next_condition_update = False
+                    self.states.append(self.selected_policies_exist())
+                    raise httpx2.ReadTimeout("lost detach response", request=request)
                 response = httpx2.Response(200, json=self._condition_json(condition))
             else:
                 created = {"id": "condition_new", **body}
@@ -1345,6 +1351,23 @@ def test_sync_restores_surviving_stale_policies_on_delete_failure_so_rerun_recov
         ids = sync(api.client, "env_a", two_sets, dry_run=False)
     assert all(api.states)
     assert {"p_sql", "p_cmd"}.isdisjoint(api.policies)
+    assert api.conditions[0]["policy_ids"] == ids["security"]
+
+
+def test_sync_recovers_after_lost_detach_response_so_rerun_succeeds():
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S2"]}]}
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S1")},
+        [_halo_condition("p_sql")],
+        drop_next_condition_update=True,
+    ) as api:
+        with pytest.raises(wc.APITimeoutError):
+            sync(api.client, "env_a", sets, dry_run=False)
+        assert all(api.states)
+        assert api.conditions[0]["policy_ids"] == ["p_sql"]
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert all(api.states)
+    assert "p_sql" not in api.policies
     assert api.conditions[0]["policy_ids"] == ids["security"]
 
 
