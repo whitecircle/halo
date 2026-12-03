@@ -1,4 +1,5 @@
-"""VLM row processors: hub-shape normalization, the placeholder history and images, and the raw-VLM training map."""
+"""VLM row processors: hub-shape normalization, the placeholder history, images and audio clips, and the raw-VLM
+training map."""
 
 import json
 from collections.abc import Callable
@@ -6,6 +7,7 @@ from typing import Any
 
 import datasets
 from datasets.features import Json
+from datasets.utils.file_utils import xopen
 from PIL import Image
 
 from halo.data.conversation import (
@@ -20,7 +22,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.turn_markers import reject_missing_response_marker
-from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
+from halo.data.vlm_detection import VLM_AUDIO_COLUMN, VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
     extract_conversation_images,
@@ -92,9 +94,11 @@ def build_vlm_history(
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
+    audio_count: int = 0,
 ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
-    non-JSON string raises as a malformed column."""
+    non-JSON string raises as a malformed column. ``audio_count`` is the row's audio clips, which its bare audio
+    parts pair with by order."""
     conversation = resolve_json_value(raw_conversation)
     if conversation is None or isinstance(conversation, str):
         raise ValueError(
@@ -105,7 +109,35 @@ def build_vlm_history(
         normalize_vlm_conversation(conversation, images),
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
+        audio_count=audio_count,
     )
+
+
+def _audio_clip_bytes(clip) -> bytes:
+    """One clip from a binary column or a hub ``Audio(decode=False)`` storage dict, never torchcodec-decoded."""
+    if isinstance(clip, bytes):
+        return clip
+    if not isinstance(clip, dict):
+        raise ValueError(f"An audios item holds {type(clip).__name__}, not WAV bytes or an Audio storage dict.")
+    if clip.get("bytes") is not None:
+        return clip["bytes"]
+    if clip.get("path") is None:
+        raise ValueError(
+            "An audios item carries neither bytes nor a path; store each clip as WAV bytes or a WAV path."
+        )
+    with xopen(clip["path"], "rb") as handle:
+        return handle.read()
+
+
+def _without_torchcodec_audio(split):
+    """Cast a list-shaped hub Audio feature to storage dicts before any row access can decode it through torchcodec."""
+    feature = split.features.get(VLM_AUDIO_COLUMN)
+    element = (
+        feature[0] if isinstance(feature, (list, tuple)) and len(feature) == 1 else getattr(feature, "feature", None)
+    )
+    if not isinstance(element, datasets.Audio):
+        return split
+    return split.cast_column(VLM_AUDIO_COLUMN, datasets.Sequence(datasets.Audio(decode=False)))
 
 
 def build_vlm_row_processor(
@@ -116,15 +148,18 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
-    ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images extracted, the conversation reshaped into history, the audios column's WAV clips kept as stored. No
+    tokenizer: the render and the audio decode run later in ``VLMDataCollator``, so output and cache key are
+    tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
+        audios = [_audio_clip_bytes(clip) for clip in row.get(VLM_AUDIO_COLUMN) or ()]
         history, images = build_vlm_history(
             row[conversation_field],
             row.get(images_field) if images_field else None,
             system_prompt=system_prompt,
             model_supports_system_role=model_supports_system_role,
+            audio_count=len(audios),
         )
 
         # JSON keeps the column str|None; native list-of-dicts risks Arrow schema drift across rows.
@@ -136,6 +171,7 @@ def build_vlm_row_processor(
         return {
             "history": history,
             "images": images,
+            VLM_AUDIO_COLUMN: audios,
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -154,6 +190,7 @@ def vlm_map_features() -> datasets.Features:
                 {"role": datasets.Value("string"), "content": Json(), MESSAGE_FIELDS_KEY: datasets.Value("string")}
             ],
             "images": datasets.Sequence(datasets.Image()),
+            VLM_AUDIO_COLUMN: datasets.Sequence(datasets.Value("binary")),
             "tools_json": datasets.Value("string"),
             "reasoning_effort": datasets.Value("string"),
         }
@@ -240,6 +277,7 @@ def prepare_vlm_dataset(
     process_row = build_vlm_row_processor(**cache_key_extras)
     mapped = {}
     for name, split in ds.items():
+        split = _without_torchcodec_audio(split)
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
         dropped = sorted(set(split.column_names) - set(_VLM_SIGNATURE_COLUMNS) - set(keep))
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.

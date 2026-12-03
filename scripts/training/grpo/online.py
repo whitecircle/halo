@@ -19,7 +19,7 @@ from halo.data.conversation import (
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns
+from halo.data.vlm_detection import reject_audio_columns, reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
@@ -149,6 +149,7 @@ def main():
     )
     with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
         reject_image_columns(ds, "RLVR Online GRPO")
+        reject_audio_columns(ds, "RLVR Online GRPO")
         # Read with .get, so a mistyped answer_field would yield empty answers: all-zero verifiable rewards, a judge
         # shown an empty reference, an SDPG hint with no answer. A run none of whose terms reads the answer (a reward
         # model, White Circle, a judge with include_reference off) needs no answer column.

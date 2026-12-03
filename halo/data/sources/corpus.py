@@ -13,7 +13,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.paths import reject_partial_splits
-from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
+from halo.data.vlm_detection import VLM_MEDIA_COLUMNS
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
 
@@ -35,7 +35,7 @@ _ESSENTIAL_COLUMNS = (
     "input_ids",
     "attention_mask",
     "labels",
-    *VLM_IMAGE_COLUMNS,
+    *VLM_MEDIA_COLUMNS,
 )
 
 

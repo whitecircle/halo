@@ -3000,6 +3000,9 @@ MANIFEST: dict[str, TestSpec] = {
             ),
         ),
     ),
+    "trainers/sft/test_sft_vlm_audio.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "vlm", "gemma4"), timeout=600
+    ),
     "trainers/sft/test_sft_vlm.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "vlm", "qwen3"), timeout=600),
     "trainers/sft/test_sft_composite_text_rows_qwen3_5.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "qwen3"), timeout=1000

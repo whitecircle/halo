@@ -268,7 +268,7 @@ def test_text_only_model_refuses_embedded_images_before_the_model_load(tmp_path)
 
 def test_text_only_model_refuses_an_image_column_before_the_model_load(tmp_path):
     loads = []
-    with pytest.raises(ValueError, match="carries an image column .* text_only_model=True loads the text-only"):
+    with pytest.raises(ValueError, match="carries a media column .* text_only_model=True loads the text-only"):
         _run_sft(tmp_path, "text_only_model: true\n", _dataset({"images": [[]]}), stub_vlm_prep=True, loads=loads)
     assert not loads
 

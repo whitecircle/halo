@@ -162,12 +162,19 @@ The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file p
 
 Hub datasets that store images in a separate column train via `images_field`, which injects the column into the first user turn. The paired `{user, assistant}` turn shape of the HuggingFaceM4 `texts` column is normalized to role/content messages ([SFT → Vision-language models](../training-methods/sft.md#vision-language-models)).
 
-A run takes the VLM data path only when both halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
+Audio rows leave bare `{"type": "audio"}` parts in the conversation and hold their clips in an `audios` column (`Sequence(Value("binary"))`): one list of WAV files' bytes per row, which the parts take by order. A hub `Sequence(Audio)` column is cast to `Audio(decode=False)` before row access, so its storage bytes or paths are read without torchcodec. The row map keeps the clips as WAV bytes, and the collator decodes each one and hands the batch's clips to the processor's `audio=` as one list in row order (`run_vlm_processor`, `halo/data/vlm_render.py`).
 
-A run declares images in any one of three ways:
+A clip that is not mono 16-bit PCM at the processor's `feature_extractor.sampling_rate` raises, since the feature extractor does not resample, as do a part count that differs from the row's clip count and an audio part carrying a source of its own. A clip longer than `audio_seq_length * audio_ms_per_token` also raises rather than relying on processor truncation. The audio placeholder and the markers opening and closing its span never train.
+
+Audio trains only on the raw VLM path SFT and distillation share (`prepare_vlm_dataset`, `VLMDataCollator`). Both the processor's feature extractor and the checkpoint's `audio_config` must declare audio support. Every other training method and offline VLM preprocessing refuse an `audios` column rather than dropping it or training its placeholders as text.
+
+A run takes the VLM data path only when both halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image or audio data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
+
+A run declares media in any one of four ways:
 
 - `images_field` names the column.
 - The dataset carries an `images`, `image` or `pixel_values` column, which the map reads as if named.
+- The dataset carries an `audios` column.
 - The `conversation_field` column embeds `{"type": "image"}` content parts.
 
 The preference scripts have no `conversation_field`, so DPO declares by column only.
@@ -182,9 +189,9 @@ The name decides only when the config cannot load (offline, or a raw weights dir
 
 For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then fails loud at the first image row.
 
-Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
+Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image or audio data of any declaration rather than drop it.
 
-The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
+The VLM path refuses an image part with no payload, and every path refuses video and `image_url` parts, which no collator hands a processor, and audio parts outside that raw VLM path. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
 
 Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
 

@@ -1,6 +1,8 @@
 """A local processor for a tiny composite: the family's own processor and image processor, at the tiny tower's geometry,
 over a word-level tokenizer. A row built on one needs no released processor in the cache."""
 
+import io
+import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,6 +11,10 @@ import torch
 from PIL import Image
 from transformers import (
     FeatureExtractionMixin,
+    Gemma4UnifiedAudioFeatureExtractor,
+    Gemma4UnifiedImageProcessor,
+    Gemma4UnifiedProcessor,
+    Gemma4UnifiedVideoProcessor,
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLProcessor,
     MiniMaxM3VLVideoProcessor,
@@ -23,7 +29,7 @@ from transformers import (
 
 from tests.common.tiny_models import word_level_tokenizer
 
-_WORDS = "user assistant Describe the image . A square of noise".split()
+_WORDS = "user assistant Describe the image . A square of noise audio".split()
 _IMAGE_SIDE = 56
 
 
@@ -31,14 +37,24 @@ _IMAGE_SIDE = 56
 class _Recipe:
     processor: type[ProcessorMixin]
     image_processor: Callable[[], object]
-    # The markers the processor reads off the tokenizer, each one token, and the prompt's image placeholder.
+    # The markers the processor reads off the tokenizer, each one token, and the prompt's media placeholder.
     tokens: tuple[str, ...]
     placeholder: str
-    # The processor's other members, which it refuses to build without; an image row never reads them.
+    # The processor's other required members.
     members: dict[str, Callable[[], object]]
 
 
 _RECIPES = {
+    "gemma4_unified": _Recipe(
+        Gemma4UnifiedProcessor,
+        Gemma4UnifiedImageProcessor,
+        ("<|image|>", "<|video|>", "<boi>", "<eoi>", "<|audio|>", "<boa>", "<eoa>"),
+        "<|audio|>",
+        {
+            "feature_extractor": Gemma4UnifiedAudioFeatureExtractor,
+            "video_processor": Gemma4UnifiedVideoProcessor,
+        },
+    ),
     "minimax_m3_vl": _Recipe(
         MiniMaxM3VLProcessor,
         lambda: MiniMaxM3VLImageProcessor(min_pixels=_IMAGE_SIDE**2, max_pixels=_IMAGE_SIDE**2),
@@ -66,15 +82,22 @@ _RECIPES = {
         {"video_processor": Qwen3VLVideoProcessor},
     ),
 }
-TINY_PROCESSOR_MODEL_TYPES = tuple(sorted(_RECIPES))
+# Existing consumers sweep image rows; the unified entry has no tiny vision tower.
+TINY_PROCESSOR_MODEL_TYPES = tuple(sorted(name for name in _RECIPES if name != "gemma4_unified"))
 
 
 def tiny_processor(model_type: str) -> ProcessorMixin:
     recipe = _RECIPES[model_type]
     tokenizer = word_level_tokenizer(_WORDS)
     tokenizer.add_special_tokens({"additional_special_tokens": list(recipe.tokens)})
+    if model_type == "gemma4_unified":
+        for name, token in zip(("image", "video", "boi", "eoi", "audio", "boa", "eoa"), recipe.tokens, strict=True):
+            setattr(tokenizer, f"{name}_token", token)
+        tokenizer.image_token_id = tokenizer.convert_tokens_to_ids(tokenizer.image_token)
+        tokenizer.audio_token_id = tokenizer.convert_tokens_to_ids(tokenizer.audio_token)
     template = (
-        "{% for m in messages %}{{ m['role'] }} {% for p in m['content'] %}{% if p['type'] == 'image' %}"
+        "{% for m in messages %}{{ m['role'] }} {% for p in m['content'] %}"
+        "{% if p['type'] in ('image', 'audio') %}"
         f"{recipe.placeholder}"
         "{% else %}{{ p['text'] }} {% endif %}{% endfor %}<eos> {% endfor %}"
     )
@@ -96,3 +119,21 @@ def tiny_image_batch(processor: ProcessorMixin) -> dict[str, torch.Tensor]:
     labels = batch["input_ids"].clone()
     labels[labels == processor.image_token_id] = -100
     return {key: value for key, value in batch.items() if torch.is_tensor(value)} | {"labels": labels}
+
+
+def tiny_audio_conversation() -> list[dict]:
+    return [
+        {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Describe the audio ."}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "A square of noise ."}]},
+    ]
+
+
+def tiny_audio_row() -> dict:
+    """One raw VLM row whose 2,000-sample WAV expands to four unified audio tokens."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(16_000)
+        clip.writeframes((np.arange(2000) - 1000).astype("<i2").tobytes())
+    return {"history": tiny_audio_conversation(), "images": [], "audios": [buffer.getvalue()]}

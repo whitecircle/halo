@@ -20,6 +20,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from trl import SFTConfig
 
+from halo.data.collators.vlm import VLMDataCollator
 from halo.distributed import fsdp
 from halo.distributed.fsdp import IdentityParamSet
 from halo.entrypoints import data_setup
@@ -35,8 +36,13 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.composite_rows import COMPOSITE_FAMILIES, composite_model_and_rows, text_row
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
-from tests.common.tiny_processors import TINY_PROCESSOR_MODEL_TYPES, tiny_processor
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+    tiny_gemma4_unified_model,
+)
+from tests.common.tiny_processors import TINY_PROCESSOR_MODEL_TYPES, tiny_audio_row, tiny_processor
 
 # Without the agreement a rank waits in a reduce-scatter its peer entered with another list, until this ends it.
 PG_TIMEOUT = datetime.timedelta(seconds=60)
@@ -233,6 +239,35 @@ def _refusal_worker(rank: int, out_dir: str, family: str, freeze_embedding: bool
     fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
     towers = tuple(f"{tower}." for tower in media_module_names(model))
     reached = [name for name, param in model.named_parameters() if name.startswith(towers) and param.grad is not None]
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"refused": refused, "reached": len(reached)}, handle)
+
+
+def _audio_refusal_worker(rank: int, out_dir: str, freeze_embedding: bool) -> None:
+    """A real unified model: omitting its audio inputs would leave pad embeddings and strand the audio tower's reduce."""
+    torch.manual_seed(0)
+    processor = tiny_processor("gemma4_unified")
+    model = tiny_gemma4_unified_model(processor).train()
+    collator = VLMDataCollator(processor, processor.tokenizer, 4096, train_on_completions_only=False)
+    audio_row = collator([tiny_audio_row()])
+    text_row = {key: value for key, value in audio_row.items() if key not in ("input_features", "input_features_mask")}
+    if freeze_embedding:
+        embedding_module(model, "input").requires_grad_(False)
+    _apply_options(model, freeze=False)
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=_MESH_NAMES[1])
+    fsdp.apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), False, IdentityParamSet())
+    refused = ""
+    try:
+        model(**text_row)
+    except ValueError as error:
+        refused = str(error)
+    model(**audio_row).loss.backward()
+    fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
+    reached = [
+        name
+        for name, param in model.named_parameters()
+        if name.startswith("model.embed_audio.") and param.grad is not None
+    ]
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
         json.dump({"refused": refused, "reached": len(reached)}, handle)
 
@@ -481,6 +516,20 @@ def test_a_batch_holding_no_image_is_refused_where_the_reduces_cannot_pair(
         result = json.loads((tmp_path / f"rank{rank}.json").read_text())
         assert named in result["refused"] and "freeze_vision_tower" in result["refused"], result
         assert result["reached"], "the image rows after the refusal must reach the tower"
+
+
+@pytest.mark.parametrize(
+    ("freeze_embedding", "env", "named"),
+    [(True, {}, "frozen input embedding"), (False, _ACCELERATE_FSDP, "torchrun")],
+    ids=["frozen_embedding", "accelerate"],
+)
+def test_a_batch_holding_no_audio_is_refused_where_the_reduces_cannot_pair(tmp_path, freeze_embedding, env, named):
+    run_gloo_ranks(_audio_refusal_worker, 2, str(tmp_path), freeze_embedding, pg_timeout=PG_TIMEOUT, env=env)
+    for rank in range(2):
+        result = json.loads((tmp_path / f"rank{rank}.json").read_text())
+        assert "no input_features and input_features_mask" in result["refused"], result
+        assert named in result["refused"] and "freeze_vision_tower" in result["refused"], result
+        assert result["reached"], "the audio rows after the refusal must reach the audio tower"
 
 
 def _no_layer_reason_worker(rank: int, out_dir: str, reshard: bool) -> None:

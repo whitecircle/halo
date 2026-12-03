@@ -13,7 +13,7 @@ from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, Preproc
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
-from halo.data.vlm_detection import carried_image_columns
+from halo.data.vlm_detection import carried_image_columns, reject_audio_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,7 @@ def _warn_on_shard_count_ceiling(shard_indices: dict[str, ShardIndex], requested
 def _reject_unconsumed_image_columns(dataset: Dataset | DatasetDict, config: PreprocessingConfig) -> None:
     """Refuse a source image column (the spellings the runtime dispatch routes on) no ``images_field`` names:
     tokenization drops every source column, so its images would vanish without a diagnostic."""
+    reject_audio_columns(dataset, "Offline VLM preprocessing")
     unconsumed = sorted(carried_image_columns(dataset) - {config.images_field})
     if not unconsumed:
         return
