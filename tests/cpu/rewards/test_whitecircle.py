@@ -1562,6 +1562,8 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     )
     [unchecked_tool_call] = _score(full_term, [sample])
     assert unchecked_tool_call.score is None and "No policies" in unchecked_tool_call.error
+    assert "e1 (tool 'send')" in unchecked_tool_call.error
+    assert "select tool events for role 'assistant'" in unchecked_tool_call.error
 
 
 def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
