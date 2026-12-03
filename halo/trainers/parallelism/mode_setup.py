@@ -8,6 +8,7 @@ from collections.abc import Iterable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
@@ -354,11 +355,29 @@ class ModeSetupMixin:
         # EP params: FSDP-ignored and deliberately fp32; downcasting breaks the router forward.
         ep_param_ids = self._get_ep_param_ids()
         cast = 0
-        for param in peft_model.parameters():
-            if id(param) in ep_param_ids:
-                continue
-            if param.requires_grad and param.is_floating_point() and param.dtype != target_dtype:
-                param.data = param.data.to(target_dtype)
+        for module in peft_model.modules():
+            for name, param in tuple(module.named_parameters(recurse=False)):
+                if id(param) in ep_param_ids or not param.requires_grad or not param.is_floating_point():
+                    continue
+                if isinstance(param, DTensor):
+                    # Parameter.data changes DTensor metadata but may leave its local shard at the old dtype.
+                    # Rebuild the parameter before optimizer creation so both the shard and metadata agree.
+                    if param.dtype == target_dtype and param.to_local().dtype == target_dtype:
+                        continue
+                    local = param.to_local().to(target_dtype)
+                    tensor = DTensor.from_local(
+                        local,
+                        device_mesh=param.device_mesh,
+                        placements=param.placements,
+                        shape=param.shape,
+                        stride=param.stride(),
+                        run_check=False,
+                    )
+                    module.register_parameter(name, nn.Parameter(tensor, requires_grad=True))
+                else:
+                    if param.dtype == target_dtype:
+                        continue
+                    param.data = param.data.to(target_dtype)
                 cast += 1
         if cast and is_global_main_process():
             logger.info(

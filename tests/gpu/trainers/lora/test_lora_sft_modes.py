@@ -2,8 +2,8 @@
 """LoRA SFT on one model under one two-rank parallel shape, through the production adapter path; rows of
 :func:`tests.common.lora_sft_modes.run_lora_sft`.
 
-``dp_stock_experts`` is a MoE's QLoRA, whose base keeps its Params4bit and whose grouped-GEMM load is refused. LoRA
-under TP and QLoRA under EP or TP are refused at construction, pinned on CPU.
+``dp_stock_experts`` is a MoE's QLoRA, whose base keeps its Params4bit and whose grouped-GEMM load is refused. Dense
+SFT LoRA on the native TP path is covered by the ``qwen3_0_6b/tp`` row; QLoRA under EP or TP remains refused.
 """
 
 import argparse

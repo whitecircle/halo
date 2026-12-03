@@ -42,7 +42,7 @@ pass. Most of the rules below are about how these groups may be shaped.
 Halo validates the layout at startup and rejects an invalid shape with a
 message that names the rule. Most checks run at config time. The CP and TP
 model checks (head counts, attention classes) run before any weight loads, and
-LoRA under TP fails at trainer construction.
+Dense SFT supports native PEFT LoRA on pure TP with DP=1 and ordinary colwise/rowwise linear targets. Other TP LoRA layouts, including EP+TP and MoE, fail at trainer construction.
 
 - **Allowed combinations** are in the
   [Supported matrix](supported-matrix.md#parallelism-modes).

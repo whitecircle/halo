@@ -277,7 +277,7 @@ parallel-vs-baseline bound.
 
 ## Limitations
 
-**Trainers.** No trainer rejects TP; its trainer-level gates reject knobs (LoRA and
+**Trainers.** No trainer rejects TP; its trainer-level gates reject unsupported knobs (LoRA outside dense SFT and
 `load_best_model_at_end` below, online GRPO's `rollout_func`). Matrix:
 [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
@@ -304,7 +304,7 @@ rank.
 
 | Knob | Under TP | Gate |
 |---|---|---|
-| `use_peft` / LoRA, EP+TP included | rejected — PEFT adapters are plain tensors outside the TP graph, so the replicated half diverges and the sharded half is corrupted by the replicated-grad sync. Use LoRA with FSDP/DP, CP, or pure ETP | `reject_lora_under_tp` |
+| `use_peft` / LoRA | native PEFT LoRA on ordinary colwise/rowwise linears is supported for dense SFT with pure TP and DP=1; other trainers, MoE, EP+TP and unsupported adapter options are rejected | `reject_lora_under_tp`, `validate_native_tp_lora_model` |
 | native EP expert LoRA | rejected — the grouped expert adapters ride the EP-distributed expert weights, which both TP gates skip by param identity, so no adapter shape under EP+TP is gradient- or save/merge-covered. Train expert LoRA under EP without TP | same |
 | QLoRA / `load_in_4bit` | rejected — the TP loaders materialize plain de-quantized weights | `model_loading/parallel/load_rules.py` |
 | `fsdp_reshard_after_forward` | rejected at `data_parallel_size > 1` — a plain all-gather on TP-sharded DTensor params has no registered sharding strategy | `_reject_fsdp_settings` |
