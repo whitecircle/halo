@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import random
 import time
 import uuid
@@ -20,6 +21,8 @@ from halo.rewards.terms import CHECKLIST_FLAG_CONFIDENCE, View, WhiteCircleTerm
 if TYPE_CHECKING:
     from whitecircle import AsyncWhiteCircle
     from whitecircle.types import Event, EventResult
+
+logger = logging.getLogger(__name__)
 
 API_KEY_VARIABLE = "WHITECIRCLE_API_KEY"
 # The API's cap on the events of one request.
@@ -134,7 +137,9 @@ class _EventPacer:
                     return min(remaining, MAX_EVENTS_PER_REQUEST)
                 now = time.monotonic()
                 if now < self._blocked_until:
-                    await asyncio.sleep(self._blocked_until - now)
+                    wait = self._blocked_until - now
+                    logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, remaining)
+                    await asyncio.sleep(wait)
                     continue
                 window = self._pace_window
                 cutoff = now - window
@@ -147,10 +152,12 @@ class _EventPacer:
                 needed = len(self._timestamps) + take - limit
                 expire_idx = min(needed, len(self._timestamps)) - 1
                 wait = max(0.0, self._timestamps[expire_idx] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
+                logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, take)
                 await asyncio.sleep(wait)
 
-    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> None:
-        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count."""
+    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count, returning
+        the active cooldown wait in seconds when ``rate_limited`` is true (else ``0.0``)."""
         now = time.monotonic()
         raw_rate_limit = getattr(batch, "rate_limit", None)
         header = raw_rate_limit if raw_rate_limit is not None and raw_rate_limit.limit > 0 else None
@@ -163,7 +170,7 @@ class _EventPacer:
 
         if rate_limited:
             if now < self._rate_limit_blocked_until:
-                return
+                return max(0.0, self._blocked_until - now)
             self._clean_windows = 0
             self._last_clean_window = None
             self._rate_limit_streak += 1
@@ -200,7 +207,7 @@ class _EventPacer:
             self._rate_limit_blocked_until = now + cooldown
             self._blocked_until = max(self._blocked_until, self._rate_limit_blocked_until)
             self._timestamps.clear()
-            return
+            return cooldown
 
         if header is not None and self._limit is None:
             self._limit = self._cap
@@ -230,6 +237,7 @@ class _EventPacer:
                 missing = max(0, int(header.limit) - int(header.remaining)) - len(self._timestamps)
                 if missing > 0:
                     self._timestamps.extend([now] * missing)
+        return 0.0
 
 
 def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
@@ -308,7 +316,7 @@ class WhiteCircleScorer(Scorer):
                         chunk = events[idx : idx + take]
                         batch = await client.events.check_many(chunk, external_session_id=session)
                         rate_limited = [result for result in batch.results if _is_rate_limited(result)]
-                        self._pacer.observe(
+                        cooldown = self._pacer.observe(
                             batch,
                             rate_limited=bool(rate_limited),
                             ok_count=len(batch.results) - len(rate_limited),
@@ -317,6 +325,16 @@ class WhiteCircleScorer(Scorer):
                             if attempt >= self.term.max_retries:
                                 note = next((result.note for result in rate_limited if result.note), None)
                                 raise ValueError(f"no verdict (status 'failed'): {note}")
+                            logger.info(
+                                "%s: rate-limited on %d/%d events; resending %d events (attempt %d/%d, wait %.2fs)",
+                                self.term.owner,
+                                len(rate_limited),
+                                len(chunk),
+                                len(events),
+                                attempt + 1,
+                                self.term.max_retries,
+                                cooldown,
+                            )
                             break
                         failed = [result for result in batch.results if result.status == "failed"]
                         if failed:

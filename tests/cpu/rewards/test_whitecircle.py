@@ -406,8 +406,9 @@ def _fixed_window_rate_limiter(clock: _VirtualClock, *, limit: int = 5, with_hea
     return handler
 
 
-def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server, monkeypatch):
+def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server, monkeypatch, caplog):
     clock = _install_virtual_clock(monkeypatch)
+    caplog.set_level(logging.INFO, logger=whitecircle.__name__)
     sample = ScoringSample(
         prompt=[{"role": "user", "content": "Email Bob."}],
         completion=[
@@ -453,6 +454,12 @@ def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server
     assert [e["event_id"] for e in bodies[1]["events"]] == ["e0", "e1"]
     assert [e["event_id"] for e in bodies[2]["events"]] == ["e2", "e3"]
     assert len(clock.sleeps) == 2 and all(wait > whitecircle._EVENT_RATE_LIMIT_WINDOW_S for wait in clock.sleeps)
+    messages = [record.getMessage() for record in caplog.records if record.name == whitecircle.__name__]
+    resend_logs = [m for m in messages if "resending 4 events" in m]
+    wait_logs = [m for m in messages if "pacer waiting" in m]
+    assert len(resend_logs) == 1 and "attempt 1/2" in resend_logs[0] and "wait " in resend_logs[0]
+    assert len(wait_logs) == 2 and any("4 events" in m for m in wait_logs) and any("2 events" in m for m in wait_logs)
+    assert all(KEY not in m and "env_test" not in m for m in messages)
 
 
 def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_failures(server, monkeypatch):
