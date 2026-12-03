@@ -285,9 +285,9 @@ with sandbox.open_session() as session:
 On `local`, `bubblewrap`, `modal` and `baseten`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal` and `baseten` apply it in the sandbox before the next call):
 
 - what the run added goes, at any depth of the prepared tree;
-- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input it changed is written again by the reset from what was written;
+- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input it changed is written again by the reset from what was written, whatever spelling of its path wrote it;
 - an unchanged entry stays, and each prepared directory, the working one included, gets its mode, extended attributes and times back;
-- an entry that cannot be examined counts as changed, and nothing under a changed entry is looked at, so nothing a run leaves makes the reset fail.
+- an entry that cannot be examined, such as one nested past `PATH_MAX`, is left out of what a prepare records and counts as changed, and nothing under a changed entry is looked at, so nothing a run leaves makes the prepare or the reset fail.
 
 `environment_kwargs` carries `sandbox_backend`, `sandbox_url` and `sandbox_options`, the executor's constructor arguments (`memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb`, bubblewrap's `allow_network` / `extra_ro_binds`, Modal's and Baseten's options). From Python they also go through `sandbox=`:
 

@@ -529,6 +529,38 @@ def test_a_tree_nested_past_the_recursion_limit_is_graded_and_removed(backend, m
         shutil.rmtree(base, ignore_errors=True)
 
 
+_LONG_NAME = "d" * 240
+# Prints how deep the chain of _LONG_NAME reaches; on "nest", nests it 18 levels deeper by relative names, past the
+# PATH_MAX of any absolute path.
+_NEST_PAST_PATH_MAX = (
+    f"import os, sys\nname = {_LONG_NAME!r}\ndepth = 0\n"
+    "while os.path.isdir(name):\n    os.chdir(name)\n    depth += 1\n"
+    "if sys.stdin.read() == 'nest':\n    for _ in range(18):\n        os.mkdir(name)\n        os.chdir(name)\n"
+    "print(depth)\n"
+)
+
+
+@pytest.mark.parametrize("backend", ["local", "bubblewrap"])
+def test_a_tree_nested_past_path_max_breaks_no_later_turn(backend, monkeypatch):
+    """The next turn's prepare records a tree whose deepest entries no absolute path reaches, and a reset lists it:
+    an entry neither can stat is left unprepared and the reset removes it, never an error out of a later turn."""
+    base = tempfile.mkdtemp()
+    os.chmod(base, 0o711)
+    monkeypatch.setattr(tempfile, "tempdir", base)
+    try:
+        with _executor(backend).open_session() as session:
+            assert session.run(_NEST_PAST_PATH_MAX, stdin="nest").stdout == "0\n"
+            assert session.run(_NEST_PAST_PATH_MAX).stdout == "18\n"
+            session.reset_to_prepared()
+            kept = session.run(_NEST_PAST_PATH_MAX)
+            assert kept.ok, kept
+            deepest = os.path.join(session.workdir, *[_LONG_NAME] * int(kept.stdout))
+            assert os.path.isdir(deepest), "the reset removes every level no absolute path reaches"
+        assert os.listdir(base) == [], "the nested working directory is removed"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_closing_a_session_never_raises(tmp_path, monkeypatch):
     """What the removal cannot delete stays on disk; the episode's cleanup goes on."""
 

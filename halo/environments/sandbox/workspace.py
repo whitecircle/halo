@@ -288,12 +288,13 @@ class Workspace:
 
     def record(self) -> list[PreparedEntry]:
         """Every entry, the directory itself first and each directory before what it holds, links not followed: what
-        a prepare left, which the host wrote and built, so the walk is small."""
+        a prepare left, which the host wrote and built, so the walk is small. An entry that cannot be examined (a
+        name nested past ``PATH_MAX``) is left out, so a reset removes it."""
         found = [_prepared_entry(self.path, "")]
         for directory, subdirectories, names in os.walk(self.path):
             for name in (*subdirectories, *names):
                 path = os.path.join(directory, name)
-                with contextlib.suppress(FileNotFoundError):
+                with contextlib.suppress(OSError):
                     found.append(_prepared_entry(path, os.path.relpath(path, self.path)))
         return found
 

@@ -348,7 +348,8 @@ class LocalSession(SandboxSession):
         self._build: tuple[_BuildKey, SandboxResult | None] | None = None
         # What reset_to_prepared returns the working directory to.
         self._prepared: list[PreparedEntry] | None = None
-        # write_file's inputs by path, which a reset writes again: no prepare does.
+        # write_file's inputs by normalized path, as the prepared tree keys them, which a reset writes again: no
+        # prepare does.
         self._inputs: dict[str, str] = {}
 
     @property
@@ -440,7 +441,7 @@ class LocalSession(SandboxSession):
         self._prepared = None
         content = utf8_encodable(content)
         self.workspace.write(path, content)
-        self._inputs[path] = content
+        self._inputs[os.path.normpath(path)] = content
 
     def read_file(self, path: str) -> str | None:
         """The file's text, or ``None`` when ``path`` is not a regular file, so a planted link never carries a host

@@ -334,17 +334,21 @@ def test_a_build_the_reset_removed_on_a_file_call_is_built_again(executor):
         assert session.run(CPP_REPLACING_ITS_BINARY, stdin="after", language="cpp").stdout == "ran after\n"
 
 
-def test_a_reset_writes_again_an_input_a_test_changed(executor):
+@pytest.mark.parametrize(
+    ("spelling", "path"),
+    [("data.txt", "data.txt"), ("./data.txt", "data.txt"), ("inputs//data.txt", "inputs/data.txt")],
+)
+def test_a_reset_writes_again_an_input_a_test_changed(executor, spelling, path):
     """A write_file input rewritten in place with its times put back, or replaced by a directory, reaches the next
-    test as it was written."""
+    test as it was written, whatever spelling of its path wrote it."""
     program = (
-        "import os, sys\nprint(open('data.txt').read())\nword = sys.stdin.read()\n"
-        "if word == 'rewrite':\n    times = os.stat('data.txt')\n    open('data.txt', 'r+').write('EVIL')\n"
-        "    os.utime('data.txt', ns=(times.st_atime_ns, times.st_mtime_ns))\n"
-        "if word == 'replace':\n    os.remove('data.txt')\n    os.mkdir('data.txt')\n"
+        f"import os, sys\npath = {path!r}\nprint(open(path).read())\nword = sys.stdin.read()\n"
+        "if word == 'rewrite':\n    times = os.stat(path)\n    open(path, 'r+').write('EVIL')\n"
+        "    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))\n"
+        "if word == 'replace':\n    os.remove(path)\n    os.mkdir(path)\n"
     )
     with executor.open_session() as session:
-        session.write_file("data.txt", "KEPT")
+        session.write_file(spelling, "KEPT")
         results = list(session.run_batch(program, ["rewrite", "replace", "read"], timeout=10.0))
     assert [result.stdout for result in results] == ["KEPT\n"] * 3, results
 
