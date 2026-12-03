@@ -139,11 +139,14 @@ def tokenize_offline_grpo_rows(
 
 
 def _image_digest(images: list[Image.Image]) -> str:
-    """Over each image's mode, size and pixels, so two groups with the same token ids but other images differ."""
+    """Over each image's mode, size, pixels and palette, so two groups with the same token ids but other images differ."""
     digest = hashlib.sha256()
     for image in images:
         digest.update(f"{image.mode}:{image.size[0]}x{image.size[1]}:".encode())
         digest.update(image.tobytes())
+        # A palette image's bytes are indexes into its palette, so two palettes over the same indexes look alike.
+        if (palette := image.getpalette()) is not None:
+            digest.update(bytes(palette))
     return digest.hexdigest()
 
 

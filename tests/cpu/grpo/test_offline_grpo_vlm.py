@@ -5,10 +5,12 @@ that tells two images apart, and the construction refusal of a batch the per-row
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
+from PIL import Image
 from tokenizers.processors import TemplateProcessing
 from transformers import Qwen3Config
 
@@ -141,6 +143,22 @@ def test_the_same_tokens_beside_another_image_take_another_reference_identity():
         assert first[column] == second[column]
     assert _reference_digests(first) != _reference_digests(second)
     assert set(_token_row_keys(first)).isdisjoint(_token_row_keys(second))
+
+
+def _palette_image(palette: list[int]) -> Image.Image:
+    indexes = np.random.RandomState(0).randint(0, len(palette) // 3, 56 * 56).astype("uint8")
+    image = Image.frombytes("P", (56, 56), indexes.tobytes())
+    image.putpalette(palette)
+    return image
+
+
+def test_palette_images_over_the_same_indexes_take_another_reference_identity():
+    """A palette image's pixel bytes are its indexes, so the digest has to read the palette too."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    colors = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    first, second = (vlm_rows(processor, [image_group(_palette_image(palette))]) for palette in (colors, colors[::-1]))
+    assert first["images"][0][0].mode == "P"
+    assert _reference_digests(first) != _reference_digests(second)
 
 
 def test_a_text_runs_reference_identity_is_its_token_digests():

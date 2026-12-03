@@ -110,9 +110,9 @@ def _completion_logps(trainer, batch, *, chunked: bool, zero_pixels: bool = Fals
     return logps.float()[batch["completion_attention_mask"].bool()]
 
 
-def _max_across_ranks(*values: float) -> list[float]:
+def _reduce_across_ranks(op: dist.ReduceOp, *values: float) -> list[float]:
     tensor = torch.tensor(values, device=torch.cuda.current_device())
-    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    dist.all_reduce(tensor, op=op)
     return tensor.tolist()
 
 
@@ -160,8 +160,11 @@ def run(ctx):
     chunked = _completion_logps(trainer, batch, chunked=True)
     blind = _completion_logps(trainer, batch, chunked=ARGS.chunked, zero_pixels=True)
     trained_path = chunked if ARGS.chunked else full
-    mean_diff, max_diff = _max_across_ranks((chunked - full).abs().mean().item(), (chunked - full).abs().max().item())
-    (pixels_moved,) = _max_across_ranks((trained_path - blind).abs().mean().item())
+    mean_diff, max_diff = _reduce_across_ranks(
+        dist.ReduceOp.MAX, (chunked - full).abs().mean().item(), (chunked - full).abs().max().item()
+    )
+    # The rank the pixels moved least, so one rank whose scorer ignores its images fails the run.
+    (pixels_moved,) = _reduce_across_ranks(dist.ReduceOp.MIN, (trained_path - blind).abs().mean().item())
     log(f"  chunked vs full: mean {mean_diff:.3e}, max {max_diff:.3e}; zeroed pixels move {pixels_moved:.3e}")
     checks = {
         "chunked_matches_full_logits": mean_diff < PARITY_MEAN_TOL and max_diff < PARITY_MAX_TOL,
