@@ -65,8 +65,8 @@ def require_whitecircle():
 
 
 def _api_key() -> str:
-    key = env_str(API_KEY_VARIABLE)
-    if not key or not key.strip():
+    key = (env_str(API_KEY_VARIABLE) or "").strip()
+    if not key:
         raise RuntimeError(f"whitecircle reward term: no API key — set {API_KEY_VARIABLE}")
     return key
 
@@ -233,7 +233,7 @@ class _EventPacer:
 
 
 def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
-    key = (region, hashlib.sha256(api_key.strip().encode()).digest())
+    key = (region, hashlib.sha256(api_key.encode()).digest())
     pacer = _pacers.get(key)
     if pacer is None:
         pacer = _EventPacer()

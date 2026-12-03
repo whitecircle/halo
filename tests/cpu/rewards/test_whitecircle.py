@@ -704,6 +704,11 @@ def test_event_pacer_shared_per_process_by_region_and_api_key(server, monkeypatc
     # Registry keys hash the API key so no plaintext secret sits in module state.
     assert all(KEY not in repr(k) for k in whitecircle._pacers)
 
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, f"  {KEY}  ")
+    assert whitecircle._api_key() == KEY
+    scorer_padded = WhiteCircleScorer(WhiteCircleTerm(name="p", environment_id="env_test", region="us"))
+    assert scorer_padded._pacer is scorer_a._pacer
+
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-other-key")
     scorer_other_key = WhiteCircleScorer(WhiteCircleTerm(name="c", environment_id="env_test", region="us"))
     assert scorer_other_key._pacer is not scorer_a._pacer
