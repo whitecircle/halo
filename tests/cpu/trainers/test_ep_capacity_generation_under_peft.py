@@ -190,6 +190,24 @@ def test_construction_refuses_a_head_lora_on_a_tied_pair_beside_expert_lora(tmp_
         _trainer(tmp_path, model, head_lora, parallelism=parallelism)
 
 
+@pytest.mark.parametrize("module_name", ["lm_head", "embed_tokens"])
+def test_construction_requires_merged_save_for_a_tied_copy_beside_expert_lora(tmp_path, module_name):
+    model = _ep_patched_model(_EXPERT_LORA)
+    head = model.get_output_embeddings()
+    assert head is not None and model.get_input_embeddings().weight is head.weight, "premise: the pair is tied"
+    full_copy = LoraConfig(
+        r=_EXPERT_LORA_SCALE["r"],
+        lora_alpha=_EXPERT_LORA_SCALE["lora_alpha"],
+        target_modules=["q_proj"],
+        modules_to_save=[module_name],
+        task_type="CAUSAL_LM",
+    )
+    parallelism = {"expert_lora": _EXPERT_LORA, "merge_expert_lora_on_save": False}
+
+    with pytest.raises(ValueError, match=rf"{module_name}.*merge_expert_lora_on_save: true"):
+        _trainer(tmp_path, model, full_copy, parallelism=parallelism)
+
+
 def test_construction_takes_the_head_as_a_full_copy_under_the_merged_save(tmp_path):
     full_copy = LoraConfig(
         **_EXPERT_LORA_SCALE, target_modules=["q_proj"], modules_to_save=["lm_head"], task_type="CAUSAL_LM"
