@@ -40,16 +40,29 @@ corpus test split comes from the sources that ship one, and only a corpus where 
 to a placeholder cut from its own train rows (set `test_size` to carve a held-out split from every
 source instead).
 
-`_normalize_dataset_schema` (`halo/data/sources/corpus.py`) keeps the intersection over train and
-test together: a column missing from any dataset, or whose feature type differs across them, is
-dropped, with no fixed allowlist.
+Before the ratios apply, the entries agree on the type of each column every train and test split holds,
+and of each declared render column (`_agree_column_types`, `halo/data/sources/corpus.py`). Where the
+splits type such a column differently, the ones off the common type are rewritten under it by a cached
+coordinated map, and every value reads back unchanged. A key that is null in every row of one entry
+(Arrow's `null` type) takes the other entries' type. Dicts whose keys differ from one entry to another
+become `Json`, as the JSON loader types them within one file ([Dataset maps](#dataset-maps)), and so
+does any place where one entry already holds `Json`. So a file where only some turns carry `thinking`
+(`List(Json)`) joins a file whose turns never do, and each message keeps only its own keys. No common
+type exists where a `Json` join would hold a value whose JSON text does not read back as itself, or
+between two different types such as a string and a list, or an integer and a float. Floats are such
+values, since that text rounds `1e-12` to `0.0`, and so are bytes, dates, images and class labels. Such
+a column stays as each entry types it. A corpus whose entries already agree is not rewritten and keeps
+its cache files.
+
+`_normalize_dataset_schema` then keeps the intersection over train and test together: a column missing
+from any dataset, or still typed differently across them, is dropped, with no fixed allowlist.
 
 The declared render columns are the exception. A declared `conversation_field` must be in every
 entry: a source without it raises, naming that source. `tools_field` and `reasoning_effort_field` may be
-missing from some entries, or held as nulls only (Arrow's `null` type), which get a null-filled column of
-the carrying entry's type, so a mixed corpus keeps its tools and levels. A declared column typed differently
-across the datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather
-than rendering the whole corpus without it.
+missing from some entries, or held as nulls only, which get a null-filled column of the carrying entry's
+type, so a mixed corpus keeps its tools and levels. A declared column with no common type across the
+datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather than
+rendering the whole corpus without it.
 
 The rows a ratio keeps are drawn without replacement from `numpy.random.default_rng(seed)` (PCG64),
 with seed `42`, `+1` for the `test` split and stepped per list entry, so every rank selects the same rows
@@ -324,6 +337,13 @@ its first `writer_batch_size` rows, 1,000 by default, or the first batch of a ba
 holds only None or empty lists there and the other shape after it raises a `TypeError` that names it,
 though at more workers the same map can pass. Return that shape from the first row on, such as `""` for
 a dropped prompt, or pass `features=` to such a map.
+
+A column a map adds under a new name is typed the same way, by each worker from its own first rows. A
+message list copied there takes the struct of the keys those rows hold. Messages whose keys differ, or a
+key that is null in all of one worker's first rows, then give the workers types that do not concatenate,
+or a type that a later batch does not cast to. Online GRPO's map writes the prompt messages to
+`conversation` under `features=`, as `List(Json)`, so each message keeps its own keys at any worker
+count.
 
 ## Chat templates
 

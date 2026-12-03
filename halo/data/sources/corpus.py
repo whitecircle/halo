@@ -1,10 +1,16 @@
 """Multi-dataset corpora: per-entry ratios and subsets, one schema over every entry, and train/test concatenation."""
 
 from collections.abc import Mapping
+from functools import partial
+from typing import Any
 
 import numpy as np
-from datasets import Dataset, DatasetDict, Value, concatenate_datasets
+import pyarrow as pa
+from datasets import Dataset, DatasetDict, Features, Json, LargeList, List, Value, concatenate_datasets
+from datasets.utils.json import ujson_dumps
 
+from halo.data.pipeline.coordinated_map import coordinated_map
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, stamp_cache_key
 from halo.data.render_columns import (
     drop_empty_conversation_rows,
     has_render_column,
@@ -12,7 +18,7 @@ from halo.data.render_columns import (
     reject_missing_render_column,
     resolve_declared_render_columns,
 )
-from halo.data.sources.paths import reject_partial_splits
+from halo.data.sources.paths import TRAIN_TEST_SPLITS, reject_partial_splits
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -106,6 +112,111 @@ def _reject_template_column_nowhere(paths: list, datasets: list, knob: str, colu
         )
 
 
+def _holds_json(feature: Any) -> bool:
+    """Whether every value of ``feature`` reads back as itself from its JSON text: no float, which that text rounds
+    (``1e-12`` reads back ``0.0``), and no binary, date, image or class label inside."""
+    if isinstance(feature, Json):
+        return True
+    if isinstance(feature, Value):
+        return feature.dtype in {"null", "bool", "string", "large_string"} or pa.types.is_integer(feature.pa_type)
+    if isinstance(feature, (List, LargeList)):
+        return _holds_json(feature.feature)
+    return isinstance(feature, dict) and all(_holds_json(field) for field in feature.values())
+
+
+def _is_null_feature(feature: Any) -> bool:
+    return isinstance(feature, Value) and feature.dtype == "null"
+
+
+def _agreed_feature(features: list[Any]) -> Any | None:
+    """The one feature every value of ``features`` reads back under as itself, or None where no feature does. A null
+    feature takes the others' type, a ``Json`` node takes any value at its place, and dicts that differ in keys become
+    ``Json``, as the JSON loader types them within one file."""
+    typed = [feature for feature in features if not _is_null_feature(feature)]
+    if not typed:
+        return features[0]
+    first = typed[0]
+    if all(feature == first for feature in typed):
+        return first
+    dicts = all(isinstance(feature, dict) for feature in typed)
+    if any(isinstance(feature, Json) for feature in typed) or (dicts and len({frozenset(f) for f in typed}) > 1):
+        return Json() if all(_holds_json(feature) for feature in typed) else None
+    if dicts:
+        fields = {name: _agreed_feature([feature[name] for feature in typed]) for name in first}
+        return None if any(field is None for field in fields.values()) else fields
+    if isinstance(first, List) and all(isinstance(f, List) and f.length == first.length for f in typed):
+        item = _agreed_feature([feature.feature for feature in typed])
+        return None if item is None else List(item, length=first.length)
+    return None
+
+
+def _json_text(value: Any, feature: Any) -> Any:
+    """``value`` with the value at each ``Json`` node of ``feature`` as its JSON text, which ``datasets`` stores as it
+    is: a str of JSON text given to a ``Json`` node would read back as the value it parses to."""
+    if value is None:
+        return None
+    if isinstance(feature, Json):
+        return ujson_dumps(value)
+    if isinstance(feature, (List, LargeList)):
+        return [_json_text(item, feature.feature) for item in value]
+    if isinstance(feature, dict):
+        return {name: _json_text(value.get(name), field) for name, field in feature.items()}
+    return value
+
+
+def _retyped_columns(*columns: list, targets: Mapping[str, Any]) -> dict[str, list]:
+    return {
+        name: [_json_text(value, feature) for value in values]
+        for (name, feature), values in zip(targets.items(), columns, strict=True)
+    }
+
+
+def _retyped_split(split: Dataset, targets: Mapping[str, Any], source: str) -> Dataset:
+    """COLLECTIVE: ``split`` with each column of ``targets`` rewritten under the feature it maps to, every value
+    reading back as it did."""
+    if getattr(split, CACHE_KEY_ATTR, None) is None:
+        # Unstamped, the cache name reads the file paths and row count, which an in-place re-save keeps.
+        stamp_cache_key(split, split._fingerprint)
+    return coordinated_map(
+        split,
+        partial(_retyped_columns, targets=targets),
+        desc=f"Typing {list(targets)} of {source} as the other datasets do",
+        num_proc=None,
+        cache_key_extras={name: str(feature) for name, feature in targets.items()},
+        batched=True,
+        input_columns=list(targets),
+        features=Features({**split.features, **targets}),
+    )
+
+
+def _agree_column_types(paths: list[str], datasets: list[DatasetDict], declared_columns: Mapping[str, str]) -> None:
+    """COLLECTIVE: in place, each column every train and test split holds, and each declared one, at the one feature
+    :func:`_agreed_feature` finds over the splits holding it, the splits typing it otherwise rewritten. A column with
+    no such feature stays as each split types it, for the pin to refuse or the intersection to drop. So does a column
+    whose splits differ only where one holds nothing but nulls, which the pin fills."""
+    splits = {
+        (entry, name): entry_ds[name]
+        for entry, entry_ds in enumerate(datasets)
+        for name in TRAIN_TEST_SPLITS
+        if name in entry_ds
+    }
+    shared = set.intersection(*(set(split.column_names) for split in splits.values()))
+    first = next(iter(splits.values()))
+    targets: dict[tuple[int, str], dict[str, Any]] = {}
+    for column in dict.fromkeys([*(c for c in first.column_names if c in shared), *declared_columns.values()]):
+        held = {key: split.features[column] for key, split in splits.items() if column in split.column_names}
+        if len({str(feature) for feature in held.values() if not _is_null_feature(feature)}) < 2:
+            continue
+        agreed = _agreed_feature(list(held.values()))
+        if agreed is None:
+            continue
+        for key, feature in held.items():
+            if str(feature) != str(agreed):
+                targets.setdefault(key, {})[column] = agreed
+    for (entry, name), split_targets in targets.items():
+        datasets[entry][name] = _retyped_split(datasets[entry][name], split_targets, f"{paths[entry]} ({name})")
+
+
 def _find_common_columns(datasets):
     """Columns every dataset carries with one feature type, in the first's order. A list: the order becomes the
     concatenation's column order, which maps keying on ``column_names`` read; a set's is hash-randomized per rank."""
@@ -129,7 +240,8 @@ def _null_column(dataset: Dataset, column: str, feature) -> Dataset:
     """``dataset`` with ``column`` all null at ``feature``, in place of any it holds."""
     if column in dataset.column_names:
         dataset = dataset.remove_columns(column)
-    return dataset.add_column(column, [None] * len(dataset), feature=feature)
+    # Cast from Arrow's null type: Arrow builds no array of a ``Json`` feature from Python None values.
+    return dataset.add_column(column, [None] * len(dataset)).cast_column(column, feature)
 
 
 def _pin_declared_columns(
@@ -152,8 +264,10 @@ def _pin_declared_columns(
         if len(typed) > 1:
             held = "; ".join(f"{key} in {sorted(holders[key])}" for key in typed)
             raise ValueError(
-                f"{knob}='{column}' is a type mismatch across the configured datasets ({held}): the concatenation "
-                f"would drop the column from every row. Store it with one type in every dataset."
+                f"{knob}='{column}' is a type mismatch across the configured datasets ({held}), and no one type holds "
+                f"every dataset's values: the concatenation would drop the column from every row. Store it with one "
+                f"type in every dataset: one shape (a string or a list) and one type per field everywhere, and a "
+                f"float, bytes or date field as text where another dataset's dicts differ in keys."
             )
         target = typed[0] if typed else untyped
         datasets = [
@@ -239,8 +353,8 @@ def build_corpus(
     template_columns: Mapping[str, str | None],
 ) -> DatasetDict:
     """One train/test ``DatasetDict``. Each entry is checked and filtered on its own, so a refusal names the offending
-    dataset; declared render columns are pinned through the concatenation. ``template_columns`` maps each optional
-    template knob to the column it names."""
+    dataset; the entries agree on each shared column's type, and declared render columns are pinned through the
+    concatenation. ``template_columns`` maps each optional template knob to the column it names."""
     declared_render_columns = resolve_declared_render_columns(
         conversation_knob, conversation_field if conversation_declared else None, template_columns
     )
@@ -256,6 +370,8 @@ def build_corpus(
     for knob, column in template_columns.items():
         if column:
             _reject_template_column_nowhere(paths, datasets, knob, column)
+    # Before the subsets, whose selections a retyping map's cache name would not tell apart.
+    _agree_column_types(paths, datasets, declared_render_columns)
 
     subsets = [
         subset_dataset_dict(entry_ds, ratio, seed + i)

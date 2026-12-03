@@ -2,6 +2,7 @@
 """RLVR online GRPO against a vLLM server, scored by the config's ``rewards`` terms. Modes: EP, TP, ETP (no CP); the
 rollout server takes its own GPUs, so size the launch to the remaining ones."""
 
+from datasets import Features, Json, List, Value
 from trl import GRPOConfig
 
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
@@ -103,6 +104,39 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
     return process_for_rlvr
 
 
+def rlvr_map_features() -> Features:
+    """The RLVR map's columns, pinned: ``datasets`` would type ``conversation``, a column the map adds, from each
+    worker's first rows, so messages that differ in keys, or a key null in all of a worker's first rows, give workers
+    types that do not concatenate. Under ``List(Json)`` each message keeps the keys it has."""
+    return Features({"prompt": Value("string"), "conversation": List(Json()), "answer": Value("string")})
+
+
+def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
+    """COLLECTIVE: each split's rows as :func:`build_rlvr_row_fn` renders them, in the columns of
+    :func:`rlvr_map_features` alone, the rows over ``max_prompt_length`` dropped."""
+    features = rlvr_map_features()
+    # Read off every split: a column one split holds and the pinned schema does not name fails that split's writer.
+    held = dict.fromkeys(column for split in ds.values() for column in split.column_names)
+    return coordinated_map_and_filter(
+        ds,
+        build_rlvr_row_fn(args, tokenizer),
+        filter_field="prompt",
+        remove_columns=[column for column in held if column not in features],
+        desc="Processing dataset for RLVR Online GRPO",
+        cache_key_extras={
+            "system_prompt": args.system_prompt,
+            **template_column_kwargs(args),
+            "prompt_field": args.prompt_field,
+            "answer_field": args.answer_field,
+            "max_prompt_length": args.max_prompt_length,
+            # Steers the prompt at map time, and the closure holding it is a dataclass the cache
+            # fingerprint skips, so a changed effort would otherwise reuse the old rendering.
+            "reasoning_effort": args.reasoning_effort,
+        },
+        features=features,
+    )
+
+
 def main():
     args, grpo_config, model_config, dist_args = parse_script_args(
         OnlineGRPOScriptArguments, GRPOConfig, ModelArguments, ParallelismArguments
@@ -181,26 +215,7 @@ def main():
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     log_model_info(model, tokenizer)
 
-    original_columns = list(ds["train"].column_names)
-    columns_to_remove = [col for col in original_columns if col not in ["prompt", "conversation", "answer"]]
-
-    processed_ds = coordinated_map_and_filter(
-        ds,
-        build_rlvr_row_fn(args, tokenizer),
-        filter_field="prompt",
-        remove_columns=columns_to_remove,
-        desc="Processing dataset for RLVR Online GRPO",
-        cache_key_extras={
-            "system_prompt": args.system_prompt,
-            **template_column_kwargs(args),
-            "prompt_field": args.prompt_field,
-            "answer_field": args.answer_field,
-            "max_prompt_length": args.max_prompt_length,
-            # Steers the prompt at map time, and the closure holding it is a dataclass the cache
-            # fingerprint skips, so a changed effort would otherwise reuse the old rendering.
-            "reasoning_effort": args.reasoning_effort,
-        },
-    )
+    processed_ds = process_dataset(args, tokenizer, ds)
 
     train_dataset = processed_ds["train"]
     eval_dataset = processed_ds.get("test", None)

@@ -443,8 +443,9 @@ def coordinated_map_and_filter(
     remove_columns: list[str] | None = None,
     desc: str | None = None,
     cache_key_extras: dict | None = None,
+    **map_kwargs,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: :func:`coordinated_map`, then a filter dropping the rejection rows."""
+    """COLLECTIVE: :func:`coordinated_map`, given ``map_kwargs`` too, then a filter dropping the rejection rows."""
     original_size = dataset_total_size(dataset)
 
     processed = coordinated_map(
@@ -454,6 +455,7 @@ def coordinated_map_and_filter(
         num_proc=num_proc,
         remove_columns=remove_columns,
         cache_key_extras=cache_key_extras,
+        **map_kwargs,
     )
 
     filtered = coordinated_filter(
