@@ -50,7 +50,7 @@ SCANNED_FILES = sorted({path for paths in FILES_BY_TREE.values() for path in pat
 
 # A version token, and what may sit between it and the package name. ``<`` is absent: an exclusive upper bound is the
 # pin's own range end.
-_VERSION = r"v?(\d+\.\d+(?:\.\d+)?)"
+_VERSION = r"v?(\d+\.\d+(?:\.\d+)?(?:\.?(?:post|rc|dev)\d+)*)"
 _LEAD = r"(?:[\s~^=≥:|`-]|>=|>|==|=)*"
 
 # Anchored on a non-word boundary so ``flash_attn`` does not match ``attn``.
@@ -336,8 +336,8 @@ def test_image_tags_agree_with_the_dockerfile_args():
     for path in sorted({REPO_ROOT / "Makefile", *SCANNED_FILES}):
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             for image, versions in expected.items():
-                # The Inkling 2 tag is a development build (``0.1.dev25249``).
-                for tagged in re.findall(rf"{image}-(\d+(?:\.\d+)*(?:\.?(?:post|rc|dev)\d+)?)", line):
+                # A prerelease can also carry a development suffix, as the pinned Inkling 2 build does.
+                for tagged in re.findall(rf"{image}-(\d+(?:\.\d+)*(?:\.?(?:post|rc|dev)\d+)*)", line):
                     if tagged in versions:
                         found[image, tagged] += 1
                     else:

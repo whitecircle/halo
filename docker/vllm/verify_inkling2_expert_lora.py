@@ -15,10 +15,10 @@ import types
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import init_distributed_environment, initialize_model_parallel
-from vllm.models.inkling2.lora import Inkling2MoEWithLoRA
-from vllm.models.inkling2.moe import Inkling2Experts, Inkling2Gate
-from vllm.models.inkling2.ops.moe import route
-from vllm.models.inkling2.ops.mxfp8 import mxfp8_quantize
+from vllm.models.inkling2.nvidia.lora import Inkling2MoEWithLoRA
+from vllm.models.inkling2.nvidia.moe import Inkling2Experts, Inkling2Gate
+from vllm.models.inkling2.nvidia.ops.moe import route
+from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
 
 CONFIG = types.SimpleNamespace(
     hidden_size=4608,

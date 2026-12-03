@@ -68,8 +68,7 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
   mistake.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
   `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.0` and `:sglang-0.5.22-1.3.0`.
-  Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
-  `:vllm-0.1.dev25249-1.3.0`.
+  For this checkout, build Inkling 2's server with `make build-vllm-inkling2`; its new pin is not yet published.
 
 A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
 moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.

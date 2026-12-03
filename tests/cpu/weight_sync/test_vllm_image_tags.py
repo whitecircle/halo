@@ -196,6 +196,27 @@ def test_the_build_asserts_the_engine_build_of_the_tag_it_builds():
     assert "    check_engine_build(engine, pinned_build)\n" in script and "    check_model_runner_v2,\n" in script
 
 
+@pytest.mark.parametrize("python_version", ["3.12", "3.14"])
+def test_the_nccl_path_resolves_the_installed_wheel_on_each_python_layout(tmp_path, monkeypatch, python_version):
+    site = tmp_path / "lib" / f"python{python_version}" / "site-packages"
+    wheel = site / "nvidia_nccl_cu13-1.0.dist-info"
+    wheel.mkdir(parents=True)
+    (wheel / "METADATA").write_text("Metadata-Version: 2.1\nName: nvidia-nccl-cu13\nVersion: 1.0\n")
+    library = site / "nvidia/nccl/lib/libnccl.so.2"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    target = tmp_path / "resolved/libnccl.so.2"
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    monkeypatch.setenv("VLLM_NCCL_SO_PATH", str(target))
+    [step] = [
+        run
+        for run in re.findall(r"^RUN ((?:.*\\\n)*.*)$", DOCKERFILE, re.MULTILINE)
+        if "distribution('nvidia-nccl-cu13')" in run
+    ]
+    subprocess.run(["sh", "-c", step], check=True)
+    assert target.is_symlink() and target.resolve() == library
+
+
 @pytest.mark.parametrize("guard_shipped", [True, False], ids=["release", "inkling2"])
 def test_sitecustomize_applies_the_split_guard_only_where_the_image_ships_it(monkeypatch, guard_shipped):
     """The hook table is one file for both tags; the guard's row follows the file the release stage copies."""

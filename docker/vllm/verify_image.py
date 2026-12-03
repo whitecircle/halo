@@ -7,7 +7,7 @@ otherwise surface as a hung group, a silently reverted sync or a wrong serve-tim
 the tag it builds and the engine build that tag pins:
 
     python3 verify_image.py release 0.32.0
-    python3 verify_image.py inkling2 0.1.dev25249+gb974b306f
+    python3 verify_image.py inkling2 0.34.0rc1.dev1133+g647a76866
 """
 
 import asyncio
@@ -20,6 +20,7 @@ import typing
 from importlib.metadata import requires, version
 from unittest.mock import AsyncMock, MagicMock
 
+import torch
 import vllm
 import vllm.envs as envs
 import vllm_image_identity_patch as identity_patch
@@ -132,11 +133,8 @@ def check_weight_transfer_reinit_patch() -> None:
 
 
 def check_weight_transfer_wire_contract(engine: str) -> None:
-    """The wire contract the client speaks: the packed geometry rides the init request (the engine
-    otherwise receives tensor by tensor while the trainer broadcasts packed buffers), an update declares
-    only names, dtypes and shapes, both sides cut chunks at the same byte budget, the consumer reuses its
-    streams (per-call streams strand every sync's receive buffers in the caching allocator), and the
-    routes exist. Any field change fails here, not as a hung group."""
+    """The release's packed wire matches the trainer; the adapter-only Inkling 2 image has its own
+    aligned layout. Both retain the request fields, cached streams and phased routes."""
     init = {f.name: f.default for f in dataclasses.fields(NCCLWeightTransferInitInfo)}
     assert set(init) == {
         "master_address",
@@ -165,7 +163,16 @@ def check_weight_transfer_wire_contract(engine: str) -> None:
     assert "_get_streams(" in consumer and hasattr(packed_tensor._get_streams, "cache_info"), (
         "packed consumer no longer reuses its streams"
     )
-    assert "> target_packed_tensor_size" in consumer, "packed consumer changed its chunk boundary"
+    if engine == RELEASE:
+        assert "> target_packed_tensor_size" in consumer, "packed consumer changed its chunk boundary"
+    else:
+        assert "_Unpacker(" in consumer and "unpacker.layout" in consumer, "packed consumer bypasses its layout"
+        unpacker = packed_tensor._Unpacker(32, views=True)
+        unpacker.feed(["first", "second"], [((3,), torch.float32), ((9,), torch.float32)])
+        assert [(chunk.nbytes, chunk.pieces) for chunk in unpacker.layout] == [
+            (32, [(0, 0, 12, 0), (1, 0, 16, 16)]),
+            (20, [(1, 16, 36, 0)]),
+        ], "Inkling 2 packed layout no longer aligns or splits tensors at the byte budget"
     paths = {getattr(r, "path", None) for r in router.routes}
     required = {
         "/pause",

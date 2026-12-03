@@ -58,7 +58,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     # Inkling 2 is served from vLLM's Inkling 2 build alone, and no other family is.
     IMAGE = EngineImage(tag="halo:vllm-0.32.0", build="0.32.0", make_target="make build-vllm")
     INKLING2_IMAGE = EngineImage(
-        tag="halo:vllm-0.1.dev25249", build="0.1.dev25249+gb974b306f", make_target="make build-vllm-inkling2"
+        tag="halo:vllm-0.34.0rc1.dev1133", build="0.34.0rc1.dev1133+g647a76866", make_target="make build-vllm-inkling2"
     )
     FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types, INKLING2_IMAGE)
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
