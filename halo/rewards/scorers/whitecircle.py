@@ -425,8 +425,9 @@ class WhiteCircleScorer(Scorer):
             else f"{first.event_id} ({event_type})"
         )
         note = next((result.note for result in uncovered if result.note), None)
+        detail = f": {note}" if note else ""
         raise ValueError(
-            f"no policy was checked on event {label}: {note}; "
+            f"no policy was checked on event {label}{detail}; "
             f"select {event_type} events for role 'assistant' in your White Circle policies, "
             f"or add {event_type!r} to allow_unjudged"
         )

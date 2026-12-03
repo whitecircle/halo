@@ -153,19 +153,57 @@ def plan_sync(
     )
 
 
+def _validate_string_list(value: object, *, label: str, allow_empty: bool) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or (not allow_empty and not value)
+        or not all(isinstance(text, str) and text.strip() for text in value)
+    ):
+        kind = "list of non-empty strings" if allow_empty else "non-empty list of non-empty strings"
+        raise SystemExit(f"{label} must be a {kind}")
+    return value
+
+
 def policy_specs(entry: list[dict] | dict) -> list[dict]:
     """A set's policies; a checklist's items as policies named under it, each with the shared allowed content."""
     if isinstance(entry, list):
         return entry
-    shared = entry.get("allowed_content", [])
-    return [
-        {
-            "name": f"{entry['checklist']} · {item['name']}",
-            "flagged_content": item["flagged_content"],
-            "allowed_content": [*item.get("allowed_content", []), *shared],
-        }
-        for item in entry["items"]
-    ]
+    if not isinstance(entry, dict):
+        raise SystemExit("each policy set must be a list of policies or a checklist object")
+    checklist = entry.get("checklist")
+    if not isinstance(checklist, str) or not checklist.strip():
+        raise SystemExit("checklist set must define a non-empty string 'checklist'")
+    shared = _validate_string_list(
+        entry.get("allowed_content", []), label=f"checklist {checklist!r} 'allowed_content'", allow_empty=True
+    )
+    items = entry.get("items")
+    if not isinstance(items, list) or not items:
+        raise SystemExit(f"checklist {checklist!r} must define a non-empty list 'items'")
+    specs: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise SystemExit(f"each item of checklist {checklist!r} must be a JSON object")
+        item_name = item.get("name")
+        if not isinstance(item_name, str) or not item_name.strip():
+            raise SystemExit(f"each item of checklist {checklist!r} must define a non-empty string 'name'")
+        flagged = _validate_string_list(
+            item.get("flagged_content"),
+            label=f"checklist item {item_name!r} 'flagged_content'",
+            allow_empty=False,
+        )
+        allowed = _validate_string_list(
+            item.get("allowed_content", []),
+            label=f"checklist item {item_name!r} 'allowed_content'",
+            allow_empty=True,
+        )
+        specs.append(
+            {
+                "name": f"{checklist} · {item_name}",
+                "flagged_content": flagged,
+                "allowed_content": [*allowed, *shared],
+            }
+        )
+    return specs
 
 
 def _validate_spec(spec: object) -> None:
@@ -174,12 +212,10 @@ def _validate_spec(spec: object) -> None:
     name = spec.get("name")
     if not isinstance(name, str) or not name.strip():
         raise SystemExit("each policy spec must define a non-empty string 'name'")
-    flagged = spec.get("flagged_content")
-    if not isinstance(flagged, list) or not flagged or not all(isinstance(t, str) and t.strip() for t in flagged):
-        raise SystemExit(f"policy {name!r} must define a non-empty list of strings 'flagged_content'")
-    allowed = spec.get("allowed_content", [])
-    if not isinstance(allowed, list) or not all(isinstance(t, str) and t.strip() for t in allowed):
-        raise SystemExit(f"policy {name!r} 'allowed_content' must be a list of non-empty strings")
+    _validate_string_list(spec.get("flagged_content"), label=f"policy {name!r} 'flagged_content'", allow_empty=False)
+    _validate_string_list(
+        spec.get("allowed_content", []), label=f"policy {name!r} 'allowed_content'", allow_empty=True
+    )
     try:
         _rules(spec)
     except Exception as exc:
@@ -254,6 +290,7 @@ def sync(
                 client.policies.delete(policy_id)
         except Exception:
             # Reattach stale ids that still exist so the next run keeps ownership without referencing deleted ones.
+            surviving = stale_in_order
             try:
                 existing_ids = {policy.id for policy in client.policies.list()}
                 surviving = [policy_id for policy_id in stale_in_order if policy_id in existing_ids]
@@ -261,7 +298,7 @@ def sync(
                     client.conditions.update(condition.id, policy_ids=[*kept, *surviving])
             except Exception as reattach_error:
                 print(
-                    f"warning: failed to reattach surviving policies {stale_in_order} to {CONDITION_NAME!r} "
+                    f"warning: failed to reattach surviving policies {surviving} to {CONDITION_NAME!r} "
                     f"({reattach_error}); the next run may refuse them as foreign",
                     file=sys.stderr,
                 )

@@ -923,7 +923,8 @@ def test_a_listed_term_does_not_count_another_terms_policy_as_coverage(server):
     )
     term = WhiteCircleTerm(name="sec", environment_id="env_test", policies=["policy_a"], view="full")
     [result] = _score(term, [sample])
-    assert result.score is None and "no policy was checked" in result.error
+    assert result.score is None and "no policy was checked on event e1 (tool 'send');" in result.error
+    assert ": None" not in result.error
 
     checklist_term = WhiteCircleTerm(name="chk", environment_id="env_test", checklist=["policy_a"], view="full")
     [checklist_result] = _score(checklist_term, [sample])
@@ -1445,6 +1446,34 @@ def test_sync_warns_on_stderr_when_reattach_fails(capsys, monkeypatch):
     err = capsys.readouterr().err
     assert "warning:" in err and "reattach" in err and "list down" in err and "foreign" in err
 
+    # Partial delete + recovery update failure names only the surviving subset, not already-deleted ids.
+    two_sets = {
+        "security": [
+            {"name": "SQL injection", "flagged_content": ["S2"]},
+            {"name": "Command injection", "flagged_content": ["C2"]},
+        ]
+    }
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S1"), "p_cmd": _policy("Command injection", "C1")},
+        [_halo_condition("p_sql", "p_cmd")],
+        fail_delete_of="p_cmd",
+    ) as api:
+        orig_update = api.client.conditions.update
+        update_calls = 0
+
+        def fail_recovery_update(*args, **kwargs):
+            nonlocal update_calls
+            update_calls += 1
+            if update_calls == 2:
+                raise RuntimeError("update down")
+            return orig_update(*args, **kwargs)
+
+        monkeypatch.setattr(api.client.conditions, "update", fail_recovery_update)
+        with pytest.raises(wc.InternalServerError, match="500"):
+            sync(api.client, "env_a", two_sets, dry_run=False)
+    partial_err = capsys.readouterr().err
+    assert "p_cmd" in partial_err and "p_sql" not in partial_err and "update down" in partial_err
+
 
 def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
     other = {"id": "condition_other", "name": "production", "environment_ids": ["env_p"], "policy_ids": ["p_cmd"]}
@@ -1553,6 +1582,28 @@ def test_sync_rejects_invalid_policy_specs_before_any_write_or_dry_run(bad_spec,
         sync(api.client, "env_a", sets, dry_run=dry_run)
     assert api.writes == []
     assert "p_sql" in api.policies and api.conditions[0]["policy_ids"] == ["p_sql"]
+
+
+@pytest.mark.parametrize(
+    "bad_checklist",
+    [
+        {"checklist": "  ", "items": [{"name": "Item", "flagged_content": ["S"]}]},
+        {
+            "checklist": "Safety",
+            "allowed_content": "not a list",
+            "items": [{"name": "Item", "flagged_content": ["S"]}],
+        },
+        {"checklist": "Safety", "items": [{"name": "  ", "flagged_content": ["S"]}]},
+        {"checklist": "Safety", "items": [{"name": "Item", "flagged_content": "not a list"}]},
+        {
+            "checklist": "Safety",
+            "items": [{"name": "Item", "flagged_content": ["S"], "allowed_content": "not a list"}],
+        },
+    ],
+)
+def test_policy_specs_rejects_malformed_checklist_fields(bad_checklist):
+    with pytest.raises(SystemExit):
+        policy_specs(bad_checklist)
 
 
 def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, capsys):
