@@ -348,6 +348,47 @@ async def test_the_pool_and_its_clock_prefer_this_node_and_spill_off_a_busy_one(
     assert spawned == [("clock", affinity), ("actor", affinity), ("actor", affinity)]
 
 
+async def test_start_releases_actors_and_stays_unstarted_when_build_scorers_raises(monkeypatch):
+    killed: list[object] = []
+
+    async def fail_build():
+        raise RuntimeError("missing WHITECIRCLE_API_KEY")
+
+    class _FailingSpawner:
+        def __init__(self, name: str):
+            self.name = name
+
+        def options(self, *, scheduling_strategy):
+            return self
+
+        def remote(self, *args):
+            return SimpleNamespace(name=self.name, build_scorers=SimpleNamespace(remote=fail_build))
+
+    runtime = SimpleNamespace(get_node_id=lambda: "node")
+    monkeypatch.setattr(
+        ray_actors,
+        "ray",
+        SimpleNamespace(is_initialized=lambda: True, get_runtime_context=lambda: runtime, kill=killed.append),
+    )
+    monkeypatch.setattr(ray_actors, "NodeAffinitySchedulingStrategy", lambda **kwargs: kwargs)
+    monkeypatch.setattr(ray_actors, "EnvironmentActor", _FailingSpawner("actor"))
+    monkeypatch.setattr(ray_actors, "_RemoteEnginePauseClock", _FailingSpawner("clock"))
+    manager = ray_actors.RolloutManager(
+        num_workers=2,
+        env_type="react_math",
+        env_config={},
+        server_urls=["http://localhost:8000"],
+        rollout_config=ray_actors.RolloutConfig(),
+        max_concurrent_rollouts=2,
+    )
+
+    with pytest.raises(RuntimeError, match="missing WHITECIRCLE_API_KEY"):
+        await manager.start()
+    assert not manager._started
+    assert manager._actors == [] and manager._actor_pause_clock is None
+    assert [handle.name for handle in killed] == ["actor", "actor", "clock"]
+
+
 def test_rollout_config_defaults():
     """The default values are pinned against ``AsyncRolloutConfig`` in
     ``tests/cpu/config/test_rollout_config_mirror.py``."""

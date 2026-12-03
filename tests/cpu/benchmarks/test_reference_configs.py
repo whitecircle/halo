@@ -18,6 +18,7 @@ from halo.configs.parallelism_arguments import (
     ParallelismArguments,
     parallelism_config_from_args,
     reject_frozen_experts_without_peft_adapters,
+    reject_peft_adapters_under_init_from_scratch,
 )
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
@@ -176,6 +177,7 @@ def _launch_checks(row: dict, config: str, monkeypatch):
     monkeypatch.delenv("NVLINK_DOMAIN_SIZE", raising=False)
     monkeypatch.setattr(peft_setup_module, "fetch_checkpoint_config", _fetch_checkpoint_config)
     reject_frozen_experts_without_peft_adapters(dist_args, model_config)
+    reject_peft_adapters_under_init_from_scratch(dist_args, model_config)
     layouts = [
         parallelism_config_from_args(
             dist_args,

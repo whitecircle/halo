@@ -58,18 +58,19 @@ _DRIVER_FAULT_KEY = "_driver_fault"
 EVAL_STATS_KEY = "_eval_stats"
 
 
-def _serialized_message(message: Message) -> dict[str, Any]:
-    record = message.to_dict()
+def _serialized_message(message: Message, include_reasoning: bool) -> dict[str, Any]:
+    record = message.to_dict(include_thinking=include_reasoning)
     record.update({name: value for name in _SERIALIZED_TURN_FIELDS if (value := getattr(message, name)) is not None})
     return record
 
 
-def serialize_trajectory(traj: Trajectory) -> dict[str, Any]:
-    """Every message, and ``info`` without the row payload and the private ``_``-prefixed grading stamps."""
+def serialize_trajectory(traj: Trajectory, include_reasoning: bool = False) -> dict[str, Any]:
+    """Every message, each turn's reasoning only under ``include_reasoning``, and ``info`` without the row payload and
+    the private ``_``-prefixed grading stamps."""
     info = {k: v for k, v in traj.info.items() if not k.startswith("_") and k != CONTEXT_KEY}
     info["eval_stats"] = traj.info.get(EVAL_STATS_KEY)
     return {
-        "messages": [_serialized_message(m) for m in traj.messages],
+        "messages": [_serialized_message(m, include_reasoning) for m in traj.messages],
         "total_reward": traj.total_reward,
         "done": traj.done,
         "truncated": traj.truncated,
@@ -318,9 +319,11 @@ async def collect_results(
     success_threshold: float = 1.0,
     max_workers: int = 32,
     collect_trajectories: bool = False,
+    include_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """One ``{"group", "id", "samples"}`` result per example. The trainer's turn-cap gate (:func:`efforts_by_level`)
-    runs first, so a bad level refuses the run up front."""
+    runs first, so a bad level refuses the run up front, and a ``seed`` in ``HALO_EVAL_EXTRA_BODY`` raises when
+    ``num_samples > 1``."""
     efforts_by_level(
         env,
         max_tokens=rollout.max_tokens,
@@ -329,6 +332,12 @@ async def collect_results(
         max_answer_tokens=rollout.max_answer_tokens,
     )
     extra_body = resolve_eval_extra_body(env, rollout)
+    if num_samples > 1 and "seed" in extra_body:
+        # Every sample of a row sends the same first request, so one seed makes them one draw.
+        raise ValueError(
+            f"HALO_EVAL_EXTRA_BODY sets seed, which every request of all {num_samples} samples of a row would send, "
+            "so they would come back alike and success@k would measure one sample. Drop seed for --num_samples > 1."
+        )
     tasks = [task_prompt(example["prompt"]) for example in examples]
     semaphore = asyncio.Semaphore(max_workers)
 
@@ -339,7 +348,7 @@ async def collect_results(
                 traj = await run_episode(env, task, example["context"], client, rollout=rollout, extra_body=extra_body)
             rec = _sample_record(env, traj, success_threshold)
             if collect_trajectories:
-                rec["trajectory"] = serialize_trajectory(traj)
+                rec["trajectory"] = serialize_trajectory(traj, include_reasoning)
             return rec
         except Exception as e:  # one bad episode must not sink the batch
             reason = describe_exception(e)

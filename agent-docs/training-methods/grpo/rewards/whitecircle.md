@@ -100,7 +100,8 @@ The SDK retries `POST /api/events` up to `max_retries` times only when the reque
 connect-timeout or pool errors), on HTTP `429` outside a monthly-quota rejection, and on HTTP `503`. HTTP `408`,
 `500`, `502`, `504`, read timeouts and mid-request transport errors are not retried because a check is billed once it
 reaches the server. Client errors such as `400`, `401` and `403` also fail immediately. Backoff is exponential (up to
-8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
+8 s, with a 1 s floor on `429`). On `whitecircle` 0.2.0 and later, a numeric `Retry-After` on `429` is honored and
+clamped to 1–8 s; on 0.1.0 it is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
 Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it

@@ -67,10 +67,10 @@ _OPERATORS = re.escape("-" + _NON_MINUS_OPERATORS)
 _OPERATOR_GAP_RE = re.compile(rf"[\s()\[\]$]*[{_OPERATORS}][{_OPERATORS}\s()\[\]$]*")
 # A number joined by an operator to a one-letter variable is an operand as well (``1/x``, ``2^n``,
 # ``n+1``). Longer words stay units or names (``$5/hour``), and ``-`` is left out, since ``5 - a``
-# reads as prose.
+# reads as prose. The ``e`` of an exponent written with its plus (``1.5e+3``) belongs to the number.
 _VARIABLE_OPERAND_RE = re.compile(
     rf"\d\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[a-z](?![a-z])"
-    rf"|(?<![a-z])[a-z]\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[-+]?\.?\d"
+    rf"|(?<![a-z])(?!(?<=[\d.])e\+\d)[a-z]\s*[{re.escape(_NON_MINUS_OPERATORS)}]\s*[-+]?\.?\d"
 )
 
 
@@ -180,9 +180,10 @@ def numeric_match(
     ``log 2``) and a bound (``x < 3``) grade wrong. The expected answer must state exactly one finite value.
 
     A gold written as an integer caps the ``rtol`` band at half a unit of its last digit (0.5, or 0.005 for an
-    integer percent), so it accepts what rounds to it and no other integer (``895`` grades wrong for ``902``). A
-    float tells neighboring golds apart below 2**53 in magnitude for a plain integer and below about 7.0e15% for an
-    integer percent."""
+    integer percent), so it accepts what rounds to it and no other integer (``895`` grades wrong for ``902``). The
+    capped band is half-open, ``[gold - half, gold + half)``: a value exactly halfway rounds up, so it grades right
+    for one gold only (``902.5`` for ``903``, ``69.5%`` for ``70%``). A float tells neighboring golds apart below
+    2**53 in magnitude for a plain integer and below about 7.0e15% for an integer percent."""
     expected_numbers = _stated_numbers(normalize_text(expected))
     if len(expected_numbers) != 1:
         return False
@@ -191,11 +192,20 @@ def numeric_match(
     if not math.isfinite(target):
         return False
     band = rtol * abs(target)
-    if "." not in expected_number["value"] and "e" not in expected_number["value"]:
-        band = min(band, 0.005 if expected_number["percent"] else 0.5)
-
     values = [_number_value(number) for number in _stated_numbers(normalize_text(predicted))]
-    return bool(values) and all(abs(value - target) <= max(band, atol) for value in values)
+    half_unit = 0.005 if expected_number["percent"] else 0.5
+    if "." in expected_number["value"] or "e" in expected_number["value"] or band < half_unit:
+        return bool(values) and all(abs(value - target) <= max(band, atol) for value in values)
+
+    # Dividing a percent by 100 leaves a few ulps of error in the offset, which must not decide an edge; a plain
+    # integer's offset is exact. The allowance is read at the edge, so neighboring golds share it, and stays under a
+    # quarter of the band so the gold itself is always inside.
+    def edge_tolerance(edge: float) -> float:
+        return min(4 * math.ulp(edge), half_unit / 4) if expected_number["percent"] else 0.0
+
+    lower = -half_unit - edge_tolerance(target - half_unit)
+    upper = half_unit - edge_tolerance(target + half_unit)
+    return bool(values) and all(lower <= value - target < upper for value in values)
 
 
 def is_correct_answer(predicted: Any, expected: Any) -> bool:

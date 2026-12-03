@@ -1150,7 +1150,7 @@ requires-dist = [
     { name = "trl", specifier = ">=1.14.2,<1.15.0" },
     { name = "typer", specifier = ">=0.25.1,<0.26.0" },
     { name = "wandb", specifier = ">=0.25.0,<0.26.0" },
-    { name = "whitecircle", marker = "extra == 'whitecircle'", specifier = ">=0.1.0,<0.2.0" },
+    { name = "whitecircle", marker = "extra == 'whitecircle'", specifier = ">=0.1.0,<0.3.0" },
 ]
 provides-extras = ["flash-optimizers", "gigatoken", "modal", "whitecircle"]
 
@@ -3296,16 +3296,16 @@ wheels = [
 
 [[package]]
 name = "whitecircle"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx2", extra = ["ws"] },
     { name = "pydantic" },
     { name = "wsproto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4e/22/518b43a57a66e2f2a1fdc2d90704b33e68fd52f209646882ddabb145f0fb/whitecircle-0.1.0.tar.gz", hash = "sha256:e4d59b7adfd6034b44aaf4e690641130fbc4e15a72ba51cc6c560ba362287af4", size = 42491, upload-time = "2026-11-29T00:55:08.661Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/01/937c12b991137c88e49a0a24eb885620de0c394c147773031be5f5ba2f93/whitecircle-0.2.0.tar.gz", hash = "sha256:e4bd39266bcf4c2bac45042e3eec7f6ea22bec347754ff3f50c412c3e9c7a79d", size = 45177, upload-time = "2026-12-02T17:28:17.873Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/3d/a289bfb9e973d97c6d9a1f9c393f5f1ce78515d545763ff6fdd03cbe418c/whitecircle-0.1.0-py3-none-any.whl", hash = "sha256:eb7f43d5ef20e87c5659305b2c47886ea04f4a31223840d87241672d411960ce", size = 50249, upload-time = "2026-11-29T00:55:06.891Z" },
+    { url = "https://files.pythonhosted.org/packages/41/d2/4672e54f5959f62f00e947d5d5b58df630941285975506e27de7f425c6e0/whitecircle-0.2.0-py3-none-any.whl", hash = "sha256:0e54c6f6deea15731f2a2a4929a4d77092aa8ddacd07fb500b63964206111d2c", size = 52763, upload-time = "2026-12-02T17:28:16.59Z" },
 ]
 
 [[package]]

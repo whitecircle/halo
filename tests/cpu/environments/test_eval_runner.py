@@ -25,7 +25,7 @@ from openai import (
 
 import halo.environments.rollouts.eval_runner as eval_runner
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, REWARD_COMPONENTS_KEY, SOLVE_RATE_KEY
-from halo.environments.episodes.messages import Message, Trajectory
+from halo.environments.episodes.messages import REASONING_KEYS, Message, Trajectory
 from halo.environments.episodes.reasoning_effort import stable_reasoning_effort
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, RolloutConfig
@@ -186,6 +186,15 @@ async def test_an_extra_body_over_the_thinking_cap_the_answer_room_derives_refus
     rollout = RolloutConfig(model_name="m", max_tokens=100, max_answer_tokens=20)
     with pytest.raises(ValueError, match=r"HALO_EVAL_EXTRA_BODY sets \['thinking_token_budget'\]"):
         await collect_results(_tooled_env(), [{"prompt": "q", "context": {}}], client=object(), rollout=rollout)
+
+
+async def test_a_seed_in_the_extra_body_refuses_more_than_one_sample(monkeypatch):
+    """Every sample of a row sends the same request, so one seed makes the k samples one draw."""
+    monkeypatch.setenv("HALO_EVAL_EXTRA_BODY", json.dumps({"seed": 0}))
+    with pytest.raises(ValueError, match="HALO_EVAL_EXTRA_BODY sets seed"):
+        await collect_results(
+            _tooled_env(), [{"prompt": "q", "context": {}}], client=object(), rollout=_RETRYING, num_samples=2
+        )
 
 
 async def test_an_extra_body_set_before_the_run_reaches_every_request(monkeypatch):
@@ -358,6 +367,15 @@ async def test_eval_records_the_reasoning_channel_without_writing_it_to_the_json
 
     assert [m.thinking for m in traj.messages if m.role == "assistant"] == ["secret CoT"]
     assert "secret CoT" not in json.dumps(serialize_trajectory(traj))
+
+
+async def test_save_reasoning_writes_each_turns_reasoning_under_both_keys(monkeypatch):
+    """The keys the chat templates read, so a saved rollout renders for SFT as it was sampled."""
+    final = chat_reply(answer="done", finish_reason="stop", completion_tokens=2, tool_calls=None, reasoning="my CoT")
+    traj = await _run_scripted_episode(_tooled_env(), [final], monkeypatch)
+
+    turn = next(m for m in serialize_trajectory(traj, include_reasoning=True)["messages"] if m["role"] == "assistant")
+    assert [turn.get(key) for key in REASONING_KEYS] == ["my CoT", "my CoT"]
 
 
 async def test_run_episode_reads_the_tool_schema_after_reset(monkeypatch):

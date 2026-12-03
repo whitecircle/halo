@@ -472,6 +472,41 @@ def test_parse_react_output_reads_an_escape_python_rejects_without_a_syntax_warn
     assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
 
 
+@pytest.mark.parametrize(
+    "second",
+    [
+        'Action: calculate(expression="10*10")',
+        'Action: python(code="print(5)")',
+        'ACTION: {"name": "python"}',
+        'Thought: next\nAction: calculate(expression="10*10")',
+    ],
+    ids=["same-tool", "other-tool", "json", "thought-between"],
+)
+def test_parse_react_output_runs_the_first_of_two_actions_with_its_own_arguments(second):
+    """A turn holding a second ``Action:`` runs its first, as one that runs on into a made-up ``Observation`` does;
+    read together, the first tool would run with the later call's arguments."""
+    step = parse_react_output(f'Thought: t\nAction: calculate(expression="1+1")\n{second}')
+    assert (step.action, step.action_args) == ("calculate", {"expression": "1+1"})
+
+
+@pytest.mark.parametrize("label", ["Thought", "THOUGHT", "Think", "THINK", "Reasoning", "REASONING"])
+def test_parse_react_output_ends_the_action_at_a_thought_line(label):
+    """Read into the call, the Thought line leaves it unparseable and the turn gets the format hint."""
+    step = parse_react_output(f'Thought: t\nAction: calculate(expression="1+1")\n{label}: that should do it')
+    assert (step.action, step.action_args) == ("calculate", {"expression": "1+1"})
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["action = x + 1", "action: int = x + 1", "thought: int = x + 1", "Action = x + 1"],
+    ids=["action-assignment", "action-annotation", "thought-annotation", "Action-assignment"],
+)
+def test_parse_react_output_keeps_a_code_line_that_starts_with_action_or_thought(line):
+    code = f"x = 1\n{line}\nprint(x)"
+    step = parse_react_output(f"Thought: t\nAction: python(code='''{code}''')")
+    assert step.action_args == {"code": code}
+
+
 def test_parse_react_output_numeric_args():
     text = """Thought: Calculate
 Action: multiply(a=5, b=3.14)"""

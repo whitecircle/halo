@@ -33,15 +33,21 @@ from halo.rewards.graders.matching import is_correct_answer
 logger = logging.getLogger(__name__)
 
 # The ReAct turn grammar: a Thought, then an Action or a Final Answer (the answer wins when both appear).
+_THOUGHT_LABELS = "Thought|THOUGHT|Think|THINK|Reasoning|REASONING"
 _THOUGHT_RE = re.compile(
-    r"(?:^|\n)\s*(?:Thought|THOUGHT|Think|THINK|Reasoning|REASONING)\s*:\s*(.+?)(?=\n\s*(?:Action|ACTION|Final|FINAL)|$)",
+    rf"(?:^|\n)\s*(?:{_THOUGHT_LABELS})\s*:\s*(.+?)(?=\n\s*(?:Action|ACTION|Final|FINAL)|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _FINAL_ANSWER_RE = re.compile(
     r"(?:^|\n)\s*(?:Final Answer|FINAL ANSWER|Answer|ANSWER)\s*:\s*(.+?)$", re.IGNORECASE | re.DOTALL
 )
+# The first Action runs, up to a made-up Observation or the next Thought or Action: read on, the later call's arguments
+# would bind to the first tool, or the Thought line would leave the call unparseable. The Thought and Action labels
+# match case-sensitively, so a code line such as ``action: int = 3`` inside an argument does not end it.
 _ACTION_RE = re.compile(
-    r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*(.+?)(?=\n\s*(?:Observation|OBSERVATION)|$)", re.IGNORECASE | re.DOTALL
+    r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*(.+?)"
+    rf"(?=\n\s*(?:Observation|OBSERVATION|(?-i:Action|ACTION|{_THOUGHT_LABELS})\s*:)|$)",
+    re.IGNORECASE | re.DOTALL,
 )
 # An action's spellings: ``tool_name(arg=...)``, ``tool_name: arg=...``, a bare ``tool_name``.
 _CALL_ACTION_RE = re.compile(r"^(\w+)\s*\((.*)\)$", re.DOTALL)

@@ -10,7 +10,7 @@ from fla import backends as fla_backends
 from halo.kernels.fla_launch import apply_fla_launch_options, warm_fla_l2norm
 from halo.kernels.gated_delta_backward import uses_torch_gated_backward
 from halo.log import warn_once
-from halo.model_loading.buffer_repair import apply_buffer_repairs
+from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_attention
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.attention.layout import has_gated_delta_net_layers
@@ -65,11 +65,21 @@ def _warn_on_idle_mtp_tail(model: nn.Module) -> None:
         )
 
 
+def _has_gated_chunk_backward_layers(model: nn.Module) -> bool:
+    """Whether ``model`` holds layers whose backward runs fla's gated ``chunk_bwd_dqkwg``: GatedDeltaNet layers, read
+    off the config, and Ring's Lightning-Attention-2 layers, found by module because Ling 3.0 declares the same layer
+    groups and its KDA backward never calls that kernel."""
+    return has_gated_delta_net_layers(getattr(model, "config", None)) or any(
+        map(is_lightning_attention, model.modules())
+    )
+
+
 def _warn_on_torch_gated_backward(model: nn.Module) -> None:
     """fla refuses its Triton gated chunk backward on SM90 under Triton 3.4.0 to 3.7.0, which miscompile it there, so
-    a gated-delta-rule model trains that kernel in torch: slower, and worth naming once per run. With fla's dispatch
-    disabled at its import the torch kernel cannot run, and the warning says the backward will raise."""
-    if not has_gated_delta_net_layers(getattr(model, "config", None)) or not uses_torch_gated_backward():
+    a model whose linear-attention layers call it trains that kernel in torch: slower, and worth naming once per run.
+    With fla's dispatch disabled at its import the torch kernel cannot run, and the warning says the backward will
+    raise."""
+    if not uses_torch_gated_backward() or not _has_gated_chunk_backward_layers(model):
         return
     if is_global_main_process():
         outcome = (
@@ -83,7 +93,7 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
             logger,
             _warned_torch_gated_backward,
             "torch_gated_backward",
-            f"Triton {triton.__version__} miscompiles fla's gated delta-rule chunk backward (chunk_bwd_kernel_dqkwg) "
+            f"Triton {triton.__version__} miscompiles fla's gated chunk backward (chunk_bwd_kernel_dqkwg) "
             f"on SM90 (fla #640), so fla refuses it: {outcome} An image with Triton >= 3.7.1 restores the fused kernel.",
         )
 
