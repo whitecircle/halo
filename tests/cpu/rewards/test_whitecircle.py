@@ -546,6 +546,37 @@ def test_event_rate_limit_chunk_one_in_over_fifty_event_conversation_resends_who
     assert resent_ids == [f"e{i}" for i in range(55)]
 
 
+def test_event_rate_limit_multi_chunk_retry_discards_attempt_zero_results(server, monkeypatch):
+    _install_virtual_clock(monkeypatch)
+    prompt = [{"role": "user", "content": f"p{i}"} for i in range(49)]
+    sample = ScoringSample(
+        prompt=prompt,
+        completion=[
+            {"role": "assistant", "content": "chunk 1 reply"},
+            {"role": "assistant", "content": "chunk 2 reply"},
+        ],
+        final_answer="chunk 2 reply",
+    )
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        events = json.loads(request.content)["events"]
+        if calls == 2:
+            rate_limited = {"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}
+            return httpx2.Response(200, json=_payload([{**_result(e), **rate_limited} for e in events]))
+        if calls > 2:
+            # Attempt 1 omits chunk-1 completion event e49; stale attempt-0 verdicts must not fill it in.
+            return httpx2.Response(200, json=_payload([_result(e) for e in events if e["event_id"] != "e49"]))
+        return httpx2.Response(200, json=_payload([_result(e) for e in events]))
+
+    server(handler)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=2)
+    [result] = _score(term, [sample])
+    assert result.score is None and "no result" in result.error
+
+
 def test_event_rate_limit_resent_event_with_empty_policies_still_fails_coverage(server, monkeypatch):
     _install_virtual_clock(monkeypatch)
     calls = 0
@@ -1152,11 +1183,13 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
         {"type": "artifact", "kind": "image"},
     ]
     superset_selectors = [*_EXPECTED_SELECTORS, {"type": "artifact"}]
+    kind_selectors = [{**_EXPECTED_SELECTORS[0], "kind": "text"}, *_EXPECTED_SELECTORS[1:]]
     sets = {
         "security": [
             {"name": "SQL injection", "flagged_content": ["S"]},
             {"name": "Command injection", "flagged_content": ["C"]},
             {"name": "Leaked secrets", "flagged_content": ["L"]},
+            {"name": "Kind mismatch", "flagged_content": ["K"]},
         ],
     }
     with _PolicyApi(
@@ -1164,15 +1197,16 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
             "p_sql": _policy("SQL injection", "S", event_selector_list=default_selectors),
             "p_cmd": _policy("Command injection", "C", role_list=[]),
             "p_leak": _policy("Leaked secrets", "L", event_selector_list=superset_selectors),
+            "p_kind": _policy("Kind mismatch", "K", event_selector_list=kind_selectors),
         },
-        [_halo_condition("p_sql", "p_cmd", "p_leak")],
+        [_halo_condition("p_sql", "p_cmd", "p_leak", "p_kind")],
     ) as api:
         ids = sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states)
-    assert {"p_sql", "p_cmd", "p_leak"}.isdisjoint(api.policies)
-    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd", "p_leak"})
+    assert {"p_sql", "p_cmd", "p_leak", "p_kind"}.isdisjoint(api.policies)
+    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd", "p_leak", "p_kind"})
     created = {body["name"]: body for path, body in api.writes if path == "/api/policy/create"}
-    assert set(created) == {"SQL injection", "Command injection", "Leaked secrets"}
+    assert set(created) == {"SQL injection", "Command injection", "Leaked secrets", "Kind mismatch"}
     for body in created.values():
         assert body["event_selector_list"] == _EXPECTED_SELECTORS
         assert body["role_list"] == ["assistant"]
