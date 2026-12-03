@@ -520,10 +520,16 @@ def _render_in_place(row):
     return row
 
 
+def _index_alone(row):
+    return {"index": row["index"]}
+
+
 @pytest.mark.parametrize("num_proc", [1, 2])
-def test_a_removed_column_set_in_place_is_not_written(tmp_path, num_proc):
+@pytest.mark.parametrize("fn", [_render_in_place, _index_alone], ids=["set-in-place", "left-out"])
+def test_a_removed_column_is_not_written(tmp_path, num_proc, fn):
+    """Neither the column nor a temporary one for it reaches the cache file."""
     loaded = _load_jsonl(tmp_path, [{"index": index, "prompt": prompt} for index, prompt in enumerate(_PROMPTS)])
-    mapped = coordinated_map(loaded, _render_in_place, desc="removed", num_proc=num_proc, remove_columns=["prompt"])
+    mapped = coordinated_map(loaded, fn, desc="removed", num_proc=num_proc, remove_columns=["prompt"])
     assert mapped.to_list() == [{"index": 0}, {"index": 1}]
     written = {tuple(Dataset.from_file(cache["filename"]).column_names) for cache in mapped.cache_files}
     assert written == {("index",)}
