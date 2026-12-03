@@ -182,29 +182,33 @@ def reject_unsupported_model(
         )
 
 
+def reject_mok_backend(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
+    """Refuse ``moe_backend: mok`` before the checkpoint loads, at any EP size: on a model whose experts it would not
+    run, where its package is absent, and in a process with no process group."""
+    if pc.moe_backend != "mok":
+        return
+    if not wraps_experts:
+        raise ValueError(
+            f"moe_backend='mok' runs the routed experts of a MoE block Halo wraps, and "
+            f"{model_config.model_type!r} has none, so the setting would be ignored. Remove moe_backend."
+        )
+    if not find_moe_family_spec_for_config(model_config).supports_mok:
+        supported = sorted(s.model_types[0] for s in MOE_FAMILY_SPECS if s.supports_mok)
+        raise ValueError(
+            f"moe_backend='mok' cannot compute {model_config.model_type!r}'s experts: its family does not "
+            f"declare supports_mok ({', '.join(supported)} do). Use moe_backend='deepep'."
+        )
+    require_mok()
+    if not has_process_group():
+        raise ValueError(
+            "moe_backend='mok' builds its workspace on a process group, which a plain python launch does not "
+            "initialize. Launch it under torchrun --nproc_per_node=1."
+        )
+
+
 def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
     """Refuse an EP group on a model no EP layer wraps, before ``pc.ep_config()`` builds its process groups. Past here
-    only ``apply_ep_layers`` notices, after the load and with a message written for a family with no layer. ``moe_backend:
-    mok`` is refused at any EP size on a model whose experts it would not run, where its package is absent, and in a
-    process with no process group."""
-    if pc.moe_backend == "mok":
-        if not wraps_experts:
-            raise ValueError(
-                f"moe_backend='mok' runs the routed experts of a MoE block Halo wraps, and "
-                f"{model_config.model_type!r} has none, so the setting would be ignored. Remove moe_backend."
-            )
-        if not find_moe_family_spec_for_config(model_config).supports_mok:
-            supported = sorted(s.model_types[0] for s in MOE_FAMILY_SPECS if s.supports_mok)
-            raise ValueError(
-                f"moe_backend='mok' cannot compute {model_config.model_type!r}'s experts: its family does not "
-                f"declare supports_mok ({', '.join(supported)} do). Use moe_backend='deepep'."
-            )
-        require_mok()
-        if not has_process_group():
-            raise ValueError(
-                "moe_backend='mok' builds its workspace on a process group, which a single-process launch does not "
-                "initialize. Launch it under torchrun --nproc_per_node=1."
-            )
+    only ``apply_ep_layers`` notices, after the load and with a message written for a family with no layer."""
     if not pc.has_ep_group:
         return
     axes = f"expert_parallel_size={pc.ep_size}, expert_tensor_parallel_size={pc.expert_tp_size}"

@@ -28,6 +28,7 @@ from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
 from halo.model_loading.parallel.ep import load_ep_model
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
+    reject_mok_backend,
     reject_random_init_tables,
     reject_remote_composite,
     reject_unsupported_load,
@@ -300,6 +301,7 @@ def _resolve_run_config(
         if init_seed is None:
             raise ValueError("init_from_scratch needs the run's seed (init_seed) to key its random init.")
         source = dataclasses.replace(source, random_init_seed=init_seed)
+    reject_mok_backend(pc, model_config, wraps_experts=wraps_experts)
     reject_ep_without_family(pc, model_config, wraps_experts=wraps_experts)
 
     # Multimodal wrappers need AutoModelForImageTextToText (CausalLM drops the vision tower);

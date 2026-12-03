@@ -282,9 +282,9 @@ replay and the family's shared expert stay on Halo's path.
 
 - **Families** declare it on their spec (`MoEFamilySpec.supports_mok`): Qwen3 MoE and Qwen3.5/3.6 MoE. Any other
   family, Qwen3-Next included, a model with no MoE block Halo wraps, a host without the `mok` package and a
-  single-process launch (`--nproc 1` starts plain `python` and no process group; use `torchrun --nproc_per_node=1`)
-  are refused before the checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation
-  is not SiLU are refused when the layer is built.
+  plain `python` launch (it starts no process group; use `torchrun --nproc_per_node=1`) are refused before the
+  checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation is not SiLU
+  are refused when the layer is built.
 - **Refused at config time:** `expert_parallel_size` outside 1, 4, 8, 16, 32, 64, an EP group spanning NVLink domains,
   TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, low precision, `use_grouped_gemm: false`, a non-default
   `ep_buffer_backend`, FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`) and a
