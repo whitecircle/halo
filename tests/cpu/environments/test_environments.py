@@ -507,6 +507,115 @@ def test_parse_react_output_keeps_a_code_line_that_starts_with_action_or_thought
     assert step.action_args == {"code": code}
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "answer: int = x",
+        "Answer: int = x",
+        "observation = x + 2",
+        "observations.append(x)",
+        "Thought: int = x",
+        "Action: int = x",
+        "Action: print(x)",
+    ],
+    ids=["answer", "Answer", "observation", "observations", "Thought", "Action", "Action-call"],
+)
+@pytest.mark.parametrize("quote", ['"""', "'''", '"', "'"], ids=["triple-double", "triple-single", "double", "single"])
+def test_parse_react_output_reads_no_label_inside_a_call_argument(line, quote):
+    """Read as a label, an ``answer:`` line drops the call for a Final Answer, and the others cut the call mid-code.
+    A one-quote string spanning lines is no Python literal, but the pattern reader takes it."""
+    code = f"x = 2 + 2\n{line}\nprint(x)"
+    step = parse_react_output(f"Thought: t\nAction: python(code={quote}{code}{quote})")
+    assert (step.thought, step.action, step.action_args, step.final_answer) == ("t", "python", {"code": code}, None)
+
+
+@pytest.mark.parametrize(
+    ("action", "args"),
+    [
+        ("python(code='''\nprint(\")\")\nanswer: int = 4''')", {"code": '\nprint(")")\nanswer: int = 4'}),
+        ("python(code='''\n# it's four\nanswer: int = 4''')", {"code": "\n# it's four\nanswer: int = 4"}),
+        ("run(sizes=[(1, 2)], code='''\nanswer: int = 4''')", {"sizes": [(1, 2)], "code": "\nanswer: int = 4"}),
+        ("python (code='''\nanswer: int = 4''')", {"code": "\nanswer: int = 4"}),
+    ],
+    ids=["bracket-in-string", "quote-in-triple-quotes", "nested-brackets", "space-before-bracket"],
+)
+def test_parse_react_output_reads_the_arguments_to_their_closing_bracket(action, args):
+    """A bracket inside a string literal closes nothing, a lone quote inside triple quotes opens nothing, and an inner
+    bracket's close is not the call's."""
+    step = parse_react_output(f"Thought: t\nAction: {action}")
+    assert (step.action_args, step.final_answer) == (args, None)
+
+
+def test_parse_react_output_reads_no_label_inside_a_json_action():
+    """An escaped quote stays inside its string, so the raw line break after it is still inside the arguments."""
+    step = parse_react_output(
+        'Thought: t\nAction: {"name": "python", "arguments": {"code": "s = \\"(\\"\nanswer: 4"}}'
+    )
+    assert step.final_answer is None
+
+
+@pytest.mark.parametrize(
+    ("after", "parsed"),
+    [
+        ("Observation: 4", ("python", None)),
+        ("Observation: 4\nFinal Answer: 4", (None, "4")),
+        ('Thought: next\nAction: calculate(expression="1+1")', ("python", None)),
+    ],
+    ids=["made-up-observation", "final-answer", "second-action"],
+)
+def test_parse_react_output_reads_labels_after_a_multi_line_call(after, parsed):
+    """Labels count again once the call closes: a made-up Observation still ends the action, and a Final Answer
+    still wins over it."""
+    code = "\nanswer: int = 4\nAction: print(answer)\n"
+    step = parse_react_output(f"Thought: t\nAction: python(code='''{code}''')\n{after}")
+    assert (step.action, step.final_answer) == parsed
+
+
+@pytest.mark.parametrize(
+    ("first", "parsed"),
+    [
+        ('calculate(expression="1+1")', ("calculate", {"expression": "1+1"})),
+        ('calculate: expression="1+1"', ("calculate", {"expression": "1+1"})),
+        ("list_files", ("list_files", {})),
+    ],
+    ids=["call", "colon", "bare"],
+)
+def test_parse_react_output_reads_no_label_inside_a_later_call(first, parsed):
+    """A first action spelled without brackets still lets the later call's arguments be found."""
+    second = "Action: python(code='''\nanswer: int = 4''')"
+    step = parse_react_output(f"Thought: t\nAction: {first}\n{second}")
+    assert (step.action, step.action_args, step.final_answer) == (*parsed, None)
+
+
+def test_parse_react_output_reads_the_arguments_after_a_lowercase_action_label():
+    """The parser takes ``Action:`` in any case, so the scan for a call's arguments must too."""
+    step = parse_react_output("Thought: t\naction: python(code='''\nanswer: int = 4''')")
+    assert (step.action, step.action_args, step.final_answer) == ("python", {"code": "\nanswer: int = 4"}, None)
+
+
+def test_parse_react_output_credits_no_thought_from_inside_a_call():
+    step = parse_react_output("Action: python(code='''\nthought: int = 4\nprint(thought)\n''')")
+    assert (step.thought, step.action) == (None, "python")
+
+
+def test_parse_react_output_reads_a_call_that_never_closes_line_by_line():
+    """Where an unclosed call's arguments end is unknown, so its lines keep their labels and a Final Answer after it
+    still ends the episode."""
+    step = parse_react_output('Thought: t\nAction: calculate(expression="1+1"\nObservation: 2\nFinal Answer: 2')
+    assert step.final_answer == "2"
+
+
+def test_parse_react_output_is_linear_in_the_number_of_action_lines():
+    """A lowercase ``action:`` line starts an action but does not end one, so finding each call with the whole action
+    pattern would read every such line on to the end of the text. The budget is ~90x the linear cost and ~1/10 of the
+    quadratic one."""
+    text = "Thought: t\n" + "action: x\naction: f(x)\n" * 5000
+    start = time.monotonic()
+    step = parse_react_output(text)
+    assert time.monotonic() - start < 1.0
+    assert (step.action, step.final_answer) == (None, None)
+
+
 def test_parse_react_output_numeric_args():
     text = """Thought: Calculate
 Action: multiply(a=5, b=3.14)"""
@@ -1059,6 +1168,16 @@ Action: python(code="factorial(10)")"""
     ]
     assert len(observations) > 0
     assert "3628800" in observations[-1]
+
+
+def test_react_math_runs_a_python_call_whose_code_holds_an_answer_line():
+    """Read as a label, the ``answer:`` line would end the episode with the code's tail as its Final Answer."""
+    env = build_react_math_environment(max_turns=3)
+    ids, _ = env.reset(["What is 2 + 2?"], [{"answer": "4"}])
+    turn = 'Thought: compute\nAction: python(code="""\nx = 2 + 2\nanswer: int = x\nprint(answer)\n""")'
+    (step,) = env.step(ids, [turn], [{}])
+    assert not step.done
+    assert step.trajectory.messages[-1].content == "Observation: 4"
 
 
 def test_build_environment_native_coding():

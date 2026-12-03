@@ -41,14 +41,23 @@ _THOUGHT_RE = re.compile(
 _FINAL_ANSWER_RE = re.compile(
     r"(?:^|\n)\s*(?:Final Answer|FINAL ANSWER|Answer|ANSWER)\s*:\s*(.+?)$", re.IGNORECASE | re.DOTALL
 )
+_ACTION_LABEL = r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*"
 # The first Action runs, up to a made-up Observation or the next Thought or Action: read on, the later call's arguments
 # would bind to the first tool, or the Thought line would leave the call unparseable. The Thought and Action labels
 # match case-sensitively, so a code line such as ``action: int = 3`` inside an argument does not end it.
 _ACTION_RE = re.compile(
-    r"(?:^|\n)\s*(?:Action|ACTION)\s*:\s*(.+?)"
+    rf"{_ACTION_LABEL}(.+?)"
     rf"(?=\n\s*(?:Observation|OBSERVATION|(?-i:Action|ACTION|{_THOUGHT_LABELS})\s*:)|$)",
     re.IGNORECASE | re.DOTALL,
 )
+# The label alone: ``_ACTION_RE`` runs past a lowercase ``action:`` line, so a search with it per label is quadratic in
+# a turn of such lines.
+_ACTION_LABEL_RE = re.compile(_ACTION_LABEL, re.IGNORECASE)
+# The bracket that opens an action's arguments: ``tool_name(`` or a JSON object's ``{``.
+_ARGUMENTS_OPEN_RE = re.compile(r"\w+\s*\(|\{")
+# A string literal, closed or running to the end of the text, or a bracket. A one-quote string may span lines, as
+# the pattern reader below takes a code argument written that way.
+_ARGUMENT_TOKEN_RE = re.compile(r"""('''|\"\"\"|'|")(?:\\.|.)*?(?:\1|\Z)|([()\[\]{}])""", re.DOTALL)
 # An action's spellings: ``tool_name(arg=...)``, ``tool_name: arg=...``, a bare ``tool_name``.
 _CALL_ACTION_RE = re.compile(r"^(\w+)\s*\((.*)\)$", re.DOTALL)
 _COLON_ACTION_RE = re.compile(r"^(\w+)\s*:\s*(.*)$", re.DOTALL)
@@ -131,22 +140,54 @@ def _parse_action(action_text: str) -> tuple[str | None, dict[str, Any] | None]:
     return None, None
 
 
+def _find_argument_close(text: str, start: int) -> int | None:
+    """The index just past the bracket that closes the one at ``start``, with brackets inside string literals left
+    uncounted; ``None`` when it never closes."""
+    depth = 0
+    for token in _ARGUMENT_TOKEN_RE.finditer(text, start):
+        bracket = token.group(2)
+        if bracket:
+            depth += 1 if bracket in "([{" else -1
+            if depth == 0:
+                return token.end()
+    return None
+
+
+def _join_argument_lines(text: str) -> str:
+    """``text`` with each line break inside an Action's bracketed arguments made a space, so no line of an argument
+    starts a label. Calls are read up to the first that never closes, which stays as written with the text after it.
+    The length is kept, so a match on the result indexes ``text``."""
+    pieces, pos, kept = [], 0, 0
+    while label := _ACTION_LABEL_RE.search(text, pos):
+        pos = label.end()
+        opener = _ARGUMENTS_OPEN_RE.match(text, pos)
+        if not opener:
+            continue
+        end = _find_argument_close(text, opener.end() - 1)
+        if end is None:
+            break
+        pieces += [text[kept:pos], text[pos:end].replace("\n", " ")]
+        kept = pos = end
+    return "".join(pieces) + text[kept:]
+
+
 def parse_react_output(text: str) -> _ReActStep:
     step = _ReActStep()
+    # Labels are read outside call arguments only, so a code line such as ``answer: int = 4`` stays code.
+    label_text = _join_argument_lines(text)
 
-    thought_match = _THOUGHT_RE.search(text)
+    thought_match = _THOUGHT_RE.search(label_text)
     if thought_match:
-        step.thought = thought_match.group(1).strip()
+        step.thought = text[slice(*thought_match.span(1))].strip()
 
-    final_match = _FINAL_ANSWER_RE.search(text)
+    final_match = _FINAL_ANSWER_RE.search(label_text)
     if final_match:
-        step.final_answer = final_match.group(1).strip()
+        step.final_answer = text[slice(*final_match.span(1))].strip()
         return step
 
-    action_match = _ACTION_RE.search(text)
+    action_match = _ACTION_RE.search(label_text)
     if action_match:
-        action_text = action_match.group(1).strip()
-        step.action, step.action_args = _parse_action(action_text)
+        step.action, step.action_args = _parse_action(text[slice(*action_match.span(1))])
 
     return step
 
