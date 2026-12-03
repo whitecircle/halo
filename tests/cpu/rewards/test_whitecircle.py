@@ -1407,7 +1407,7 @@ def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
             # p_cmd is selected by halo-grpo and another condition, p_leak by none: neither is this tool's to replace.
             [_halo_condition("p_sql", "p_cmd"), other],
         ) as api,
-        pytest.raises(SystemExit, match=r"\['Command injection', 'Leaked secrets'\]"),
+        pytest.raises(SystemExit, match=r"\['Command injection', 'Leaked secrets'\].*interrupted earlier run"),
     ):
         sync(api.client, "env_a", _SETS, dry_run=False)
     assert all(api.states)

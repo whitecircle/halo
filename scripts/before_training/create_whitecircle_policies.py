@@ -113,8 +113,9 @@ def plan_sync(
             foreign.append(name)
     if foreign:
         raise SystemExit(
-            f"policies named {foreign} already exist with other rules, event selectors, roles, mode or state; rename "
-            "them in the file or in White Circle, or delete the existing ones"
+            f"policies named {foreign} already exist with other rules, event selectors, roles, mode or state "
+            "(an unselected policy may have been left behind by an interrupted earlier run); rename them in the "
+            "file or in White Circle, or delete the existing ones"
         )
     created = tuple(spec["name"] for spec in specs if spec["name"] not in existing)
     if condition is None:
