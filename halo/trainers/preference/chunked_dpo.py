@@ -13,22 +13,23 @@ from trl.models.utils import disable_gradient_checkpointing
 from halo.configs.preference import DPOScriptArguments
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.env import is_accelerate_launch
+from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model, find_peft_model
-from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.config_fields import has_routed_experts, resolve_active_router_aux_loss_coef
 from halo.models.moe.family_specs import QWEN3, find_moe_family_spec_for_config
-from halo.runtime.collectives import barrier
 from halo.trainers.head_projection import resolve_output_embedding
-from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, reject_metrics_reading_logits
 from halo.trainers.reference_logps import is_reference_entry, reference_regeneration_steps
 
 DPO_SCORER_KEY = "logprob_scorer"
 CHUNKED_DPO_SCORER = "chunked_head_logprobs"
 
 
-def reject_chunked_dpo_options(model, args, parallelism, *, peft_config=None, compute_metrics=None) -> None:
+def reject_chunked_dpo_options(
+    model, args, parallelism, *, peft_config=None, compute_metrics=None, preprocess_logits_for_metrics=None
+) -> None:
     if not isinstance(model, nn.Module) or args is None or parallelism is None:
         raise ValueError("use_chunked_dpo_logprobs needs a loaded model, DPOConfig and ParallelismConfig.")
     if any(getattr(parallelism, axis) > 1 for axis in ("tp_size", "expert_tp_size", "cp_size", "pp_size")):
@@ -46,10 +47,7 @@ def reject_chunked_dpo_options(model, args, parallelism, *, peft_config=None, co
         raise ValueError(
             "use_chunked_dpo_logprobs needs padded rows and precompute_ref_log_probs, without sync_ref_model."
         )
-    if compute_metrics is not None:
-        raise ValueError(
-            "use_chunked_dpo_logprobs does not return raw logits for compute_metrics; evaluate loss only."
-        )
+    reject_metrics_reading_logits(compute_metrics, preprocess_logits_for_metrics, scorer="use_chunked_dpo_logprobs")
     base = base_transformers_model(model)
     if peft_config is not None or find_peft_model(model) is not None or model_has_expert_lora(model):
         raise ValueError("use_chunked_dpo_logprobs supports full fine-tuning only; remove the adapters or disable it.")
@@ -70,9 +68,7 @@ def reject_chunked_dpo_options(model, args, parallelism, *, peft_config=None, co
             raise ValueError("use_chunked_dpo_logprobs supports MoE only for Qwen3-MoE at EP2.")
     elif parallelism.ep_size != 1:
         raise ValueError("Dense use_chunked_dpo_logprobs runs without expert parallelism.")
-    head = base.get_output_embeddings()
-    if not isinstance(head, nn.Linear) or getattr(head.forward, "__func__", None) is not nn.Linear.forward:
-        raise ValueError("use_chunked_dpo_logprobs needs an unadapted plain Linear lm_head.")
+    resolve_output_embedding(base, IDENTITY_HEAD_TRANSFORM)
     if hidden_state_backbone(base) is None:
         raise ValueError("use_chunked_dpo_logprobs needs a backbone separate from its output head.")
 
@@ -92,6 +88,7 @@ class ChunkedDPOScoringMixin(HiddenStateForwardMixin):
                 kwargs.get("parallelism_config"),
                 peft_config=kwargs.get("peft_config"),
                 compute_metrics=kwargs.get("compute_metrics"),
+                preprocess_logits_for_metrics=kwargs.get("preprocess_logits_for_metrics"),
             )
             if kwargs.get("ref_model") is not None:
                 reject_chunked_dpo_options(kwargs["ref_model"], kwargs["args"], kwargs["parallelism_config"])
@@ -111,30 +108,23 @@ class ChunkedDPOScoringMixin(HiddenStateForwardMixin):
         super()._configure_distributed_modes()
         if not self.use_chunked_dpo_logprobs or not torch.cuda.is_available():
             return
-        model = self.model
-        was_training = model.training
         ids = torch.ones((2, 3), dtype=torch.long, device=self.accelerator.device)
         batch = {
             "input_ids": ids,
             "attention_mask": torch.ones_like(ids),
             "completion_mask": torch.tensor([[0, 0, 1], [0, 0, 1]], device=ids.device),
         }
-        model.train()
-        try:
-            devices = [self.accelerator.device] if self.accelerator.device.type == "cuda" else []
-            with torch.random.fork_rng(devices=devices):
+        devices = [self.accelerator.device] if self.accelerator.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+
+            def score(model):
                 with torch.no_grad(), disable_gradient_checkpointing(model, self.args.gradient_checkpointing_kwargs):
                     self._chunked_dpo_logps(model, batch, compute_entropy=False)
                 with self.compute_loss_context_manager():
                     logps, _ = self._chunked_dpo_logps(model, batch, compute_entropy=True)
-                logps.sum().backward()
-                self._finish_fsdp2_backward(model)
-        finally:
-            model.zero_grad(set_to_none=True)
-            model.train(was_training)
-            for router in iter_balancing_routers(model):
-                router.expert_load_counter = None
-        barrier()
+                return logps
+
+            self._warm_scoring_forward(score)
 
     def compute_ref_log_probs(self, model, inputs):
         if not getattr(self, "use_chunked_dpo_logprobs", False):
@@ -215,21 +205,16 @@ class ChunkedDPOScoringMixin(HiddenStateForwardMixin):
             raise ValueError("Chunked DPO needs aligned [chosen, rejected] text rows and masks.")
         mask = mask[:, 1:] & inputs["attention_mask"][:, 1:].bool()
         module = self.accelerator.unwrap_model(model)
-        original_forward = module.forward
-        try:
-            return self._chunked_forward_redirection(
-                model,
-                module,
-                self._chunked_dpo_forward,
-                module,
-                ids,
-                inputs["attention_mask"],
-                mask,
-                compute_entropy,
-            )
-        finally:
-            # TRL leaves its instance patch behind when a root pre-hook fails before the redirected forward runs.
-            module.forward = original_forward
+        return self._redirect_hidden_state_forward(
+            model,
+            module,
+            self._chunked_dpo_forward,
+            module,
+            ids,
+            inputs["attention_mask"],
+            mask,
+            compute_entropy,
+        )
 
     def _chunked_dpo_forward(self, model, input_ids, attention_mask, completion_mask, compute_entropy):
         base = base_transformers_model(model)

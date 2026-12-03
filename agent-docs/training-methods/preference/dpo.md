@@ -138,8 +138,9 @@ Covering tests:
 
 Failure signatures:
 
-- A reference-model raise on a live-sinks policy — `use_peft: true`, or precompute under EP/TP. `beta: 0` does not help: it changes the loss, not whether a reference loads.
-- A host OOM while the frozen reference loads, or a CUDA OOM when the trainer places it, under EP or TP — the dense replica does not fit beside the sharded policy; set `precompute_ref_log_probs: true` (or `use_peft: true` under EP; TP rejects PEFT).
-- "Cannot resume precompute_ref_log_probs" — the checkpoint's `reference_logps.pt` is missing or lacks that split. Recover it with the one-step run [above](#resuming-a-precompute-run). The default full-logits path can also read base-model reference columns from the dataset; bounded scoring cannot.
-- "does not belong to this '`<split>`' dataset" on resume — the resumed data or reference settings differ from the saving run's (dataset, split, chat template, tokenizer, `max_length`, `truncation_mode`, `ld_alpha`). Resume with the saving run's data and settings, or regenerate the file with the one-step run [above](#resuming-a-precompute-run).
-- "Regenerate the '`<split>`' reference log-probs for this run" on resume — the saved split was summed at another [log-prob precision](#log-prob-precision), which no setting selects. Run the one-step regeneration the message names.
+- A reference-model raise on a live-sinks policy: set `use_peft: true`, or precompute under EP/TP. `beta: 0` does not help, since it changes the loss and not whether a reference loads.
+- A host OOM while the frozen reference loads, or a CUDA OOM when the trainer places it, under EP or TP: the dense replica does not fit beside the sharded policy. Set `precompute_ref_log_probs: true`, or `use_peft: true` under EP (TP rejects PEFT).
+- "Cannot resume precompute_ref_log_probs" means the checkpoint's `reference_logps.pt` is missing or lacks that split. Recover it with the one-step run [above](#resuming-a-precompute-run), or put the reference columns (computed on the base model) in the dataset. Bounded scoring does not accept supplied reference columns.
+- "does not belong to this '`<split>`' dataset" on resume means the resumed data or reference settings differ from the saving run's (dataset, split, chat template, tokenizer, `max_length`, `truncation_mode`, `ld_alpha`). Resume with the saving run's data and settings, or regenerate the file with the one-step run [above](#resuming-a-precompute-run).
+- "Regenerate the '`<split>`' reference log-probs for this run" on resume means the saved split was summed at another [log-prob precision](#log-prob-precision), which no setting selects. Run the one-step regeneration the message names.
+- "Regenerate the '`<split>`' reference log-probs for this scorer" means a bounded-scoring run found reference columns saved by a different scorer. Run the one-step regeneration [above](#resuming-a-precompute-run) for this scorer; the two scorers' columns cannot be mixed.
