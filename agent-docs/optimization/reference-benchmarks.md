@@ -124,7 +124,9 @@ python scripts/benchmarks/reference/compare.py data qwen3-4b-sft-1gpu --seq 1024
 `run <row> --base <commit>` measures the base and the head. `--base` is required unless `REF_BASE` is set, and names
 a commit that contains `scripts/benchmarks/reference`. Its other flags:
 
-- `--repeats <n>`: launches per side per point, 3 by default and never fewer;
+- `--repeats <n>`: launches per side per point, 3 by default and never fewer. On the competition branch,
+  `competition/relaxed_repeats.py` measures at 2, through `run` and `rl`, the rows that the README's
+  [Measuring an optimization](../../README.md#measuring-an-optimization) names;
 - `--points`: `all` (the default), or a list such as `4096x1,4096xmax`. A point outside the row looks into one shape,
   and its result gives no result block;
 - `--out <dir>`: the result directory, by default `<root>/results/<row>`;
@@ -222,7 +224,8 @@ python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-1gpu --point
 ```
 
 `rl <row> --base <commit> --base-results <files> --head-results <files>` judges an RL or weight-sync row from the
-`rl_metrics.py` result of each of its launches, at least 3 per side, and writes `result.json` as `run` does:
+`rl_metrics.py` result of each of its launches, at least 3 per side (2 through `competition/relaxed_repeats.py`),
+and writes `result.json` as `run` does:
 
 ```bash
 python scripts/benchmarks/reference/compare.py rl gpt-oss-20b-online-grpo-ep2 --base <base commit> \
@@ -283,15 +286,17 @@ measured launches keeps something between them.
 ## How a point is judged
 
 The speedup of a point is the median of the head's repeats over the median of the base's. Each side gets at least 3
-repeats, interleaved, and the side that goes first alternates. The speedup counts as exactly 1.0 when it differs
-from 1 by less than the point's noise margin: the larger of 1% and four times the typical relative deviation of the
-point's repeats from their side's median. A point whose repeats scatter widens its own margin, and one slow launch
-moves neither median. `result.json` records `noise_margin` per point.
+repeats (2 through `competition/relaxed_repeats.py`), interleaved, and the side that goes first alternates. The speedup
+counts as exactly 1.0 when it differs from 1 by less than the point's noise margin: the larger of 1% and four times
+the typical relative deviation of the point's repeats from their side's median. A point whose repeats scatter widens
+its own margin. From 3 repeats on one slow launch moves neither median; at 2 a side's median is the mean of its two
+launches, so one slow launch moves it. `result.json` records `noise_margin` per point.
 
 On one 8x B300 node, 10 launches per side of identical gpt-oss-20b code at EP8, 4,096 tokens and batch 1 spread
 0.54% (coefficient of variation), and one launch of the 20 ran 5.7% slow. Drawn from those rates, the rule called
 identical code a change in 4.1% of draws with 3 repeats per side and 2.1% with 5. A real 3% gain survived one launch
-running 17% slow in 52% of draws with 3 repeats and 86% with 5, and a real 10% gain always survived. Use
+running 17% slow in 52% of draws with 3 repeats and 86% with 5, and a real 10% gain survived in every draw at both
+counts. Use
 `--repeats 5` when your gain is under 5%. On `qwen3-4b-sft-1gpu`, a 20 ms sleep added to every step read as 0.875
 against an expected 0.873, and its reverse 1.129 against 1.146. At 1,024 tokens and batch 1 that row's step takes
 0.1 s and is bound by the host, so its rates scatter several percent and the margin widens by itself.
@@ -321,9 +326,10 @@ repeat, not only the median, and `loss_mean` judges the head's repeats together 
 - `loss_mean`: the mean loss of steps 2 to the end, averaged over the head's repeats, may differ from the same average
   over the base's repeats by 0.5% of the base's or by `k * s * sqrt(2 / n)`, whichever is larger. Here `n` is the
   repeats per side, `s` pools the two sides' sample variances of their repeats' means, and `k` is 4.55 at 3 or 4
-  repeats per side and 3.2 from 5 on. It catches a small drift on every step that each step's band admits. Repeats
+  repeats per side and 3.2 from 5 on (9.925 at 2, which only `competition/relaxed_repeats.py` runs). It catches a small
+  drift on every step that each step's band admits. Repeats
   that agree to the bit give `s = 0`, so the 0.5% floor alone applies. The check refuses two sides of different sizes
-  or fewer than 3 repeats each, which `run` never gives.
+  or fewer repeats each than its smallest `k` covers, which `run` never gives.
 
 The offline GRPO rows list `step1_loss` and `loss_mean` but no `loss_band`, because their per-step loss sits near
 zero and changes sign: on gpt-oss-20b at EP8, identical launches differed by up to 0.07 at one step against a median
@@ -403,12 +409,16 @@ the largest value less the smallest over the median, and the worst step is the w
 
 Each `loss_band_floor` is 1.25 times its row's worst step, rounded up to 0.5% and never under 5%. `k` is the 99th
 percentile of what draws of 3 and of 5 identical launches per side needed; at 3 against 3 it sits near Student's t at
-1% with 4 degrees of freedom, 4.60. Step 2 keeps one rule at every point, because it scatters 1.5% at most while a
+1% with 4 degrees of freedom, 4.60. At 2 against 2 a replay of that fit gives 7.8, and `k` takes Student's t at 1%
+with 2 degrees of freedom, 9.925. At 2 identical code failed `loss_mean` in at most 0.6% of draws, and `loss_band` in
+3 of the 90 draws of `gemma4-26b-a4b-sft-ep8` at 4,096 tokens, a point with no floor. Step 2 keeps one rule at every
+point, because it scatters 1.5% at most while a
 later step scatters up to 19%, and every learning-rate change tried at 1,024 tokens moved step 2 outside the range of
 the identical launches.
 
-Under these rules identical code failed `loss_mean` in under 1% of draws and `loss_band` in none, at every row and
-point above. The worst were Gemma 4 EP2 at 1,024 tokens, 0.5% of 20,000 draws of 3 repeats per side and 0.8% at 5,
+At 3 and at 5 repeats per side identical code failed `loss_mean` in under 1% of draws and `loss_band` in none, at
+every row and point above. The worst were Gemma 4 EP2 at 1,024 tokens, 0.5% of 20,000 draws of 3 repeats per side and
+0.8% at 5,
 and the gpt-oss-20b offline GRPO row, 0.6% and 0.8% of every split. On 8 identical launches of the gpt-oss-20b
 embedding row, `embed/mrr` and `embed/std` spread 0.74% and 1.21%, and the log-probability sums of 8 SMPO launches
 0.78%. No split of 3 against 3 failed `signals`, where the 0.5% floor `loss_mean` uses failed 18.8% and 6.8% of them.

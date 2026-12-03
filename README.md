@@ -16,7 +16,7 @@
 
 <br/>
 
-The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest and a one-page description of your submission.
+The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side.
 
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
@@ -47,6 +47,7 @@ The branch can gain commits while the competition runs. Each line names a change
 - Dec 2, 09:19: the setup script works on a clone that has no local `main`, such as one made with `git clone -b competition`, and it stops before changing anything on a partial or shallow clone, printing the commands that make it a full one. If your setup stopped at step 3 with `src refspec main does not match any` or `could not fetch` an object `from promisor remote`, download the script again and run it in the same folder with the same options.
 - Dec 2, 13:55: the reference benchmarks check more. Each side runs its own copy of the kit, and a head gets no credit for work moved out of the measured clock into its imports or its config parse, or for files written into the interpreter's directories. On the CPU rows a launch may leave no process running, and a process it double-forks away still counts toward its CPU seconds. A training row's result block also prints what each optimizer step ran over and the step-1 gradient norm, which no check judges. To measure with them, merge the branch's tip and move `base_commit` to it.
 - Dec 2, 14:01: Muse Spark Open also trains from its 4-bit NVFP4 release, which fits four B300s at EP4. With `frozen_quantized_experts: true` the run keeps the packed experts frozen and trains LoRA on the text attention; the recipe is `examples/sft/muse_spark/muse-spark-open-nvfp4-ep4-lora.yaml`, and [Muse Spark](agent-docs/models/muse-spark.md#nvfp4-release) has the measured numbers. A lazy load whose plan is larger than a GPU's memory now stops before it loads any weight. To build on these, merge the branch's tip and move `base_commit` to it.
+- Dec 3, 05:02: a few rows with long launches, named under [Measuring an optimization](#measuring-an-optimization), may be measured at 2 repeats per side instead of 3, with `competition/relaxed_repeats.py`. It runs your checkout's own kit with its minimum set to 2, and no kit file changed, so you need neither a merge nor a new `base_commit` for it, and a result you measured at 3 stays valid. That section shows how to save the script outside your checkout. If you merge the branch's tip anyway, move `base_commit` to it and measure again, as after any merge.
 
 ## Set up
 
@@ -169,6 +170,21 @@ python scripts/benchmarks/reference/compare.py report <root>/results/<row>
 ```
 
 `run` names the scratch root in its first line and writes `result.json` under `<root>/results/<row>`. Run one `run` or `rl` at a time per scratch root, because two that share a root and a base commit race on the export of the base commit's tree. `report` prints the result table, then the `result:` block for the manifest, which exists only for a run of every point of the row that passed every check.
+
+Rows whose launches run long may be measured at 2 repeats per side instead of 3: `muse-spark-open-sft-lora-ep8`, `muse-spark-open-offline-grpo-ep8`, `muse-glimmer-30b-offline-grpo-fsdp2` and `muse-glimmer-30b-weight-sync-fsdp2`. Every other row keeps the minimum of 3. `competition/relaxed_repeats.py` runs your checkout's own kit with its minimum set to 2, in its own process, and refuses any other row or command. Run it in the image from the root of the checkout. If your checkout does not hold it, do not merge the branch's tip to get it. Save the branch's copy outside the checkout, in a directory `<scratch>` that the container mounts at the same path, such as the absolute path you give `whitehalo shell --scratch`. A copy you add inside the checkout, staged or not, changes the head state the kit records, so launches that an earlier run finished would run again.
+
+```bash
+# With the script in your checkout, in the image:
+python competition/relaxed_repeats.py run <row> --base <base_commit>
+# Without it: fetch the branch's current copy on the host before a run, then run it in the image
+git fetch halo competition
+git show FETCH_HEAD:competition/relaxed_repeats.py > <scratch>/relaxed_repeats.py
+python <scratch>/relaxed_repeats.py run <row> --base <base_commit>
+```
+
+`rl` takes 2 repeats per side the same way, one result per launch, and `--repeats` defaults to 2 and still accepts 3 or more. Every check of the kit runs, and plain `compare.py report` prints the result block with `repeats: 2`, which goes into the manifest as printed although the template's comment on `repeats` asks for at least 3. A later plain `compare.py run` at 3 with the same `--out` reads back the launches this run finished and adds one launch per side at each point, after the warm-ups, while nothing that [Commands](agent-docs/optimization/reference-benchmarks.md#commands) lists for a read-back has changed.
+
+At 2 repeats a side's median is the mean of its two launches, so one slow launch moves it and widens the point's noise margin. A real 10% gain with one head launch 17% slow read as no change in every draw at 2 repeats and as a gain in every draw at 3, in draws from `gpt-oss-20b-sft-ep8` launches on 8x B300 at 4,096 tokens and batch 1. A small drift in the loss is caught less often: a learning rate scaled by 1.1 on `gpt-oss-20b-sft-ep2` at 1,024 tokens failed a loss check in 14% of draws at 2 and 76% at 3. Identical code can also fail more often at 2: on `gemma4-26b-a4b-sft-ep8` at 4,096 tokens, a point with no `loss_band_floor` like every point of `muse-spark-open-sft-lora-ep8`, `loss_band` failed identical launches in 3 of 90 draws at 2 and in none of 20 at 3.
 
 `run.command` is one `measure` command at one point of your row: `python scripts/benchmarks/reference/compare.py measure <row> --point <seq>x<batch>`, with no `--point` for a data-processing or tokenization row. For a largest-batch point, give the batch that `run` found, which the point's label in the block names. Run the command in a checkout of `base_commit` and in yours, each with its own `--root`: the last line of both starts with `REFERENCE_RESULT` and holds the same `batch_digests_sha256`. An `rl` or `weight-sync` row has no `measure`. `compare.py run <row>` prints the commands that start its rollout server and its launches, `compare.py rl` judges their results, and `run.command` is the trainer's launch line among those commands.
 
