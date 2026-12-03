@@ -1371,6 +1371,30 @@ def test_sync_recovers_after_lost_detach_response_so_rerun_succeeds():
     assert api.conditions[0]["policy_ids"] == ids["security"]
 
 
+def test_sync_warns_on_stderr_when_reattach_fails(capsys, monkeypatch):
+    sets = {"security": [{"name": "SQL injection", "flagged_content": ["S2"]}]}
+    with _PolicyApi(
+        {"p_sql": _policy("SQL injection", "S1")},
+        [_halo_condition("p_sql")],
+        fail_delete_of="p_sql",
+    ) as api:
+        orig_list = api.client.policies.list
+        calls = 0
+
+        def fail_second_list():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("list down")
+            return orig_list()
+
+        monkeypatch.setattr(api.client.policies, "list", fail_second_list)
+        with pytest.raises(wc.InternalServerError, match="500"):
+            sync(api.client, "env_a", sets, dry_run=False)
+    err = capsys.readouterr().err
+    assert "warning:" in err and "reattach" in err and "list down" in err and "foreign" in err
+
+
 def test_sync_refuses_every_policy_it_does_not_own_before_any_write():
     other = {"id": "condition_other", "name": "production", "environment_ids": ["env_p"], "policy_ids": ["p_cmd"]}
     with (

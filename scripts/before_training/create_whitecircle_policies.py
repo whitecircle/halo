@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -238,8 +239,12 @@ def sync(
                 surviving = [policy_id for policy_id in stale_in_order if policy_id in existing_ids]
                 if surviving:
                     client.conditions.update(condition.id, policy_ids=[*kept, *surviving])
-            except Exception:
-                pass
+            except Exception as reattach_error:
+                print(
+                    f"warning: failed to reattach surviving policies {stale_in_order} to {CONDITION_NAME!r} "
+                    f"({reattach_error}); the next run may refuse them as foreign",
+                    file=sys.stderr,
+                )
             raise
     ids = dict(plan.reused)
     for spec in specs:
