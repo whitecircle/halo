@@ -189,7 +189,7 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, student_model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     # Before any teacher weight loads (the trainer checks again).
     vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)

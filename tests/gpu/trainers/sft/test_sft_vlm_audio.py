@@ -2,6 +2,7 @@
 """One tiny Gemma 4 unified SFT step: raw audio reaches the forward and its projector trains."""
 
 import torch
+from datasets import Dataset
 from trl import SFTConfig
 
 from halo.data.collators.vlm import VLMDataCollator
@@ -45,7 +46,7 @@ def run(ctx):
     trainer = DistributedSFTTrainer(
         model=model,
         args=config,
-        train_dataset=[tiny_audio_row()],
+        train_dataset=Dataset.from_list([tiny_audio_row()]),
         data_collator=VLMDataCollator(
             processor, processor.tokenizer, config.max_length, train_on_completions_only=False
         ),

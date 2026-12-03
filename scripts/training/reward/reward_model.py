@@ -115,7 +115,7 @@ def main():
     processing_class = tokenizer
     if is_vlm:
         processing_class = install_resolved_tokenizer(load_vlm_processor(model_config), tokenizer)
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     # No pre-tokenization on either branch: TRL tokenizes the raw columns and filters over-length rows, and the VLM
     # branch renders pairs in its own map. Neither template sees a pair with an empty reply.

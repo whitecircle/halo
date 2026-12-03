@@ -112,10 +112,8 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
     )
 
 
-def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None) -> np.ndarray:
-    """A mono 16-bit PCM WAV clip as float32 samples in [-1, 1). Raises on any other encoding, an empty or truncated clip, a rate
-    other than ``sampling_rate``, or more than ``max_samples``: extractors do not resample, and this model's processor
-    does not truncate by default."""
+def validate_wav_clip(data: bytes, *, sampling_rate: int | None = None, max_samples: int | None = None) -> bytes:
+    """Return a complete mono PCM16 WAV clip's raw frames, checking any supplied processor rate and length limits."""
     try:
         with wave.open(io.BytesIO(data)) as clip:
             channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
@@ -125,11 +123,11 @@ def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None
         raise ValueError(
             f"An audio clip is not a PCM WAV file ({exc}). Store each clip as mono 16-bit PCM WAV bytes."
         ) from exc
-    if (channels, width, rate) != (1, 2, sampling_rate) or not frames:
+    if (channels, width) != (1, 2) or not frames:
         raise ValueError(
             f"An audio clip holds {len(frames) // max(channels * width, 1)} frames of {channels} channel(s) at "
-            f"{8 * width} bits and {rate} Hz, while the processor's feature extractor reads mono 16-bit PCM at "
-            f"{sampling_rate} Hz as it comes. Re-encode the clips to mono 16-bit PCM WAV at {sampling_rate} Hz."
+            f"{8 * width} bits, while the processor's feature extractor reads mono 16-bit PCM as it comes. Re-encode "
+            f"the clips to mono 16-bit PCM WAV."
         )
     if len(frames) != declared * channels * width:
         raise ValueError(
@@ -137,14 +135,47 @@ def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None
             f"so the file is truncated and would train against its full transcript. Re-export the clip as a complete "
             f"mono 16-bit PCM WAV file."
         )
-    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768
-    if max_samples is not None and len(samples) > max_samples:
+    if sampling_rate is not None and rate != sampling_rate:
         raise ValueError(
-            f"An audio clip holds {len(samples)} samples, over the processor's {max_samples}-sample limit "
-            f"({max_samples / sampling_rate:g} s). The processor would run past its audio_seq_length or truncate the "
+            f"An audio clip is sampled at {rate} Hz, while the processor's feature extractor reads {sampling_rate} Hz "
+            f"and does not resample. Re-encode the clips to mono 16-bit PCM WAV at {sampling_rate} Hz."
+        )
+    if max_samples is not None and declared > max_samples:
+        raise ValueError(
+            f"An audio clip holds {declared} samples, over the processor's {max_samples}-sample limit "
+            f"({max_samples / rate:g} s). The processor would run past its audio_seq_length or truncate the "
             f"clip against the full transcript. Split or shorten the clip to at most {max_samples} samples."
         )
-    return samples
+    return frames
+
+
+def resolve_audio_clip_limits(processor, *, required: bool = True) -> tuple[int, int] | None:
+    """``(sampling_rate, max_samples)``: the rate ``processor``'s feature extractor reads, and the most samples one
+    clip's audio placeholders hold. If settings are missing, raises unless ``required=False``, then returns None."""
+    sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
+    audio_seq_length = getattr(processor, "audio_seq_length", None)
+    audio_ms_per_token = getattr(processor, "audio_ms_per_token", None)
+    if not required and None in (sampling_rate, audio_seq_length, audio_ms_per_token):
+        return None
+    if sampling_rate is None:
+        raise ValueError(
+            f"The data carries audio clips, but {type(processor).__name__} has no feature extractor with a "
+            f"sampling_rate to read them with. Train audio rows on a checkpoint whose processor takes audio, or "
+            f"drop the audios column."
+        )
+    if audio_seq_length is None or audio_ms_per_token is None:
+        raise ValueError(
+            f"{type(processor).__name__} exposes no audio_seq_length and audio_ms_per_token, so Halo cannot "
+            f"refuse a clip too long for its audio placeholders. Train audio on Gemma 4 12B, or drop the audios "
+            f"column."
+        )
+    return sampling_rate, int(audio_seq_length * audio_ms_per_token * sampling_rate / 1000)
+
+
+def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None) -> np.ndarray:
+    """Validate the clip against the processor limits and return mono PCM16 as float32 samples in [-1, 1)."""
+    frames = validate_wav_clip(data, sampling_rate=sampling_rate, max_samples=max_samples)
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768
 
 
 def run_vlm_processor(processor, texts, row_images, *, row_audios=(), **overrides):
@@ -157,22 +188,7 @@ def run_vlm_processor(processor, texts, row_images, *, row_audios=(), **override
     if any(row_images):
         kwargs["images"] = [list(images) for images in row_images]
     if any(row_audios):
-        sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
-        if sampling_rate is None:
-            raise ValueError(
-                f"The batch carries audio clips, but {type(processor).__name__} has no feature extractor with a "
-                f"sampling_rate to read them with. Train audio rows on a checkpoint whose processor takes audio, or "
-                f"drop the audios column."
-            )
-        audio_seq_length = getattr(processor, "audio_seq_length", None)
-        audio_ms_per_token = getattr(processor, "audio_ms_per_token", None)
-        if audio_seq_length is None or audio_ms_per_token is None:
-            raise ValueError(
-                f"{type(processor).__name__} exposes no audio_seq_length and audio_ms_per_token, so Halo cannot "
-                f"refuse a clip too long for its audio placeholders. Train audio on Gemma 4 12B, or drop the audios "
-                f"column."
-            )
-        max_samples = int(audio_seq_length * audio_ms_per_token * sampling_rate / 1000)
+        sampling_rate, max_samples = resolve_audio_clip_limits(processor)
         kwargs["audio"] = [decode_audio(clip, sampling_rate, max_samples) for clips in row_audios for clip in clips]
     try:
         return processor(**kwargs)

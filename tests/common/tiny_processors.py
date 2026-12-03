@@ -48,7 +48,7 @@ _RECIPES = {
     "gemma4_unified": _Recipe(
         Gemma4UnifiedProcessor,
         Gemma4UnifiedImageProcessor,
-        ("<|image|>", "<|video|>", "<boi>", "<eoi>", "<|audio|>", "<boa>", "<eoa>"),
+        ("<|image|>", "<|video|>", "<boi>", "<eoi>", "<|audio|>", "<|audio>", "<audio|>"),
         "<|audio|>",
         {
             "feature_extractor": Gemma4UnifiedAudioFeatureExtractor,
@@ -121,19 +121,28 @@ def tiny_image_batch(processor: ProcessorMixin) -> dict[str, torch.Tensor]:
     return {key: value for key, value in batch.items() if torch.is_tensor(value)} | {"labels": labels}
 
 
-def tiny_audio_conversation() -> list[dict]:
+def tiny_audio_conversation(clips: int = 1) -> list[dict]:
     return [
-        {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Describe the audio ."}]},
+        {
+            "role": "user",
+            "content": [*({"type": "audio"} for _ in range(clips)), {"type": "text", "text": "Describe the audio ."}],
+        },
         {"role": "assistant", "content": [{"type": "text", "text": "A square of noise ."}]},
     ]
 
 
-def tiny_audio_row() -> dict:
-    """One raw VLM row whose 2,000-sample WAV expands to four unified audio tokens."""
+def _wav(samples: int) -> bytes:
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as clip:
         clip.setnchannels(1)
         clip.setsampwidth(2)
         clip.setframerate(16_000)
-        clip.writeframes((np.arange(2000) - 1000).astype("<i2").tobytes())
-    return {"history": tiny_audio_conversation(), "images": [], "audios": [buffer.getvalue()]}
+        clip.writeframes((np.arange(samples) - samples // 2).astype("<i2").tobytes())
+    return buffer.getvalue()
+
+
+def tiny_audio_row(*samples: int) -> dict:
+    """One raw VLM row holding a WAV clip of each length in ``samples``, by default one of 2,000 samples, which
+    expands to four unified audio tokens."""
+    samples = samples or (2000,)
+    return {"history": tiny_audio_conversation(len(samples)), "images": [], "audios": [_wav(n) for n in samples]}

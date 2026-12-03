@@ -1,5 +1,4 @@
-"""Whether a run takes the VLM data path: the image- and audio-column spellings, the media evidence a loaded dataset
-carries, and the cross-rank verdicts and refusals read off them."""
+"""VLM media column spellings, dataset evidence, and cross-rank verdicts and refusals."""
 
 from datasets import Image as ImageFeature
 
@@ -22,6 +21,10 @@ VLM_IMAGE_COLUMNS = (*VLM_RAW_IMAGE_COLUMNS, "pixel_values")
 VLM_AUDIO_COLUMN = "audios"
 
 VLM_MEDIA_COLUMNS = (*VLM_IMAGE_COLUMNS, VLM_AUDIO_COLUMN)
+
+# The forward input each medium reaches its tower through.
+IMAGE_INPUT = "pixel_values"
+AUDIO_INPUT = "input_features"
 
 
 def _splits(dataset) -> list:
@@ -125,18 +128,23 @@ def _column_embeds_images(split, column: str) -> bool:
     return len(split) > 0 and conversation_carries_images(split[0][column])
 
 
-def _declares_media_locally(dataset, conversation_field: str | None) -> bool:
-    """An image or audio column, or image parts embedded in the conversation, on the local slice; ``None`` declares
-    none."""
+def _declares_images_locally(dataset, conversation_field: str | None) -> bool:
+    """An image column, or image parts embedded in the conversation, on the local slice; ``None`` declares none."""
     if dataset is None:
         return False
-    if carried_media_columns(dataset):
+    if carried_image_columns(dataset):
         return True
     return any(
         _column_embeds_images(split, conversation_field)
         for split in _splits(dataset)
         if conversation_field in split.column_names
     )
+
+
+def _declares_media_locally(dataset, conversation_field: str | None) -> bool:
+    """An image or audio column, or image parts embedded in the conversation, on the local slice; ``None`` declares
+    none."""
+    return bool(carried_audio_columns(dataset)) or _declares_images_locally(dataset, conversation_field)
 
 
 def dataset_image_evidence(dataset) -> str | None:
@@ -152,6 +160,21 @@ def dataset_image_evidence(dataset) -> str | None:
             if _column_embeds_images(split, column):
                 return f"image parts embedded in the {column!r} column"
     return None
+
+
+def resolve_media_inputs_across_ranks(args, dataset) -> frozenset[str]:
+    """COLLECTIVE: the forward inputs the run's raw data reaches its towers through, :data:`IMAGE_INPUT` for image data
+    and :data:`AUDIO_INPUT` for an audios column. Each is agreed, as a presharded load answers per rank."""
+    local = {
+        IMAGE_INPUT: bool(getattr(args, "images_field", None))
+        or _declares_images_locally(dataset, getattr(args, "conversation_field", None)),
+        AUDIO_INPUT: bool(carried_audio_columns(dataset)),
+    }
+    return frozenset(
+        name
+        for name, carried in local.items()
+        if agree_probe_across_ranks(carried, "the loaded dataset", f"resolve_media_inputs_across_ranks({name})")
+    )
 
 
 def dataset_declares_images_across_ranks(dataset, conversation_field: str | None = None) -> bool:

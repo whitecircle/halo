@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import numpy as np
 from datasets import Dataset, DatasetDict, Value, concatenate_datasets
 
+from halo.data.audio_storage import cast_audio_to_storage
 from halo.data.render_columns import (
     drop_empty_conversation_rows,
     has_render_column,
@@ -245,6 +246,8 @@ def build_corpus(
         conversation_knob, conversation_field if conversation_declared else None, template_columns
     )
     conversation_column = declared_render_columns.get(conversation_knob)
+    # Before the empty-conversation filter, which reads every column of a row.
+    loaded = [(cast_audio_to_storage(entry_ds), entry_sharded) for entry_ds, entry_sharded in loaded]
     # A SHARDED entry missing a split is a per-rank shard-index fault, not a source that ships only train.
     for entry_path, (entry_ds, entry_sharded) in zip(paths, loaded, strict=True):
         if entry_sharded:

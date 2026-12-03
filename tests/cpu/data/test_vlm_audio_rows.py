@@ -4,23 +4,30 @@ beside bare audio placeholders, and the collator hands the processor each clip d
 audio span's ids kept out of the labels. A stand-in processor expands placeholders the way Gemma 4's does."""
 
 import io
+import json
 import math
 import wave
+from dataclasses import replace
 from types import SimpleNamespace
 
+import datasets
 import numpy as np
 import pytest
 import torch
-from datasets import Audio, Dataset, DatasetDict, Sequence
+from datasets import Audio, Dataset, DatasetDict, LargeList, List, Sequence
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.configs.sft import SFTScriptArguments
+from halo.data import vlm_render
+from halo.data.audio_storage import cast_audio_to_storage
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.pipeline import vlm_rows
+from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.text_rows import render_row_conversation
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.sources.loading import load_datasets
 from halo.data.vlm_detection import VLM_AUDIO_COLUMN, dataset_image_evidence, is_vlm_run_across_ranks
 from halo.data.vlm_render import (
     decode_audio,
@@ -74,8 +81,8 @@ class _AudioTokenizer(FakeVLMTokenizer):
     def get_vocab(self) -> dict[str, int]:
         return {
             **super().get_vocab(),
-            "<boa>": _BOA_TOKEN_ID,
-            "<eoa>": _EOA_TOKEN_ID,
+            "<|audio>": _BOA_TOKEN_ID,
+            "<audio|>": _EOA_TOKEN_ID,
             "<|image>": _BOI_TOKEN_ID,
             "<image|>": _EOI_TOKEN_ID,
         }
@@ -88,7 +95,7 @@ class _AudioProcessor(FakeVLMProcessorBase):
     feature_extractor = SimpleNamespace(sampling_rate=RATE)
     audio_seq_length, audio_ms_per_token = 750, 40
     audio_token_id = _AUDIO_TOKEN_ID
-    audio_token, boa_token, eoa_token = "<|audio|>", "<boa>", "<eoa>"
+    audio_token, boa_token, eoa_token = "<|audio|>", "<|audio>", "<audio|>"
     boi_token, eoi_token = "<|image>", "<image|>"
 
     def __init__(self):
@@ -228,6 +235,13 @@ def test_the_row_map_keeps_the_clips_beside_bare_audio_placeholders(monkeypatch,
     assert row["history"][0]["content"] == [{"type": "audio"}, {"type": "text", "text": "then"}, {"type": "audio"}]
 
 
+def _no_torchcodec(monkeypatch) -> None:
+    def no_decode(self, *args, **kwargs):
+        raise AssertionError("Audio.decode_example ran: an audio column was decoded through torchcodec")
+
+    monkeypatch.setattr(Audio, "decode_example", no_decode)
+
+
 def test_a_hub_audio_column_is_read_as_storage_bytes_not_torchcodec(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
@@ -236,13 +250,128 @@ def test_a_hub_audio_column_is_read_as_storage_bytes_not_torchcodec(monkeypatch,
         VLM_AUDIO_COLUMN, Sequence(Audio(decode=True))
     )
 
-    def no_torchcodec(self, *args, **kwargs):
-        raise AssertionError("Audio.decode_example ran before the row map disabled decoding")
-
-    monkeypatch.setattr(Audio, "decode_example", no_torchcodec)
+    _no_torchcodec(monkeypatch)
     args = SFTScriptArguments(conversation_field="messages", assistant_message_template="model")
     mapped = prepare_vlm_dataset(DatasetDict({"train": split}), args, None, None, 128, 1, eos_token_ids=frozenset())
     assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
+
+
+@pytest.mark.parametrize("per_row", ["list", "large-list", "single"])
+def test_a_saved_hub_audio_column_loads_and_maps_without_torchcodec(monkeypatch, tmp_path, per_row):
+    """The loader's empty-conversation filter reads every column of a row, so the cast has to come before it."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
+    clip = _wav(np.arange(800))
+    audio = Audio(sampling_rate=RATE)
+    feature = {"list": List(audio, length=1), "large-list": LargeList(audio), "single": audio}[per_row]
+    stored = {"bytes": clip, "path": None}
+    value = stored if per_row == "single" else [stored]
+    split = Dataset.from_dict({"messages": [_audio_turns(), []], VLM_AUDIO_COLUMN: [value, value]})
+    saved = tmp_path / "saved"
+    DatasetDict({"train": split.cast_column(VLM_AUDIO_COLUMN, feature)}).save_to_disk(str(saved))
+    source_files = set(saved.rglob("*"))
+    _no_torchcodec(monkeypatch)
+
+    loaded = load_datasets(str(saved), None, None, conversation_field="messages")
+    storage = replace(audio, decode=False)
+    expected_feature = storage if per_row == "single" else replace(feature, feature=storage)
+    assert loaded["train"].features[VLM_AUDIO_COLUMN] == expected_feature
+    assert cast_audio_to_storage(loaded)["train"] is loaded["train"]
+    assert set(saved.rglob("*")) == source_files
+    args = SFTScriptArguments(conversation_field="messages", assistant_message_template="model")
+    mapped = prepare_vlm_dataset(
+        DatasetDict({"train": loaded["train"]}), args, None, None, 128, 1, eos_token_ids=frozenset()
+    )
+
+    assert len(mapped["train"]) == 1, "the empty conversation is dropped"
+    assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
+
+
+def test_audio_storage_cast_preserves_selected_rows_and_extends_the_cache_stamp(monkeypatch):
+    clip = _wav(np.arange(800))
+    split = Dataset.from_dict({"audios": [[clip], [clip], [clip]], "row": [0, 1, 2]}).cast_column(
+        "audios", LargeList(Audio())
+    )
+    split = split.select([2, 0])
+    stamp_cache_key(split, "selected")
+    _no_torchcodec(monkeypatch)
+
+    cast = cast_audio_to_storage(DatasetDict({"train": split}))["train"]
+    assert list(cast["row"]) == [2, 0]
+    assert cast[0]["audios"] == [{"bytes": clip, "path": None}]
+    assert rank_stable_dataset_id(cast) == "selected|audio-storage"
+    assert rank_stable_dataset_id(split) == "selected"
+    assert split.features["audios"].feature.decode
+
+
+def test_a_clip_stored_by_path_is_read_from_the_working_directory(monkeypatch, tmp_path):
+    """JSON cannot hold bytes, so a JSON-lines dataset names each clip by path."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
+    monkeypatch.chdir(tmp_path)
+    clip = _wav(np.arange(800))
+    (tmp_path / "clip.wav").write_bytes(clip)
+    source = tmp_path / "rows.jsonl"
+    source.write_text(json.dumps({"messages": _audio_turns(), VLM_AUDIO_COLUMN: [{"path": "clip.wav"}]}) + "\n")
+    loaded = load_datasets(str(source), None, None, conversation_field="messages")
+    args = SFTScriptArguments(conversation_field="messages", assistant_message_template="model")
+    mapped = prepare_vlm_dataset(
+        DatasetDict({"train": loaded["train"]}), args, None, None, 128, 1, eos_token_ids=frozenset()
+    )
+    assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
+
+
+def _prepare_one_clip(monkeypatch, tmp_path, clip: bytes, processor=None):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    split = Dataset.from_dict({"messages": [_audio_turns()], VLM_AUDIO_COLUMN: [[clip]]})
+    args = SFTScriptArguments(conversation_field="messages", assistant_message_template="model")
+    tokenizer = None if processor is None else processor.tokenizer
+    return prepare_vlm_dataset(
+        DatasetDict({"train": split}), args, processor, tokenizer, 4096, 1, eos_token_ids=frozenset()
+    )
+
+
+def test_the_row_map_refuses_a_clip_the_feature_extractor_would_misread(monkeypatch, tmp_path):
+    monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
+    with pytest.raises(ValueError, match="2 channel"):
+        _prepare_one_clip(monkeypatch, tmp_path, _wav(np.zeros(32), channels=2))
+
+
+@pytest.mark.parametrize(
+    ("clip", "match"),
+    [
+        (_wav(np.zeros(16), rate=8_000), "sampled at 8000 Hz"),
+        (_wav(np.zeros(480001, dtype=np.int16)), "480001 samples.*480000-sample limit"),
+    ],
+    ids=["wrong-rate", "over-long"],
+)
+def test_the_over_length_filter_refuses_a_clip_the_processor_cannot_take(monkeypatch, tmp_path, clip, match):
+    """Before training starts, where the collator would raise only at the batch holding the clip."""
+    with pytest.raises(ValueError, match=match):
+        _prepare_one_clip(monkeypatch, tmp_path, clip, _AudioProcessor())
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"feature_extractor": SimpleNamespace(sampling_rate=8_000)}, "reads 8000 Hz"),
+        ({"audio_seq_length": 1}, "over the processor's 640-sample limit"),
+        ({"audio_ms_per_token": 0.05}, "over the processor's 600-sample limit"),
+    ],
+    ids=["sampling-rate", "sequence-length", "ms-per-token"],
+)
+def test_audio_filter_cache_is_keyed_by_processor_limits_without_decoding(monkeypatch, tmp_path, settings, match):
+    monkeypatch.setattr(vlm_render, "np", None)
+    clip = _wav(np.arange(800))
+    processor = _AudioProcessor()
+    prepared = _prepare_one_clip(monkeypatch, tmp_path, clip, processor)
+    assert (tmp_path / rank_stable_dataset_id(prepared["train"])).is_file()
+
+    for key, value in settings.items():
+        setattr(processor, key, value)
+    with pytest.raises(ValueError, match=match):
+        _prepare_one_clip(monkeypatch, tmp_path, clip, processor)
 
 
 def test_audio_parts_and_clips_pair_by_count():
@@ -274,6 +403,28 @@ def test_the_collator_hands_the_processor_each_rows_clip_decoded_in_batch_order(
     audio_tokens = (batch["input_ids"] == _AUDIO_TOKEN_ID).sum(dim=-1).tolist()
     assert audio_tokens == [math.ceil(len(short) / _SAMPLES_PER_TOKEN), math.ceil(len(long) / _SAMPLES_PER_TOKEN)]
     assert batch["input_features_mask"].sum(dim=-1).tolist() == audio_tokens
+
+
+def test_a_row_with_two_clips_hands_the_processor_both_in_order():
+    """Each placeholder takes the next clip of one flat list, so a collator passing a row's first clip alone fails."""
+    first, second = np.arange(-300, 300, dtype=np.int16), np.arange(-1500, 1500, dtype=np.int16)
+    turns = [
+        {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "then"}, {"type": "audio"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "B"}]},
+    ]
+    history, images = extract_conversation_images(turns, audio_count=2)
+    processor = _AudioProcessor()
+    collator = VLMDataCollator(processor, processor.tokenizer, 4096, train_on_completions_only=False)
+
+    batch = collator([{"history": history, "images": images, "audios": [_wav(first), _wav(second)]}])
+
+    (call,) = processor.calls
+    assert len(call["audio"]) == 2
+    np.testing.assert_array_equal(call["audio"][0], first.astype(np.float32) / 32768)
+    np.testing.assert_array_equal(call["audio"][1], second.astype(np.float32) / 32768)
+    tokens = [math.ceil(len(first) / _SAMPLES_PER_TOKEN), math.ceil(len(second) / _SAMPLES_PER_TOKEN)]
+    assert batch["input_features_mask"].sum(dim=-1).tolist() == tokens
+    assert (batch["input_ids"] == _AUDIO_TOKEN_ID).sum() == sum(tokens)
 
 
 def test_image_and_audio_markers_share_one_masking_rule():

@@ -1,6 +1,7 @@
 """Script-side dataset loading (datatrove token sources included), the run's VLM verdict and vision options (the tower
 freeze, the FSDP2 refusal of a batch holding no image), shared prepare steps and switches for TRL's dataset prep."""
 
+import functools
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -35,10 +36,13 @@ from halo.data.sources.token_mix import (
 from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import (
+    AUDIO_INPUT,
+    IMAGE_INPUT,
     VLM_MEDIA_COLUMNS,
     dataset_declares_images_across_ranks,
     is_vlm_run_across_ranks,
     reject_audio_columns_across_ranks,
+    resolve_media_inputs_across_ranks,
 )
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.distributed.fsdp import fsdp2_param_groups
@@ -247,7 +251,7 @@ def _trained_tower_inputs(model) -> dict[str, str]:
             None,
         )
         if param is not None:
-            input_name = "input_features" if "audio" in tower.rpartition(".")[2] else "pixel_values"
+            input_name = AUDIO_INPUT if "audio" in tower.rpartition(".")[2] else IMAGE_INPUT
             trained.setdefault(input_name, param)
     return trained
 
@@ -280,16 +284,17 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
     )
 
 
-def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
+def _refuse_a_batch_holding_no_image(model, args, kwargs, *, carried: frozenset[str]) -> None:
     """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
-    redirected method's, which reads the inputs below this forward. Every trained tower's input must be present."""
+    redirected method's, which reads the inputs below this forward. Each trained tower whose input the run's data
+    ``carried`` needs it: a tower no rank's data reaches holds no gradient anywhere, so its reduces pair."""
     if args or not model.training:
         return
-    trained = _trained_tower_inputs(model)
+    trained = {name: param for name, param in _trained_tower_inputs(model).items() if name in carried}
     missing = [
         name
         for name in trained
-        if kwargs.get(name) is None or (name == "input_features" and kwargs.get("input_features_mask") is None)
+        if kwargs.get(name) is None or (name == AUDIO_INPUT and kwargs.get("input_features_mask") is None)
     ]
     if not missing:
         return
@@ -302,7 +307,7 @@ def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
         if find_peft_model(model) is not None
         else "set freeze_vision_tower: true, train adapters"
     )
-    if input_name == "input_features":
+    if input_name == AUDIO_INPUT:
         raise ValueError(
             "This rank's batch holds no input_features and input_features_mask while the audio tower trains under "
             f"data parallelism, so its gradient reduces would never pair with a peer's that holds them: {reason}, "
@@ -315,23 +320,33 @@ def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
     )
 
 
+def _find_batch_refusal(model):
+    """The refusal :func:`apply_vision_options` registered on ``model``, or ``None``."""
+    return next(
+        (
+            hook
+            for hook in model._forward_pre_hooks.values()
+            if getattr(hook, "func", None) is _refuse_a_batch_holding_no_image
+        ),
+        None,
+    )
+
+
 def carry_image_refusal_above_adapters(model) -> None:
     """Call on the trainer's model, so the refusal fires above the adapter wrap first and names the adapter that
     reached the tower: the hook on the wrapped model runs too, but cannot tell an adapter run."""
     peft_model = find_peft_model(unwrap_framework_wrappers(model))
-    if (
-        peft_model is not None
-        and _refuse_a_batch_holding_no_image in peft_model.get_base_model()._forward_pre_hooks.values()
-    ):
-        peft_model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
+    refusal = None if peft_model is None else _find_batch_refusal(peft_model.get_base_model())
+    if refusal is not None:
+        peft_model.register_forward_pre_hook(refusal, with_kwargs=True)
 
 
-def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool) -> None:
-    """COLLECTIVE under ``freeze_vision_tower``, after :func:`configure_adapter_training`, so the freeze outlasts its
-    unfreeze patterns. A tower no text row reaches also stops being a parameter FSDP2 reduces on only some ranks; on an
-    image run that still trains one, a batch holding no image is refused where the reduces could not pair. Under an
-    adapter wrap the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist
-    yet."""
+def apply_vision_options(args, model, model_config, processing_class, *, is_vlm: bool, dataset) -> None:
+    """COLLECTIVE under ``freeze_vision_tower`` and on a VLM run, after
+    :func:`configure_adapter_training`, so the freeze outlasts its unfreeze patterns. A tower no text row reaches also
+    stops being a parameter FSDP2 reduces on only some ranks; on a media run that still trains one, a batch holding
+    none of the media the raw training split carries is refused where the reduces could not pair. Under an adapter wrap
+    the refusal waits for :func:`carry_image_refusal_above_adapters`, as the tower's adapters do not exist yet."""
     if args.min_pixels is not None or args.max_pixels is not None:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")
@@ -347,8 +362,13 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
         )
         reject_across_ranks(reason, "freeze_vision_tower", ValueError)
         freeze_parameters_by_patterns(model, [f"{tower}.*" for tower in towers])
-    elif is_vlm and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
-        model.register_forward_pre_hook(_refuse_a_batch_holding_no_image, with_kwargs=True)
+    elif is_vlm:
+        train_dataset = dataset.get("train") if isinstance(dataset, Mapping) else dataset
+        carried = resolve_media_inputs_across_ranks(args, train_dataset)
+        if carried and (wraps_in_peft_model(model_config) or _first_trained_tower_param(model) is not None):
+            model.register_forward_pre_hook(
+                functools.partial(_refuse_a_batch_holding_no_image, carried=carried), with_kwargs=True
+            )
 
 
 def _write_decoded_samples(

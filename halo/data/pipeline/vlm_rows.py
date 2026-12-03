@@ -10,6 +10,7 @@ from datasets.features import Json
 from datasets.utils.file_utils import xopen
 from PIL import Image
 
+from halo.data.audio_storage import cast_audio_to_storage
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -27,6 +28,8 @@ from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
     extract_conversation_images,
     render_vlm_training_text,
+    resolve_audio_clip_limits,
+    validate_wav_clip,
     vlm_row_template_kwargs,
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
@@ -129,17 +132,6 @@ def _audio_clip_bytes(clip) -> bytes:
         return handle.read()
 
 
-def _without_torchcodec_audio(split):
-    """Cast a list-shaped hub Audio feature to storage dicts before any row access can decode it through torchcodec."""
-    feature = split.features.get(VLM_AUDIO_COLUMN)
-    element = (
-        feature[0] if isinstance(feature, (list, tuple)) and len(feature) == 1 else getattr(feature, "feature", None)
-    )
-    if not isinstance(element, datasets.Audio):
-        return split
-    return split.cast_column(VLM_AUDIO_COLUMN, datasets.Sequence(datasets.Audio(decode=False)))
-
-
 def build_vlm_row_processor(
     conversation_field: str,
     system_prompt: str | None = None,
@@ -148,12 +140,16 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history, the audios column's WAV clips kept as stored. No
-    tokenizer: the render and the audio decode run later in ``VLMDataCollator``, so output and cache key are
-    tokenizer-independent."""
+    """Extract images, reshape the conversation into history, and validate and retain the WAV clips without a processor."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        audios = [_audio_clip_bytes(clip) for clip in row.get(VLM_AUDIO_COLUMN) or ()]
+        clips = row.get(VLM_AUDIO_COLUMN)
+        # A column of one clip per row.
+        if isinstance(clips, (bytes, dict)):
+            clips = [clips]
+        audios = [_audio_clip_bytes(clip) for clip in clips or ()]
+        for clip in audios:
+            validate_wav_clip(clip)
         history, images = build_vlm_history(
             row[conversation_field],
             row.get(images_field) if images_field else None,
@@ -211,9 +207,16 @@ def _filter_vlm_over_length(
     eos_token_ids: frozenset[int],
 ):
     """Drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the collator being the
-    exact backstop. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
+    exact backstop. Raises on an audio clip at another rate than the processor reads or too long for its audio
+    placeholders. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
+    # The cache's processor signature sees the chat template and tokenizer, not the audio settings.
+    audio_limits = resolve_audio_clip_limits(processor, required=False)
 
     def fits(row) -> bool:
+        if row[VLM_AUDIO_COLUMN]:
+            sampling_rate, max_samples = audio_limits or resolve_audio_clip_limits(processor)
+            for clip in row[VLM_AUDIO_COLUMN]:
+                validate_wav_clip(clip, sampling_rate=sampling_rate, max_samples=max_samples)
         # The collator's own render, template variables and the closed last turn included, so the filter measures the
         # sequence it collates.
         history = row["history"] if measured_history is None else measured_history(row["history"], row)
@@ -276,8 +279,7 @@ def prepare_vlm_dataset(
     }
     process_row = build_vlm_row_processor(**cache_key_extras)
     mapped = {}
-    for name, split in ds.items():
-        split = _without_torchcodec_audio(split)
+    for name, split in cast_audio_to_storage(ds).items():
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
         dropped = sorted(set(split.column_names) - set(_VLM_SIGNATURE_COLUMNS) - set(keep))
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
