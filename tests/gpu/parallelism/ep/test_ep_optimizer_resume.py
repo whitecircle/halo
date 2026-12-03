@@ -66,7 +66,7 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.datasets import create_sft_dataset
 from tests.common.distributed import pin_deterministic_ep_dispatch, world_all
 from tests.common.fp32_masters import fp32_master_groups
-from tests.common.harness import gpu_test_main
+from tests.common.harness import gpu_test_main, skip_unless_mok
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
 from tests.common.numerics import max_or_nan, relative_l2
@@ -490,4 +490,6 @@ def run(ctx):
 
 
 if __name__ == "__main__":
+    if optimizer_resume_parser().parse_args().mode == "mok":
+        skip_unless_mok()
     run()
