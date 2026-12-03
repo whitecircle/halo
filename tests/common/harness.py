@@ -15,6 +15,7 @@ import torch.distributed as dist
 from accelerate import PartialState
 
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.distributed.expert_parallel.mok import require_mok
 from halo.hardware import is_blackwell_gpu
 from halo.log import configure_training_logging
 from tests.common.distributed import (
@@ -157,6 +158,15 @@ def skip_unless_blackwell(what: str) -> None:
     line as a skip."""
     if not is_blackwell_gpu():
         log(f"SKIP: {what} runs FlashAttention 4, which needs a Blackwell GPU")
+        sys.exit(0)
+
+
+def skip_unless_mok() -> None:
+    """Decline to run where ``moe_backend: mok`` cannot: an image without the package or a GPU it is not built for."""
+    try:
+        require_mok()
+    except RuntimeError as exc:
+        log(f"SKIP: {exc}")
         sys.exit(0)
 
 

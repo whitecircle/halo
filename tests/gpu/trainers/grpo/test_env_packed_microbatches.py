@@ -47,7 +47,7 @@ from halo.trainers.grpo.environmental.routing_replay import build_routing_replay
 from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY
 from halo.trainers.grpo.rounds.microbatch_plan import agree_microbatch_geometry
 from halo.trainers.grpo.rounds.packed_rules import resolve_dispatch_ceiling
-from tests.common.harness import gpu_test_main, record_check
+from tests.common.harness import gpu_test_main, record_check, skip_unless_mok
 from tests.common.length_deal import (
     PACKED_DENSE_BUDGET,
     PACKED_DENSE_ROW_TOKENS,
@@ -322,4 +322,6 @@ def run(ctx) -> dict:
 
 
 if __name__ == "__main__":
+    if ARGS.mok:
+        skip_unless_mok()
     run()

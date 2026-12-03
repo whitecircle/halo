@@ -210,7 +210,7 @@ def test_a_model_with_no_wrapped_moe_block_is_refused():
     """At ``expert_parallel_size`` 1 nothing else would notice: the setting would run nothing."""
     dense = SimpleNamespace(model_type="qwen3")
     with pytest.raises(ValueError, match="moe_backend='mok' runs the routed experts .* would be ignored"):
-        load_rules.reject_ep_without_family(_mok(ep_size=1, fsdp_shard_ep1_experts=False), dense, wraps_experts=False)
+        load_rules.reject_mok_backend(_mok(ep_size=1, fsdp_shard_ep1_experts=False), dense, wraps_experts=False)
 
 
 @pytest.mark.parametrize(("backend", "rows"), [("mok", 8), ("deepep", 1)])
@@ -304,19 +304,19 @@ def test_an_unsupported_family_and_an_absent_package_are_refused_before_the_load
         pytest.raises(ValueError, match=message) if message else pytest.raises(RuntimeError, match="needs the mok")
     )
     with expected:
-        load_rules.reject_ep_without_family(_mok(), config, wraps_experts=True)
+        load_rules.reject_mok_backend(_mok(), config, wraps_experts=True)
     monkeypatch.setattr(mok, "_mok", object)
     monkeypatch.setattr(load_rules, "has_process_group", lambda: True)
     if not message:
-        load_rules.reject_ep_without_family(_mok(), config, wraps_experts=True)
+        load_rules.reject_mok_backend(_mok(), config, wraps_experts=True)
 
 
-def test_a_single_process_launch_is_refused_before_the_load(monkeypatch):
+def test_a_plain_python_launch_is_refused_before_the_load(monkeypatch):
     """``halo launch -n 1`` starts plain python, so no process group exists for MoK's first forward to read."""
     monkeypatch.setattr(mok, "_mok", object)
     config = _mok(world_size=1, gpus_per_node=1, ep_size=1, fsdp_shard_ep1_experts=False)
-    with pytest.raises(ValueError, match="single-process launch .* torchrun --nproc_per_node=1"):
-        load_rules.reject_ep_without_family(config, SimpleNamespace(model_type="qwen3_moe"), wraps_experts=True)
+    with pytest.raises(ValueError, match="plain python launch .* torchrun --nproc_per_node=1"):
+        load_rules.reject_mok_backend(config, SimpleNamespace(model_type="qwen3_moe"), wraps_experts=True)
 
 
 def test_destroying_the_layers_backend_releases_mok_workspaces(monkeypatch):
