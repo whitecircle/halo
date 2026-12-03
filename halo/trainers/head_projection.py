@@ -187,7 +187,8 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
             ):
                 raise ValueError(
                     f"Chunked head projection cannot reproduce the {type(candidate).__name__} output embedding "
-                    "inside ModulesToSaveWrapper. Use an unmodified plain Linear lm_head, or disable chunked scoring."
+                    "inside ModulesToSaveWrapper. Use an unmodified plain Linear lm_head, or set "
+                    "use_chunked_dpo_logprobs, use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
                 )
     tuner = _head_tuner(base, head)
     if tuner is not None and type(tuner) is not LoraLinear:
@@ -203,7 +204,8 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
     ):
         raise ValueError(
             f"Chunked head projection cannot reproduce the {type(linear).__name__} output embedding. "
-            "Use an unmodified plain Linear lm_head, or disable chunked scoring."
+            "Use an unmodified plain Linear lm_head, or set use_chunked_dpo_logprobs, "
+            "use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
         )
     if tuner is None:
         return OutputEmbedding(linear, None, transform)

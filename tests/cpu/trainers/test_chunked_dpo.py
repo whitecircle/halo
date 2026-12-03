@@ -412,6 +412,8 @@ def test_head_is_read_inside_wrapped_root_and_each_backbone_gets_fresh_scope(mon
 def test_redirection_restores_forward_if_root_hook_fails():
     model = _model()
     trainer = _loss_trainer(model, bounded=True)
+    trainer.compute_ref_log_probs(model, _batch())
+    assert "forward" in vars(model)  # TRL keeps its wrapper on the instance after a successful call.
     original = model.forward
 
     def fail(*args):
@@ -422,7 +424,7 @@ def test_redirection_restores_forward_if_root_hook_fails():
         trainer.compute_ref_log_probs(model, _batch())
     hook.remove()
     assert model.forward == original
-    assert "forward" not in vars(model)
+    assert "forward" in vars(model)
     assert torch.isfinite(model(**{k: v for k, v in _batch().items() if k != "completion_mask"}).logits).all()
 
 
