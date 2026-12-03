@@ -288,8 +288,17 @@ def test_an_unsupported_family_and_an_absent_package_are_refused_before_the_load
     with expected:
         load_rules.reject_ep_without_family(_mok(), config, wraps_experts=True)
     monkeypatch.setattr(mok, "_mok", object)
+    monkeypatch.setattr(load_rules, "has_process_group", lambda: True)
     if not message:
         load_rules.reject_ep_without_family(_mok(), config, wraps_experts=True)
+
+
+def test_a_single_process_launch_is_refused_before_the_load(monkeypatch):
+    """``halo launch -n 1`` starts plain python, so no process group exists for MoK's first forward to read."""
+    monkeypatch.setattr(mok, "_mok", object)
+    config = _mok(world_size=1, gpus_per_node=1, ep_size=1, fsdp_shard_ep1_experts=False)
+    with pytest.raises(ValueError, match="single-process launch .* torchrun --nproc_per_node=1"):
+        load_rules.reject_ep_without_family(config, SimpleNamespace(model_type="qwen3_moe"), wraps_experts=True)
 
 
 def test_destroying_the_layers_backend_releases_mok_workspaces(monkeypatch):

@@ -35,6 +35,7 @@ from halo.models.moe.config_fields import (
     resolve_expert_ffn_width,
 )
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec_for_config
+from halo.runtime.ranks import has_process_group
 
 
 def _divisors_up_to(value: int, ceiling: int) -> list[int]:
@@ -184,7 +185,8 @@ def reject_unsupported_model(
 def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
     """Refuse an EP group on a model no EP layer wraps, before ``pc.ep_config()`` builds its process groups. Past here
     only ``apply_ep_layers`` notices, after the load and with a message written for a family with no layer. ``moe_backend:
-    mok`` is refused at any EP size on a model whose experts it would not run, and where its package is absent."""
+    mok`` is refused at any EP size on a model whose experts it would not run, where its package is absent, and in a
+    process with no process group."""
     if pc.moe_backend == "mok":
         if not wraps_experts:
             raise ValueError(
@@ -198,6 +200,11 @@ def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_exper
                 f"declare supports_mok ({', '.join(supported)} do). Use moe_backend='deepep'."
             )
         require_mok()
+        if not has_process_group():
+            raise ValueError(
+                "moe_backend='mok' builds its workspace on a process group, which a single-process launch does not "
+                "initialize. Launch it under torchrun --nproc_per_node=1."
+            )
     if not pc.has_ep_group:
         return
     axes = f"expert_parallel_size={pc.ep_size}, expert_tensor_parallel_size={pc.expert_tp_size}"
