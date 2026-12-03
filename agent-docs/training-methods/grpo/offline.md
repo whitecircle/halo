@@ -2,7 +2,7 @@
 
 Offline GRPO trains on pre-collected, off-policy data: several completions per prompt, each with a pre-computed reward. Trainer `OfflineGRPOTrainer`, script `scripts/training/grpo/offline.py`, config `OfflineGRPOConfig` ([field reference](../../reference/configuration-reference.md#offlinegrpoconfig)).
 
-- **Models:** decoder-only, text-only. An encoder-decoder model is refused at construction, and the script refuses an image column.
+- **Models:** decoder-only. An encoder-decoder model is refused at construction. Image groups train on a multimodal checkpoint ([Images](#images)).
 - **Parallelism:** EP, TP, EP+TP, EP+ETP, pure ETP (`ep_size=1`), CP, EP+CP, PP, PP+EP and PP+ETP.
 - **CP:** full fine-tuning only. PEFT and native expert LoRA are rejected under CP, even at `kl_beta: 0`.
 - **PP:** full fine-tuning with both `max_prompt_length` and `max_completion_length` set; rows pad to the two caps' sum. `use_chunked_grpo_logprobs`, `compute_metrics` and PEFT are refused ([Trainer support](../../parallelism/pipeline-parallelism.md#trainer-support)).
@@ -30,6 +30,19 @@ Three conversational columns. A group is one **row**: put every completion of a 
 - Every split, one passed to `evaluate()` included, must be a map-style `datasets.Dataset`: the sampler cuts rows by group, and anything else raises.
 
 `scripts/inference/reward_model/rejection_sample.py` emits this shape with `--output_format offline_grpo`. `scripts/before_training/score_offline_grpo.py` writes the `rewards` of rows that carry only `prompt` and `completions` with any reward terms, a `whitecircle` term included ([Offline GRPO](rewards/whitecircle.md#offline-grpo)).
+
+### Images
+
+A multimodal checkpoint with image data runs as an image run, resolved as for SMPO: image parts inside `prompt`, or an `images` / `image` column (`images_field` names another), whose entries fill the prompt's `{"type": "image"}` parts in order.
+
+- Images belong in the prompt, which every completion of the group shares; an image part in a completion raises.
+- The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over it is dropped, not cut, since a cut would split the placeholders; the log reports the kept count, and a split left empty raises on every rank. A lower `max_pixels` lowers the count.
+- The collator runs the processor again beside the pixels and raises if the ids differ from the stored ones. The per-token types (`mm_token_type_ids`, `token_type_ids`) are padded over the completion, which is how Gemma 4's vision block and Qwen3-VL's positions read them.
+- Both log-prob paths take the pixels. The [per-row scorer](#row-positions) cannot cut a batch's row-major `pixel_values`, so an image run whose chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family) is refused at construction; set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn `use_chunked_grpo_logprobs` off where the family allows it.
+- `freeze_vision_tower`, adapters on the tower, and the refusal of a text-only batch where FSDP2's reduces cannot pair work as in [SFT](../sft.md#vision-language-models).
+- Set `generate_eval_examples: false`: the generation prompts are text-only, so the default `true` is refused.
+- Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
+- The run-start [reference](#reference-model) keys each row on a hash of its images too, so two groups with the same tokens and other images never share a score.
 
 ## Configuration
 

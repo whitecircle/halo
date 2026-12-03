@@ -10,12 +10,24 @@ from halo.configs.script_arguments import (
     DatasetNumProcArguments,
     GenerationEvalArguments,
     ModelInitKwargsArguments,
+    VisionTrainingArguments,
 )
 
 
 @dataclass
-class OfflineGRPOScriptArguments(GenerationEvalArguments, CommonScriptArguments):
+class OfflineGRPOScriptArguments(VisionTrainingArguments, GenerationEvalArguments, CommonScriptArguments):
     PROJECT_NAME: ClassVar[str] = "offline-grpo-tuning"
+    # Not a key: the prompt column is where the VLM run dispatch looks for image parts, and it is always ``prompt``.
+    conversation_field: ClassVar[str] = "prompt"
+
+    images_field: str | None = field(
+        default=None,
+        metadata={
+            "help": "VLM only: dataset column holding each group's image(s), renamed to 'images'. They fill the "
+            "prompt's image placeholders in order, else lead its first user turn, and every completion of the group "
+            "sees them. Setting it declares the run VLM on a multimodal checkpoint."
+        },
+    )
 
 
 @dataclass

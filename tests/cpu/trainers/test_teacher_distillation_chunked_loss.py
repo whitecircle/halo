@@ -435,9 +435,9 @@ def test_a_composite_that_builds_its_image_inputs_itself_is_refused():
     torch.manual_seed(0)
     omni = tiny_family_model(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"])
     with pytest.raises(ValueError, match="takes no pixel_values"):
-        reject_backbone_without_image_inputs(omni)
+        reject_backbone_without_image_inputs(omni, flag="use_chunked_distillation_loss")
     torch.manual_seed(0)
-    reject_backbone_without_image_inputs(composite_model_and_rows("qwen3_5")[0])
+    reject_backbone_without_image_inputs(composite_model_and_rows("qwen3_5")[0], flag="use_chunked_distillation_loss")
 
 
 def test_a_batch_holding_no_image_is_refused_on_both_paths(monkeypatch):

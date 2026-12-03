@@ -1805,6 +1805,20 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
         timeout=2400,
     ),
+    "trainers/grpo/test_offline_grpo_vlm.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "vlm", "qwen3"),
+        timeout=1200,
+        args_matrix=(
+            "--mode dense",
+            "--mode dense --chunked",
+            "--mode dense --chunked --batch 1",
+            Row("--mode lora", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
+            Row("--mode lora --chunked", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
+            Row("--mode ep2", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
+            Row("--mode ep2 --chunked --batch 1", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
+        ),
+    ),
     # Each row asserts logprobs only its own checkpoint's server can produce: VLLM_SERVER_URL serves
     # Qwen/Qwen3-30B-A3B-Instruct-2507 (MoE rows), HALO_TEST_VLLM_DENSE_SERVER_URL Qwen/Qwen3-0.6B (dense and
     # one-process rows), HALO_TEST_VLLM_UNTIED_DENSE_SERVER_URL Qwen/Qwen3-8B (lora_head_fsdp_zero3, the untied_dense pass). --servers 2 rows

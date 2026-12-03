@@ -289,7 +289,7 @@ def run(ctx):
                     [local_batch["prompt_attention_mask"], local_batch["completion_attention_mask"]], dim=1
                 )
                 width = local_batch["completion_input_ids"].size(1)
-                got_logps = trainer._get_per_token_logps(trainer.model, ids, mask, width)
+                got_logps = trainer._get_per_token_logps(trainer.model, ids, mask, width, {})
                 valid = local_batch["completion_attention_mask"].bool()
                 start = local_batch["prompt_input_ids"].size(1) - 1
                 expected_tokens = expected_logps[:, start : start + width]
