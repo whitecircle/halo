@@ -11,6 +11,7 @@ import pytest
 import torch
 from trl import GRPOConfig
 
+from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
 from halo.trainers.grpo.rounds.packed_rounds import LOSS_SCALE_KEY, SLOT_IS_ACTIVE_KEY
 from halo.trainers.grpo.rounds.row_order import (
     MICROBATCH_INVARIANT_LOSS_TYPES,
@@ -20,8 +21,10 @@ from halo.trainers.grpo.rounds.row_order import (
 from tests.common.length_deal import (
     packed_host,
     plan_for,
+    ragged_round,
     random_ragged_round,
     single_process_accelerator,
+    stacked,
     tiny_llama,
     train_window,
     windows_close,
@@ -144,6 +147,42 @@ def test_the_view_a_micro_step_trains_on_holds_each_row_once_and_inert_filler():
             rows = view["row_id"][~filler] - 1
             assert torch.equal(view[key][~filler], batch[key][rows]), f"{key} left its row"
     assert idle == _SLOTS - plan.num_bins and sorted(seen) == list(range(1, _ROWS + 1))
+
+
+def _slot_window_host():
+    """A host and a four-row round whose last slot holds one row under a three-row view."""
+    host = packed_host(tiny_llama(_VOCAB, 0), slots=2, loss_type="grpo", accelerator=single_process_accelerator())
+    batch = ragged_round([5, 3, 6, 4], [4, 6, 2, 5], vocab=_VOCAB, seed=3)
+    return host, batch, MicrobatchPlan(((1, 2, 3), (0,)), 3, 2, 4)
+
+
+def _scores(host, batch: dict) -> torch.Tensor:
+    ids, mask, keep = stacked(batch)
+    with torch.no_grad():
+        return host._get_per_token_logps_and_entropies(host.model, ids, mask, keep, compute_entropy=False)[0]
+
+
+def test_a_scoring_call_after_a_slots_loss_scores_every_row_it_is_handed():
+    """The next round's no-grad passes run on the same trainer: a call as wide as the last slot's view must not be
+    narrowed to that slot's one row."""
+    host, batch, plan = _slot_window_host()
+    three_rows = {
+        key: value[:3] if isinstance(value, torch.Tensor) and value.dim() else value for key, value in batch.items()
+    }
+    want = _scores(host, three_rows)
+    assert (want[:, 0] != 0).all()
+    train_window(host, batch, plan)
+    torch.testing.assert_close(_scores(host, three_rows), want)
+
+
+def test_a_scoring_call_inside_a_slots_loss_over_another_row_count_raises():
+    host, batch, plan = _slot_window_host()
+    scorer = type(host)._get_per_token_logps_and_entropies
+    host._get_per_token_logps_and_entropies = lambda model, ids, mask, keep, **kw: scorer(
+        host, model, ids[:-1], mask[:-1], keep, **kw
+    )
+    with pytest.raises(RuntimeError, match="holds 2 rows, not the slot's 3"):
+        train_window(host, batch, plan)
 
 
 if __name__ == "__main__":
