@@ -48,7 +48,7 @@ class SyncPlan(NamedTuple):
     dropped: tuple[tuple[str, str], ...]
     environments_before: tuple[str, ...]
     environments_after: tuple[str, ...]
-    condition_action: Literal["create", "update"]
+    condition_action: Literal["create", "update", "keep"]
 
 
 def _rules(spec: dict) -> list[Rule]:
@@ -121,7 +121,7 @@ def plan_sync(
         dropped: tuple[tuple[str, str], ...] = ()
         environments_before: tuple[str, ...] = ()
         environments_after = (environment_id,)
-        condition_action: Literal["create", "update"] = "create"
+        condition_action: Literal["create", "update", "keep"] = "create"
     else:
         kept_or_replaced = set(reused.values()) | set(replaced.values())
         dropped = tuple(
@@ -129,7 +129,17 @@ def plan_sync(
         )
         environments_before = tuple(sorted(condition.environment_ids))
         environments_after = tuple(sorted(set(condition.environment_ids) | {environment_id}))
-        condition_action = "update"
+        if (
+            not replaced
+            and not created
+            and not dropped
+            and environments_after == environments_before
+            and condition.state == "Active"
+            and set(condition.policy_ids) == set(reused.values())
+        ):
+            condition_action = "keep"
+        else:
+            condition_action = "update"
     return SyncPlan(reused, replaced, created, dropped, environments_before, environments_after, condition_action)
 
 
@@ -262,7 +272,7 @@ def sync(
 
     if condition is None:
         client.conditions.create(name=CONDITION_NAME, environment_ids=[environment_id], policy_ids=every_id)
-    else:
+    elif plan.condition_action != "keep":
         # The condition selects exactly the file's policies, so one the file dropped stops scoring.
         environment_ids = sorted(set(condition.environment_ids) | {environment_id})
         client.conditions.update(condition.id, policy_ids=every_id, environment_ids=environment_ids, state="Active")

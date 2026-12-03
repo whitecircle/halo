@@ -1444,6 +1444,24 @@ def test_a_dry_run_reports_the_plan_and_writes_nothing():
     assert create_plan.dropped == ()
 
 
+def test_sync_keeps_unchanged_condition_without_writing():
+    sets = {"security": [{"name": "Command injection", "flagged_content": ["C"]}]}
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+        plan = sync(api.client, "env_a", sets, dry_run=True)
+        assert plan.condition_action == "keep"
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert ids == {"security": ["p_cmd"]}
+    assert api.writes == []
+
+    # A reused policy not yet attached to halo-grpo still updates the condition.
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition()]) as api:
+        plan = sync(api.client, "env_a", sets, dry_run=True)
+        assert plan.condition_action == "update"
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    assert ids == {"security": ["p_cmd"]}
+    assert [path for path, _ in api.writes] == ["/api/condition/update"]
+
+
 def test_sync_detaches_dropped_policies_without_deleting_them():
     sets = {"security": [{"name": "Command injection", "flagged_content": ["C"]}]}
     with _PolicyApi(
