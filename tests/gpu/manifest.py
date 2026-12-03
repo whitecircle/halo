@@ -304,6 +304,7 @@ _LORA_SFT_ROWS = {
         "fsdp --qlora --save-reload",
         "cp --save-reload --resume",
         "cp --qlora --save-reload",
+        "tp --save-reload --resume",
     ),
 }
 
@@ -2139,8 +2140,13 @@ MANIFEST: dict[str, TestSpec] = {
     # Real checkpoints, so `full`.
     "trainers/lora/test_lora_sft_modes.py": TestSpec(
         nproc=2,
-        markers=("gpu", "full", "2gpu", "lora", "ep", "cp", "etp", "moe", "gptoss", "qwen3"),
+        markers=("gpu", "full", "2gpu", "lora", "ep", "cp", "tp", "etp", "moe", "gptoss", "qwen3"),
         args_matrix=tuple(f"--model {model} --mode {row}" for model, rows in _LORA_SFT_ROWS.items() for row in rows),
+        timeout=1500,
+    ),
+    "trainers/lora/test_lora_sft_tp4.py": TestSpec(
+        nproc=4,
+        markers=("gpu", "full", "4gpu", "lora", "tp", "qwen3"),
         timeout=1500,
     ),
     "trainers/lora/test_lora_sft_bailing.py": TestSpec(
