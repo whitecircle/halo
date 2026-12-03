@@ -11,7 +11,6 @@ sized to the group's rows alone overflows (MoK then traps in its kernel), and mo
 import argparse
 import copy
 import importlib
-import sys
 
 import torch
 import torch.nn as nn
@@ -23,14 +22,14 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBl
 
 from halo.distributed.expert_parallel import mok as mok_module
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.distributed.expert_parallel.mok import MoKExperts, require_mok
+from halo.distributed.expert_parallel.mok import MoKExperts
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.batched_transpose import transpose_last_two
 from halo.kernels.lowp.quantization import WeightVersionCache
 from halo.kernels.lowp.spec import LowpSpec
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from tests.common.harness import gpu_test_main
+from tests.common.harness import gpu_test_main, skip_unless_mok
 from tests.common.numerics import cos_sim, fro_rel_err
 from tests.common.rank_log import log
 
@@ -276,9 +275,5 @@ def run(ctx) -> dict:
 
 
 if __name__ == "__main__":
-    try:
-        require_mok()
-    except RuntimeError as exc:  # absent (Hopper image) or built for another GPU (B200)
-        log(f"SKIP: {exc}")
-        sys.exit(0)
+    skip_unless_mok()
     run()
