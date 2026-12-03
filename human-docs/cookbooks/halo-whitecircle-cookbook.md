@@ -74,7 +74,9 @@ infers `region: eu` automatically (or pass `--region eu` explicitly), and the to
 which the recipe needs too. Keep or change the `weight`
 and `max_concurrency` the recipe sets on each term. A term with `policies:` scores the fraction of its policies the
 completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
-with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
+with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion. On a `view: full` term whose
+policies intentionally skip tool calls or assistant messages, set `allow_unjudged: [tool]` or `[message]` to exempt
+that event type while still requiring at least one judged completion event.
 
 Rerunning the tool reuses each active `prod` policy whose rules match the file and whose targeting judges assistant
 output only, including tool calls (the scorer marks tool calls as assistant output). An active policy that only

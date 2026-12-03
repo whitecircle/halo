@@ -346,9 +346,11 @@ class WhiteCircleScorer(Scorer):
     def _verdict(
         self, results: Sequence[EventResult | None], events_by_id: dict[str, Event] | None = None
     ) -> ScoreResult:
-        """Raises when any completion event the score reads has no verdict or no policy outcome, or a listed policy
-        was checked on none of them."""
+        """Raises when any completion event the score reads has no verdict or no policy outcome (unless its event type
+        is listed in ``allow_unjudged`` and another completion event was judged), or a listed policy was checked on none
+        of them."""
         term = self.term
+        exempt = set(term.allow_unjudged)
         checked: list[EventResult] = []
         for result in results:
             if result is None:
@@ -356,7 +358,11 @@ class WhiteCircleScorer(Scorer):
             if result.status != "completed" or result.flagged is None:
                 raise ValueError(f"no verdict (status {result.status!r}): {result.note}")
             checked.append(result)
-        uncovered = [result for result in checked if not result.policies]
+        uncovered = [
+            result
+            for result in checked
+            if not result.policies and self._event_type(result, events_by_id) not in exempt
+        ]
         if uncovered:
             # The API answers an Event no Condition selected a Policy for as completed and unflagged.
             self._raise_uncovered(uncovered, events_by_id)
@@ -374,13 +380,20 @@ class WhiteCircleScorer(Scorer):
                     f"policies {unchecked} were not checked on the completion: no condition selected them"
                 )
             listed_set = set(listed)
-            uncovered_listed = [result for result in checked if not (set(result.policies or ()) & listed_set)]
+            uncovered_listed = [
+                result
+                for result in checked
+                if not (set(result.policies or ()) & listed_set)
+                and self._event_type(result, events_by_id) not in exempt
+            ]
             if uncovered_listed:
                 self._raise_uncovered(uncovered_listed, events_by_id)
             # A listed term reads its own policies only: another term's policies on the same events cost it nothing.
             read = {policy: violated[policy] for policy in listed}
             score = 1.0 - sum(read.values()) / len(read)
         else:
+            if not any(result.policies for result in checked):
+                self._raise_uncovered(checked, events_by_id)
             read = violated
             score = 0.0 if any(result.flagged for result in checked) else 1.0
         broken = [names[policy] for policy, hit in read.items() if hit]
@@ -397,6 +410,10 @@ class WhiteCircleScorer(Scorer):
             metrics.update({self._key(policy): float(hit) for policy, hit in read.items()})
         return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None)
 
+    def _event_type(self, result: EventResult, events_by_id: dict[str, Event] | None) -> str:
+        event = events_by_id.get(result.event_id) if events_by_id else None
+        return event.type if event is not None else result.type
+
     def _raise_uncovered(self, uncovered: Sequence[EventResult], events_by_id: dict[str, Event] | None) -> None:
         first = uncovered[0]
         event = events_by_id.get(first.event_id) if events_by_id else None
@@ -410,5 +427,6 @@ class WhiteCircleScorer(Scorer):
         note = next((result.note for result in uncovered if result.note), None)
         raise ValueError(
             f"no policy was checked on event {label}: {note}; "
-            f"select {event_type} events for role 'assistant' in your White Circle policies"
+            f"select {event_type} events for role 'assistant' in your White Circle policies, "
+            f"or add {event_type!r} to allow_unjudged"
         )

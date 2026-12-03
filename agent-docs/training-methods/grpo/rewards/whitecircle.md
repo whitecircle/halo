@@ -39,7 +39,8 @@ flagged verdict on the prompt or on a tool output does not lower the score. Poli
 tool calls with `role="assistant"`. A policy judges those tool-call arguments when it selects `tool` `arguments` and
 its `role_list` is empty or includes `assistant`. If no policy checks an assistant message or tool call of the
 completion, the scorer fails the check ([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies
-`on_error`.
+`on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event type from per-event coverage while still
+requiring at least one judged completion event overall.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
@@ -95,6 +96,7 @@ for a separate fault, so that one fault matches one item.
 | `checklist` | `[]` | Policy ids of a checklist's items ([Checklist](#checklist)) |
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
+| `allow_unjudged` | `[]` | Event types (`message` or `tool`) exempt from per-event coverage when another completion event is judged ([Score](#score)) |
 | `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |

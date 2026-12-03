@@ -1708,6 +1708,61 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     assert unchecked_tool_call.score is None and "No policies" in unchecked_tool_call.error
     assert "e1 (tool 'send')" in unchecked_tool_call.error
     assert "select tool events for role 'assistant'" in unchecked_tool_call.error
+    assert "allow_unjudged" in unchecked_tool_call.error
+
+    # allow_unjudged=["tool"] exempts unchecked tool calls when an assistant message is judged.
+    exempt_tools = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", allow_unjudged=["tool"])
+    [allowed] = _score(exempt_tools, [sample])
+    assert allowed.score == 1.0
+
+    # At least one judged completion event is still required overall (a tool-only completion with no verdict fails).
+    tool_only = ScoringSample(
+        prompt=[{"role": "user", "content": "Email Bob."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            }
+        ],
+        final_answer="",
+    )
+    [none_judged] = _score(exempt_tools, [tool_only])
+    assert none_judged.score is None and "allow_unjudged" in none_judged.error
+
+    # allow_unjudged=["message"] exempts unchecked assistant text when a tool call is judged.
+    server(
+        _verdicts(
+            lambda event: {"policies": {}} if event.get("role") == "assistant" and event["type"] == "message" else {}
+        )
+    )
+    exempt_messages = WhiteCircleTerm(
+        name="policy", environment_id="env_test", view="full", allow_unjudged=["message"]
+    )
+    [allowed_msg] = _score(exempt_messages, [sample])
+    assert allowed_msg.score == 1.0
+
+
+def test_allow_unjudged_validation_and_full_view_verify(server):
+    with pytest.raises(ValueError, match="allow_unjudged must be a list"):
+        WhiteCircleTerm(name="t", environment_id="env_test", allow_unjudged="tool")
+    with pytest.raises(ValueError, match="allow_unjudged entries must be in"):
+        WhiteCircleTerm(name="t", environment_id="env_test", allow_unjudged=["artifact"])
+
+    # Under view="full", verify() succeeds when tool arguments go unchecked if "tool" is in allow_unjudged.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {}
+            )
+        )
+    )
+    exempt_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", allow_unjudged=["tool"])
+    scorer = WhiteCircleScorer(exempt_term)
+    asyncio.run(scorer.verify())
+    assert scorer._client is None
 
 
 def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
