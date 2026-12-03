@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.tuners.tuners_utils import BaseTunerLayer
+from peft.utils.other import ModulesToSaveWrapper
 from torch import nn
 
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
@@ -176,6 +177,13 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
     head = base.get_output_embeddings()
     if head is None:
         raise ValueError(f"{type(base).__name__} reports no output embedding (get_output_embeddings() is None).")
+    if isinstance(head, ModulesToSaveWrapper):
+        active = head.active_adapters
+        head = (
+            head.modules_to_save[active[0]]
+            if not head.disable_adapters and active and all(name in head.modules_to_save for name in active)
+            else head.original_module
+        )
     tuner = _head_tuner(base, head)
     if tuner is not None and type(tuner) is not LoraLinear:
         raise ValueError(

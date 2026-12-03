@@ -308,7 +308,7 @@ def test_bf16_storage_matches_fp32_head_on_rounded_operands(monkeypatch):
         assert error / scale < 5e-3, name
 
 
-def test_frozen_head_and_no_full_logits_forward(monkeypatch):
+def test_frozen_head_and_no_full_logits_forward():
     model = _model()
     model.lm_head.weight.requires_grad_(False)
     trainer = _loss_trainer(model, bounded=True)
@@ -316,7 +316,7 @@ def test_frozen_head_and_no_full_logits_forward(monkeypatch):
     def full_head(*args, **kwargs):
         raise AssertionError("bounded scoring called the vocabulary-wide head forward")
 
-    monkeypatch.setattr(model.lm_head, "forward", full_head)
+    model.lm_head.register_forward_pre_hook(full_head)
     batch = _reference_batch(trainer, model)
     trainer.compute_loss(model, batch).backward()
     assert model.lm_head.weight.grad is None
