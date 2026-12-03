@@ -36,12 +36,12 @@ Three conversational columns. A group is one **row**: put every completion of a 
 A multimodal checkpoint with image data runs as an image run, resolved as for SMPO: image parts inside `prompt`, or an `images` / `image` column (`images_field` names another), whose entries fill the prompt's `{"type": "image"}` parts in order.
 
 - Images belong in the prompt, which every completion of the group shares; an image part in a completion raises.
-- The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over it is dropped, not cut, since a cut would split the placeholders; the log reports the kept count, and a split left empty raises on every rank. A lower `max_pixels` lowers the count.
+- The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over it is dropped, not cut, since a cut would split the placeholders; the log reports the kept count, and a split left empty raises on every rank. A lower `max_pixels` lowers the count. The image processor's settings key the map's cache, so a changed `max_pixels` or `min_pixels` maps the split again.
 - The collator runs the processor again beside the pixels and raises if the ids differ from the stored ones. The per-token types (`mm_token_type_ids`, `token_type_ids`) are padded over the completion, which is how Gemma 4's vision block and Qwen3-VL's positions read them.
-- Both log-prob paths take the pixels. The [per-row scorer](#row-positions) cannot cut a batch's row-major `pixel_values`, so an image run whose chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family) is refused at construction; set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn `use_chunked_grpo_logprobs` off where the family allows it.
+- Both log-prob paths take the pixels. The [per-row scorer](#row-positions) cannot cut a batch's row-major `pixel_values`, so an image run whose chunked path would forward a batch of two or more rows one row at a time (FA4, or a row-position family) is refused before the model load; set both batch sizes to 1 and raise `gradient_accumulation_steps`, or turn `use_chunked_grpo_logprobs` off where the family allows it.
 - `freeze_vision_tower`, adapters on the tower, and the refusal of a text-only batch where FSDP2's reduces cannot pair work as in [SFT](../sft.md#vision-language-models).
 - Set `generate_eval_examples: false`: the generation prompts are text-only, so the default `true` is refused.
-- Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
+- Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), a preprocessed `pixel_values` column, which the map would skip, and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
 - The run-start [reference](#reference-model) keys each row on a hash of its images too, so two groups with the same tokens and other images never share a score.
 
 ## Configuration
@@ -63,7 +63,7 @@ learning_rate: 5.0e-06
 Per token the default `policy_gradient_formulation: prob_weighted` trains `-(π·A)`, and `reinforce` trains `-(log π·A)`. `min_log_prob` floors the log-probs of negative-advantage rows only, below 0, ramped linearly from `initial_min_log_prob` when that is set (refused with no floor to ramp toward). `kl_beta` is the k3 KL coefficient (Schulman's KL estimator, [Reference model](#reference-model)). Types and defaults: [OfflineGRPOConfig](../../reference/configuration-reference.md#offlinegrpoconfig).
 
 - The shipped recipes run `learning_rate: 5.0e-06`, the top of the SFT full-FT band; a wider batch helps ([sizing](../sft.md#learning-rate-and-global-batch-size)).
-- Both length knobs truncate, and the tokenizer's window is pinned only when both are bounded. A completion cut at its cap gets no EOS, so it is never taught to stop there.
+- Both length knobs truncate, except that an image run drops a group whose prompt is over `max_prompt_length` ([Images](#images)). The tokenizer's window is pinned only when both are bounded. A completion cut at its cap gets no EOS, so it is never taught to stop there.
 
 ### Advantages
 

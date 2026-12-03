@@ -134,6 +134,36 @@ def test_a_batch_of_an_image_row_and_a_text_row_scores_as_its_full_forward():
     _assert_paths_agree(qwen3_vl_policy(processor), *_scoring_inputs(batch))
 
 
+def _completion_logps_per_row(model, batch: dict) -> list[torch.Tensor]:
+    with torch.no_grad():
+        logps = _full_logps(model, *_scoring_inputs(batch))
+    completion = batch["completion_attention_mask"].bool()
+    return [logps[row][completion[row]] for row in range(completion.size(0))]
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        pytest.param([image_group(noise_image(0)), image_group(text="Describe the image . " * 8)], id="beside_text"),
+        pytest.param([image_group(noise_image(0)), image_group(noise_image(1))], id="two_images"),
+    ],
+)
+def test_each_row_of_an_image_batch_scores_as_it_does_alone(groups):
+    """The collator pads every row's per-token types on the side its ids pad, and hands each row its own images: either
+    slip moves a row's log-probs in a batch while the stored ids still match."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor).eval()
+    collator = OfflineGRPOVLMDataCollatorWithPadding(
+        pad_token_id=processor.tokenizer.pad_token_id, processor=processor
+    )
+    rows = vlm_rows(processor, groups)
+    first_rows = [rows[2 * index] for index in range(len(groups))]
+    batched = _completion_logps_per_row(model, collator(first_rows))
+    for row, logps in zip(first_rows, batched, strict=True):
+        (alone,) = _completion_logps_per_row(model, collator([row]))
+        torch.testing.assert_close(logps, alone, atol=_TOL, rtol=0.0)
+
+
 def test_an_image_batch_cut_per_row_is_refused():
     """The construction refusal's backstop: the per-row path never gets a single row's pixels wrong."""
     processor = tiny_processor(VLM_PROCESSOR)

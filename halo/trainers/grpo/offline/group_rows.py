@@ -223,8 +223,16 @@ def tokenize_offline_splits(
         "eos_token_ids": resolve_eos_token_ids(resolve_tokenizer(processing_class), model_config, generation_config),
         "drop_degenerate_groups": args.drop_degenerate_groups,
     }
+    # The image map stores prompt ids its processor expanded, so its pixel bounds key the cache: the processor's own
+    # fingerprint covers its tokenizer and template only.
     tokenize_rows, map_kwargs = (
-        (tokenize_offline_grpo_vlm_rows, {"features": OFFLINE_GRPO_VLM_FEATURES})
+        (
+            tokenize_offline_grpo_vlm_rows,
+            {
+                "features": OFFLINE_GRPO_VLM_FEATURES,
+                "cache_key_extras": {"image_processor": processing_class.image_processor.to_json_string()},
+            },
+        )
         if is_vlm
         else (tokenize_offline_grpo_rows, {})
     )

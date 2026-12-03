@@ -17,7 +17,7 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import alias_images_column, render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns
+from halo.data.vlm_detection import reject_image_columns, reject_preprocessed_pixel_columns
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -42,10 +42,16 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
+from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
+from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import (
+    forwards_rows_alone,
+    reject_image_batches_cut_per_row,
     reject_offline_vlm_parallelism,
     reject_unsupported_reference_input,
 )
@@ -96,6 +102,31 @@ def _load_kl_reference(
     )
 
 
+def _reject_image_batches_cut_per_row(
+    args, offline_grpo_config, model_config, dist_args, parallelism_config, requested_attn
+) -> None:
+    """COLLECTIVE. The trainer's refusal of an image batch its chunked path would cut per row, read off the checkpoint
+    config and the backend the load will resolve, so it raises before any weight is read."""
+    checkpoint_config, _ = probe_checkpoint(
+        model_config.model_name_or_path,
+        revision=model_config.model_revision,
+        trust_remote_code=model_config.trust_remote_code,
+    )
+    if checkpoint_config is None or not (
+        offline_grpo_config.use_chunked_grpo_logprobs
+        or forwards_rows_alone(offline_grpo_config, parallelism_config, checkpoint_config)
+    ):
+        return
+    planned_attn = resolve_policy_attn_implementation(
+        checkpoint_config,
+        requested_attn,
+        resolve_training_dtype(offline_grpo_config),
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
+        sinks_drawn=dist_args.init_from_scratch,
+    )
+    reject_image_batches_cut_per_row(offline_grpo_config, checkpoint_config, planned_attn)
+
+
 def main():
     args, offline_grpo_config, model_config, dist_args = parse_script_args(
         OfflineGRPOScriptArguments, OfflineGRPOConfig, ModelArguments, ParallelismArguments
@@ -123,6 +154,7 @@ def main():
         args, model_config, ds, text_only_model=args.text_only_model, method="Offline GRPO"
     )
     if is_vlm:
+        reject_preprocessed_pixel_columns(ds, "Offline GRPO")
         reject_offline_vlm_parallelism(parallelism_config)
         # The trainer's image row map templates the prompt with no template column, and the generation prompts are
         # rendered as text.
@@ -152,6 +184,9 @@ def main():
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
     if is_vlm:
+        _reject_image_batches_cut_per_row(
+            args, offline_grpo_config, model_config, dist_args, parallelism_config, requested_attn
+        )
         policy = load_policy_model(
             context, offline_grpo_config, model_config, args, vlm_run=is_vlm, attn_default=requested_attn
         )

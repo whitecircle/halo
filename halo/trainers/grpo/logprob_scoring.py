@@ -151,16 +151,17 @@ def _vision_inputs_for_rows(
     }
 
 
+def uses_dense_rows(config, attn_implementation: str | None, batch_size: int) -> bool:
+    """Whether the chunked path forwards each row alone. Mandatory under FA4 (exact RoPE positions and rank-uniform
+    collective counts) and where attention reads row indices (:func:`attention_reads_row_positions`); at
+    ``batch_size == 1`` a padded row otherwise costs its rank's widest prompt+completion in every layer."""
+    return attn_implementation == "flash_attention_4" or batch_size == 1 or attention_reads_row_positions(config)
+
+
 def rows_forward_densely(model, batch_size: int) -> bool:
-    """Mandatory under FA4 (exact RoPE positions and rank-uniform collective counts) and where attention reads row
-    indices (:func:`attention_reads_row_positions`); at ``batch_size == 1`` a padded row otherwise costs its rank's
-    widest prompt+completion in every layer."""
+    """:func:`uses_dense_rows` on the attention backend the model's config holds."""
     config = getattr(model, "config", None)
-    return (
-        effective_attn_implementation(config) == "flash_attention_4"
-        or batch_size == 1
-        or attention_reads_row_positions(config)
-    )
+    return uses_dense_rows(config, effective_attn_implementation(config), batch_size)
 
 
 def _completion_term_rows(

@@ -23,6 +23,7 @@ from halo.data.collators.offline_grpo import (
     VISION_INPUTS_KEY,
     OfflineGRPOVLMDataCollatorWithPadding,
 )
+from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import data_setup
 from halo.entrypoints.model_setup import PolicyLoad
@@ -54,15 +55,46 @@ def _datasets_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
 
 
-def test_a_split_whose_first_writer_batch_holds_no_image_maps():
+def _path_part_group(tmp_path) -> dict:
+    """An image as a path part inside the prompt, with no images column."""
+    path = tmp_path / "image.png"
+    noise_image(0).save(path)
+    group = _without_images_column(image_group())
+    group["prompt"][0]["content"].insert(0, {"type": "image", "path": str(path)})
+    return group
+
+
+def _without_images_column(group: dict) -> dict:
+    del group["images"]
+    return group
+
+
+@pytest.mark.parametrize("shape", ["images_column", "prompt_path_parts"])
+def test_a_split_whose_first_writer_batch_holds_no_image_maps(tmp_path, shape):
+    """The map pins its features: inferred from a first writer batch of text groups, the images column would be typed
+    null, and a later group's image would not cast to it."""
     processor = tiny_processor(VLM_PROCESSOR)
-    rows = vlm_rows(processor, [image_group() for _ in range(_MAP_BATCH)] + [image_group(noise_image(0))])
+    if shape == "images_column":
+        groups = [image_group() for _ in range(_MAP_BATCH)] + [image_group(noise_image(0))]
+    else:
+        groups = [_without_images_column(image_group()) for _ in range(_MAP_BATCH)] + [_path_part_group(tmp_path)]
+    rows = vlm_rows(processor, groups)
     assert len(rows) == 2 * (_MAP_BATCH + 1)
     assert rows[0]["images"] == []
     assert [image.size for image in rows[-1]["images"]] == [(56, 56)]
     image_tokens = rows[-1]["prompt_input_ids"].count(processor.image_token_id)
     assert image_tokens == IMAGE_TOKENS
     assert rows[0][IMAGE_DIGEST_COLUMN] != rows[-1][IMAGE_DIGEST_COLUMN]
+
+
+def test_a_changed_pixel_bound_maps_the_split_again():
+    """The map stores the ids its processor expanded, so a cache reused across a new max_pixels would keep the old
+    image token count, and the collator would refuse every image row at the step."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    groups = [image_group(noise_image(0))]
+    assert vlm_rows(processor, groups)[0]["prompt_input_ids"].count(processor.image_token_id) == IMAGE_TOKENS
+    apply_image_pixel_bounds(processor, None, 32 * 32)
+    assert vlm_rows(processor, groups)[0]["prompt_input_ids"].count(processor.image_token_id) == 1
 
 
 def test_every_completion_of_a_group_keeps_its_images():
@@ -166,14 +198,6 @@ def test_a_text_runs_reference_identity_is_its_token_digests():
     assert _reference_digests(rows) == {column: token_digest(rows, column) for column in rows.column_names}
 
 
-def _policy(family, attn: str):
-    torch.manual_seed(0)
-    model = tiny_family_model(family)
-    for config in (model.config, model.config.get_text_config()):
-        config._attn_implementation = attn
-    return model
-
-
 def _batch_sizes(train: int, evaluation: int = 1, eval_strategy: str = "no") -> SimpleNamespace:
     return SimpleNamespace(
         per_device_train_batch_size=train,
@@ -184,22 +208,23 @@ def _batch_sizes(train: int, evaluation: int = 1, eval_strategy: str = "no") -> 
 
 
 def test_an_image_batch_the_per_row_path_would_cut_is_refused_under_fa4():
-    model = _policy(TINY_QWEN3_VL_FAMILY, "flash_attention_4")
+    config = tiny_family_model(TINY_QWEN3_VL_FAMILY).config
     with pytest.raises(ValueError, match="use_chunked_grpo_logprobs: false"):
-        reject_image_batches_cut_per_row(_batch_sizes(2), model)
+        reject_image_batches_cut_per_row(_batch_sizes(2), config, "flash_attention_4")
     with pytest.raises(ValueError, match="batch of 2 rows"):
-        reject_image_batches_cut_per_row(_batch_sizes(1, 2, eval_strategy="steps"), model)
-    reject_image_batches_cut_per_row(_batch_sizes(1, 2), model)
+        reject_image_batches_cut_per_row(_batch_sizes(1, 2, eval_strategy="steps"), config, "flash_attention_4")
+    reject_image_batches_cut_per_row(_batch_sizes(1, 2), config, "flash_attention_4")
 
 
 def test_an_image_batch_the_batched_path_scores_whole_is_kept():
-    reject_image_batches_cut_per_row(_batch_sizes(4), _policy(TINY_QWEN3_VL_FAMILY, "sdpa"))
+    reject_image_batches_cut_per_row(_batch_sizes(4), tiny_family_model(TINY_QWEN3_VL_FAMILY).config, "sdpa")
 
 
 def test_a_family_reading_row_positions_is_offered_one_row_batches_alone():
     """Its chunked path is forced, so turning it off is no remedy."""
+    config = tiny_family_model(TINY_MINISTRAL3_VLM_FAMILY).config
     with pytest.raises(ValueError, match="raise gradient_accumulation_steps\\.") as refused:
-        reject_image_batches_cut_per_row(_batch_sizes(2), _policy(TINY_MINISTRAL3_VLM_FAMILY, "sdpa"))
+        reject_image_batches_cut_per_row(_batch_sizes(2), config, "sdpa")
     assert "use_chunked_grpo_logprobs: false" not in str(refused.value)
 
 
@@ -236,7 +261,8 @@ def _run_script(
             raise AssertionError("the model load ran")
         return policy
 
-    monkeypatch.setattr(offline_script, "parse_script_args", lambda *_: (args, config, model_config, None))
+    dist_args = SimpleNamespace(init_from_scratch=False)
+    monkeypatch.setattr(offline_script, "parse_script_args", lambda *_: (args, config, model_config, dist_args))
     monkeypatch.setattr(
         offline_script,
         "init_training_script",
@@ -245,7 +271,8 @@ def _run_script(
         ),
     )
     monkeypatch.setattr(offline_script, "load_script_datasets", lambda *a, **k: (splits, False))
-    monkeypatch.setattr(data_setup, "probe_checkpoint", lambda *a, **k: (checkpoint_config, vlm_checkpoint))
+    for module in (data_setup, offline_script):
+        monkeypatch.setattr(module, "probe_checkpoint", lambda *a, **k: (checkpoint_config, vlm_checkpoint))
     monkeypatch.setattr(offline_script, "default_padded_attn_implementation", lambda *a, **k: "sdpa")
     monkeypatch.setattr(offline_script, "load_policy_model", load_policy)
     monkeypatch.setattr(offline_script, "configure_balancing_and_build_callbacks", lambda *a, **k: [])
@@ -261,13 +288,7 @@ def _qwen3_vl_policy() -> PolicyLoad:
 
 
 def _prompt_image_splits(tmp_path) -> DatasetDict:
-    """Images as path parts inside the prompt, with no images column."""
-    path = tmp_path / "image.png"
-    noise_image(0).save(path)
-    group = image_group()
-    group["prompt"][0]["content"].insert(0, {"type": "image", "path": str(path)})
-    del group["images"]
-    split = Dataset.from_list([group])
+    split = Dataset.from_list([_path_part_group(tmp_path)])
     return DatasetDict(train=split, test=split)
 
 
@@ -341,6 +362,45 @@ def test_an_image_run_refuses_generation_examples(monkeypatch, tmp_path):
             _image_column_splits(),
             checkpoint_config=_qwen3_vl_policy().model.config,
             generate_eval_examples=True,
+        )
+
+
+@pytest.mark.parametrize("field", ["tools_field", "reasoning_effort_field"])
+def test_an_image_run_refuses_a_template_column(monkeypatch, tmp_path, field):
+    """The image map templates the prompt with no template column, so the column would be dropped in silence."""
+    with pytest.raises(ValueError, match=field):
+        _run_script(
+            monkeypatch,
+            tmp_path,
+            _image_column_splits(),
+            checkpoint_config=_qwen3_vl_policy().model.config,
+            generate_eval_examples=False,
+            **{field: "column"},
+        )
+
+
+def test_a_pixel_values_column_is_refused_before_the_model_load(monkeypatch, tmp_path):
+    """It makes an image run, but the map reads only the raw image columns, so the run would train on the text."""
+    split = Dataset.from_list([{**image_group(), "pixel_values": [[0.0]]}])
+    with pytest.raises(ValueError, match="preprocessed column\\(s\\) \\['pixel_values'\\]"):
+        _run_script(
+            monkeypatch,
+            tmp_path,
+            DatasetDict(train=split, test=split),
+            checkpoint_config=_qwen3_vl_policy().model.config,
+            generate_eval_examples=False,
+        )
+
+
+def test_an_image_batch_the_per_row_path_would_cut_is_refused_before_the_model_load(monkeypatch, tmp_path):
+    """Ministral 3's attention reads row positions, so its chunked path forwards each of the default 8 rows alone."""
+    with pytest.raises(ValueError, match="batch of 8 rows one row at a time on mistral3"):
+        _run_script(
+            monkeypatch,
+            tmp_path,
+            _image_column_splits(),
+            checkpoint_config=tiny_family_model(TINY_MINISTRAL3_VLM_FAMILY).config,
+            generate_eval_examples=False,
         )
 
 

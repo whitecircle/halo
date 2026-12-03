@@ -50,6 +50,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -184,7 +185,7 @@ class OfflineGRPOTrainer(
         )
         if is_vlm and self._use_chunked_grpo_logprobs:
             reject_backbone_without_image_inputs(model, flag="use_chunked_grpo_logprobs")
-            reject_image_batches_cut_per_row(args, model)
+            reject_image_batches_cut_per_row(args, model.config, effective_attn_implementation(model.config))
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )

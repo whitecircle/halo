@@ -21,11 +21,13 @@ def noise_image(seed: int) -> Image.Image:
     return Image.fromarray((np.random.RandomState(seed).rand(56, 56, 3) * 255).astype("uint8"))
 
 
-def image_group(image: Image.Image | None = None, rewards: tuple[float, float] = (1.0, 0.0)) -> dict:
-    """One group of :data:`REPLIES` to a question about ``image``, or a text-only group when it is ``None``."""
+def image_group(
+    image: Image.Image | None = None, rewards: tuple[float, float] = (1.0, 0.0), text: str = "Describe the image ."
+) -> dict:
+    """One group of :data:`REPLIES` to ``text`` about ``image``, or a text-only group when it is ``None``."""
     parts = [{"type": "image"}] if image is not None else []
     return {
-        "prompt": [{"role": "user", "content": [*parts, {"type": "text", "text": "Describe the image ."}]}],
+        "prompt": [{"role": "user", "content": [*parts, {"type": "text", "text": text}]}],
         "completions": [[{"role": "assistant", "content": [{"type": "text", "text": reply}]}] for reply in REPLIES],
         "rewards": list(rewards),
         "images": [image] if image is not None else [],

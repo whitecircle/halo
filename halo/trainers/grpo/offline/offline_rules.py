@@ -7,12 +7,11 @@ from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
-from halo.trainers.grpo.logprob_scoring import rows_forward_densely
+from halo.trainers.grpo.logprob_scoring import uses_dense_rows
 from halo.trainers.grpo.offline.reference import ReferenceMode
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
@@ -60,23 +59,23 @@ def _rows_per_batch(args) -> int:
     return max(args.per_device_train_batch_size, args.per_device_eval_batch_size if uses_evaluation(args) else 0)
 
 
-def reject_image_batches_cut_per_row(args, model) -> None:
+def reject_image_batches_cut_per_row(args, config, attn_implementation: str | None) -> None:
     """Refuse an image run whose chunked log-probs would cut a batch of two or more rows into one forward per row (FA4,
     or a family whose attention reads row positions): the processor's ``pixel_values`` are row-major, so no row's
-    pixels can be cut from them. Reads the config and batch sizes only, so every rank reaches the same verdict, as a
-    raise at the step on one rank would leave its peers in a collective."""
+    pixels can be cut from them. Reads the config, the attention backend and the batch sizes only, so the script can
+    raise it before the model load and every rank reaches the same verdict."""
     rows = _rows_per_batch(args)
-    if rows < 2 or not rows_forward_densely(model, rows):
+    if rows < 2 or not uses_dense_rows(config, attn_implementation, rows):
         return
     remedies = (
         "set per_device_train_batch_size and per_device_eval_batch_size to 1, and raise gradient_accumulation_steps"
     )
-    if not attention_reads_row_positions(model.config):
+    if not attention_reads_row_positions(config):
         remedies += ", or set use_chunked_grpo_logprobs: false"
     raise ValueError(
         f"Offline GRPO on image data with use_chunked_grpo_logprobs scores a batch of {rows} rows one row at a time "
-        f"on {model.config.model_type} under {effective_attn_implementation(model.config)} attention, and a row's "
-        f"pixels cannot be cut from the batch's row-major pixel_values. To train it, {remedies}."
+        f"on {config.model_type} under {attn_implementation} attention, and a row's pixels cannot be cut from the "
+        f"batch's row-major pixel_values. To train it, {remedies}."
     )
 
 
