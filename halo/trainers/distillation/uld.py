@@ -1,8 +1,11 @@
 """Universal Logit Distillation (ULD, arXiv:2402.12030) against a teacher of another tokenizer, on the token groups
 :mod:`halo.data.token_alignment` aligns by bytes: each side's distribution at a group merged by the chain rule, then
-compared by sorted probabilities (``uld``). The terms are those of TRL GOLD's ``ULDLoss`` under
+compared by sorted probabilities (``uld``) or, on the vocabulary entries both tokenizers spell alike, by the generalized
+JSD with sorted probabilities on the rest (``uld_hybrid``). The terms are those of TRL GOLD's ``ULDLoss`` under
 ``uld_token_merge_strategy: bayesian``, pinned by a test to TRL 1.19.0's values."""
 
+import functools
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -11,8 +14,10 @@ import torch.nn.functional as F
 
 from halo.data.token_alignment import reject_tokenizer_without_byte_offsets, resolve_unicode_form
 from halo.kernels.logprobs import checkpointed_chunks, logit_chunk_rows
-from halo.trainers.distillation.divergences import has_same_token_ids, softened_log_probs
+from halo.trainers.distillation.divergences import generalized_jsd_terms, has_same_token_ids, softened_log_probs
 
+# GOLD scores the matched entries as log(p.clamp_min(1e-8)) of the merged probabilities.
+_MATCHED_LOGPROB_FLOOR = math.log(1e-8)
 # fp32-plane equivalents a compared chunk holds per side: its log-probs, their exp, and the sort's values and int64
 # indices, where a token divergence's chunk holds about one.
 _SORTED_CHUNK_PLANES = 5
@@ -120,15 +125,44 @@ def uld_terms(student_logprobs: torch.Tensor, teacher_logprobs: torch.Tensor) ->
     return sorted_probability_l1(student_logprobs, teacher_logprobs).unsqueeze(-1)
 
 
+def hybrid_uld_terms(
+    student_logprobs: torch.Tensor,
+    teacher_logprobs: torch.Tensor,
+    *,
+    vocabulary_map: tuple[torch.Tensor, torch.Tensor],
+    jsd_beta: float,
+) -> torch.Tensor:
+    """``[rows, 2]``: the generalized JSD summed over the matched entries ``vocabulary_map`` pairs, then
+    :func:`sorted_probability_l1` of the unmatched ones, the matched entries zeroed so they sort past every other."""
+    student_ids, teacher_ids = vocabulary_map
+    matched = generalized_jsd_terms(
+        student_logprobs[..., student_ids].clamp_min(_MATCHED_LOGPROB_FLOOR),
+        teacher_logprobs[..., teacher_ids].clamp_min(_MATCHED_LOGPROB_FLOOR),
+        jsd_beta,
+    ).sum(-1)
+    unmatched = sorted_probability_l1(
+        student_logprobs.index_fill(-1, student_ids, -math.inf),
+        teacher_logprobs.index_fill(-1, teacher_ids, -math.inf),
+    )
+    return torch.stack([matched, unmatched], dim=-1)
+
+
 # Pinned by a test, with ``divergences.DIVERGENCES``, to TeacherDistillationConfig.distill_loss.
-GROUP_COMPARISONS: dict[str, Callable[..., torch.Tensor]] = {"uld": uld_terms}
+GROUP_COMPARISONS: dict[str, Callable[..., torch.Tensor]] = {"uld": uld_terms, "uld_hybrid": hybrid_uld_terms}
 
 
-def require_group_comparison(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """The ``name`` comparison of :data:`GROUP_COMPARISONS`."""
+def require_group_comparison(
+    name: str, *, jsd_beta: float, vocabulary_map: tuple[torch.Tensor, torch.Tensor] | None
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """The ``name`` comparison, :func:`hybrid_uld_terms` with its ``jsd_beta`` and ``vocabulary_map`` bound."""
     if name not in GROUP_COMPARISONS:
         raise ValueError(f"Unsupported group comparison {name!r}. Available: {sorted(GROUP_COMPARISONS)}")
-    return GROUP_COMPARISONS[name]
+    comparison = GROUP_COMPARISONS[name]
+    if comparison is hybrid_uld_terms:
+        if vocabulary_map is None:
+            raise ValueError("distill_loss: uld_hybrid compares the matched vocabulary entries and needs their map.")
+        return functools.partial(hybrid_uld_terms, vocabulary_map=vocabulary_map, jsd_beta=jsd_beta)
+    return comparison
 
 
 def _earlier_token_logprobs(
@@ -201,7 +235,7 @@ def resolve_aligned_vocab_widths(config, teacher_config, tokenizer, teacher_toke
         raise ValueError(
             "The teacher's tokenizer has the student's vocabulary, ids included, so a token-level distill_loss "
             "(kl_divergence, reverse_kl, jensen_shannon, ...) compares the two exactly, logit row by logit row. uld "
-            "is for a teacher of another tokenizer."
+            "and uld_hybrid are for a teacher of another tokenizer."
         )
     for role, model_config, role_tokenizer in (
         ("student", config, tokenizer),

@@ -21,6 +21,7 @@ from transformers.trainer_callback import TrainerCallback
 
 from halo.configs.distillation import TeacherDistillationConfig, is_aligned_group_loss
 from halo.data.collators.teacher_tokens import TEACHER_BATCH_COLUMNS
+from halo.data.token_alignment import build_vocabulary_map
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.dtype import resolve_training_dtype
@@ -73,7 +74,8 @@ from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 logger = logging.getLogger(__name__)
 
 # Logits planes the full-logits path holds at its peak, each in the run's precision: both models' logits, and the
-# student's gradient plane in the backward. uld also keeps each side's gathered group rows and their gradient.
+# student's gradient plane in the backward. uld and uld_hybrid also keep each side's gathered group rows and their
+# gradient.
 _FULL_LOGITS_PLANES = 3
 _ALIGNED_FULL_LOGITS_PLANES = 5
 
@@ -101,7 +103,7 @@ def reject_token_loss_across_tokenizers(distill_loss: str, tokenizer, teacher_to
     if not is_aligned_group_loss(distill_loss) and not has_same_token_ids(tokenizer, teacher_tokenizer):
         raise ValueError(
             f"distill_loss={distill_loss!r} compares the two models' logits token id by token id, and the teacher's "
-            f"tokenizer has another vocabulary. Set distill_loss: uld, which compares a teacher of another "
+            f"tokenizer has another vocabulary. Set distill_loss: uld or uld_hybrid, which compare a teacher of another "
             f"tokenizer on byte-aligned token groups, or use a teacher of the student's tokenizer."
         )
 
@@ -123,7 +125,7 @@ class DistributedTeacherDistillationTrainer(
     HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer
 ):
     """Loss is ``distill_alpha * L_distill + (1 - distill_alpha) * L_clm``, each term one mean over the micro-batch's
-    supervised tokens (``L_distill`` over its compared groups under ``uld``). The teacher is not
+    supervised tokens (``L_distill`` over its compared groups under ``uld`` and ``uld_hybrid``). The teacher is not
     parallelized and runs no-grad."""
 
     _tag_names = ["trl", "distillation", "knowledge-distillation"]
@@ -251,12 +253,25 @@ class DistributedTeacherDistillationTrainer(
             logger.info(f"Teacher model moved to {device} and set to eval mode")
 
     def _configure_aligned_groups(self, tokenizer, teacher_tokenizer) -> torch.device:
-        """Place the teacher and bind the group comparison."""
+        """Place the teacher and bind the group comparison; for ``uld_hybrid`` the vocabulary map, and the matched
+        weight, adaptive by default: the matched entries' share of the teacher's vocabulary."""
+        args = self.args
         self._vocab_widths = resolve_aligned_vocab_widths(
             self.model.config, self.teacher_model.config, tokenizer, teacher_tokenizer
         )
         device = place_and_freeze(self.teacher_model, self.model)
-        self._group_comparison = require_group_comparison(self.args.distill_loss)
+        vocabulary_map = None
+        if args.distill_loss == "uld_hybrid":
+            student_ids, teacher_ids = build_vocabulary_map(tokenizer, teacher_tokenizer)
+            vocabulary_map = (torch.tensor(student_ids, device=device), torch.tensor(teacher_ids, device=device))
+            self._matched_weight = (
+                len(teacher_ids) / self._vocab_widths[1]
+                if args.distill_uld_matched_weight is None
+                else args.distill_uld_matched_weight
+            )
+        self._group_comparison = require_group_comparison(
+            args.distill_loss, jsd_beta=args.distill_jsd_beta, vocabulary_map=vocabulary_map
+        )
         return device
 
     def _reject_unchunkable_loss(self) -> None:
@@ -445,7 +460,7 @@ class DistributedTeacherDistillationTrainer(
     def _aligned_group_losses(self, model, inputs, model_inputs, hard_labels, supervised, metrics):
         """``(student outputs, distillation, cross-entropy)``: the distillation term one mean over the micro-batch's
         compared groups, the cross-entropy one mean over its supervised tokens. Adds ``aligned_token_frac``, the
-        supervised student tokens' share in a compared group, to ``metrics``."""
+        supervised student tokens' share in a compared group, and each ``uld_hybrid`` term to ``metrics``."""
         missing = [name for name in TEACHER_BATCH_COLUMNS if name not in inputs]
         if missing:
             raise ValueError(
@@ -476,7 +491,15 @@ class DistributedTeacherDistillationTrainer(
             )
             cross_entropy_mask = supervised
         compared = torch.ones(groups.count, dtype=torch.bool, device=group_terms.device)
-        group_loss = group_terms.squeeze(-1)
+        if self.args.distill_loss == "uld_hybrid":
+            matched, unmatched = group_terms.unbind(-1)
+            metrics.update(
+                uld_matched_loss=pooled_token_mean(matched, compared).detach(),
+                uld_unmatched_loss=pooled_token_mean(unmatched, compared).detach(),
+            )
+            group_loss = self._matched_weight * matched + (1 - self._matched_weight) * unmatched
+        else:
+            group_loss = group_terms.squeeze(-1)
         metrics["aligned_token_frac"] = groups.aligned_tokens / supervised.sum().clamp(min=1)
         return (
             student_outputs,
@@ -533,7 +556,7 @@ class DistributedTeacherDistillationTrainer(
         )
         cross_entropy, group_terms = terms.split([rows.numel(), terms.numel() - rows.numel()])
         # The column count is spelled out: with no group compared, the flat terms hold no element to infer it from.
-        return group_terms.view(groups.count, 1), cross_entropy
+        return group_terms.view(groups.count, 2 if self.args.distill_loss == "uld_hybrid" else 1), cross_entropy
 
     def _projected_student_group_terms(
         self,

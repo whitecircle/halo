@@ -18,9 +18,9 @@ pipeline parallelism. The MoE recipes are under `examples/distillation/gptoss/` 
 
 Data is the SFT conversation format, read from the `messages` column by default (`conversation_field`). Both models sit on every rank, the teacher as weights only, so
 memory is the binding constraint and the shipped recipe puts LoRA on the student. A teacher whose
-tokenizer maps every token to the student's id works with every `distill_loss` but `uld`. A teacher
-of another tokenizer works only with `uld`, which compares the two models on groups of tokens that
-spell the same text. The script checks this before any teacher weight loads.
+tokenizer maps every token to the student's id works with every `distill_loss` but `uld` and
+`uld_hybrid`. A teacher of another tokenizer works only with those two, which compare the two models on
+groups of tokens that spell the same text. The script checks this before any teacher weight loads.
 
 ```bash
 halo launch teacher-distill \

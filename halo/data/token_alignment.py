@@ -1,6 +1,7 @@
 """Two tokenizations of one text aligned by UTF-8 bytes, for distilling a student from a teacher of another tokenizer:
-each token's byte span and the groups of tokens whose spans close at the same byte on both sides. The span rules
-follow TRL's GOLD (``trl.experimental.utils``, TRL 1.17 and later), so Halo and GOLD align a pair the same way."""
+each token's byte span, the groups of tokens whose spans close at the same byte on both sides, and the vocabulary
+entries both tokenizers spell with the same bytes. The span rules follow TRL's GOLD
+(``trl.experimental.utils``, TRL 1.17 and later), so Halo and GOLD align a pair the same way."""
 
 import re
 from collections.abc import Sequence
@@ -219,6 +220,47 @@ def align_byte_spans(
     if s < len(student) or t < len(teacher):
         raise ValueError("The two tokenizations cover different bytes, so their last tokens close no common group.")
     return student_groups, teacher_groups
+
+
+def _vocabulary_bytes(tokenizer: PreTrainedTokenizerBase) -> dict[bytes, int]:
+    """Each vocabulary entry's bytes, keyed to its id: a ByteLevel piece through the byte alphabet, a byte-fallback piece
+    with ``▁`` for a space, an added token as its content. A special token, a ``<0xXX>`` byte piece and bytes two
+    entries spell are left out, so every key names one entry."""
+    byte_level = _is_byte_level(tokenizer.backend_tokenizer)
+    added = tokenizer.added_tokens_decoder
+    spelled: dict[bytes, int] = {}
+    repeated: set[bytes] = set()
+    for piece, token_id in tokenizer.get_vocab().items():
+        if token_id in added:
+            if added[token_id].special:
+                continue
+            text = added[token_id].content.encode("utf-8")
+        elif not byte_level and _BYTE_FALLBACK_PIECE.fullmatch(piece):
+            continue
+        else:
+            text = _piece_bytes(piece, byte_level)
+            if text is None:
+                continue
+        if text in spelled:
+            repeated.add(text)
+        spelled[text] = token_id
+    return {text: token_id for text, token_id in spelled.items() if text not in repeated}
+
+
+def build_vocabulary_map(
+    tokenizer: PreTrainedTokenizerBase, teacher_tokenizer: PreTrainedTokenizerBase
+) -> tuple[list[int], list[int]]:
+    """``(student_ids, teacher_ids)``, the pairs of entries the two vocabularies spell with the same bytes, in teacher-id
+    order. Raises where they share none, as a hybrid loss would then compare nothing entry by entry."""
+    student = _vocabulary_bytes(tokenizer)
+    teacher = _vocabulary_bytes(teacher_tokenizer)
+    pairs = sorted((teacher_id, student[text]) for text, teacher_id in teacher.items() if text in student)
+    if not pairs:
+        raise ValueError(
+            "The student and teacher vocabularies spell no entry with the same bytes, so distill_loss: uld_hybrid "
+            "has no matched entry to compare. Use distill_loss: uld."
+        )
+    return [student_id for _, student_id in pairs], [teacher_id for teacher_id, _ in pairs]
 
 
 def tokenize_aligned_training_conversation(
