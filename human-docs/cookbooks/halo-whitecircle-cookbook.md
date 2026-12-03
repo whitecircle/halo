@@ -70,7 +70,7 @@ rewards:
 ```
 
 Copy each term's `environment_id` and `policies` into the recipe's `rewards:` block. For an EU account, a `wceu-` key
-infers `region: eu` automatically (`--region eu` is still accepted), and the tool prints `region: eu` on each term,
+infers `region: eu` automatically (or pass `--region eu` explicitly), and the tool prints `region: eu` on each term,
 which the recipe needs too. Keep or change the `weight`
 and `max_concurrency` the recipe sets on each term. A term with `policies:` scores the fraction of its policies the
 completion did not violate, and reads only its own: another term's policy on the same reply costs it nothing. A term
