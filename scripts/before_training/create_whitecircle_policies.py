@@ -353,7 +353,8 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="print condition changes and policies to reuse, replace (remove + recreate), create or drop, without writing",
+        help="print condition changes and policies to reuse, update (in place), replace (remove + recreate), "
+        "create or drop, without writing",
     )
     args = parser.parse_args()
 

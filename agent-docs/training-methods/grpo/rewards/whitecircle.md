@@ -134,15 +134,16 @@ A completion gets no score when:
 - the retries are used up, or the API returns an error status;
 - any event of the request fails (`status: failed`), or an event of the completion has no verdict (a status other than
   `completed`, or no `flagged` field);
-- any assistant message or tool call of the completion comes back with no policy verdict. For an event that no
-  condition assigns a policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in
-  the error;
+- any assistant message or tool call of the completion comes back with no policy verdict, unless its type is in
+  `allow_unjudged` and another completion event was judged. For an event that no condition assigns a policy to, the API
+  returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
 - the API returns no verdict on the completion for a listed policy or checklist item.
 
 Each failure logs a warning and `whitecircle/<name>/scored` 0, and `on_error` sets the reward. The launch probe sends
 a one-line conversation, so the launch fails on a wrong key, an unknown environment, an environment that assigns no
 policy to an assistant message, or a listed policy id that no condition assigns. Under `view: full`, the probe also
-includes an assistant tool call so an environment that leaves tool arguments unchecked fails at launch.
+includes an assistant tool call so an environment that leaves tool arguments unchecked fails at launch unless `"tool"`
+is in `allow_unjudged`.
 
 ## Metrics
 

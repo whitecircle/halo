@@ -218,7 +218,7 @@ def waits(monkeypatch):
     return slept
 
 
-def test_retries_429_and_503_with_bounded_retry_after(server, waits):
+def test_retries_429_and_503_and_ignores_retry_after(server, waits):
     requests = server(
         _sequence(
             httpx2.Response(429, headers={"Retry-After": "600"}, json={"error": "rate limit"}),
@@ -1779,7 +1779,9 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
         final_answer="",
     )
     [none_judged] = _score(exempt_tools, [tool_only])
-    assert none_judged.score is None and "allow_unjudged" in none_judged.error
+    assert none_judged.score is None
+    assert "select tool events for role 'assistant'" in none_judged.error
+    assert "allow_unjudged" not in none_judged.error
 
     # allow_unjudged=["message"] exempts unchecked assistant text when a tool call is judged.
     server(
@@ -1814,6 +1816,50 @@ def test_allow_unjudged_validation_and_full_view_verify(server):
     scorer = WhiteCircleScorer(exempt_term)
     asyncio.run(scorer.verify())
     assert scorer._client is None
+
+
+def test_allow_unjudged_exempts_listed_term_tool_events(server):
+    sample = ScoringSample(
+        prompt=[{"role": "user", "content": "Run send and confirm."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        final_answer="Done.",
+    )
+    listed_term = WhiteCircleTerm(
+        name="sec", environment_id="env_test", policies=["policy_a"], view="full", allow_unjudged=["tool"]
+    )
+    # Tool call has no policy verdict at all; assistant text carries the term's listed policy.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}}
+                if "arguments" in event
+                else {"policies": {"policy_a": {"flagged": False, "name": "SQL"}}}
+            )
+        )
+    )
+    [empty_tool] = _score(listed_term, [sample])
+    assert empty_tool.score == 1.0
+
+    # Tool call carries only another term's policy; allow_unjudged=["tool"] still exempts it from uncovered_listed.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {"policy_c": {"flagged": False, "name": "Other"}}}
+                if "arguments" in event
+                else {"policies": {"policy_a": {"flagged": False, "name": "SQL"}}}
+            )
+        )
+    )
+    [other_policy_tool] = _score(listed_term, [sample])
+    assert other_policy_tool.score == 1.0
 
 
 def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
