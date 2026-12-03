@@ -28,7 +28,8 @@ makes that condition select exactly the file's policies and adds the environment
 environment, or with another file, changes what the first environment checks: a term there that lists a policy the new
 file lacks fails every check (`whitecircle/<name>/scored` drops to 0), and a term that lists none scores against the
 new set with no error. One file must therefore hold every policy that any environment attached to `halo-grpo` still
-needs; `--dry-run` shows what a run would change.
+needs; `--dry-run` shows what a run would change. Targeting-only or mode updates on an active policy owned by
+`halo-grpo` happen in place, keeping its id; rule changes or inactive policies are deleted and recreated with a new id.
 
 ## Score
 

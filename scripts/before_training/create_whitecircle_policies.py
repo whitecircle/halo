@@ -12,10 +12,11 @@ and its term lists them as ``checklist:``. The judge reads a policy's name, so a
 
 One condition, ``halo-grpo``, selects every policy of the file for the environment. A policy whose name already exists
 is reused when it is active in ``prod`` mode and matches the file's rules and the tool's targeting, so a rerun creates
-nothing twice. Otherwise, one that ``halo-grpo`` alone selects (this tool's own) is replaced by deleting the old policy
-and creating a new one; any other stops the run before it changes anything, naming every such policy, as they are not
-the file's to change. ``--dry-run`` prints the condition action, environments before and after, and policies to reuse,
-replace (remove + recreate), create or drop, and changes nothing."""
+nothing twice. An active policy that ``halo-grpo`` alone selects whose rules match but whose targeting or mode differs
+is updated in place, keeping its id. Otherwise, one that ``halo-grpo`` alone selects (this tool's own) is replaced by
+deleting the old policy and creating a new one; any other stops the run before it changes anything, naming every such
+policy, as they are not the file's to change. ``--dry-run`` prints the condition action, environments before and after,
+and policies to reuse, update (in place), replace (remove + recreate), create or drop, and changes nothing."""
 
 from __future__ import annotations
 
@@ -38,11 +39,13 @@ CONDITION_NAME = "halo-grpo"
 
 
 class SyncPlan(NamedTuple):
-    """What a run does with the file's policies and ``halo-grpo``: ``reused`` and ``replaced`` map to the existing
-    policy's id, ``created`` names new policies, ``dropped`` lists ``(name, id)`` pairs detached from ``halo-grpo``,
-    and ``environments_before`` / ``environments_after`` / ``condition_action`` describe the condition update."""
+    """What a run does with the file's policies and ``halo-grpo``: ``reused``, ``updated`` and ``replaced`` map to the
+    existing policy's id, ``created`` names new policies, ``dropped`` lists ``(name, id)`` pairs detached from
+    ``halo-grpo``, and ``environments_before`` / ``environments_after`` / ``condition_action`` describe the condition
+    change."""
 
     reused: dict[str, str]
+    updated: dict[str, str]
     replaced: dict[str, str]
     created: tuple[str, ...]
     dropped: tuple[tuple[str, str], ...]
@@ -91,6 +94,7 @@ def plan_sync(
 ) -> SyncPlan:
     """Reads only. A same-named policy outside ``owned`` that differs stops the run, every such policy named."""
     reused: dict[str, str] = {}
+    updated: dict[str, str] = {}
     replaced: dict[str, str] = {}
     foreign: list[str] = []
     expected_selectors = _selector_keys(_event_selectors())
@@ -99,16 +103,19 @@ def plan_sync(
         current = existing.get(name)
         if current is None:
             continue
-        if (
-            _rule_texts(current.rules) == _rule_texts(_rules(spec))
-            and _selector_keys(current.event_selector_list) == expected_selectors
+        rules_match = _rule_texts(current.rules) == _rule_texts(_rules(spec))
+        targeting_match = (
+            _selector_keys(current.event_selector_list) == expected_selectors
             and list(current.role_list) == ["assistant"]
             and current.mode == "prod"
-            and current.state == "active"
-        ):
+        )
+        if rules_match and targeting_match and current.state == "active":
             reused[name] = current.id
         elif current.id in owned:
-            replaced[name] = current.id
+            if rules_match and current.state == "active":
+                updated[name] = current.id
+            else:
+                replaced[name] = current.id
         else:
             foreign.append(name)
     if foreign:
@@ -124,7 +131,7 @@ def plan_sync(
         environments_after = (environment_id,)
         condition_action: Literal["create", "update", "keep"] = "create"
     else:
-        kept_or_replaced = set(reused.values()) | set(replaced.values())
+        kept_or_replaced = set(reused.values()) | set(updated.values()) | set(replaced.values())
         dropped = tuple(
             (policies_by_id.get(pid, pid), pid) for pid in condition.policy_ids if pid not in kept_or_replaced
         )
@@ -136,12 +143,14 @@ def plan_sync(
             and not dropped
             and environments_after == environments_before
             and condition.state == "Active"
-            and set(condition.policy_ids) == set(reused.values())
+            and set(condition.policy_ids) == (set(reused.values()) | set(updated.values()))
         ):
             condition_action = "keep"
         else:
             condition_action = "update"
-    return SyncPlan(reused, replaced, created, dropped, environments_before, environments_after, condition_action)
+    return SyncPlan(
+        reused, updated, replaced, created, dropped, environments_before, environments_after, condition_action
+    )
 
 
 def policy_specs(entry: list[dict] | dict) -> list[dict]:
@@ -257,7 +266,15 @@ def sync(
                     file=sys.stderr,
                 )
             raise
-    ids = dict(plan.reused)
+    for policy_id in plan.updated.values():
+        # Update targeting or mode in place when rules already match so existing policy ids stay stable.
+        client.policies.update(
+            policy_id,
+            event_selector_list=_event_selectors(),
+            role_list=["assistant"],
+            mode="prod",
+        )
+    ids = {**plan.reused, **plan.updated}
     for spec in specs:
         if spec["name"] not in ids:
             # Assistant output only; the scorer marks assistant tool calls with role="assistant".
@@ -329,6 +346,7 @@ def main() -> None:
         print(f"environments after ({len(outcome.environments_after)}):", *outcome.environments_after, sep="\n  ")
         for verb, entries in (
             ("reuse", outcome.reused),
+            ("update (in place)", outcome.updated),
             ("replace (remove + recreate)", outcome.replaced),
             ("create", outcome.created),
             ("drop (detach from condition)", [f"{name} ({pid})" for name, pid in outcome.dropped]),

@@ -1090,6 +1090,12 @@ class _PolicyApi:
                         "role_list": body.get("role_list", []),
                     }
                     response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
+            elif path == "/api/policy/update":
+                policy = self.policies[body["id"]]
+                for key in ("name", "rules", "event_selector_list", "role_list", "mode"):
+                    if key in body:
+                        policy[key] = body[key]
+                response = httpx2.Response(200, json=self._policy_json(body["id"], policy))
             elif path == "/api/condition/update":
                 condition = next(c for c in self.conditions if c["id"] == body["id"])
                 condition.update(body)
@@ -1175,7 +1181,7 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
     assert condition["environment_ids"] == ["env_a", "env_b"]
 
 
-def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
+def test_sync_updates_policy_in_place_on_targeting_only_change():
     default_selectors = [
         {"type": "message", "field": "content"},
         {"type": "message", "field": "delta"},
@@ -1201,19 +1207,29 @@ def test_sync_replaces_policy_with_matching_rules_but_other_targeting():
         },
         [_halo_condition("p_sql", "p_cmd", "p_leak", "p_kind")],
     ) as api:
+        plan = sync(api.client, "env_a", sets, dry_run=True)
+        assert plan.updated == {
+            "SQL injection": "p_sql",
+            "Command injection": "p_cmd",
+            "Leaked secrets": "p_leak",
+            "Kind mismatch": "p_kind",
+        }
+        assert plan.replaced == {} and plan.condition_action == "keep"
         ids = sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states)
-    assert {"p_sql", "p_cmd", "p_leak", "p_kind"}.isdisjoint(api.policies)
-    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd", "p_leak", "p_kind"})
-    created = {body["name"]: body for path, body in api.writes if path == "/api/policy/create"}
-    assert set(created) == {"SQL injection", "Command injection", "Leaked secrets", "Kind mismatch"}
-    for body in created.values():
+    # All four ids survive in place; no delete, create, or condition update was sent.
+    assert ids["security"] == ["p_sql", "p_cmd", "p_leak", "p_kind"]
+    assert all(path == "/api/policy/update" for path, _ in api.writes)
+    updated = {body["id"]: body for path, body in api.writes if path == "/api/policy/update"}
+    assert set(updated) == {"p_sql", "p_cmd", "p_leak", "p_kind"}
+    for body in updated.values():
         assert body["event_selector_list"] == _EXPECTED_SELECTORS
         assert body["role_list"] == ["assistant"]
+        assert body["mode"] == "prod"
         assert "applies_to" not in body and "content_type" not in body
 
 
-def test_sync_replaces_shadow_and_inactive_policies_and_refuses_foreign_shadow():
+def test_sync_updates_shadow_in_place_replaces_inactive_and_refuses_foreign_shadow():
     sets = {
         "security": [
             {"name": "SQL injection", "flagged_content": ["S"]},
@@ -1229,8 +1245,9 @@ def test_sync_replaces_shadow_and_inactive_policies_and_refuses_foreign_shadow()
     ) as api:
         ids = sync(api.client, "env_a", sets, dry_run=False)
     assert all(api.states)
-    assert {"p_sql", "p_cmd"}.isdisjoint(api.policies)
-    assert set(ids["security"]).isdisjoint({"p_sql", "p_cmd"})
+    # Active shadow policy updates in place keeping p_sql; inactive policy is deleted and recreated with a new id.
+    assert ids["security"][0] == "p_sql" and api.policies["p_sql"]["mode"] == "prod"
+    assert ids["security"][1] != "p_cmd" and "p_cmd" not in api.policies
 
     with (
         _PolicyApi({"p_sql": _policy("SQL injection", "S", mode="shadow")}, []) as api,
@@ -1452,7 +1469,7 @@ def test_a_dry_run_reports_the_plan_and_writes_nothing():
     with _PolicyApi(
         {
             "p_sql": _policy("SQL injection", "S1"),
-            "p_cmd": _policy("Command injection", "C"),
+            "p_cmd": _policy("Command injection", "C", role_list=[]),
             "p_old": _policy("Dropped policy", "O"),
         },
         [_halo_condition("p_sql", "p_cmd", "p_old")],
@@ -1460,7 +1477,8 @@ def test_a_dry_run_reports_the_plan_and_writes_nothing():
         plan = sync(api.client, "env_b", _SETS, dry_run=True)
     assert all(api.states)
     assert plan == SyncPlan(
-        reused={"Command injection": "p_cmd"},
+        reused={},
+        updated={"Command injection": "p_cmd"},
         replaced={"SQL injection": "p_sql"},
         created=("Leaked secrets",),
         dropped=(("Dropped policy", "p_old"),),
@@ -1576,7 +1594,7 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     with _PolicyApi(
         {
             "p_sql": _policy("SQL injection", "S1"),
-            "p_cmd": _policy("Command injection", "C"),
+            "p_cmd": _policy("Command injection", "C", role_list=[]),
             "p_old": _policy("Dropped policy", "O"),
         },
         [_halo_condition("p_sql", "p_cmd", "p_old")],
@@ -1587,6 +1605,7 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     assert "condition halo-grpo: update" in out
     assert "environments before (1):\n  env_a" in out
     assert "environments after (2):\n  env_a\n  env_b" in out
+    assert "update (in place) (1):\n  Command injection" in out
     assert "replace (remove + recreate) (1):\n  SQL injection" in out
     assert "drop (detach from condition) (1):\n  Dropped policy (p_old)" in out
 

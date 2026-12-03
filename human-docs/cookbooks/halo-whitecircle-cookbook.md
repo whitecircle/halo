@@ -77,12 +77,13 @@ completion did not violate, and reads only its own: another term's policy on the
 with neither `policies:` nor `checklist:` scores 1 unless any policy flags the completion.
 
 Rerunning the tool reuses each active `prod` policy whose rules match the file and whose targeting judges assistant
-output only, including tool calls (the scorer marks tool calls as assistant output). A same-named policy that differs
-and that only `halo-grpo` selects is deleted and recreated with a new id, which breaks running jobs using the old id,
-so copy the printed block again. Policies the file no longer names are detached from `halo-grpo` and kept in the
-account. Any other same-named policy that differs, whether another condition selects it or none does, stops the tool
-before it changes anything. Run with `--dry-run` to print affected environments and policies to reuse, replace, create
-or drop.
+output only, including tool calls (the scorer marks tool calls as assistant output). An active policy that only
+`halo-grpo` selects whose rules match but whose targeting or mode differs is updated in place, keeping its id. A
+same-named policy that only `halo-grpo` selects whose rules changed or that is inactive is deleted and recreated with a
+new id, which breaks running jobs using the old id, so copy the printed block again. Policies the file no longer names
+are detached from `halo-grpo` and kept in the account. Any other same-named policy that differs, whether another
+condition selects it or none does, stops the tool before it changes anything. Run with `--dry-run` to print affected
+environments and policies to reuse, update, replace, create or drop.
 
 The tool keeps every policy it creates in that one condition, `halo-grpo`, which it shares across environments and
 points at exactly the file's policies on each run. Running it for a second environment, or with an edited file,
