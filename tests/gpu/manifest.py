@@ -975,6 +975,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode tp --fp32-masters",
             "--mode fsdp --fp32-masters --fused-adamw",
             "--mode ep --fp32-masters --fused-adamw",
+            Row("--mode mok", nproc=4, markers=("gpu", "core", "4gpu", "ep", "moe", "qwen3")),
         ),
         timeout=1200,
     ),
@@ -1586,7 +1587,8 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "full", "1gpu", "qwen3", "vllm_server"), timeout=600
     ),
     # The packed window against the per-row one on FA2; the --moe rows add DeepEP dispatch per bin and R2/R3 replay, the
-    # --uneven ones ranks whose bins differ in rows, one of them empty.
+    # --uneven ones ranks whose bins differ in rows, one of them empty, and the --mok one runs them on MoK at EP 4 with
+    # rows that fill its buffers.
     "trainers/grpo/test_env_packed_microbatches.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "qwen3"),
@@ -1595,6 +1597,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--uneven",
             Row("--moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
             Row("--moe --uneven", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+            Row("--moe --uneven --mok", nproc=4, markers=("gpu", "core", "4gpu", "ep", "moe", "qwen3")),
         ),
         timeout=900,
     ),
