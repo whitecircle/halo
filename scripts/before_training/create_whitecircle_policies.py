@@ -54,6 +54,13 @@ class SyncPlan(NamedTuple):
     condition_action: Literal["create", "update", "keep"]
 
 
+class _PreparedSync(NamedTuple):
+    set_specs: dict[str, list[dict]]
+    specs: list[dict]
+    condition: Condition | None
+    plan: SyncPlan
+
+
 def _rules(spec: dict) -> list[Rule]:
     rule_cls = require_whitecircle().Rule
     return [
@@ -232,12 +239,7 @@ def _resolve_region(client: WhiteCircle, explicit_region: str | None) -> WhiteCi
     )
 
 
-def sync(
-    client: WhiteCircle, environment_id: str, sets: dict[str, list[dict] | dict], *, dry_run: bool
-) -> dict[str, list[str]] | SyncPlan:
-    """Each set's policy ids once ``halo-grpo`` selects exactly the file's policies; a dry run returns the
-    :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
-    condition before its delete, and its replacement joins with the final update."""
+def _prepare_sync(client: WhiteCircle, environment_id: str, sets: dict[str, list[dict] | dict]) -> _PreparedSync:
     try:
         set_specs = {name: policy_specs(entry) for name, entry in sets.items()}
     except (KeyError, TypeError, AttributeError) as exc:
@@ -275,9 +277,11 @@ def sync(
     existing = {name: policies[0] for name, policies in by_name.items() if len(policies) == 1}
     policies_by_id = {policy.id: policy.name for policy in listed_policies}
     plan = plan_sync(specs, existing, owned, condition, environment_id, policies_by_id)
-    if dry_run:
-        return plan
+    return _PreparedSync(set_specs=set_specs, specs=specs, condition=condition, plan=plan)
 
+
+def _apply_sync(client: WhiteCircle, environment_id: str, prepared: _PreparedSync) -> dict[str, list[str]]:
+    set_specs, specs, condition, plan = prepared
     stale = set(plan.replaced.values())
     if stale:
         assert condition is not None
@@ -334,6 +338,18 @@ def sync(
     return {name: [ids[spec["name"]] for spec in members] for name, members in set_specs.items()}
 
 
+def sync(
+    client: WhiteCircle, environment_id: str, sets: dict[str, list[dict] | dict], *, dry_run: bool
+) -> dict[str, list[str]] | SyncPlan:
+    """Each set's policy ids once ``halo-grpo`` selects exactly the file's policies; a dry run returns the
+    :class:`SyncPlan` and sends no write. The condition never selects a deleted policy: one to replace leaves the
+    condition before its delete, and its replacement joins with the final update."""
+    prepared = _prepare_sync(client, environment_id, sets)
+    if dry_run:
+        return prepared.plan
+    return _apply_sync(client, environment_id, prepared)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--environment-id", required=True, help="White Circle environment the policies attach to")
@@ -364,19 +380,22 @@ def main() -> None:
     wc = require_whitecircle()
     with open(args.policies) as fh:
         sets = json.load(fh)
+    writing = False
     try:
         with wc.WhiteCircle(api_key=key, region=args.region) as client:
             region = _resolve_region(client, args.region)
-            outcome = sync(client, args.environment_id, sets, dry_run=args.dry_run)
+            prepared = _prepare_sync(client, args.environment_id, sets)
+            if args.dry_run:
+                outcome: SyncPlan | dict[str, list[str]] = prepared.plan
+            else:
+                plan = prepared.plan
+                writing = bool(plan.replaced or plan.updated or plan.created or plan.condition_action != "keep")
+                outcome = _apply_sync(client, args.environment_id, prepared)
     except wc.APIError as e:
-        suffix = (
-            f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)"
-            if not args.dry_run and e.request.method != "GET"
-            else ""
-        )
+        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
         raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}{suffix}") from None
     except wc.WhiteCircleError as e:
-        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if not args.dry_run else ""
+        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
         raise SystemExit(f"{e}{suffix}") from None
     if isinstance(outcome, SyncPlan):
         print(f"condition {CONDITION_NAME}: {outcome.condition_action}")

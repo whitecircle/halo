@@ -1762,6 +1762,31 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
         bind_api(api)
         create_policies_main()
 
+    # Pre-write errors (region inference failure or failed GET before writes start) omit the incomplete-condition hint.
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "unknown-prefix-secret-key")
+    with pytest.raises(SystemExit) as region_exc:
+        create_policies_main()
+    assert "region" in str(region_exc.value).lower() and "incomplete" not in str(region_exc.value)
+
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
+
+    def fail_list_client(**kwargs):
+        client = orig_client(**kwargs)
+
+        def fail_list():
+            raise wc.APIConnectionError(
+                message="connection refused",
+                request=httpx2.Request("GET", "https://us.whitecircle.ai/api/condition/list"),
+            )
+
+        monkeypatch.setattr(client.conditions, "list", fail_list)
+        return client
+
+    monkeypatch.setattr(wc, "WhiteCircle", fail_list_client)
+    with pytest.raises(SystemExit) as prewrite_exc:
+        create_policies_main()
+    assert "connection refused" in str(prewrite_exc.value) and "incomplete" not in str(prewrite_exc.value)
+
 
 @pytest.mark.parametrize(
     ("verdict", "reason"),
