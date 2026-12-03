@@ -206,7 +206,7 @@ def waits(monkeypatch):
     return slept
 
 
-def test_retries_429_and_503_and_ignores_retry_after(server, waits):
+def test_retries_429_and_503_with_bounded_retry_after(server, waits):
     requests = server(
         _sequence(
             httpx2.Response(429, headers={"Retry-After": "600"}, json={"error": "rate limit"}),
