@@ -154,7 +154,8 @@ def main():
         args, model_config, ds, text_only_model=args.text_only_model, method="Offline GRPO"
     )
     if is_vlm:
-        reject_preprocessed_pixel_columns(ds, "Offline GRPO")
+        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+            reject_preprocessed_pixel_columns(ds, "Offline GRPO")
         reject_offline_vlm_parallelism(parallelism_config)
         # The trainer's image row map templates the prompt with no template column, and the generation prompts are
         # rendered as text.
@@ -273,6 +274,7 @@ def main():
         model,
         context,
         generate_callback=GenerateExamplesCallback.from_config(args, offline_grpo_config, generate_dataset, tokenizer),
+        multimodal_rows=is_vlm,
     )
 
     barrier()

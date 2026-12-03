@@ -222,6 +222,10 @@ class OfflineGRPOTrainer(
         )
 
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
+        if is_vlm and self._use_chunked_grpo_logprobs and self.ref_model is not None:
+            reject_image_batches_cut_per_row(
+                args, self.ref_model.config, effective_attn_implementation(self.ref_model.config)
+            )
         if self.ref_model is not None and args.disable_dropout:
             disable_dropout_in_model(self.ref_model)
         callbacks = self._with_min_log_prob_scheduler(args, model, callbacks)

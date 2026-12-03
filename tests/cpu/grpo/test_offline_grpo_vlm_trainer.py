@@ -95,9 +95,12 @@ def test_every_forward_over_an_image_row_holds_its_pixels(tmp_path, peft, chunke
     assert all(forwards), f"{forwards.count(False)} of {len(forwards)} image forwards got no pixels"
 
 
-def _construct(tmp_path, model, processing_class, *, parallelism_config=None, chunked=False, batch_size=1):
+def _construct(
+    tmp_path, model, processing_class, *, parallelism_config=None, chunked=False, batch_size=1, ref_model=None
+):
     return OfflineGRPOTrainer(
         model=model,
+        ref_model=ref_model,
         args=_args(tmp_path, chunked=chunked, per_device_train_batch_size=batch_size, per_device_eval_batch_size=1),
         train_dataset=Dataset.from_list(_GROUPS),
         processing_class=processing_class,
@@ -129,6 +132,15 @@ def test_the_trainer_refuses_an_image_batch_its_chunked_path_would_cut(tmp_path)
     model = qwen3_vl_policy(processor, attn="flash_attention_4")
     with pytest.raises(ValueError, match="pixels cannot be cut"):
         _construct(tmp_path, model, processor, chunked=True, batch_size=2)
+
+
+def test_the_trainer_refuses_an_image_batch_its_reference_would_cut(tmp_path):
+    """The policy scores the batch whole; the reference, on another backend, would score it one row at a time."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    policy = qwen3_vl_policy(processor)
+    reference = qwen3_vl_policy(processor, attn="flash_attention_4").eval()
+    with pytest.raises(ValueError, match="pixels cannot be cut"):
+        _construct(tmp_path, policy, processor, chunked=True, batch_size=2, ref_model=reference)
 
 
 def test_the_trainer_refuses_chunked_log_probs_on_a_backbone_that_takes_no_pixels(tmp_path):
