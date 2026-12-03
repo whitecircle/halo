@@ -343,11 +343,13 @@ def test_vllm_example_names_a_reasoning_close_its_tokenizer_writes(subtests):
 
 _REASONING_PARSER = re.compile(r"--reasoning-parser[= ]([\w-]+)")
 # What each vLLM reasoning parser forces when a thinking budget runs out, read off the vLLM images: the parser's
-# reasoning_end_str, or for the toolkit's openai_gptoss plugin its reasoning_forced_end_str.
+# reasoning_end_str, or for the toolkit's openai_gptoss plugin its reasoning_forced_end_str. None where the parser
+# names neither: vLLM then refuses a request that carries a thinking budget, so no close is ever forced.
 _FORCED_REASONING_CLOSES = {
     "qwen3": "</think>",
     "gemma4": "<channel|>",
     "inkling": "<|end_message|>",
+    "muse_glimmer": None,
     "openai_gptoss": "<|end|><|start|>assistant<|channel|>final<|message|>",
 }
 
@@ -367,9 +369,20 @@ def test_vllm_example_names_the_close_its_reasoning_parser_forces(subtests):
                 f"no forced close is known for --reasoning-parser {name}: read the parser's reasoning_end_str in the "
                 "vLLM image and add it to _FORCED_REASONING_CLOSES"
             )
-            assert parsed_field(parsed, "rollout_reasoning_end_token") == _FORCED_REASONING_CLOSES[name], (
-                f"--reasoning-parser {name} forces {_FORCED_REASONING_CLOSES[name]!r} at a thinking cap: set "
-                "rollout_reasoning_end_token to it"
+            forced = _FORCED_REASONING_CLOSES[name]
+            if forced is None:
+                caps = [
+                    knob
+                    for knob in ("rollout_max_thinking_tokens", "rollout_max_answer_tokens")
+                    if parsed_field(parsed, knob) is not None
+                ]
+                assert not caps, (
+                    f"--reasoning-parser {name} names no end string, so vLLM refuses the thinking budget {caps} "
+                    "sends on every rollout: unset it"
+                )
+                continue
+            assert parsed_field(parsed, "rollout_reasoning_end_token") == forced, (
+                f"--reasoning-parser {name} forces {forced!r} at a thinking cap: set rollout_reasoning_end_token to it"
             )
 
 
