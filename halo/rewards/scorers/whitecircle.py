@@ -155,7 +155,7 @@ class _EventPacer:
         raw_rate_limit = getattr(batch, "rate_limit", None)
         header = raw_rate_limit if raw_rate_limit is not None and raw_rate_limit.limit > 0 else None
         if header is not None:
-            self._cap = min(MAX_EVENTS_PER_REQUEST, int(header.limit))
+            self._cap = int(header.limit)
             if header.window > 0:
                 self._window = float(header.window)
                 if self._pace_window < self._window:

@@ -726,6 +726,75 @@ def test_event_pacer_virtual_clock_simulations_finish_with_zero_failures(server,
     assert len(complete_sessions) >= 8
 
 
+def test_event_pacer_does_not_cap_high_header_limit_at_max_events_per_request(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch, seed=42)
+    # 32 completions x 26 events = 832 events against a 1,000 Events/s project sending rate-limit headers.
+    limit = 1000
+    requests = server(_fixed_window_rate_limiter(clock, limit=limit, with_headers=True, rtt=0.02))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_concurrency=16, max_retries=4)
+    scorer = WhiteCircleScorer(term)
+    if not _SDK_HAS_RATE_LIMIT:
+        # Mirror SDK 0.2.0 header parsing on 0.1.0 so the cap logic is exercised under both SDK versions.
+        client = scorer._connect()
+        orig_check_many = client.events.check_many
+        used_in_window: dict[int, int] = {}
+
+        async def wrapped_check_many(events, *, external_session_id=None, **kwargs):
+            batch = await orig_check_many(events, external_session_id=external_session_id, **kwargs)
+            bucket = int(clock.now)
+            used_in_window[bucket] = used_in_window.get(bucket, 0) + len(events)
+            remaining = max(0, limit - used_in_window[bucket])
+            object.__setattr__(
+                batch, "rate_limit", SimpleNamespace(limit=limit, remaining=remaining, reset=1.0, window=1.0)
+            )
+            return batch
+
+        monkeypatch.setattr(client.events, "check_many", wrapped_check_many)
+
+    samples = [
+        ScoringSample(
+            prompt=[{"role": "user", "content": f"task {i}"}],
+            completion=[
+                *(
+                    msg
+                    for turn in range(12)
+                    for msg in (
+                        {"role": "assistant", "content": f"step {turn}"},
+                        {"role": "user", "content": f"obs {turn}"},
+                    )
+                ),
+                {"role": "assistant", "content": "done"},
+            ],
+            final_answer="done",
+        )
+        for i in range(32)
+    ]
+
+    async def run():
+        try:
+            return await scorer.score(samples)
+        finally:
+            await scorer.aclose()
+
+    results = asyncio.run(run())
+    assert len(results) == 32 and all(r.score == 1.0 and r.error is None for r in results)
+    pacer = whitecircle._resolve_pacer(term.region, KEY)
+    assert pacer._cap == limit and pacer._limit == limit
+    # All 832 events fit in one 1,000-event window: no pacing below header.limit (would take ~18 s if capped at 50).
+    assert clock.now < 1.0
+
+    # Per-request chunk size is still cut to MAX_EVENTS_PER_REQUEST even when the learned limit is 1,000.
+    long_sample = ScoringSample(
+        prompt=[{"role": "user", "content": f"u{i}"} for i in range(60)],
+        completion=[{"role": "assistant", "content": "ok"}],
+        final_answer="ok",
+    )
+    requests.clear()
+    [long_res] = _score(term, [long_sample])
+    assert long_res.score == 1.0 and len(requests) == 2
+    assert [len(json.loads(r.content)["events"]) for r in requests] == [50, 11]
+
+
 def test_event_pacer_shared_per_process_by_region_and_api_key(server, monkeypatch):
     scorer_a = WhiteCircleScorer(WhiteCircleTerm(name="a", environment_id="env_test", region="us"))
     scorer_b = WhiteCircleScorer(WhiteCircleTerm(name="b", environment_id="env_test", region="us"))
