@@ -887,9 +887,10 @@ def test_event_pacer_multi_rank_simulations_halve_rate_and_converge(
 
         def wrapped(pacer=pacer, orig_observe=orig_observe):
             def inner(*args, **kwargs):
-                orig_observe(*args, **kwargs)
+                cooldown = orig_observe(*args, **kwargs)
                 if pacer._limit is not None:
                     observed_limits[id(pacer)].append(pacer._limit)
+                return cooldown
 
             return inner
 
