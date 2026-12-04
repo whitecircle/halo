@@ -400,7 +400,9 @@ def test_pp_shifted_partition_raises(tmp_path, monkeypatch):
     restore = _Recorder()
     monkeypatch.setattr(optimizer_mod, "set_optimizer_state_dict", restore)
 
-    with pytest.raises(RuntimeError, match="pp_stage_partition"):
+    # The saved split comes back as a value to paste, since the default split may no longer rebuild it.
+    remedy = r"pipeline_split: \[3, 1\] at pipeline_parallel_size=2"
+    with pytest.raises(RuntimeError, match=rf"pp_stage_partition.*{remedy}"):
         OptimizerShardStore(_ctx(stage, optimizer, parallelism_config=pc)).load(str(tmp_path))
     assert restore.calls == []
 
@@ -411,8 +413,10 @@ def test_pp_absent_partition_raises(tmp_path, monkeypatch):
     _write_optimizer_checkpoint(tmp_path, stage, optimizer, pc, meta_overrides={"pp_stage_partition": None})
     monkeypatch.setattr(optimizer_mod, "set_optimizer_state_dict", _Recorder())
 
-    with pytest.raises(RuntimeError, match="pp_stage_partition"):
+    with pytest.raises(RuntimeError, match="pp_stage_partition") as refusal:
         OptimizerShardStore(_ctx(stage, optimizer, parallelism_config=pc)).load(str(tmp_path))
+    assert "Resume under the saving topology" in str(refusal.value)
+    assert "pipeline_split:" not in str(refusal.value), "no saved split to offer"
 
 
 def test_pp_missing_fqn_in_shard_raises(tmp_path, monkeypatch):

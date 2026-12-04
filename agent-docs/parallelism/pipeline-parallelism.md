@@ -103,8 +103,10 @@ interleaved (virtual-stage) schedule changes this, and none is wired.
 
 The default stage partition is **head-weighted**: the last stage carries the `lm_head` matmul and the
 cross-entropy, about 3 decoder layers' worth of compute for Qwen3-8B. Its layer budget shrinks by that
-cost, snapped to the `layer_types` period, and the earlier stages take the difference. Any
-partition is gradient-exact, and only throughput changes. The chosen partition is logged at startup.
+cost, snapped to the `layer_types` period, and the earlier stages take the difference. A remainder
+those stages cannot share evenly goes to the middle stages before stage 0, which holds the embedding
+and, under 1F1B, the most microbatches in flight: Qwen3-8B's 36 layers split `[9, 10, 10, 7]` at `pp4`.
+Any partition is gradient-exact, and only throughput changes. The chosen partition is logged at startup.
 
 ## Model support
 
