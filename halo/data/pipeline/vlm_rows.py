@@ -108,6 +108,15 @@ def build_vlm_history(
     )
 
 
+def _encode_string_contents(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``history`` with each string content encoded as JSON text, which the mapped schema's ``Json`` content reads back
+    as that string: the feature stores a string that parses as JSON as that JSON, so ``"42"`` would read back as 42."""
+    return [
+        {**message, "content": json.dumps(message["content"])} if isinstance(message["content"], str) else message
+        for message in history
+    ]
+
+
 def build_vlm_row_processor(
     conversation_field: str,
     system_prompt: str | None = None,
@@ -134,7 +143,7 @@ def build_vlm_row_processor(
             tools_json = raw if isinstance(raw, str) else json.dumps(raw)
 
         return {
-            "history": history,
+            "history": _encode_string_contents(history),
             "images": images,
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
@@ -144,8 +153,8 @@ def build_vlm_row_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
-    ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
+    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
+    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
     multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
     (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(

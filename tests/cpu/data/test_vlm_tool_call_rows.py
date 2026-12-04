@@ -97,7 +97,7 @@ class _RecordingProcessor:
 
 
 def test_every_message_key_reaches_the_template():
-    """As the row holds them, text in parts form: a null key is no field, and an empty or null content stays."""
+    """As the row holds them: a null key is no field, and a string, empty or null content stays as written."""
     processor = _RecordingProcessor()
     conversation = _conversation(image=True, wire_form=False)
     conversation[-1]["content"] = None
@@ -106,19 +106,14 @@ def test_every_message_key_reaches_the_template():
     render_vlm_text(processor, row["history"], **vlm_row_template_kwargs(row))
 
     calls = copy.deepcopy(CALLS)
-    assert processor.conversations == [
-        [
-            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What does a say?"}]},
-            {"role": "assistant", "content": "", "reasoning_content": "Read it first.", "tool_calls": [calls[0]]},
-            {"role": "tool", "content": [{"type": "text", "text": REPLY}], "tool_call_id": "call_0", "name": "read"},
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "It says hello."}],
-                "reasoning_content": "Done.",
-            },
-            {"role": "user", "content": [{"type": "text", "text": "Read b too."}]},
-            {"role": "assistant", "content": None, "tool_calls": [calls[1]]},
-        ]
+    # The last render is the row's; those before it probe the template.
+    assert processor.conversations[-1] == [
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What does a say?"}]},
+        {"role": "assistant", "content": "", "reasoning_content": "Read it first.", "tool_calls": [calls[0]]},
+        {"role": "tool", "content": REPLY, "tool_call_id": "call_0", "name": "read"},
+        {"role": "assistant", "content": "It says hello.", "reasoning_content": "Done."},
+        {"role": "user", "content": "Read b too."},
+        {"role": "assistant", "content": None, "tool_calls": [calls[1]]},
     ]
 
 

@@ -51,9 +51,7 @@ def test_mixed_modality_multiproc_map_with_pinned_features():
     assert image_row["history"][0]["content"][0] == {"type": "image"}
     assert isinstance(image_row["images"][0], Image.Image), "Image feature must round-trip to PIL"
     assert text_row["images"] == []
-    assert text_row["history"][0]["content"] == [{"type": "text", "text": "text question 3"}], (
-        "text rows must share the parts-form schema"
-    )
+    assert text_row["history"][0]["content"] == "text question 3", "a string content must read back as written"
 
 
 @pytest.mark.parametrize("keep", [(), ("answer",)], ids=["no-kept-column", "kept-column"])
