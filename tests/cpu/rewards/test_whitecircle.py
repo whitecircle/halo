@@ -663,6 +663,42 @@ def test_event_rate_limit_uses_sdk_rate_limit_headers_when_present(server, monke
     assert all(0.45 <= wait <= 0.65 for wait in clock.sleeps)
 
 
+def test_event_pacer_syncs_window_usage_from_rate_limit_headers(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    scorer = WhiteCircleScorer(WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=1))
+    client = scorer._connect()
+    orig_check_many = client.events.check_many
+    calls = 0
+
+    async def wrapped_check_many(events, *, external_session_id=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        batch = await orig_check_many(events, external_session_id=external_session_id, **kwargs)
+        if calls == 1:
+            # Another process already consumed 4 of 5 events in a 2.0 s window (remaining=1).
+            object.__setattr__(batch, "rate_limit", SimpleNamespace(limit=5, remaining=1, reset=1.0, window=2.0))
+        else:
+            object.__setattr__(batch, "rate_limit", SimpleNamespace(limit=5, remaining=2, reset=1.0, window=2.0))
+        return batch
+
+    monkeypatch.setattr(client.events, "check_many", wrapped_check_many)
+    server()
+    first_sample = _sample()
+    second_sample = _sample(prompt=[{"role": "user", "content": "a"}, {"role": "user", "content": "b"}])
+
+    async def run():
+        try:
+            return [await scorer.score_one(first_sample), await scorer.score_one(second_sample)]
+        finally:
+            await scorer.aclose()
+
+    results = asyncio.run(run())
+    assert all(result.score == 1.0 and result.error is None for result in results)
+    # The synced 2.0 s window already holds 4 of 5 events, so sending 3 more waits for the 2.0 s window + jitter.
+    assert len(clock.sleeps) == 1
+    assert 2.05 <= clock.sleeps[0] <= 2.25
+
+
 def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch):
     monkeypatch.setattr(whitecircle, "_MAX_RETRY_DELAY_S", 0.05)
     server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}))
@@ -1650,6 +1686,15 @@ def test_sync_keeps_unchanged_condition_without_writing():
     assert ids == {"security": ["p_cmd"]}
     assert [path for path, _ in api.writes] == ["/api/condition/update"]
 
+    # A second environment with an unchanged policy file still updates halo-grpo to attach it.
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+        plan = sync(api.client, "env_b", sets, dry_run=True)
+        assert plan.condition_action == "update"
+        ids = sync(api.client, "env_b", sets, dry_run=False)
+    assert ids == {"security": ["p_cmd"]}
+    assert [path for path, _ in api.writes] == ["/api/condition/update"]
+    assert api.conditions[0]["environment_ids"] == ["env_a", "env_b"]
+
 
 def test_sync_detaches_dropped_policies_without_deleting_them():
     sets = {"security": [{"name": "Command injection", "flagged_content": ["C"]}]}
@@ -1890,11 +1935,9 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
                     raise httpx2.ReadTimeout("lost response", request=request)
                 return response
 
-            return orig_client(
-                **kwargs,
-                max_retries=0,
-                http_client=httpx2.Client(transport=httpx2.MockTransport(transport_handler)),
-            )
+            kwargs.setdefault("max_retries", 0)
+            kwargs.setdefault("http_client", httpx2.Client(transport=httpx2.MockTransport(transport_handler)))
+            return orig_client(**kwargs)
 
         monkeypatch.setattr(wc, "WhiteCircle", fail_detach_and_reattach_client)
         with pytest.raises(SystemExit) as detach_exc:
@@ -1904,6 +1947,26 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     assert "p_sql" in detach_err and "warning:" in detach_err
     assert "delete or reattach" in detach_msg and "warning" in detach_msg
     assert "rerun to restore it" not in detach_msg
+
+    # An in-place policy update failure when condition_action == "keep" still carries the incomplete-condition suffix.
+    update_only_file = tmp_path / "update_only.json"
+    update_only_file.write_text(json.dumps({"security": [{"name": "Command injection", "flagged_content": ["C"]}]}))
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_a", "--policies", str(update_only_file)])
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C", role_list=[])}, [_halo_condition("p_cmd")]) as api:
+
+        def fail_policy_update_client(**kwargs):
+            def transport_handler(request: httpx2.Request) -> httpx2.Response:
+                if request.url.path == "/api/policy/update":
+                    return httpx2.Response(500, json={"error": "update failed"})
+                return api._handle(request)
+
+            kwargs.setdefault("max_retries", 0)
+            kwargs.setdefault("http_client", httpx2.Client(transport=httpx2.MockTransport(transport_handler)))
+            return orig_client(**kwargs)
+
+        monkeypatch.setattr(wc, "WhiteCircle", fail_policy_update_client)
+        with pytest.raises(SystemExit, match=r"POST /api/policy/update:.*500.*incomplete.*rerun"):
+            create_policies_main()
 
 
 @pytest.mark.parametrize(
