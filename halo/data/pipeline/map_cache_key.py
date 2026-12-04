@@ -333,9 +333,10 @@ def map_cache_file_name(
     kwargs: dict,
     cache_key_extras: dict | None = None,
     json_typed: bool = False,
+    decode_images: bool = True,
 ) -> str:
-    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions and, for a
-    ``json_typed`` map, the source of the column typing its rows pass through."""
+    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions, for a
+    ``json_typed`` map the source of the column typing its rows pass through, and whether it reads images undecoded."""
     func_id = function_cache_id(func)
     closure_fp = _closure_fingerprint(func)
     fn_kwargs_fp = kwargs_fingerprint(kwargs.get("fn_kwargs", {}))
@@ -344,9 +345,11 @@ def map_cache_file_name(
     extras_fp = kwargs_fingerprint(cache_key_extras or {})
     ds_fingerprint = dataset_identity_key(dataset)
     typing_id = _JSON_COLUMN_TYPING_ID if json_typed else ""
+    # Absent while images decode, so no other map's key moves.
+    undecoded = "" if decode_images else "_undecoded-images"
     cache_key = (
         f"{operation}_{desc or 'default'}_{func_id}_{closure_fp}_{fn_kwargs_fp}_{op_kwargs_fp}"
-        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}"
+        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}{undecoded}"
     )
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 

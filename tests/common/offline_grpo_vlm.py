@@ -34,8 +34,9 @@ def image_group(
     }
 
 
-def vlm_rows(processor, groups: list[dict], **map_fields) -> Dataset:
-    """``groups`` through the image run's tokenize map, unbounded unless ``map_fields`` set a budget."""
+def vlm_rows(processor, groups: list[dict] | Dataset, **map_fields) -> Dataset:
+    """``groups``, or a dataset of them typing its columns, through the image run's tokenize map, unbounded unless
+    ``map_fields`` set a budget."""
     fields = {
         "dataset_num_proc": 1,
         "max_prompt_length": None,
@@ -44,8 +45,9 @@ def vlm_rows(processor, groups: list[dict], **map_fields) -> Dataset:
         "best_completion_emphasis": 0.0,
         "drop_degenerate_groups": False,
     }
+    dataset = groups if isinstance(groups, Dataset) else Dataset.from_list(groups)
     rows, _ = tokenize_offline_splits(
-        Dataset.from_list(groups), None, SimpleNamespace(**(fields | map_fields)), processor, None, None, is_vlm=True
+        dataset, None, SimpleNamespace(**(fields | map_fields)), processor, None, None, is_vlm=True
     )
     return rows
 

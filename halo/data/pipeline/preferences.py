@@ -20,7 +20,12 @@ from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.data.vlm_render import extract_conversation_images, render_vlm_text
+from halo.data.vlm_render import (
+    ConversationImage,
+    encode_conversation_images,
+    extract_conversation_images,
+    render_vlm_text,
+)
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.consensus import agree_probe_across_ranks
 
@@ -154,13 +159,13 @@ def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
 
 def split_vlm_preference_row(
     features: dict[str, Any], subject: str
-) -> tuple[list[dict[str, Any]], list, dict[str, list[dict[str, Any]]]]:
+) -> tuple[list[dict[str, Any]], list[ConversationImage], dict[str, list[dict[str, Any]]]]:
     """Raw row to prompt history, images and completions. Images may sit only in the prompt, the one region both sides
     render identically; ``subject`` names the route in that refusal."""
     row = normalize_preference_row({key: features[key] for key in ("prompt", "chosen", "rejected") if key in features})
 
     images = next((features[column] for column in VLM_RAW_IMAGE_COLUMNS if features.get(column) is not None), None)
-    prompt_history, pil_images = extract_conversation_images(normalize_vlm_conversation(row["prompt"], images))
+    prompt_history, prompt_images = extract_conversation_images(normalize_vlm_conversation(row["prompt"], images))
 
     completions = {}
     for field in ("chosen", "rejected"):
@@ -171,7 +176,7 @@ def split_vlm_preference_row(
                 f"text-only (images belong in the prompt, which both sides share)."
             )
         completions[field] = completion_history
-    return prompt_history, pil_images, completions
+    return prompt_history, prompt_images, completions
 
 
 def vlm_preference_features(dataset: Dataset) -> Features:
@@ -185,13 +190,14 @@ def vlm_preference_features(dataset: Dataset) -> Features:
 
 
 def render_vlm_preference_row(features: dict[str, Any], processing_class: ProcessorMixin) -> dict[str, Any]:
-    """Each side chat-templated whole; images travel as PIL objects, so no pixels reach the Arrow cache."""
-    prompt_history, pil_images, completions = split_vlm_preference_row(features, "VLM preference row")
+    """Each side chat-templated whole; the images stored as :func:`encode_conversation_images` gives them, the collator
+    expanding them."""
+    prompt_history, images, completions = split_vlm_preference_row(features, "VLM preference row")
     rendered = {
         f"{field}_text": render_vlm_text(processing_class, prompt_history + history)
         for field, history in completions.items()
     }
-    return {**rendered, "images": pil_images}
+    return {**rendered, "images": encode_conversation_images(images)}
 
 
 def tokenize_preference_row(
@@ -227,9 +233,9 @@ def tokenize_vlm_preference_row(
     eos_token_ids: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     """Completions split off by the text pipeline's prefix strip and tokenized as :func:`tokenize_preference_row` does;
-    the prompt stays text plus PIL images for the collator, which refuses an over-length one, so ``max_prompt_length``
-    and ``truncation_mode`` bound nothing here."""
-    prompt_history, pil_images, completions = split_vlm_preference_row(features, "VLM SMPO row")
+    the prompt stays text plus its images (:func:`encode_conversation_images`) for the collator, which refuses an
+    over-length one, so ``max_prompt_length`` and ``truncation_mode`` bound nothing here."""
+    prompt_history, images, completions = split_vlm_preference_row(features, "VLM SMPO row")
     prompt_text, completion_texts = render_prompt_completions(
         partial(render_vlm_text, processing_class), prompt_history, completions.items()
     )
@@ -243,7 +249,7 @@ def tokenize_vlm_preference_row(
     return {
         "prompt_text": prompt_text,
         PROMPT_OVERLAP_COLUMN: prompt_overlap,
-        "images": pil_images,
+        "images": encode_conversation_images(images),
         "chosen_input_ids": chosen_ids,
         "rejected_input_ids": rejected_ids,
     }

@@ -102,9 +102,9 @@ class DistributedRewardTrainer(DistributedTrainerMixin, TRLDatasetPrepMixin, Rew
         self._configure_distributed_modes()
 
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name: str):
-        """Renders both sides whole, keeping images as PIL objects, since tokenizing before placeholder expansion would
-        not match the batch. Through ``self._processor``, as the base ctor's inner tokenizer cannot expand
-        placeholders."""
+        """Renders both sides whole and stores the images for the collator to expand, since tokenizing before
+        placeholder expansion would not match the batch. Through ``self._processor``, as the base ctor's inner tokenizer
+        cannot expand placeholders."""
         if not self._is_vlm:
             return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
         processor = self._processor
@@ -129,6 +129,8 @@ class DistributedRewardTrainer(DistributedTrainerMixin, TRLDatasetPrepMixin, Rew
             desc=f"Rendering {dataset_name} VLM preference dataset",
             features=vlm_preference_features(dataset),
             fn_kwargs={"processing_class": processor},
+            # Read undecoded, each image can be stored as its source file.
+            decode_images=False,
         )
         if args.max_length is None:
             return dataset
