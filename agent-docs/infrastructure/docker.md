@@ -378,3 +378,6 @@ def train():
     )
     volume.commit()
 ```
+
+On Modal's Image Builder `2025.06`, a function on a vLLM server image fails at startup until the Modal client is
+installed into the image ([Modal → Serving with vLLM](../../human-docs/modal.md#serving-with-vllm)).
