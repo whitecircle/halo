@@ -1000,17 +1000,37 @@ def test_a_listed_term_does_not_count_another_terms_policy_as_coverage(server):
     )
     term = WhiteCircleTerm(name="sec", environment_id="env_test", policies=["policy_a"], view="full")
     [result] = _score(term, [sample])
-    assert result.score is None and "no policy was checked on event e1 (tool 'send');" in result.error
+    assert result.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send');" in result.error
     assert ": None" not in result.error
 
     checklist_term = WhiteCircleTerm(name="chk", environment_id="env_test", checklist=["policy_a"], view="full")
     [checklist_result] = _score(checklist_term, [sample])
-    assert checklist_result.score is None and "no policy was checked" in checklist_result.error
+    assert checklist_result.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send');" in checklist_result.error
 
     # A term listing no policies accepts any policy verdict on each event.
     unlisted = WhiteCircleTerm(name="all", environment_id="env_test", view="full")
     [unlisted_result] = _score(unlisted, [sample])
     assert unlisted_result.score == 1.0
+
+    # When no policy checks the tool event at all, a listed term still names its own policies while an unlisted one
+    # reports that no policy checked the event.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {"policies": {"policy_a": {"flagged": False, "name": "SQL"}}}
+            )
+        )
+    )
+    [empty_listed] = _score(term, [sample])
+    assert empty_listed.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send'): No policies" in empty_listed.error
+    [empty_unlisted] = _score(unlisted, [sample])
+    assert empty_unlisted.score is None
+    assert "no policy was checked on event e1 (tool 'send'): No policies" in empty_unlisted.error
 
 
 CHECKLIST = ("item_1", "item_2", "item_3", "item_4", "item_5")

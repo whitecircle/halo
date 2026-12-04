@@ -447,4 +447,7 @@ class WhiteCircleScorer(Scorer):
         remedy = f"select {event_type} events for role 'assistant' in your White Circle policies"
         if event_type not in self.term.allow_unjudged:
             remedy = f"{remedy}, or add {event_type!r} to allow_unjudged"
+        listed = self.term.checklist or self.term.policies
+        if listed:
+            raise ValueError(f"none of the term's policies {list(listed)} checked event {label}{detail}; {remedy}")
         raise ValueError(f"no policy was checked on event {label}{detail}; {remedy}")
