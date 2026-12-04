@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import marshal
@@ -40,13 +41,16 @@ KIT_MODULES = (
 KIT_PATH = KIT_DIR.relative_to(REPO_ROOT).as_posix()
 # The helpers outside the kit's directory that build the base tree.
 KIT_HELPERS = ("tests/common/equivalence/revisions.py", "tests/common/ports.py", "tests/common/repo.py")
-# The package files above the kit's directory and its helpers, which the driver's imports run first: one the head adds
-# or changes runs the head's code in the driver, before any launch.
-KIT_PACKAGE_FILES = tuple(
+# The modules the driver imports outside the kit's directory, as paths without a suffix: the packages above the kit's
+# directory and its helpers, which its imports run first, the kit's own package, and the helpers.
+KIT_IMPORTED_MODULES = tuple(
     sorted(
-        f"{parent}/__init__.py"
-        for parent in {parent for path in (KIT_PATH, *KIT_HELPERS) for parent in PurePosixPath(path).parents}
-        if parent != PurePosixPath(".")
+        {
+            module.as_posix()
+            for path in (KIT_PATH, *KIT_HELPERS)
+            for module in (PurePosixPath(path).with_suffix(""), *PurePosixPath(path).parents)
+            if module != PurePosixPath(".")
+        }
     )
 )
 # What a base commit must hold to be measured: the kit's modules and rows, and its helpers.
@@ -112,9 +116,24 @@ def _tree_entries(directory: Path) -> list[Path]:
     return sorted(path for path in directory.rglob("*") if path.is_file() or path.is_symlink())
 
 
+def _imported_module_files(tree: Path) -> set[str]:
+    """The files and links of ``tree`` Python could import a module of :data:`KIT_IMPORTED_MODULES` from: the module or
+    its package's ``__init__``, under every suffix Python imports (source, bytecode, extension modules). A module takes
+    the place of a namespace directory beside it, and a package or an extension module that of a ``.py`` file, so one
+    the head adds runs its code in the driver, before any launch."""
+    return {
+        f"{module}{name}"
+        for module in KIT_IMPORTED_MODULES
+        for suffix in importlib.machinery.all_suffixes()
+        for name in (suffix, f"/__init__{suffix}")
+        if os.path.lexists(tree / f"{module}{name}")
+    }
+
+
 def kit_files(*trees: Path) -> list[str]:
-    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`),
-    :data:`KIT_HELPERS` and :data:`KIT_PACKAGE_FILES`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
+    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`), every file Python
+    could import the modules the driver imports outside it from (:func:`_imported_module_files`), and
+    :data:`KIT_HELPERS`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
     Python finds a module beside a script before the standard library's, so an entry added there changes what that side
     runs. Bytecode caches are left out: importing the kit writes them into the head's directory."""
     found = {
@@ -123,7 +142,8 @@ def kit_files(*trees: Path) -> list[str]:
         for path in _tree_entries(tree / KIT_PATH)
         if "__pycache__" not in path.parts
     }
-    return [*sorted(found), *KIT_HELPERS, *KIT_PACKAGE_FILES]
+    found |= {path for tree in trees for path in _imported_module_files(tree)}
+    return [*sorted(found - set(KIT_HELPERS)), *KIT_HELPERS]
 
 
 def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:

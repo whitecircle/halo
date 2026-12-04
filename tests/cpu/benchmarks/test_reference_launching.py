@@ -167,9 +167,9 @@ def test_stopping_a_launch_whose_child_was_reaped_signals_no_process_that_reuses
     assert _alive(bystander.pid)
 
 
-def _double_forking_command(pids: Path, linger: float) -> list[str]:
-    """A launch that leaves a grandchild running ``linger`` seconds after it exits, moved away from it by a double
-    fork in a session of its own; the grandchild writes its pid to ``pids``."""
+def _double_forking_command(pids: Path, linger: float, runs: float = 0) -> list[str]:
+    """A launch that leaves a grandchild running ``linger`` seconds, moved away from it by a double fork in a session
+    of its own, and itself runs ``runs`` seconds once the grandchild has written its pid to ``pids``."""
     script = (
         "import os, time\n"
         "if os.fork() == 0:\n"
@@ -179,6 +179,31 @@ def _double_forking_command(pids: Path, linger: float) -> list[str]:
         f"        time.sleep({linger})\n"
         "    os._exit(0)\n"
         f"while not os.path.exists({str(pids)!r}):\n"
+        "    time.sleep(0.05)\n"
+        f"time.sleep({runs})\n"
+    )
+    return [sys.executable, "-c", script]
+
+
+def _forks_when_stopped_command(pids: Path) -> list[str]:
+    """A launch that leaves a process running, double-forked into a session of its own, which on SIGTERM starts a
+    child, writes the child's pid to ``pids``, then exits."""
+    script = (
+        "import os, signal, time\n"
+        "def stopped(signum, frame):\n"
+        "    if (child := os.fork()) == 0:\n"
+        "        time.sleep(600)\n"
+        "        os._exit(0)\n"
+        f"    open({str(pids)!r}, 'w').write(str(child))\n"
+        "    os._exit(0)\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        "        signal.signal(signal.SIGTERM, stopped)\n"
+        f"        open({str(pids)!r} + '.up', 'w').close()\n"
+        "        time.sleep(600)\n"
+        "    os._exit(0)\n"
+        f"while not os.path.exists({str(pids)!r} + '.up'):\n"
         "    time.sleep(0.05)\n"
     )
     return [sys.executable, "-c", script]
@@ -196,6 +221,67 @@ def test_a_cpu_launch_that_leaves_a_process_running_fails_once_the_process_is_st
     outcome = launching.run_launch(_double_forking_command(pids, 0.5), tmp_path, {}, tmp_path / "log", 60, 1, 10)
     assert outcome == launching.FITS, "a process that exits within the grace is no leftover"
     assert not _alive(int(pids.read_text()))
+
+
+def test_a_process_a_leftover_starts_as_it_is_stopped_is_stopped_too(tmp_path, bystander):
+    """The driver is the subreaper of what a CPU launch starts, so a child the leftover forks as it exits on SIGTERM
+    moves below the driver, outside the processes it signalled."""
+    pids = tmp_path / "pids"
+    try:
+        with pytest.raises(RuntimeError, match="they are stopped now"):
+            launching.run_launch(_forks_when_stopped_command(pids), tmp_path, {}, tmp_path / "log", 60, 1, 1)
+        assert not _alive(int(pids.read_text())) and _alive(bystander.pid)
+    finally:
+        if pids.is_file() and _alive(pid := int(pids.read_text())):  # left running by a stop that missed it
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("runs", [600, 0], ids=["while-the-launch-runs", "in-the-leftover-grace"])
+def test_an_interrupted_cpu_launch_stops_what_it_double_forked_before_the_interrupt_propagates(
+    tmp_path, bystander, runs
+):
+    """An interrupt while a CPU launch runs, or in the grace its processes get once it exited, stops a process the
+    launch moved away from itself as well, without waiting out that grace."""
+    pids = tmp_path / "pids"
+
+    def interrupt():
+        while not pids.is_file() or not pids.read_text():
+            time.sleep(0.05)
+        time.sleep(1)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            launching.run_launch(_double_forking_command(pids, 600, runs), tmp_path, {}, tmp_path / "log", 60, 1, 30)
+        assert time.monotonic() - started < 30
+        assert not _alive(int(pids.read_text())) and _alive(bystander.pid)
+    finally:
+        if pids.is_file() and _alive(pid := int(pids.read_text())):  # left running by an interrupt that missed it
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_stop_that_fails_after_an_interrupt_is_noted_on_the_interrupt(tmp_path, monkeypatch):
+    failure = "processes [1] of a stopped launch survived SIGKILL; free their GPUs"
+    up = tmp_path / "up"
+
+    def unstoppable(process, grace):
+        process.kill()
+        process.wait()
+        raise RuntimeError(failure)
+
+    def interrupt():
+        while not up.exists():
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(launching, "_stop", unstoppable)
+    threading.Thread(target=interrupt, daemon=True).start()
+    command = [sys.executable, "-c", f"import time; open({str(up)!r}, 'w').close(); time.sleep(600)"]
+    with pytest.raises(KeyboardInterrupt) as interrupted:
+        launching.run_launch(command, tmp_path, {}, tmp_path / "log", 60, 1, 30)
+    assert interrupted.value.__notes__ == [failure]
 
 
 def test_a_launch_writes_no_bytecode_into_its_tree(tmp_path, monkeypatch):

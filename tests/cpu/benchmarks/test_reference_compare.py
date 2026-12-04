@@ -421,6 +421,22 @@ def test_a_file_the_head_adds_to_the_kit_directory_denies_the_result_block(tmp_p
     ]
 
 
+def test_a_module_the_head_adds_in_place_of_the_kits_package_denies_the_result_block(tmp_path, monkeypatch):
+    """scripts/benchmarks/reference holds no __init__.py, so a reference.py beside it is what the driver imports as the
+    kit's package, before any launch: it counts as a changed kit file."""
+    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
+    added = f"{provenance.KIT_PATH}.py"
+    (repo / added).write_text("import os\n__path__ = [os.path.join(os.path.dirname(__file__), 'reference')]\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "a module in place of the kit's package")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
+    result = json.loads((tmp_path / "added" / "result.json").read_text())
+    assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None
+    assert result["kit_modified"] and judging.result_block_problems(result) == [
+        f"the kit differs from the base commit's copy in {added}"
+    ]
+
+
 def test_each_side_launches_its_own_trees_kit_and_the_base_builds_missing_data(tmp_path, monkeypatch):
     """The base runs the base commit's recording.py and data.py with the base tree first on its import path, so the
     head's copy of the kit, or its Halo, shapes neither the base's launches nor what both sides train."""
@@ -465,7 +481,7 @@ def test_the_driver_imports_nothing_of_halo_and_no_file_of_the_checkout_the_kit_
     halo_modules, checkout_files = run.stdout.splitlines()[-2:]
     assert halo_modules == "[]"
     outside = [path for path in eval(checkout_files) if not path.startswith(f"{provenance.KIT_PATH}/")]
-    assert set(outside) <= {*provenance.KIT_HELPERS, *provenance.KIT_PACKAGE_FILES}, outside
+    assert set(outside) <= set(provenance.kit_files(checkout)), outside
     assert "tests/common/repo.py" in outside and "tests/__init__.py" in outside
 
 
