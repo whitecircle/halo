@@ -185,7 +185,7 @@ and aux-loss MoE balancing are rejected later, at the model split
 
 ## Modality support
 
-Modality routing differs by method. SFT, SMPO, DPO, reward modeling and the distillation scripts key
+Modality routing differs by method. SFT, SMPO, DPO, reward modeling, offline GRPO and the distillation scripts key
 on the **run** (`is_vlm_run_across_ranks`): the VLM data path needs a multimodal checkpoint *and* declared image
 data, so text-only rows on a natively-multimodal model (Qwen3.5/3.6, Gemma 4, Inkling) train through
 the text pipeline with packing available ([declaration rules](../data/dataset-formats.md#sft-vlm)).
@@ -193,7 +193,7 @@ the text pipeline with packing available ([declaration rules](../data/dataset-fo
 KTO routes its data path off the **dataset** (TRL's own column probe), as
 `scripts/training/preference/kto.py` states. The model class always follows the checkpoint. SFT,
 DPO, KTO, SMPO and distillation load the processing class by the rule in
-[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling loads the processor
+[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling and offline GRPO load the processor
 for an image run only.
 
 | Method | Vision | Notes |
@@ -205,7 +205,8 @@ for an image run only.
 | Self-distillation (SDPG offline) | Yes | Privileged hint appended to the last user turn; teacher branch fails loud on overflow |
 | Reward | Yes, on score-headed families | `DataCollatorForVLMPreference` expands images into the shared prompt at collation. Refused before the load on a multimodal family with no sequence-classification head. See [Reward — VLMs](../training-methods/reward-modeling.md#vision-language) |
 | Classification | No | Same head roster as reward modeling, but the classification script has no vision data path; multimodal architectures still train on text |
-| GRPO (offline / online / async) | No | Text rollouts |
+| Offline GRPO | Yes | Images in the prompt only; each group's prompt is expanded at map time and an over-budget group dropped. CP, PP and a prefix-LM checkpoint (PaliGemma) are refused before the model load. See [Offline GRPO — Images](../training-methods/grpo/offline.md#images) |
+| GRPO (online / async) | No | Text rollouts |
 | Embedding | No | Text towers only |
 
 The data contract is the same across methods: conversations carry typed content parts
