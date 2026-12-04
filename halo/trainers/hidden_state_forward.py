@@ -2,6 +2,7 @@
 redirection that keeps the wrapper's forward hooks firing, the EP capacity scope and the verified head transform."""
 
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -11,6 +12,8 @@ from halo.distributed.expert_parallel.deepep.capacity import bump_forward_genera
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.moe.balancing import iter_balancing_routers
+from halo.runtime.collectives import barrier
 from halo.trainers.head_projection import OutputEmbedding, resolve_output_embedding
 
 
@@ -33,12 +36,14 @@ def reject_backbone_without_image_inputs(model: torch.nn.Module) -> None:
         )
 
 
-def reject_metrics_reading_logits(compute_metrics, preprocess_logits_for_metrics) -> None:
+def reject_metrics_reading_logits(
+    compute_metrics, preprocess_logits_for_metrics, *, scorer: str = "use_chunked_distillation_loss"
+) -> None:
     """Refuse the trainer arguments that read the evaluation logits, which a hidden-state loss never builds."""
     if compute_metrics is not None or preprocess_logits_for_metrics is not None:
         raise ValueError(
-            "use_chunked_distillation_loss builds no logits, and compute_metrics / preprocess_logits_for_metrics "
-            "read the evaluation logits. Drop them, or set use_chunked_distillation_loss: false."
+            f"{scorer} builds no logits, and compute_metrics / preprocess_logits_for_metrics "
+            f"read the evaluation logits. Drop them, or set {scorer}: false."
         )
 
 
@@ -54,16 +59,37 @@ class ProjectedModel:
 class HiddenStateForwardMixin:
     """Read a model's last hidden state in place of its logits, inside the wrapper's forward."""
 
-    @property
-    def _chunked_forward_redirection(self) -> _ForwardRedirection:
-        """Reuse TRL's ``_forward_redirection`` if built (only when ``use_liger_kernel``), else make one. A call
-        through it runs inside the wrapper's forward, so FSDP2 has gathered the root parameters, ``lm_head``
-        included, and gathers them again before the backward reaches what the call returned."""
+    def _warm_scoring_forward(self, score: Callable[[torch.nn.Module], torch.Tensor]) -> None:
+        """COLLECTIVE. Warm a trainer scorer's forward and backward, then discard its gradients and router loads."""
+        model = self.model
+        was_training = model.training
+        model.train()
+        try:
+            score(model).sum().backward()
+            self._finish_fsdp2_backward(model)
+        finally:
+            model.zero_grad(set_to_none=True)
+            model.train(was_training)
+            for router in iter_balancing_routers(model):
+                router.expert_load_counter = None
+        barrier()
+
+    def _redirect_hidden_state_forward(self, model, original_module, forward, *args, **kwargs):
+        """Run through the root wrapper's hooks, restoring its forward if a pre-hook fails."""
         fr = getattr(self, "_forward_redirection", None)
         if fr is None:
             fr = _ForwardRedirection()
             self._forward_redirection = fr
-        return fr
+        had_instance_forward = "forward" in vars(original_module)
+        original_forward = original_module.forward
+        try:
+            return fr(model, original_module, forward, *args, **kwargs)
+        except BaseException:
+            if had_instance_forward:
+                vars(original_module)["forward"] = original_forward
+            else:
+                vars(original_module).pop("forward", None)
+            raise
 
     def _backbone_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
         """Open its own EP capacity scope: it enters the backbone directly, past the pre-hook that scopes the shared
