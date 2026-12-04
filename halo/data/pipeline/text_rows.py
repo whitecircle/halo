@@ -4,6 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -95,10 +96,11 @@ def tokenize_aligned_training_row(
     *,
     conversation_field: str,
     **render_kwargs,
-) -> dict[str, list[int]]:
+) -> dict[str, list[int] | np.ndarray]:
     """:func:`tokenize_training_row` plus the teacher's tokens of the same text and the groups aligning the two
-    (:func:`~halo.data.token_alignment.tokenize_aligned_training_conversation`)."""
-    return tokenize_aligned_training_conversation(
+    (:func:`~halo.data.token_alignment.tokenize_aligned_training_conversation`), as int32 arrays: ``datasets`` stores
+    ``input_ids`` as int32 by its name alone and would store these as int64."""
+    tokenized = tokenize_aligned_training_conversation(
         tokenizer,
         teacher_tokenizer,
         resolve_json_value(row[conversation_field]),
@@ -107,6 +109,7 @@ def tokenize_aligned_training_row(
         conversation_field=conversation_field,
         **render_kwargs,
     )
+    return tokenized | {name: np.asarray(tokenized[name], dtype=np.int32) for name in ALIGNED_ROW_COLUMNS}
 
 
 def prepare_generative_row(row, tokenizer, max_length, tools_field=None, reasoning_effort_field=None):
@@ -151,7 +154,7 @@ def build_chat_row_processor(
     (:func:`tokenize_aligned_training_row`), the row dropped when either side is over ``max_length``."""
     none_example = build_rejection_row(tokenizer, truncation=True, padding=False, max_length=max_length)
     if teacher_tokenizer is not None:
-        none_example.update(dict.fromkeys(ALIGNED_ROW_COLUMNS, [0]))
+        none_example.update({name: np.zeros(1, dtype=np.int32) for name in ALIGNED_ROW_COLUMNS})
     knobs = {
         "conversation_field": conversation_field,
         "system_prompt": system_prompt,

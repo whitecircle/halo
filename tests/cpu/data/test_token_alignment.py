@@ -5,11 +5,12 @@ the map drops a row over ``max_length`` on either side and keys its cache on the
 teacher's columns beside the student's batch."""
 
 import copy
+import re
 
 import pytest
 from datasets import Dataset
-from tokenizers import Tokenizer, decoders, models, normalizers
-from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerFast
+from tokenizers import decoders, normalizers
+from transformers import DataCollatorForLanguageModeling
 
 from halo.data.chat_render import probe_tokenizer_specials, tokenize_rendered
 from halo.data.collators.factory import select_data_collator
@@ -28,6 +29,7 @@ from halo.data.token_alignment import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from tests.common.models import GEMMA4_26B_A4B, GLM4_FLASH, LFM2_24B_A2B, QWEN3_0_6B
+from tests.common.tiny_models import byte_fallback_tokenizer
 from tests.common.tokenizers import load_cached_tokenizer
 
 CONVERSATION = [
@@ -56,7 +58,8 @@ def _groups(tokenizer, ids, group_ids) -> list[list[int]]:
     return [[i for i, g in zip(ids, group_ids, strict=True) if g == group] for group in range(max(group_ids) + 1)]
 
 
-def _assert_groups_spell_the_same_text(student, teacher, row):
+def _assert_groups_spell_the_same_text(student, teacher, row, *, metaspace_as_space=False):
+    """``metaspace_as_space`` reads each ``▁`` as a space on both sides, as a Gemma decoder writes it."""
     student_groups = _groups(student, row["input_ids"], row["student_group_ids"])
     teacher_groups = _groups(teacher, row["teacher_input_ids"], row["teacher_group_ids"])
     assert len(student_groups) == len(teacher_groups) > 10
@@ -66,6 +69,8 @@ def _assert_groups_spell_the_same_text(student, teacher, row):
         assert s and t
         open_student, open_teacher = open_student + s, open_teacher + t
         student_text, teacher_text = student.decode(open_student), teacher.decode(open_teacher)
+        if metaspace_as_space:
+            student_text, teacher_text = student_text.replace("▁", " "), teacher_text.replace("▁", " ")
         if "\ufffd" not in student_text + teacher_text:
             assert student_text.encode() == teacher_text.encode(), (student_text, teacher_text)
             open_student, open_teacher = [], []
@@ -146,6 +151,19 @@ def test_tokenizers_that_normalize_to_different_forms_are_refused():
         resolve_unicode_form(qwen, nfd)
 
 
+@pytest.mark.parametrize("form", ["NFKC", "NFKD"])
+def test_a_compatibility_unicode_form_is_refused_on_either_side(form):
+    """A compatibility form folds characters into others ('x²' into 'x2'), so the student would train on folded text."""
+    lfm2, qwen = load_cached_tokenizer(LFM2_24B_A2B), load_cached_tokenizer(QWEN3_0_6B)
+    folding = copy.deepcopy(qwen)
+    folding.backend_tokenizer.normalizer = normalizers.Sequence([getattr(normalizers, form)()])
+    for student, teacher, role in ((lfm2, folding, "teacher"), (folding, lfm2, "student")):
+        with pytest.raises(
+            ValueError, match=rf"The {role} tokenizer '{re.escape(QWEN3_0_6B)}' normalizes Unicode to {form}, a compat"
+        ):
+            resolve_unicode_form(student, teacher)
+
+
 def test_a_normalizer_that_changes_bytes_beyond_a_unicode_form_is_refused():
     lfm2, qwen = load_cached_tokenizer(LFM2_24B_A2B), load_cached_tokenizer(QWEN3_0_6B)
     lowercase = copy.deepcopy(qwen)
@@ -158,6 +176,14 @@ def test_a_normalizer_that_changes_bytes_beyond_a_unicode_form_is_refused():
         token_byte_spans(lowercase, encoded["input_ids"], encoded["offset_mapping"], text)
     with pytest.raises(ValueError, match="normalizer changes the text's bytes beyond a Unicode form"):
         _aligned_row(lfm2, lowercase)
+    gemma = copy.deepcopy(load_cached_tokenizer(GEMMA4_26B_A4B))
+    gemma.backend_tokenizer.normalizer = normalizers.Sequence(
+        [gemma.backend_tokenizer.normalizer, normalizers.Lowercase()]
+    )
+    text = "Say ▁"
+    encoded = gemma(text, return_offsets_mapping=True, add_special_tokens=False)
+    with pytest.raises(ValueError, match=r"Token 0 \('say'\) spells b'say' where the text holds b'Say'"):
+        token_byte_spans(gemma, encoded["input_ids"], encoded["offset_mapping"], text)
 
 
 def test_a_tokenization_that_leaves_text_uncovered_is_refused():
@@ -185,7 +211,9 @@ def test_groups_close_where_both_sides_end_on_one_byte_and_zero_width_tokens_joi
 def test_a_byte_fallback_student_aligns_with_a_byte_level_teacher():
     """Gemma 4 spells a space as ``▁`` and U+13000 and U+2A6D6, which its vocabulary lacks, as ``<0xXX>`` pieces."""
     gemma, qwen = load_cached_tokenizer(GEMMA4_26B_A4B), load_cached_tokenizer(QWEN3_0_6B)
-    assert supports_byte_offsets(gemma) and not supports_byte_offsets(_strip_decoder_tokenizer())
+    assert supports_byte_offsets(gemma) and not supports_byte_offsets(
+        byte_fallback_tokenizer(decoders.Strip(" ", 1, 0))
+    )
     conversation = [
         {"role": "user", "content": "Read \U00013000 and \U0002a6d6 aloud."},
         {"role": "assistant", "content": "\U00013000 \U0002a6d6: two signs, then 🚀."},
@@ -197,17 +225,33 @@ def test_a_byte_fallback_student_aligns_with_a_byte_level_teacher():
     _assert_groups_spell_the_same_text(gemma, qwen, row)
 
 
-def _strip_decoder_tokenizer() -> PreTrainedTokenizerFast:
-    backend = Tokenizer(
-        models.BPE(vocab={"a": 0, "b": 1, "<unk>": 2}, merges=[], byte_fallback=True, unk_token="<unk>")
+@pytest.mark.parametrize("gemma_side", ["teacher", "student"])
+def test_a_byte_fallback_token_spells_a_literal_metaspace_as_its_normalizer_writes_it(gemma_side):
+    """Gemma 4's normalizer writes each space as ``▁``, so its one piece ``▁▁▁▁`` spells the text's ``"  ▁ "``."""
+    gemma, qwen = load_cached_tokenizer(GEMMA4_26B_A4B), load_cached_tokenizer(QWEN3_0_6B)
+    student, teacher = (qwen, gemma) if gemma_side == "teacher" else (gemma, qwen)
+    conversation = [
+        {"role": "user", "content": "Plot the trend."},
+        {"role": "assistant", "content": "trend: ▁▂▃ up  ▁ flat"},
+    ]
+    row = tokenize_aligned_training_conversation(
+        student, teacher, conversation, {}, _eos_ids(student), conversation_field="messages"
     )
-    backend.decoder = decoders.Sequence([decoders.ByteFallback(), decoders.Strip(" ", 1, 0)])
-    return PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="org/strip-decoder")
+    _assert_groups_spell_the_same_text(student, teacher, row, metaspace_as_space=True)
+    columns = {"student": ("input_ids", "student_group_ids"), "teacher": ("teacher_input_ids", "teacher_group_ids")}
+    gemma_ids, gemma_groups = (row[name] for name in columns[gemma_side])
+    qwen_ids, qwen_groups = (row[name] for name in columns["student" if gemma_side == "teacher" else "teacher"])
+    group = gemma_groups[gemma.convert_ids_to_tokens(gemma_ids).index("▁▁▁▁")]
+    gemma_pieces = "".join(
+        gemma.convert_ids_to_tokens([i for i, g in zip(gemma_ids, gemma_groups, strict=True) if g == group])
+    )
+    qwen_text = qwen.decode([i for i, g in zip(qwen_ids, qwen_groups, strict=True) if g == group])
+    assert "  ▁ " in qwen_text and gemma_pieces == qwen_text.replace(" ", "▁")
 
 
 def test_a_tokenizer_whose_decoder_strips_the_leading_space_is_refused():
-    with pytest.raises(ValueError, match="teacher tokenizer 'org/strip-decoder' is not a fast ByteLevel BPE"):
-        reject_tokenizer_without_byte_offsets(_strip_decoder_tokenizer(), "teacher")
+    with pytest.raises(ValueError, match="teacher tokenizer 'org/byte-fallback' is not a fast ByteLevel BPE"):
+        reject_tokenizer_without_byte_offsets(byte_fallback_tokenizer(decoders.Strip(" ", 1, 0)), "teacher")
     reject_tokenizer_without_byte_offsets(load_cached_tokenizer(QWEN3_0_6B), "teacher")
 
 
@@ -223,10 +267,22 @@ def test_a_row_over_max_length_on_the_teacher_side_alone_is_dropped():
     student_length, teacher_length = len(row["input_ids"]), len(row["teacher_input_ids"])
     assert student_length < teacher_length
     kept = _processor(qwen, glm, teacher_length)({"messages": CONVERSATION})
-    assert is_valid_example(kept) and kept == row
+    assert is_valid_example(kept) and {k: list(v) for k, v in kept.items()} == {k: list(v) for k, v in row.items()}
     dropped = _processor(qwen, glm, teacher_length - 1)({"messages": CONVERSATION})
     assert not is_valid_example(dropped)
     assert set(ALIGNED_ROW_COLUMNS) <= set(dropped), "a rejected row must carry every column the map writes"
+
+
+def test_the_map_stores_the_teacher_s_columns_at_the_width_of_input_ids():
+    """A rejected row first, so the width cannot come from a kept row alone."""
+    qwen, glm = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(GLM4_FLASH)
+    short = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there."}]
+    max_length = len(_processor(qwen, glm, 4096)({"messages": short})["teacher_input_ids"])
+    mapped = Dataset.from_dict({"messages": [CONVERSATION, short]}).map(
+        _processor(qwen, glm, max_length), remove_columns=["messages"]
+    )
+    assert [is_valid_example(row) for row in mapped] == [False, True]
+    assert {mapped.features[name].feature.dtype for name in ("input_ids", *ALIGNED_ROW_COLUMNS)} == {"int32"}
 
 
 def test_the_teacher_tokenizer_keys_the_map_cache():
@@ -268,14 +324,14 @@ def test_the_collator_places_each_side_s_group_ids_beside_its_tokens(padding_sid
     for index, row in enumerate(rows):
         attended = batch["attention_mask"][index].bool()
         assert batch["input_ids"][index][attended].tolist() == row["input_ids"]
-        assert batch["student_group_ids"][index][attended].tolist() == row["student_group_ids"]
+        assert batch["student_group_ids"][index][attended].tolist() == row["student_group_ids"].tolist()
         assert (batch["student_group_ids"][index][~attended] == -1).all()
         length = len(row["teacher_input_ids"])
-        assert batch["teacher_input_ids"][index, :length].tolist() == row["teacher_input_ids"]
+        assert batch["teacher_input_ids"][index, :length].tolist() == row["teacher_input_ids"].tolist()
         assert batch["teacher_attention_mask"][index].tolist() == [1] * length + [0] * (
             batch["teacher_input_ids"].size(1) - length
         )
-        assert batch["teacher_group_ids"][index, :length].tolist() == row["teacher_group_ids"]
+        assert batch["teacher_group_ids"][index, :length].tolist() == row["teacher_group_ids"].tolist()
         assert (batch["teacher_group_ids"][index, length:] == -1).all()
 
 

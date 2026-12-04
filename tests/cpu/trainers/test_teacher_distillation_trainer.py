@@ -3,6 +3,7 @@
 Each stub scores tokens through its own table, so a dropped term or unshifted labels miss the independent oracle."""
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import inspect
@@ -14,6 +15,7 @@ from unittest import mock
 import pytest
 import torch
 from peft import LoraConfig
+from tokenizers import decoders, normalizers
 from torch import nn
 from torch.nn.functional import cross_entropy, log_softmax, softmax
 from transformers import Trainer
@@ -37,7 +39,7 @@ from halo.trainers.distillation.divergences import (
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distillation.uld import uld_terms
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, byte_fallback_tokenizer, tiny_family_model
 from tests.common.tokenizers import load_cached_tokenizer
 
 VOCAB = 11
@@ -483,6 +485,41 @@ def test_an_aligned_group_run_reaches_the_teacher_load_only_with_a_teacher_of_an
         run(teacher_tokenizer=glm, rows=VOCAB)
     with pytest.raises(_TeacherWeightsLoaded):
         run(teacher_tokenizer=glm)
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "match"),
+    [
+        (normalizers.NFD(), r"different forms \['NFC', 'NFD'\]"),
+        (normalizers.NFKC(), "The teacher tokenizer .* normalizes Unicode to NFKC, a compatibility form"),
+    ],
+    ids=["other-form", "compatibility-form"],
+)
+def test_an_aligned_group_run_refuses_a_teacher_unicode_form_before_any_teacher_weight_loads(
+    tmp_path, normalizer, match
+):
+    qwen, glm = _qwen_and_glm()
+    teacher = copy.deepcopy(glm)
+    teacher.backend_tokenizer.normalizer = normalizer
+    with pytest.raises(ValueError, match=match):
+        _run_teacher_script(
+            tmp_path, TOKENS, "distill_loss: uld\n", tokenizer=qwen, teacher_tokenizer=teacher, rows=_REAL_ROWS
+        )
+
+
+def test_an_aligned_group_run_refuses_a_student_whose_decoder_strips_the_leading_space_before_the_teacher_loads(
+    tmp_path,
+):
+    """A ``Strip`` decoder (Llama 2, Mistral v0.1) leaves the student's pieces unable to spell the text; the same
+    tokenizer without it reaches the teacher load."""
+    _, glm = _qwen_and_glm()
+    run = functools.partial(
+        _run_teacher_script, tmp_path, TOKENS, "distill_loss: uld\n", teacher_tokenizer=glm, rows=_REAL_ROWS
+    )
+    with pytest.raises(ValueError, match="The student tokenizer 'org/byte-fallback' is not a fast ByteLevel BPE"):
+        run(tokenizer=byte_fallback_tokenizer(decoders.Strip(" ", 1, 0)))
+    with pytest.raises(_TeacherWeightsLoaded):
+        run(tokenizer=byte_fallback_tokenizer())
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,6 @@ from transformers import DistributedConfig
 
 import halo.kernels.logprobs as logprob_kernels
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
-import halo.trainers.distillation.uld as uld
 import halo.trainers.full_logits_memory as full_logits_memory
 from halo.configs.distillation import TeacherDistillationConfig
 from halo.distributed.fsdp import apply_fsdp2_for_tp
@@ -338,16 +337,25 @@ def test_a_vocab_parallel_tp_head_matches_the_full_logits_path(dp, tmp_path):
         assert not worst, f"rank {rank}: relative gradient errors {worst}"
 
 
+def _widen_head(model: nn.Module, extra_rows: int) -> None:
+    """Give ``model``'s head ``extra_rows`` embedding-padding rows past its tokenizer's ids, with weights large enough
+    to take most of any distribution they reach."""
+    head = model.lm_head
+    vocab, hidden = head.weight.shape
+    wide = nn.Linear(hidden, vocab + extra_rows, bias=False, dtype=head.weight.dtype)
+    with torch.no_grad():
+        wide.weight[:vocab] = head.weight
+        wide.weight[vocab:] = 50 * torch.randn(extra_rows, hidden, generator=torch.Generator().manual_seed(5))
+    model.lm_head = wide.requires_grad_(head.weight.requires_grad)
+    model.config.vocab_size = vocab + extra_rows
+
+
 def test_a_row_without_supervision_and_padded_vocabulary_rows_match():
     """The teacher carries 5 embedding-padding rows past the student's, cut by the compared width."""
     student = _student(TINY_DENSE_FAMILY, peft=True)
     teacher = _teacher(TINY_DENSE_FAMILY)
     vocab = student.config.vocab_size
-    padded = nn.Linear(teacher.lm_head.in_features, vocab + 5, bias=False, dtype=torch.float64)
-    with torch.no_grad():
-        padded.weight[:vocab] = teacher.lm_head.weight
-    teacher.lm_head = padded.requires_grad_(False)
-    teacher.config.vocab_size = vocab + 5
+    _widen_head(teacher, 5)
     trainer = _trainer(student, teacher, distill_alpha=0.5)
     trainer._vocab_width = vocab
     _assert_paths_agree(trainer, _batch(vocab, [[], list(range(2, 16))]))
@@ -395,8 +403,8 @@ def _group_ids(sizes: list[int], width: int) -> list[int]:
     return ids + [-1] * (width - len(ids))
 
 
-def _aligned_trainer(distill_loss: str, **loss_overrides):
-    student = _student(TINY_DENSE_FAMILY, peft=True)
+def _aligned_trainer(distill_loss: str, *, peft: bool = True, **loss_overrides):
+    student = _student(TINY_DENSE_FAMILY, peft=peft)
     teacher = _teacher(TINY_DENSE_FAMILY, {"hidden_size": 64, "intermediate_size": 96, "vocab_size": TEACHER_VOCAB})
     trainer = _trainer(student, teacher, **loss_overrides)
     trainer.args.distill_loss = distill_loss
@@ -430,9 +438,31 @@ ALIGNED_CASES = [
 def test_an_aligned_group_loss_matches_the_full_logits_path_with_lora_on_the_head(case):
     trainer = _aligned_trainer(**case)
     grads = _assert_paths_agree(trainer, _aligned_batch(trainer.model.config.vocab_size, RAGGED))
-    assert 0 < trainer.stored["aligned_token_frac"] < 1, "some supervised group must be compared and some dropped"
+    # Row 0 compares 8 groups holding 12 of its 13 supervised tokens, row 1 3 groups holding 8 of its 9: one pooled
+    # share over the micro-batch, not a mean of the rows' shares.
+    torch.testing.assert_close(trainer.stored["aligned_token_frac"], torch.tensor((12 + 8) / (13 + 9)))
     head_delta = [name for name in grads if "lm_head.lora_B" in name]
     assert head_delta and all(grads[name].abs().sum() > 0 for name in head_delta)
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["full_logits", "chunked"])
+def test_head_rows_past_the_tokenizer_s_ids_move_no_aligned_group_loss_or_gradient(chunked):
+    """Embedding padding gives each head more rows than its tokenizer has ids, and each side's logits are cut to its
+    tokenizer's width, so padding rows of large weights on both heads leave the loss and every gradient as they are."""
+    reference = _aligned_trainer("uld", peft=False, distill_alpha=0.5)
+    padded = _aligned_trainer("uld", peft=False, distill_alpha=0.5)
+    vocab = reference.model.config.vocab_size
+    _widen_head(padded.model, 7)
+    _widen_head(padded.teacher_model, 9)
+    batch = _aligned_batch(vocab, RAGGED)
+    loss, grads, _ = _step(reference, batch, chunked=chunked)
+    padded_loss, padded_grads, _ = _step(padded, batch, chunked=chunked)
+    torch.testing.assert_close(padded_loss, loss, rtol=FP32_RTOL, atol=1e-9)
+    assert grads.keys() == padded_grads.keys()
+    for name, grad in grads.items():
+        error = (padded_grads[name][: grad.size(0)] - grad).norm() / grad.norm().clamp_min(1e-12)
+        assert error < 10 * FP32_RTOL, f"{name}: relative gradient error {error:.3g}"
+    assert not padded_grads["lm_head.weight"][vocab:].any(), "a padding row took a gradient"
 
 
 def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
@@ -447,6 +477,8 @@ def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
             return trainer.compute_loss(trainer.model, dict(batch))
 
     full_loss = evaluate(chunked=False, real_rows=1)
+    # The padding row's tokens leave the share too: row 0's 12 of 13.
+    torch.testing.assert_close(trainer.stored["aligned_token_frac"], torch.tensor(12 / 13))
     torch.testing.assert_close(evaluate(chunked=True, real_rows=1), full_loss, rtol=FP32_RTOL, atol=1e-9)
     assert (evaluate(chunked=True, real_rows=2) - full_loss).abs() > 1e-6, "the padding row must move the loss"
 
@@ -486,8 +518,8 @@ class _SortShapes(TorchDispatchMode):
 
 
 def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(monkeypatch):
-    """A sort chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, so its rows
-    are a share of what one plane of the budget would allow."""
+    """A sort chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, five fp32
+    planes, so its rows are a fifth of what one plane of the budget would allow."""
     budget = 20 * 1024
     monkeypatch.setattr(logprob_kernels, "LOGIT_CHUNK_ELEMENTS", budget)
     trainer = _aligned_trainer("uld", distill_alpha=0.5)
@@ -497,7 +529,7 @@ def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(monke
         loss.backward()
     rows = {shape[0] for shape in sorts.shapes}
     assert max(rows) > 1, f"the sorts ran one row at a time, so the bound is vacuous: {sorts.shapes}"
-    oversized = [shape for shape in sorts.shapes if math.prod(shape) * uld._SORTED_CHUNK_PLANES > budget]
+    oversized = [shape for shape in sorts.shapes if math.prod(shape) * 5 > budget]
     assert not oversized, f"sort chunks past the budget's share: {oversized}"
 
 

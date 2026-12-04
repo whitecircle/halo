@@ -54,14 +54,22 @@ def reject_tokenizer_without_byte_offsets(tokenizer: PreTrainedTokenizerBase, ro
 
 
 def resolve_unicode_form(tokenizer: PreTrainedTokenizerBase, teacher_tokenizer: PreTrainedTokenizerBase) -> str | None:
-    """The Unicode normalization form (``NFC``, ``NFD``, ``NFKC``, ``NFKD``) either tokenizer's normalizer applies, or
-    ``None``. Such a tokenizer reads the normalized text, so its tokens spell bytes the raw text lacks wherever the
-    form changes it (Qwen's NFC on a combining accent). Raises where the two apply different forms."""
-    forms = {
-        form
-        for role_tokenizer in (tokenizer, teacher_tokenizer)
-        for form in _UNICODE_FORM.findall(repr(role_tokenizer.backend_tokenizer.normalizer))
-    }
+    """The Unicode normalization form (``NFC`` or ``NFD``) either tokenizer's normalizer applies, or ``None``. Such a
+    tokenizer reads the normalized text, so its tokens spell bytes the raw text lacks wherever the form changes it
+    (Qwen's NFC on a combining accent). Raises where either applies a compatibility form (``NFKC``, ``NFKD``) or the
+    two apply different forms. Reads the tokenizer files only, so every rank reaches the same verdict."""
+    forms = set()
+    for role, role_tokenizer in (("student", tokenizer), ("teacher", teacher_tokenizer)):
+        for form in _UNICODE_FORM.findall(repr(role_tokenizer.backend_tokenizer.normalizer)):
+            if form.startswith("NFK"):
+                raise ValueError(
+                    f"The {role} tokenizer {getattr(role_tokenizer, 'name_or_path', type(role_tokenizer).__name__)!r} "
+                    f"normalizes Unicode to {form}, a compatibility form that folds characters into others ('x²' "
+                    f"into 'x2'), so the student would train on the folded render and a special token holding such a "
+                    f"character would no longer match its text. Use a {role} whose tokenizer applies NFC, NFD or no "
+                    f"Unicode form."
+                )
+            forms.add(form)
     if len(forms) > 1:
         raise ValueError(
             f"The student and teacher tokenizers normalize Unicode to different forms {sorted(forms)}, so no one text "
@@ -148,7 +156,8 @@ def token_byte_spans(
     ``(cursor, cursor)``. Raises unless the tokens of nonzero width cover ``text``'s bytes in order, with no gap and no
     overlap, and each spells the bytes of its span: a trimmed offset (``trim_offsets``) or a normalizer that moves
     characters would leave text in no group, and offsets map a normalizer's changed bytes (lowercase) back to the
-    text, so only the spelling shows them."""
+    text, so only the spelling shows them. A byte-fallback piece may instead be its span with each space written as
+    ``▁``, as the normalizer writes it, since a ``▁`` the text holds stays ``▁`` there."""
     char_to_byte = [0]
     for char in text:
         char_to_byte.append(char_to_byte[-1] + len(char.encode("utf-8")))
@@ -169,12 +178,14 @@ def token_byte_spans(
             for index, (start, end) in enumerate(spans):
                 held = text_bytes[start:end]
                 spelled = _spelled_bytes(pieces[index], byte_level, text_bytes, start)
-                if end > start and held not in (spelled, pieces[index].encode("utf-8")):
+                piece = pieces[index].encode("utf-8")
+                as_piece = held if byte_level else held.replace(b" ", _BYTE_FALLBACK_SPACE.encode("utf-8"))
+                if end > start and held != spelled and piece not in (held, as_piece):
                     raise ValueError(
                         f"Token {index} ({pieces[index]!r}) spells {spelled!r} where the text holds {held!r}: the "
                         f"{name!r} normalizer changes the text's bytes beyond a Unicode form (lowercase, stripped "
                         f"accents), so its tokens would pair with other bytes. Use a tokenizer whose normalizer keeps "
-                        f"the text's bytes or applies only NFC, NFD, NFKC or NFKD."
+                        f"the text's bytes or applies only NFC or NFD."
                     )
             return spans
     raise ValueError(

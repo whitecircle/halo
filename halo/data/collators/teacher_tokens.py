@@ -41,16 +41,16 @@ class TeacherTokensCollator:
                     f"Row {row} attends {int(attended[row].sum())} student positions but carries "
                     f"{len(columns['student_group_ids'])} student group ids: the student's collator changed its tokens."
                 )
-            student_groups[row, attended[row]] = torch.tensor(columns["student_group_ids"])
+            student_groups[row, attended[row]] = torch.as_tensor(columns["student_group_ids"], dtype=torch.long)
         width = max(len(columns["teacher_input_ids"]) for columns in aligned)
         teacher_ids = torch.zeros(len(aligned), width, dtype=torch.long)
         teacher_mask = torch.zeros_like(teacher_ids)
         teacher_groups = torch.full_like(teacher_ids, -1)
         for row, columns in enumerate(aligned):
             length = len(columns["teacher_input_ids"])
-            teacher_ids[row, :length] = torch.tensor(columns["teacher_input_ids"])
+            teacher_ids[row, :length] = torch.as_tensor(columns["teacher_input_ids"], dtype=torch.long)
             teacher_mask[row, :length] = 1
-            teacher_groups[row, :length] = torch.tensor(columns["teacher_group_ids"])
+            teacher_groups[row, :length] = torch.as_tensor(columns["teacher_group_ids"], dtype=torch.long)
         batch.update(
             teacher_input_ids=teacher_ids,
             teacher_attention_mask=teacher_mask,

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from halo.data.token_alignment import reject_tokenizer_without_byte_offsets
+from halo.data.token_alignment import reject_tokenizer_without_byte_offsets, resolve_unicode_form
 from halo.kernels.logprobs import checkpointed_chunks, logit_chunk_rows
 from halo.trainers.distillation.divergences import has_same_token_ids, softened_log_probs
 
@@ -194,8 +194,9 @@ def resolve_aligned_chunk_rows(vocab_widths: tuple[int, int]) -> int:
 def resolve_aligned_vocab_widths(config, teacher_config, tokenizer, teacher_tokenizer) -> tuple[int, int]:
     """``(student, teacher)`` widths of the compared logits, each its tokenizer's length: rows past it are embedding
     padding no token reaches. Raises where the two tokenizers share their ids, which a token-level loss compares
-    exactly; where either carries no byte offsets; or where a model has fewer logit rows than its tokenizer has ids.
-    Reads configs and tokenizers only, so a script calls it before any weight loads."""
+    exactly; where either carries no byte offsets; where a model has fewer logit rows than its tokenizer has ids; or
+    where their Unicode forms are refused (:func:`resolve_unicode_form`). Reads configs and tokenizers only, so a
+    script calls it before any weight loads."""
     if has_same_token_ids(tokenizer, teacher_tokenizer):
         raise ValueError(
             "The teacher's tokenizer has the student's vocabulary, ids included, so a token-level distill_loss "
@@ -213,4 +214,5 @@ def resolve_aligned_vocab_widths(config, teacher_config, tokenizer, teacher_toke
                 f"The {role} has vocab_size={rows} logit rows and its tokenizer {len(role_tokenizer)} ids, so some "
                 f"token has no logit to compare. Use the {role} checkpoint's own tokenizer."
             )
+    resolve_unicode_form(tokenizer, teacher_tokenizer)
     return len(tokenizer), len(teacher_tokenizer)
