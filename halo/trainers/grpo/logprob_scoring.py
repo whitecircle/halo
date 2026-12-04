@@ -28,10 +28,8 @@ from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import segment_markers_for
-from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
@@ -272,22 +270,15 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         kernels it launches compile and load here, on every rank, and not between a MoE dispatch and its combine in
         the first step. The gradients it leaves are dropped, and the expert loads it counted are reset so no bias
         update sees its tokens."""
-        model = self.model
         mask = torch.ones_like(input_ids)
-        was_training = model.training
-        model.train()
-        try:
+
+        def score(model):
             logps, _, _ = self._get_per_token_logps_and_entropies(
                 model, input_ids, mask, logits_to_keep, compute_entropy=compute_entropy
             )
-            logps.sum().backward()
-            self._finish_fsdp2_backward(model)
-        finally:
-            model.zero_grad(set_to_none=True)
-            model.train(was_training)
-            for router in iter_balancing_routers(model):
-                router.expert_load_counter = None
-        barrier()
+            return logps
+
+        self._warm_scoring_forward(score)
 
     @contextmanager
     def _reference_policy(self) -> Iterator[nn.Module]:
@@ -346,7 +337,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         read the batch (the refusal of a batch holding no image) see it. An armed completion term's values come back as
         an output of that forward, so FSDP2 gathers the head again before the backward recomputes them."""
         unwrapped = self.accelerator.unwrap_model(model)
-        logps, entropies, term_values = self._chunked_forward_redirection(
+        logps, entropies, term_values = self._redirect_hidden_state_forward(
             model,
             unwrapped,
             self._chunked_logps_impl,
@@ -369,7 +360,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         wrapper = find_ulysses_model(unwrapped)
         if wrapper is None:
             raise TypeError("CP GRPO scoring requires a UlyssesModel")
-        return self._chunked_forward_redirection(
+        return self._redirect_hidden_state_forward(
             model, unwrapped, self._cp_chunked_logps_impl, wrapper, input_ids, attention_mask, labels
         )
 
