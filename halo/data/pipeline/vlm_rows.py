@@ -108,15 +108,6 @@ def build_vlm_history(
     )
 
 
-def _encode_string_contents(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``history`` with each string content encoded as JSON text, which the mapped schema's ``Json`` content reads back
-    as that string: the feature stores a string that parses as JSON as that JSON, so ``"42"`` would read back as 42."""
-    return [
-        {**message, "content": json.dumps(message["content"])} if isinstance(message["content"], str) else message
-        for message in history
-    ]
-
-
 def build_vlm_row_processor(
     conversation_field: str,
     system_prompt: str | None = None,
@@ -143,7 +134,7 @@ def build_vlm_row_processor(
             tools_json = raw if isinstance(raw, str) else json.dumps(raw)
 
         return {
-            "history": _encode_string_contents(history),
+            "history": history,
             "images": images,
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
