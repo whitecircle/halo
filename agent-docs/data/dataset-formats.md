@@ -307,7 +307,8 @@ helpers by bare name from a mapped function, a `functools.partial` of one, or a 
 with no `features=` over a dataset with a `Json` column in any split also hashes the source of the
 `Json` typing described below, whatever the map returns, and so does a map whose `features=` hold a
 `Json` leaf, whatever its dataset holds. A change to that typing maps those once more, every split of
-such a dataset. Every other map keeps its cache files.
+such a dataset. Every other map keeps its cache files. A `features=` schema enters the key whole, so a
+map that pins a column at another type maps again.
 
 `coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
 a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
@@ -362,6 +363,15 @@ encoded again: text the JSON loader stored reads back the same, and text stored 
 column cast to `Json` holds it, comes back rounded as above. Where the prompt's type cannot hold the
 `system_prompt` turn, as with content given as a list of parts, `conversation` is `List(Json)` and
 every float in its messages is rounded so.
+
+Environment GRPO's map pins its columns too. The prompt messages go under `prompt`: a message list at
+the `prompt_field` column's type, a string as its one user turn of text, and a column of any other type
+as `List(Json)`. A renamed `answer_field` is copied to `answer` at that column's type, over a row's own
+`answer`, unless `context_fields` names `answer`: that column then stays and the renamed one is dropped.
+The context fields, and a row's own `answer` where nothing is copied over it, pass through as they
+loaded. A float inside a struct-typed message stays exact, which `Json` would round. The preference map
+that builds the `generate_eval_examples` prompts returns no prompt column, only each pair's replies and
+its tokenized generation prompt, so a dataset's own `prompt` column passes through as it loaded.
 
 ## Chat templates
 

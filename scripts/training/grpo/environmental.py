@@ -37,8 +37,9 @@ the rollout-server contract.
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 
+from datasets import DatasetDict, Features
 from trl import GRPOConfig
 
 from halo.config_validation import reject_unsupported_args
@@ -46,7 +47,7 @@ from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRP
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, ModelArguments
 from halo.data.chat_render import render_generation_prompt
-from halo.data.conversation import as_conversation, template_column_kwargs
+from halo.data.conversation import as_conversation, resolve_conversation_feature, template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import (
@@ -54,6 +55,7 @@ from halo.data.render_columns import (
     reject_missing_render_column,
     render_column_checks_across_ranks,
 )
+from halo.data.sources.paths import TRAIN_TEST_SPLITS
 from halo.data.vlm_detection import reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
@@ -309,16 +311,40 @@ def reject_missing_carried_columns(args: EnvironmentalGRPOScriptArguments, ds, *
                 reject_missing_render_column(ds, str(args.dataset), "context_fields", column)
 
 
+def find_answer_source(args: EnvironmentalGRPOScriptArguments, columns: Container[str]) -> str | None:
+    """The input column the map copies to ``ANSWER_KEY``: ``answer_field`` where it names another column of
+    ``columns`` and no context field keeps the row's own ``answer``."""
+    if not args.answer_field or args.answer_field == ANSWER_KEY or args.answer_field not in columns:
+        return None
+    return None if ANSWER_KEY in (args.context_fields or []) else args.answer_field
+
+
+def environment_map_features(args: EnvironmentalGRPOScriptArguments, features: Features) -> Features:
+    """The map's columns over a split typed ``features``, pinned: ``datasets`` would type a column the map adds under a
+    new name, ``prompt`` from another ``prompt_field`` or ``answer`` from another ``answer_field``, from each worker's
+    first rows, so messages that differ in keys give workers types that do not concatenate. Each column keeps the
+    feature of the input column it holds, the prompt as :func:`resolve_conversation_feature` types its messages."""
+    kept = {"prompt", ANSWER_KEY, *(args.context_fields or [])}
+    answer = find_answer_source(args, features)
+    return Features(
+        {
+            **{name: feature for name, feature in features.items() if name in kept},
+            **({} if answer is None else {ANSWER_KEY: features[answer]}),
+            "prompt": resolve_conversation_feature(features[args.prompt_field]),
+        }
+    )
+
+
 def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
+    """COLLECTIVE: the train and test splits' rows as the environment takes them, in the columns of
+    :func:`environment_map_features`, the rows whose prompt is no message list or renders over ``max_prompt_length``
+    dropped. A split the run does not read is left out: it may lack the prompt column."""
+
     def carried_columns(row):
-        """Typed values, on rejected rows too, keeping every writer batch's Arrow schema identical."""
-        result = {}
-        if args.answer_field and args.answer_field in row:
-            result[ANSWER_KEY] = row[args.answer_field]
-        for field in args.context_fields or []:
-            if field in row:
-                result[field] = row[field]
-        return result
+        """The copied answer, on rejected rows too, keeping every writer batch's Arrow schema identical. The context
+        fields and a row's own ``answer`` are not returned, so they are written as they loaded."""
+        source = find_answer_source(args, row)
+        return {} if source is None else {ANSWER_KEY: row[source]}
 
     def rejected_row(row, messages=None):
         return {"prompt": blank_conversation(messages), **carried_columns(row)}
@@ -334,25 +360,28 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
 
         return {"prompt": messages, **carried_columns(row)}
 
-    original_columns = list(ds["train"].column_names)
-    keep_columns = {"prompt", ANSWER_KEY} | set(args.context_fields or [])
-    columns_to_remove = [col for col in original_columns if col not in keep_columns]
-
-    processed_ds = coordinated_map_and_filter(
-        ds,
-        process_for_grpo,
-        filter_field="prompt",
-        remove_columns=columns_to_remove,
-        desc="Processing dataset for Distributed Environmental GRPO",
-        cache_key_extras={
-            "prompt_field": args.prompt_field,
-            "max_prompt_length": args.max_prompt_length,
-            "answer_field": args.answer_field,
-            "context_fields": args.context_fields,
-        },
-    )
-
-    return processed_ds
+    processed = {}
+    for name in TRAIN_TEST_SPLITS:
+        if name not in ds:
+            continue
+        split = ds[name]
+        features = environment_map_features(args, split.features)
+        # Split by split: the pinned schema names every output column, at the type its own split holds.
+        processed[name] = coordinated_map_and_filter(
+            DatasetDict({name: split}),
+            process_for_grpo,
+            filter_field="prompt",
+            remove_columns=[column for column in split.column_names if column not in features],
+            desc="Processing dataset for Distributed Environmental GRPO",
+            cache_key_extras={
+                "prompt_field": args.prompt_field,
+                "max_prompt_length": args.max_prompt_length,
+                "answer_field": args.answer_field,
+                "context_fields": args.context_fields,
+            },
+            features=features,
+        )[name]
+    return DatasetDict(processed)
 
 
 def main():
