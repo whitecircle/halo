@@ -1067,15 +1067,35 @@ def test_event_pacer_ray_actors_share_named_pacer_and_serialise_budget(monkeypat
         assert take_cut == whitecircle.MAX_EVENTS_PER_REQUEST
 
         # Killing the named pacer actor (restartable kill) recovers cleanly on both acquire and report.
-        ray.kill(ray.get_actor(name, namespace=namespace), no_restart=False)
+        pacer_handle = ray.get_actor(name, namespace=namespace)
+        ray.kill(pacer_handle, no_restart=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                ray.get(pacer_handle.try_acquire.remote(1))
+                time.sleep(0.02)
+            except ray.exceptions.RayActorError:
+                break
+        del pacer_handle
         recovered_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("us", 4))
         assert recovered_take == 4
         ray.get(actor_2.report_budget.remote("us", 4, 0.25))
         recovered_id = repr(ray.get_actor(name, namespace=namespace)._actor_id)
         assert recovered_id != actor_id
+        # Sibling actor_1 still holding the dead handle also recovers onto the same replacement actor.
+        sibling_us_take, _ = ray.get(actor_1.acquire_with_timestamp.remote("us", 4))
+        assert sibling_us_take == 4
+        assert ray.get(actor_1.pacer_identity.remote("us"))[2] == recovered_id
 
         # Killing actor_1 (creator of the "eu" pacer actor) does not break sibling actor_2's acquire or report calls.
         ray.kill(actor_1, no_restart=True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                ray.get(actor_1.pacer_identity.remote("eu"))
+                time.sleep(0.02)
+            except ray.exceptions.RayActorError:
+                break
         sibling_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("eu", 4))
         assert sibling_take == 4
         ray.get(actor_2.report_budget.remote("eu", 4, 0.25))

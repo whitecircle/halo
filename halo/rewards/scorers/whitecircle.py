@@ -4,6 +4,7 @@ over ``POST /api/events``."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import random
@@ -358,12 +359,14 @@ class _RayEventPacer:
         return float(await self._call("record", *obs))
 
     async def _call(self, method: str, *args: Any) -> Any:
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 return await getattr(self._actor, method).remote(*args)
             except RayActorError:
-                if attempt > 0:
-                    await asyncio.sleep(_PACER_JITTER_RANGE_S[0])
+                # Evict a crashed max_restarts=0 actor's name from GCS while siblings still hold dead handles.
+                with contextlib.suppress(Exception):
+                    ray.kill(self._actor, no_restart=True)
+                await asyncio.sleep(_PACER_JITTER_RANGE_S[0] * (attempt + 1))
                 self._actor = _get_or_create_ray_pacer(self._name, self._namespace)
         return await getattr(self._actor, method).remote(*args)
 
