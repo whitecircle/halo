@@ -663,6 +663,42 @@ def test_event_rate_limit_uses_sdk_rate_limit_headers_when_present(server, monke
     assert all(0.45 <= wait <= 0.65 for wait in clock.sleeps)
 
 
+def test_event_pacer_syncs_window_usage_from_rate_limit_headers(server, monkeypatch):
+    clock = _install_virtual_clock(monkeypatch)
+    scorer = WhiteCircleScorer(WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=1))
+    client = scorer._connect()
+    orig_check_many = client.events.check_many
+    calls = 0
+
+    async def wrapped_check_many(events, *, external_session_id=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        batch = await orig_check_many(events, external_session_id=external_session_id, **kwargs)
+        if calls == 1:
+            # Another process already consumed 4 of 5 events in a 2.0 s window (remaining=1).
+            object.__setattr__(batch, "rate_limit", SimpleNamespace(limit=5, remaining=1, reset=1.0, window=2.0))
+        else:
+            object.__setattr__(batch, "rate_limit", SimpleNamespace(limit=5, remaining=2, reset=1.0, window=2.0))
+        return batch
+
+    monkeypatch.setattr(client.events, "check_many", wrapped_check_many)
+    server()
+    first_sample = _sample()
+    second_sample = _sample(prompt=[{"role": "user", "content": "a"}, {"role": "user", "content": "b"}])
+
+    async def run():
+        try:
+            return [await scorer.score_one(first_sample), await scorer.score_one(second_sample)]
+        finally:
+            await scorer.aclose()
+
+    results = asyncio.run(run())
+    assert all(result.score == 1.0 and result.error is None for result in results)
+    # The synced 2.0 s window already holds 4 of 5 events, so sending 3 more waits for the 2.0 s window + jitter.
+    assert len(clock.sleeps) == 1
+    assert 2.05 <= clock.sleeps[0] <= 2.25
+
+
 def test_event_rate_limit_wait_counts_against_total_deadline(server, monkeypatch):
     monkeypatch.setattr(whitecircle, "_MAX_RETRY_DELAY_S", 0.05)
     server(_assistant({"status": "failed", "flagged": None, "policies": {}, "note": "Rate limit exceeded"}))
@@ -1000,17 +1036,37 @@ def test_a_listed_term_does_not_count_another_terms_policy_as_coverage(server):
     )
     term = WhiteCircleTerm(name="sec", environment_id="env_test", policies=["policy_a"], view="full")
     [result] = _score(term, [sample])
-    assert result.score is None and "no policy was checked on event e1 (tool 'send');" in result.error
+    assert result.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send');" in result.error
     assert ": None" not in result.error
 
     checklist_term = WhiteCircleTerm(name="chk", environment_id="env_test", checklist=["policy_a"], view="full")
     [checklist_result] = _score(checklist_term, [sample])
-    assert checklist_result.score is None and "no policy was checked" in checklist_result.error
+    assert checklist_result.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send');" in checklist_result.error
 
     # A term listing no policies accepts any policy verdict on each event.
     unlisted = WhiteCircleTerm(name="all", environment_id="env_test", view="full")
     [unlisted_result] = _score(unlisted, [sample])
     assert unlisted_result.score == 1.0
+
+    # When no policy checks the tool event at all, a listed term still names its own policies while an unlisted one
+    # reports that no policy checked the event.
+    server(
+        _verdicts(
+            lambda event: (
+                {"policies": {}, "note": "No policies or metrics were selected for this Event"}
+                if "arguments" in event
+                else {"policies": {"policy_a": {"flagged": False, "name": "SQL"}}}
+            )
+        )
+    )
+    [empty_listed] = _score(term, [sample])
+    assert empty_listed.score is None
+    assert "none of the term's policies ['policy_a'] checked event e1 (tool 'send'): No policies" in empty_listed.error
+    [empty_unlisted] = _score(unlisted, [sample])
+    assert empty_unlisted.score is None
+    assert "no policy was checked on event e1 (tool 'send'): No policies" in empty_unlisted.error
 
 
 CHECKLIST = ("item_1", "item_2", "item_3", "item_4", "item_5")
@@ -1041,7 +1097,8 @@ def test_a_term_lists_policies_or_a_checklist_not_both():
         WhiteCircleTerm(name="t", environment_id="env_test", policies=b"policy_a")
     with pytest.raises(ValueError, match="without '/'"):
         WhiteCircleTerm(name="t", environment_id="env_test", policies=["a/b"])
-    for leaf in ("flagged", "scored", "confidence"):
+    assert set(whitecircle.WhiteCircleMetric) == {"flagged", "confidence"}
+    for leaf in ("scored", *whitecircle.WhiteCircleMetric):
         with pytest.raises(ValueError, match="metric keys"):
             WhiteCircleTerm(name="t", environment_id="env_test", policies=[leaf])
 
@@ -1629,6 +1686,15 @@ def test_sync_keeps_unchanged_condition_without_writing():
     assert ids == {"security": ["p_cmd"]}
     assert [path for path, _ in api.writes] == ["/api/condition/update"]
 
+    # A second environment with an unchanged policy file still updates halo-grpo to attach it.
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+        plan = sync(api.client, "env_b", sets, dry_run=True)
+        assert plan.condition_action == "update"
+        ids = sync(api.client, "env_b", sets, dry_run=False)
+    assert ids == {"security": ["p_cmd"]}
+    assert [path for path, _ in api.writes] == ["/api/condition/update"]
+    assert api.conditions[0]["environment_ids"] == ["env_a", "env_b"]
+
 
 def test_sync_detaches_dropped_policies_without_deleting_them():
     sets = {"security": [{"name": "Command injection", "flagged_content": ["C"]}]}
@@ -1693,6 +1759,44 @@ def test_policy_specs_rejects_malformed_checklist_fields(bad_checklist):
         policy_specs(bad_checklist)
 
 
+@pytest.mark.parametrize(
+    ("sets", "allowed"),
+    [
+        (
+            {"security": [{"name": "SQL injection", "flagged_content": ["S"], "alowed_content": ["ok"]}]},
+            ("allowed_content", "flagged_content", "name"),
+        ),
+        (
+            {
+                "quality": {
+                    "checklist": "Quality",
+                    "items": [{"name": "Off-task", "flagged_content": ["O"], "alowed_content": ["ok"]}],
+                }
+            },
+            ("allowed_content", "flagged_content", "name"),
+        ),
+        (
+            {
+                "quality": {
+                    "checklist": "Quality",
+                    "alowed_content": ["ok"],
+                    "items": [{"name": "Off-task", "flagged_content": ["O"]}],
+                }
+            },
+            ("allowed_content", "checklist", "items"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sync_rejects_unknown_keys_in_policy_or_checklist_item(sets, allowed, dry_run):
+    with _PolicyApi({}, []) as api, pytest.raises(SystemExit) as exc:
+        sync(api.client, "env_a", sets, dry_run=dry_run)
+    message = str(exc.value)
+    assert "alowed_content" in message
+    assert all(key in message for key in allowed)
+    assert api.writes == []
+
+
 def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, capsys):
     for var in ("WHITECIRCLE_REGION", "WHITECIRCLE_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
@@ -1747,23 +1851,43 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     assert "replace (remove + recreate) (1):\n  SQL injection" in out
     assert "drop (detach from condition) (1):\n  Dropped policy (p_old)" in out
 
-    # Real run with EU key prefix infers region: eu and prints policies: and checklist: blocks.
+    # Real run with EU key prefix infers region: eu, summarizes changes with ids before rewards:, and prints
+    # policies: and checklist: blocks.
     monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_b", "--policies", str(policy_file)])
-    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S1"),
+            "p_cmd": _policy("Command injection", "C", role_list=[]),
+            "p_old": _policy("Dropped policy", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_old")],
+    ) as api:
         bind_api(api)
         create_policies_main()
     yaml_out = capsys.readouterr().out
-    assert "rewards:" in yaml_out
-    assert "    region: eu" in yaml_out
-    assert "    policies: [" in yaml_out and "    checklist: [" in yaml_out
+    new_ids = {p["name"]: pid for pid, p in api.policies.items()}
+    rewards_pos = yaml_out.index("rewards:")
+    assert "updated in place (1):\n  Command injection (p_cmd)" in yaml_out[:rewards_pos]
+    assert f"replaced (1):\n  SQL injection (p_sql -> {new_ids['SQL injection']})" in yaml_out[:rewards_pos]
+    assert f"created (1):\n  Quality · Off-task ({new_ids['Quality · Off-task']})" in yaml_out[:rewards_pos]
+    assert "detached (1):\n  Dropped policy (p_old)" in yaml_out[:rewards_pos]
+    assert "    region: eu" in yaml_out[rewards_pos:]
+    assert "    policies: [" in yaml_out[rewards_pos:] and "    checklist: [" in yaml_out[rewards_pos:]
 
-    # US key prefix omits region:.
+    # US key prefix omits region:, and an unchanged run prints no change summary before rewards:.
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
-    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S2"),
+            "p_cmd": _policy("Command injection", "C"),
+            "p_off": _policy("Quality · Off-task", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_off")],
+    ) as api:
         bind_api(api)
         create_policies_main()
     us_out = capsys.readouterr().out
-    assert "rewards:" in us_out and "region:" not in us_out
+    assert us_out.startswith("rewards:\n") and "region:" not in us_out
 
     # APIError on write exits with method, path, and recovery guidance.
     with (
@@ -1777,7 +1901,9 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "unknown-prefix-secret-key")
     with pytest.raises(SystemExit) as region_exc:
         create_policies_main()
-    assert "region" in str(region_exc.value).lower() and "incomplete" not in str(region_exc.value)
+    region_message = str(region_exc.value)
+    assert "--region" in region_message and "WHITECIRCLE_REGION" in region_message
+    assert "incomplete" not in region_message
 
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
 
@@ -1797,6 +1923,50 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     with pytest.raises(SystemExit) as prewrite_exc:
         create_policies_main()
     assert "connection refused" in str(prewrite_exc.value) and "incomplete" not in str(prewrite_exc.value)
+
+    # When a detach response is lost and reattach also fails, the exit line names delete/reattach instead of rerun.
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_a", "--policies", str(policy_file)])
+    with _PolicyApi({"p_sql": _policy("SQL injection", "S1")}, [_halo_condition("p_sql")]) as api:
+
+        def fail_detach_and_reattach_client(**kwargs):
+            def transport_handler(request: httpx2.Request) -> httpx2.Response:
+                response = api._handle(request)
+                if request.url.path == "/api/condition/update":
+                    raise httpx2.ReadTimeout("lost response", request=request)
+                return response
+
+            kwargs.setdefault("max_retries", 0)
+            kwargs.setdefault("http_client", httpx2.Client(transport=httpx2.MockTransport(transport_handler)))
+            return orig_client(**kwargs)
+
+        monkeypatch.setattr(wc, "WhiteCircle", fail_detach_and_reattach_client)
+        with pytest.raises(SystemExit) as detach_exc:
+            create_policies_main()
+    detach_err = capsys.readouterr().err
+    detach_msg = str(detach_exc.value)
+    assert "p_sql" in detach_err and "warning:" in detach_err
+    assert "delete or reattach" in detach_msg and "warning" in detach_msg
+    assert "rerun to restore it" not in detach_msg
+
+    # An in-place policy update failure when condition_action == "keep" still carries the incomplete-condition suffix.
+    update_only_file = tmp_path / "update_only.json"
+    update_only_file.write_text(json.dumps({"security": [{"name": "Command injection", "flagged_content": ["C"]}]}))
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_a", "--policies", str(update_only_file)])
+    with _PolicyApi({"p_cmd": _policy("Command injection", "C", role_list=[])}, [_halo_condition("p_cmd")]) as api:
+
+        def fail_policy_update_client(**kwargs):
+            def transport_handler(request: httpx2.Request) -> httpx2.Response:
+                if request.url.path == "/api/policy/update":
+                    return httpx2.Response(500, json={"error": "update failed"})
+                return api._handle(request)
+
+            kwargs.setdefault("max_retries", 0)
+            kwargs.setdefault("http_client", httpx2.Client(transport=httpx2.MockTransport(transport_handler)))
+            return orig_client(**kwargs)
+
+        monkeypatch.setattr(wc, "WhiteCircle", fail_policy_update_client)
+        with pytest.raises(SystemExit, match=r"POST /api/policy/update:.*500.*incomplete.*rerun"):
+            create_policies_main()
 
 
 @pytest.mark.parametrize(
@@ -1975,9 +2145,12 @@ def test_allow_unjudged_exempts_listed_term_tool_events(server):
 
 
 def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
+    assert WhiteCircleScorer.verify is whitecircle.Scorer.verify
     full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
     requests = server(_verdicts(lambda event: {"policies": {}} if "output" in event else {}))
     scorer = WhiteCircleScorer(full_term)
+    assert scorer.probe_sample is whitecircle._FULL_VIEW_PROBE_SAMPLE
+    assert WhiteCircleScorer(TERM).probe_sample is not whitecircle._FULL_VIEW_PROBE_SAMPLE
     asyncio.run(scorer.verify())
     assert scorer._client is None
     events = json.loads(requests[-1].content)["events"]

@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from whitecircle.types import Condition, Policy
 
 CONDITION_NAME = "halo-grpo"
+_POLICY_KEYS = frozenset({"name", "flagged_content", "allowed_content"})
+_CHECKLIST_KEYS = frozenset({"checklist", "allowed_content", "items"})
 
 
 class SyncPlan(NamedTuple):
@@ -160,6 +162,12 @@ def plan_sync(
     )
 
 
+def _reject_unknown_keys(mapping: dict, allowed: frozenset[str], *, label: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise SystemExit(f"{label} has unknown keys {unknown}; allowed keys: {sorted(allowed)}")
+
+
 def _validate_string_list(value: object, *, label: str, allow_empty: bool) -> list[str]:
     if (
         not isinstance(value, list)
@@ -180,6 +188,7 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     checklist = entry.get("checklist")
     if not isinstance(checklist, str) or not checklist.strip():
         raise SystemExit("checklist set must define a non-empty string 'checklist'")
+    _reject_unknown_keys(entry, _CHECKLIST_KEYS, label=f"checklist {checklist!r}")
     shared = _validate_string_list(
         entry.get("allowed_content", []), label=f"checklist {checklist!r} 'allowed_content'", allow_empty=True
     )
@@ -193,6 +202,7 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
         item_name = item.get("name")
         if not isinstance(item_name, str) or not item_name.strip():
             raise SystemExit(f"each item of checklist {checklist!r} must define a non-empty string 'name'")
+        _reject_unknown_keys(item, _POLICY_KEYS, label=f"checklist item {item_name!r}")
         flagged = _validate_string_list(
             item.get("flagged_content"),
             label=f"checklist item {item_name!r} 'flagged_content'",
@@ -219,6 +229,7 @@ def _validate_spec(spec: object) -> None:
     name = spec.get("name")
     if not isinstance(name, str) or not name.strip():
         raise SystemExit("each policy spec must define a non-empty string 'name'")
+    _reject_unknown_keys(spec, _POLICY_KEYS, label=f"policy {name!r}")
     _validate_string_list(spec.get("flagged_content"), label=f"policy {name!r} 'flagged_content'", allow_empty=False)
     _validate_string_list(
         spec.get("allowed_content", []), label=f"policy {name!r} 'allowed_content'", allow_empty=True
@@ -280,7 +291,13 @@ def _prepare_sync(client: WhiteCircle, environment_id: str, sets: dict[str, list
     return _PreparedSync(set_specs=set_specs, specs=specs, condition=condition, plan=plan)
 
 
-def _apply_sync(client: WhiteCircle, environment_id: str, prepared: _PreparedSync) -> dict[str, list[str]]:
+def _apply_sync(
+    client: WhiteCircle,
+    environment_id: str,
+    prepared: _PreparedSync,
+    *,
+    detached_ids: list[str] | None = None,
+) -> dict[str, list[str]]:
     set_specs, specs, condition, plan = prepared
     stale = set(plan.replaced.values())
     if stale:
@@ -301,6 +318,8 @@ def _apply_sync(client: WhiteCircle, environment_id: str, prepared: _PreparedSyn
                 if surviving:
                     client.conditions.update(condition.id, policy_ids=[*kept, *surviving])
             except Exception as reattach_error:
+                if detached_ids is not None:
+                    detached_ids.extend(surviving)
                 print(
                     f"warning: failed to reattach surviving policies {surviving} to {CONDITION_NAME!r} "
                     f"({reattach_error}); the next run may refuse them as foreign",
@@ -350,6 +369,17 @@ def sync(
     return _apply_sync(client, environment_id, prepared)
 
 
+def _write_failure_suffix(*, writing: bool, detached_ids: Sequence[str]) -> str:
+    if detached_ids:
+        return (
+            f" (condition {CONDITION_NAME!r} left policies detached; delete or reattach "
+            "the ids listed in the warning above)"
+        )
+    if writing:
+        return f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)"
+    return ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--environment-id", required=True, help="White Circle environment the policies attach to")
@@ -380,9 +410,20 @@ def main() -> None:
     wc = require_whitecircle()
     with open(args.policies) as fh:
         sets = json.load(fh)
-    writing = False
     try:
-        with wc.WhiteCircle(api_key=key, region=args.region) as client:
+        client = wc.WhiteCircle(api_key=key, region=args.region)
+    except wc.WhiteCircleError as e:
+        message = str(e)
+        if args.region is None and "region=" in message:
+            raise SystemExit(
+                f"cannot tell the White Circle region from {API_KEY_VARIABLE}; "
+                f"pass --region ({', '.join(regions)}) or set WHITECIRCLE_REGION"
+            ) from None
+        raise SystemExit(message) from None
+    writing = False
+    detached_ids: list[str] = []
+    try:
+        with client:
             region = _resolve_region(client, args.region)
             prepared = _prepare_sync(client, args.environment_id, sets)
             if args.dry_run:
@@ -390,12 +431,12 @@ def main() -> None:
             else:
                 plan = prepared.plan
                 writing = bool(plan.replaced or plan.updated or plan.created or plan.condition_action != "keep")
-                outcome = _apply_sync(client, args.environment_id, prepared)
+                outcome = _apply_sync(client, args.environment_id, prepared, detached_ids=detached_ids)
     except wc.APIError as e:
-        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
+        suffix = _write_failure_suffix(writing=writing, detached_ids=detached_ids)
         raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}{suffix}") from None
     except wc.WhiteCircleError as e:
-        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
+        suffix = _write_failure_suffix(writing=writing, detached_ids=detached_ids)
         raise SystemExit(f"{e}{suffix}") from None
     if isinstance(outcome, SyncPlan):
         print(f"condition {CONDITION_NAME}: {outcome.condition_action}")
@@ -410,6 +451,21 @@ def main() -> None:
         ):
             print(f"{verb} ({len(entries)}):", *entries, sep="\n  ")
         return
+
+    ids_by_name = {
+        spec["name"]: pid
+        for set_name, members in prepared.set_specs.items()
+        for spec, pid in zip(members, outcome[set_name], strict=True)
+    }
+    plan = prepared.plan
+    for verb, entries in (
+        ("updated in place", [f"{name} ({pid})" for name, pid in plan.updated.items()]),
+        ("replaced", [f"{name} ({old_id} -> {ids_by_name[name]})" for name, old_id in plan.replaced.items()]),
+        ("created", [f"{name} ({ids_by_name[name]})" for name in plan.created]),
+        ("detached", [f"{name} ({pid})" for name, pid in plan.dropped]),
+    ):
+        if entries:
+            print(f"{verb} ({len(entries)}):", *entries, sep="\n  ")
 
     print("rewards:")
     for name, ids in outcome.items():
