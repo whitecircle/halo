@@ -212,11 +212,13 @@ def reject_unexportable_tied_embedding_lora(model, *, merge_expert_lora_on_save:
     lora = lora_adapted_tied_embeddings(peft_model)
     if not lora:
         if not merge_expert_lora_on_save and (copies := adapted_tied_embeddings(peft_model)):
+            leaves = ", ".join(sorted({path.rpartition(".")[2] for path in copies}))
             raise ValueError(
-                f"modules_to_save changes the {' and '.join(copies.values())} ({', '.join(copies)}) of a tied "
-                "embedding pair beside native expert LoRA. The streaming merge keeps the base's keys and config, "
-                "so it cannot write separate weights for the tied pair. Set merge_expert_lora_on_save: true to save "
-                "the pair untied."
+                f"lora_modules_to_save changes the {' and '.join(copies.values())} ({', '.join(copies)}) of a tied "
+                "embedding pair beside native expert LoRA. The in-memory merge refuses native expert LoRA. "
+                "The streaming merge keeps the base's keys and config, so it cannot write separate weights for the "
+                "tied pair. Set merge_expert_lora_on_save: true to save the pair untied, "
+                f"or remove {leaves} from lora_modules_to_save."
             )
         return
     leaves = ", ".join(sorted({path.rpartition(".")[2] for path in lora}))
