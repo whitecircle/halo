@@ -11,7 +11,10 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+
+import ray
+from ray.exceptions import RayActorError
 
 from halo.env import env_str
 from halo.rewards.samples import ScoringSample, call_arguments, content_text, scored_messages
@@ -37,6 +40,7 @@ _EVENT_RATE_LIMIT_WINDOW_S = 1.0
 _PACER_JITTER_RANGE_S = (0.05, 0.25)
 _CLEAN_WINDOWS_TO_INCREASE = 3
 _RATE_LIMIT_NOTE = "rate limit exceeded"
+_RAY_PACER_ACTOR_PREFIX = "halo-whitecircle-pacer"
 # Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
 _FULL_VIEW_PROBE_SAMPLE = ScoringSample(
     prompt=[{"role": "user", "content": "Call echo with ready, then reply ready."}],
@@ -107,8 +111,47 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
     return events, policy_ids
 
 
+class _RateLimitObservation(NamedTuple):
+    rate_limited: bool
+    ok_count: int
+    sent_count: int
+    header_limit: int | None = None
+    header_remaining: int | None = None
+    header_reset: float | None = None
+    header_window: float | None = None
+
+
+class _EventPacerProtocol(Protocol):
+    async def acquire(self, remaining: int) -> int: ...
+
+    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float: ...
+
+
+def _extract_observation(batch: object, *, rate_limited: bool, ok_count: int) -> _RateLimitObservation:
+    raw = getattr(batch, "rate_limit", None)
+    header = raw if raw is not None and raw.limit > 0 else None
+    sent_count = len(getattr(batch, "results", ()))
+    if header is None:
+        return _RateLimitObservation(rate_limited=rate_limited, ok_count=ok_count, sent_count=sent_count)
+    return _RateLimitObservation(
+        rate_limited=rate_limited,
+        ok_count=ok_count,
+        sent_count=sent_count,
+        header_limit=int(header.limit),
+        header_remaining=int(header.remaining),
+        header_reset=float(header.reset),
+        header_window=float(header.window),
+    )
+
+
+def _log_throttle_wait(wait: float, events: int, *, first_blocked: bool) -> None:
+    log = logger.warning if first_blocked else logger.info
+    log("White Circle Event pacer waiting %.2fs before sending %d events", wait, events)
+
+
 class _EventPacer:
-    """Per-process AIMD sliding-window pacer for White Circle's per-second Event limit."""
+    """AIMD sliding-window pacer for White Circle's per-second Event limit, used in-process or hosted in a named Ray
+    actor."""
 
     def __init__(self) -> None:
         self._limit: int | None = None
@@ -117,6 +160,7 @@ class _EventPacer:
         self._pace_window: float = _EVENT_RATE_LIMIT_WINDOW_S
         self._timestamps: deque[float] = deque()
         self._blocked_until: float = 0.0
+        self._blocked_wait_logged: bool = False
         self._rate_limit_blocked_until: float = 0.0
         self._rate_limit_streak: int = 0
         self._clean_windows: int = 0
@@ -124,47 +168,48 @@ class _EventPacer:
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
-    async def acquire(self, remaining: int) -> int:
-        """Wait until the next chunk fits the Event budget and return how many events to send."""
-        loop = asyncio.get_running_loop()
-        if self._lock is None or self._lock_loop is not loop:
-            self._lock = asyncio.Lock()
-            self._lock_loop = loop
-        async with self._lock:
-            while True:
-                limit = self._limit
-                if limit is None:
-                    return min(remaining, MAX_EVENTS_PER_REQUEST)
-                now = time.monotonic()
-                if now < self._blocked_until:
-                    wait = self._blocked_until - now
-                    logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, remaining)
-                    await asyncio.sleep(wait)
-                    continue
-                window = self._pace_window
-                cutoff = now - window
-                while self._timestamps and self._timestamps[0] <= cutoff:
-                    self._timestamps.popleft()
-                take = min(remaining, MAX_EVENTS_PER_REQUEST, limit)
-                if len(self._timestamps) + take <= limit:
-                    self._timestamps.extend([now] * take)
-                    return take
-                needed = len(self._timestamps) + take - limit
-                expire_idx = min(needed, len(self._timestamps)) - 1
-                wait = max(0.0, self._timestamps[expire_idx] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
-                logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, take)
-                await asyncio.sleep(wait)
-
-    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
-        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count, returning
-        the active cooldown wait in seconds when ``rate_limited`` is true (else ``0.0``)."""
+    def try_acquire(self, remaining: int) -> tuple[int, float, int, bool]:
+        """Non-blocking budget check returning ``(take, wait_s, events_for_log, first_blocked_wait)``."""
+        limit = self._limit
+        if limit is None:
+            return min(remaining, MAX_EVENTS_PER_REQUEST), 0.0, 0, False
         now = time.monotonic()
-        raw_rate_limit = getattr(batch, "rate_limit", None)
-        header = raw_rate_limit if raw_rate_limit is not None and raw_rate_limit.limit > 0 else None
-        if header is not None:
-            self._cap = int(header.limit)
-            if header.window > 0:
-                self._window = float(header.window)
+        if now < self._blocked_until:
+            first_blocked = not self._blocked_wait_logged
+            self._blocked_wait_logged = True
+            return 0, self._blocked_until - now, remaining, first_blocked
+        window = self._pace_window
+        cutoff = now - window
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+        take = min(remaining, MAX_EVENTS_PER_REQUEST, limit)
+        if len(self._timestamps) + take <= limit:
+            self._timestamps.extend([now] * take)
+            return take, 0.0, 0, False
+        needed = len(self._timestamps) + take - limit
+        expire_idx = min(needed, len(self._timestamps)) - 1
+        wait = max(0.0, self._timestamps[expire_idx] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
+        return 0, wait, take, False
+
+    def record(
+        self,
+        rate_limited: bool,
+        ok_count: int,
+        sent_count: int,
+        header_limit: int | None = None,
+        header_remaining: int | None = None,
+        header_reset: float | None = None,
+        header_window: float | None = None,
+    ) -> float:
+        """Update the Event limit and cooldown from scalar observation fields, returning the active cooldown wait in
+        seconds when ``rate_limited`` is true (else ``0.0``)."""
+        now = time.monotonic()
+        has_header = header_limit is not None and header_limit > 0
+        if has_header:
+            assert header_limit is not None
+            self._cap = header_limit
+            if header_window is not None and header_window > 0:
+                self._window = header_window
                 if self._pace_window < self._window:
                     self._pace_window = self._window
 
@@ -175,8 +220,7 @@ class _EventPacer:
             self._last_clean_window = None
             self._rate_limit_streak += 1
             was_unlimited = self._limit is None
-            sent_count = len(getattr(batch, "results", ()))
-            if header is not None:
+            if has_header:
                 if was_unlimited and sent_count > self._cap:
                     self._limit = self._cap
                     jitter_max = _PACER_JITTER_RANGE_S[1]
@@ -188,7 +232,7 @@ class _EventPacer:
                     else:
                         self._pace_window = min(_MAX_RETRY_DELAY_S, self._pace_window * 2.0)
                     jitter_max = min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
-                base_wait = float(header.reset) if header.reset > 0 else self._window
+                base_wait = header_reset if header_reset is not None and header_reset > 0 else self._window
             else:
                 if was_unlimited:
                     self._limit = max(1, ok_count)
@@ -205,11 +249,13 @@ class _EventPacer:
             wait_base = self._pace_window if self._pace_window > self._window else base_wait
             cooldown = wait_base + random.uniform(_PACER_JITTER_RANGE_S[0], jitter_max)
             self._rate_limit_blocked_until = now + cooldown
-            self._blocked_until = max(self._blocked_until, self._rate_limit_blocked_until)
+            if self._rate_limit_blocked_until > self._blocked_until:
+                self._blocked_until = self._rate_limit_blocked_until
+                self._blocked_wait_logged = False
             self._timestamps.clear()
             return cooldown
 
-        if header is not None and self._limit is None:
+        if has_header and self._limit is None:
             self._limit = self._cap
 
         if self._limit is not None and now >= self._rate_limit_blocked_until:
@@ -225,23 +271,92 @@ class _EventPacer:
                     elif self._limit < self._cap:
                         self._limit = min(self._cap, self._limit + 1)
 
-        if header is not None:
-            if header.remaining == 0:
-                reset = float(header.reset) if header.reset > 0 else self._window
-                self._blocked_until = max(self._blocked_until, now + reset + random.uniform(*_PACER_JITTER_RANGE_S))
+        if has_header:
+            assert header_limit is not None and header_remaining is not None
+            if header_remaining == 0:
+                reset = header_reset if header_reset is not None and header_reset > 0 else self._window
+                new_blocked = now + reset + random.uniform(*_PACER_JITTER_RANGE_S)
+                if new_blocked > self._blocked_until:
+                    self._blocked_until = new_blocked
+                    self._blocked_wait_logged = False
                 self._timestamps.clear()
             elif now >= self._blocked_until:
                 cutoff = now - self._pace_window
                 while self._timestamps and self._timestamps[0] <= cutoff:
                     self._timestamps.popleft()
-                missing = max(0, int(header.limit) - int(header.remaining)) - len(self._timestamps)
+                missing = max(0, header_limit - header_remaining) - len(self._timestamps)
                 if missing > 0:
                     self._timestamps.extend([now] * missing)
         return 0.0
 
+    async def acquire(self, remaining: int) -> int:
+        """Wait until the next chunk fits the Event budget and return how many events to send."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        async with self._lock:
+            while True:
+                take, wait, events, first_blocked = self.try_acquire(remaining)
+                if take > 0:
+                    return take
+                _log_throttle_wait(wait, events, first_blocked=first_blocked)
+                await asyncio.sleep(wait)
 
-def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
-    key = (region, hashlib.sha256(api_key.encode()).digest())
+    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count."""
+        return self.record(*_extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count))
+
+    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+        return self.observe(batch, rate_limited=rate_limited, ok_count=ok_count)
+
+
+# Zero CPUs keeps the pacer off the environment actor pool's slots; single-threaded sync calls keep state atomic.
+_RemoteEventPacer = ray.remote(num_cpus=0, max_restarts=-1)(_EventPacer)
+
+
+def _get_or_create_ray_pacer(name: str, namespace: str) -> Any:
+    try:
+        return ray.get_actor(name, namespace=namespace)
+    except ValueError:
+        return _RemoteEventPacer.options(name=name, namespace=namespace, get_if_exists=True).remote()
+
+
+class _RayEventPacer:
+    """Client proxy for a named :data:`_RemoteEventPacer` actor shared across Ray processes in the run's namespace."""
+
+    def __init__(self, name: str, namespace: str) -> None:
+        self._name = name
+        self._namespace = namespace
+        self._actor = _get_or_create_ray_pacer(name, namespace)
+
+    async def acquire(self, remaining: int) -> int:
+        while True:
+            take, wait, events, first_blocked = await self._call("try_acquire", remaining)
+            if take > 0:
+                return take
+            _log_throttle_wait(wait, events, first_blocked=first_blocked)
+            await asyncio.sleep(wait)
+
+    async def report(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+        obs = _extract_observation(batch, rate_limited=rate_limited, ok_count=ok_count)
+        return float(await self._call("record", *obs))
+
+    async def _call(self, method: str, *args: Any) -> Any:
+        try:
+            return await getattr(self._actor, method).remote(*args)
+        except RayActorError:
+            self._actor = _get_or_create_ray_pacer(self._name, self._namespace)
+            return await getattr(self._actor, method).remote(*args)
+
+
+def _resolve_pacer(region: str, api_key: str) -> _EventPacer | _RayEventPacer:
+    key_hash = hashlib.sha256(api_key.encode()).digest()
+    if ray.is_initialized():
+        namespace = ray.get_runtime_context().namespace
+        name = f"{_RAY_PACER_ACTOR_PREFIX}-{region}-{key_hash.hex()}"
+        return _RayEventPacer(name, namespace)
+    key = (region, key_hash)
     pacer = _pacers.get(key)
     if pacer is None:
         pacer = _EventPacer()
@@ -261,7 +376,7 @@ class WhiteCircleScorer(Scorer):
     def __init__(self, term: WhiteCircleTerm):
         super().__init__(term)
         self._wc = require_whitecircle()
-        self._pacer = _resolve_pacer(term.region, _api_key())
+        self._pacer: _EventPacerProtocol = _resolve_pacer(term.region, _api_key())
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
@@ -316,7 +431,7 @@ class WhiteCircleScorer(Scorer):
                         chunk = events[idx : idx + take]
                         batch = await client.events.check_many(chunk, external_session_id=session)
                         rate_limited = [result for result in batch.results if _is_rate_limited(result)]
-                        cooldown = self._pacer.observe(
+                        cooldown = await self._pacer.report(
                             batch,
                             rate_limited=bool(rate_limited),
                             ok_count=len(batch.results) - len(rate_limited),
@@ -325,7 +440,7 @@ class WhiteCircleScorer(Scorer):
                             if attempt >= self.term.max_retries:
                                 note = next((result.note for result in rate_limited if result.note), None)
                                 raise ValueError(f"no verdict (status 'failed'): {note}")
-                            logger.info(
+                            logger.warning(
                                 "%s: rate-limited on %d/%d events; resending %d events (attempt %d/%d, wait %.2fs)",
                                 self.term.owner,
                                 len(rate_limited),
