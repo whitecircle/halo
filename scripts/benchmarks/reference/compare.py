@@ -1,8 +1,8 @@
 """The reference-benchmark driver: its command line and how ``list``, ``show``, ``data``, ``run``, ``measure``, ``rl``
 and ``report`` put a row's data, launches and verdict together. Run inside the Halo container from your checkout:
 ``python scripts/benchmarks/reference/compare.py list | show <row> | data <row> | run <row> [...] | measure <row> [...]
-| rl <row> [...] | report <dir>``. The driver imports torch only to count GPUs and Halo only for its environment and
-CPU helpers; the training, data and preparation code runs in the processes it launches."""
+| rl <row> [...] | report <dir>``. The driver imports torch only to count GPUs, and nothing of Halo: the training, data
+and preparation code runs in the processes it launches, each in its own tree."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # `python scripts/benchmarks/reference/compare.py` puts only this folder on the import path.
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-# The driver imports from the head's checkout, and bytecode it cached there would start the head's launches sooner
-# than the base's, which find none.
+# The driver imports the head's kit, and bytecode it cached there would start the head's launches sooner than the
+# base's, which find none.
 sys.dont_write_bytecode = True
 
 from scripts.benchmarks.reference import rl_metrics  # noqa: E402
@@ -58,10 +58,13 @@ from scripts.benchmarks.reference.provenance import (  # noqa: E402
     KIT_PATH,
     REQUIRED_KIT_FILES,
     create_base_tree,
+    directory_changes,
+    directory_stats,
     ensure_git_trusts_checkout,
     entry_sha256,
     file_sha256,
     head_state,
+    interpreter_directories,
     kit_files,
     kit_fingerprint,
     require_data,
@@ -80,6 +83,7 @@ from scripts.benchmarks.reference.rows import (  # noqa: E402
     resolve_points,
     resolve_root,
     resolve_row_points,
+    resolve_tree_script,
     row_point_label,
     sample_path,
     select_points,
@@ -92,6 +96,8 @@ LAUNCH_TIMEOUT_S = 1800
 # `measure` writes its result here in --out and prints it on its last stdout line after this prefix.
 MEASURE_RESULT = "measure.json"
 RESULT_PREFIX = "REFERENCE_RESULT "
+# In a run's --out: the interpreter's directories as the run first found them.
+INTERPRETER_RECORD = "interpreter.json"
 
 
 def launch_plan(points: Sequence[Point], repeats: int) -> list[tuple[Point, str, int]]:
@@ -112,29 +118,31 @@ def launch_count(points: Sequence[Point], repeats: int, max_batch_probe: int) ->
     return len(points) * repeats * len(SIDES), max_batch_probe * sum(point.batch == "max" for point in points)
 
 
-def build_data(root: Path, row: Mapping, lengths: Sequence[int]) -> dict[str, str]:
-    """Build the row's data under ``root`` with this tree's kit, then return :func:`require_data`'s sha256s: the
-    canonical rows at ``lengths`` (``data.py``), or a preparation row's text sample (``preparation.py fetch``). Both
-    need the Hub and run with no GPU visible; a build that fails raises SystemExit."""
+def build_data(root: Path, row: Mapping, lengths: Sequence[int], tree: Path) -> dict[str, str]:
+    """Build the row's data under ``root`` with ``tree``'s own kit and Halo, then return :func:`require_data`'s
+    sha256s: the canonical rows at ``lengths`` (``data.py``), or a preparation row's text sample (``preparation.py
+    fetch``). Both need the Hub and run with no GPU visible; a build that fails raises SystemExit."""
     if row["launcher"] == "preparation":
-        rows = row["dataset"]["rows"]
-        command = [sys.executable, str(PREPARATION_SCRIPT), "fetch", str(sample_path(root, row)), f"--rows={rows}"]
+        rows, script = row["dataset"]["rows"], resolve_tree_script(tree, PREPARATION_SCRIPT)
+        command = [sys.executable, str(script), "fetch", str(sample_path(root, row)), f"--rows={rows}"]
     else:
-        command = [sys.executable, str(DATA_SCRIPT), row["id"], f"--root={root}", *(f"--seq={n}" for n in lengths)]
+        script = resolve_tree_script(tree, DATA_SCRIPT)
+        command = [sys.executable, str(script), row["id"], f"--root={root}", *(f"--seq={n}" for n in lengths)]
     # With a GPU visible, the build opens a CUDA context on GPU 0 that it never uses. It writes no bytecode, as no
     # launch does.
-    environment = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
-    if code := subprocess.run(command, cwd=REPO_ROOT, env=environment, check=False).returncode:
+    environment = {**os.environ, "PYTHONPATH": str(tree), "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    if code := subprocess.run(command, cwd=tree, env=environment, check=False).returncode:
         raise SystemExit(f"building the data of {row['id']} failed with exit status {code}; its output is above")
     return require_data(root, row, lengths)
 
 
-def ensure_data(root: Path, row: Mapping, lengths: Sequence[int]) -> dict[str, str]:
-    """:func:`require_data`, building the data first when it is missing; data that differs from its record raises."""
+def ensure_data(root: Path, row: Mapping, lengths: Sequence[int], tree: Path) -> dict[str, str]:
+    """:func:`require_data`, building the data with ``tree`` first when it is missing (:func:`build_data`); data that
+    differs from its record raises."""
     try:
         return require_data(root, row, lengths)
     except FileNotFoundError:
-        return build_data(root, row, lengths)
+        return build_data(root, row, lengths, tree)
 
 
 def resolve_base_commit(given: str | None, environ: Mapping[str, str]) -> str:
@@ -259,6 +267,25 @@ def _inputs_changed(
     return problems
 
 
+def _interpreter_baseline(out: Path) -> dict[str, tuple[int, int]]:
+    """The interpreter's directories as the run in ``out`` first found them (:func:`directory_stats`), recorded there
+    on its first start. A resumed run holds its launches to that record and raises when they differ from it already,
+    so a file a stopped run's launch wrote there still fails the run."""
+    record = out / INTERPRETER_RECORD
+    if not record.is_file():
+        out.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(stats := directory_stats(interpreter_directories())))
+        return stats
+    recorded = {path: tuple(stat) for path, stat in json.loads(record.read_text()).items()}
+    if changes := directory_changes(recorded, interpreter_directories()):
+        raise RuntimeError(
+            f"the directories every launch imports from changed since the run in {out} first started: "
+            f"{', '.join(changes[:10])}. A launch of that run may have written there, and every later launch would run "
+            "it: run again with a new --out, in a fresh container"
+        )
+    return recorded
+
+
 def run(args) -> int:
     started = time.monotonic()
     if args.repeats < MIN_REPEATS:
@@ -279,9 +306,10 @@ def run(args) -> int:
         "base, head and kit finished is read back."
     )
     lengths = sorted({point.seq for point in selected})
-    data_sha256 = ensure_data(root, row, lengths)
     base_tree, kit = _base_tree_and_kit(base_commit, root, row["config"])
     exported = tree_file_digests(base_tree)
+    # Built by the base, so the head cannot shape what both sides train.
+    data_sha256 = ensure_data(root, row, lengths, base_tree)
     head = head_state(REPO_ROOT, exclude=(root, out))
     template = (REPO_ROOT / row["config"]).read_text()
     job = Job(
@@ -296,6 +324,7 @@ def run(args) -> int:
         repo=REPO_ROOT,
         head=head,
         base_digests=exported,
+        interpreter_stats=_interpreter_baseline(out),
         model_dir=resolve_model_dir(row),
         warm_up=resolve_warm_up(row),
     )
@@ -417,7 +446,7 @@ def measure(args) -> int:
     out = Path(args.out).absolute() if args.out else root / "measure" / row["id"] / point.key
     (out / MEASURE_RESULT).unlink(missing_ok=True)
     try:
-        data_sha256 = ensure_data(root, row, [point.seq])
+        data_sha256 = ensure_data(root, row, [point.seq], REPO_ROOT)
         model_dir = resolve_model_dir(row)
     except (OSError, ValueError) as error:
         raise SystemExit(f"{row['id']}: the data or the tokenizer files are not usable: {error}") from error
@@ -607,7 +636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if row["launcher"] == "preparation" and args.seq:
             raise SystemExit(f"{row['id']} has no lengths: its data is one text sample")
         lengths = args.seq or sorted({point.seq for point in resolve_row_points(row)})
-        for name, sha in build_data(_open_root(args.root), row, lengths).items():
+        for name, sha in build_data(_open_root(args.root), row, lengths, REPO_ROOT).items():
             print(f"[compare] {row['id']} {name}: sha256 {sha}")
         return 0
     if args.command == "run":
