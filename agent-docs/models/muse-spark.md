@@ -159,7 +159,7 @@ Full fine-tuning is not refused, and it does not fit one node: at EP8 it loads, 
 
 ## Serving
 
-Neither pinned engine registers a Muse Spark class: `UNSERVABLE_MODEL_TYPES` on both weight-sync clients lists `muse_spark` and `muse_spark_text`, so online and environmental GRPO refuse off `config.json` before the load ([engine table](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). vLLM's Inkling 2 build (`halo:vllm-0.1.dev25249`) registers the class, but no client routes the family there. That build refuses LoRA on its MoE, and on Blackwell it runs bf16 experts on a backend that repacks them.
+Neither pinned engine registers a Muse Spark class: `UNSERVABLE_MODEL_TYPES` on both weight-sync clients lists `muse_spark` and `muse_spark_text`, so online and environmental GRPO refuse off `config.json` before the load ([engine table](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). vLLM's Inkling 2 build (`halo:vllm-0.34.0rc1.dev1133`) registers the class, but no client routes the family there.
 
 ## Tests
 
