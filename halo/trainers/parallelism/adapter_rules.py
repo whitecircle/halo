@@ -3,15 +3,20 @@
 from peft import PeftModel
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import AuxiliaryTrainingWrapper
+from torch import nn
 from torch.distributed.fsdp import FSDPModule
 
 from halo.checkpoint.parallel.adapters import live_adapter_tensors
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import fsdp2_param_groups
+from halo.distributed.tensor_parallel.lora import validate_native_tp_lora_config, validate_native_tp_lora_model
 from halo.log import KEY_PREVIEW_COUNT
+from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.tokenizer_setup import vocabulary_grown
+from halo.models.introspection.config_access import config_sources
 from halo.models.introspection.unwrapping import find_peft_model
+from halo.models.moe.config_fields import has_routed_experts
 from halo.models.peft_adapters import lora_adapted_tied_embeddings, lora_fold_targets, tuner_adapter_param_ids
 
 
@@ -166,10 +171,41 @@ def reject_unrealized_expert_lora(model, expert_lora) -> None:
         )
 
 
-def reject_lora_under_tp(model) -> None:
-    """PEFT's adapters are plain tensors outside the TP graph: the replicated matrix diverges and the sharded one is
-    corrupted by the TP grad sync. Native expert adapters are no tuner layer, and every TP gate skips them by
-    identity."""
+def validate_tp_lora_scope(model, config, *, sft: bool) -> None:
+    """Admit only native dense SFT adapters on an unquantized, pure TP layout with DP=1."""
+    if not isinstance(model, nn.Module):
+        raise ValueError("Native TP LoRA needs a preloaded HF-native TP model, not a model ID.")
+    if (
+        not sft
+        or config.data_parallel_size != 1
+        or config.ep_size != 1
+        or config.is_expert_tp_mode
+        or config.is_cp_mode
+        or config.is_pp_mode
+        or model_has_expert_lora(model)
+        or any(has_routed_experts(source) for source in config_sources(getattr(model, "config", None)))
+    ):
+        raise ValueError(
+            "LoRA/PEFT adapters are not supported with Tensor Parallelism (tensor_parallel_size > 1) "
+            "for this trainer or layout. Native PEFT TP LoRA requires dense SFT, DP=1, "
+            "and no EP, ETP, CP or PP."
+        )
+    if is_kbit_quantized(model) or getattr(model, "hf_quantizer", None) is not None:
+        raise ValueError("Native TP LoRA requires an ordinary floating-point base model, not a quantized base.")
+
+
+def validate_tp_lora_request(model, peft_config, config, *, sft: bool) -> None:
+    """Check a trainer-supplied adapter before TRL injects it into a TP model."""
+    if peft_config is None or not config.is_tp_mode:
+        return
+    validate_tp_lora_scope(model, config, sft=sft)
+    if isinstance(model, PeftModel):
+        raise ValueError("Pass either a PEFT-wrapped TP model or peft_config, not both.")
+    validate_native_tp_lora_config(model, peft_config, tp_size=config.tp_size)
+
+
+def reject_lora_under_tp(model, config=None, *, sft: bool = False) -> None:
+    """Refuse TP adapters outside the validated native dense SFT path."""
     if model_has_expert_lora(model):
         raise ValueError(
             "Native EP expert LoRA is not supported with Tensor Parallelism (tensor_parallel_size > 1).\n"
@@ -183,6 +219,10 @@ def reject_lora_under_tp(model) -> None:
             "  - full fine-tuning under EP+TP (no adapters)"
         )
     if not isinstance(model, PeftModel) and not tuner_adapter_param_ids(model):
+        return
+    if config is not None and sft:
+        validate_tp_lora_scope(model, config, sft=True)
+        validate_native_tp_lora_model(model, tp_size=config.tp_size)
         return
     raise ValueError(
         "LoRA/PEFT adapters are not supported with Tensor Parallelism (tensor_parallel_size > 1).\n"

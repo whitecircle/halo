@@ -458,9 +458,10 @@ base reads it at that commit ([PEFT → Merging adapters](../optimization/peft.m
 | **EP** | Attention adapters + native grouped expert adapters | Save rank | Yes (expert gather) |
 | **ETP** | Attention adapters only — expert LoRA is rejected at config time under `expert_tp_size > 1` | Save rank | Yes |
 | **FSDP2** | DTensors (sharded across DP mesh) | Global rank 0 (shared FS) / local rank 0 | Yes |
+| **Dense SFT + pure TP** | Native PEFT TP factors, gathered into portable adapter weights | Save rank | Yes |
 | **QLoRA + CP** | Regular tensors (no DTensor adapters) | Save rank | No |
 
-LoRA is rejected at construction under TP / EP+TP. The saver checks for DTensor adapters before the CP branch, so
+LoRA is rejected at construction under EP+TP and outside dense SFT on pure TP with DP=1. The saver checks for DTensor adapters before the CP branch, so
 LoRA+CP, at any data-parallel size, holds FSDP2-sharded DTensor adapters (a CP run is wrapped over the whole rank
 block) and routes through the FSDP2 path; only QLoRA+CP takes the collective-free CP branch. Under EP the native grouped expert
 adapters are gathered into the same `adapter_model.safetensors`; a directory holding them carries a `peft_type`

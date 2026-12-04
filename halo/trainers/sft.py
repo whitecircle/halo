@@ -25,10 +25,11 @@ from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config,
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.parallelism.adapter_rules import validate_tp_lora_request
 
 logger = logging.getLogger(__name__)
 
-_CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+_CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset", "peft_config")
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -117,6 +118,7 @@ def _record_loss_metrics(
 class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     SUPPORTS_CP = True
     SUPPORTS_HYBRID_CP = True
+    SUPPORTS_TP_LORA = True
     # Canonical last-stage loss; the PP-incompatible knobs are rejected in _split_pipeline_stage.
     PP_REFUSAL = None
     SUPPORTS_LOWP_PRECISION = True
@@ -135,6 +137,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         kwargs = self._init_distributed_config(kwargs, ctor_args=args, ctor_positions=_CTOR_POSITIONS)
         collator = get_ctor_arg(args, kwargs, "data_collator", _CTOR_POSITIONS)
         reject_cp_packed_collator(collator, is_cp_mode=self.parallelism_config.is_cp_mode)
+        validate_tp_lora_request(
+            get_ctor_arg(args, kwargs, "model", _CTOR_POSITIONS),
+            get_ctor_arg(args, kwargs, "peft_config", _CTOR_POSITIONS),
+            self.parallelism_config,
+            sft=self.SUPPORTS_TP_LORA,
+        )
         args, kwargs, rows = _hand_trl_a_row_stand_in(args, kwargs)
         super().__init__(*args, **kwargs)
         if rows is not None:

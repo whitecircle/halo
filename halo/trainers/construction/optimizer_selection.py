@@ -52,6 +52,7 @@ def build_optimizer(
     bf16_optimizer: bool,
     config,
     has_ep_layers: bool,
+    mixed_tp_lora: bool = False,
     get_optimizer_cls_and_kwargs,
 ):
     """The toolkit's optimizer for this run, or ``None`` where the base Trainer's stock build applies."""
@@ -60,7 +61,7 @@ def build_optimizer(
         return adamw_bf16_optimizer_from_args(model, args, decay_parameters)
     if optim in NAMED_OPTIMIZER_BUILDERS:
         return NAMED_OPTIMIZER_BUILDERS[optim][0](model, args, decay_parameters)
-    # Stock SGD's foreach cannot mix FSDP2 DTensors with plain EP tensors; kept narrow to spare other optims.
-    if config.fp32_non_ep_params or (optim == "sgd" and has_ep_layers):
+    # Foreach/fused updates cannot mix DTensors with plain EP weights or native TP LoRA factors.
+    if config.fp32_non_ep_params or (optim == "sgd" and has_ep_layers) or mixed_tp_lora:
         return build_tensor_type_grouped_optimizer(model, args, decay_parameters, get_optimizer_cls_and_kwargs)
     return None

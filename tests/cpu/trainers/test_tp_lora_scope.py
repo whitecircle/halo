@@ -1,0 +1,64 @@
+"""Native TP LoRA is admitted only for dense, unquantized SFT with one TP replica."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch.nn as nn
+
+from halo.trainers.parallelism.adapter_rules import validate_tp_lora_scope
+
+
+def _model(*, experts=0):
+    model = nn.Module()
+    model.q_proj = nn.Linear(8, 8)
+    model.config = SimpleNamespace(num_experts=experts)
+    return model
+
+
+def _config(**overrides):
+    values = {
+        "data_parallel_size": 1,
+        "ep_size": 1,
+        "is_expert_tp_mode": False,
+        "is_cp_mode": False,
+        "is_pp_mode": False,
+    }
+    return SimpleNamespace(**(values | overrides))
+
+
+def test_dense_sft_pure_tp_scope_is_admitted():
+    validate_tp_lora_scope(_model(), _config(), sft=True)
+
+
+@pytest.mark.parametrize(
+    "axis",
+    [
+        {"data_parallel_size": 2},
+        {"ep_size": 2},
+        {"is_expert_tp_mode": True},
+        {"is_cp_mode": True},
+        {"is_pp_mode": True},
+    ],
+)
+def test_other_parallel_axes_are_refused(axis):
+    with pytest.raises(ValueError, match="dense SFT, DP=1"):
+        validate_tp_lora_scope(_model(), _config(**axis), sft=True)
+
+
+def test_other_trainers_and_moe_are_refused():
+    for model, sft in ((_model(), False), (_model(experts=4), True)):
+        with pytest.raises(ValueError, match="dense SFT, DP=1"):
+            validate_tp_lora_scope(model, _config(), sft=sft)
+
+
+def test_model_id_and_quantized_base_are_refused():
+    with pytest.raises(ValueError, match="preloaded"):
+        validate_tp_lora_scope("some/model", _config(), sft=True)
+    model = _model()
+    model.is_loaded_in_4bit = True
+    with pytest.raises(ValueError, match="floating-point"):
+        validate_tp_lora_scope(model, _config(), sft=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
