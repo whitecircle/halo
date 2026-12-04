@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from packaging.version import Version
 
 from tests.common.repo import REPO_ROOT, load_script_module
 
@@ -237,9 +238,8 @@ def _exemption(statement: Statement, pins: set[str]) -> str | None:
     """Why a number that is not the pin is legitimate anyway, or ``None`` if it is drift."""
     if (statement.package, statement.version) in ALLOWED_EXCEPTIONS:
         return ALLOWED_EXCEPTIONS[statement.package, statement.version]
-    # ``version_code`` is the lock's own version→int encoding: monotone, and it stops at a local
-    # suffix (``.post1``) the way a comparison must.
-    if nccl_pin.version_code(statement.version) > max(nccl_pin.version_code(pin) for pin in pins):
+    # A historical release cannot sort after the pin, including its prerelease and development suffixes.
+    if Version(statement.version) > max(Version(pin) for pin in pins):
         return None  # nothing is history about a release this stack has not reached
     return next((reason for form, reason in HISTORICAL_FORMS.items() if _form_matches(form, statement)), None)
 
@@ -383,6 +383,20 @@ def test_image_tags_exempt_only_attributed_past_builds(tmp_path, monkeypatch, st
     else:
         with pytest.raises(AssertionError, match="image tags disagree with the Dockerfile ARG"):
             test_image_tags_agree_with_the_dockerfile_args()
+
+
+@pytest.mark.parametrize(
+    ("version", "accepted"),
+    [
+        ("0.34.0rc1.dev1132", True),
+        ("0.34.0rc1.dev1134", False),
+        ("0.34.0", False),
+    ],
+)
+def test_historical_exemption_orders_prerelease_builds(version, accepted):
+    line = f"Measured on halo:vllm-{version}."
+    statement = Statement("vllm", version, Path("benchmark.md"), 1, line, line, line.index(version))
+    assert bool(_exemption(statement, {"0.34.0rc1.dev1133"})) is accepted
 
 
 def test_ruff_is_pinned_once_in_the_lock():
