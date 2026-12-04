@@ -27,6 +27,7 @@ from halo.data.pipeline.preferences import (
     MARGIN_COLUMN,
     VLM_PREFERENCE_COLUMNS,
     render_vlm_preference_row,
+    retype_reward_replies,
     vlm_preference_features,
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
@@ -102,10 +103,12 @@ class DistributedRewardTrainer(DistributedTrainerMixin, TRLDatasetPrepMixin, Rew
         self._configure_distributed_modes()
 
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name: str):
-        """Renders both sides whole, keeping images as PIL objects, since tokenizing before placeholder expansion would
-        not match the batch. Through ``self._processor``, as the base ctor's inner tokenizer cannot expand
-        placeholders."""
+        """COLLECTIVE. A text split goes to TRL's preparation with its reply columns typed by
+        :func:`retype_reward_replies` to hold the prompt TRL's tokenize map writes into them. A VLM split renders both
+        sides whole, keeping images as PIL objects, since tokenizing before placeholder expansion would not match the
+        batch. Through ``self._processor``, as the base ctor's inner tokenizer cannot expand placeholders."""
         if not self._is_vlm:
+            dataset = retype_reward_replies(dataset, dataset_name)
             return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
         processor = self._processor
         if isinstance(dataset, IterableDataset):
