@@ -35,12 +35,13 @@ from halo.checkpoint.parallel.completeness import mark_resume_adapter_complete
 from halo.checkpoint.parallel.context import CheckpointContext
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.checkpoint.sidecars import write_training_provenance
-from halo.checkpoint.weights_source import weights_read_at
+from halo.checkpoint.weights_source import has_drawn_weights, weights_read_at
 from halo.checkpoint.writing import adapter_save_dtype_caster
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     expert_lora_checkpoint_shapes,
     gather_expert_lora_adapters,
     load_expert_lora_adapters,
+    model_has_expert_lora,
 )
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
@@ -147,10 +148,30 @@ def _adapter_file_state(ctx: CheckpointContext, state: dict) -> dict:
     return {key: cast(key, t) for key, t in state.items()}
 
 
+def reject_adapters_over_drawn_weights(model) -> None:
+    """Refuse PEFT or native expert adapters on a model whose base ``load_distributed_model`` drew
+    (``init_from_scratch``): no file holds the draw, and the adapter's config would name the pretrained checkpoint the
+    run took its config from, which every merge and engine would then apply it to. Rank-uniform, as every rank's loader
+    stamps alike."""
+    if not has_drawn_weights(model) or (find_peft_model(model) is None and not model_has_expert_lora(model)):
+        return
+    base = getattr(base_transformers_model(model).config, "_name_or_path", None)
+    raise ValueError(
+        f"Adapters over weights load_distributed_model drew (init_from_scratch) have no base checkpoint: no file "
+        f"holds the draw, and their adapter_config.json would name {base!r}, so the merge tools and the engines would "
+        f"apply them to those pretrained weights instead. Train the draw in full without adapters, or train the "
+        f"adapters over a saved draw: build_keyed_model at the run's seed, save_pretrained it, and load that directory "
+        f"without init_from_scratch, which the adapter then names. PEFT adapters already trained over this draw fold "
+        f"into it with merge_and_unload(), and that model saves as full weights."
+    )
+
+
 def save_peft_adapters(ctx: CheckpointContext, output_dir: str) -> None:
     """COLLECTIVE: write the PeftModel's adapters, provenance and model card; only the save rank writes. PEFT's own
     ``save_pretrained`` does it unless DTensor adapters need resolving, a CP run's keys need respelling for a non-CP
-    reload, or a mixed run's expert adapters join the attention ones in one file stock PEFT refuses."""
+    reload, or a mixed run's expert adapters join the attention ones in one file stock PEFT refuses. Raises before any
+    write or collective for adapters over drawn weights."""
+    reject_adapters_over_drawn_weights(ctx.model)
     peft_model = find_peft_model(ctx.model)
     _record_base(peft_model)
     peft_config = peft_model.peft_config["default"]
@@ -206,7 +227,8 @@ def save_peft_adapters(ctx: CheckpointContext, output_dir: str) -> None:
 def save_expert_lora_adapters(ctx: CheckpointContext, output_dir: str) -> None:
     """COLLECTIVE: write the native EP grouped-LoRA adapters as a standalone checkpoint without the frozen base, at the
     save dtype or, in a training checkpoint whose fp32 adapters must resume unrounded, the live one, with the run's
-    provenance beside them."""
+    provenance beside them. Raises before any write or collective for adapters over drawn weights."""
+    reject_adapters_over_drawn_weights(ctx.model)
     model = unwrap_toolkit_wrappers(ctx.model)  # a wrapper walk would prefix every adapter key
     fs_aware_makedirs(output_dir)
     # Collective on every rank; only the writer keeps the result, else one host holds local_ranks copies.
