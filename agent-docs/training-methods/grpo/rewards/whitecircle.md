@@ -64,14 +64,14 @@ for a separate fault, so that one fault matches one item.
 
 ## Request
 
-- Halo sends one request per completion under a new `external_session_id`: the prompt turns and then the completion
-  turns, as events in order. The API evaluates each event with the events before it as context, and never with the
-  conversation of another completion.
+- Halo sends each completion under a new `external_session_id`: the prompt turns and then the completion turns, as
+  events in order. The API evaluates each event with the events before it as context, and never with the conversation
+  of another completion.
 - `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
-- A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events (or fewer once a lower project Event limit is observed) under the same session.
+- Each request carries at most 50 events (the API limit per request), or fewer once a lower per-second project Event
+  limit is learned, sent in consecutive requests under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -79,13 +79,15 @@ for a separate fault, so that one fault matches one item.
   scorer raises an error.
 - Requests go only to `https://us.whitecircle.com` or `https://eu.whitecircle.com`; there is no URL option, and the
   term's explicit `region` and `environment_id` override `WHITECIRCLE_BASE_URL`, `WHITECIRCLE_REGION` and
-  `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per completion and term, and message
-  text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its tool-call
-  arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns' reasoning are
-  not sent.
-- Each term sends its own request for each completion, plus one more for every further 50 events, and the request
-  names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
-  own. Three terms on one environment check each completion three times against the whole set.
+  `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per attempt of a completion and term,
+  and message text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its
+  tool-call arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns'
+  reasoning are not sent.
+- Each term sends each completion on its own, in chunks of at most 50 events (or sized to the learned Event limit when
+  lower). A rate-limited resend sends every Event of the conversation again under a fresh session id, so a term sends at
+  most `(max_retries + 1)` × the conversation's Events. Requests name no policies: the API checks every policy that the
+  environment's conditions select, and the term then reads its own. Three terms on one environment check each completion
+  three times against the whole set.
 
 ## Options
 
@@ -121,17 +123,19 @@ Projects with a per-second Event limit count every Event sent to `POST /api/even
 all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
 `status: failed` and a `Rate limit exceeded` note. Because the batch endpoint evaluates a request's Events concurrently,
 a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
-attempt's results and paces that process's scorers for the same region and API key with jittered waits, smaller chunks,
-and AIMD rate halving. It then resends the whole completion under a fresh `external_session_id` up to `max_retries`
-times. Both SDK HTTP retries and per-Event resends nest within the completion deadline.
+attempt's results and paces scorers for that region and API key with jittered waits, smaller chunks, and AIMD rate
+halving. The first wait of each blocked window and every resend log at `WARNING`; per-wait detail logs at `INFO`. Halo
+then resends the whole completion under a fresh `external_session_id` up to `max_retries` times, sending at most
+`(max_retries + 1)` × the conversation's Events per term. Both SDK HTTP retries and per-Event resends nest within the
+completion deadline.
 
-Pacing is per process, keyed on region and API key: multiple `whitecircle` terms on one trainer rank share a pacer,
-while separate trainer ranks do not coordinate. On the environment arm, each `EnvironmentActor` runs in its own process
-and paces on its own, so actors do not coordinate and `max_concurrency` bounds only one actor's scorer. On a
-rate-limited project, lower `max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where
-possible, and raise `max_retries` (and `episode_timeout` on the environment arm) for long conversations. On a low
-project limit, multi-rank and multi-actor runs need a higher `max_retries` or a higher Event limit to avoid dropped
-completions.
+When Ray is initialized, scorers obtain a named Ray pacer actor per region and API-key hash in the run's namespace. Its
+lifetime is tied to the run, so all `EnvironmentActor` processes and ranks in that Ray namespace share one Event budget.
+Without Ray, Halo falls back to one in-process pacer per region and key hash. Multiple `whitecircle` terms on one
+trainer rank then share a pacer, while separate trainer ranks do not coordinate. On a rate-limited project, lower
+`max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where possible, and raise
+`episode_timeout` on the environment arm for long conversations. Multi-rank online runs without Ray may also need a
+higher `max_retries` or a higher Event limit to avoid dropped completions.
 
 A completion gets no score when:
 

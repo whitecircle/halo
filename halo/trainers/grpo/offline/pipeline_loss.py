@@ -61,7 +61,7 @@ class OfflineGRPOPipelineMixin:
         """Right-pads to ``args.max_length`` (the P2P shapes freeze on the first step). With a KL term the reference
         log-probs land on the last stage's shifted grid: completion token ``j`` at input position ``P + j`` is scored
         one position earlier. Only the reference sweep calls this before the column exists."""
-        input_ids, attention_mask, _ = self._joined_rows(batch)
+        input_ids, attention_mask, _, _ = self._joined_rows(batch)
         prompt_ids = batch["prompt_input_ids"]
         completion_ids, completion_mask = batch["completion_input_ids"], batch["completion_attention_mask"]
         labels = torch.cat(

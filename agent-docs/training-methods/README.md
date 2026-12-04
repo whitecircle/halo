@@ -10,7 +10,7 @@ Every method is YAML-driven, runs through the same distributed parallelism syste
 | [DPO](preference/dpo.md) | `DistributedDPOTrainer` | `prompt`, `chosen`, `rejected` | Paired preference data, against a reference model; 15 TRL `loss_type` values, combinable |
 | [KTO](preference/kto.md) | `DistributedKTOTrainer` | `prompt`, `completion`, `label` | Unpaired binary feedback — one completion, thumbs up or down |
 | [SMPO](preference/smpo.md) | `SMPOTrainer` | `prompt`, `chosen`, `rejected` | Preference tuning with no reference model to hold in memory |
-| [Offline GRPO](grpo/offline.md) | `OfflineGRPOTrainer` | `prompt`, `completions`, `rewards` | Completions already generated and scored |
+| [Offline GRPO](grpo/offline.md) | `OfflineGRPOTrainer` | `prompt`, `completions`, `rewards` (+ optional `images`) | Completions already generated and scored, text or vision-language |
 | [Online GRPO (RLVR)](grpo/online.md) | `DistributedOnlineGRPOTrainer` | `prompt`, `answer` | Single-turn verifiable rewards (math, format) against a live vLLM server |
 | [Async GRPO with Environments](async-grpo/README.md) | `DistributedAsyncEnvironmentalGRPOTrainer` | `prompt` (+ `answer` where the environment grades against one) | Multi-turn RL with tools, sandboxes or a judge, on vLLM or SGLang |
 | [Reward modeling](reward-modeling.md) | `DistributedRewardTrainer` | `chosen`, `rejected` | A Bradley-Terry scorer to rank completions |
@@ -24,7 +24,7 @@ Column types and per-script defaults: [Dataset Formats](../data/dataset-formats.
 
 ## Vision-language support
 
-SFT, DPO, KTO, SMPO, both off-policy distillation scripts and reward modeling (on families with a sequence-classification head) take images, PaliGemma only through SFT and distillation; classification, embedding and the GRPO family are text-only. One script serves both modalities, and a text-only dataset on a multimodal checkpoint trains through the text pipeline.
+SFT, DPO, KTO, SMPO, offline GRPO, both off-policy distillation scripts and reward modeling (on families with a sequence-classification head) take images, PaliGemma only through SFT and distillation; classification, embedding and the rest of the GRPO family are text-only. One script serves both modalities, and a text-only dataset on a multimodal checkpoint trains through the text pipeline.
 
 Per-method rules: [Modality support](../reference/trainer-architecture.md#modality-support). `text_only_model: true` loads a multimodal checkpoint through its text-only sibling ([field reference](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags)).
 

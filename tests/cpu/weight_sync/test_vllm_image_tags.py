@@ -183,7 +183,7 @@ def test_each_tag_carries_its_own_engine_specifics():
 
 
 def test_the_build_asserts_the_engine_build_of_the_tag_it_builds():
-    """``inkling-2-small`` is a moving upstream tag: the base is pinned by digest and the build checks the version."""
+    """The upstream base is pinned by digest and the build checks its exact version."""
     assert re.fullmatch(r"vllm/vllm-openai@sha256:[0-9a-f]{64}", _arg("VLLM_INKLING2_BASE"))
     assert _arg("VLLM_INKLING2_BUILD").startswith(f"{_arg('VLLM_INKLING2_VERSION')}+"), "the tag is another build's"
     assert "FROM ${VLLM_INKLING2_BASE} AS engine-inkling2" in DOCKERFILE
@@ -194,6 +194,26 @@ def test_the_build_asserts_the_engine_build_of_the_tag_it_builds():
     assert 'python3 /tmp/verify_image.py "${VLLM_ENGINE}" "${build}"' in verify
     script = (REPO_ROOT / "docker/vllm/verify_image.py").read_text(encoding="utf-8")
     assert "    check_engine_build(engine, pinned_build)\n" in script and "    check_model_runner_v2,\n" in script
+
+
+def test_the_nccl_path_resolves_the_installed_wheel(tmp_path, monkeypatch):
+    site = tmp_path / "site-packages"
+    wheel = site / "nvidia_nccl_cu13-1.0.dist-info"
+    wheel.mkdir(parents=True)
+    (wheel / "METADATA").write_text("Metadata-Version: 2.1\nName: nvidia-nccl-cu13\nVersion: 1.0\n")
+    library = site / "nvidia/nccl/lib/libnccl.so.2"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    target = tmp_path / "resolved/libnccl.so.2"
+    monkeypatch.setenv("PYTHONPATH", str(site))
+    monkeypatch.setenv("VLLM_NCCL_SO_PATH", str(target))
+    [step] = [
+        run
+        for run in re.findall(r"^RUN ((?:.*\\\n)*.*)$", DOCKERFILE, re.MULTILINE)
+        if "distribution('nvidia-nccl-cu13')" in run
+    ]
+    subprocess.run(["sh", "-c", step], check=True)
+    assert target.is_symlink() and target.resolve() == library
 
 
 @pytest.mark.parametrize("guard_shipped", [True, False], ids=["release", "inkling2"])

@@ -48,7 +48,7 @@ def _collated_batch(vocab_size: int):
 
 def _logps(model, chunked):
     input_ids, attention_mask, logits_to_keep = _collated_batch(model.config.vocab_size)
-    return _stub_trainer(chunked)._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+    return _stub_trainer(chunked)._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, {})
 
 
 def _clamped_logps(model, chunked, advantages, min_log_prob):

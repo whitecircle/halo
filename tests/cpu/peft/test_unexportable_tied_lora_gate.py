@@ -1,7 +1,6 @@
 #!/usr/bin/env python
-"""``reject_unexportable_tied_embedding_lora``: native expert LoRA beside a LoRA on either half of a tied embedding
-pair saves an adapter no tool exports, so construction refuses it. A full copy of the half, an adapter off the pair, an
-untied base and a run with no expert LoRA pass this gate."""
+"""Beside native expert LoRA, the tied embedding gate refuses a LoRA on either half and requires a merged save
+for a full copy of either half. An adapter off the pair, an untied base and a run with no expert LoRA also pass."""
 
 import pytest
 import torch
@@ -18,6 +17,7 @@ SPEC = ExpertLoraSpec(r=EXPERT_LORA_RANK_MULTIPLE, alpha=2 * EXPERT_LORA_RANK_MU
 FAMILIES = ("lfm2_moe", "gemma4_text")
 LORA_ON_A_HALF = {"head": {"target_modules": ["q_proj", "lm_head"]}, "embedding": {"target_modules": ["embed_tokens"]}}
 FULL_HEAD_COPY = {"target_modules": ["q_proj"], "modules_to_save": ["lm_head"]}
+FULL_EMBEDDING_COPY = {"target_modules": ["q_proj"], "modules_to_save": ["embed_tokens"]}
 ATTENTION_ONLY = {"target_modules": ["q_proj"]}
 
 
@@ -39,33 +39,55 @@ def test_a_lora_on_a_tied_half_beside_expert_lora_is_refused(family, half):
     model = _adapted(family, tied=True, adapter=LORA_ON_A_HALF[half])
 
     with pytest.raises(ValueError, match="no tool can export") as refusal:
-        reject_unexportable_tied_embedding_lora(model)
+        reject_unexportable_tied_embedding_lora(model, merge_expert_lora_on_save=False)
     assert "lora_modules_to_save with merge_expert_lora_on_save: true" in str(refusal.value), refusal.value
 
 
+@pytest.mark.parametrize("adapter", [FULL_HEAD_COPY, FULL_EMBEDDING_COPY], ids=["head", "embedding"])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_a_tied_copy_beside_expert_lora_requires_a_merged_save(family, adapter):
+    model = _adapted(family, tied=True, adapter=adapter)
+    (module_name,) = adapter["modules_to_save"]
+
+    with pytest.raises(ValueError, match="merge_expert_lora_on_save: true") as refusal:
+        reject_unexportable_tied_embedding_lora(model, merge_expert_lora_on_save=False)
+    assert f"remove {module_name} from lora_modules_to_save" in str(refusal.value)
+
+
 @pytest.mark.parametrize(
-    ("tied", "adapter"),
+    ("tied", "adapter", "merge_expert_lora_on_save"),
     [
-        (False, LORA_ON_A_HALF["head"]),
-        (False, LORA_ON_A_HALF["embedding"]),
-        (True, FULL_HEAD_COPY),
-        (True, ATTENTION_ONLY),
+        (False, LORA_ON_A_HALF["head"], False),
+        (False, LORA_ON_A_HALF["embedding"], False),
+        (False, FULL_HEAD_COPY, False),
+        (True, FULL_HEAD_COPY, True),
+        (True, FULL_EMBEDDING_COPY, True),
+        (True, ATTENTION_ONLY, False),
     ],
-    ids=["untied-head-lora", "untied-embedding-lora", "tied-full-head-copy", "tied-attention-only"],
+    ids=[
+        "untied-head-lora",
+        "untied-embedding-lora",
+        "untied-full-head-copy",
+        "tied-full-head-copy",
+        "tied-full-embedding-copy",
+        "tied-attention-only",
+    ],
 )
 @pytest.mark.parametrize("family", FAMILIES)
-def test_an_exportable_expert_lora_run_passes(family, tied, adapter):
-    reject_unexportable_tied_embedding_lora(_adapted(family, tied=tied, adapter=adapter))
+def test_an_exportable_expert_lora_run_passes(family, tied, adapter, merge_expert_lora_on_save):
+    model = _adapted(family, tied=tied, adapter=adapter)
+    reject_unexportable_tied_embedding_lora(model, merge_expert_lora_on_save=merge_expert_lora_on_save)
 
 
-def test_a_tied_head_lora_without_expert_lora_is_left_to_the_other_gates():
+@pytest.mark.parametrize("adapter", [{"target_modules": ["lm_head"]}, FULL_HEAD_COPY], ids=["lora", "copy"])
+def test_a_tied_head_adapter_without_expert_lora_is_left_to_the_other_gates(adapter):
     torch.manual_seed(0)
     model = tiny_family_model(TINY_DENSE_FAMILY, overrides={"tie_word_embeddings": True})
-    peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=["lm_head"]))
-    base = peft_model.get_base_model()
-    assert base.lm_head.base_layer.weight is base.model.embed_tokens.weight, "premise: the head is tied"
+    head = model.get_output_embeddings()
+    assert head is not None and model.get_input_embeddings().weight is head.weight, "premise: the head is tied"
+    peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, **adapter))
 
-    reject_unexportable_tied_embedding_lora(peft_model)
+    reject_unexportable_tied_embedding_lora(peft_model, merge_expert_lora_on_save=False)
 
 
 if __name__ == "__main__":
