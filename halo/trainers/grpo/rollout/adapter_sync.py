@@ -272,6 +272,14 @@ def unservable_adapter_reasons(
     ):
         if config.get(flag):
             reasons.append(why)
+    message_gate = next(
+        (name for name in module_names if any(part.endswith("_message_gate") for part in name.split("."))), None
+    )
+    if message_gate is not None:
+        reasons.append(
+            f"the adapted loop message-gate module {message_gate!r}: the engine's controllers are plain parameters "
+            "and serve no LoRA; use attention projection targets instead"
+        )
     unservable = next(
         (
             name

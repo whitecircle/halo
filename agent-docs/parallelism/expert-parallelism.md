@@ -78,7 +78,7 @@ EP surface. The table is pinned against the specs and classes by
 | Gemma 4 MoE | `fp32_non_ep_params` — refused at load ([Precision control](#precision-control)) | `FAMILY.supports_fp32_non_ep_params` |
 | Inkling | RL weight sync — no sync into either pinned engine's Inkling loader validated | `FAMILY.weight_sync_refusal` |
 | Inkling 2 | RL weight sync — no sync into either pinned engine's Inkling 2 loader validated; `rollout_adapter_sync` on vLLM pushes none ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)) | `FAMILY.weight_sync_refusal` |
-| Inkling-2-Mini | RL weight sync and adapter sync — no engine run has served it, and its spec lists no adapter-sync backend | `FAMILY.weight_sync_refusal` |
+| Inkling-2-Mini | RL weight sync; attention LoRA uses vLLM [adapter sync](../infrastructure/rollout-servers.md#adapter-sync) without a base push; GPU validation is [not run](../models/inkling2.md#inkling-2-mini) | `FAMILY.weight_sync_refusal` |
 | Inkling-2-Mini | routing replay — a looped layer routes once per pass, so a replayed selection would need one per pass | `FAMILY.supports_routing_replay` |
 | Zaya | gradient checkpointing | `FAMILY.supports_gradient_checkpointing` |
 | Zaya | routing replay | `FAMILY.supports_routing_replay` |
