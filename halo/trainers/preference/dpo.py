@@ -17,18 +17,23 @@ from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from datasets import IterableDataset
+from datasets import Dataset, IterableDataset
 from trl import DPOTrainer
 from trl.data_utils import is_conversational
 
 from halo.data.completion_spans import completion_labels
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.preferences import tokenize_preference_row
+from halo.data.pipeline.preferences import (
+    extract_preference_prompts,
+    normalize_preference_split,
+    tokenize_preference_row,
+)
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, sequence_logprobs
 from halo.model_loading.model_preparation import find_generation_config, resolve_build_config
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.runtime.consensus import agree_across_ranks, reject_across_ranks
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import (
@@ -55,6 +60,11 @@ _TRL_TOKEN_COLUMNS = {
     "chosen_input_ids": "chosen_ids",
     "rejected_input_ids": "rejected_ids",
 }
+# The forms of pair ``_prepare_dataset`` prepares apart, as its refusal names them.
+_TOKENIZED_PAIRS = "token ids"
+_MESSAGE_PAIRS = "message lists"
+_TEXT_PAIRS = "text with a prompt column"
+_UNPROMPTED_TEXT_PAIRS = "text with no prompt column"
 
 
 def _ipo_pair_loss(
@@ -78,6 +88,17 @@ _PP_PAIR_LOSSES: dict[str, Callable[[float, torch.Tensor, torch.Tensor, torch.Te
 
 def _prompt_leaves_room(row: dict, max_length: int) -> bool:
     return len(row["prompt_ids"]) < max_length
+
+
+def _pair_form(row: dict) -> str:
+    """The form of the pair ``row`` holds, which picks the preparation of a split whose first row it is."""
+    if set(_TRL_TOKEN_COLUMNS.values()).issubset(row):
+        return _TOKENIZED_PAIRS
+    # By the chosen reply alone: TRL's is_conversational reads whichever key a set of the row's keys yields first, an
+    # order each process's hash seed sets, so a string prompt beside message replies would take one form per process.
+    if is_conversational({"chosen": row.get("chosen")}):
+        return _MESSAGE_PAIRS
+    return _TEXT_PAIRS if "prompt" in row else _UNPROMPTED_TEXT_PAIRS
 
 
 def _resolve_turn_end_configs(model, args) -> tuple:
@@ -114,18 +135,54 @@ class DistributedDPOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
             get_ctor_config(args, kwargs, self.CTOR_POSITIONS),
         )
         super().__init__(*args, **kwargs)
+        if self._is_vision_dataset:
+            # TRL prepares no vision split, and its vision collator reads each pair as it is stored.
+            self.train_dataset = self._shape_vision_pairs(self.train_dataset, "train")
+            if isinstance(self.eval_dataset, dict):
+                self.eval_dataset = {
+                    name: self._shape_vision_pairs(split, name) for name, split in self.eval_dataset.items()
+                }
+            elif self.eval_dataset is not None:
+                self.eval_dataset = self._shape_vision_pairs(self.eval_dataset, "eval")
+
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
+        """COLLECTIVE. A vision split passed here is shaped as the constructor shapes its own; HF's ``evaluate``
+        re-enters here with each split of a dict."""
+        if self._is_vision_dataset and isinstance(eval_dataset, Dataset):
+            eval_dataset = self._shape_vision_pairs(eval_dataset, "eval")
+        return super().evaluate(
+            eval_dataset=eval_dataset, ignore_keys=ignore_keys, metric_key_prefix=metric_key_prefix
+        )
+
+    def _shape_vision_pairs(self, dataset, dataset_name: str):
+        """COLLECTIVE: :func:`normalize_preference_split`, each pair as a message-list prompt and its continuations."""
+        return normalize_preference_split(dataset, dataset_name, resolve_map_num_proc(self.args.dataset_num_proc))
 
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
-        """Templated string rows tokenize as SMPO's do, each completion closed by the turn's own terminator: TRL's
-        string path appends ``eos_token`` to any completion whose text does not end with it, a second terminator after
+        """COLLECTIVE. Message pairs with no prompt column have their prompts extracted as TRL extracts them, by
+        :func:`extract_preference_prompts`, whose map pins the type ``datasets`` would take from each worker's rows.
+        Templated string rows tokenize as SMPO's do, each completion closed by the turn's own terminator: TRL's string
+        path appends ``eos_token`` to any completion whose text does not end with it, a second terminator after
         ``<|im_end|>\\n`` or Gemma 4's ``<turn|>\\n``. Message rows keep TRL's path, and a split already holding the id
-        columns, which ``evaluate(eval_dataset=...)`` hands back, is returned as it is."""
-        first_row = next(iter(dataset))
-        if set(_TRL_TOKEN_COLUMNS.values()).issubset(first_row):
+        columns, which ``evaluate(eval_dataset=...)`` hands back, is returned as it is. Raises on every rank where the
+        ranks' shards hold pairs of different forms."""
+        dataset = extract_preference_prompts(dataset, dataset_name, resolve_map_num_proc(args.dataset_num_proc))
+        form = _pair_form(next(iter(dataset)))
+        # A pre-sharded corpus stores each rank's shards apart, and each form's preparation runs its own collectives.
+        if not agree_across_ranks(form):
+            reject_across_ranks(
+                f"The {dataset_name} preference pairs differ in form across ranks, this rank's shards holding {form}, "
+                "and each form takes its own preparation, so the ranks would wait in different collectives. Store "
+                "every shard of the corpus in one format: message lists, or TRL's text form with prompt, chosen and "
+                "rejected strings.",
+                f"Preparing the {dataset_name} preference pairs",
+                ValueError,
+            )
+        if form == _TOKENIZED_PAIRS:
             return dataset
-        if is_conversational(first_row):
+        if form == _MESSAGE_PAIRS:
             return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
-        if "prompt" not in first_row:
+        if form == _UNPROMPTED_TEXT_PAIRS:
             raise ValueError(
                 f"DPO dataset '{dataset_name}' holds text rows without a 'prompt' column, so the completions cannot "
                 "be split off. Pass message rows, or text rows with an explicit 'prompt'."

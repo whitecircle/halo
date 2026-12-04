@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""Distributed KTO training (text or VLM) on *unpaired* ``{prompt, completion, label}`` rows. A VLM's processor flips
-TRL's KTOTrainer into vision mode (vision KTO is unpaired-only).
-
-CP is not supported (full-sequence log-prob pooling + KL reference term). Under EP/TP use PEFT (``ref_model=None``) or
+"""Distributed KTO training (text or VLM) on *unpaired* ``{prompt, completion, label}`` rows, or text chosen/rejected
+pairs the trainer unpairs. A VLM's processor flips TRL's KTOTrainer into vision mode (vision KTO is unpaired-only). CP
+is not supported (full-sequence log-prob pooling + KL reference term). Under EP/TP use PEFT (``ref_model=None``) or
 ``precompute_ref_log_probs``; PP runs text-only ``apo_zero_unpaired`` full fine-tuning with
 ``precompute_ref_log_probs`` only."""
 
@@ -12,14 +11,15 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import KTOScriptArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.conversation import template_column_kwargs
+from halo.data.conversation import reject_image_content, reject_unsupported_media_parts, template_column_kwargs
 from halo.data.pipeline.map_cache_key import carry_cache_key
+from halo.data.pipeline.preferences import reject_unpairable_replies
 from halo.data.render_columns import (
     alias_images_column,
     reject_missing_render_column,
     render_column_checks_across_ranks,
 )
-from halo.data.vlm_detection import dataset_declares_images_across_ranks, reject_unsupported_media_across_ranks
+from halo.data.vlm_detection import reject_unsupported_media_across_ranks
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -39,28 +39,6 @@ from halo.runtime.collectives import barrier
 from halo.trainers.preference.kto import DistributedKTOTrainer
 
 _KTO_RENAMED_FIELDS = (("completion_field", "completion"), ("label_field", "label"))
-
-
-def _reject_embedded_image_parts(dataset, completion_field: str) -> None:
-    """Raise on image parts in a dataset TRL would read as text-only: TRL decides from the first row's columns alone,
-    so embedded parts with no image column become placeholder tokens with no pixels. KTO renders nothing itself, so the
-    per-row ``reject_image_content`` backstop does not run here."""
-    if dataset_declares_images_across_ranks(dataset):  # an image column, which TRL's own probe sees
-        return
-    # TRL hard-codes the prompt column; the completion column is the configured one.
-    embedded = [
-        column for column in ("prompt", completion_field) if dataset_declares_images_across_ranks(dataset, column)
-    ]
-    if not embedded:
-        return
-    raise ValueError(
-        f"KTO dataset column(s) {embedded} embed image content parts, but the dataset carries no "
-        f"images/image column, which is all TRL's vision-vs-text probe reads. The run would take the "
-        f"TEXT path and render every image part as placeholder tokens with no pixels behind them. "
-        f"Either move the images into an 'images' column (one list per row, leaving unfilled "
-        f"{{'type': 'image'}} placeholders in the messages; images_field renames any other column to "
-        f"it) to take TRL's vision path, or drop the image parts and train the text."
-    )
 
 
 def _require_kto_columns(ds, args) -> None:
@@ -113,8 +91,15 @@ def main():
     is_vlm_data = resolve_preference_vlm_run(
         args, model_config, ds, text_only_model=args.text_only_model, method="KTO", trl_renders_rows=True
     )
-    _reject_embedded_image_parts(ds, args.completion_field)
-    reject_unsupported_media_across_ranks(ds, ("prompt", args.completion_field), "KTO")
+    # TRL hard-codes the prompt and pair columns; the completion column is the configured one. TRL's vision probe reads
+    # the first row's columns alone, so on a text run an image part in any row trains as placeholder tokens.
+    message_columns = ("prompt", "chosen", "rejected", args.completion_field)
+    reject_row = reject_unsupported_media_parts if is_vlm_data else reject_image_content
+    reject_unsupported_media_across_ranks(ds, message_columns, "KTO", reject_row=reject_row)
+    if not is_vlm_data:
+        # The trainer unpairs the pairs; this refusal needs no model.
+        for name, split in ds.items():
+            reject_unpairable_replies(split, name)
 
     models = load_preference_models(context, kto_config, model_config, args, vlm_run=is_vlm_data, method="KTO")
     apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data)
