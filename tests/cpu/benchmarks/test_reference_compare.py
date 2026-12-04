@@ -32,6 +32,7 @@ from tests.cpu.benchmarks.reference_stand_ins import (
     SAMPLE,
     SCORER,
     _apply_affinity,
+    _bytecode_cache,
     _calls,
     _git,
     _preparation_row,
@@ -432,6 +433,23 @@ def test_a_module_the_head_adds_in_place_of_the_kits_package_denies_the_result_b
     assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
     result = json.loads((tmp_path / "added" / "result.json").read_text())
     assert result["kit"][added]["base"] is None and result["kit"][added]["head"] is not None
+    assert result["kit_modified"] and judging.result_block_problems(result) == [
+        f"the kit differs from the base commit's copy in {added}"
+    ]
+
+
+def test_a_bytecode_cache_the_head_commits_with_other_code_for_a_kit_file_denies_the_result_block(
+    tmp_path, monkeypatch
+):
+    """Python runs a checked hash-based cache whose hash matches its source without compiling the source, so this one
+    runs other code in place of the scorer while the scorer's own file is the base's."""
+    repo, base, _ = _checkout(tmp_path, monkeypatch, points=[{"seq": 1024, "batch": 1}])
+    added = _bytecode_cache(repo / SCORER, "SCORER = 2\n", 0b11).relative_to(repo).as_posix()
+    _git(repo, "add", "-f", added)
+    _git(repo, "commit", "-qm", "a cache beside the scorer")
+    assert compare.run(_args(tmp_path, base, str(tmp_path / "added"))) == 0
+    result = json.loads((tmp_path / "added" / "result.json").read_text())
+    assert result["kit"][added]["base"] is None and result["kit"][SCORER]["head"] == result["kit"][SCORER]["base"]
     assert result["kit_modified"] and judging.result_block_problems(result) == [
         f"the kit differs from the base commit's copy in {added}"
     ]

@@ -284,6 +284,128 @@ def test_a_stop_that_fails_after_an_interrupt_is_noted_on_the_interrupt(tmp_path
     assert interrupted.value.__notes__ == [failure]
 
 
+def _deaf_to_sigterm_command(pids: Path, launch: bool, leftover: bool | None, runs: bool) -> list[str]:
+    """A launch that writes its pid to ``<pids>.launch`` once up and keeps running if ``runs``. Unless ``leftover`` is
+    None it first double-forks a process into a session of its own, which writes ``<pids>.leftover`` and sleeps.
+    ``launch`` and ``leftover`` make that process ignore SIGTERM, touching ``<pids>.<launch|leftover>.term`` on one."""
+    script = (
+        "import os, signal, time\n"
+        f"pids = {str(pids)!r}\n"
+        "def deaf(role):\n"
+        "    signal.signal(signal.SIGTERM, lambda signum, frame: open(f'{pids}.{role}.term', 'a').close())\n"
+        f"if {leftover is not None} and os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        f"        if {bool(leftover)}:\n"
+        "            deaf('leftover')\n"
+        "        open(pids + '.leftover', 'w').write(str(os.getpid()))\n"
+        "        time.sleep(600)\n"
+        "    os._exit(0)\n"
+        f"if {launch}:\n"
+        "    deaf('launch')\n"
+        f"while {leftover is not None} and not os.path.exists(pids + '.leftover'):\n"
+        "    time.sleep(0.05)\n"
+        "open(pids + '.launch', 'w').write(str(os.getpid()))\n"
+        f"time.sleep({600 if runs else 0})\n"
+    )
+    return [sys.executable, "-c", script]
+
+
+def _interrupt_after(*triggers: Path) -> None:
+    """SIGINT to this process alone one second after each of ``triggers`` appears, as `kill -INT <driver>` sends it."""
+
+    def interrupt():
+        for trigger in triggers:
+            while not trigger.exists():
+                time.sleep(0.05)
+            time.sleep(1)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+
+
+def _kill_left_running(pids: Path) -> None:
+    """SIGKILL, by the pid it wrote, each process of :func:`_deaf_to_sigterm_command` still running."""
+    for role in ("launch", "leftover"):
+        if (path := Path(f"{pids}.{role}")).is_file() and _alive(pid := int(path.read_text())):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("launch", "leftover", "runs", "limits", "triggers"),
+    [
+        (False, True, False, {"timeout": 60, "grace": 60, "leftover_grace": 1}, ["leftover.term"]),
+        (True, None, True, {"timeout": 2, "grace": 60}, ["launch.term"]),
+        (True, False, True, {"timeout": 60, "grace": 60, "leftover_grace": 30}, ["launch", "launch.term"]),
+        (False, True, True, {"timeout": 60, "grace": 60, "leftover_grace": 30}, ["launch", "leftover.term"]),
+    ],
+    ids=[
+        "in-the-leftover-stop",
+        "in-a-timed-out-gpu-launchs-stop",
+        "again-in-the-launchs-stop",
+        "again-in-the-leftovers-stop",
+    ],
+)
+def test_an_interrupt_in_a_stops_grace_kills_every_process_the_launch_started_before_it_propagates(
+    tmp_path, bystander, launch, leftover, runs, limits, triggers
+):
+    """A process deaf to SIGTERM holds a stop in its grace; an interrupt there, the first or one during the stop of an
+    earlier one, ends the driver, and would leave that process running."""
+    pids = tmp_path / "pids"
+    _interrupt_after(*(Path(f"{pids}.{trigger}") for trigger in triggers))
+    started = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            launching.run_launch(
+                _deaf_to_sigterm_command(pids, launch, leftover, runs), tmp_path, {}, tmp_path / "log", **limits
+            )
+        assert time.monotonic() - started < 30
+        roles = ["launch", "leftover"] if leftover is not None else ["launch"]
+        assert not any(_alive(int(Path(f"{pids}.{role}").read_text())) for role in roles)
+        assert _alive(bystander.pid)
+    finally:
+        _kill_left_running(pids)
+
+
+def test_a_kill_that_fails_after_an_interrupt_in_a_stops_grace_is_noted_on_the_interrupt(tmp_path, monkeypatch):
+    failure = "processes [1] of a stopped launch survived SIGKILL; free their GPUs"
+    kill_tree = launching._kill_tree
+
+    def surviving(tree, grace):
+        kill_tree(tree, grace)
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(launching, "_kill_tree", surviving)
+    pids = tmp_path / "pids"
+    _interrupt_after(Path(f"{pids}.launch.term"))
+    command = _deaf_to_sigterm_command(pids, launch=True, leftover=None, runs=True)
+    try:
+        with pytest.raises(KeyboardInterrupt) as interrupted:
+            launching.run_launch(command, tmp_path, {}, tmp_path / "log", timeout=2, grace=60)
+        assert interrupted.value.__notes__ == [failure]
+    finally:
+        _kill_left_running(pids)
+
+
+def test_an_interrupt_whose_stop_ran_to_its_end_gets_no_second_kill(tmp_path, monkeypatch):
+    """A process that outlives SIGKILL fails the stop the interrupt started once, not again in a pass of its own."""
+    failure = "processes [1] of a stopped launch survived SIGKILL; free their GPUs"
+
+    def surviving(tree, grace):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(launching, "_kill_tree", surviving)
+    pids = tmp_path / "pids"
+    _interrupt_after(Path(f"{pids}.launch"))
+    command = _deaf_to_sigterm_command(pids, launch=True, leftover=None, runs=True)
+    try:
+        with pytest.raises(KeyboardInterrupt) as interrupted:
+            launching.run_launch(command, tmp_path, {}, tmp_path / "log", timeout=60, grace=1)
+        assert interrupted.value.__notes__ == [failure]
+    finally:
+        _kill_left_running(pids)
+
+
 def test_a_launch_writes_no_bytecode_into_its_tree(tmp_path, monkeypatch):
     """Bytecode in a tree after a run was then planted there, which the base tree's digests see."""
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
