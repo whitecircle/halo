@@ -378,10 +378,12 @@ and a `source: reward_model` reward term (`ServedRewardModel`) hand a call to th
 
 The VLM render (`render_vlm_text`, `halo/data/vlm_render.py`) applies it under the processor's own template to every row it
 renders: SFT-VLM and VLM self-distillation, the `--is_vlm` bake, and the SMPO and Bradley-Terry reward image
-rows. A VLM row's messages keep every key beside their role and content (`tool_calls`, `reasoning_content`, a
-tool reply's `tool_call_id` and `name`) through the row map's pinned schema, as JSON text
-(`MESSAGE_FIELDS_KEY`), so such a row renders as the text path renders it, its image placeholders aside, except
-under a template that writes a tool reply only from string content ([Inkling](../models/inkling.md#multimodal-training)).
+rows. A VLM row's messages keep their content as written and every key beside their role and content
+(`tool_calls`, `reasoning_content`, a tool reply's `tool_call_id` and `name`, as JSON text under
+`MESSAGE_FIELDS_KEY`) through the row map's pinned schema, so such a row renders as the text path renders it,
+its image placeholders aside. A string content reaches the template as that string, JSON text such as `"42"`
+included. Only under a template that writes no string content, one looping over a content's parts as LLaVA's does,
+is it handed over as one text part (`supports_string_content`, probed once per template).
 
 ### Special-token ownership
 
