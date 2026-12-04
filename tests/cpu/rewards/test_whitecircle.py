@@ -1714,6 +1714,44 @@ def test_policy_specs_rejects_malformed_checklist_fields(bad_checklist):
         policy_specs(bad_checklist)
 
 
+@pytest.mark.parametrize(
+    ("sets", "allowed"),
+    [
+        (
+            {"security": [{"name": "SQL injection", "flagged_content": ["S"], "alowed_content": ["ok"]}]},
+            ("allowed_content", "flagged_content", "name"),
+        ),
+        (
+            {
+                "quality": {
+                    "checklist": "Quality",
+                    "items": [{"name": "Off-task", "flagged_content": ["O"], "alowed_content": ["ok"]}],
+                }
+            },
+            ("allowed_content", "flagged_content", "name"),
+        ),
+        (
+            {
+                "quality": {
+                    "checklist": "Quality",
+                    "alowed_content": ["ok"],
+                    "items": [{"name": "Off-task", "flagged_content": ["O"]}],
+                }
+            },
+            ("allowed_content", "checklist", "items"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sync_rejects_unknown_keys_in_policy_or_checklist_item(sets, allowed, dry_run):
+    with _PolicyApi({}, []) as api, pytest.raises(SystemExit) as exc:
+        sync(api.client, "env_a", sets, dry_run=dry_run)
+    message = str(exc.value)
+    assert "alowed_content" in message
+    assert all(key in message for key in allowed)
+    assert api.writes == []
+
+
 def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, capsys):
     for var in ("WHITECIRCLE_REGION", "WHITECIRCLE_BASE_URL"):
         monkeypatch.delenv(var, raising=False)

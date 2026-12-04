@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from whitecircle.types import Condition, Policy
 
 CONDITION_NAME = "halo-grpo"
+_POLICY_KEYS = frozenset({"name", "flagged_content", "allowed_content"})
+_CHECKLIST_KEYS = frozenset({"checklist", "allowed_content", "items"})
 
 
 class SyncPlan(NamedTuple):
@@ -160,6 +162,12 @@ def plan_sync(
     )
 
 
+def _reject_unknown_keys(mapping: dict, allowed: frozenset[str], *, label: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise SystemExit(f"{label} has unknown keys {unknown}; allowed keys: {sorted(allowed)}")
+
+
 def _validate_string_list(value: object, *, label: str, allow_empty: bool) -> list[str]:
     if (
         not isinstance(value, list)
@@ -180,6 +188,7 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     checklist = entry.get("checklist")
     if not isinstance(checklist, str) or not checklist.strip():
         raise SystemExit("checklist set must define a non-empty string 'checklist'")
+    _reject_unknown_keys(entry, _CHECKLIST_KEYS, label=f"checklist {checklist!r}")
     shared = _validate_string_list(
         entry.get("allowed_content", []), label=f"checklist {checklist!r} 'allowed_content'", allow_empty=True
     )
@@ -193,6 +202,7 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
         item_name = item.get("name")
         if not isinstance(item_name, str) or not item_name.strip():
             raise SystemExit(f"each item of checklist {checklist!r} must define a non-empty string 'name'")
+        _reject_unknown_keys(item, _POLICY_KEYS, label=f"checklist item {item_name!r}")
         flagged = _validate_string_list(
             item.get("flagged_content"),
             label=f"checklist item {item_name!r} 'flagged_content'",
@@ -219,6 +229,7 @@ def _validate_spec(spec: object) -> None:
     name = spec.get("name")
     if not isinstance(name, str) or not name.strip():
         raise SystemExit("each policy spec must define a non-empty string 'name'")
+    _reject_unknown_keys(spec, _POLICY_KEYS, label=f"policy {name!r}")
     _validate_string_list(spec.get("flagged_content"), label=f"policy {name!r} 'flagged_content'", allow_empty=False)
     _validate_string_list(
         spec.get("allowed_content", []), label=f"policy {name!r} 'allowed_content'", allow_empty=True
