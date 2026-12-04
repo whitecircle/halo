@@ -57,7 +57,7 @@ Each term of a token-level loss is one mean over the micro-batch's supervised to
 
 `slim` takes the weighting that [SLIM](https://openreview.net/forum?id=2fc5GOPYip)'s text describes, larger where the teacher is more confident in the gold token than the student. It does not take the paper's loss. The paper's Eq. 4 prints the inverse ratio, `1 − exp(−s/t)`, and adds the weighted soft cross-entropy over a top-5% teacher to a unit-weight CE term. Here the full teacher distribution is used, and CLM keeps its `1 − distill_alpha` weight.
 
-`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon` and `slim`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
+`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon`, `slim` and `uld`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence but `uld` is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
 
 Both KL directions are per-token divergences at the dataset's prefixes. Sequence-level reverse KL is an expectation over prefixes the student samples itself, the on-policy objective [online SDPG](online-sdpg.md) trains; off-policy `reverse_kl` applies the mode-seeking pull per token only. Likewise, `kl_divergence` equals the sequence-level forward KL only when the dataset completions were sampled from the teacher.
 

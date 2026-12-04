@@ -304,7 +304,7 @@ class TeacherDistillationConfig(
         default=1.0,
         metadata={
             "help": "Softmax temperature for the temperature-based distillation losses "
-            "(kl_divergence, reverse_kl, soft_cross_entropy, jensen_shannon, slim). Refused off its default under "
+            "(kl_divergence, reverse_kl, soft_cross_entropy, jensen_shannon, slim, uld). Refused off its default under "
             "mse and cosine_similarity, whose definitions take no temperature."
         },
     )
