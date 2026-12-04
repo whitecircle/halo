@@ -145,7 +145,7 @@ Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vl
 
 Measured on the earlier Inkling 2 build, on the MXFP8 experts at Inkling-2-Small's shapes, with two adapter slots (r8, r16) and tokens on each slot and on none, the check found the output with LoRA at most 1.6% off the reference, the same as the base output alone (1.4%), with deltas of 8% to 37% of the output. Without the down delta the output was 8% to 9% off, which failed the check.
 
-One expert-layer forward on one B300, two r16 slots:
+On the earlier Inkling 2 build, one B300 ran an expert-layer forward with two r16 slots:
 
 | Tokens | Base | With LoRA |
 |---|---|---|

@@ -322,9 +322,9 @@ def test_every_exemption_still_describes_something():
 
 
 def test_image_tags_agree_with_the_dockerfile_args():
-    """Every engine image tag names the exact version its Dockerfile ARG builds: the scan above accepts the line
-    (``halo:vllm-0.26``), where a tag must be the whole number. ``Makefile`` is here because tags are all it
-    states."""
+    """Current engine image tags name the exact version their Dockerfile ARG builds: the scan above accepts the line
+    (``halo:vllm-0.26``), where a tag must be the whole number. Historical tags need the same attribution as prose.
+    ``Makefile`` is here because tags are all it states."""
     pins = stack_pins()
     expected = {
         "halo:vllm": _vllm_tag_versions(),
@@ -334,17 +334,55 @@ def test_image_tags_agree_with_the_dockerfile_args():
 
     wrong, found = [], {(image, version): 0 for image, versions in expected.items() for version in versions}
     for path in sorted({REPO_ROOT / "Makefile", *SCANNED_FILES}):
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines, start=1):
+            window = "\n".join(lines[max(0, number - WINDOW_LINES - 1) : number])
             for image, versions in expected.items():
                 # A prerelease can also carry a development suffix, as the pinned Inkling 2 build does.
-                for tagged in re.findall(rf"{image}-(\d+(?:\.\d+)*(?:\.?(?:post|rc|dev)\d+)*)", line):
+                for match in re.finditer(rf"{image}-(\d+(?:\.\d+)*(?:\.?(?:post|rc|dev)\d+)*)", line):
+                    tagged = match.group(1)
                     if tagged in versions:
                         found[image, tagged] += 1
                     else:
-                        wrong.append(f"{path}:{number} tags {image}-{tagged}, but the ARGs build {sorted(versions)}")
+                        statement = Statement(
+                            image.removeprefix("halo:"),
+                            tagged,
+                            path,
+                            number,
+                            line.strip(),
+                            window,
+                            len(window) - len(line) + match.start(1),
+                        )
+                        if not _exemption(statement, versions):
+                            wrong.append(
+                                f"{path}:{number} tags {image}-{tagged}, but the ARGs build {sorted(versions)}"
+                            )
     assert not wrong, "image tags disagree with the Dockerfile ARG they are built from:\n  " + "\n  ".join(wrong)
     unstated = sorted(f"{image}-{version}" for (image, version), count in found.items() if not count)
     assert not unstated, f"no image tag left to check for {unstated}"
+
+
+@pytest.mark.parametrize(
+    ("statement", "accepted"),
+    [
+        ("Measured on halo:vllm-0.1.dev25249.", True),
+        ("Serve from halo:vllm-0.1.dev25249.", False),
+        ("Measured on halo:vllm-9.9.0.", False),
+    ],
+)
+def test_image_tags_exempt_only_attributed_past_builds(tmp_path, monkeypatch, statement, accepted):
+    path = tmp_path / "images.md"
+    current = [
+        *(f"halo:vllm-{version}" for version in _vllm_tag_versions()),
+        *(f"halo:sglang-{version}" for version in stack_pins()["sglang"]),
+    ]
+    path.write_text("\n".join([*current, statement]), encoding="utf-8")
+    monkeypatch.setitem(globals(), "SCANNED_FILES", [path])
+    if accepted:
+        test_image_tags_agree_with_the_dockerfile_args()
+    else:
+        with pytest.raises(AssertionError, match="image tags disagree with the Dockerfile ARG"):
+            test_image_tags_agree_with_the_dockerfile_args()
 
 
 def test_ruff_is_pinned_once_in_the_lock():

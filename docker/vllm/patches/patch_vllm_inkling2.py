@@ -1,4 +1,4 @@
-"""Source edits to vLLM's Inkling 2 image (``vllm/vllm-openai:inkling-2-small``), applied through ``engine_source_patch``.
+"""Source edits to vLLM's pinned Inkling 2 build, applied through ``engine_source_patch``.
 
 The release's ``config.json`` carries a ModelOpt ``quantization_config``, which vLLM's ModelOpt detection takes over
 ``--quantization inkling2``

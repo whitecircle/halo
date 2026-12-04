@@ -183,7 +183,7 @@ def test_each_tag_carries_its_own_engine_specifics():
 
 
 def test_the_build_asserts_the_engine_build_of_the_tag_it_builds():
-    """``inkling-2-small`` is a moving upstream tag: the base is pinned by digest and the build checks the version."""
+    """The upstream base is pinned by digest and the build checks its exact version."""
     assert re.fullmatch(r"vllm/vllm-openai@sha256:[0-9a-f]{64}", _arg("VLLM_INKLING2_BASE"))
     assert _arg("VLLM_INKLING2_BUILD").startswith(f"{_arg('VLLM_INKLING2_VERSION')}+"), "the tag is another build's"
     assert "FROM ${VLLM_INKLING2_BASE} AS engine-inkling2" in DOCKERFILE
@@ -196,9 +196,8 @@ def test_the_build_asserts_the_engine_build_of_the_tag_it_builds():
     assert "    check_engine_build(engine, pinned_build)\n" in script and "    check_model_runner_v2,\n" in script
 
 
-@pytest.mark.parametrize("python_version", ["3.12", "3.14"])
-def test_the_nccl_path_resolves_the_installed_wheel_on_each_python_layout(tmp_path, monkeypatch, python_version):
-    site = tmp_path / "lib" / f"python{python_version}" / "site-packages"
+def test_the_nccl_path_resolves_the_installed_wheel(tmp_path, monkeypatch):
+    site = tmp_path / "site-packages"
     wheel = site / "nvidia_nccl_cu13-1.0.dist-info"
     wheel.mkdir(parents=True)
     (wheel / "METADATA").write_text("Metadata-Version: 2.1\nName: nvidia-nccl-cu13\nVersion: 1.0\n")

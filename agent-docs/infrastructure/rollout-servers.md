@@ -799,7 +799,7 @@ No other engine build is validated. A Halo image whose row names its patches and
 
 ### Config-schema parity
 
-The server parses every checkpoint with its own transformers, the base image's 5.19.0 (5.22.2 on the Inkling 2 tag)
+The server parses every checkpoint with its own transformers, the base image's 5.19.0 (5.23.0 on the Inkling 2 tag)
 (`Dockerfile.vllm` asserts it sits inside vLLM's declared range). `docker/vllm/parity/check.py` runs at
 image build: vLLM's `ModelConfig` must resolve what Halo exports, to a per-layer attention
 geometry, for every family whose EP layer admits weight sync and the vLLM client does not list as
@@ -1223,7 +1223,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Gemma 4 26B-A4B | `ep1`, EP=2, `ep1` attention LoRA | `ep1`, EP=2, `ep1` attention LoRA |
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
-| Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, on `halo:vllm-0.34.0rc1.dev1133` at TP=2 | refused |
+| Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, measured on `halo:vllm-0.1.dev25249` at TP=2 | refused |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated
