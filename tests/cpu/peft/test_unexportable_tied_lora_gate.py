@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Beside native expert LoRA, the tied embedding gate refuses a LoRA on either half and requires a merged save
-for a full copy of either half. An adapter off the pair, an untied base and a run with no expert LoRA also pass."""
+for a full copy of either half, one copy both halves share (PEFT's ``ensure_weight_tying``) included. An adapter off the
+pair, an untied base and a run with no expert LoRA also pass."""
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ from peft import LoraConfig, get_peft_model
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE, model_has_expert_lora
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.models.peft_adapters import adapted_tied_embeddings, copy_sharing_tied_embeddings
 from halo.trainers.parallelism.adapter_rules import reject_unexportable_tied_embedding_lora
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, tiny_family_model
@@ -19,6 +21,11 @@ LORA_ON_A_HALF = {"head": {"target_modules": ["q_proj", "lm_head"]}, "embedding"
 FULL_HEAD_COPY = {"target_modules": ["q_proj"], "modules_to_save": ["lm_head"]}
 FULL_EMBEDDING_COPY = {"target_modules": ["q_proj"], "modules_to_save": ["embed_tokens"]}
 ATTENTION_ONLY = {"target_modules": ["q_proj"]}
+# PEFT moves a listed head onto the embedding and gives the head that one copy.
+SHARED_COPY = {
+    half: {"target_modules": ["q_proj"], "modules_to_save": [half], "ensure_weight_tying": True}
+    for half in ("embed_tokens", "lm_head")
+}
 
 
 def _adapted(family: str, *, tied: bool, adapter: dict) -> torch.nn.Module:
@@ -54,6 +61,20 @@ def test_a_tied_copy_beside_expert_lora_requires_a_merged_save(family, adapter):
     assert f"remove {module_name} from lora_modules_to_save" in str(refusal.value)
 
 
+@pytest.mark.parametrize("half", sorted(SHARED_COPY))
+@pytest.mark.parametrize("family", FAMILIES)
+def test_one_copy_both_halves_share_beside_expert_lora_requires_a_merged_save(family, half):
+    model = _adapted(family, tied=True, adapter=SHARED_COPY[half])
+    assert not adapted_tied_embeddings(model), "premise: both halves compute with one weight"
+    assert sorted(copy_sharing_tied_embeddings(model).values()) == ["input embedding", "output head"]
+
+    with pytest.raises(ValueError, match="ensure_weight_tying") as refusal:
+        reject_unexportable_tied_embedding_lora(model, merge_expert_lora_on_save=False)
+    message = str(refusal.value)
+    assert "Set merge_expert_lora_on_save: true" in message, message
+    assert "leave both halves out of the LoraConfig's modules_to_save" in message, message
+
+
 @pytest.mark.parametrize(
     ("tied", "adapter", "merge_expert_lora_on_save"),
     [
@@ -62,6 +83,7 @@ def test_a_tied_copy_beside_expert_lora_requires_a_merged_save(family, adapter):
         (False, FULL_HEAD_COPY, False),
         (True, FULL_HEAD_COPY, True),
         (True, FULL_EMBEDDING_COPY, True),
+        (True, SHARED_COPY["embed_tokens"], True),
         (True, ATTENTION_ONLY, False),
     ],
     ids=[
@@ -70,6 +92,7 @@ def test_a_tied_copy_beside_expert_lora_requires_a_merged_save(family, adapter):
         "untied-full-head-copy",
         "tied-full-head-copy",
         "tied-full-embedding-copy",
+        "tied-shared-copy",
         "tied-attention-only",
     ],
 )
@@ -79,7 +102,11 @@ def test_an_exportable_expert_lora_run_passes(family, tied, adapter, merge_exper
     reject_unexportable_tied_embedding_lora(model, merge_expert_lora_on_save=merge_expert_lora_on_save)
 
 
-@pytest.mark.parametrize("adapter", [{"target_modules": ["lm_head"]}, FULL_HEAD_COPY], ids=["lora", "copy"])
+@pytest.mark.parametrize(
+    "adapter",
+    [{"target_modules": ["lm_head"]}, FULL_HEAD_COPY, SHARED_COPY["embed_tokens"]],
+    ids=["lora", "copy", "shared_copy"],
+)
 def test_a_tied_head_adapter_without_expert_lora_is_left_to_the_other_gates(adapter):
     torch.manual_seed(0)
     model = tiny_family_model(TINY_DENSE_FAMILY, overrides={"tie_word_embeddings": True})

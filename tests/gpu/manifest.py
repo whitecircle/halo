@@ -2295,6 +2295,15 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    "trainers/lora/test_lora_shared_tied_copy.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "lora", "qwen3"),
+        args_matrix=(
+            "--mode fsdp",
+            Row("--mode ep2", markers=("gpu", "full", "2gpu", "ep", "moe", "lora", "gemma4")),
+        ),
+        timeout=900,
+    ),
     "trainers/lora/test_lora_pref_heads.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "lora", "qwen3"),

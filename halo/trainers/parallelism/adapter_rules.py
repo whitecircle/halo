@@ -14,6 +14,7 @@ from halo.model_loading.tokenizer_setup import vocabulary_grown
 from halo.models.introspection.unwrapping import find_peft_model
 from halo.models.peft_adapters import (
     adapted_tied_embeddings,
+    copy_sharing_tied_embeddings,
     lora_adapted_tied_embeddings,
     lora_fold_targets,
     tuner_adapter_param_ids,
@@ -205,8 +206,8 @@ def reject_lora_under_tp(model) -> None:
 
 
 def reject_unexportable_tied_embedding_lora(model, *, merge_expert_lora_on_save: bool) -> None:
-    """Beside native expert LoRA, refuse LoRA on a tied half and require a merged save for a copy that splits the pair.
-    Structural, so every rank raises alike."""
+    """Beside native expert LoRA, refuse LoRA on a tied half and require a merged save for a copy that splits the pair
+    or that both halves share. Structural, so every rank raises alike."""
     if not model_has_expert_lora(model) or (peft_model := find_peft_model(model)) is None:
         return
     lora = lora_adapted_tied_embeddings(peft_model)
@@ -219,6 +220,15 @@ def reject_unexportable_tied_embedding_lora(model, *, merge_expert_lora_on_save:
                 "The streaming merge keeps the base's keys and config, so it cannot write separate weights for the "
                 "tied pair. Set merge_expert_lora_on_save: true to save the pair untied, "
                 f"or remove {leaves} from lora_modules_to_save."
+            )
+        if not merge_expert_lora_on_save and (shared := copy_sharing_tied_embeddings(peft_model)):
+            raise ValueError(
+                f"PEFT's ensure_weight_tying gives the input embedding and the output head ({', '.join(shared)}) of a "
+                "tied embedding pair one modules_to_save copy beside native expert LoRA, and no tool exports that "
+                "adapter: the in-memory merge refuses native expert LoRA, and the streaming merge, which keeps the "
+                "base's keys and config, refuses a rewrite of either tied half. Set merge_expert_lora_on_save: true, "
+                "whose merged save writes the copy once with the pair tied, or leave both halves out of the "
+                "LoraConfig's modules_to_save."
             )
         return
     leaves = ", ".join(sorted({path.rpartition(".")[2] for path in lora}))
