@@ -1995,9 +1995,12 @@ def test_allow_unjudged_exempts_listed_term_tool_events(server):
 
 
 def test_verify_full_view_probes_tool_call_and_fails_when_tool_arguments_are_unchecked(server):
+    assert WhiteCircleScorer.verify is whitecircle.Scorer.verify
     full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
     requests = server(_verdicts(lambda event: {"policies": {}} if "output" in event else {}))
     scorer = WhiteCircleScorer(full_term)
+    assert scorer.probe_sample is whitecircle._FULL_VIEW_PROBE_SAMPLE
+    assert WhiteCircleScorer(TERM).probe_sample is not whitecircle._FULL_VIEW_PROBE_SAMPLE
     asyncio.run(scorer.verify())
     assert scorer._client is None
     events = json.loads(requests[-1].content)["events"]
