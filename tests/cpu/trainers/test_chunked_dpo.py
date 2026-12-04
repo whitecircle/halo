@@ -409,11 +409,13 @@ def test_head_is_read_inside_wrapped_root_and_each_backbone_gets_fresh_scope(mon
     assert state == {"active": False, "roots": 2, "heads": 2, "generations": 2}
 
 
-def test_redirection_restores_forward_if_root_hook_fails():
+@pytest.mark.parametrize("prior_success", [False, True], ids=["first-call", "after-success"])
+def test_redirection_restores_forward_if_root_hook_fails(prior_success):
     model = _model()
     trainer = _loss_trainer(model, bounded=True)
-    trainer.compute_ref_log_probs(model, _batch())
-    assert "forward" in vars(model)  # TRL keeps its wrapper on the instance after a successful call.
+    if prior_success:
+        trainer.compute_ref_log_probs(model, _batch())
+    assert ("forward" in vars(model)) is prior_success
     original = model.forward
 
     def fail(*args):
@@ -424,7 +426,7 @@ def test_redirection_restores_forward_if_root_hook_fails():
         trainer.compute_ref_log_probs(model, _batch())
     hook.remove()
     assert model.forward == original
-    assert "forward" in vars(model)
+    assert ("forward" in vars(model)) is prior_success
     assert torch.isfinite(model(**{k: v for k, v in _batch().items() if k != "completion_mask"}).logits).all()
 
 
