@@ -296,14 +296,19 @@ def prepare_preference_datasets(
 
 
 def _normalized_generative_row(row, tokenizer, max_length, tools_field=None, reasoning_effort_field=None):
-    """Normalized first: the raw test split still carries hub shapes :func:`prepare_generative_row` cannot template."""
-    return prepare_generative_row(
-        normalize_preference_row(row),
+    """The pair's replies as continuations and its prompt tokenized for generation. Normalized first: the raw test split
+    still carries hub shapes :func:`prepare_generative_row` cannot template."""
+    # On a copy: a key set on the map's own row is written as a column, and ``datasets`` would type the ``prompt``
+    # messages from each worker's first rows.
+    pair = normalize_preference_row(dict(row))
+    tokenized = prepare_generative_row(
+        pair,
         tokenizer=tokenizer,
         max_length=max_length,
         tools_field=tools_field,
         reasoning_effort_field=reasoning_effort_field,
     )
+    return {"chosen": pair["chosen"], "rejected": pair["rejected"], **tokenized}
 
 
 def prepare_generative_dataset(

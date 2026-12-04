@@ -13,7 +13,7 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Features
 from transformers import ProcessorMixin
 
 from halo.data.pipeline import map_column_types
@@ -184,7 +184,8 @@ def _scalar_collection_repr(val: Any) -> str | None:
 
 
 def kwargs_fingerprint(kwargs: dict) -> str:
-    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name."""
+    """Tokenizers by identity, scalars and JSON-able collections by content, a ``Features`` schema by its dict form
+    in column order, anything else by type name."""
     if not kwargs:
         return ""
     parts = []
@@ -197,6 +198,9 @@ def kwargs_fingerprint(kwargs: dict) -> str:
                 continue
             if isinstance(val, (str, int, float, bool)):
                 parts.append(f"{key}={val}")
+                continue
+            if isinstance(val, Features):
+                parts.append(f"{key}={json.dumps(val.to_dict())}")
                 continue
             content = _scalar_collection_repr(val)
             if content is None:
