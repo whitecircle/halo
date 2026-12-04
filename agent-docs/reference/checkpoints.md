@@ -462,7 +462,9 @@ base reads it at that commit ([PEFT → Merging adapters](../optimization/peft.m
 | **FSDP2** | DTensors (sharded across DP mesh) | Global rank 0 (shared FS) / local rank 0 | Yes |
 | **QLoRA + CP** | Regular tensors (no DTensor adapters) | Save rank | No |
 
-LoRA is rejected at construction under TP / EP+TP. The saver checks for DTensor adapters before the CP branch, so
+LoRA is rejected at construction under TP / EP+TP, and over weights `load_distributed_model` drew, which both adapter
+savers refuse too ([Pre-training → Random initialization](../training-methods/pretraining.md#random-initialization)).
+The saver checks for DTensor adapters before the CP branch, so
 LoRA+CP, at any data-parallel size, holds FSDP2-sharded DTensor adapters (a CP run is wrapped over the whole rank
 block) and routes through the FSDP2 path; only QLoRA+CP takes the collective-free CP branch. Under EP the native grouped expert
 adapters are gathered into the same `adapter_model.safetensors`; a directory holding them carries a `peft_type`
