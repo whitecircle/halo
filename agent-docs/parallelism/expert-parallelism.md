@@ -285,17 +285,21 @@ replay and the family's shared expert stay on Halo's path.
   plain `python` launch (it starts no process group; use `torchrun --nproc_per_node=1`) are refused before the
   checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation is not SiLU
   are refused when the layer is built.
-- **Refused at config time:** `expert_parallel_size` outside 1, 4, 8, 16, 32, 64, an EP group spanning NVLink domains,
+- **Refused at config time:** `expert_parallel_size` other than 1 and 4 (MoK's schedule is also built for 8, 16, 32
+  and 64, which no test trains), an EP group spanning NVLink domains,
   TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, low precision, `use_grouped_gemm: false`, a non-default
-  `ep_buffer_backend`, FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`) and a
-  run that declares no token budget. Several EP groups in one NVLink domain are refused as under DeepEP: no MoK test
+  `ep_buffer_backend`, FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`), a
+  run that declares no token budget, and online SDPG whose hint template inserts the answer, which no field bounds. Several EP groups in one NVLink domain are refused as under DeepEP: no MoK test
   runs them, and the remedy is one group (`expert_parallel_size` at the domain's size, or a job of that many GPUs).
 - **Fixed buffers.** MoK sizes its buffers once and needs the same token count on every rank, so each forward is padded
-  to the run's budget rounded up to 512: `max_length` times the rows of the training batch, or of the evaluation
-  batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`) and that is larger. Padding rows carry zero router weight and move no output or
-  gradient, but they are dispatched and computed: a batch shorter than the budget pays for the whole of it, and a
-  larger evaluation batch is paid on every training step (the config warns). A forward past the budget raises, an
-  unscheduled `evaluate()` on a larger batch included. A packed GRPO micro-batch carries several rows, so a
+  to the run's budget rounded up to 512: the trainer's row length (`max_length`, `max_train_row_tokens` for environment
+  GRPO, the prompt plus completion budgets for online GRPO) times the rows of the largest batch among the training
+  batch, the evaluation batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`), and the
+  reference precompute's under `precompute_ref_log_probs` (`precompute_ref_batch_size`, else the evaluation batch).
+  Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch
+  shorter than the budget pays for the whole of it, and a larger evaluation or precompute batch is paid on every
+  training step (the config warns). A forward past the budget on any rank raises on every rank of the group, which
+  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. A packed GRPO micro-batch carries several rows, so a
   `packed_microbatch_tokens` past the budget is refused at construction, and a round whose rows fit no
   `steps_per_generation` bins of the budget raises on every rank when it is planned. The loss forward of a slot
   carries its bin's rows only, so no bin within the budget passes it.

@@ -71,6 +71,7 @@ class ParallelismConfig:
     # 0 rows = no budget, 0 length = context window.
     ep_rows_per_device: int = 0
     ep_declared_max_length: int = 0
+    ep_row_length_field: str = "max_length"  # the trainer's field behind ep_declared_max_length, for messages
 
     fsdp_reshard_after_forward: bool = False  # True = FULL_SHARD, False = SHARD_GRAD_OP
     # False keeps params unsharded across a grad-accum window instead of re-gathering every microstep.
@@ -450,6 +451,7 @@ class ParallelismConfig:
                 ep_buffer_backend=self.ep_buffer_backend,
                 moe_backend=self.moe_backend,
                 mok_token_capacity=self.mok_token_capacity,
+                mok_budget_field=self.ep_row_length_field,
             )
         return self._ep_config
 
