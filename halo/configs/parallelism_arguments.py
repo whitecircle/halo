@@ -190,7 +190,7 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "Routed-expert path: 'deepep' (DeepEP dispatch, grouped GEMMs, combine) or 'mok' (Mixture-of-Kittens' "
             "fused dispatch + SwiGLU experts + combine megakernels over NVLink; Blackwell image, families that "
-            "declare it, ep_size 1 or 4 in one NVLink domain, a declared row length). "
+            "declare it, ep_size 1, 4 or 8 in one NVLink domain, a declared row length). "
             "See agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend."
         },
     )

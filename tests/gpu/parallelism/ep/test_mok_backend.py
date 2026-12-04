@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``moe_backend: mok`` against the DeepEP path on one MoE block, at as many EP ranks as the launcher gives (1 or 4):
+"""``moe_backend: mok`` against the DeepEP path on one MoE block, at as many EP ranks as the launcher gives (1, 4 or 8):
 the same weights and tokens give the same output and the same token, router and expert-weight gradients within bf16
 tolerance. ``--family qwen3`` stores separate GLU banks, ``qwen3_5`` a fused ``gate_up_proj`` beside a gated shared
 expert, which stays on the layer's own path. The token count is off MoK's 256 multiple, so the padded tail is checked.

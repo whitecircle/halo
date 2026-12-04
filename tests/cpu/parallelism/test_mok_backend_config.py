@@ -50,7 +50,10 @@ def _mok(**kw):
     return create_config(moe_backend="mok", **{"world_size": 4, "gpus_per_node": 4, "ep_size": 4, **BUDGET, **kw})
 
 
-@pytest.mark.parametrize("overrides", [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}])
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
+)
 def test_pure_node_local_ep_with_a_budget_is_accepted(overrides):
     assert _mok(**overrides).moe_backend == "mok"
 
@@ -59,7 +62,7 @@ def test_pure_node_local_ep_with_a_budget_is_accepted(overrides):
     ("overrides", "message"),
     [
         ({"world_size": 2, "gpus_per_node": 2, "ep_size": 2}, "expert_parallel_size=2, where MoK's tests train"),
-        ({"world_size": 8, "gpus_per_node": 8, "ep_size": 8}, "expert_parallel_size=8, where MoK's tests train"),
+        ({"world_size": 16, "gpus_per_node": 16, "ep_size": 16}, "expert_parallel_size=16, where MoK's tests train"),
         ({"ep_rows_per_device": 0, "ep_row_length_field": "max_train_row_tokens"}, "and max_train_row_tokens)"),
         ({"world_size": 16, "gpus_per_node": 8, "ep_size": 16}, "spans NVLink domains"),
         ({"world_size": 8, "gpus_per_node": 8, "ep_size": 4, "expert_tp_size": 2}, "expert_tensor_parallel_size=2"),
