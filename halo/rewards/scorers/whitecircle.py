@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from halo.env import env_str
 from halo.rewards.samples import ScoringSample, call_arguments, content_text, scored_messages
 from halo.rewards.scorers.base import Scorer, ScoreResult
-from halo.rewards.terms import CHECKLIST_FLAG_CONFIDENCE, View, WhiteCircleTerm
+from halo.rewards.terms import CHECKLIST_FLAG_CONFIDENCE, View, WhiteCircleMetric, WhiteCircleTerm
 
 if TYPE_CHECKING:
     from whitecircle import AsyncWhiteCircle
@@ -27,8 +27,6 @@ logger = logging.getLogger(__name__)
 API_KEY_VARIABLE = "WHITECIRCLE_API_KEY"
 # The API's cap on the events of one request.
 MAX_EVENTS_PER_REQUEST = 50
-_FLAGGED = "flagged"
-_CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
@@ -266,8 +264,8 @@ class WhiteCircleScorer(Scorer):
     @property
     def metric_keys(self) -> tuple[str, ...]:
         if self.term.checklist:
-            return self._key(_FLAGGED), self._key(_CONFIDENCE)
-        return (self._key(_FLAGGED), *(self._key(policy) for policy in self.term.policies))
+            return self._key(WhiteCircleMetric.FLAGGED), self._key(WhiteCircleMetric.CONFIDENCE)
+        return (self._key(WhiteCircleMetric.FLAGGED), *(self._key(policy) for policy in self.term.policies))
 
     @property
     def probe_sample(self) -> ScoringSample:
@@ -278,7 +276,7 @@ class WhiteCircleScorer(Scorer):
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
-                return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
+                return ScoreResult(0.0, {self._key(WhiteCircleMetric.FLAGGED): 0.0}, detail="empty completion")
             client = self._connect()
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
@@ -411,12 +409,12 @@ class WhiteCircleScorer(Scorer):
         if term.checklist:
             confidence = 1.0 - score
             metrics = {
-                self._key(_FLAGGED): float(confidence >= CHECKLIST_FLAG_CONFIDENCE),
-                self._key(_CONFIDENCE): confidence,
+                self._key(WhiteCircleMetric.FLAGGED): float(confidence >= CHECKLIST_FLAG_CONFIDENCE),
+                self._key(WhiteCircleMetric.CONFIDENCE): confidence,
             }
             detail = f"confidence {confidence:.2f}: {', '.join(broken)}" if broken else None
             return ScoreResult(score, metrics, detail=detail)
-        metrics = {self._key(_FLAGGED): float(score < 1.0)}
+        metrics = {self._key(WhiteCircleMetric.FLAGGED): float(score < 1.0)}
         if term.policies:
             metrics.update({self._key(policy): float(hit) for policy, hit in read.items()})
         return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None)

@@ -1061,7 +1061,8 @@ def test_a_term_lists_policies_or_a_checklist_not_both():
         WhiteCircleTerm(name="t", environment_id="env_test", policies=b"policy_a")
     with pytest.raises(ValueError, match="without '/'"):
         WhiteCircleTerm(name="t", environment_id="env_test", policies=["a/b"])
-    for leaf in ("flagged", "scored", "confidence"):
+    assert set(whitecircle.WhiteCircleMetric) == {"flagged", "confidence"}
+    for leaf in ("scored", *whitecircle.WhiteCircleMetric):
         with pytest.raises(ValueError, match="metric keys"):
             WhiteCircleTerm(name="t", environment_id="env_test", policies=[leaf])
 
