@@ -199,6 +199,7 @@ This converter runs wherever Halo is installed. It rebuilds the messages as trai
 ```python
 import base64
 import io
+import json
 
 from halo.data.conversation import fold_system_into_conversation, resolve_json_value
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
@@ -215,6 +216,14 @@ def image_url_part(part):
     return {"type": "image_url", "image_url": {"url": url}}
 
 
+def wire_tool_call(call):
+    """The call with its arguments as the JSON text the request takes."""
+    arguments = call["function"]["arguments"]
+    if isinstance(arguments, str):
+        return call
+    return {**call, "function": {**call["function"], "arguments": json.dumps(arguments, ensure_ascii=False)}}
+
+
 def to_chat_messages(conversation, images=None, system_prompt=None, model_supports_system_role=True):
     """A training row's messages as /v1/chat/completions takes them: images is the row's images column, and
     system_prompt and model_supports_system_role are the run's."""
@@ -225,6 +234,10 @@ def to_chat_messages(conversation, images=None, system_prompt=None, model_suppor
         demote_existing_system=False,
     )
     for message in messages:
+        if message.get("tool_calls"):
+            message["tool_calls"] = [wire_tool_call(call) for call in message["tool_calls"]]
+            if message["content"] == "":
+                message["content"] = None  # "" reaches a list-content template as one empty text part, which is truthy
         if isinstance(message["content"], list):
             message["content"] = [
                 image_url_part(part) if part.get("type") == "image"
@@ -236,7 +249,9 @@ def to_chat_messages(conversation, images=None, system_prompt=None, model_suppor
 
 The converter applies the run's `system_prompt` and `model_supports_system_role` as a VLM run does. Where the model has a system role, a row that opens with its own system turn keeps it and takes no prompt. A run that declares no image data takes the text path, which without the system role also folds a row's own system turn into the user turn after it.
 
-vLLM 0.32.0 turns a `thinking` part into a `text` part before the template renders, so the Mistral Small 4 and Command A+ templates render it on the server as plain text. It keeps an assistant turn's `reasoning` key, adds a copy as `reasoning_content`, and drops a `reasoning_content` or `thinking` key.
+vLLM 0.32.0's request model takes a tool call's `arguments` only as JSON text, and refuses a call without `id` or `type`. The converter writes a mapping as JSON text. It also sends an empty tool-call turn's content as null, because vLLM passes `""` to Qwen3-VL's template as one empty text part, after which the template writes an extra newline. vLLM parses the text back into the mapping before the template renders, so the call renders as in training. A row whose arguments are text the template writes as stored ([Tool-call arguments](#tool-call-arguments)), such as compact JSON under Qwen3's template, renders on the server with the spacing of `json.dumps` instead.
+
+vLLM turns a `thinking` part into a `text` part before the template renders, so the Mistral Small 4 and Command A+ templates render it on the server as plain text. An assistant turn's `reasoning` or `reasoning_content` key reaches the template under both names, with the `reasoning` text where a turn holds both, and a `thinking` key is dropped.
 
 ## Preference (DPO/SMPO)
 

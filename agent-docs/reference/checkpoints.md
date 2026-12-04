@@ -349,7 +349,10 @@ vLLM 0.32.0 loads the directory [PEFT saving](#peft-lora-saving) writes beside t
 runs the adapter, and the base's name runs the base. An adapter the loader refuses stops the server at startup.
 The loader reads neither `base_model_name_or_path` nor `revision` from `adapter_config.json`, so `<base>` loads at
 the Hub's default revision unless `--revision` names the commit the adapter records. The tokenizer follows
-`--revision`.
+`--revision`. vLLM renders every model name it serves with `<base>`'s chat template, or the file `--chat-template`
+names, and reads no tokenizer or template from an adapter directory. A run that set `chat_template` saved the
+template it trained on beside the adapter as `chat_template.jinja`, which `--chat-template <dir>/chat_template.jinja`
+serves; without one, that file holds the base's own template.
 
 - `--max-lora-rank` takes 1, 8, 16, 32, 64, 128, 256, 320 or 512 and defaults to 16; any other value fails argument
   parsing. The loader refuses an adapter whose `r`, or any `rank_pattern` entry, is larger

@@ -159,6 +159,10 @@ vllm serve Qwen/Qwen3-VL-4B-Instruct \
 - vLLM loads the base at the Hub's default revision and ignores the `revision`
   your adapter records in `adapter_config.json`. Pass that commit with
   `--revision` to serve the base you trained on.
+- If your run set `chat_template`, add
+  `--chat-template /path/to/checkpoint-500/chat_template.jinja`. vLLM renders
+  with the base's template otherwise and never reads the one beside your
+  adapter.
 - `--max-lora-rank` defaults to 16 and takes only some values, so set it to
   your `lora_r` or the next one up: `lora_r: 24` needs 32
   ([values](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
