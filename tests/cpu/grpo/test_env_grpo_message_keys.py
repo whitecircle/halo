@@ -50,12 +50,16 @@ def _rows(prompt_field: str, *, keys_differ: bool) -> list[dict]:
     return rows
 
 
-def _process(tmp_path, monkeypatch, tokenizer, rows: list[dict], prompt_field: str, num_proc: int):
+def _process(tmp_path, monkeypatch, tokenizer, rows: list[dict], prompt_field: str, num_proc: int, **script_kwargs):
     """``rows`` through the load and the map ``main()`` runs, at ``num_proc`` workers."""
     path = tmp_path / "rows.jsonl"
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     args = EnvironmentalGRPOScriptArguments(
-        dataset=str(path), prompt_field=prompt_field, answer_field="solution", context_fields=["level"]
+        dataset=str(path),
+        prompt_field=prompt_field,
+        answer_field="solution",
+        context_fields=["level"],
+        **script_kwargs,
     )
     ds = load_datasets(str(path), None, None, conversation_field=prompt_field, conversation_knob="prompt_field")
     monkeypatch.setattr(
@@ -80,6 +84,24 @@ def test_every_row_keeps_its_messages_answer_and_context(
         assert processed["prompt"][:] == [row[prompt_field] for row in rows], split
         assert processed["answer"][:] == [row["solution"] for row in rows], split
         assert processed["level"][:] == [row["level"] for row in rows], split
+
+
+@pytest.mark.parametrize("prompt_field", ["messages", "prompt"])
+def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, monkeypatch, tokenizer, prompt_field):
+    """The row is dropped through a blank copy of its prompt, which a ``thinking`` part must not keep counting as
+    content. The long row is long in turns: this template renders no content parts."""
+    question = [{"type": "text", "text": "What is 2 + 2?"}]
+    reply = [{"type": "thinking", "thinking": "Two and two."}, {"type": "text", "text": "4"}]
+    turns = [{"role": "user", "content": question}, {"role": "assistant", "content": reply}]
+    rows = [
+        {prompt_field: turns * (40 if i == 2 else 1) + turns[:1], "solution": str(i), "level": f"l{i}"}
+        for i in range(6)
+    ]
+
+    train = _process(tmp_path, monkeypatch, tokenizer, rows, prompt_field, num_proc=1, max_prompt_length=100)["train"]
+
+    assert train["level"][:] == [row["level"] for i, row in enumerate(rows) if i != 2]
+    assert train["prompt"][:] == [row[prompt_field] for i, row in enumerate(rows) if i != 2]
 
 
 @pytest.mark.parametrize("num_proc", [1, 2], ids=["one-worker", "two-workers"])
