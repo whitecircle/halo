@@ -189,15 +189,17 @@ A run declares images in any one of three ways:
 
 The preference scripts have no `conversation_field`, so DPO declares by column only.
 
-The embedded-parts declaration is read from the column's Arrow schema, where the parts struct is typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images. A conversation column stored as JSON strings has no struct to read and falls back to a probe of each split's first row.
+The embedded-parts declaration is read from the column's Arrow schema where the parts are a struct, typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images.
 
-The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own first row, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
+Where the type leaves it open, every row the split shows is read, in any order, up to the first image part. That covers a parts struct with a `type` field and no payload field, whose `{"type": "image"}` placeholders can sit on any row. It also covers a conversation stored as JSON text: a string column, or a `datasets.Json` leaf where the conversation, a message, its content, a part or a part's `type` sits. `datasets` loads a JSONL file whose parts or messages differ in keys as `Json`.
+
+Arrow kernels pick the rows that can hold an image part, and `conversation_carries_images` decides each row they pick, so a pattern match alone never declares a run. Over 1M conversations with no image, 1.25 GB stored as `List(Json)` or as a string column, the scan takes 0.8 to 1.3 s on one core of a Xeon Platinum 8559C. Text with more JSON syntax per byte sits at the top of that range.
+
+The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own rows, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
 
 The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`), judged on the config that `probe_checkpoint` reads once on every rank at the pinned revision. A checkpoint is multimodal with a `model_type` registered under `AutoModelForImageTextToText` whose mapped class does not end in `ForCausalLM` (mistral4 and fuyu are registered there but decode text), or a config carrying a `vision_config`. This covers natively-multimodal models (Qwen3.5/3.6, Gemma3/4, Mistral3) with no name list. A config transformers knows decides both ways: a `model_type` present in `CONFIG_MAPPING` that matches neither test is text-only, and the name is never consulted.
 
 The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
-
-For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then fails loud at the first image row.
 
 Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
 

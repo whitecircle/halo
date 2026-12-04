@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Modality is a property of the run: the checkpoint must be multimodal and the run must declare image data
-(``images_field``, an image column, or embedded content parts), read off the Arrow schema or, for JSON strings,
-the first row. Every text renderer refuses an image part, so it cannot become an unbacked placeholder."""
+(``images_field``, an image column, or embedded content parts), read off the Arrow schema or, where the type leaves it
+open, every row. Every text renderer refuses an image part, so it cannot become an unbacked placeholder."""
 
 import json
 import re
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from datasets import Dataset, DatasetDict, Features, Value
+from datasets import Dataset, DatasetDict, Features, Json, List, Value
 from datasets import Image as ImageFeature
 from PIL import Image as PILImage
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -372,7 +372,7 @@ def test_conversation_carries_images_predicate():
 
 
 def test_text_renderer_refuses_an_image_content_part():
-    """A JSON-string column has no Arrow struct and only its first row probed, so this shape reaches the renderer."""
+    """The per-row backstop for an image row on a text run: a text checkpoint, or a row the dispatch never saw."""
     with pytest.raises(ValueError, match="image content part"):
         render_row_conversation({"prompt": IMAGE_TURNS}, tokenizer=None, conversation_field="prompt")
 
@@ -450,11 +450,11 @@ def test_classification_renderer_refuses_an_image_content_part():
 def test_every_image_part_site_reads_the_shared_constants(monkeypatch):
     """Re-spelling the constants moves all four sites together; a re-inlined literal keeps the old spelling and
     fails here. A detector and extractor that disagree read as no images, training placeholders."""
-    alt_type, alt_key = "picture", "picture_payload"
-    for module in (conversation_module, vlm_render_module, vlm_rows_module):
+    # Past U+FFFF, which JSON text escapes as a surrogate pair.
+    alt_type, alt_key = "picture\U0001f5bc", "picture_payload"
+    for module in (conversation_module, vlm_render_module, vlm_rows_module, vlm_detection_module):
         monkeypatch.setattr(module, "IMAGE_PART_TYPE", alt_type)
         monkeypatch.setattr(module, "IMAGE_PART_PAYLOAD_KEY", alt_key)
-    monkeypatch.setattr(vlm_detection_module, "IMAGE_PART_PAYLOAD_KEY", alt_key)
     # The offline preprocessor extracts through extract_conversation_images rather than walking the
     # parts itself, so it has no spelling of its own; a re-inlined extractor would re-import these.
     assert not hasattr(tokenization_module, "IMAGE_PART_TYPE"), (
@@ -483,6 +483,35 @@ def test_every_image_part_site_reads_the_shared_constants(monkeypatch):
     old_split = Dataset.from_list([{"prompt": TEXT_PARTS_TURNS}, {"prompt": IMAGE_TURNS}])
     assert not dataset_declares_images_across_ranks(DatasetDict({"train": old_split}), "prompt"), (
         "the Arrow-schema probe hardcodes the old spelling"
+    )
+
+    json_messages = Features({"prompt": List(Json())})
+    respelled_parts = [{"role": "user", "content": [{"type": alt_type, alt_key: "b64"}]}]
+    respelled_json = Dataset.from_dict({"prompt": [TEXT_TURNS, respelled_parts]}, features=json_messages)
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": respelled_json}), "prompt"), (
+        "the JSON-text row scan ignored the constants"
+    )
+    old_json = Dataset.from_dict({"prompt": [TEXT_TURNS, IMAGE_TURNS]}, features=json_messages)
+    assert not dataset_declares_images_across_ranks(DatasetDict({"train": old_json}), "prompt"), (
+        "the JSON-text row scan hardcodes the old spelling"
+    )
+
+    placeholder = Dataset.from_dict(
+        {"prompt": [TEXT_PARTS_TURNS, [{"role": "user", "content": [{"type": alt_type}]}]]}
+    )
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": placeholder}), "prompt"), (
+        "the typed-parts row scan ignored the constants"
+    )
+    type_leaf = Features(
+        {"prompt": List({"role": Value("string"), "content": List({"type": Json(), "text": Value("string")})})}
+    )
+    typed = [
+        [{"role": "user", "content": [{"type": "text", "text": "q"}]}],
+        [{"role": "user", "content": [{"type": alt_type, "text": None}]}],
+    ]
+    respelled_leaf = Dataset.from_dict({"prompt": typed}, features=type_leaf)
+    assert dataset_declares_images_across_ranks(DatasetDict({"train": respelled_leaf}), "prompt"), (
+        "the Json type-leaf row scan ignored the constants"
     )
 
 
