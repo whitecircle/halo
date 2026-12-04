@@ -848,6 +848,13 @@ def test_event_pacer_acquire_clamps_index_when_limit_shrinks_under_populated_tim
     assert take == 2
     assert clock.now > whitecircle._EVENT_RATE_LIMIT_WINDOW_S
 
+    # Near _blocked_until, try_acquire floors the wait at _PACER_JITTER_RANGE_S[0] and adds per-caller jitter.
+    pacer._blocked_until = clock.now + 1e-4
+    low, high = whitecircle._PACER_JITTER_RANGE_S
+    waits = [pacer.try_acquire(2)[1] for _ in range(8)]
+    assert all(low + low <= wait <= low + high for wait in waits)
+    assert len(set(waits)) > 1
+
 
 @pytest.mark.parametrize("max_concurrency", [1, 16])
 def test_event_pacer_three_terms_in_one_process_finish_with_zero_failures(server, monkeypatch, max_concurrency):
@@ -1058,6 +1065,20 @@ def test_event_pacer_ray_actors_share_named_pacer_and_serialise_budget(monkeypat
         ray.get(actor_1.report_budget.remote("eu", 100, 0.25))
         take_cut, _ = ray.get(actor_2.acquire_with_timestamp.remote("eu", 60))
         assert take_cut == whitecircle.MAX_EVENTS_PER_REQUEST
+
+        # Killing the named pacer actor (restartable kill) recovers cleanly on both acquire and report.
+        ray.kill(ray.get_actor(name, namespace=namespace), no_restart=False)
+        recovered_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("us", 4))
+        assert recovered_take == 4
+        ray.get(actor_2.report_budget.remote("us", 4, 0.25))
+        recovered_id = repr(ray.get_actor(name, namespace=namespace)._actor_id)
+        assert recovered_id != actor_id
+
+        # Killing actor_1 (creator of the "eu" pacer actor) does not break sibling actor_2's acquire or report calls.
+        ray.kill(actor_1, no_restart=True)
+        sibling_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("eu", 4))
+        assert sibling_take == 4
+        ray.get(actor_2.report_budget.remote("eu", 4, 0.25))
     finally:
         ray.shutdown()
 

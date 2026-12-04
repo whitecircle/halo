@@ -149,9 +149,9 @@ def _log_throttle_wait(wait: float, events: int, *, first_blocked: bool) -> None
     log("White Circle Event pacer waiting %.2fs before sending %d events", wait, events)
 
 
-class _EventPacer:
-    """AIMD sliding-window pacer for White Circle's per-second Event limit, used in-process or hosted in a named Ray
-    actor."""
+class _EventPacerState:
+    """Pure synchronous AIMD sliding-window state for White Circle's per-second Event limit, hosted directly inside the
+    named Ray actor or wrapped by :class:`_EventPacer` in-process."""
 
     def __init__(self) -> None:
         self._limit: int | None = None
@@ -165,8 +165,6 @@ class _EventPacer:
         self._rate_limit_streak: int = 0
         self._clean_windows: int = 0
         self._last_clean_window: int | None = None
-        self._lock: asyncio.Lock | None = None
-        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     def try_acquire(self, remaining: int) -> tuple[int, float, int, bool]:
         """Non-blocking budget check returning ``(take, wait_s, events_for_log, first_blocked_wait)``."""
@@ -177,7 +175,8 @@ class _EventPacer:
         if now < self._blocked_until:
             first_blocked = not self._blocked_wait_logged
             self._blocked_wait_logged = True
-            return 0, self._blocked_until - now, remaining, first_blocked
+            wait = max(_PACER_JITTER_RANGE_S[0], self._blocked_until - now) + random.uniform(*_PACER_JITTER_RANGE_S)
+            return 0, wait, remaining, first_blocked
         window = self._pace_window
         cutoff = now - window
         while self._timestamps and self._timestamps[0] <= cutoff:
@@ -247,7 +246,13 @@ class _EventPacer:
                     else min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
                 )
             wait_base = self._pace_window if self._pace_window > self._window else base_wait
-            cooldown = wait_base + random.uniform(_PACER_JITTER_RANGE_S[0], jitter_max)
+            # try_acquire adds per-caller jitter in _PACER_JITTER_RANGE_S; only extra streak backoff lives here.
+            extra_backoff = (
+                random.uniform(0.0, jitter_max - _PACER_JITTER_RANGE_S[1])
+                if jitter_max > _PACER_JITTER_RANGE_S[1]
+                else 0.0
+            )
+            cooldown = wait_base + extra_backoff
             self._rate_limit_blocked_until = now + cooldown
             if self._rate_limit_blocked_until > self._blocked_until:
                 self._blocked_until = self._rate_limit_blocked_until
@@ -275,7 +280,7 @@ class _EventPacer:
             assert header_limit is not None and header_remaining is not None
             if header_remaining == 0:
                 reset = header_reset if header_reset is not None and header_reset > 0 else self._window
-                new_blocked = now + reset + random.uniform(*_PACER_JITTER_RANGE_S)
+                new_blocked = now + reset
                 if new_blocked > self._blocked_until:
                     self._blocked_until = new_blocked
                     self._blocked_wait_logged = False
@@ -288,6 +293,15 @@ class _EventPacer:
                 if missing > 0:
                     self._timestamps.extend([now] * missing)
         return 0.0
+
+
+class _EventPacer(_EventPacerState):
+    """In-process async wrapper around :class:`_EventPacerState` used when Ray is not initialized."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
 
     async def acquire(self, remaining: int) -> int:
         """Wait until the next chunk fits the Event budget and return how many events to send."""
@@ -311,8 +325,9 @@ class _EventPacer:
         return self.observe(batch, rate_limited=rate_limited, ok_count=ok_count)
 
 
-# Zero CPUs keeps the pacer off the environment actor pool's slots; single-threaded sync calls keep state atomic.
-_RemoteEventPacer = ray.remote(num_cpus=0, max_restarts=-1)(_EventPacer)
+# Zero CPUs keeps the pacer off the environment actor pool's slots; single-threaded sync calls keep state atomic, and
+# max_restarts=0 lets _RayEventPacer recreate the named actor cleanly on RayActorError rather than hitting a dying one.
+_RemoteEventPacer = ray.remote(num_cpus=0, max_restarts=0)(_EventPacerState)
 
 
 def _get_or_create_ray_pacer(name: str, namespace: str) -> Any:
@@ -343,11 +358,14 @@ class _RayEventPacer:
         return float(await self._call("record", *obs))
 
     async def _call(self, method: str, *args: Any) -> Any:
-        try:
-            return await getattr(self._actor, method).remote(*args)
-        except RayActorError:
-            self._actor = _get_or_create_ray_pacer(self._name, self._namespace)
-            return await getattr(self._actor, method).remote(*args)
+        for attempt in range(2):
+            try:
+                return await getattr(self._actor, method).remote(*args)
+            except RayActorError:
+                if attempt > 0:
+                    await asyncio.sleep(_PACER_JITTER_RANGE_S[0])
+                self._actor = _get_or_create_ray_pacer(self._name, self._namespace)
+        return await getattr(self._actor, method).remote(*args)
 
 
 def _resolve_pacer(region: str, api_key: str) -> _EventPacer | _RayEventPacer:
