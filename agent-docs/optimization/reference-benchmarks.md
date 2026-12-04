@@ -158,8 +158,8 @@ system temp directory. The rest of the machine is not reset, so a file a launch 
 [How a point is judged](#how-a-point-is-judged) says which such caches a run shows. A CPU row's launch may leave no
 process running, since one that keeps running could hold a cache for the next launch or take its CPUs. The driver
 makes itself the subreaper of every process it starts, so a process a double fork moved away stays below it. A
-process of the launch still running 10 seconds after the launch's own process exited is stopped, and the run stops
-with its command line. A launch that runs out of GPU
+process of the launch still running 10 seconds after the launch's own process exited is stopped, with any process it
+starts as it exits, and the run stops with its command line. A launch that runs out of GPU
 memory counts as "does not fit" for that side; any other failure stops the driver with the end of the log. Run the
 same command again to resume. A finished launch is read back when the commits, the head state, the kit files and the
 rendered config are unchanged, and so are the variables that tune a run (`HALO_*`, `NCCL_*`, `PYTORCH_*`, `CUDA_*`,
@@ -167,8 +167,9 @@ rendered config are unchanged, and so are the variables that tune a run (`HALO_*
 launches pin.
 
 Ctrl-C, or a SIGINT sent to the driver alone, stops the running launch and every process it started, torchrun's
-workers included, before the driver exits. SIGTERM, which a plain `kill` sends, or SIGKILL ends the driver alone and
-leaves the launch running.
+workers included and, on a CPU row, a process it double-forked, before the driver exits. The interrupt then propagates;
+a process that outlives SIGKILL is named in a note under it. SIGTERM, which a plain `kill` sends, or SIGKILL ends the
+driver alone and leaves the launch running.
 
 Every launch can write into the base tree under `--root`, so `run` hashes it again before each launch starts and after
 the last one. A launch that changed a file of the base tree, or added one Python could import there (a module,
@@ -234,11 +235,16 @@ The block exists only for a run that passed every check, measured every point of
 base's copy of every kit file, the row's config among them: the base launches with the head's config, so a changed
 config would change the workload of both sides. The kit files are every file and symbolic link under
 `scripts/benchmarks/reference/` in either tree, bytecode caches aside, and the three helpers in `tests/common/` that
-export the base tree. They also hold the package files the driver's imports run before those: `tests/__init__.py`,
-`tests/common/__init__.py`, `tests/common/equivalence/__init__.py`, and an `__init__.py` in `scripts/` or
-`scripts/benchmarks/`, which the base lacks. A package file the head adds there would run its code in the driver
-before any launch, where it could start a process the leftover check never sees. A link counts by the path it names,
-and a file only the head has counts as a changed one. Each side runs its own copy of `recording.py` or
+export the base tree. They also hold every file either tree has that Python could import a package or module of the
+driver's imports from, outside that directory: the module or its package's `__init__`, under every suffix Python
+imports, bytecode and extension modules included. In Halo that is `tests/__init__.py`, `tests/common/__init__.py` and
+`tests/common/equivalence/__init__.py`. `scripts/`, `scripts/benchmarks/` and the kit's directory hold no
+`__init__.py`, so Python imports a module named after one of them in its place: `scripts.<suffix>` at the top of the
+checkout, `scripts/benchmarks.<suffix>` or `scripts/benchmarks/reference.<suffix>`, where `<suffix>` is `.py`, `.pyc`
+or an extension module's. A `repo/` package in `tests/common/` takes the place of `repo.py` the same way. Such a file
+the head adds would run its code in the driver before any launch, where it could start a process the leftover check
+never sees. A link counts by the path it names, and a file only the head has counts as a changed one. Each side runs
+its own copy of `recording.py` or
 `preparation.py`, and Python imports a module or package beside a script before the standard library's. An A/A run of
 `qwen3-4b-data-processing-cpu16` on 8 cores and their SMT siblings, beside five other runs on the node, whose point's
 margin of 11.8% covered the 2.5% between the medians, printed:
@@ -653,15 +659,19 @@ It does not enforce the following, so a rerun on a clean machine sets each one u
   checkout, so a rerun mounts both read-only. A checkout that holds bytecode caches starts its launches sooner than
   the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
   without them and 17.8 s with them, 5 runs each.
-- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, so a
-  rerun checks with its own git that this prints nothing:
+- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, and a
+  file the head adds can run before that code, so a rerun checks with its own git that this prints nothing:
 
   ```bash
-  git diff --stat <base> <head> -- scripts/benchmarks/reference scripts/{,benchmarks/}__init__.py tests/__init__.py \
-      tests/common
+  git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common ':(glob)*.py' ':(glob)*.pyc' \
+      ':(glob)*.so' ':(glob)*/__init__.*' ':(glob)scripts/benchmarks.*' ':(glob)scripts/benchmarks/__init__.*' \
+      ':(glob)scripts/benchmarks/reference.*' ':(exclude)halo/__init__.py'
   ```
 
-  Those paths hold every file of the checkout the driver runs: it imports nothing of Halo.
+  The driver imports nothing of Halo, but its import path holds the top of the checkout ahead of the interpreter's
+  own directories, so a module or package added there under the name of one the driver imports, such as
+  `tarfile.py`, runs in the driver, and a `sitecustomize.py` there runs at its start when `PYTHONPATH` names the
+  checkout, as the image's does. The kit's own record covers neither.
 - Five repeats. At 3 repeats per side a noisy point widens its own margin
   ([How a point is judged](#how-a-point-is-judged)), so a rerun passes `--repeats 5` where the gain is under 5% or a
   point's launches scatter.

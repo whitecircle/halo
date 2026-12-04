@@ -3,6 +3,7 @@ files it covers, the base tree's export and its changes, each length's data sha2
 checkout."""
 
 import hashlib
+import importlib.machinery
 import importlib.util
 import os
 import py_compile
@@ -15,6 +16,7 @@ import pytest
 
 from scripts.benchmarks.reference import provenance
 from scripts.benchmarks.reference.rows import REPO_ROOT, data_dir
+from tests.common.sample_tree import spelled
 from tests.cpu.benchmarks.reference_stand_ins import _git, _row
 
 
@@ -221,23 +223,48 @@ def test_the_kit_fingerprint_covers_every_file_under_the_kit_directory_of_either
     assert files == [
         *(f"{kit}{name}" for name in ("compare.py", "configs/row.yaml", "json.py", "platform", "removed.py")),
         *provenance.KIT_HELPERS,
-        *provenance.KIT_PACKAGE_FILES,
     ]
     fingerprint = provenance.kit_fingerprint(head, base, files)
     linked = fingerprint[f"{kit}platform"]
     assert linked["base"] is None and linked["head"] is not None
-    # A package file the head adds above the kit runs at the driver's import, before any launch. The packages above
-    # the kit and its helpers each hold one, which the base may lack.
-    packages = ("scripts", "scripts/benchmarks", "tests", "tests/common", "tests/common/equivalence")
-    assert tuple(f"{package}/__init__.py" for package in packages) == provenance.KIT_PACKAGE_FILES
-    top = provenance.KIT_PACKAGE_FILES[0]
-    assert fingerprint[top] == {"head": None, "base": None}
-    (head / top).write_text("import os\n")
-    added = provenance.kit_fingerprint(head, base, files)[top]
-    assert added["base"] is None and added["head"] is not None
     shipped = provenance.kit_files(REPO_ROOT)
     assert set(provenance.REQUIRED_KIT_FILES) <= set(shipped)
     assert f"{kit}configs/preparation-fineweb-edu.yaml" in shipped
+
+
+def test_the_kit_fingerprint_covers_every_file_python_imports_a_package_above_the_kit_or_a_helper_from(tmp_path):
+    """The driver imports the kit as scripts.benchmarks.reference, whose directories hold no __init__.py, and its
+    helpers from the tests package. A module beside a namespace directory takes its place, and a package directory or
+    an extension module takes that of a .py file, under any suffix Python imports: one the head adds runs its code in
+    the driver before any launch."""
+    head, base = tmp_path / "head", tmp_path / "base"
+    for tree in (head, base):
+        (tree / provenance.KIT_PATH).mkdir(parents=True)
+        (tree / "tests" / "common" / "equivalence").mkdir(parents=True)
+        for path in ("tests/__init__.py", "tests/common/__init__.py", *provenance.KIT_HELPERS):
+            (tree / path).write_text("")
+    extension = importlib.machinery.EXTENSION_SUFFIXES[0]
+    stand_ins = [
+        spelled(path)
+        for path in (
+            "$scripts.py",
+            "$scripts/__init__.pyc",
+            "$scripts/benchmarks.pyc",
+            f"$scripts/benchmarks/reference{extension}",
+            f"$tests/__init__{extension}",
+            "$tests/common/repo/__init__.py",
+        )
+    ]
+    others = [spelled(path) for path in ("$scripts/cli_arguments.py", "$scripts.txt", "$tests/common/reporting.py")]
+    for path in (*stand_ins, *others):
+        (head / path).parent.mkdir(parents=True, exist_ok=True)
+        (head / path).write_text("import os\n")
+    files = provenance.kit_files(head, base)
+    assert set(stand_ins) <= set(files)
+    assert set(others).isdisjoint(files)
+    fingerprint = provenance.kit_fingerprint(head, base, files)
+    assert [path for path, sha in fingerprint.items() if sha["head"] != sha["base"]] == sorted(stand_ins)
+    assert fingerprint["tests/__init__.py"]["head"] == fingerprint["tests/__init__.py"]["base"] is not None
 
 
 def test_git_is_told_once_to_trust_the_checkout(monkeypatch, tmp_path):

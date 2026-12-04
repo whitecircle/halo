@@ -241,15 +241,20 @@ def _wait_gone(tree: Mapping[int, int], seconds: float) -> bool:
     return True
 
 
+def _kill_tree(tree: Mapping[int, int], grace: float) -> None:
+    """SIGKILL every process of ``tree``. One that outlives it by ``grace`` seconds raises, since the next launch would
+    find its GPUs or CPUs busy."""
+    _signal_tree(tree, signal.SIGKILL)
+    if not _wait_gone(tree, grace):
+        raise RuntimeError(f"processes {sorted(tree)} of a stopped launch survived SIGKILL; free their GPUs")
+
+
 def _stop_tree(tree: Mapping[int, int], grace: float) -> None:
-    """Stop every process of ``tree`` and below: SIGTERM, then SIGKILL to what is left after ``grace`` seconds. One
-    that outlives SIGKILL by ``grace`` seconds raises, since the next launch would find its GPUs or CPUs busy."""
+    """Stop every process of ``tree`` and below: SIGTERM, then SIGKILL to what is left after ``grace`` seconds
+    (:func:`_kill_tree`)."""
     _signal_tree(tree, signal.SIGTERM)
     if not _wait_gone(tree, grace):
-        tree = _process_tree(tree)
-        _signal_tree(tree, signal.SIGKILL)
-        if not _wait_gone(tree, grace):
-            raise RuntimeError(f"processes {sorted(tree)} of a stopped launch survived SIGKILL; free their GPUs")
+        _kill_tree(_process_tree(tree), grace)
 
 
 def _stop(process: subprocess.Popen, grace: float) -> None:
@@ -275,6 +280,29 @@ def _own_descendants() -> dict[int, int]:
     return live
 
 
+def _new_descendants(before: Mapping[int, int]) -> dict[int, int]:
+    """:func:`_own_descendants` but those of ``before``."""
+    return {pid: start for pid, start in _own_descendants().items() if before.get(pid) != start}
+
+
+def _stop_new_descendants(before: Mapping[int, int], grace: float) -> None:
+    """Stop every process below this one but those of ``before`` (:func:`_stop_tree`), then SIGKILL each process they
+    started as they exited, which this process inherits as their subreaper, until none is left: SIGKILL leaves a
+    process no handler to start another in."""
+    _stop_tree(_new_descendants(before), grace)
+    while late := _new_descendants(before):
+        _kill_tree(late, grace)
+
+
+def _stop_noting_failure(error: BaseException, stop: Callable[..., None], *args: object) -> None:
+    """``stop(*args)`` once ``error`` cut a wait short, noting on ``error`` a RuntimeError it raises: a process that
+    outlives SIGKILL must not replace an interrupt."""
+    try:
+        stop(*args)
+    except RuntimeError as failure:
+        error.add_note(str(failure))
+
+
 def _command_line(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
@@ -284,17 +312,19 @@ def _command_line(pid: int) -> str:
 
 def _stop_leftovers(before: Mapping[int, int], log: Path, grace: float) -> None:
     """Raise when a process a launch started, other than those of ``before``, still runs ``grace`` seconds after the
-    launch's own process exited, once every such process is stopped."""
+    launch's own process exited, once every such process is stopped (:func:`_stop_new_descendants`). An interrupt in
+    those seconds stops them too before it propagates."""
     deadline = time.monotonic() + grace
-    while (left := {pid: start for pid, start in _own_descendants().items() if before.get(pid) != start}) and (
-        time.monotonic() < deadline
-    ):
-        time.sleep(0.2)
+    try:
+        while (left := _new_descendants(before)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+    except BaseException as error:
+        _stop_noting_failure(error, _stop_new_descendants, before, STOP_GRACE_S)
+        raise
     if not left:
         return
     commands = "; ".join(f"{pid}: {_command_line(pid)}" for pid in sorted(left))
-    _stop_tree(left, STOP_GRACE_S)
-    _own_descendants()
+    _stop_new_descendants(before, STOP_GRACE_S)
     raise RuntimeError(
         f"the launch logged in {log} left processes running {grace:.0f} s after it exited ({commands}); they are "
         "stopped now. A launch may leave no process behind, since one that keeps running holds what a later launch "
@@ -313,10 +343,11 @@ def run_launch(
     leftover_grace: float | None = None,
 ) -> str:
     """Run one measurement in ``tree`` with its output in ``log``. Returns :func:`classify_exit`'s verdict, or
-    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. Any other
-    exception during the wait, KeyboardInterrupt included, stops them the same way and then propagates. With
+    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. With
     ``leftover_grace``, a process the launch started that still runs that many seconds after the launch's own process
-    exited, double-forked or not, raises RuntimeError once it is stopped (:func:`ensure_child_subreaper`)."""
+    exited, double-forked or not, raises RuntimeError once it is stopped (:func:`ensure_child_subreaper`). Any other
+    exception during the wait, KeyboardInterrupt included, stops the launch the same way, and with ``leftover_grace``
+    every other process it started, then propagates with a note of each stop that failed."""
     log.parent.mkdir(parents=True, exist_ok=True)
     before = {}
     if leftover_grace is not None:
@@ -331,8 +362,10 @@ def run_launch(
         except subprocess.TimeoutExpired:
             _stop(process, grace)
             returncode = None
-        except BaseException:
-            _stop(process, grace)
+        except BaseException as error:
+            _stop_noting_failure(error, _stop, process, grace)
+            if leftover_grace is not None:  # a process the launch double-forked is not below its own
+                _stop_noting_failure(error, _stop_new_descendants, before, grace)
             raise
     if leftover_grace is not None:
         _stop_leftovers(before, log, leftover_grace)
