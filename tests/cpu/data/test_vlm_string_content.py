@@ -19,6 +19,7 @@ from transformers import PixtralImageProcessor, PixtralProcessor
 
 from halo.data.chat_render import supports_string_content
 from halo.data.collators.vlm import VLMDataCollator
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.vlm_rows import _VLM_SIGNATURE_COLUMNS, build_vlm_row_processor, vlm_map_features
 from halo.data.vlm_render import render_vlm_text, vlm_row_template_kwargs
 from tests.common.hub_seed import seed_repos
@@ -135,8 +136,9 @@ def _map(rows: list[list[dict]]) -> Dataset:
             for row in rows
         ]
     )
+    process = build_vlm_row_processor(conversation_field="conversation", tools_field="tools")
     return dataset.map(
-        build_vlm_row_processor(conversation_field="conversation", tools_field="tools"),
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         remove_columns=sorted(set(dataset.column_names) - set(_VLM_SIGNATURE_COLUMNS)),
         features=vlm_map_features(),
         load_from_cache_file=False,

@@ -1,8 +1,8 @@
-"""How a coordinated map writes an input column whose feature holds a ``Json`` leaf. ``datasets`` writes a returned
-column under its input column's feature, and a ``Json`` leaf takes any value: a str over ``List(Json)`` is stored as
-its characters, a dict as its keys, and a str of JSON text reads back as the value it parses to. A value whose
-containers match the feature down to its ``Json`` leaves stays, a str of JSON text at a leaf encoded once more; any
-other goes under a temporary column, which takes the type ``datasets`` infers and the input column's name after."""
+"""How a coordinated map writes a column whose feature holds a ``Json`` leaf, which takes any value: ``datasets``
+stores a str over ``List(Json)`` as its characters, a dict as its keys, a str of JSON text as the value it parses to.
+A value shaped as the feature down to its ``Json`` leaves, returned or only read, stays with each such str encoded
+once more, under an input column's feature or the one ``features=`` pins; any other value over an unpinned input
+column goes under a temporary column, which takes the type ``datasets`` infers and the column's name after."""
 
 import functools
 import inspect
@@ -26,9 +26,13 @@ def _json_paths(features: Features) -> dict[str, list[list]]:
     return {name: column_paths for name, column_paths in paths.items() if column_paths}
 
 
+def has_json_leaves(features: Features) -> bool:
+    return bool(_json_paths(features))
+
+
 def has_json_columns(dataset: Dataset | DatasetDict) -> bool:
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    return any(_json_paths(split.features) for split in splits)
+    return any(has_json_leaves(split.features) for split in splits)
 
 
 def _combined(verdicts: Iterable[bool | None]) -> bool | None:
@@ -71,6 +75,30 @@ def _escaped(value: Any, path: list) -> Any:
     except Exception:  # the parser raises several types, and datasets' own check catches them all
         return value
     return ujson_dumps(value)
+
+
+def _escaped_at_leaves(value: Any, paths: list[list]) -> Any:
+    for path in paths:
+        value = _escaped(value, path)
+    return value
+
+
+def _escaped_where_fitting(value: Any, paths: list[list]) -> Any:
+    """``value`` escaped at its ``Json`` leaves where its containers are the ones ``paths`` name; any other value as
+    it is, for the writer to refuse."""
+    return _escaped_at_leaves(value, paths) if _combined(_fits(value, path) for path in paths) else value
+
+
+def _escape_read_column(inputs: Any, name: str, paths: list[list], batched: bool) -> None:
+    """Escapes column ``name`` in the row or batch the function took, where it read the column: ``datasets`` writes
+    a column the function read and did not return from the value it read, not from the stored one."""
+    if not isinstance(inputs, LazyDict) or name not in inputs.data or name in inputs.keys_to_format:
+        return
+    value = inputs.data[name]
+    if not batched:
+        inputs.data[name] = _escaped_where_fitting(value, paths)
+    elif isinstance(value, list):
+        inputs.data[name] = [_escaped_where_fitting(item, paths) for item in value]
 
 
 class _LeftOut:
@@ -160,6 +188,7 @@ class _JsonColumnTyping:
             if not returned:  # datasets writes the input's value, which has the feature's shape
                 if _has_input_value(inputs, name):
                     self._record(name, _LEFT_OUT, kept=True)
+                _escape_read_column(inputs, name, paths, self._batched)
                 output[temporary] = nones
             elif not self._batched:
                 output[name], output[temporary] = self._split(name, paths, output[name])
@@ -187,9 +216,7 @@ class _JsonColumnTyping:
         self._record(name, value, kept=fits)
         if not fits:
             return None, value
-        for path in paths:
-            value = _escaped(value, path)
-        return value, None
+        return _escaped_at_leaves(value, paths), None
 
     def _record(self, name: str, value: Any, *, kept: bool) -> None:
         """Notes the shape ``value`` takes. Raises once ``name`` has taken both, or where the other shape first shows
@@ -222,8 +249,8 @@ def build_typed_map_fn(
     operation: str,
 ) -> Callable:
     """``fn`` for a ``map`` over rows of ``features``, each ``Json``-bearing input column it returns placed for
-    :func:`merge_retyped_columns`; ``fn`` itself when ``features`` holds no ``Json`` leaf. A coroutine function stays
-    one: ``datasets`` picks its async path off the callable."""
+    :func:`merge_retyped_columns` and each it only reads escaped; ``fn`` itself when ``features`` holds no ``Json``
+    leaf. A coroutine function stays one: ``datasets`` picks its async path off the callable."""
     paths = _json_paths(features)
     if not paths:
         return fn
@@ -232,6 +259,44 @@ def build_typed_map_fn(
         features, paths, removed, batched, writer_batch_size or _MAP_WRITER_BATCH_SIZE, operation
     )
     return functools.partial(_await_typed if inspect.iscoroutinefunction(fn) else _call_typed, fn, column_typing)
+
+
+def _escape_pinned(output: Any, inputs: Any, paths: dict[str, list[list]], batched: bool) -> Any:
+    """``output`` with each value it returns for a column of ``paths`` as :func:`_escaped_where_fitting` leaves it,
+    and each such column the function only read escaped in ``inputs``, the row or batch it took."""
+    if not isinstance(output, Mapping):
+        return output  # a table is written by its own types
+    lazy = isinstance(output, LazyDict)
+    if not lazy:
+        output = dict(output)  # the function's own dict stays as it returned it
+    for name, column_paths in paths.items():
+        if lazy and name in output.keys_to_format:
+            continue  # datasets writes the input's stored value
+        if name not in output:
+            _escape_read_column(inputs, name, column_paths, batched)
+        elif not batched:
+            output[name] = _escaped_where_fitting(output[name], column_paths)
+        elif isinstance(output[name], list):  # an array is cast whole
+            output[name] = [_escaped_where_fitting(value, column_paths) for value in output[name]]
+    return output
+
+
+def _call_pinned(fn: Callable, paths: dict[str, list[list]], batched: bool, /, *args, **kwargs) -> Any:
+    return _escape_pinned(fn(*args, **kwargs), args[0] if args else None, paths, batched)
+
+
+async def _await_pinned(fn: Callable, paths: dict[str, list[list]], batched: bool, /, *args, **kwargs) -> Any:
+    return _escape_pinned(await fn(*args, **kwargs), args[0] if args else None, paths, batched)
+
+
+def build_pinned_map_fn(fn: Callable, features: Features, *, batched: bool) -> Callable:
+    """``fn`` for a ``map`` given ``features``, each str of JSON text it returns or reads at a ``Json`` leaf of them
+    encoded once more, so it reads back as that str; ``fn`` itself when ``features`` holds no ``Json`` leaf. A
+    coroutine function stays one: ``datasets`` picks its async path off the callable."""
+    paths = _json_paths(features)
+    if not paths:
+        return fn
+    return functools.partial(_await_pinned if inspect.iscoroutinefunction(fn) else _call_pinned, fn, paths, batched)
 
 
 def _value_only_in(splits: list[Dataset], column: str, other: str) -> tuple[Any, Any] | None:

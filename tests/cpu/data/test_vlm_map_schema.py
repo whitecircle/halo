@@ -14,6 +14,7 @@ from PIL import Image
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.data.pipeline import map_cache_key, vlm_rows
 from halo.data.pipeline.map_cache_key import _closure_fingerprint, function_cache_id
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.vlm_rows import build_vlm_row_processor, prepare_vlm_dataset, vlm_map_features
 
 # The rows a map writer types a column from when nothing pins it.
@@ -40,7 +41,7 @@ def test_mixed_modality_multiproc_map_with_pinned_features():
     ds = _mixed_dataset()
     process = build_vlm_row_processor(conversation_field="texts", images_field="images")
     out = ds.map(
-        process,
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         num_proc=2,
         remove_columns=["texts"],
         features=vlm_map_features(),

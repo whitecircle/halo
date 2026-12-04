@@ -135,6 +135,8 @@ def test_blank_conversation_keeps_the_content_shape_and_is_dropped():
         {"role": "user", "content": "", "name": "asker"}
     ]
     assert blank_conversation() == [{"role": "user", "content": ""}]
+    # A turn without content stays so: "" does not fit a content column typed as a list of parts.
+    assert blank_conversation([{"role": "assistant", "content": None}]) == [{"role": "assistant", "content": None}]
     with pytest.raises(ValueError, match="Only text content can be blanked"):
         blank_conversation([{"role": "user", "content": [{"type": "image", "image": "img0"}]}])
 

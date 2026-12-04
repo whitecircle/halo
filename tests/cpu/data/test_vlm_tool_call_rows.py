@@ -12,6 +12,7 @@ from datasets import Dataset
 from PIL import Image
 
 from halo.data.collators.vlm import VLMDataCollator
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.text_rows import render_row_conversation
 from halo.data.pipeline.vlm_rows import _VLM_SIGNATURE_COLUMNS, build_vlm_row_processor, vlm_map_features
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text, vlm_row_template_kwargs
@@ -78,8 +79,9 @@ def _mapped_row(conversation: list[dict]) -> dict:
     dataset = Dataset.from_list(
         [{"conversation": json.dumps(conversation), "tools": json.dumps(TOOLS), "images": [image]}]
     )
+    process = build_vlm_row_processor(conversation_field="conversation", tools_field="tools", images_field="images")
     mapped = dataset.map(
-        build_vlm_row_processor(conversation_field="conversation", tools_field="tools", images_field="images"),
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         remove_columns=sorted(set(dataset.column_names) - set(_VLM_SIGNATURE_COLUMNS)),
         features=vlm_map_features(),
         load_from_cache_file=False,

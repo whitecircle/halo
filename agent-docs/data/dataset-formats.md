@@ -40,16 +40,33 @@ corpus test split comes from the sources that ship one, and only a corpus where 
 to a placeholder cut from its own train rows (set `test_size` to carve a held-out split from every
 source instead).
 
-`_normalize_dataset_schema` (`halo/data/sources/corpus.py`) keeps the intersection over train and
-test together: a column missing from any dataset, or whose feature type differs across them, is
-dropped, with no fixed allowlist.
+Before the ratios apply, the entries agree on the type of each column every train and test split holds,
+and of each declared render column (`_agree_column_types`, `halo/data/sources/corpus.py`). Where the
+splits type such a column differently, the ones off the common type are rewritten under it by a cached
+coordinated map. Every value reads back unchanged, and a `Json` value an entry already holds keeps its
+stored text. A corpus whose entries already agree is not rewritten and keeps its cache files.
+
+A key inside such a column that is null in every row of one entry (Arrow's `null` type) takes the other
+entries' type. Dicts whose keys differ from one entry to another become `Json`, as the JSON loader types
+them within one file ([Dataset maps](#dataset-maps)), and so does any place where one entry already holds
+`Json`. So a file where only some turns carry `thinking` (`List(Json)`) joins a file whose turns never
+do, and each message keeps only its own keys.
+
+No common type exists where a `Json` join would hold a value whose JSON text does not read back as
+itself, or between two different types such as a string and a list, or an integer and a float. Floats are
+such values, since `datasets` reads the text `0.3` back as `0.30000000000000004`, and so are bytes,
+dates, images and class labels. Such a column stays as each entry types it, as does a whole column that
+one entry holds only as nulls while the other entries agree on its type.
+
+`_normalize_dataset_schema` then keeps the intersection over train and test together: a column missing
+from any dataset, or still typed differently across them, is dropped, with no fixed allowlist.
 
 The declared render columns are the exception. A declared `conversation_field` must be in every
 entry: a source without it raises, naming that source. `tools_field` and `reasoning_effort_field` may be
-missing from some entries, or held as nulls only (Arrow's `null` type), which get a null-filled column of
-the carrying entry's type, so a mixed corpus keeps its tools and levels. A declared column typed differently
-across the datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather
-than rendering the whole corpus without it.
+missing from some entries, or held as nulls only, which get a null-filled column of the carrying entry's
+type, so a mixed corpus keeps its tools and levels. A declared column with no common type across the
+datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather than
+rendering the whole corpus without it.
 
 The rows a ratio keeps are drawn without replacement from `numpy.random.default_rng(seed)` (PCG64),
 with seed `42`, `+1` for the `test` split and stepped per list entry, so every rank selects the same rows
@@ -352,17 +369,23 @@ The key (`halo/data/pipeline/map_cache_key.py`) hashes the callable's source plu
 first-party module-level function it calls by bare name, so editing such a helper re-maps. A helper
 reached as a module attribute or a method stays out of the key, and editing it reuses stale rows: call
 helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure. A map
-over a dataset with a `Json` column in any split also hashes the source of the `Json` typing described
-below, whatever the map returns, unless it is given `features=`. A change to that typing maps such a
-dataset once more, every split of it; a dataset with no `Json` column keeps its cache files.
+with no `features=` over a dataset with a `Json` column in any split also hashes the source of the
+`Json` typing described below, whatever the map returns, and so does a map whose `features=` hold a
+`Json` leaf, whatever its dataset holds. A change to that typing maps those once more, every split of
+such a dataset. Every other map keeps its cache files.
 
 `coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
 a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
 
 The JSON loader types a column whose dicts differ in keys as `Json`. Messages where one turn carries
 `thinking` or `tool_calls` and another does not load as `List(Json)`, and each message reads back with
-only its own keys. `datasets` picks that type from the first 10 MB of the first file, so a key
-difference that first shows later fails the load with `DatasetGenerationError`.
+only its own keys. Tool-call `arguments` whose keys differ from row to row load as `Json` inside the
+message struct. Such a value is stored as JSON text with its floats rounded to ten decimal places, and
+read back off in the last digit: `1e-12` reads back as `0.0`, and `0.3` as `0.30000000000000004`. A
+string that is itself JSON text loads there as the value it parses to, `"42"` as `42` and `"null"` as
+None.
+`datasets` picks the `Json` type from the first 10 MB of the first file, so a key difference that
+first shows later fails the load with `DatasetGenerationError`.
 
 `datasets` first tries the input column's feature for a column a map returns under the same name, and
 a `Json` leaf takes any value, so that try never fails. Left to `datasets`, a rendered prompt over
@@ -375,7 +398,9 @@ down to its `Json` leaves stays under it, and a string of JSON text at a leaf re
 other value takes the type `datasets` infers for it, under the column's name: a rendered string, a list
 of them over message lists, a dict over a list. Every other column is written as `datasets` writes it,
 so `"12"` returned over an `int64` column reads back as `12`. A map given `features=` writes that
-schema instead.
+schema instead, and a string of JSON text returned at a `Json` leaf of it reads back unchanged too. So
+does one in a column the function reads and does not return, which `datasets` alone writes back from
+the value the function read.
 
 A `Json` column returned in both shapes raises a `TypeError` that names it, across workers and splits.
 A returned None fits either shape, and so does an empty list or a list of None beside other lists. A
@@ -389,6 +414,19 @@ its first `writer_batch_size` rows, 1,000 by default, or the first batch of a ba
 holds only None or empty lists there and the other shape after it raises a `TypeError` that names it,
 though at more workers the same map can pass. Return that shape from the first row on, such as `""` for
 a dropped prompt, or pass `features=` to such a map.
+
+A column a map adds under a new name is typed the same way, by each worker from its own first rows. A
+message list copied there takes the struct of the keys those rows hold. Messages whose keys differ, or a
+key that is null in all of one worker's first rows, then give the workers types that do not concatenate,
+or a type that a later batch does not cast to.
+
+Online GRPO's map writes the prompt messages to `conversation` under `features=`: a message list in
+the prompt column's own type, a string as its one user turn. So each message keeps the keys it loaded
+with at any worker count, and a value outside a `Json` field reads back as it loaded. A `Json` field is
+encoded again: text the JSON loader stored reads back the same, and text stored unrounded, as a string
+column cast to `Json` holds it, comes back rounded as above. Where the prompt's type cannot hold the
+`system_prompt` turn, as with content given as a list of parts, `conversation` is `List(Json)` and
+every float in its messages is rounded so.
 
 ## Chat templates
 
