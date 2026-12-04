@@ -347,6 +347,9 @@ layout ([Qwen3.5/3.6](../models/qwen3_5.md)). A family whose composite keeps its
 vLLM 0.32.0 loads the directory [PEFT saving](#peft-lora-saving) writes beside the base the run trained:
 `vllm serve <base> --enable-lora --max-lora-rank <R> --lora-modules <name>=<dir>`. A request whose `model` is `<name>`
 runs the adapter, and the base's name runs the base. An adapter the loader refuses stops the server at startup.
+The loader reads neither `base_model_name_or_path` nor `revision` from `adapter_config.json`, so `<base>` loads at
+the Hub's default revision unless `--revision` names the commit the adapter records. The tokenizer follows
+`--revision`.
 
 - `--max-lora-rank` takes 1, 8, 16, 32, 64, 128, 256, 320 or 512 and defaults to 16; any other value fails argument
   parsing. The loader refuses an adapter whose `r`, or any `rank_pattern` entry, is larger
@@ -354,11 +357,15 @@ runs the adapter, and the base's name runs the base. An adapter the loader refus
   at 32.
 - The loader refuses `use_dora: true` (`vLLM does not yet support DoRA.`) and any `lora_modules_to_save` entry
   other than a classification head's `classifier` or `score` (`vLLM only supports modules_to_save being either None
-  or ["classifier", "score"] for classification models.`). It also refuses the adapter of a run that grew its
+  or ["classifier", "score"] for classification models.`), and loads those two only into the classification head
+  of a model it serves for classification. It also refuses the adapter of a run that grew its
   vocabulary, whose file holds the grown embedding and head (on Qwen3-VL,
   `base_model.model.language_model.lm_head.weight is unsupported LoRA weight`). `merge-peft-adapters` folds each of
   these into a full checkpoint ([PEFT → Merging adapters](../optimization/peft.md#merging-adapters)), which you
   serve in the base's place, with no LoRA flags.
+- vLLM reads no `training_provenance.json`, so a GptOss adapter trained with `reset_sinks: true` runs over the
+  base's live attention sinks. Merge it to serve the neutralized sinks it trained with
+  ([GPT-OSS → Attention sinks](../models/gpt-oss.md#attention-sinks)).
 - `lora_target_modules: all-linear` on a vision-language model adapts the vision tower and its mergers as well; on
   Qwen3-VL those are the `qkv`, `attn.proj`, `linear_fc1` and `linear_fc2` modules under `model.visual.`. The loader
   accepts their keys, since it expects every linear module name the model holds, and applies them only under

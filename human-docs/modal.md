@@ -332,7 +332,9 @@ In the function, start `vllm serve` with the flags in
 [A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and your
 adapter's path on the Volume. Until the model has loaded, the port refuses
 connections, so poll `http://localhost:8000/health` until it answers 200
-before you send the first request.
+before you send the first request. For clients outside Modal, expose the port
+as a web endpoint. Modal's
+[vLLM example](https://modal.com/docs/examples/vllm_inference) shows how.
 
 ## Checkpoints on the Volume
 

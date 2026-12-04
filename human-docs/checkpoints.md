@@ -156,6 +156,9 @@ vllm serve Qwen/Qwen3-VL-4B-Instruct \
 
 - Send `"model": "my-adapter"` to run the adapter, and the base's name to run
   the base.
+- vLLM loads the base at the Hub's default revision and ignores the `revision`
+  your adapter records in `adapter_config.json`. Pass that commit with
+  `--revision` to serve the base you trained on.
 - `--max-lora-rank` defaults to 16 and takes only some values, so set it to
   your `lora_r` or the next one up: `lora_r: 24` needs 32
   ([values](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
@@ -163,19 +166,16 @@ vllm serve Qwen/Qwen3-VL-4B-Instruct \
   ([Tool parsers](rollout-servers.md#tool-parsers)). Qwen3-VL writes its calls
   in the `<tool_call>` form that `hermes` reads.
 
-The server stops at startup on an adapter trained with `use_dora: true` or
-`lora_modules_to_save`, or by a run that grew its vocabulary. Merge such an
-adapter with `merge-peft-adapters` and serve the merged directory.
-
-On a vision model, `lora_target_modules: all-linear` adapts the vision tower
-too. vLLM applies the tower's adapters only with
-`--enable-tower-connector-lora`, which it marks experimental. Without the flag
-the tower runs its base weights and nothing fails. The startup warnings about
-tower modules come whatever your adapter holds, so check the adapter itself:
-on Qwen3-VL its tower weights are the keys in `adapter_model.safetensors`
-whose names hold `model.visual.`. To serve what you trained, merge the
-adapter, or keep `lora_target_modules` on the language model as the
-Ministral 3 LoRA recipe does.
+If vLLM cannot load your adapter, the server stops at startup. On a vision
+model, `lora_target_modules: all-linear` adapts the vision tower too, and vLLM
+applies the tower's adapters only under its experimental
+`--enable-tower-connector-lora`. Without it the tower runs its base weights
+and nothing fails. A GPT-OSS adapter trained with `reset_sinks: true` runs
+over the base's live attention sinks. In each case, merge the adapter with
+`merge-peft-adapters` and serve the merged directory
+([what vLLM refuses or skips](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
+The Ministral 3 LoRA recipe sets `lora_target_modules` on the language model
+alone, so its adapter stays off the tower.
 
 To score a vision model on training rows, convert their image parts first.
 The server answers HTTP 400 to the image part a training row holds
