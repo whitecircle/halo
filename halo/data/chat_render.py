@@ -156,6 +156,14 @@ def render_tool_round_probe(template_owner: Any, arguments: Any, *, with_tools: 
     return _render_probe(template_owner, conversation, with_tools=with_tools)
 
 
+def render_reasoning_probe(template_owner: Any) -> str | None:
+    """The chat template's text for a user turn and one reply carrying its reasoning (``reasoning_content``) beside its
+    answer; ``None`` where it raises. ``template_owner`` is the tokenizer or processor whose template renders the
+    rows."""
+    conversation = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "t"}]
+    return _render_probe(template_owner, conversation, with_tools=False)
+
+
 def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: bool) -> bool:
     """Whether the chat template writes a tool call whose ``arguments`` is JSON text (the OpenAI wire form) as that
     text, or as it writes the mapping. False where it renders the mapping and raises on the text, as a template writing
