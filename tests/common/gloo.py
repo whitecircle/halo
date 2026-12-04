@@ -5,7 +5,9 @@ import faulthandler
 import os
 import signal
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from multiprocessing.connection import Connection
 from pathlib import Path
 
 import torch.distributed as dist
@@ -28,8 +30,8 @@ _WORKING_CPU_SHARE = 0.01
 GLOO_RUN_CEILING_S = 3600.0
 # How often the ranks' CPU time is read while they run.
 _STALL_POLL_S = 1.0
-# How long a hung rank gets to print its stacks before the next one is asked, or the kill.
-_STACK_DUMP_S = 0.5
+# A hung rank's stacks are read until its pipe stays quiet this long; a starved rank can take a while to run its handler.
+_STACK_DUMP_S = 1.0
 # Bounds the store's connect and untimed ops, among them the barrier that waits out the ranks' spawn skew on a loaded
 # host.
 STORE_TIMEOUT = datetime.timedelta(seconds=420)
@@ -50,6 +52,56 @@ def _cpu_ticks(pid: int) -> int | None:
     # utime and stime are fields 14 and 15; the command name before them may hold spaces, so split past its ")".
     utime, stime = stat.rsplit(")", 1)[1].split()[11:13]
     return int(utime) + int(stime)
+
+
+def _thread_states(pid: int) -> dict[int, str]:
+    """``pid``'s threads by id, each as its state and the kernel function it sleeps in; empty once it is reaped. A
+    thread waiting on a peer (a collective, a store, a lock) sleeps in S; one in D waits on the host, such as a write on
+    a busy disk."""
+    try:
+        threads = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return {}
+    states = {}
+    for thread in threads:
+        try:
+            state = Path(f"/proc/{pid}/task/{thread}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            states[int(thread)] = f"{state} {Path(f'/proc/{pid}/task/{thread}/wchan').read_text().strip()}"
+        except OSError:  # the thread exited after the listing
+            continue
+    return states
+
+
+def _state_summary(pid: int, states: Mapping[int, str]) -> str:
+    """Where ``pid``'s main thread sleeps, then how many of its other threads sleep where."""
+    if not states:
+        return "gone"
+    others = Counter(where for thread, where in states.items() if thread != pid)
+    main = states.get(pid, "gone")
+    return f"main thread {main}; others " + ", ".join(f"{count}x {where}" for where, count in others.most_common())
+
+
+def _ask_for_stacks(pid: int, states: Mapping[int, str]) -> None:
+    """Send ``pid`` the SIGUSR1 its stacks are dumped on, through its main thread unless that one sleeps in D. A signal
+    sent to the process waits for a main thread in D, such as one writing to a stalled disk, until its wait ends, while
+    kill(2) on another thread's id queues the same process-wide signal and wakes that thread to take it."""
+    awake = [thread for thread, where in states.items() if where[0] in "RS"]
+    target = pid if pid in awake or not awake else awake[0]
+    try:
+        os.kill(target, signal.SIGUSR1)
+    except ProcessLookupError:  # the thread exited since its state was read
+        os.kill(pid, signal.SIGUSR1)
+
+
+def _read_stacks(pipe: Connection) -> str:
+    """What a rank's faulthandler wrote into ``pipe``, read until it stays quiet for :data:`_STACK_DUMP_S`."""
+    chunks = []
+    while pipe.poll(_STACK_DUMP_S):
+        chunk = os.read(pipe.fileno(), 1 << 16)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks).decode(errors="replace").rstrip() or "(no stacks written)"
 
 
 def _ticks_by(samples: Sequence[tuple[float, Sequence[int | None]]], rank: int, by: float) -> int:
@@ -93,11 +145,13 @@ def _gloo_rank(
     port: int,
     pg_timeout: datetime.timedelta | None,
     env: dict[str, str],
+    stack_pipes: tuple[Connection, ...],
     args: tuple,
 ) -> None:
-    # A rank that crashes on a fatal signal, or that the harness is about to kill as hung, prints its threads' stacks.
+    # A rank that crashes on a fatal signal prints its threads' stacks. One the harness is about to kill as hung writes
+    # them into its own pipe, not into the stderr it shares with its peers, where a stalled write would hold them.
     faulthandler.enable()
-    faulthandler.register(signal.SIGUSR1, all_threads=True)
+    faulthandler.register(signal.SIGUSR1, file=stack_pipes[rank], all_threads=True)
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -135,6 +189,33 @@ def new_groups(rank: int, rank_lists: list[list[int]], timeout: datetime.timedel
     return mine
 
 
+def _watch(
+    context: mp.ProcessContext, worker: Callable[..., object], nprocs: int, stack_readers: Sequence[Connection]
+) -> None:
+    """Join the ranks, killing them once :func:`_hang_reason` calls the run hung."""
+    samples: list[tuple[float, list[int | None]]] = [(time.monotonic(), [0] * nprocs)]
+    while not context.join(timeout=_STALL_POLL_S):
+        # An exited rank is not read: once joined, its pid may name another process.
+        ticks = [None if process.exitcode is not None else _cpu_ticks(process.pid) for process in context.processes]
+        samples.append((time.monotonic(), ticks))
+        reason = _hang_reason(samples)
+        if reason is not None:
+            stuck = [rank for rank, process in enumerate(context.processes) if process.is_alive()]
+            pids = {rank: context.processes[rank].pid for rank in stuck}
+            states = {rank: _thread_states(pids[rank]) for rank in stuck}
+            for rank in stuck:
+                _ask_for_stacks(pids[rank], states[rank])
+            report = "".join(
+                f"\nrank {rank}: {_state_summary(pids[rank], states[rank])}\n{_read_stacks(stack_readers[rank])}"
+                for rank in stuck
+            )
+            for process in context.processes:
+                if process.is_alive():
+                    process.kill()
+                process.join()
+            raise TimeoutError(f"{worker.__qualname__}: rank(s) {stuck} of {nprocs} {reason}; killed{report}")
+
+
 def run_gloo_ranks(
     worker: Callable[..., object],
     nprocs: int,
@@ -144,41 +225,29 @@ def run_gloo_ranks(
 ) -> None:
     """Run ``worker(rank, *args)`` in ``nprocs`` spawned processes sharing one gloo group, with torchrun's env plus
     ``env``. ``worker`` must be module-level, since spawn pickles it by reference. A rank that raises or dies fails
-    this call once peers stop. ``OMP_NUM_THREADS`` in ``env`` lands too late for OpenMP. The ranks are killed with
-    ``TimeoutError`` once none has used :data:`_WORKING_CPU_SHARE` of a core over :data:`GLOO_STALL_TIMEOUT_S`, or
-    once the run reaches :data:`GLOO_RUN_CEILING_S`."""
+    this call once peers stop. ``OMP_NUM_THREADS`` in ``env`` lands too late for OpenMP. The ranks are killed once
+    none has used :data:`_WORKING_CPU_SHARE` of a core over :data:`GLOO_STALL_TIMEOUT_S`, or once the run reaches
+    :data:`GLOO_RUN_CEILING_S`, with a ``TimeoutError`` holding each live rank's thread states and Python stacks."""
     # Hosted here so the store outlives every rank: a rank may exit while a peer still has store traffic to send.
     store = dist.TCPStore("127.0.0.1", free_port(), is_master=True, timeout=STORE_TIMEOUT, wait_for_workers=False)
-    # By key rather than patch.dict, which rewrites the whole environment under the store's live thread.
-    exports_omp = "OMP_NUM_THREADS" not in os.environ
-    if exports_omp:
-        os.environ["OMP_NUM_THREADS"] = TORCHRUN_OMP_NUM_THREADS
+    stack_readers, stack_writers = zip(*(mp.Pipe(duplex=False) for _ in range(nprocs)), strict=True)
     try:
-        context = mp.start_processes(
-            _gloo_rank,
-            args=(worker, nprocs, store.port, pg_timeout, dict(env or {}), args),
-            nprocs=nprocs,
-            join=False,
-            start_method="spawn",
-        )
-    finally:
+        # By key rather than patch.dict, which rewrites the whole environment under the store's live thread.
+        exports_omp = "OMP_NUM_THREADS" not in os.environ
         if exports_omp:
-            del os.environ["OMP_NUM_THREADS"]
-    samples: list[tuple[float, list[int | None]]] = [(time.monotonic(), [0] * nprocs)]
-    while not context.join(timeout=_STALL_POLL_S):
-        # An exited rank is not read: once joined, its pid may name another process.
-        ticks = [None if process.exitcode is not None else _cpu_ticks(process.pid) for process in context.processes]
-        samples.append((time.monotonic(), ticks))
-        reason = _hang_reason(samples)
-        if reason is not None:
-            stuck = [rank for rank, process in enumerate(context.processes) if process.is_alive()]
-            for process in context.processes:
-                if process.is_alive():
-                    # One rank at a time: stacks written together interleave on the stderr the ranks share.
-                    os.kill(process.pid, signal.SIGUSR1)
-                    time.sleep(_STACK_DUMP_S)
-            for process in context.processes:
-                if process.is_alive():
-                    process.kill()
-                process.join()
-            raise TimeoutError(f"{worker.__qualname__}: rank(s) {stuck} of {nprocs} {reason}; killed")
+            os.environ["OMP_NUM_THREADS"] = TORCHRUN_OMP_NUM_THREADS
+        try:
+            context = mp.start_processes(
+                _gloo_rank,
+                args=(worker, nprocs, store.port, pg_timeout, dict(env or {}), stack_writers, args),
+                nprocs=nprocs,
+                join=False,
+                start_method="spawn",
+            )
+        finally:
+            if exports_omp:
+                del os.environ["OMP_NUM_THREADS"]
+        _watch(context, worker, nprocs, stack_readers)
+    finally:
+        for pipe in stack_readers + stack_writers:
+            pipe.close()

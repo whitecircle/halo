@@ -1,13 +1,11 @@
-"""Source edits to vLLM's Inkling 2 image (``vllm/vllm-openai:inkling-2-small``), applied through ``engine_source_patch``.
+"""Source edits to vLLM's pinned Inkling 2 build, applied through ``engine_source_patch``.
 
-The image's fused all-reduce subclasses FlashInfer's multicast memory with the one-argument ``_get_allocation_prop`` of
-an older FlashInfer; its FlashInfer 0.7.3 calls it with the handle type too, so every tensor-parallel launch fails
-before the weights load. The override passes the handle type through. The release's ``config.json`` also
-carries a ModelOpt ``quantization_config``, which vLLM's ModelOpt detection takes over ``--quantization inkling2``
+The release's ``config.json`` carries a ModelOpt ``quantization_config``, which vLLM's ModelOpt detection takes over
+``--quantization inkling2``
 and the Inkling 2 model then refuses; vLLM reads Inkling 2's precision from ``hf_quant_config.json``, so the release
 serves as downloaded.
 
-Expert LoRA over the NVFP4 / MXFP8 experts:
+Expert LoRA over the SM100 Blackwell NVFP4 / MXFP8 experts:
 
 The quantized experts' tile-padded layout already holds each local expert's rows contiguous and in expert order, which
 is the row contract ``lora.Inkling2MoEWithLoRA`` adds its BF16 grouped-GEMM deltas over. The gate/up delta lands in the
@@ -30,11 +28,10 @@ import pathlib
 
 from engine_source_patch import Edit, main
 
-_ALLREDUCE = "models/inkling2/ops/allreduce.py"
-_MOE = "models/inkling2/moe.py"
-_LORA = "models/inkling2/lora.py"
-_GEMM = "models/inkling2/ops/grouped_gemm.py"
-_ACT = "models/inkling2/ops/activation.py"
+_MOE = "models/inkling2/nvidia/moe.py"
+_LORA = "models/inkling2/nvidia/lora.py"
+_GEMM = "models/inkling2/nvidia/ops/grouped_gemm.py"
+_ACT = "models/inkling2/nvidia/ops/activation.py"
 
 _HF_CONFIG = "transformers_utils/config.py"
 _QUANT_CONFIG_BEFORE = """    quantization_config = config_dict.get("quantization_config", None)
@@ -44,13 +41,6 @@ _QUANT_CONFIG_AFTER = """    quantization_config = config_dict.get("quantization
     # metadata is hf_quant_config.json's (Inkling2QuantConfig).
     if config.model_type == "inkling2":
         quantization_config = None
-"""
-
-_ALLOCATION_BEFORE = """        def _get_allocation_prop(self, buf_size: int):
-            allocation_prop, mc_prop = super()._get_allocation_prop(buf_size)
-"""
-_ALLOCATION_AFTER = """        def _get_allocation_prop(self, buf_size: int, *handle_type):
-            allocation_prop, mc_prop = super()._get_allocation_prop(buf_size, *handle_type)
 """
 
 # --- ops/grouped_gemm.py: a per-row adapter-slot mask, and the layout rows of the quantized experts ---
@@ -83,12 +73,12 @@ _GEMM_SIG_AFTER = """    gather: bool,
     rank: int = 0,
 ) -> torch.Tensor:
 """
-_GEMM_DOC_BEFORE = """    uninitialized; with ``out``, adds into it (FP32 accumulation either way).
+_GEMM_DOC_BEFORE = """    uninitialized; with `out`, adds into it (FP32 accumulation either way).
     \"\"\"
 """
-_GEMM_DOC_AFTER = """    uninitialized; with ``out``, adds into it (FP32 accumulation either way).
-    With ``rank``, ``weight`` stacks adapter slots of ``rank`` rows each and
-    row ``r`` keeps only the columns of slot ``token_lora[perm[r] // topk]``.
+_GEMM_DOC_AFTER = """    uninitialized; with `out`, adds into it (FP32 accumulation either way).
+    With `rank`, `weight` stacks adapter slots of `rank` rows each and
+    row `r` keeps only the columns of slot `token_lora[perm[r] // topk]`.
     \"\"\"
 """
 _GEMM_LAUNCH_BEFORE = """            gather,
@@ -232,15 +222,27 @@ def situ(
 
 # --- moe.py: the experts call the LoRA between their GEMMs ---
 
-_PROTOCOL_BEFORE = """    ``[offsets[0], offsets[-1])``. The NVFP4 / MXFP8 experts here (tile-padded
+_PROTOCOL_BEFORE = """    `[offsets[0], offsets[-1])`. The NVFP4 / MXFP8 experts here (tile-padded
     rows, quantized activations) do not support it; the BF16 experts a model
-    may plug in instead (SkyRL's ``Inkling2BF16Experts``) do.
+    may plug in instead (SkyRL's `Inkling2BF16Experts`) do.
     \"\"\"
 """
-_PROTOCOL_AFTER = """    ``[offsets[0], offsets[-1])``. The NVFP4 / MXFP8 experts here pass their
-    tile-padded layout (``ops.grouped_gemm.layout_rows``); its padding rows map
-    to token 0.
+_PROTOCOL_AFTER = """    `[offsets[0], offsets[-1])`. The SM100 Blackwell NVFP4 / MXFP8 experts
+    pass their tile-padded layout (`ops.grouped_gemm.layout_rows`); its
+    padding rows map to token 0. Other quantized backends do not support it.
     \"\"\"
+"""
+_CAPABILITY_BEFORE = """    # Expert LoRA (`ExpertsLoRA`) needs unquantized experts; experts that
+    # support it (e.g. BF16 ones plugged in by a model) need not define this.
+    supports_lora = False
+"""
+_CAPABILITY_AFTER = """    # The selected backend enables expert LoRA when it supports the row layout.
+    supports_lora = False
+"""
+_BACKEND_BEFORE = """        self.sm100 = use_sm100_kernels()
+"""
+_BACKEND_AFTER = """        self.sm100 = use_sm100_kernels()
+        self.supports_lora = self.sm100
 """
 _IMPORT_BEFORE = """from .ops.activation import swiglu_quantize
 """
@@ -254,51 +256,66 @@ from .ops.grouped_gemm import layout_rows
 _FORWARD_BEFORE = """        reduce: bool = True,
         push: SeqParallel | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        \"\"\"``routing`` and ``quantized`` (``x`` in the expert layout) are from
-        ``ops.moe.route``. The routing weight is applied inside the SwiGLU,
-        before the down projection. Without ``reduce``, returns the local
-        expert rows and ``src2dst`` for the consumer to combine and reduce,
-        or pushes their combine to the token shard owners.\"\"\"
-        src2dst, gammas, rows, tiles = routing
-        gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
-        m = plan.max_ctas
+        \"\"\"`routing` and `quantized` (`x` in the expert layout) are from
+        `ops.moe.route` (on Hopper, `routing` is from
+        `ops.moe_sm90.select_experts` and `quantized` is None). The routing
+        weight is applied inside the SwiGLU, before the down projection.
+        Without `reduce`, returns the local expert rows and `src2dst` for
+        the consumer to combine and reduce, or pushes their combine to the
+        token shard owners.\"\"\"
+        if self.sm100 or self.sm120:
+            src2dst, gammas, rows, tiles = routing
+            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
+            m = plan.max_ctas
 """
 _FORWARD_AFTER = """        reduce: bool = True,
         push: SeqParallel | None = None,
         lora: ExpertsLoRA | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        \"\"\"``routing`` and ``quantized`` (``x`` in the expert layout) are from
-        ``ops.moe.route``. The routing weight is applied inside the SwiGLU,
-        before the down projection. Without ``reduce``, returns the local
-        expert rows and ``src2dst`` for the consumer to combine and reduce,
-        or pushes their combine to the token shard owners. ``lora`` adds its
-        deltas to the bf16 GEMM outputs, the gate/up one before the SwiGLU.\"\"\"
-        src2dst, gammas, rows, tiles = routing
-        gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
-        m = plan.max_ctas
-        if lora is not None:
-            perm, offsets = layout_rows(
-                src2dst, tiles, plan.rows, m, plan.tile, self.num_experts
+        \"\"\"`routing` and `quantized` (`x` in the expert layout) are from
+        `ops.moe.route` (on Hopper, `routing` is from
+        `ops.moe_sm90.select_experts` and `quantized` is None). The routing
+        weight is applied inside the SwiGLU, before the down projection.
+        Without `reduce`, returns the local expert rows and `src2dst` for
+        the consumer to combine and reduce, or pushes their combine to the
+        token shard owners. `lora` adds its deltas to the SM100 Blackwell
+        bf16 GEMM outputs, the gate/up one before the SwiGLU.\"\"\"
+        if lora is not None and not self.supports_lora:
+            raise NotImplementedError(
+                "Inkling2 expert LoRA requires the SM100 Blackwell backend"
             )
-            lora.add_w13(gate_up, x, perm, offsets, self.topk)
-            activation = situ(
-                gate_up, gammas, self.gate_cap, self.up_cap, (rows, tiles[2 * m + 2 :])
-            )
+        if self.sm100 or self.sm120:
+            src2dst, gammas, rows, tiles = routing
+            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
+            m = plan.max_ctas
+            if lora is not None:
+                perm, offsets = layout_rows(
+                    src2dst, tiles, plan.rows, m, plan.tile, self.num_experts
+                )
+                lora.add_w13(gate_up, x, perm, offsets, self.topk)
+                activation = situ(
+                    gate_up, gammas, self.gate_cap, self.up_cap, (rows, tiles[2 * m + 2 :])
+                )
 """
-_DOWN_BEFORE = """        down = self._gemm(activated, "w2", tiles, plan, 1)
-        if push is not None:
+_DOWN_BEFORE = """            down = self._gemm(activated, "w2", tiles, plan, 1)
+        else:
 """
-_DOWN_AFTER = """        down = self._gemm(activated, "w2", tiles, plan, 1)
-        if lora is not None:
-            lora.add_w2(down, activation, perm, offsets, self.topk)
-            del activation
-        if push is not None:
+_DOWN_AFTER = """            down = self._gemm(activated, "w2", tiles, plan, 1)
+            if lora is not None:
+                lora.add_w2(down, activation, perm, offsets, self.topk)
+                del activation
+        else:
 """
 _RAISE_BEFORE = """        to the token shard owners.
-        Padding tokens (``is_padding`` of the forward context) are routed to
-        no expert and come out as 0. ``lora`` (``Inkling2MoEWithLoRA``) adds
+        Padding tokens (`is_padding` of the forward context) are routed to
+        no expert and come out as 0. `lora` (`Inkling2MoEWithLoRA`) adds
         per-expert LoRA deltas inside the expert GEMMs, before any reduce or
-        push; the NVFP4 / MXFP8 experts here do not support it.\"\"\"
+        push; the NVFP4 / MXFP8 experts here do not support it. With
+        routed-experts capture, the expert ids are recorded at the row of
+        loop pass `pass_idx`.\"\"\"
+        capture_fn = self.routing_captures[pass_idx].capture_fn
+        if capture_fn is not None:
+            capture_fn(self.routed_expert_ids(x.contiguous()))
         if lora is not None:
             raise NotImplementedError(
                 "Inkling2 expert LoRA needs BF16 experts; the NVFP4 / MXFP8 "
@@ -306,10 +323,18 @@ _RAISE_BEFORE = """        to the token shard owners.
             )
 """
 _RAISE_AFTER = """        to the token shard owners.
-        Padding tokens (``is_padding`` of the forward context) are routed to
-        no expert and come out as 0. ``lora`` (``Inkling2MoEWithLoRA``) adds
+        Padding tokens (`is_padding` of the forward context) are routed to
+        no expert and come out as 0. `lora` (`Inkling2MoEWithLoRA`) adds
         per-expert LoRA deltas inside the expert GEMMs, before any reduce or
-        push.\"\"\"
+        push on the SM100 Blackwell backend. With routed-experts capture,
+        the expert ids are recorded at the row of loop pass `pass_idx`.\"\"\"
+        capture_fn = self.routing_captures[pass_idx].capture_fn
+        if capture_fn is not None:
+            capture_fn(self.routed_expert_ids(x.contiguous()))
+        if lora is not None and not getattr(self.experts, "supports_lora", True):
+            raise NotImplementedError(
+                "Inkling2 expert LoRA requires the SM100 Blackwell backend"
+            )
 """
 _CALL_BEFORE = """        return experts(x, routing, quantized, plan, reduce, push)
 """
@@ -318,10 +343,18 @@ _CALL_AFTER = """        return experts(x, routing, quantized, plan, reduce, pus
 
 # --- lora.py: every slot's adapters side by side, one masked shrink and one expand per projection ---
 
-_LORA_DOC_BEFORE = """and adds the deltas between the expert GEMMs through ``moe.ExpertsLoRA``,
+_LORA_DOC_BEFORE = """and adds the deltas between the expert GEMMs through `moe.ExpertsLoRA`,
 which needs BF16 experts (the NVFP4 / MXFP8 ones raise).
 """
-_LORA_DOC_AFTER = """and adds the deltas between the expert GEMMs through ``moe.ExpertsLoRA``.
+_LORA_DOC_AFTER = """and adds the deltas between the expert GEMMs through `moe.ExpertsLoRA`.
+The NVFP4 / MXFP8 experts support this on the SM100 Blackwell backend.
+"""
+_LORA_CAPABILITY_DOC_BEFORE = """    \"\"\"Whether `module` is an `Inkling2MoE` whose experts take LoRA. The
+    NVFP4 / MXFP8 experts do not, so their MoE is no LoRA target and only the
+    attention takes adapters.\"\"\"
+"""
+_LORA_CAPABILITY_DOC_AFTER = """    \"\"\"Whether `module` is an `Inkling2MoE` whose selected expert backend
+    supports LoRA. Quantized experts enable it only on SM100 Blackwell.\"\"\"
 """
 _LORA_WEIGHTS_BEFORE = """        def zeros(*shape: int) -> torch.Tensor:
             return torch.zeros(
@@ -419,7 +452,6 @@ _LORA_INIT_AFTER = """        self._token_lora: torch.Tensor | None = None
 """
 
 EDITS = (
-    Edit(_ALLREDUCE, _ALLOCATION_BEFORE, _ALLOCATION_AFTER, "multicast allocation handle type"),
     Edit(_HF_CONFIG, _QUANT_CONFIG_BEFORE, _QUANT_CONFIG_AFTER, "Inkling 2 reads hf_quant_config.json"),
     Edit(_GEMM, _GEMM_ARGS_BEFORE, _GEMM_ARGS_AFTER, "grouped GEMM slot-mask arguments"),
     Edit(_GEMM, _GEMM_STORE_BEFORE, _GEMM_STORE_AFTER, "grouped GEMM slot mask"),
@@ -429,6 +461,8 @@ EDITS = (
     Edit(_GEMM, _GEMM_END_BEFORE, _GEMM_END_AFTER, "layout_rows kernel"),
     Edit(_ACT, _ACT_ANCHOR, _ACT_SITU + _ACT_ANCHOR, "bf16 SiTU of the routed rows"),
     Edit(_MOE, _PROTOCOL_BEFORE, _PROTOCOL_AFTER, "ExpertsLoRA docstring"),
+    Edit(_MOE, _CAPABILITY_BEFORE, _CAPABILITY_AFTER, "expert LoRA backend capability"),
+    Edit(_MOE, _BACKEND_BEFORE, _BACKEND_AFTER, "SM100 expert LoRA capability"),
     Edit(_MOE, _IMPORT_BEFORE, _IMPORT_AFTER, "moe imports situ"),
     Edit(_MOE, _IMPORT2_BEFORE, _IMPORT2_AFTER, "moe imports layout_rows"),
     Edit(_MOE, _FORWARD_BEFORE, _FORWARD_AFTER, "experts forward: gate/up LoRA delta"),
@@ -436,6 +470,7 @@ EDITS = (
     Edit(_MOE, _RAISE_BEFORE, _RAISE_AFTER, "Inkling2MoE expert LoRA refusal"),
     Edit(_MOE, _CALL_BEFORE, _CALL_AFTER, "Inkling2MoE passes the LoRA to the experts"),
     Edit(_LORA, _LORA_DOC_BEFORE, _LORA_DOC_AFTER, "lora docstring"),
+    Edit(_LORA, _LORA_CAPABILITY_DOC_BEFORE, _LORA_CAPABILITY_DOC_AFTER, "lora capability docstring"),
     Edit(_LORA, _LORA_INIT_BEFORE, _LORA_INIT_AFTER, "lora token slots"),
     Edit(_LORA, _LORA_WEIGHTS_BEFORE, _LORA_WEIGHTS_AFTER, "lora slot-stacked weights"),
     Edit(_LORA, _LORA_SET_BEFORE, _LORA_SET_AFTER, "lora set_lora into its slot"),

@@ -1,11 +1,16 @@
 """Offline GRPO batch collation to the layout ``OfflineGRPOTrainer.compute_loss`` expects."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
+from transformers import ProcessorMixin
 from trl.trainer.utils import pad
 
+from halo.data.chat_render import lacks_emitted_bos
+from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -14,6 +19,11 @@ logger = info_logger(__name__)
 
 # Raw reference scores align with completion tokens, independent of the scoring parallelism.
 REF_PER_TOKEN_LOGPS_COLUMN = "ref_per_token_logps"
+# An image run's rows: the rendered prompt the collator expands again, and a hash of the group's images.
+PROMPT_TEXT_COLUMN = "prompt_text"
+IMAGE_DIGEST_COLUMN = "image_digest"
+# The batch key holding an image run's processor tensors, which the forward passes to the model as they are.
+VISION_INPUTS_KEY = "vision_inputs"
 
 
 def _group_tensors(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
@@ -87,6 +97,56 @@ class OfflineGRPODataCollatorWithPadding:
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
 
+        return output
+
+
+@dataclass
+class OfflineGRPOVLMDataCollatorWithPadding(OfflineGRPODataCollatorWithPadding):
+    """An image run's rows, their prompts expanded again by the processor beside their pixels. The ids must match the
+    ones the tokenize map stored, which its length budget and reference identity were read off. The processor's tensors
+    go under :data:`VISION_INPUTS_KEY`, the per-token ones left-padded with the prompt and zero over the completion."""
+
+    processor: ProcessorMixin = field(kw_only=True)
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        tokenizer = self.processor.tokenizer
+        images = VLM_RAW_IMAGE_COLUMNS[0]
+        # One call for the batch: a processor padding images to the batch's largest (Pixtral) cannot be concatenated
+        # from per-row calls.
+        encoded = run_vlm_processor(
+            self.processor,
+            [example[PROMPT_TEXT_COLUMN] for example in features],
+            [example.get(images) or [] for example in features],
+            padding=True,
+        )
+        real_tokens = encoded["attention_mask"].bool()
+        aligned: dict[str, list[torch.Tensor]] = {}
+        for row, example in enumerate(features):
+            prompt_ids = encoded["input_ids"][row][real_tokens[row]].tolist()
+            bos_prepended = lacks_emitted_bos(prompt_ids, tokenizer)
+            if bos_prepended:
+                prompt_ids = [tokenizer.bos_token_id, *prompt_ids]
+            if prompt_ids != list(example["prompt_input_ids"]):
+                raise ValueError(
+                    f"Group {example['group_id']}'s prompt expands to {len(prompt_ids)} tokens at collation but was "
+                    f"stored as {len(example['prompt_input_ids'])} at tokenization, so the stored ids no longer match "
+                    "the processor's: its image geometry or template changed since the map ran. Clear the dataset "
+                    "cache, or load the processor the map used."
+                )
+            for key in SEQUENCE_ALIGNED_VISION_KEYS & encoded.keys():
+                values = encoded[key][row][real_tokens[row]]
+                aligned.setdefault(key, []).append(F.pad(values, (1, 0)) if bos_prepended else values)
+
+        output = super().__call__(features)
+        completion_width = output["completion_input_ids"].size(1)
+        vision_inputs = {
+            key: value
+            for key, value in encoded.items()
+            if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS
+        }
+        for key, values in aligned.items():
+            vision_inputs[key] = F.pad(pad(values, padding_value=0, padding_side="left"), (0, completion_width))
+        output[VISION_INPUTS_KEY] = vision_inputs
         return output
 
 

@@ -71,6 +71,11 @@ exit hangs.
   request, so a node without it books outages instead
   ([Outages](../training-methods/grpo/rewards/README.md#outages)).
 
+    A build that raises, a timeout of its own included, fails the start with the actor's error as Ray returns
+    it: a `RayTaskError` that names `EnvironmentActor.build_scorers` and ends with the line of the error the
+    actor raised. The placement error in the [Monitoring](#monitoring) table comes only from the start's own
+    `episode_timeout` deadline.
+
 The actor and the offline eval driver (`run_episode` in `halo/environments/rollouts/eval_runner.py`) play one
 episode loop, `play_episode` in `halo/environments/rollouts/episode_loop.py`: reset, the per-turn caps, the step
 context, the truncated close, the effort stamp and the cleanup. Both read replies with

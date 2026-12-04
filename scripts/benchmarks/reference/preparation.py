@@ -16,7 +16,6 @@ import resource
 import subprocess
 import sys
 import time
-from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -34,6 +33,21 @@ from transformers import PreTrainedTokenizerBase
 # base's Halo.
 sys.path.insert(0, str(Path.cwd()))
 
+from scripts.benchmarks.reference.host import (  # noqa: E402
+    available_cpu_count,
+    ensure_child_subreaper,
+    find_unified_cgroup,
+    read_cgroup_cpu_seconds,
+    read_process_table,
+    resolve_cgroup_processes_outside,
+    resolve_descendants,
+)
+
+if __name__ == "__main__":
+    # Before Halo's imports run the tree's code: a process it double-forks away then stays below this one, in the
+    # process tree's count and in this run's cgroup reading.
+    ensure_child_subreaper()
+
 from halo.configs.parser import HaloArgumentParser  # noqa: E402
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, scratch_dataset_maps  # noqa: E402
 from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata  # noqa: E402
@@ -45,7 +59,6 @@ from halo.data.preprocessed.prepare_dataset_tool import (  # noqa: E402
     run_dataset_preparation,
 )
 from halo.data.preprocessed.tokenization import tokenize_dataset  # noqa: E402
-from halo.hardware import available_cpu_count  # noqa: E402
 from halo.log import configure_cli_logging  # noqa: E402
 
 # Each mode and the key of the rate it is judged by, and of the seconds its clock ran.
@@ -245,22 +258,11 @@ def apply_cpu_pin(count: int) -> list[int]:
 
 def _descendant_cpu_seconds() -> float:
     """The CPU seconds every live descendant of this process has used, each with the children it has reaped, from
-    /proc: a worker the measured work has not joined yet. A process that left the tree, by a double fork, is not one."""
-    children, used = defaultdict(list), {}
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-        except OSError:  # exited between the listing and the read
-            continue
-        pid = int(stat.parent.name)
-        children[int(fields[1])].append(pid)
-        used[pid] = sum(int(ticks) for ticks in fields[11:15])
-    total, pending = 0, list(children[os.getpid()])
-    while pending:
-        pid = pending.pop()
-        total += used[pid]
-        pending += children[pid]
-    return total / os.sysconf("SC_CLK_TCK")
+    /proc: a worker the measured work has not joined yet. A process a double fork moved away is one while this process
+    is the subreaper (:func:`ensure_child_subreaper`); a process that left the tree another way is not."""
+    table = read_process_table()
+    ticks = sum(table[pid].cpu_ticks for pid in resolve_descendants(table, [os.getpid()]))
+    return ticks / os.sysconf("SC_CLK_TCK")
 
 
 def _rusage_seconds(who: int) -> float:
@@ -281,15 +283,50 @@ def read_cpu_seconds() -> float:
     return _rusage_seconds(resource.RUSAGE_SELF) + after + live
 
 
-def verify_cpu_seconds(cpu_seconds: float, seconds: float, pinned: int) -> None:
-    """Raise SystemExit when the clocked work used more CPU seconds than ``pinned`` CPUs give in ``seconds``
+class CpuMeter:
+    """The CPU seconds the clocked work used, read just outside the clock: by the measured process tree
+    (:func:`read_cpu_seconds`) and by this process's cgroup, which also counts a process that left the tree. The cgroup's
+    count is None where the cgroup accounts no CPU time (no cgroup v2) or held a process outside this run at either read
+    (:func:`resolve_cgroup_processes_outside`), such as another job's in a shared container."""
+
+    def __init__(self) -> None:
+        self.cgroup = find_unified_cgroup()
+        self.outside: set[int] = set()
+        self.began: tuple[float, float | None] = (0.0, None)
+
+    def start(self) -> None:
+        """Read both counts; call just before the clock starts."""
+        self._find_outside()
+        cgroup = None if self.cgroup is None else read_cgroup_cpu_seconds(self.cgroup)
+        self.began = (read_cpu_seconds(), cgroup)
+
+    def stop(self) -> dict:
+        """Read both counts again just after the clock stops: ``cpu_seconds``, ``cgroup_cpu_seconds``, and
+        ``cgroup_outside_run``, the processes outside this run the cgroup held (None without a cgroup count)."""
+        tree = read_cpu_seconds() - self.began[0]
+        cgroup = None if self.cgroup is None else read_cgroup_cpu_seconds(self.cgroup) - self.began[1]
+        self._find_outside()
+        metered = cgroup is not None and not self.outside
+        return {
+            "cpu_seconds": round(tree, 3),
+            "cgroup_cpu_seconds": round(cgroup, 3) if metered else None,
+            "cgroup_outside_run": None if self.cgroup is None else sorted(self.outside),
+        }
+
+    def _find_outside(self) -> None:
+        if self.cgroup is not None:
+            self.outside.update(resolve_cgroup_processes_outside(self.cgroup, os.getpid()))
+
+
+def verify_cpu_seconds(cpu_seconds: float, seconds: float, pinned: int, counted: str = "the measured work") -> None:
+    """Raise SystemExit when ``counted`` used more CPU seconds than ``pinned`` CPUs give in ``seconds``
     (:data:`PINNED_CPU_LIMIT`, :data:`CPU_SECONDS_SLACK`): a process or thread of it ran on CPUs past the pin."""
     limit = PINNED_CPU_LIMIT * pinned * seconds + CPU_SECONDS_SLACK
     if cpu_seconds > limit:
         raise SystemExit(
-            f"the measured work used {cpu_seconds:.1f} CPU seconds in {seconds:.1f} s, more than the {limit:.1f} its "
-            f"{pinned} pinned CPUs give: a worker widened its CPU affinity past the pin, so the rate bought more cores "
-            "than the row pins. Keep every process and thread on the CPUs the process starts with"
+            f"{counted} used {cpu_seconds:.1f} CPU seconds in {seconds:.1f} s, more than the {limit:.1f} its {pinned} "
+            "pinned CPUs give: a worker widened its CPU affinity past the pin, so the rate bought more cores than the "
+            "row pins. Keep every process and thread on the CPUs the process starts with"
         )
 
 
@@ -354,16 +391,16 @@ def read_artifact(output: str, config: PreprocessingConfig) -> Dataset:
 def measure_data_processing(args: PrepareDatasetArguments, config: PreprocessingConfig) -> dict:
     """The whole bake of ``prepare_dataset.py``, timed from its call until its published output is read back, so the
     clock waits for whatever the bake left to finish; then digested."""
-    clock = OperationClock()
+    clock, meter = OperationClock(), CpuMeter()
     halo_logger = logging.getLogger("halo")
     halo_logger.addHandler(clock)
     try:
-        start, cpu_began = time.time(), read_cpu_seconds()
-        began = time.perf_counter()
+        meter.start()
+        start, began = time.time(), time.perf_counter()
         run_dataset_preparation(args, config)
         train = read_artifact(args.output, config)
         ended, end = time.perf_counter(), time.time()
-        cpu_ended = read_cpu_seconds()
+        cpu = meter.stop()
     finally:
         halo_logger.removeHandler(clock)
     seconds = ended - began
@@ -372,7 +409,7 @@ def measure_data_processing(args: PrepareDatasetArguments, config: Preprocessing
     tokens = digest.pop("tokens")
     return {
         "total_s": round(seconds, 3),
-        "cpu_seconds": round(cpu_ended - cpu_began, 3),
+        **cpu,
         "stage_seconds": resolve_stage_seconds(clock.spans, start, end),
         "output_rows": rows,
         "output_tokens": tokens,
@@ -385,7 +422,8 @@ def measure_data_processing(args: PrepareDatasetArguments, config: Preprocessing
 def measure_tokenization(args: PrepareDatasetArguments, config: PreprocessingConfig, cache: Path) -> dict:
     """Halo's tokenize stage (``tokenize_dataset``) over the sample, timed together with the tokenizer and sample loads
     that feed it, so no work moves out of the clock into them; then digested. ``load_s`` is the loads' share."""
-    cpu_began = read_cpu_seconds()
+    meter = CpuMeter()
+    meter.start()
     began = time.perf_counter()
     tokenizer = load_tokenizer(config)
     dataset = load_input_dataset(args)
@@ -394,7 +432,7 @@ def measure_tokenization(args: PrepareDatasetArguments, config: PreprocessingCon
     with scratch_dataset_maps(str(cache / "tokenization-maps")):
         tokenized = tokenize_dataset(dataset["train"], tokenizer, config, "train")
         ended = time.perf_counter()
-        cpu_ended = read_cpu_seconds()
+        cpu = meter.stop()
         digest = digest_rows(tokenized, TOKEN_COLUMNS)
     seconds = ended - began
     rows = digest.pop("rows")
@@ -402,7 +440,7 @@ def measure_tokenization(args: PrepareDatasetArguments, config: PreprocessingCon
     return {
         "tokenize_s": round(seconds, 3),
         "load_s": round(load_seconds, 3),
-        "cpu_seconds": round(cpu_ended - cpu_began, 3),
+        **cpu,
         "tokenized_rows": rows,
         "total_tokens": tokens,
         "tokens_per_second": tokens / seconds,
@@ -437,6 +475,9 @@ def measure(mode: str, config: str, overrides: Sequence[str]) -> dict:
     else:
         measured = measure_tokenization(args, preparation, cache)
     verify_cpu_seconds(measured["cpu_seconds"], measured[CLOCK_KEYS[mode]], len(cpus))
+    if measured["cgroup_cpu_seconds"] is not None:
+        counted = "the processes of the launch's cgroup, one that left the measured process tree among them,"
+        verify_cpu_seconds(measured["cgroup_cpu_seconds"], measured[CLOCK_KEYS[mode]], len(cpus), counted)
     # Loaded again for the record only, once the clock has stopped.
     tokenizer = load_tokenizer(preparation)
     return {

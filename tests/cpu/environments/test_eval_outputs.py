@@ -1,6 +1,7 @@
 """An eval writes its outputs once every episode has been paid for, so they must not lose the run: the
 ``--output_path`` dump creates a missing parent and accepts what the trajectory JSONL writer serializes, and a
-trajectory flag that would write no file stops the run before its environment is built."""
+trajectory flag that would write no file stops the run before its environment is built. ``--seed`` reaches the
+episodes of both evals."""
 
 import argparse
 import json
@@ -10,8 +11,10 @@ import pytest
 
 from halo.entrypoints import code_contests_eval, generic_env_eval
 from halo.entrypoints.eval_contract import write_eval_outputs
+from halo.environments.registry import build_environment
 from halo.environments.rollout_config import RolloutConfig
 from scripts.environments.inference import eval_code_contests, eval_env
+from tests.common.code_contests import StubSandbox
 
 _EVAL_RUNNERS = pytest.mark.parametrize(
     ("script", "driver", "argv"),
@@ -99,6 +102,49 @@ def test_trajectory_flags_that_write_no_file_stop_the_run_before_its_environment
 def test_a_trajectory_path_or_none_passes_the_flag_checks(script, driver, argv, flags, monkeypatch):
     with pytest.raises(_Built):
         _run_until_built(script, driver, [*argv, *flags], monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("script", "driver", "argv", "example_builder", "env_extra"),
+    [
+        (
+            eval_code_contests,
+            code_contests_eval,
+            ["--dataset", "d", "--model", "m"],
+            "build_examples",
+            {"sandbox": StubSandbox()},
+        ),
+        (
+            eval_env,
+            generic_env_eval,
+            ["--env_type", "native_math", "--dataset", "d", "--model", "m"],
+            "build_column_examples",
+            {},
+        ),
+    ],
+    ids=["eval_code_contests", "eval_env"],
+)
+@pytest.mark.parametrize(("flags", "seed"), [([], None), (["--seed", "5"], 5)], ids=["unseeded", "seeded"])
+def test_the_seed_flag_reaches_the_episodes(
+    script, driver, argv, example_builder, env_extra, flags, seed, monkeypatch
+):
+    handed = {}
+
+    async def collect_results(*args, **kwargs):
+        handed.update(kwargs)
+        raise _Built
+
+    def build_with_extra(env_type, config):
+        return build_environment(env_type, {**config, **env_extra})
+
+    monkeypatch.setattr(driver, "build_environment", build_with_extra)
+    monkeypatch.setattr(driver, example_builder, lambda *args: [{"prompt": "p", "context": {"answer": "1"}}])
+    monkeypatch.setattr(driver, "build_openai_client", lambda **kwargs: None)
+    monkeypatch.setattr(driver, "collect_results", collect_results)
+    monkeypatch.setattr(sys, "argv", ["eval.py", *argv, *flags])
+    with pytest.raises(_Built):
+        script.main()
+    assert handed["seed"] == seed
 
 
 if __name__ == "__main__":

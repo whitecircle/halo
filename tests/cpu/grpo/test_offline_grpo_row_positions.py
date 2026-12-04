@@ -71,7 +71,7 @@ def test_a_left_padded_row_scores_as_it_does_alone(name):
         for document, prompt in zip(documents, prompts, strict=True)
     ]
     batch = OfflineGRPODataCollatorWithPadding(pad_token_id=0)(features)
-    ids, mask, keep = OfflineGRPOTrainer._joined_rows(batch)
+    ids, mask, keep, _ = OfflineGRPOTrainer._joined_rows(batch)
     assert rows_forward_densely(model, batch_size=2), "the premise: batch 2 alone takes the padded path"
     with torch.no_grad():
         logps, _, _ = _Scorer()._chunked_logps_impl(model, ids, mask, keep, 2, False)

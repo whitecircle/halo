@@ -3,12 +3,13 @@
 the EP-patched model. EP patching hooks the model it patched and trainer construction the top-level model; a hooked
 forward inside another opens no scope, so a wrapper reaching the patched model through ``.forward()``, which runs none
 of its hooks, still advances it once, and one calling it as a module does not advance it twice. Frozen, the generation
-keeps the first forward's capacity until a longer batch fails in the dedup guard. Construction refuses native expert
-LoRA beside a LoRA on a tied half."""
+keeps the first forward's capacity until a longer batch fails in the dedup guard. With native expert LoRA, construction
+refuses a LoRA on a tied half and requires a merged save for a full copy of either half."""
 
 from __future__ import annotations
 
 import inspect
+from typing import TypedDict
 
 import pytest
 import torch
@@ -33,8 +34,15 @@ from tests.common.models import TINY_GEMMA4_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 
 _INPUT_IDS = [3, 4, 5, 6]
+
+
+class _ExpertLoraScale(TypedDict):
+    r: int
+    lora_alpha: int
+
+
 # The attention adapters' rank and alpha, which the native expert adapters must share.
-_EXPERT_LORA_SCALE = {"r": EXPERT_LORA_RANK_MULTIPLE, "lora_alpha": 2 * EXPERT_LORA_RANK_MULTIPLE}
+_EXPERT_LORA_SCALE: _ExpertLoraScale = {"r": EXPERT_LORA_RANK_MULTIPLE, "lora_alpha": 2 * EXPERT_LORA_RANK_MULTIPLE}
 _EXPERT_LORA = ExpertLoraSpec(r=_EXPERT_LORA_SCALE["r"], alpha=_EXPERT_LORA_SCALE["lora_alpha"])
 
 
@@ -188,6 +196,23 @@ def test_construction_refuses_a_head_lora_on_a_tied_pair_beside_expert_lora(tmp_
 
     with pytest.raises(ValueError, match="no tool can export"):
         _trainer(tmp_path, model, head_lora, parallelism=parallelism)
+
+
+@pytest.mark.parametrize("module_name", ["lm_head", "embed_tokens"])
+def test_construction_requires_merged_save_for_a_tied_copy_beside_expert_lora(tmp_path, module_name):
+    model = _ep_patched_model(_EXPERT_LORA)
+    head = model.get_output_embeddings()
+    assert head is not None and model.get_input_embeddings().weight is head.weight, "premise: the pair is tied"
+    full_copy = LoraConfig(
+        **_EXPERT_LORA_SCALE,
+        target_modules=["q_proj"],
+        modules_to_save=[module_name],
+        task_type="CAUSAL_LM",
+    )
+    parallelism = {"expert_lora": _EXPERT_LORA, "merge_expert_lora_on_save": False}
+
+    with pytest.raises(ValueError, match=rf"{module_name}.*merge_expert_lora_on_save: true"):
+        _trainer(tmp_path, model, full_copy, parallelism=parallelism)
 
 
 def test_construction_takes_the_head_as_a_full_copy_under_the_merged_save(tmp_path):
