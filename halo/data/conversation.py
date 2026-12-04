@@ -17,7 +17,7 @@ UNSUPPORTED_MEDIA_PART_TYPES = frozenset(
 )
 # What a template can write as text. ``thinking`` is a real part of the assistant turn on Mistral Small 4 and Command A+,
 # whose templates render it as their reasoning block; ``None`` is a part with no type.
-_TEXT_PART_TYPES = (None, "text", "thinking")
+TEXT_PART_TYPES = (None, "text", "thinking")
 # The config knobs naming a dataset column whose per-row cell a chat template reads.
 TEMPLATE_COLUMN_KNOBS = ("tools_field", "reasoning_effort_field")
 
@@ -144,7 +144,7 @@ def reject_image_content(conversation: Any, source: str) -> None:
         )
     # Each kind once; one with no type is the template's to refuse.
     other = sorted(
-        {str(part["type"]) for part in _content_parts(conversation) if part.get("type") not in _TEXT_PART_TYPES}
+        {str(part["type"]) for part in _content_parts(conversation) if part.get("type") not in TEXT_PART_TYPES}
     )
     if other:
         raise ValueError(
