@@ -219,6 +219,7 @@ def _load(policy, *, model_source: str, reset_sinks: bool, parallelism=None):
         tokenizer=_tokenizer(),
         peft_config=None,
         attn_default="sdpa",
+        is_vlm=False,
     )
 
 

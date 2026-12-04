@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from halo.checkpoint.format import REFERENCE_LOGPS_FILE
 from halo.configs.grpo_offline import OfflineGRPOConfig
-from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
+from halo.data.collators.offline_grpo import IMAGE_DIGEST_COLUMN, REF_PER_TOKEN_LOGPS_COLUMN
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -66,19 +66,40 @@ class ReferenceMode(Enum):
     LIVE_BASE = "live_base"
 
 
+def _image_digest_column(dataset: Dataset) -> list[str]:
+    """An image run's ``image_digest`` per row; empty on a text run, whose rows carry none."""
+    return [IMAGE_DIGEST_COLUMN] if IMAGE_DIGEST_COLUMN in dataset.column_names else []
+
+
 def _token_row_keys(dataset: Dataset) -> Iterator[bytes]:
-    """Hash each ordered token row without converting Arrow token arrays into Python lists."""
+    """Hash each ordered token row, and an image run's image digest, without converting Arrow token arrays into Python
+    lists."""
+    images = _image_digest_column(dataset)
     for batch in (
-        dataset.select_columns(list(_TOKEN_COLUMNS)).with_format("arrow").iter(batch_size=REFERENCE_SCAN_ROWS)
+        dataset.select_columns([*_TOKEN_COLUMNS, *images]).with_format("arrow").iter(batch_size=REFERENCE_SCAN_ROWS)
     ):
         columns = [batch.column(name).combine_chunks() for name in _TOKEN_COLUMNS]
+        image_digests = batch.column(images[0]).to_pylist() if images else None
         for index in range(len(batch)):
             digest = hashlib.sha256()
             for column in columns:
                 tokens = column[index].values.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
                 digest.update(np.asarray([len(tokens)], dtype=np.int64).tobytes())
                 digest.update(memoryview(tokens).cast("B"))
+            if image_digests is not None:
+                digest.update(image_digests[index].encode())
             yield digest.digest()
+
+
+def _string_column_digest(dataset: Dataset, column: str) -> str:
+    """Hash a string column's ordered values, each behind its length."""
+    digest = hashlib.sha256()
+    for batch in dataset.select_columns([column]).with_format("arrow").iter(batch_size=REFERENCE_SCAN_ROWS):
+        for value in batch.column(column).to_pylist():
+            encoded = value.encode()
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+    return digest.hexdigest()
 
 
 def _scores_digest(lengths: torch.Tensor, values: torch.Tensor) -> str:
@@ -345,7 +366,12 @@ class OfflineGRPOReferenceMixin(ReferenceLogpsMixin):
                 arrow_type.value_type
             ):
                 raise ValueError(f"'{column}' must be a list of integer token IDs, got {arrow_type}")
-        return {column: token_digest(dataset, column) for column in _TOKEN_COLUMNS}
+        digests = {column: token_digest(dataset, column) for column in _TOKEN_COLUMNS}
+        # Only an image run's rows carry the column, so a text run's identity is its token digests alone and the
+        # references it saved before still match.
+        for column in _image_digest_column(dataset):
+            digests[column] = _string_column_digest(dataset, column)
+        return digests
 
     def _reference_payload_mismatch(self, entry: Mapping, dataset: Dataset, needed: Sequence[str]) -> str | None:
         del needed
