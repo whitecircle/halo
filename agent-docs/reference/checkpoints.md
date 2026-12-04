@@ -327,9 +327,11 @@ takes the fused pair; it registers no class for
 Mistral4 or Ring's architecture, and its Zaya loader reads a per-expert layout the gathered export does
 not carry.
 
-Under `frozen_quantized_experts` an Inkling 2 run writes no full-model export: its EP layers refuse every gather,
-merged save and weight sync, so the run saves adapters, which `scripts/after_training/export_engine_adapter.py`
-writes as the directory vLLM loads ([Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)).
+Under `frozen_quantized_experts` a run writes no full-model export: its frozen EP layers refuse every gather,
+merged save and weight sync, so the run saves adapters ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
+An Inkling 2 run's adapters go through `scripts/after_training/export_engine_adapter.py`, which writes the directory
+vLLM loads ([Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)). A Muse Spark
+run's attention adapters merge into the NVFP4 release with the streaming merge ([NVFP4 release](../models/muse-spark.md#nvfp4-release)).
 
 **MLA backend on Blackwell.** flashinfer's MLA kernel rejects GLM-4 MoE Lite's head config on SM100+, so
 serve with vLLM `--attention-backend CUTLASS_MLA` or SGLang `--attention-backend triton`.

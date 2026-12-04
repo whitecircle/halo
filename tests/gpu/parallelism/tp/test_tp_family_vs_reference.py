@@ -61,6 +61,7 @@ DENSE_FAMILIES = {
     **TINY_DENSE_ATTENTION_FAMILIES,
     **TINY_SLIDING_DENSE_FAMILIES,
     "qwen3_5": TINY_DENSE_FAMILIES["qwen3_5"],
+    "muse_glimmer": TINY_DENSE_FAMILIES["muse_glimmer"],
 }
 FAMILIES = {**DENSE_FAMILIES, **{name: TINY_MOE_FAMILIES[name] for name in TP_MOE_FAMILIES}}
 MODES = {"tp2": {"tp_size": 2}, "ep2tp2": {"ep_size": 2, "tp_size": 2}}

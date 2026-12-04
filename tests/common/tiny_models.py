@@ -70,6 +70,10 @@ from transformers import (
     MistralForCausalLM,
     MixtralConfig,
     MixtralForCausalLM,
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+    MuseSparkConfig,
+    MuseSparkForConditionalGeneration,
     NemotronH_Omni_Reasoning_V3,
     NemotronH_Omni_Reasoning_V3_Config,
     NemotronHConfig,
@@ -107,6 +111,7 @@ from transformers import (
     ZayaForCausalLM,
 )
 from transformers.models.mistral4 import Mistral4Config, Mistral4ForCausalLM
+from transformers.models.muse_spark.modeling_muse_spark import MuseSparkResidualGate
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
 from transformers.models.zaya.modeling_zaya import ZayaQKNorm
 
@@ -151,6 +156,13 @@ from tests.common.models import (
     TINY_MISTRAL4_CONFIG,
     TINY_MISTRAL_SLIDING_CONFIG,
     TINY_MIXTRAL_CONFIG,
+    TINY_MUSE_GLIMMER_TEXT_CONFIG,
+    TINY_MUSE_GLIMMER_VISION_CONFIG,
+    TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+    TINY_MUSE_SPARK_AUDIO_CONFIG,
+    TINY_MUSE_SPARK_PROJECTOR,
+    TINY_MUSE_SPARK_TEXT_CONFIG,
+    TINY_MUSE_SPARK_VISION_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_PIXTRAL_VISION_CONFIG,
     TINY_QWEN3_CONFIG,
@@ -185,12 +197,18 @@ PINNED_FP32_FAMILIES = (
     "inkling_text",
     "inkling2_text",
     "inkling2_loop_text",
+    "muse_spark",
     "nemotron_h",
 )
 # A release's router bias: far from zero with a small spread, where bf16's spacing erases its differences. A bias near
 # zero survives the cast, so a lost fp32 pin would pass.
 RELEASE_BIAS_CENTER = 42.0
 RELEASE_BIAS_SPREAD = 0.1
+# Muse Spark's residual-gate logit (gate / temperature) and its spread. Random init (logit 0) lets every normalized
+# sublayer output write half the stream, and a random tiny Spark then doubles a bf16 rounding at each layer, so its bf16
+# gradients point elsewhere than its fp32 ones; at -3 a sublayer writes about 5%, and they agree.
+MUSE_SPARK_GATE_LOGIT = -3.0
+MUSE_SPARK_GATE_LOGIT_SPREAD = 0.3
 # Copied from a release so ``AutoTokenizer`` loads a synthetic checkpoint offline.
 TOKENIZER_FILE_PREFIXES = ("tokenizer", "special_tokens", "chat_template")
 CONTENT_ONLY_CHAT_TEMPLATE = "{% for message in messages %}{{ message['content'] }} {% endfor %}"
@@ -430,6 +448,28 @@ def _tiny_zaya(overrides: dict) -> PreTrainedModel:
     return model
 
 
+def _tiny_muse_spark(overrides: dict) -> PreTrainedModel:
+    """The audio tower writes onto the text embeddings, so its output width follows the text tower's. The residual
+    gates are drawn at :data:`MUSE_SPARK_GATE_LOGIT`, from their own generator."""
+    text = {**TINY_MUSE_SPARK_TEXT_CONFIG, **overrides}
+    model = MuseSparkForConditionalGeneration(
+        MuseSparkConfig(
+            text_config=text,
+            vision_config=dict(TINY_MUSE_SPARK_VISION_CONFIG),
+            audio_config={**TINY_MUSE_SPARK_AUDIO_CONFIG, "out_hidden_size": text["hidden_size"]},
+            **TINY_MUSE_SPARK_PROJECTOR,
+        )
+    )
+    gen = torch.Generator().manual_seed(0)
+    for module in model.modules():
+        if isinstance(module, MuseSparkResidualGate):
+            logits = MUSE_SPARK_GATE_LOGIT + MUSE_SPARK_GATE_LOGIT_SPREAD * torch.randn(
+                module.gate.shape, generator=gen
+            )
+            module.gate.data = (logits * module.temperature).to(module.gate.dtype)
+    return model
+
+
 def _with_live_ple_convs(model: PreTrainedModel) -> PreTrainedModel:
     """Random init zeroes every PLE depthwise conv, and every gradient into it; a release carries it learned."""
     for module in model.modules():
@@ -523,6 +563,19 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         _causal(Mistral4Config, Mistral4ForCausalLM, TINY_MISTRAL4_CONFIG),
         load_class=Mistral4ForCausalLM,
         ulysses_cp=True,
+    ),
+    # Composite only: vision and audio towers beside the text tower, whose attention no Ulysses wrapper implements. Its
+    # vision tower also names q/k/v_proj (under ``attn``), so LoRA names the text attention by its container.
+    "muse_spark": TinyFamily(
+        _with_release_scale_bias(_tiny_muse_spark),
+        load_class=AutoModelForImageTextToText,
+        attention_targets=(
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "self_attn.gate_proj",
+        ),
     ),
     # Mamba: a conv and a recurrent scan along the sequence. Its layers are ``mixer``, which no attention spelling names,
     # and most hold Mamba's two projections. PEFT takes an adapter on ``out_proj`` only past the family patches.
@@ -681,7 +734,23 @@ TINY_DENSE_FAMILY = TinyFamily(_causal(Qwen3Config, Qwen3ForCausalLM, TINY_QWEN3
 TINY_QWEN35_DENSE_FAMILY = TinyFamily(
     _causal(Qwen3_5TextConfig, Qwen3_5ForCausalLM, TINY_QWEN35_CONFIG), ulysses_cp=True
 )
-TINY_DENSE_FAMILIES: dict[str, TinyFamily] = {"qwen3": TINY_DENSE_FAMILY, "qwen3_5": TINY_QWEN35_DENSE_FAMILY}
+# Muse Glimmer: a dense text tower under its composite, which is the only class transformers maps it to.
+TINY_MUSE_GLIMMER_FAMILY = TinyFamily(
+    _composite(
+        MuseGlimmerConfig,
+        MuseGlimmerForConditionalGeneration,
+        TINY_MUSE_GLIMMER_TEXT_CONFIG,
+        TINY_MUSE_GLIMMER_VISION_CONFIG,
+        **TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+    ),
+    load_class=AutoModelForImageTextToText,
+    ulysses_cp=True,
+)
+TINY_DENSE_FAMILIES: dict[str, TinyFamily] = {
+    "qwen3": TINY_DENSE_FAMILY,
+    "qwen3_5": TINY_QWEN35_DENSE_FAMILY,
+    "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY,
+}
 # Ring-mini-linear-2.0: the Bailing family's other attention layout (Lightning Attention-2 beside softmax).
 TINY_BAILING_RING_FAMILY = TinyFamily(
     _tiny_remote(BAILING_MOE_RING_MINI, TINY_BAILING_RING_CONFIG),
@@ -714,6 +783,7 @@ TINY_UNWRAPPED_COMPOSITE_FAMILIES: dict[str, TinyFamily] = {
         ),
         load_class=AutoModelForImageTextToText,
     ),
+    "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY,
 }
 # A dense composite holding ``language_model`` at its root and embedding in its own forward.
 TINY_LLAMA4_FAMILY = TinyFamily(

@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoE
 from halo.distributed.expert_parallel.families.laguna import EPLagunaMoELayer
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
+from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes
@@ -78,6 +79,7 @@ FAMILIES = [
     (EPInkling2MoELayer, "e_score_correction_bias", False),
     (EPInkling2LoopMoELayer, "e_score_correction_bias", False),
     (EPNemotronHMoELayer, "e_score_correction_bias", False),
+    (EPMuseSparkMoELayer, "e_score_correction_bias", False),
     (EPStep3p7MoELayer, "e_score_correction_bias", False),
 ]
 # LFM-2 and GPT-OSS get dedicated tests below.
