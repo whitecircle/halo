@@ -320,10 +320,13 @@ replay and the family's shared expert stay on Halo's path.
 - **Schedule and ring.** A rank's schedule holds the most rows any routing can send it, each local expert's rounded
   up to 256 (`_schedule_capacity_multiplier`): MoK traps in its kernel past it, with no message, and its default
   holds half the group's rows. MoK allocates every routed activation at its ring's size and Halo saves them for the
-  backward, `(hidden + 3 × intermediate) × 2` bytes a row per layer; the ring is twice a rank's even share,
+  backward, `(hidden + 3 × intermediate) × 2` bytes a row per layer in bf16 and about half that under MXFP8, which
+  saves them as e4m3 with an e8m0 scale per 32 elements; the ring is twice a rank's even share,
   `2 × capacity × top_k` rows, and a rank routed more replays it.
 - **Costs Halo adds:** MoK always runs a shared expert, which Halo gives zero weights (about 1/top-k more expert FLOPs);
-  the expert banks are transposed to MoK's layout and back on every call (`halo/kernels/batched_transpose.py`).
+  in bf16 the expert banks are transposed to MoK's layout and back on every call
+  (`halo/kernels/batched_transpose.py`), and under MXFP8 only the weight gradients transpose back, as each bank is
+  cast once per optimizer step.
 - **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. Its first forward runs one zero token
   forward and backward through MoK before the `ep.mok` span, so the transposes compile and MoK's kernels load outside
   it, and `cleanup_ep` releases MoK's workspaces.

@@ -115,7 +115,8 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "'simulated' (the block-scaled fake-quant QAT oracle, any GPU) or 'native' (the MoE experts on "
             "DeepGEMM's fp8 kernels: FP8 x FP8 for 'fp8', FP8 activations x MXFP4 weights for 'mxfp4'; Blackwell "
-            "image, lowp_apply_dense_mlp false). "
+            "image, lowp_apply_dense_mlp false). Under moe_backend 'mok' it runs MoK's MXFP8 kernels, with "
+            "lowp_precision 'fp8' and lowp_backward_precision 'fp8'. "
             "See agent-docs/optimization/low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path."
         },
     )
