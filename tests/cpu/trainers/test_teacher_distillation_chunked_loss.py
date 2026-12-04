@@ -451,11 +451,12 @@ def test_a_batch_holding_no_image_is_refused_on_both_paths(monkeypatch):
     teacher, _, _ = composite_model_and_rows("qwen3_5")
     embedding_module(student, "input").requires_grad_(False)
     apply_vision_options(
-        types.SimpleNamespace(freeze_vision_tower=False, min_pixels=None, max_pixels=None),
+        types.SimpleNamespace(freeze_vision_tower=False, min_pixels=None, max_pixels=None, images_field="images"),
         student,
         types.SimpleNamespace(use_peft=False, lora_target_modules=None),
         None,
         is_vlm=True,
+        dataset=None,
     )
     wide_mesh = types.SimpleNamespace(mesh_info=types.SimpleNamespace(mesh=types.SimpleNamespace(size=lambda: 2)))
     monkeypatch.setattr(data_setup, "fsdp2_param_groups", lambda model: [wide_mesh])

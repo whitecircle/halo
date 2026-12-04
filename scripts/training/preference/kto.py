@@ -117,7 +117,7 @@ def main():
     reject_unsupported_media_across_ranks(ds, ("prompt", args.completion_field), "KTO")
 
     models = load_preference_models(context, kto_config, model_config, args, vlm_run=is_vlm_data, method="KTO")
-    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data)
+    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data, dataset=ds)
 
     train_dataset = _rename_kto_columns(ds["train"], args)
     eval_dataset = _rename_kto_columns(ds["test"], args) if "test" in ds else None

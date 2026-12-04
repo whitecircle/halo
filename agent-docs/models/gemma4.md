@@ -63,6 +63,12 @@ behind a latch, so a synced router weight would never reach routing, and `Docker
 that (`docker/sglang/patches/`). Gemma 4 has no routing replay on either engine
 ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
 
+## Audio rows
+
+Gemma 4 12B has no audio tower: its `audio_config` builds `embed_audio`, which projects raw waveform frames straight into the language model. Raw VLM SFT and distillation accept its bare audio parts beside an `audios` column of mono 16-bit PCM WAV clips at 16 kHz. Its `audio_seq_length=750` and `audio_ms_per_token=40` bound each clip to 480,000 samples (30 seconds); a longer clip is refused before training starts. The processor's audio tokens and the `<|audio>` / `<audio|>` markers around them do not train ([Dataset formats](../data/dataset-formats.md#sft-vlm)).
+
+A model with `audio_config=None` refuses audio rows even if its processor ships a feature extractor. Mixed audio and text ranks reduce `embed_audio` as mixed image ranks reduce a vision tower ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
+
 ## Configs
 
 Gemma-4 26B-A4B (30 EP layers, `Gemma4ForConditionalGeneration`) trains text-only under EP=8 at 32,768 max length. Example: `examples/sft/gemma4/gemma4-26b-a4b-ultrachat-ep.yaml`. The multimodal class loads either way, but a text-only dataset takes the **text** data path, which is what makes `packing` legal here ([SFT — VLMs](../training-methods/sft.md#vision-language-models)).

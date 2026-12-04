@@ -404,7 +404,12 @@ def main():
         is_vlm = False
     else:
         is_vlm = resolve_vlm_run(
-            args, model_config, ds, text_only_model=args.text_only_model, vlm_checkpoint=is_vlm_checkpoint
+            args,
+            model_config,
+            ds,
+            text_only_model=args.text_only_model,
+            vlm_checkpoint=is_vlm_checkpoint,
+            checkpoint_config=checkpoint_config,
         )
     if is_vlm:
         reject_unsupported_vlm_sft_options(args, sft_config, preprocessed=is_preprocessed)
@@ -440,7 +445,7 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
     log_model_info(model, tokenizer)
     if args.tree_packing:
         install_tree_attention(model, args.tree_full_attention)

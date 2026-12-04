@@ -32,6 +32,7 @@ from halo.data.pipeline.text_rows import text_render_kwargs
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.data.vlm_detection import reject_audio_unsupported_checkpoint_across_ranks
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     disable_trl_dataset_prep,
@@ -57,6 +58,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
+from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
@@ -229,7 +231,7 @@ def _require_reference_token_ids(args, model_config) -> None:
 
 
 def _load_sdpg_reference(
-    *, args, model_config, sft_config, tokenizer, is_vlm: bool, attn_default: str | None
+    *, args, model_config, sft_config, tokenizer, is_vlm: bool, attn_default: str | None, dataset=None
 ) -> PreTrainedModel | None:
     """``None`` when the anchor is off. Through the shared frozen-reference loader: ``L_ref`` is a divergence against
     the policy, so a reference on another attention backend, carrying live sinks the policy reset, or missing added
@@ -237,6 +239,11 @@ def _load_sdpg_reference(
     if args.reference_kl_coef <= 0:
         return None
     ref_path = _reference_path(args, model_config)
+    if dataset is not None and ref_path != model_config.model_name_or_path:
+        reference_config, _ = probe_checkpoint(
+            ref_path, revision=None, trust_remote_code=model_config.trust_remote_code
+        )
+        reject_audio_unsupported_checkpoint_across_ranks(dataset, ref_path, reference_config)
     reference_model = load_frozen_reference_model(
         args,
         model_config,
@@ -342,7 +349,7 @@ def main():
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
     apply_text_path_padding_side(tokenizer, is_vlm)
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
     log_model_info(model, tokenizer)
 
     # No teacher branch is built while the OPD term is off.
@@ -374,6 +381,7 @@ def main():
         tokenizer=tokenizer,
         is_vlm=policy.is_vlm,
         attn_default=attn_default,
+        dataset=ds,
     )
 
     disable_trl_dataset_prep(sft_config)

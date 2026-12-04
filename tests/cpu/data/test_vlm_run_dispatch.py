@@ -176,7 +176,7 @@ def test_a_checkpoint_verdict_already_taken_is_not_probed_again(monkeypatch, vlm
 )
 def test_a_text_checkpoint_refuses_image_data_it_would_drop(args, dataset):
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
-    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
+    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares media data"):
         resolve_vlm_run(args, model_config, dataset, text_only_model=False, vlm_checkpoint=False)
 
 
@@ -263,6 +263,44 @@ def test_an_image_run_refuses_a_text_teacher_by_name(monkeypatch):
     with pytest.raises(ValueError, match="'org/teacher' is a text model"):
         module._teacher_takes_image_class(
             args, SimpleNamespace(trust_remote_code=False), image_run=True, multimodal_student=True
+        )
+
+
+def test_an_audio_run_refuses_an_audio_less_teacher(monkeypatch):
+    module = _script_module("distillation/teacher_distill.py")
+    monkeypatch.setattr(module, "probe_checkpoint", lambda *args, **kwargs: (CONFIG_MAPPING["gemma4_unified"](), True))
+    args = _args(teacher_model="org/teacher", teacher_model_revision=None)
+    dataset = _dataset([TEXT_TURNS], {"audios": [[b"clip"]]})
+    with pytest.raises(ValueError, match="'org/teacher' has audio_config=None"):
+        module._teacher_takes_image_class(
+            args,
+            SimpleNamespace(trust_remote_code=False),
+            image_run=True,
+            multimodal_student=True,
+            dataset=dataset,
+        )
+
+
+def test_an_audio_run_refuses_an_audio_less_reference_before_loading_it(monkeypatch):
+    module = _script_module("distillation/self_distill.py")
+    monkeypatch.setattr(module, "probe_checkpoint", lambda *args, **kwargs: (CONFIG_MAPPING["gemma4_unified"](), True))
+    monkeypatch.setattr(
+        module,
+        "load_frozen_reference_model",
+        lambda *args, **kwargs: pytest.fail("the audio-less reference's weights were loaded"),
+    )
+    args = SimpleNamespace(reference_kl_coef=0.1, reference_model_name_or_path="org/reference", reset_sinks=False)
+    model_config = SimpleNamespace(model_name_or_path="org/student", trust_remote_code=False)
+    dataset = _dataset([TEXT_TURNS], {"audios": [[b"clip"]]})
+    with pytest.raises(ValueError, match="'org/reference' has audio_config=None"):
+        module._load_sdpg_reference(
+            args=args,
+            model_config=model_config,
+            sft_config=None,
+            tokenizer=None,
+            is_vlm=True,
+            attn_default=None,
+            dataset=dataset,
         )
 
 

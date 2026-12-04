@@ -31,7 +31,7 @@ from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
     render_vlm_training_text,
-    resolve_image_token_ids,
+    resolve_media_token_ids,
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -280,7 +280,7 @@ def _vlm_labels(
     tokenizer: PreTrainedTokenizer,
     config: PreprocessingConfig,
     response_token_ids: list[int] | None,
-    image_token_ids: tuple[int, ...],
+    media_token_ids: tuple[int, ...],
     eos_token_ids: frozenset[int],
     span_bounds: SpanBounds | None,
 ) -> list[int]:
@@ -290,7 +290,7 @@ def _vlm_labels(
             tokenizer,
             config.assistant_message_template,
             response_token_ids,
-            extra_ignore_token_ids=image_token_ids,
+            extra_ignore_token_ids=media_token_ids,
             eos_token_ids=eos_token_ids,
             span_bounds=span_bounds,
         )
@@ -300,7 +300,7 @@ def _vlm_labels(
         tokenizer,
         None,
         False,
-        extra_ignore_token_ids=image_token_ids,
+        extra_ignore_token_ids=media_token_ids,
         attention_mask=torch.tensor(attention_mask, dtype=torch.long),
     ).tolist()
 
@@ -312,7 +312,7 @@ def tokenize_vlm_row(
     processor: Any,
     tokenizer: PreTrainedTokenizer,
     response_token_ids: list[int] | None,
-    image_token_ids: tuple[int, ...],
+    media_token_ids: tuple[int, ...],
     eos_token_ids: frozenset[int],
     span_bounds: SpanBounds | None,
 ) -> dict[str, Any]:
@@ -358,7 +358,7 @@ def tokenize_vlm_row(
             tokenizer=tokenizer,
             config=config,
             response_token_ids=response_token_ids,
-            image_token_ids=image_token_ids,
+            media_token_ids=media_token_ids,
             eos_token_ids=eos_token_ids,
             span_bounds=span_bounds,
         )
@@ -401,7 +401,7 @@ def tokenize_vlm_dataset(
             else None
         ),
         # Read once from the full vocab; sorted so the key does not depend on set order.
-        image_token_ids=tuple(sorted(resolve_image_token_ids(tokenizer, processor))),
+        media_token_ids=tuple(sorted(resolve_media_token_ids(tokenizer, processor))),
         eos_token_ids=eos_token_ids,
         span_bounds=(
             resolve_span_bounds(tokenizer, config.assistant_message_template, eos_token_ids, template_owner=processor)

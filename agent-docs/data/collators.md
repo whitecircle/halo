@@ -10,7 +10,7 @@ The per-method leaves (`smpo.py`, `vlm.py`, `self_distill.py`, `classification.p
 (PaliGemma) the VLM collators of `vlm.py` and `self_distill.py` write `token_type_ids` from the labels and handle the
 processor's `<bos>` and appended newline as [SFT → Vision-language models](../training-methods/sft.md#vision-language-models)
 describes. Every VLM collator hands the processor one image list per row (`run_vlm_processor`), since Gemma 3 and
-Gemma 4 processors read a flat list as one row's images and refuse a batch of several rows.
+Gemma 4 processors read a flat list as one row's images and refuse a batch of several rows. Audio clips are decoded and passed as one flat list in row order. The processor's expanded audio tokens and their opening and closing markers are masked from the labels, as are image and video placeholder tokens and markers.
 `fixed_shape.py` wraps any of them for a consumer whose buffer shapes freeze on the first batch.
 
 | Collator | Packing | Padding-Free | Completion Masking | Position IDs |
@@ -473,7 +473,7 @@ builder (`build_training_labels`) share one batch masker on top of it,
 `mask_batch_to_completion_spans`. It additionally takes an optional `attention_mask` confining the
 span search to a row's real tokens.
 
-It also takes `extra_ignore_token_ids` (image tokens on the VLM path) and masks them after the span refill. The refill
+It also takes `extra_ignore_token_ids` (media tokens on the VLM path) and masks them after the span refill. The refill
 copies from `input_ids`, so masking them first would hand every extra id inside a completion span back as a trainable
 target.
 

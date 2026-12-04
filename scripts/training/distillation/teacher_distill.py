@@ -12,6 +12,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.collator_rules import evaluation_batch_size, rows_reach_varlen_kernel
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.padded import DataCollatorForCausalLMWithPadding
+from halo.data.vlm_detection import reject_audio_unsupported_checkpoint_across_ranks
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -78,14 +79,15 @@ def _load_distill_teacher(
     )
 
 
-def _teacher_takes_image_class(args, model_config, *, image_run: bool, multimodal_student: bool) -> bool:
+def _teacher_takes_image_class(args, model_config, *, image_run: bool, multimodal_student: bool, dataset=None) -> bool:
     """COLLECTIVE: the image class refuses a text teacher's config, on a text run over a multimodal student too, while
     an image run has rows a text teacher cannot score."""
-    _, teacher_is_multimodal = probe_checkpoint(
+    teacher_config, teacher_is_multimodal = probe_checkpoint(
         args.teacher_model,
         revision=args.teacher_model_revision or None,
         trust_remote_code=model_config.trust_remote_code,
     )
+    reject_audio_unsupported_checkpoint_across_ranks(dataset, args.teacher_model, teacher_config)
     if image_run and not teacher_is_multimodal:
         raise ValueError(
             f"teacher_model={args.teacher_model!r} is a text model, and this run's rows carry images it cannot score. "
@@ -187,7 +189,7 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, student_model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     # Before any teacher weight loads (the trainer checks again).
     vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
@@ -197,7 +199,9 @@ def main():
         model_config=model_config,
         training_config=training_config,
         requested_attn=attn_default,
-        is_vlm=_teacher_takes_image_class(args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm),
+        is_vlm=_teacher_takes_image_class(
+            args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm, dataset=ds
+        ),
         local_rank=context.local_rank,
     )
 

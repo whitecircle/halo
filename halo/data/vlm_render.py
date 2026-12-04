@@ -1,17 +1,20 @@
-"""VLM render primitives: the chat render, the processor call, the over-length refusal, image decoding and
+"""VLM render primitives: the chat render, the processor call, the over-length refusal, image and audio decoding and
 the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
 
 import base64
 import dataclasses
 import io
 import json
+import wave
 from typing import Any, get_type_hints
 
+import numpy as np
 from datasets import Features, Sequence, Value
 from PIL import Image
 
 from halo.data.chat_render import has_open_final_assistant_turn, render_chat_template, resolve_final_turn_closer
 from halo.data.conversation import (
+    AUDIO_PART_TYPE,
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_SOURCE_KEYS,
     IMAGE_PART_TYPE,
@@ -109,13 +112,84 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
     )
 
 
-def run_vlm_processor(processor, texts, row_images, **overrides):
+def validate_wav_clip(data: bytes, *, sampling_rate: int | None = None, max_samples: int | None = None) -> bytes:
+    """Return a complete mono PCM16 WAV clip's raw frames, checking any supplied processor rate and length limits."""
+    try:
+        with wave.open(io.BytesIO(data)) as clip:
+            channels, width, rate = clip.getnchannels(), clip.getsampwidth(), clip.getframerate()
+            declared = clip.getnframes()
+            frames = clip.readframes(declared)
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(
+            f"An audio clip is not a PCM WAV file ({exc}). Store each clip as mono 16-bit PCM WAV bytes."
+        ) from exc
+    if (channels, width) != (1, 2) or not frames:
+        raise ValueError(
+            f"An audio clip holds {len(frames) // max(channels * width, 1)} frames of {channels} channel(s) at "
+            f"{8 * width} bits, while the processor's feature extractor reads mono 16-bit PCM as it comes. Re-encode "
+            f"the clips to mono 16-bit PCM WAV."
+        )
+    if len(frames) != declared * channels * width:
+        raise ValueError(
+            f"An audio clip's header declares {declared} frames, but its data holds {len(frames) // (channels * width)}, "
+            f"so the file is truncated and would train against its full transcript. Re-export the clip as a complete "
+            f"mono 16-bit PCM WAV file."
+        )
+    if sampling_rate is not None and rate != sampling_rate:
+        raise ValueError(
+            f"An audio clip is sampled at {rate} Hz, while the processor's feature extractor reads {sampling_rate} Hz "
+            f"and does not resample. Re-encode the clips to mono 16-bit PCM WAV at {sampling_rate} Hz."
+        )
+    if max_samples is not None and declared > max_samples:
+        raise ValueError(
+            f"An audio clip holds {declared} samples, over the processor's {max_samples}-sample limit "
+            f"({max_samples / rate:g} s). The processor would run past its audio_seq_length or truncate the "
+            f"clip against the full transcript. Split or shorten the clip to at most {max_samples} samples."
+        )
+    return frames
+
+
+def resolve_audio_clip_limits(processor, *, required: bool = True) -> tuple[int, int] | None:
+    """``(sampling_rate, max_samples)``: the rate ``processor``'s feature extractor reads, and the most samples one
+    clip's audio placeholders hold. If settings are missing, raises unless ``required=False``, then returns None."""
+    sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
+    audio_seq_length = getattr(processor, "audio_seq_length", None)
+    audio_ms_per_token = getattr(processor, "audio_ms_per_token", None)
+    if not required and None in (sampling_rate, audio_seq_length, audio_ms_per_token):
+        return None
+    if sampling_rate is None:
+        raise ValueError(
+            f"The data carries audio clips, but {type(processor).__name__} has no feature extractor with a "
+            f"sampling_rate to read them with. Train audio rows on a checkpoint whose processor takes audio, or "
+            f"drop the audios column."
+        )
+    if audio_seq_length is None or audio_ms_per_token is None:
+        raise ValueError(
+            f"{type(processor).__name__} exposes no audio_seq_length and audio_ms_per_token, so Halo cannot "
+            f"refuse a clip too long for its audio placeholders. Train audio on Gemma 4 12B, or drop the audios "
+            f"column."
+        )
+    return sampling_rate, int(audio_seq_length * audio_ms_per_token * sampling_rate / 1000)
+
+
+def decode_audio(data: bytes, sampling_rate: int, max_samples: int | None = None) -> np.ndarray:
+    """Validate the clip against the processor limits and return mono PCM16 as float32 samples in [-1, 1)."""
+    frames = validate_wav_clip(data, sampling_rate=sampling_rate, max_samples=max_samples)
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768
+
+
+def run_vlm_processor(processor, texts, row_images, *, row_audios=(), **overrides):
     """``add_special_tokens=False``, as the render carries them. ``row_images`` holds one image list per text: Gemma
-    3/4 read a flat list as one text's images and refuse a batch. A ``StopIteration`` (placeholder vs image count
-    mismatch) re-raises as ``ValueError``, since one leaked from a collator ends the dataloader silently."""
+    3/4 read a flat list as one text's images and refuse a batch. ``row_audios`` holds one list of WAV clips per
+    text, decoded at the feature extractor's rate and passed flat in batch order, the order the processor expands
+    audio placeholders in. A ``StopIteration`` (placeholder vs image count mismatch) re-raises as ``ValueError``,
+    since one leaked from a collator ends the dataloader silently."""
     kwargs = {"text": texts, "return_tensors": "pt", "add_special_tokens": False, **overrides}
     if any(row_images):
         kwargs["images"] = [list(images) for images in row_images]
+    if any(row_audios):
+        sampling_rate, max_samples = resolve_audio_clip_limits(processor)
+        kwargs["audio"] = [decode_audio(clip, sampling_rate, max_samples) for clips in row_audios for clip in clips]
     try:
         return processor(**kwargs)
     except StopIteration as exc:
@@ -186,18 +260,27 @@ def decode_image_part(part: dict[str, Any]) -> Image.Image:
     )
 
 
-def resolve_image_token_ids(tokenizer, processor=None) -> set:
-    """Image/video placeholder token ids to mask out of labels, unioned over every source: a missed one
-    raises nothing, its tokens just train as text. A processor that looks up a token its tokenizer lacks holds the
-    unknown token's id, which no placeholder is."""
-    image_token_ids = set()
+def resolve_media_token_ids(tokenizer, processor=None) -> set:
+    """Image/video/audio placeholder token ids, and the audio span's open and close markers, to mask out of labels,
+    unioned over every source: a missed one raises nothing, its tokens just train as text. A processor that looks up a
+    token its tokenizer lacks holds the unknown token's id, which no placeholder is."""
+    media_token_ids = set()
     unknown_token_id = getattr(tokenizer, "unk_token_id", None)
 
     for obj in (processor, getattr(processor, "tokenizer", None), tokenizer):
-        for attr in ("image_token_id", "video_token_id"):
+        for attr in (
+            "image_token_id",
+            "video_token_id",
+            "audio_token_id",
+            "boi_token_id",
+            "eoi_token_id",
+            "boa_token_id",
+            "eoa_token_id",
+            "eoa_token_index",
+        ):
             token_id = getattr(obj, attr, None)
             if token_id is not None and token_id != unknown_token_id:
-                image_token_ids.add(token_id)
+                media_token_ids.add(token_id)
 
     vocab = tokenizer.get_vocab()
     common_image_tokens = [
@@ -213,14 +296,15 @@ def resolve_image_token_ids(tokenizer, processor=None) -> set:
     ]
     for token in common_image_tokens:
         if token in vocab:
-            image_token_ids.add(vocab[token])
+            media_token_ids.add(vocab[token])
 
-    for obj in (processor, tokenizer):
-        token = getattr(obj, "image_token", None)
-        if isinstance(token, str) and token in vocab:
-            image_token_ids.add(vocab[token])
+    for obj in (processor, getattr(processor, "tokenizer", None), tokenizer):
+        for attr in ("image_token", "audio_token", "boi_token", "eoi_token", "boa_token", "eoa_token"):
+            token = getattr(obj, attr, None)
+            if isinstance(token, str) and token in vocab:
+                media_token_ids.add(vocab[token])
 
-    return image_token_ids
+    return media_token_ids
 
 
 def _encode_message_fields(message: dict[str, Any]) -> dict[str, str]:
@@ -238,14 +322,30 @@ def _encode_message_fields(message: dict[str, Any]) -> dict[str, str]:
         ) from exc
 
 
+def _audio_placeholder(part: dict[str, Any]) -> dict[str, str]:
+    """Arrow pads the keys a sibling part carries with ``None``, so any other value is an inline source."""
+    inline = sorted(key for key, value in part.items() if key != "type" and value is not None)
+    if inline:
+        raise ValueError(
+            f"An '{AUDIO_PART_TYPE}' part carries {inline}, while audio reaches the processor only from the row's "
+            f"audios column, so the inline source would be dropped. Leave the part bare and put the clip in that column."
+        )
+    return {"type": AUDIO_PART_TYPE}
+
+
 def extract_conversation_images(
     conversation: list[dict[str, Any]],
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
+    *,
+    audio_count: int = 0,
 ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
     """The conversation with each image replaced by a bare placeholder, and the decoded images. Each message keeps every
-    key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
-    reject_unsupported_media_parts(conversation, "This row")
+    key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`. ``audio_count`` is the
+    number of clips the row's audios column holds for its bare audio parts to pair with by order; at 0 an audio part
+    is refused."""
+    admitted = frozenset({AUDIO_PART_TYPE}) if audio_count else frozenset()
+    reject_unsupported_media_parts(conversation, "This row", admitted=admitted)
     # Without a system role the prompt is folded into the first turn, not emitted as one the template drops.
     conversation = fold_system_into_conversation(
         conversation, system_prompt, model_supports_system_role, demote_existing_system=False
@@ -253,6 +353,7 @@ def extract_conversation_images(
 
     history = []
     images = []
+    audio_parts = 0
 
     for msg in conversation:
         role = msg["role"]
@@ -273,6 +374,9 @@ def extract_conversation_images(
                 if item.get("type") == IMAGE_PART_TYPE:
                     images.append(decode_image_part(item))
                     new_content.append({"type": IMAGE_PART_TYPE})  # processor expects this placeholder
+                elif item.get("type") == AUDIO_PART_TYPE:
+                    audio_parts += 1
+                    new_content.append(_audio_placeholder(item))
                 else:
                     # Arrow pads a text part with a null image key, which templates test for (Qwen-VL).
                     new_content.append({key: value for key, value in item.items() if value is not None})
@@ -281,4 +385,9 @@ def extract_conversation_images(
         else:
             raise ValueError(f"Unsupported message content type {type(content).__name__} for role '{role}'")
 
+    if audio_parts != audio_count:
+        raise ValueError(
+            f"Conversation carries {audio_parts} '{AUDIO_PART_TYPE}' parts but the audios column holds {audio_count} "
+            f"clips; counts must match to pair them by order."
+        )
     return history, images

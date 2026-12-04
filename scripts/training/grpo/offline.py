@@ -13,7 +13,7 @@ from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_
 from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns
+from halo.data.vlm_detection import reject_audio_columns, reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
@@ -103,6 +103,7 @@ def main():
     )
     with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
         reject_image_columns(ds, "Offline GRPO")
+        reject_audio_columns(ds, "Offline GRPO")
     # The trainer refuses the same splits at construction; checked here, before the model load.
     reject_unsupported_reference_input(
         ds["train"],
