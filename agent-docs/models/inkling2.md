@@ -143,7 +143,7 @@ Three Triton kernels carry it: one maps the layout rows to their tokens and expe
 
 Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py --bench`.
 
-The maintainer's check at `b03c413` passed on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
+The check passed at `b03c413` on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
 
 Two runs on that B300 measured the following expert-layer forward times with slots r8 and r16:
 
@@ -192,7 +192,7 @@ The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-The maintainer ran each shipped example for 16 rounds with the server image built at `b03c413` (`halo:vllm-0.34.0rc1.dev1133`), on four B300s with driver 580.159.03. Two GPUs served at TP=2; the other two trained at EP2 from the 1.3.0 Blackwell image with this branch's tree. The host had no Docker Compose, so the maintainer executed the commands printed by `make -n up-vllm-inkling2` and `make -n train-inkling2` directly. The containers ran offline with a local WebInstruct-verified parquet copy.
+Each shipped example also ran 16 rounds against the server image built at `b03c413` (`halo:vllm-0.34.0rc1.dev1133`) on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 from the 1.3.0 Blackwell image with this branch's tree. The containers ran offline on a local copy of WebInstruct-verified's parquet.
 
 The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
 
@@ -207,6 +207,6 @@ One run per mode, timings from steps 2–16:
 | Trainer peak, higher of its two GPUs | 234.4 GiB | 250.4 GiB |
 | Server peak per GPU | 225.8 GiB | 225.1 GiB |
 
-The peaks are `nvidia-smi` samples read every five seconds. The expert run's first sync took 18.5 s; the two server start-to-healthy measurements were 454 s and 504 s. The earlier shipped-example trainer peaks were 227.7 GiB and 244.5 GiB on the 1.3.0rc2 image; the maintainer did not investigate the difference.
+The peaks are `nvidia-smi` samples read every five seconds. The expert run's first sync took 18.5 s; the two server start-to-healthy measurements were 454 s and 504 s. The earlier shipped-example trainer peaks were 227.7 GiB and 244.5 GiB on the 1.3.0rc2 image; the difference was not investigated.
 
 CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_block_residual.py`.
