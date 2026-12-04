@@ -21,17 +21,17 @@ def _takes_pixel_values(module: torch.nn.Module) -> bool:
     return "pixel_values" in inspect.signature(module.forward).parameters
 
 
-def reject_backbone_without_image_inputs(model: torch.nn.Module) -> None:
+def reject_backbone_without_image_inputs(model: torch.nn.Module, *, flag: str) -> None:
     """Refuse a model whose forward takes images its :func:`hidden_state_backbone` does not: that forward builds the
     image features into the text model's inputs itself, so a path entering the backbone would drop every image. Reads
-    signatures only, so every rank reaches the same verdict."""
+    signatures only, so every rank reaches the same verdict. ``flag`` is the config field that turns the path off."""
     base = base_transformers_model(model)
     backbone = hidden_state_backbone(base)
     if _takes_pixel_values(base) and not _takes_pixel_values(backbone):
         raise ValueError(
             f"{type(base).__name__} builds its image features into the inputs of its text model "
             f"{type(backbone).__name__}, which takes no pixel_values, and the hidden-state path enters that text "
-            f"model directly, so it would drop every image. Set use_chunked_distillation_loss: false, or load the "
+            f"model directly, so it would drop every image. Set {flag}: false, or load the "
             f"text model alone for a text-only run (text_only_model: true)."
         )
 
@@ -91,17 +91,20 @@ class HiddenStateForwardMixin:
                 vars(original_module).pop("forward", None)
             raise
 
-    def _backbone_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
+    def _backbone_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, **vision_inputs):
         """Open its own EP capacity scope: it enters the backbone directly, past the pre-hook that scopes the shared
         DeepEP arena, and each dense row carries its own length."""
         bump_forward_generation()
-        return self._get_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
+        return self._get_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep, **vision_inputs)
 
-    def _get_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):
+    def _get_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, **vision_inputs):
         """Forward the backbone, drop the final position (the causal next-token shift), keep the last
-        ``logits_to_keep``."""
+        ``logits_to_keep``. ``vision_inputs`` are a composite's processor tensors for these rows, which its multimodal
+        backbone merges."""
         backbone = hidden_state_backbone(unwrapped_model)
-        hidden = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
+        hidden = backbone(
+            input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **vision_inputs
+        ).last_hidden_state
         return hidden[:, :-1, :][:, -logits_to_keep:, :]  # (B, logits_to_keep, H)
 
     def _backbone_last_hidden_state(self, backbone, **backbone_inputs) -> torch.Tensor:
@@ -125,7 +128,7 @@ class HiddenStateForwardMixin:
         """Raises where projecting the last hidden state cannot reproduce ``model``'s forward: a backbone that drops its
         images, an unverified head transform, an adapter on the head the projection does not add. Reads module types
         and signatures only, so every rank reaches the same verdict."""
-        reject_backbone_without_image_inputs(model)
+        reject_backbone_without_image_inputs(model, flag="use_chunked_distillation_loss")
         return ProjectedModel(
             hidden_state_backbone(model), resolve_output_embedding(model, self._head_transform(model))
         )
