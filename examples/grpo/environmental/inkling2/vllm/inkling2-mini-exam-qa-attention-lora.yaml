@@ -1,6 +1,6 @@
 # Mini attention-adapter environmental GRPO, fixed three passes, EP1 over frozen bf16 experts.
 # Separate server and trainer GPUs: make up-vllm-inkling2-mini (GPU 1), then make train-inkling2-mini (GPU 0).
-# The server uses make build-vllm-inkling2's shared image; Mini GPU validation on that image has not run.
+# The server uses the shared image from make build-vllm-inkling2.
 # agent-docs/models/inkling2.md#inkling-2-mini
 
 model_name_or_path: thinkingmachines/Inkling-2-Mini

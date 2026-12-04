@@ -277,7 +277,7 @@ one server and has no such field. Both engines take the join's `rank_offset` and
 into the weights. SGLang takes each version in the request body or from `rollout_adapter_dir`, a directory the trainer
 and every server mount at the same path. vLLM loads it only from `rollout_adapter_dir` and serves an adapter only for
 Inkling 2 and Inkling-2-Mini (`adapter_sync_backends` on the family spec), on the shared Inkling 2 image.
-Mini takes attention adapters only; its GPU validation is [not run](../models/inkling2.md#inkling-2-mini).
+Mini takes attention adapters only. Its [3- and 16-step single-B200 integration runs](../models/inkling2.md#inkling-2-mini) passed.
 
 - **First sync.** The base goes out as above, adapters left out (`fold_adapters=False`), then the adapter loads. A
   restarted trainer first retires the `halo-adapter-*` versions its predecessor left on the engines and removes every
