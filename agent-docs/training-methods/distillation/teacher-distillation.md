@@ -40,7 +40,7 @@ The teacher loads in the run's own dtype (an fp32 run scored against a bf16 teac
 
 `reset_sinks` applies to both models, and a GptOss teacher is refused under `reset_sinks: true` before any weight loads. A frozen teacher never trains back from neutralized sinks, and gpt-oss-20b without them predicts about 6 nats/token (KL) away from its pretrained self. Set `reset_sinks: false` so both keep their sinks live and frozen ([GPT-OSS → Attention sinks](../../models/gpt-oss.md#attention-sinks)). The trainer also refuses a teacher whose load stamped neutralized sinks, for a teacher built outside the script.
 
-Each term is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do.
+Each term of a token-level loss is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do. `uld` takes its distillation term over compared groups instead ([Cross-tokenizer](#cross-tokenizer)).
 
 ### Loss types
 
@@ -100,7 +100,7 @@ A LoRA adapter on `lm_head` trains through it: each chunk adds `lora_B(lora_A(dr
 
 A step raises on an `lm_head` adapter merged into its weight while adapters are disabled, which PEFT's forward would unmerge first.
 
-The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
+The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. `uld` counts 5 planes (10 B in bf16, 20 B in fp32), since it also holds each side's gathered group rows and their gradient. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
 
 On one RTX 5070 Ti (Qwen3.5-0.8B from Qwen3.5-2B, LoRA on `lm_head`) the chunked path fit 16,384-token rows where the default path stopped at 4,096. With every position supervised it ran 5–7% fewer tokens/s. With half of each row supervised, as `train_on_completions_only` leaves a prompt, it ran about 35% more, since prompt positions are never projected.
 
