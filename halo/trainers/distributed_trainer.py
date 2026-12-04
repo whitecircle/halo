@@ -546,7 +546,7 @@ class DistributedTrainerMixin(
         if peft_model is not None and model_has_expert_lora(self.model):
             install_ep_aware_disable_adapter(peft_model)
         # Ahead of the merged-save gate, whose fold refusal names no export path for this mix.
-        reject_unexportable_tied_embedding_lora(self.model)
+        reject_unexportable_tied_embedding_lora(self.model, merge_expert_lora_on_save=config.merge_expert_lora_on_save)
         reject_unmergeable_expert_lora_save(
             self.model,
             merge_expert_lora_on_save=config.merge_expert_lora_on_save,

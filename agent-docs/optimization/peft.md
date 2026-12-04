@@ -447,9 +447,9 @@ any adapter. The shared tensor matters where the trained policy is written out a
   adapter that rewrites a dense tensor. A dense adapter merges in memory instead.
 - A run with native expert LoRA and a LoRA on either half has no export at all: the in-memory merge refuses expert
   LoRA, and the streaming merge and the merged save refuse the LoRA on the tied half. Construction refuses it,
-  whatever `merge_expert_lora_on_save` says (`reject_unexportable_tied_embedding_lora`). Such a run takes the half as
-  a full copy (`lora_modules_to_save: [lm_head]`) with `merge_expert_lora_on_save: true`, whose merged save writes
-  the pair untied, or leaves it out.
+  whatever `merge_expert_lora_on_save` says (`reject_unexportable_tied_embedding_lora`). When a full copy splits the
+  pair (`lora_modules_to_save: [lm_head]` or `[embed_tokens]`), construction requires `merge_expert_lora_on_save: true`.
+  The merged save writes the pair untied.
 - SMPO, offline GRPO and teacher distillation, handed a `PeftModel` together with a new `peft_config`, merge the
   held adapter before the new wrap (`build_peft_model`). A held adapter on either half, a `modules_to_save` copy
   included, raises there, since `merge_and_unload` would fold it into the shared tensor: merge it with
