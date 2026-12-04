@@ -146,14 +146,18 @@ def _parse_action(action_text: str) -> tuple[str | None, dict[str, Any] | None]:
 
 def _find_argument_close(text: str, start: int) -> int | None:
     """The index just past the bracket that closes the one at ``start``, with brackets inside string literals and
-    comments left uncounted; ``None`` when it never closes."""
-    depth = 0
+    comments left uncounted; ``None`` when it never closes, or when a closing bracket is not its opener's kind."""
+    open_brackets = []
     for token in _ARGUMENT_TOKEN_RE.finditer(text, start):
         bracket = token.group(2)
-        if bracket:
-            depth += 1 if bracket in "([{" else -1
-            if depth == 0:
-                return token.end()
+        if not bracket:
+            continue
+        if bracket in "([{":
+            open_brackets.append(bracket)
+        elif open_brackets.pop() != {")": "(", "]": "[", "}": "{"}[bracket]:
+            return None
+        if not open_brackets:
+            return token.end()
     return None
 
 
