@@ -17,6 +17,7 @@ from halo.data.chat_render import tokenize_rendered, tokenize_training_conversat
 ALIGNED_ROW_COLUMNS = ("teacher_input_ids", "student_group_ids", "teacher_group_ids")
 _BYTE_LEVEL_DECODER = {char: byte for byte, char in bytes_to_unicode().items()}
 _BYTE_FALLBACK_SPACE = "▁"
+_BYTE_FALLBACK_PIECE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
 _UNICODE_FORM = re.compile(r"\b(NFK?[CD])\(\)")
 
 
@@ -70,24 +71,25 @@ def resolve_unicode_form(tokenizer: PreTrainedTokenizerBase, teacher_tokenizer: 
     return next(iter(forms), None)
 
 
-def _piece_byte_length(piece: str, byte_level: bool) -> int:
-    """A byte-fallback piece is ``<0xXX>`` (one byte) or UTF-8 text with ``▁`` for a space."""
+def _piece_bytes(piece: str, byte_level: bool) -> bytes | None:
+    """The bytes a piece spells: a ByteLevel piece through the byte alphabet, ``None`` for a character outside it (an
+    added token's own text); a byte-fallback piece as ``<0xXX>`` (one byte) or UTF-8 text with ``▁`` for a space."""
     if byte_level:
-        return len(piece)
-    if len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
-        return 1
-    return len(piece.replace(_BYTE_FALLBACK_SPACE, " ").encode("utf-8"))
+        decoded = [_BYTE_LEVEL_DECODER.get(char) for char in piece]
+        return None if None in decoded else bytes(decoded)
+    byte_piece = _BYTE_FALLBACK_PIECE.fullmatch(piece)
+    if byte_piece:
+        return bytes.fromhex(byte_piece[1])
+    return piece.replace(_BYTE_FALLBACK_SPACE, " ").encode("utf-8")
 
 
-def _byte_level_piece_length(piece: str, text_bytes: bytes, start: int) -> int | None:
-    """The bytes a ByteLevel piece spells from ``start``, its leading space dropped where the text has none there;
-    ``None`` for a piece holding a character outside the byte alphabet (an added token's own text)."""
-    piece_bytes = [_BYTE_LEVEL_DECODER.get(char) for char in piece]
-    if None in piece_bytes:
-        return None
-    if piece_bytes and piece_bytes[0] == ord(" ") and text_bytes[start : start + 1] != b" ":
-        piece_bytes = piece_bytes[1:]
-    return len(piece_bytes)
+def _spelled_bytes(piece: str, byte_level: bool, text_bytes: bytes, start: int) -> bytes | None:
+    """The bytes ``piece`` spells from ``start`` (:func:`_piece_bytes`), its leading space dropped where the text has
+    none there."""
+    spelled = _piece_bytes(piece, byte_level)
+    if spelled and spelled[:1] == b" " and text_bytes[start : start + 1] != b" ":
+        return spelled[1:]
+    return spelled
 
 
 def _split_shared_spans(spans: list[tuple[int, int]], pieces: list[str], byte_level: bool) -> list[tuple[int, int]]:
@@ -100,11 +102,11 @@ def _split_shared_spans(spans: list[tuple[int, int]], pieces: list[str], byte_le
         while j < len(spans) and spans[j] == spans[i]:
             j += 1
         start, end = spans[i]
-        lengths = [_piece_byte_length(piece, byte_level) for piece in pieces[i:j]]
-        if j - i > 1 and sum(lengths) == end - start:
-            for index, length in enumerate(lengths, start=i):
-                split[index] = (start, start + length)
-                start += length
+        spelled = [_piece_bytes(piece, byte_level) for piece in pieces[i:j]]
+        if j - i > 1 and None not in spelled and sum(map(len, spelled)) == end - start:
+            for index, piece_bytes in enumerate(spelled, start=i):
+                split[index] = (start, start + len(piece_bytes))
+                start += len(piece_bytes)
         i = j
     return split
 
@@ -121,7 +123,8 @@ def _normalized_byte_spans(
         if start == end:
             normalized.append((cursor, cursor))
             continue
-        piece_length = _byte_level_piece_length(pieces[index], text_bytes, start) if byte_level else None
+        spelled = _spelled_bytes(pieces[index], byte_level, text_bytes, start) if byte_level else None
+        piece_length = None if spelled is None else len(spelled)
         next_start = spans[index + 1][0] if index + 1 < len(spans) else None
         overlaps = start < cursor or (next_start is not None and next_start < end)
         if piece_length is not None and (overlaps or piece_length == end - start):
@@ -143,14 +146,18 @@ def token_byte_spans(
 ) -> list[tuple[int, int]]:
     """Each token's ``[start, end)`` UTF-8 byte span in ``text`` from its character span, a zero-width token at
     ``(cursor, cursor)``. Raises unless the tokens of nonzero width cover ``text``'s bytes in order, with no gap and no
-    overlap: a trimmed offset (``trim_offsets``) or a normalizer that moves characters would leave text in no group."""
+    overlap, and each spells the bytes of its span: a trimmed offset (``trim_offsets``) or a normalizer that moves
+    characters would leave text in no group, and offsets map a normalizer's changed bytes (lowercase) back to the
+    text, so only the spelling shows them."""
     char_to_byte = [0]
     for char in text:
         char_to_byte.append(char_to_byte[-1] + len(char.encode("utf-8")))
     text_bytes = text.encode("utf-8")
+    name = getattr(tokenizer, "name_or_path", type(tokenizer).__name__)
     pieces = tokenizer.convert_ids_to_tokens(list(input_ids))
+    byte_level = _is_byte_level(tokenizer.backend_tokenizer)
     spans = [(char_to_byte[start], char_to_byte[end]) for start, end in char_spans]
-    spans = _normalized_byte_spans(spans, pieces, text_bytes, _is_byte_level(tokenizer.backend_tokenizer))
+    spans = _normalized_byte_spans(spans, pieces, text_bytes, byte_level)
     covered = 0
     for start, end in spans:
         if end > start:
@@ -159,12 +166,22 @@ def token_byte_spans(
             covered = end
     else:
         if covered == len(text_bytes):
+            for index, (start, end) in enumerate(spans):
+                held = text_bytes[start:end]
+                spelled = _spelled_bytes(pieces[index], byte_level, text_bytes, start)
+                if end > start and held not in (spelled, pieces[index].encode("utf-8")):
+                    raise ValueError(
+                        f"Token {index} ({pieces[index]!r}) spells {spelled!r} where the text holds {held!r}: the "
+                        f"{name!r} normalizer changes the text's bytes beyond a Unicode form (lowercase, stripped "
+                        f"accents), so its tokens would pair with other bytes. Use a tokenizer whose normalizer keeps "
+                        f"the text's bytes or applies only NFC, NFD, NFKC or NFKD."
+                    )
             return spans
     raise ValueError(
-        f"The {getattr(tokenizer, 'name_or_path', type(tokenizer).__name__)!r} tokens cover the text's bytes only up "
-        f"to byte {covered} of {len(text_bytes)} before a gap or an overlap ({text_bytes[covered : covered + 24]!r} "
-        f"onward), so that text would sit in no aligned group. Its offsets are trimmed or normalized away from the "
-        f"text; use a tokenizer whose offsets map one-to-one to the text."
+        f"The {name!r} tokens cover the text's bytes only up to byte {covered} of {len(text_bytes)} before a gap or an "
+        f"overlap ({text_bytes[covered : covered + 24]!r} onward), so that text would sit in no aligned group. Its "
+        f"offsets are trimmed or normalized away from the text; use a tokenizer whose offsets map one-to-one to the "
+        f"text."
     )
 
 

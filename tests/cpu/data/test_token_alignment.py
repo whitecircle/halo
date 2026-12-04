@@ -146,6 +146,20 @@ def test_tokenizers_that_normalize_to_different_forms_are_refused():
         resolve_unicode_form(qwen, nfd)
 
 
+def test_a_normalizer_that_changes_bytes_beyond_a_unicode_form_is_refused():
+    lfm2, qwen = load_cached_tokenizer(LFM2_24B_A2B), load_cached_tokenizer(QWEN3_0_6B)
+    lowercase = copy.deepcopy(qwen)
+    lowercase.backend_tokenizer.normalizer = normalizers.Sequence([normalizers.NFC(), normalizers.Lowercase()])
+    assert resolve_unicode_form(lfm2, lowercase) == "NFC"
+    text = "<|im_start|>Say"
+    encoded = lowercase(text, return_offsets_mapping=True)
+    assert lowercase.convert_ids_to_tokens(encoded["input_ids"]) == ["<|im_start|>", "say"]
+    with pytest.raises(ValueError, match=r"Token 1 \('say'\) spells b'say' where the text holds b'Say'"):
+        token_byte_spans(lowercase, encoded["input_ids"], encoded["offset_mapping"], text)
+    with pytest.raises(ValueError, match="normalizer changes the text's bytes beyond a Unicode form"):
+        _aligned_row(lfm2, lowercase)
+
+
 def test_a_tokenization_that_leaves_text_uncovered_is_refused():
     qwen = load_cached_tokenizer(QWEN3_0_6B)
     text = "one two three"
