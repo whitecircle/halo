@@ -38,6 +38,8 @@ Five refusals:
 - **A model with external tables** raises `ValueError` (`reject_random_init_tables`): Qwen3.8-Flash-Next's n-gram table is frozen and comes only from the checkpoint, so random weights would train against a pretrained table.
 - **GptOss under CP** raises `ValueError`: CP needs `reset_sinks: true`, but a from-scratch run's drawn sinks are live and trained, and the Ulysses attention kernels never receive the sink column. Train it without CP.
 
+Adapters on a model `load_distributed_model(init_from_scratch=True)` drew are refused wherever they would train or be written, whether a script or the caller built the model (`reject_adapters_over_drawn_weights`): a trainer built over PEFT or native expert adapters raises at construction, before any step, and `save_peft_adapters` and `save_expert_lora_adapters` raise before writing, a `merge_expert_lora_on_save` checkpoint's resume adapter included. PEFT adapters already trained over a draw in one process fold into it with `merge_and_unload()`, and the folded model saves as full weights with `save_pretrained`.
+
 A from-scratch GptOss has no pretrained sinks to neutralize, so they stay live and only a sink-carrying attention backend is accepted — FA4, `flex_attention` or `eager`, never FA2 or SDPA.
 
 `model_init_kwargs` overrides config fields, so the architecture can be resized before init. Each key is written to every config level that declares it, so a decoder field of a composite config (Qwen3.5/3.6, Gemma 4) reaches the nested `text_config` the model reads. A key no level declares raises; `dtype` is refused.

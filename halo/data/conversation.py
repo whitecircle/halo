@@ -4,6 +4,8 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
+from datasets import Json, LargeList, List, Value
+
 # The image content part ``{"type": IMAGE_PART_TYPE, IMAGE_PART_PAYLOAD_KEY: <image>}`` every reader matches, or the
 # transformers chat format's spelling of its source under one of ``IMAGE_PART_SOURCE_KEYS``.
 IMAGE_PART_TYPE = "image"
@@ -242,6 +244,30 @@ def fold_system_into_conversation(
     if messages and messages[0]["role"] == "system":
         return messages
     return [{"role": "system", "content": system_prompt}, *messages]
+
+
+def _is_text(feature: Any) -> bool:
+    return isinstance(feature, Value) and feature.dtype in ("string", "large_string")
+
+
+def resolve_conversation_feature(prompt: Any, system_prompt: str | None = None) -> List | LargeList:
+    """The feature of the messages :func:`as_conversation` makes of a prompt column typed ``prompt``, led by the
+    ``system_prompt`` turn :func:`fold_system_into_conversation` prepends: the column's own message list where its
+    messages hold that turn's text ``role`` and ``content``, at any length since a fixed one has no room for the turn,
+    a string's turn as text, else ``List(Json)``. A struct where one fits, since ``datasets`` writes a ``Json`` float
+    as its text rounded to ten decimal places."""
+    if _is_text(prompt):
+        return List({"role": Value("string"), "content": prompt})
+    if isinstance(prompt, (List, LargeList)):
+        message = prompt.feature
+        if not system_prompt:
+            return prompt
+        if isinstance(message, Json) or (
+            isinstance(message, dict)
+            and all(isinstance(message.get(key), Json) or _is_text(message.get(key)) for key in ("role", "content"))
+        ):
+            return type(prompt)(message)
+    return List(Json())
 
 
 def _is_missing(value: Any) -> bool:

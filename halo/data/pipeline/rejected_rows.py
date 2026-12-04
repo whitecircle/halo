@@ -24,7 +24,10 @@ def build_rejection_row(tokenizer=None, **tokenizer_kwargs) -> dict[str, list]:
 
 
 def _blank_text(content: Any) -> Any:
-    """``content`` with its text emptied, in its own shape; a non-text part stays content-bearing, so is refused."""
+    """``content`` with its text emptied, in its own shape, a missing one left missing: ``""`` does not fit a column
+    typed as a list of parts. A non-text part stays content-bearing, so is refused."""
+    if content is None:
+        return None
     if not isinstance(content, list):
         return ""
     if any(part.get("type") != "text" for part in content):

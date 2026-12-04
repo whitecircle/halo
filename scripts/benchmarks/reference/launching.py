@@ -1,6 +1,7 @@
-"""One launch of a reference row: its environment, rendered config and command, run in one tree and stopped with
-every process it started when it times out or the driver is interrupted, its outcome (fits, does not fit, failed),
-the warm-up rule, the largest-batch search, and a finished launch read back."""
+"""One launch of a reference row: its environment, rendered config and command, run in one tree with that tree's copy
+of the kit's script and stopped with every process it started when it times out or the driver is interrupted, its
+outcome (fits, does not fit, failed), the processes a CPU launch leaves running, the warm-up rule, the largest-batch
+search, and a finished launch read back."""
 
 from __future__ import annotations
 
@@ -15,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,8 +23,18 @@ from pathlib import Path
 import torch
 from huggingface_hub import snapshot_download
 
-from halo.hardware import available_cpu_count
-from scripts.benchmarks.reference.provenance import head_state, tree_changes
+from scripts.benchmarks.reference.host import (
+    available_cpu_count,
+    ensure_child_subreaper,
+    read_process_table,
+    resolve_descendants,
+)
+from scripts.benchmarks.reference.provenance import (
+    directory_changes,
+    head_state,
+    interpreter_directories,
+    tree_changes,
+)
 from scripts.benchmarks.reference.rows import (
     CANONICAL_FILE,
     FIXED_LENGTH_METHODS,
@@ -39,6 +49,7 @@ from scripts.benchmarks.reference.rows import (
     Point,
     data_dir,
     placeholders,
+    resolve_tree_script,
     sample_path,
 )
 from tests.common.ports import free_port
@@ -47,6 +58,8 @@ from tests.common.ports import free_port
 IDENTITY_ENV_PREFIXES = ("HALO_", "DIST_", "NVLINK_", "NCCL_", "PYTORCH_", "TORCH_", "CUDA_", "NVIDIA_")
 # How long a stopped launch's processes get to exit on SIGTERM before SIGKILL.
 STOP_GRACE_S = 120
+# How long the processes a CPU launch started get to exit after its own process has.
+LEFTOVER_GRACE_S = 10
 # Every spelling of a GPU allocation failure a Halo launch prints: torch, a raw CUDA error from an extension (FA4,
 # DeepEP, Triton), cuBLAS, NCCL and the driver API. Under EP the peers of the rank that ran out print collateral
 # launch failures; the log holds every rank, so the primary rank's line is found.
@@ -70,7 +83,9 @@ class Job:
     state, the kit's files and a preparation row's pinned CPUs: with ``resume``, a finished launch with the same
     identity is read back instead of run again. ``head`` is the state of ``repo`` at the start, held before each new
     launch (None: a tree measured without git), and ``base_digests`` the base tree's :func:`tree_file_digests` at the
-    start, held before each new launch starts (None: no base tree). ``model_dir`` is a preparation row's tokenizer
+    start, held before each new launch starts (None: no base tree), and ``interpreter_stats`` the interpreter's
+    directories' :func:`directory_stats` at the start, held after each launch (None: not held). ``model_dir`` is a
+    preparation row's tokenizer
     snapshot. ``warm_up`` (:func:`resolve_warm_up`) precedes the first measured launch that runs, of the run or of each
     point, with one discarded launch of each side; ``warmed`` holds the (side, point) pairs done, ``seconds`` every
     launch's duration."""
@@ -86,6 +101,7 @@ class Job:
     repo: Path
     head: Mapping | None
     base_digests: Mapping[str, str] | None = None
+    interpreter_stats: Mapping[str, tuple[int, int]] | None = None
     model_dir: str | None = None
     resume: bool = True
     warm_up: str = ""
@@ -172,10 +188,12 @@ def launch_overrides(row: Mapping, template: Mapping) -> list[str]:
     return [f"--model_revision={revision}"]
 
 
-def launch_command(row: Mapping, config: Path, overrides: Sequence[str] = ()) -> list[str]:
-    """The command that measures ``row`` with ``config`` in the working directory's tree."""
+def launch_command(row: Mapping, tree: Path, config: Path, overrides: Sequence[str] = ()) -> list[str]:
+    """The command that measures ``row`` with ``config`` in ``tree``, through ``tree``'s own copy of ``recording.py`` or
+    ``preparation.py``."""
     if row["launcher"] == "preparation":
-        return [sys.executable, str(PREPARATION_SCRIPT), row["method"], str(config), *overrides]
+        script = resolve_tree_script(tree, PREPARATION_SCRIPT)
+        return [sys.executable, str(script), row["method"], str(config), *overrides]
     if row["launcher"] == "torchrun":
         launcher = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={row['nproc']}"]
         launcher += ["--master_addr=127.0.0.1", f"--master_port={free_port()}"]
@@ -183,7 +201,8 @@ def launch_command(row: Mapping, config: Path, overrides: Sequence[str] = ()) ->
         launcher = [sys.executable]
     else:
         raise ValueError(f"{row['id']} is a manual row: start its servers and trainer by hand, as `show` prints")
-    return [*launcher, str(RECORDING_SCRIPT), row["script"], str(config), *overrides]
+    script = resolve_tree_script(tree, RECORDING_SCRIPT)
+    return [*launcher, str(script), row["script"], str(config), *overrides]
 
 
 def classify_exit(returncode: int, log_text: str) -> str:
@@ -193,40 +212,19 @@ def classify_exit(returncode: int, log_text: str) -> str:
     return DOES_NOT_FIT if OOM_PATTERN.search(log_text) else FAILED
 
 
-def _process_table() -> dict[int, tuple[int, int, str]]:
-    """Every process: pid to (parent pid, start time in clock ticks, state), read from /proc."""
-    table = {}
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-        except OSError:  # exited between the listing and the read
-            continue
-        table[int(stat.parent.name)] = (int(fields[1]), int(fields[19]), fields[0])
-    return table
-
-
 def _process_tree(roots: Mapping[int, int]) -> dict[int, int]:
     """Each of ``roots`` (pid to start time) still running as that process, and all its descendants, by start time.
     The start time tells a process from a later one that reuses its pid."""
-    table = _process_table()
-    children = defaultdict(list)
-    for pid, (parent, start, _) in table.items():
-        children[parent].append((pid, start))
-    tree = {pid: start for pid, start in roots.items() if pid in table and table[pid][1] == start}
-    stack = list(tree)
-    while stack:
-        for pid, start in children[stack.pop()]:
-            if pid not in tree:
-                tree[pid] = start
-                stack.append(pid)
-    return tree
+    table = read_process_table()
+    tree = {pid: start for pid, start in roots.items() if pid in table and table[pid].start == start}
+    return tree | {pid: table[pid].start for pid in resolve_descendants(table, tree)}
 
 
 def _signal_tree(tree: Mapping[int, int], signum: int) -> bool:
     """Send ``signum`` to each process of ``tree`` still alive as itself; whether any was."""
-    table, sent = _process_table(), False
+    table, sent = read_process_table(), False
     for pid, start in tree.items():
-        if pid in table and table[pid][1] == start and table[pid][2] != "Z":
+        if pid in table and table[pid].start == start and table[pid].state != "Z":
             with contextlib.suppress(ProcessLookupError):  # exited since the read
                 os.kill(pid, signum)
                 sent = True
@@ -243,43 +241,153 @@ def _wait_gone(tree: Mapping[int, int], seconds: float) -> bool:
     return True
 
 
-def _stop(process: subprocess.Popen, grace: float) -> None:
-    """Stop ``process`` and every process below it, torchrun's workers in their own sessions included: SIGTERM, then
-    SIGKILL to what is left after ``grace`` seconds. No process outside the launch's tree is signalled; one that
-    outlives SIGKILL by ``grace`` seconds raises, since the next launch would find its GPUs busy."""
-    table = _process_table()
-    # Popen.wait reaps a child that exits in its short wait on an interrupt; its pid may since name another process.
-    running = process.returncode is None and process.pid in table
-    tree = _process_tree({process.pid: table[process.pid][1]}) if running else {}
+def _kill_tree(tree: Mapping[int, int], grace: float) -> None:
+    """SIGKILL every process of ``tree``. One that outlives it by ``grace`` seconds raises, since the next launch would
+    find its GPUs or CPUs busy."""
+    _signal_tree(tree, signal.SIGKILL)
+    if not _wait_gone(tree, grace):
+        raise RuntimeError(f"processes {sorted(tree)} of a stopped launch survived SIGKILL; free their GPUs")
+
+
+def _stop_tree(tree: Mapping[int, int], grace: float) -> None:
+    """Stop every process of ``tree`` and below: SIGTERM, then SIGKILL to what is left after ``grace`` seconds
+    (:func:`_kill_tree`)."""
     _signal_tree(tree, signal.SIGTERM)
     if not _wait_gone(tree, grace):
-        tree = _process_tree(tree)
-        _signal_tree(tree, signal.SIGKILL)
-        if not _wait_gone(tree, grace):
-            raise RuntimeError(f"processes {sorted(tree)} of a stopped launch survived SIGKILL; free their GPUs")
+        _kill_tree(_process_tree(tree), grace)
+
+
+def _launch_tree(process: subprocess.Popen) -> dict[int, int]:
+    """``process`` and every process below it, torchrun's workers in their own sessions included; nothing once
+    ``process`` was reaped."""
+    table = read_process_table()
+    # Popen.wait reaps a child that exits in its short wait on an interrupt; its pid may since name another process.
+    running = process.returncode is None and process.pid in table
+    return _process_tree({process.pid: table[process.pid].start}) if running else {}
+
+
+def _stop(process: subprocess.Popen, grace: float) -> None:
+    """Stop ``process`` and every process below it (:func:`_launch_tree`, :func:`_stop_tree`). No process outside the
+    launch's tree is signalled."""
+    _stop_tree(_launch_tree(process), grace)
     process.wait()
 
 
+def _own_descendants() -> dict[int, int]:
+    """The live processes below this one, pid to start time. A zombie child is reaped instead: it has exited."""
+    table, own = read_process_table(), os.getpid()
+    live = {}
+    for pid in resolve_descendants(table, [own]):
+        if table[pid].state != "Z":
+            live[pid] = table[pid].start
+        elif table[pid].parent == own:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+    return live
+
+
+def _new_descendants(before: Mapping[int, int]) -> dict[int, int]:
+    """:func:`_own_descendants` but those of ``before``."""
+    return {pid: start for pid, start in _own_descendants().items() if before.get(pid) != start}
+
+
+def _kill_new_descendants(before: Mapping[int, int], grace: float) -> None:
+    """SIGKILL every process below this one but those of ``before`` (:func:`_kill_tree`) until none is left: a process
+    one of them started as it exited is inherited by this one as their subreaper, and SIGKILL leaves a process no
+    handler to start another in."""
+    while late := _new_descendants(before):
+        _kill_tree(late, grace)
+
+
+def _stop_new_descendants(before: Mapping[int, int], grace: float) -> None:
+    """Stop every process below this one but those of ``before`` (:func:`_stop_tree`), then
+    :func:`_kill_new_descendants`."""
+    _stop_tree(_new_descendants(before), grace)
+    _kill_new_descendants(before, grace)
+
+
+def _stop_noting_failure(error: BaseException, stop: Callable[..., None], *args: object) -> None:
+    """``stop(*args)`` once ``error`` cut a wait short, noting on ``error`` a RuntimeError it raises: a process that
+    outlives SIGKILL must not replace an interrupt."""
+    try:
+        stop(*args)
+    except RuntimeError as failure:
+        error.add_note(str(failure))
+
+
+def _command_line(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:  # exited since
+        return "?"
+
+
+def _stop_leftovers(before: Mapping[int, int], log: Path, grace: float) -> None:
+    """Raise when a process a launch started, other than those of ``before``, still runs ``grace`` seconds after the
+    launch's own process exited, once every such process is stopped (:func:`_stop_new_descendants`)."""
+    deadline = time.monotonic() + grace
+    while (left := _new_descendants(before)) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if not left:
+        return
+    commands = "; ".join(f"{pid}: {_command_line(pid)}" for pid in sorted(left))
+    _stop_new_descendants(before, STOP_GRACE_S)
+    raise RuntimeError(
+        f"the launch logged in {log} left processes running {grace:.0f} s after it exited ({commands}); they are "
+        "stopped now. A launch may leave no process behind, since one that keeps running holds what a later launch "
+        "could read back or takes CPU time from it: end every process the measured tree starts before its own "
+        "process exits"
+    )
+
+
 def run_launch(
-    command: Sequence[str], tree: Path, env: Mapping[str, str], log: Path, timeout: float, grace: float = STOP_GRACE_S
+    command: Sequence[str],
+    tree: Path,
+    env: Mapping[str, str],
+    log: Path,
+    timeout: float,
+    grace: float = STOP_GRACE_S,
+    leftover_grace: float | None = None,
 ) -> str:
     """Run one measurement in ``tree`` with its output in ``log``. Returns :func:`classify_exit`'s verdict, or
-    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. Any other
-    exception during the wait, KeyboardInterrupt included, stops them the same way and then propagates."""
+    :data:`TIMED_OUT` after ``timeout`` seconds, once the launch and every process it started are stopped. With
+    ``leftover_grace``, a process the launch started that still runs that many seconds after the launch's own process
+    exited, double-forked or not, raises RuntimeError once it is stopped (:func:`ensure_child_subreaper`). Any other
+    exception during the wait, KeyboardInterrupt included, stops the launch the same way, and with ``leftover_grace``
+    every other process it started, then propagates with a note of each stop that failed. A KeyboardInterrupt in a
+    stop's grace or in ``leftover_grace`` SIGKILLs at once what those stops would reach before it propagates."""
     log.parent.mkdir(parents=True, exist_ok=True)
+    before = {}
+    if leftover_grace is not None:
+        ensure_child_subreaper()
+        before = _own_descendants()
     # No launch writes bytecode, so any a base tree holds was planted there.
     environment = {**os.environ, **env, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
     with log.open("w") as handle:
         process = subprocess.Popen(command, cwd=tree, env=environment, stdout=handle, stderr=subprocess.STDOUT)
+    stopped = None
+    try:
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             _stop(process, grace)
-            return TIMED_OUT
-        except BaseException:
-            _stop(process, grace)
+            returncode = None
+        except BaseException as error:
+            _stop_noting_failure(error, _stop, process, grace)
+            if leftover_grace is not None:  # a process the launch double-forked is not below its own
+                _stop_noting_failure(error, _stop_new_descendants, before, grace)
+            stopped = error
             raise
-    return classify_exit(returncode, log.read_text(errors="replace"))
+        if leftover_grace is not None:
+            _stop_leftovers(before, log, leftover_grace)
+    except KeyboardInterrupt as interrupt:
+        # One that cut a stop or the leftover grace short: a process that ignores SIGTERM would outlive the driver.
+        if interrupt is not stopped and leftover_grace is None:
+            _stop_noting_failure(interrupt, _kill_tree, _launch_tree(process), grace)
+        elif interrupt is not stopped:  # the launch's tree and what it double-forked, below this process as subreaper
+            _stop_noting_failure(interrupt, _kill_new_descendants, before, grace)
+        raise
+    return TIMED_OUT if returncode is None else classify_exit(returncode, log.read_text(errors="replace"))
 
 
 def search_max_batch(fits: Callable[[int], bool], max_probes: int, limit: int | None = None, start: int = 1) -> int:
@@ -360,6 +468,19 @@ def verify_base_tree_unchanged(job: Job) -> None:
             f"a launch changed the base tree {job.trees['base']} during the run: {', '.join(changes[:10])}. A launch "
             "may write nothing the base imports into the base tree; delete it and its .files.json record, and run "
             "again once the head's launches leave it alone"
+        )
+
+
+def verify_interpreter_unchanged(job: Job, log: Path) -> None:
+    """Raise when the interpreter's directories (:func:`interpreter_directories`) differ from
+    ``job.interpreter_stats``, naming the launch logged in ``log`` and what changed: every later launch of either side
+    would run what it wrote."""
+    if changes := directory_changes(job.interpreter_stats, interpreter_directories()):
+        raise RuntimeError(
+            f"the launch logged in {log} changed the directories every launch imports from: {', '.join(changes[:10])}. "
+            "A launch may write nothing into the standard library or a site directory, since every later launch of "
+            "either side, the base's included, runs what it finds there: a .pth file runs at each interpreter start. "
+            "Delete what it wrote, and run in a container whose root filesystem is read-only"
         )
 
 
@@ -468,13 +589,18 @@ def launch(job: Job, point: Point, side: str, run_dir: Path) -> tuple[str, dict 
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(config_text)
     print(f"[compare] {job.row['id']} {point.label} {side} in {run_dir}", flush=True)
-    command = launch_command(job.row, config, job.overrides)
+    command = launch_command(job.row, job.trees[side], config, job.overrides)
     if job.base_digests is not None:
         verify_base_tree_unchanged(job)
+    leftover_grace = LEFTOVER_GRACE_S if preparation else None
     record.write_text(json.dumps({"identity": identity, "outcome": STARTED}))
     started = time.monotonic()
-    outcome = run_launch(command, job.trees[side], variables, run_dir / "launch.log", job.timeout)
+    outcome = run_launch(
+        command, job.trees[side], variables, run_dir / "launch.log", job.timeout, STOP_GRACE_S, leftover_grace
+    )
     job.seconds.append(seconds := round(time.monotonic() - started, 1))
+    if job.interpreter_stats is not None:
+        verify_interpreter_unchanged(job, run_dir / "launch.log")
     recording = None
     if outcome == FITS and (recording := _read_recording(run_dir, seconds)) is None:
         raise RuntimeError(

@@ -3,6 +3,7 @@ storage width or batching), Halo's packed raw-text bake and tokenize stage diges
 tokenizer backend that agrees, the refusals (no text column, no rows, a warm cache, a tampered sample) and the result
 keys the driver reads."""
 
+import ast
 import itertools
 import json
 import os
@@ -388,6 +389,57 @@ def test_a_child_reaped_while_the_cpu_seconds_are_read_counts_once(monkeypatch, 
     assert 0.55 <= preparation.read_cpu_seconds() - began < 0.9
 
 
+def test_the_cgroup_reading_counts_the_cgroups_cpu_time_across_the_clock_only_while_it_holds_this_run_alone(
+    tmp_path, monkeypatch
+):
+    """A process that left the measured tree uses CPU time the process-tree count misses and its cgroup counts.
+    Another job's process in the cgroup would count too, so then the cgroup is not read."""
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    (cgroup / "cpu.stat").write_text("usage_usec 1000000\n")
+    outside: list[list[int]] = [[], []]
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: cgroup)
+    monkeypatch.setattr(preparation, "resolve_cgroup_processes_outside", lambda found, pid: outside.pop(0))
+    meter = preparation.CpuMeter()
+    meter.start()
+    (cgroup / "cpu.stat").write_text("usage_usec 41500000\n")
+    reading = meter.stop()
+    assert (reading["cgroup_cpu_seconds"], reading["cgroup_outside_run"]) == (40.5, [])
+    assert reading["cpu_seconds"] >= 0
+    outside[:] = [[], [4242]]
+    meter = preparation.CpuMeter()
+    meter.start()
+    assert meter.stop() | {"cpu_seconds": None} == {
+        "cpu_seconds": None,
+        "cgroup_cpu_seconds": None,
+        "cgroup_outside_run": [4242],
+    }
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: None)
+    meter = preparation.CpuMeter()
+    meter.start()
+    assert (stopped := meter.stop())["cgroup_cpu_seconds"] is None and stopped["cgroup_outside_run"] is None
+
+
+def test_a_launch_whose_cgroup_used_more_cpu_seconds_than_its_pinned_cpus_give_fails(
+    runner, tmp_path, model_dir, sample, monkeypatch
+):
+    """A worker that left the measured process tree escapes the process-tree count; its cgroup's count holds it to the
+    same limit."""
+    cgroup = tmp_path / "cgroup"
+    cgroup.mkdir()
+    readings = iter([0.0, 10_000.0])
+    monkeypatch.setattr(preparation, "find_unified_cgroup", lambda: cgroup)
+    monkeypatch.setattr(preparation, "resolve_cgroup_processes_outside", lambda found, pid: [])
+    monkeypatch.setattr(preparation, "read_cgroup_cpu_seconds", lambda found: next(readings))
+    with pytest.raises(
+        SystemExit, match=r"the processes of the launch's cgroup, one that left the measured process tree"
+    ):
+        runner.measure("tokenization", _config(tmp_path, model_dir, sample))
+    readings = iter([0.0, 0.5])
+    result = runner.measure("tokenization", _config(tmp_path, model_dir, sample, name="again.yaml"))
+    assert (result["cgroup_cpu_seconds"], result["cgroup_outside_run"]) == (0.5, [])
+
+
 @pytest.mark.parametrize("mode", preparation.MODES)
 def test_a_sample_without_its_text_column_fails_loud(runner, tmp_path, model_dir, mode):
     sample = _sample(tmp_path / "body.parquet", _texts(), column="body")
@@ -573,6 +625,20 @@ def test_measure_launches_the_real_preparation_py_on_a_preparation_row(
         result["sample_sha256"] == preparation.file_sha256(sample)
         and result["digest_columns"] == direct["digest_columns"]
     )
+
+
+def test_preparation_makes_itself_the_subreaper_before_any_code_of_the_measured_tree_runs():
+    """Halo's imports are the first code of the tree a launch runs; a process it double-forks before the call would
+    leave the measuring process's tree."""
+    with open(preparation.__file__) as source:
+        body = ast.parse(source.read()).body
+    first_halo = next(
+        index
+        for index, node in enumerate(body)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "halo"
+    )
+    calls = [index for index, node in enumerate(body) if "ensure_child_subreaper()" in ast.unparse(node)]
+    assert calls and calls[0] < first_halo
 
 
 if __name__ == "__main__":

@@ -2,14 +2,18 @@
 ``load_from_disk``-only route reads just ``save_to_disk`` directories."""
 
 import json
+import traceback
 
 import pytest
 from datasets import Dataset
+from datasets.exceptions import DatasetGenerationError
 
-from halo.data.sources.loading import load_dataset_from_source
+from halo.data.sources import loading
+from halo.data.sources.loading import load_dataset_from_source, load_datasets
 from halo.data.sources.paths import parse_dataset_source
 
 ROWS = [{"prompt": "a", "label": 0}, {"prompt": "b", "label": 1}, {"prompt": "c", "label": 2}]
+CAST_ERROR = "Couldn't cast array of type struct<role: string, content: string, thinking: string>"
 
 
 def test_jsonl_file_loads_the_rows_it_contains(tmp_path):
@@ -54,6 +58,25 @@ def test_a_missing_data_file_raises_a_named_error(tmp_path):
     """Fail loud and say which forms are legal: a silent empty dataset trains on nothing."""
     with pytest.raises(FileNotFoundError, match="save_to_disk"):
         load_dataset_from_source(str(tmp_path / "absent.jsonl"))
+
+
+def test_a_failed_data_file_load_shows_the_error_datasets_chained(tmp_path, monkeypatch):
+    """``datasets`` raises ``DatasetGenerationError`` over the error that names the problem, here a message key first
+    seen after the loader's first chunk; without it the traceback only says the generation failed."""
+
+    def late_key_load(*args, **kwargs):
+        try:
+            raise TypeError(CAST_ERROR)
+        except TypeError as cast:
+            raise DatasetGenerationError("An error occurred while generating the dataset") from cast
+
+    monkeypatch.setattr(loading, "load_dataset", late_key_load)
+    path = tmp_path / "late-key.jsonl"
+    path.write_text(json.dumps(ROWS[0]))
+
+    with pytest.raises(DatasetGenerationError) as raised:
+        load_datasets(str(path), None, None, conversation_field="prompt", template_columns={})
+    assert CAST_ERROR in "".join(traceback.format_exception(raised.value))
 
 
 if __name__ == "__main__":
