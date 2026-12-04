@@ -588,6 +588,18 @@ def test_parse_react_output_reads_a_final_answer_after_a_call_left_open(action):
     assert step.final_answer == "1) two"
 
 
+@pytest.mark.parametrize(
+    "action",
+    ["python(code='''\nAnswer: 4\n''']", "python(sizes=[1, 2), code='''\nAnswer: 4\n''')"],
+    ids=["closed-by-another-kind", "inner-bracket-closed-by-the-call's"],
+)
+def test_parse_react_output_reads_a_label_in_a_call_no_matching_bracket_closes(action):
+    """A closing bracket of another kind than its opener closes nothing, so the call counts as left open and the lines
+    of its string keep their labels."""
+    step = parse_react_output(f"Thought: t\nAction: {action}")
+    assert (step.action, step.final_answer) == (None, action.partition("Answer: ")[2])
+
+
 def test_parse_react_output_reads_no_label_inside_a_json_action():
     """An escaped quote stays inside its string, so the raw line break after it is still inside the string."""
     step = parse_react_output(
