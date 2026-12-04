@@ -76,7 +76,8 @@ _MEMBER_ORDERS = {
     ),
     "distributed.expert_parallel": (
         ("config",),
-        ("deepep", "mok"),
+        ("deepep",),
+        ("mok",),
         ("moe_layer",),
         ("families",),
         ("parallelize",),

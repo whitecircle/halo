@@ -55,7 +55,10 @@ def _mok(**kw):
 MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8", apply_dense_mlp=False)
 
 
-@pytest.mark.parametrize("overrides", [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}])
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
+)
 @pytest.mark.parametrize(
     "lowp",
     [LowpSpec(), MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
@@ -69,7 +72,7 @@ def test_pure_node_local_ep_with_a_budget_is_accepted(overrides, lowp):
     ("overrides", "message"),
     [
         ({"world_size": 2, "gpus_per_node": 2, "ep_size": 2}, "expert_parallel_size=2, where MoK's tests train"),
-        ({"world_size": 8, "gpus_per_node": 8, "ep_size": 8}, "expert_parallel_size=8, where MoK's tests train"),
+        ({"world_size": 16, "gpus_per_node": 16, "ep_size": 16}, "expert_parallel_size=16, where MoK's tests train"),
         ({"ep_rows_per_device": 0, "ep_row_length_field": "max_train_row_tokens"}, "and max_train_row_tokens)"),
         ({"world_size": 16, "gpus_per_node": 8, "ep_size": 16}, "spans NVLink domains"),
         ({"world_size": 8, "gpus_per_node": 8, "ep_size": 4, "expert_tp_size": 2}, "expert_tensor_parallel_size=2"),

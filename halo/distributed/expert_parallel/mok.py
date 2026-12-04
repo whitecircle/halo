@@ -21,7 +21,7 @@ from halo.kernels.lowp.quantization import WeightVersionCache
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.config import EPConfig
 
-MOK_EP_SIZES = (1, 4)  # of the sizes MoK's schedule is built for (1, 4, 8, 16, 32, 64), the ones a test trains
+MOK_EP_SIZES = (1, 4, 8)  # of the sizes MoK's schedule is built for (1, 4, 8, 16, 32, 64), the ones a test trains
 MOK_ALIGN = 256  # MoK's hidden and intermediate multiple
 # Its route buffer, tokens x top_k x 4 bytes, must split into 2048-byte chunks for any top_k.
 _TOKEN_ALIGN = 512
