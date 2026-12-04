@@ -13,7 +13,7 @@ Observation: 100
 Final Answer: 110
 ```
 
-An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error.
+An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error. One action runs per turn: the first, read up to the next `Thought:`, `Action:` or `Observation` line, so a second action or a made-up observation after it is ignored.
 
 ## Configuration
 

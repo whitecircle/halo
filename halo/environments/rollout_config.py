@@ -32,7 +32,8 @@ ENABLE_THINKING = "enable_thinking"
 PRESERVE_THINKING = "preserve_thinking"
 # Example end strings of the families' reasoning parsers, for the knob's help and its refusal.
 REASONING_END_TOKEN_EXAMPLES = (
-    "Qwen3.x '</think>', Gemma 4 '<channel|>', gpt-oss '<|end|><|start|>assistant<|channel|>final<|message|>'"
+    "Qwen3.x '</think>', Gemma 4 '<channel|>', Inkling 2 '<|end_message|>', "
+    "gpt-oss '<|end|><|start|>assistant<|channel|>final<|message|>'"
 )
 
 

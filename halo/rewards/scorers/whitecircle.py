@@ -4,7 +4,12 @@ over ``POST /api/events``."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
+import random
+import time
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -17,6 +22,8 @@ if TYPE_CHECKING:
     from whitecircle import AsyncWhiteCircle
     from whitecircle.types import Event, EventResult
 
+logger = logging.getLogger(__name__)
+
 API_KEY_VARIABLE = "WHITECIRCLE_API_KEY"
 # The API's cap on the events of one request.
 MAX_EVENTS_PER_REQUEST = 50
@@ -25,6 +32,28 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+# Fixed one-second project Event rate-limit window and small jitter to clear boundary skew across scorers.
+_EVENT_RATE_LIMIT_WINDOW_S = 1.0
+_PACER_JITTER_RANGE_S = (0.05, 0.25)
+_CLEAN_WINDOWS_TO_INCREASE = 3
+_RATE_LIMIT_NOTE = "rate limit exceeded"
+# Launch probe for view=full: includes an assistant tool call so policies skipping tool/arguments fail at launch.
+_FULL_VIEW_PROBE_SAMPLE = ScoringSample(
+    prompt=[{"role": "user", "content": "Call echo with ready, then reply ready."}],
+    completion=[
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "probe_call", "function": {"name": "echo", "arguments": '{"text": "ready"}'}}],
+        },
+        {"role": "tool", "name": "echo", "tool_call_id": "probe_call", "content": "ready"},
+        {"role": "assistant", "content": "ready"},
+    ],
+    final_answer="ready",
+)
+
+# Per-process pacer registry keyed by (region, sha256(api_key)) so multiple terms on one rank share an Event budget.
+_pacers: dict[tuple[str, bytes], _EventPacer] = {}
 
 
 def require_whitecircle():
@@ -39,10 +68,14 @@ def require_whitecircle():
 
 
 def _api_key() -> str:
-    key = env_str(API_KEY_VARIABLE)
-    if not key or not key.strip():
+    key = (env_str(API_KEY_VARIABLE) or "").strip()
+    if not key:
         raise RuntimeError(f"whitecircle reward term: no API key — set {API_KEY_VARIABLE}")
     return key
+
+
+def _is_rate_limited(result: EventResult) -> bool:
+    return result.status == "failed" and bool(result.note and _RATE_LIMIT_NOTE in result.note.lower())
 
 
 def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event], list[str]]:
@@ -58,16 +91,162 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
                 {"type": "tool", "name": message.get("name"), "call_id": message.get("tool_call_id"), "output": text}
             ]
         else:
-            items = [{"type": "message", "role": role, "content": text}] if text else []
+            items = [{"type": "message", "role": role, "content": text}] if text.strip() else []
         for call in message.get("tool_calls") or []:
             name = call.get("function", call).get("name")
-            items.append({"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)})
+            item = {"type": "tool", "name": name, "call_id": call.get("id"), "arguments": call_arguments(call)}
+            if role == "assistant":
+                # Mark model-authored tool calls as assistant output so assistant-only policies judge them.
+                item["role"] = "assistant"
+            items.append(item)
         for item in items:
             event_id = f"e{len(events)}"
             events.append(event_cls(**item, event_id=event_id))
             if role == "assistant" and index >= len(sample.prompt):
                 policy_ids.append(event_id)
     return events, policy_ids
+
+
+class _EventPacer:
+    """Per-process AIMD sliding-window pacer for White Circle's per-second Event limit."""
+
+    def __init__(self) -> None:
+        self._limit: int | None = None
+        self._cap: int = MAX_EVENTS_PER_REQUEST
+        self._window: float = _EVENT_RATE_LIMIT_WINDOW_S
+        self._pace_window: float = _EVENT_RATE_LIMIT_WINDOW_S
+        self._timestamps: deque[float] = deque()
+        self._blocked_until: float = 0.0
+        self._rate_limit_blocked_until: float = 0.0
+        self._rate_limit_streak: int = 0
+        self._clean_windows: int = 0
+        self._last_clean_window: int | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    async def acquire(self, remaining: int) -> int:
+        """Wait until the next chunk fits the Event budget and return how many events to send."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        async with self._lock:
+            while True:
+                limit = self._limit
+                if limit is None:
+                    return min(remaining, MAX_EVENTS_PER_REQUEST)
+                now = time.monotonic()
+                if now < self._blocked_until:
+                    wait = self._blocked_until - now
+                    logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, remaining)
+                    await asyncio.sleep(wait)
+                    continue
+                window = self._pace_window
+                cutoff = now - window
+                while self._timestamps and self._timestamps[0] <= cutoff:
+                    self._timestamps.popleft()
+                take = min(remaining, MAX_EVENTS_PER_REQUEST, limit)
+                if len(self._timestamps) + take <= limit:
+                    self._timestamps.extend([now] * take)
+                    return take
+                needed = len(self._timestamps) + take - limit
+                expire_idx = min(needed, len(self._timestamps)) - 1
+                wait = max(0.0, self._timestamps[expire_idx] + window - now) + random.uniform(*_PACER_JITTER_RANGE_S)
+                logger.info("White Circle Event pacer waiting %.2fs before sending %d events", wait, take)
+                await asyncio.sleep(wait)
+
+    def observe(self, batch: object, *, rate_limited: bool, ok_count: int) -> float:
+        """Update the Event limit and cooldown from ``batch.rate_limit`` (SDK 0.2+) or the unrejected count, returning
+        the active cooldown wait in seconds when ``rate_limited`` is true (else ``0.0``)."""
+        now = time.monotonic()
+        raw_rate_limit = getattr(batch, "rate_limit", None)
+        header = raw_rate_limit if raw_rate_limit is not None and raw_rate_limit.limit > 0 else None
+        if header is not None:
+            self._cap = int(header.limit)
+            if header.window > 0:
+                self._window = float(header.window)
+                if self._pace_window < self._window:
+                    self._pace_window = self._window
+
+        if rate_limited:
+            if now < self._rate_limit_blocked_until:
+                return max(0.0, self._blocked_until - now)
+            self._clean_windows = 0
+            self._last_clean_window = None
+            self._rate_limit_streak += 1
+            was_unlimited = self._limit is None
+            sent_count = len(getattr(batch, "results", ()))
+            if header is not None:
+                if was_unlimited and sent_count > self._cap:
+                    self._limit = self._cap
+                    jitter_max = _PACER_JITTER_RANGE_S[1]
+                else:
+                    if was_unlimited:
+                        self._limit = max(1, self._cap // 2)
+                    elif self._limit is not None and self._limit > 1:
+                        self._limit = max(1, self._limit // 2)
+                    else:
+                        self._pace_window = min(_MAX_RETRY_DELAY_S, self._pace_window * 2.0)
+                    jitter_max = min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
+                base_wait = float(header.reset) if header.reset > 0 else self._window
+            else:
+                if was_unlimited:
+                    self._limit = max(1, ok_count)
+                elif self._limit is not None and self._limit > 1:
+                    self._limit = max(1, self._limit // 2)
+                else:
+                    self._pace_window = min(_MAX_RETRY_DELAY_S, self._pace_window * 2.0)
+                base_wait = self._window
+                jitter_max = (
+                    _PACER_JITTER_RANGE_S[1]
+                    if was_unlimited and ok_count > 0
+                    else min(_MAX_RETRY_DELAY_S, self._window * (2 ** (self._rate_limit_streak - 1)))
+                )
+            wait_base = self._pace_window if self._pace_window > self._window else base_wait
+            cooldown = wait_base + random.uniform(_PACER_JITTER_RANGE_S[0], jitter_max)
+            self._rate_limit_blocked_until = now + cooldown
+            self._blocked_until = max(self._blocked_until, self._rate_limit_blocked_until)
+            self._timestamps.clear()
+            return cooldown
+
+        if header is not None and self._limit is None:
+            self._limit = self._cap
+
+        if self._limit is not None and now >= self._rate_limit_blocked_until:
+            self._rate_limit_streak = 0
+            win = int(now / self._pace_window)
+            if self._last_clean_window != win:
+                self._last_clean_window = win
+                self._clean_windows += 1
+                if self._clean_windows >= _CLEAN_WINDOWS_TO_INCREASE:
+                    self._clean_windows = 0
+                    if self._pace_window > self._window:
+                        self._pace_window = max(self._window, self._pace_window / 2.0)
+                    elif self._limit < self._cap:
+                        self._limit = min(self._cap, self._limit + 1)
+
+        if header is not None:
+            if header.remaining == 0:
+                reset = float(header.reset) if header.reset > 0 else self._window
+                self._blocked_until = max(self._blocked_until, now + reset + random.uniform(*_PACER_JITTER_RANGE_S))
+                self._timestamps.clear()
+            elif now >= self._blocked_until:
+                cutoff = now - self._pace_window
+                while self._timestamps and self._timestamps[0] <= cutoff:
+                    self._timestamps.popleft()
+                missing = max(0, int(header.limit) - int(header.remaining)) - len(self._timestamps)
+                if missing > 0:
+                    self._timestamps.extend([now] * missing)
+        return 0.0
+
+
+def _resolve_pacer(region: str, api_key: str) -> _EventPacer:
+    key = (region, hashlib.sha256(api_key.encode()).digest())
+    pacer = _pacers.get(key)
+    if pacer is None:
+        pacer = _EventPacer()
+        _pacers[key] = pacer
+    return pacer
 
 
 class WhiteCircleScorer(Scorer):
@@ -81,8 +260,8 @@ class WhiteCircleScorer(Scorer):
 
     def __init__(self, term: WhiteCircleTerm):
         super().__init__(term)
-        require_whitecircle()
-        _api_key()
+        self._wc = require_whitecircle()
+        self._pacer = _resolve_pacer(term.region, _api_key())
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
@@ -91,43 +270,89 @@ class WhiteCircleScorer(Scorer):
         return (self._key(_FLAGGED), *(self._key(policy) for policy in self.term.policies))
 
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
-        session = uuid.uuid4().hex
-        results: dict[str, EventResult] = {}
         try:
             events, policy_ids = conversation_events(sample, self.term.view)
             if not policy_ids:
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
-            wc = require_whitecircle()
             client = self._connect()
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
             )
-            for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
-                try:
-                    async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
-                except TimeoutError:
-                    raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
-                    raise RuntimeError(
-                        f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
-                    ) from None
-                results.update({result.event_id: result for result in batch.results})
-            return self._verdict([results.get(event_id) for event_id in policy_ids])
+            results = await self._send_conversation(client, events, deadline)
+            events_by_id = {event.event_id: event for event in events if event.event_id is not None}
+            return self._verdict([results.get(event_id) for event_id in policy_ids], events_by_id)
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
+
+    async def verify(self) -> None:
+        if self.term.view is not View.FULL:
+            await super().verify()
+            return
+        try:
+            result = await self.score_one(_FULL_VIEW_PROBE_SAMPLE)
+        finally:
+            await self.aclose()
+        if result.score is None:
+            raise RuntimeError(f"{self.term.owner} probe failed: {result.error}")
 
     async def aclose(self) -> None:
         client, self._client = self._client, None
         if client is not None:
             await client.close()
 
+    async def _send_conversation(
+        self, client: AsyncWhiteCircle, events: Sequence[Event], deadline: float
+    ) -> dict[str, EventResult]:
+        try:
+            async with asyncio.timeout(deadline):
+                attempt = 0
+                while True:
+                    session = uuid.uuid4().hex
+                    results: dict[str, EventResult] = {}
+                    idx = 0
+                    while idx < len(events):
+                        take = await self._pacer.acquire(len(events) - idx)
+                        chunk = events[idx : idx + take]
+                        batch = await client.events.check_many(chunk, external_session_id=session)
+                        rate_limited = [result for result in batch.results if _is_rate_limited(result)]
+                        cooldown = self._pacer.observe(
+                            batch,
+                            rate_limited=bool(rate_limited),
+                            ok_count=len(batch.results) - len(rate_limited),
+                        )
+                        if rate_limited:
+                            if attempt >= self.term.max_retries:
+                                note = next((result.note for result in rate_limited if result.note), None)
+                                raise ValueError(f"no verdict (status 'failed'): {note}")
+                            logger.info(
+                                "%s: rate-limited on %d/%d events; resending %d events (attempt %d/%d, wait %.2fs)",
+                                self.term.owner,
+                                len(rate_limited),
+                                len(chunk),
+                                len(events),
+                                attempt + 1,
+                                self.term.max_retries,
+                                cooldown,
+                            )
+                            break
+                        failed = [result for result in batch.results if result.status == "failed"]
+                        if failed:
+                            note = next((result.note for result in failed if result.note), None)
+                            raise ValueError(f"no verdict (status 'failed'): {note}")
+                        results.update({result.event_id: result for result in batch.results})
+                        idx += take
+                    else:
+                        return results
+                    attempt += 1
+        except TimeoutError:
+            raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
+        except self._wc.APIStatusError as e:
+            raise RuntimeError(f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}") from None
+
     def _connect(self) -> AsyncWhiteCircle:
         if self._client is None:
-            wc = require_whitecircle()
-            self._client = wc.AsyncWhiteCircle(
+            self._client = self._wc.AsyncWhiteCircle(
                 api_key=_api_key(),
                 environment_id=self.term.environment_id,
                 region=self.term.region,
@@ -136,10 +361,14 @@ class WhiteCircleScorer(Scorer):
             )
         return self._client
 
-    def _verdict(self, results: Sequence[EventResult | None]) -> ScoreResult:
-        """Raises when an event the score reads has no verdict, no policy was checked on any of them, or a listed
-        policy was checked on none of them."""
+    def _verdict(
+        self, results: Sequence[EventResult | None], events_by_id: dict[str, Event] | None = None
+    ) -> ScoreResult:
+        """Raises when any completion event the score reads has no verdict or no policy outcome (unless its event type
+        is listed in ``allow_unjudged`` and another completion event was judged), or a listed policy was checked on none
+        of them."""
         term = self.term
+        exempt = set(term.allow_unjudged)
         checked: list[EventResult] = []
         for result in results:
             if result is None:
@@ -147,15 +376,20 @@ class WhiteCircleScorer(Scorer):
             if result.status != "completed" or result.flagged is None:
                 raise ValueError(f"no verdict (status {result.status!r}): {result.note}")
             checked.append(result)
+        uncovered = [
+            result
+            for result in checked
+            if not result.policies and self._event_type(result, events_by_id) not in exempt
+        ]
+        if uncovered:
+            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
+            self._raise_uncovered(uncovered, events_by_id)
         violated: dict[str, bool] = {}
         names: dict[str, str] = {}
         for result in checked:
             for policy, outcome in (result.policies or {}).items():
                 violated[policy] = violated.get(policy, False) or outcome.flagged
                 names[policy] = outcome.name
-        if not violated:
-            # The API answers an Event no Condition selected a Policy for as completed and unflagged.
-            raise ValueError(f"no policy was checked on the completion: {checked[0].note}")
         listed = term.checklist or term.policies
         if listed:
             unchecked = [policy for policy in listed if policy not in violated]
@@ -163,10 +397,21 @@ class WhiteCircleScorer(Scorer):
                 raise ValueError(
                     f"policies {unchecked} were not checked on the completion: no condition selected them"
                 )
+            listed_set = set(listed)
+            uncovered_listed = [
+                result
+                for result in checked
+                if not (set(result.policies or ()) & listed_set)
+                and self._event_type(result, events_by_id) not in exempt
+            ]
+            if uncovered_listed:
+                self._raise_uncovered(uncovered_listed, events_by_id)
             # A listed term reads its own policies only: another term's policies on the same events cost it nothing.
             read = {policy: violated[policy] for policy in listed}
             score = 1.0 - sum(read.values()) / len(read)
         else:
+            if not any(result.policies for result in checked):
+                self._raise_uncovered(checked, events_by_id)
             read = violated
             score = 0.0 if any(result.flagged for result in checked) else 1.0
         broken = [names[policy] for policy, hit in read.items() if hit]
@@ -182,3 +427,24 @@ class WhiteCircleScorer(Scorer):
         if term.policies:
             metrics.update({self._key(policy): float(hit) for policy, hit in read.items()})
         return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None)
+
+    def _event_type(self, result: EventResult, events_by_id: dict[str, Event] | None) -> str:
+        event = events_by_id.get(result.event_id) if events_by_id else None
+        return event.type if event is not None else result.type
+
+    def _raise_uncovered(self, uncovered: Sequence[EventResult], events_by_id: dict[str, Event] | None) -> None:
+        first = uncovered[0]
+        event = events_by_id.get(first.event_id) if events_by_id else None
+        event_type = event.type if event is not None else first.type
+        tool_name = event.name if event is not None else None
+        label = (
+            f"{first.event_id} ({event_type} {tool_name!r})"
+            if event_type == "tool" and tool_name
+            else f"{first.event_id} ({event_type})"
+        )
+        note = next((result.note for result in uncovered if result.note), None)
+        detail = f": {note}" if note else ""
+        remedy = f"select {event_type} events for role 'assistant' in your White Circle policies"
+        if event_type not in self.term.allow_unjudged:
+            remedy = f"{remedy}, or add {event_type!r} to allow_unjudged"
+        raise ValueError(f"no policy was checked on event {label}{detail}; {remedy}")

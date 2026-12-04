@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self, get_args
 
 from halo.config_validation import (
     differs_from_default,
@@ -428,6 +428,9 @@ class RewardModelTerm(ScoredTerm):
 
 # A checklist's completion counts as flagged once at least this fraction of its items is hit.
 CHECKLIST_FLAG_CONFIDENCE = 0.5
+_WHITECIRCLE_RESERVED_LEAVES = frozenset({_SCORED_METRIC_LEAF, "flagged", "confidence"})
+WhiteCircleEventType = Literal["message", "tool"]
+_WHITECIRCLE_EVENT_TYPES = frozenset(get_args(WhiteCircleEventType))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -447,6 +450,7 @@ class WhiteCircleTerm(ScoredTerm):
     environment_id: str
     policies: tuple[str, ...] = ()
     checklist: tuple[str, ...] = ()
+    allow_unjudged: tuple[WhiteCircleEventType, ...] = ()
     region: WhiteCircleRegion = WhiteCircleRegion.US
     max_retries: int = 4
     request_timeout: float = 30.0
@@ -458,14 +462,27 @@ class WhiteCircleTerm(ScoredTerm):
         require_text(owner, environment_id=self.environment_id)
         for field in ("policies", "checklist"):
             ids = getattr(self, field)
-            if isinstance(ids, str) or not isinstance(ids, Sequence):
+            if isinstance(ids, str | bytes) or not isinstance(ids, Sequence):
                 raise ValueError(f"{owner}: {field} must be a list of policy ids, got {ids!r}")
             object.__setattr__(self, field, tuple(ids))
             for policy in getattr(self, field):
-                require_text(owner, policy=policy)
+                _require_name(f"{owner}: {field} entry", policy)
             validate_unique_names(f"{owner}: {field} entry", list(getattr(self, field)))
+            reserved = sorted(set(getattr(self, field)) & _WHITECIRCLE_RESERVED_LEAVES)
+            if reserved:
+                raise ValueError(f"{owner}: {reserved} are the term's own metric keys and cannot be policy ids")
         if self.policies and self.checklist:
             raise ValueError(f"{owner}: list policies or a checklist, not both")
+        if isinstance(self.allow_unjudged, str | bytes) or not isinstance(self.allow_unjudged, Sequence):
+            raise ValueError(f"{owner}: allow_unjudged must be a list of event types, got {self.allow_unjudged!r}")
+        allowed_types = tuple(self.allow_unjudged)
+        invalid = [entry for entry in allowed_types if entry not in _WHITECIRCLE_EVENT_TYPES]
+        if invalid:
+            raise ValueError(
+                f"{owner}: allow_unjudged entries must be in {sorted(_WHITECIRCLE_EVENT_TYPES)}, got {invalid!r}"
+            )
+        validate_unique_names(f"{owner}: allow_unjudged entry", list(allowed_types))
+        object.__setattr__(self, "allow_unjudged", allowed_types)
         _coerce_enum(self, "region", WhiteCircleRegion)
         require_int(owner, ge=0, max_retries=self.max_retries)
 

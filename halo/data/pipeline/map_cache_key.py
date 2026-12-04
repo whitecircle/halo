@@ -1,6 +1,7 @@
 """What keys a coordinated dataset map's cache: the callable's source and closure, its arguments, the input's
-rank-stable identity and the render-library versions. The source fold follows bare-name globals only, so a helper
-reached as an attribute or a method drops out of the key and editing it would serve stale rows."""
+rank-stable identity, the render-library versions and, for a map that types ``Json``-bearing columns, the typing's
+source. The source fold follows bare-name globals only, so a helper reached as an attribute or a method drops out of
+the key and editing it would serve stale rows."""
 
 import functools
 import hashlib
@@ -15,6 +16,7 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 from transformers import ProcessorMixin
 
+from halo.data.pipeline import map_column_types
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,10 @@ _FIRST_PARTY_PREFIXES = (__name__.partition(".")[0] + ".", "scripts.")
 
 # In every cache name, since no third-party source is hashed: a transformers/TRL bump re-keys every map.
 _RENDER_LIBRARY_VERSIONS = f"tf{importlib.metadata.version('transformers')}-trl{importlib.metadata.version('trl')}"
+
+# A typed map writes its rows through this module, so its source keys such a map as a helper's source would, and a
+# cache written before a change is never served after it.
+_JSON_COLUMN_TYPING_ID = hashlib.md5("".join(inspect.getsource(map_column_types).split()).encode()).hexdigest()[:12]
 
 # Anything else takes the one-time skip warning.
 _SCALAR_TYPES = (str, int, float, bool, type(None))
@@ -322,8 +328,10 @@ def map_cache_file_name(
     desc: str | None,
     kwargs: dict,
     cache_key_extras: dict | None = None,
+    json_typed: bool = False,
 ) -> str:
-    """Function identity, closure, every kwarg, ``cache_key_extras``, the input and the library versions."""
+    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions and, for a
+    ``json_typed`` map, the source of the column typing its rows pass through."""
     func_id = function_cache_id(func)
     closure_fp = _closure_fingerprint(func)
     fn_kwargs_fp = kwargs_fingerprint(kwargs.get("fn_kwargs", {}))
@@ -331,9 +339,10 @@ def map_cache_file_name(
     op_kwargs_fp = kwargs_fingerprint(op_kwargs)
     extras_fp = kwargs_fingerprint(cache_key_extras or {})
     ds_fingerprint = dataset_identity_key(dataset)
+    typing_id = _JSON_COLUMN_TYPING_ID if json_typed else ""
     cache_key = (
         f"{operation}_{desc or 'default'}_{func_id}_{closure_fp}_{fn_kwargs_fp}_{op_kwargs_fp}"
-        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}"
+        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}"
     )
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 
