@@ -301,10 +301,10 @@ class Workspace:
     def reset_to(self, prepared: list[PreparedEntry], inputs: dict[str, str]) -> bool:
         """Return the directory to what :meth:`record` gave: what was added goes, at any depth of the prepared tree,
         and so does a prepared entry whose type, inode or change time differs; each of ``inputs`` (content by path)
-        among those is written again, and each prepared directory still in place gets its mode, extended attributes
-        and times back. Whether a prepared entry went, which its writer then writes again. Only prepared directories
-        found in place are listed and nothing under a changed entry is looked at, so no link a program planted is
-        followed and nothing it left makes this raise."""
+        not found in place is written again, recorded or not, and each prepared directory still in place gets its
+        mode, extended attributes and times back. Whether a prepared entry went, which its writer then writes again.
+        Only prepared directories found in place are listed and nothing under a changed entry is looked at, so no link
+        a program planted is followed and nothing it left makes this raise."""
         self.restore_owner_access()
         recorded = {entry.path: entry for entry in prepared}
         directories, kept = [""], {""}
@@ -332,7 +332,7 @@ class Workspace:
             _remove_entries(parent, stale)
         gone = recorded.keys() - kept
         for path, content in inputs.items():
-            if path in gone:
+            if path not in kept:
                 self.write(path, content)
         for path in directories:
             if path in kept:

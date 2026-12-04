@@ -702,6 +702,16 @@ def _nested_workspace(root: pathlib.Path) -> Workspace:
     return Workspace(str(root))
 
 
+@pytest.mark.parametrize("omitted", ["sub/data.txt", "sub"])
+def test_a_reset_writes_again_an_input_the_record_left_out(tmp_path, omitted):
+    """An entry the record could not examine is not recorded, so the reset removes it; a session input there, or
+    under it, still comes back."""
+    workspace = _nested_workspace(tmp_path)
+    prepared = [entry for entry in workspace.record() if entry.path != omitted]
+    workspace.reset_to(prepared, {"sub/data.txt": "x"})
+    assert (tmp_path / "sub" / "data.txt").read_text() == "x" and (tmp_path / "kept.txt").read_text() == "y"
+
+
 @pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])
 def test_a_prepared_entry_whose_stamp_differs_in_any_field_goes_with_the_reset(tmp_path, field):
     """Type, inode and change time each count: where timestamps are coarse, a replacement can keep the change time.
