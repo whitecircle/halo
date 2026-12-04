@@ -257,13 +257,19 @@ def _stop_tree(tree: Mapping[int, int], grace: float) -> None:
         _kill_tree(_process_tree(tree), grace)
 
 
-def _stop(process: subprocess.Popen, grace: float) -> None:
-    """Stop ``process`` and every process below it, torchrun's workers in their own sessions included
-    (:func:`_stop_tree`). No process outside the launch's tree is signalled."""
+def _launch_tree(process: subprocess.Popen) -> dict[int, int]:
+    """``process`` and every process below it, torchrun's workers in their own sessions included; nothing once
+    ``process`` was reaped."""
     table = read_process_table()
     # Popen.wait reaps a child that exits in its short wait on an interrupt; its pid may since name another process.
     running = process.returncode is None and process.pid in table
-    _stop_tree(_process_tree({process.pid: table[process.pid].start}) if running else {}, grace)
+    return _process_tree({process.pid: table[process.pid].start}) if running else {}
+
+
+def _stop(process: subprocess.Popen, grace: float) -> None:
+    """Stop ``process`` and every process below it (:func:`_launch_tree`, :func:`_stop_tree`). No process outside the
+    launch's tree is signalled."""
+    _stop_tree(_launch_tree(process), grace)
     process.wait()
 
 
@@ -285,13 +291,19 @@ def _new_descendants(before: Mapping[int, int]) -> dict[int, int]:
     return {pid: start for pid, start in _own_descendants().items() if before.get(pid) != start}
 
 
-def _stop_new_descendants(before: Mapping[int, int], grace: float) -> None:
-    """Stop every process below this one but those of ``before`` (:func:`_stop_tree`), then SIGKILL each process they
-    started as they exited, which this process inherits as their subreaper, until none is left: SIGKILL leaves a
-    process no handler to start another in."""
-    _stop_tree(_new_descendants(before), grace)
+def _kill_new_descendants(before: Mapping[int, int], grace: float) -> None:
+    """SIGKILL every process below this one but those of ``before`` (:func:`_kill_tree`) until none is left: a process
+    one of them started as it exited is inherited by this one as their subreaper, and SIGKILL leaves a process no
+    handler to start another in."""
     while late := _new_descendants(before):
         _kill_tree(late, grace)
+
+
+def _stop_new_descendants(before: Mapping[int, int], grace: float) -> None:
+    """Stop every process below this one but those of ``before`` (:func:`_stop_tree`), then
+    :func:`_kill_new_descendants`."""
+    _stop_tree(_new_descendants(before), grace)
+    _kill_new_descendants(before, grace)
 
 
 def _stop_noting_failure(error: BaseException, stop: Callable[..., None], *args: object) -> None:
@@ -312,15 +324,10 @@ def _command_line(pid: int) -> str:
 
 def _stop_leftovers(before: Mapping[int, int], log: Path, grace: float) -> None:
     """Raise when a process a launch started, other than those of ``before``, still runs ``grace`` seconds after the
-    launch's own process exited, once every such process is stopped (:func:`_stop_new_descendants`). An interrupt in
-    those seconds stops them too before it propagates."""
+    launch's own process exited, once every such process is stopped (:func:`_stop_new_descendants`)."""
     deadline = time.monotonic() + grace
-    try:
-        while (left := _new_descendants(before)) and time.monotonic() < deadline:
-            time.sleep(0.2)
-    except BaseException as error:
-        _stop_noting_failure(error, _stop_new_descendants, before, STOP_GRACE_S)
-        raise
+    while (left := _new_descendants(before)) and time.monotonic() < deadline:
+        time.sleep(0.2)
     if not left:
         return
     commands = "; ".join(f"{pid}: {_command_line(pid)}" for pid in sorted(left))
@@ -347,7 +354,8 @@ def run_launch(
     ``leftover_grace``, a process the launch started that still runs that many seconds after the launch's own process
     exited, double-forked or not, raises RuntimeError once it is stopped (:func:`ensure_child_subreaper`). Any other
     exception during the wait, KeyboardInterrupt included, stops the launch the same way, and with ``leftover_grace``
-    every other process it started, then propagates with a note of each stop that failed."""
+    every other process it started, then propagates with a note of each stop that failed. A KeyboardInterrupt in a
+    stop's grace or in ``leftover_grace`` SIGKILLs at once what those stops would reach before it propagates."""
     log.parent.mkdir(parents=True, exist_ok=True)
     before = {}
     if leftover_grace is not None:
@@ -357,6 +365,8 @@ def run_launch(
     environment = {**os.environ, **env, "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
     with log.open("w") as handle:
         process = subprocess.Popen(command, cwd=tree, env=environment, stdout=handle, stderr=subprocess.STDOUT)
+    stopped = None
+    try:
         try:
             returncode = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -366,9 +376,17 @@ def run_launch(
             _stop_noting_failure(error, _stop, process, grace)
             if leftover_grace is not None:  # a process the launch double-forked is not below its own
                 _stop_noting_failure(error, _stop_new_descendants, before, grace)
+            stopped = error
             raise
-    if leftover_grace is not None:
-        _stop_leftovers(before, log, leftover_grace)
+        if leftover_grace is not None:
+            _stop_leftovers(before, log, leftover_grace)
+    except KeyboardInterrupt as interrupt:
+        # One that cut a stop or the leftover grace short: a process that ignores SIGTERM would outlive the driver.
+        if interrupt is not stopped and leftover_grace is None:
+            _stop_noting_failure(interrupt, _kill_tree, _launch_tree(process), grace)
+        elif interrupt is not stopped:  # the launch's tree and what it double-forked, below this process as subreaper
+            _stop_noting_failure(interrupt, _kill_new_descendants, before, grace)
+        raise
     return TIMED_OUT if returncode is None else classify_exit(returncode, log.read_text(errors="replace"))
 
 

@@ -17,7 +17,7 @@ import pytest
 from scripts.benchmarks.reference import provenance
 from scripts.benchmarks.reference.rows import REPO_ROOT, data_dir
 from tests.common.sample_tree import spelled
-from tests.cpu.benchmarks.reference_stand_ins import _git, _row
+from tests.cpu.benchmarks.reference_stand_ins import _bytecode_cache, _git, _row
 
 
 def test_an_interrupted_base_export_is_never_taken_for_the_tree(tmp_path, monkeypatch):
@@ -265,6 +265,38 @@ def test_the_kit_fingerprint_covers_every_file_python_imports_a_package_above_th
     fingerprint = provenance.kit_fingerprint(head, base, files)
     assert [path for path, sha in fingerprint.items() if sha["head"] != sha["base"]] == sorted(stand_ins)
     assert fingerprint["tests/__init__.py"]["head"] == fingerprint["tests/__init__.py"]["base"] is not None
+
+
+def test_the_kit_fingerprint_covers_a_bytecode_cache_python_would_run_with_other_code_in_place_of_a_kit_file(tmp_path):
+    """Python runs a cache whose header matches its source without reading the source, and an unchecked hash-based
+    one without either, so one the head commits beside a kit file can run other code in the driver; the base, a fresh
+    export, holds none. A cache Python would not read, or one holding what its source compiles to, as the driver's own
+    imports and a test run write, leaves the kit as it is."""
+    head, base = tmp_path / "head", tmp_path / "base"
+    module = f"{provenance.KIT_PATH}/judging.py"
+    sources = ("tests/__init__.py", "tests/common/__init__.py", *provenance.KIT_HELPERS, module)
+    for tree in (head, base):
+        (tree / provenance.KIT_PATH).mkdir(parents=True)
+        (tree / "tests" / "common" / "equivalence").mkdir(parents=True)
+        for path in sources:
+            (tree / path).write_text("VALUE = 1\n")
+    run = [
+        _bytecode_cache(head / "tests" / "common" / "repo.py", "VALUE = 2\n", 0b11),
+        _bytecode_cache(head / "tests" / "__init__.py", "VALUE = 1\n", 0b01),
+        _bytecode_cache(head / module, "VALUE = 2\n", 0),
+    ]
+    stale = _bytecode_cache(head / "tests" / "common" / "ports.py", "VALUE = 2\n", 0)
+    os.utime(head / "tests" / "common" / "ports.py", (1, 1))
+    faithful = Path(py_compile.compile(str(head / "tests" / "common" / "equivalence" / "revisions.py"), doraise=True))
+    unread = Path(importlib.util.cache_from_source(head / "tests" / "common" / "__init__.py"))
+    unread = unread.with_name(f"{unread.stem}-pytest-8.3.4.pyc")
+    unread.write_bytes(b"not bytecode")
+    files = provenance.kit_files(head, base)
+    fingerprint = provenance.kit_fingerprint(head, base, files)
+    added = sorted(cache.relative_to(head).as_posix() for cache in run)
+    assert [path for path, sha in fingerprint.items() if sha["head"] != sha["base"]] == added
+    assert all(fingerprint[path]["base"] is None for path in added)
+    assert {cache.relative_to(head).as_posix() for cache in (stale, faithful, unread)}.isdisjoint(files)
 
 
 def test_git_is_told_once_to_trust_the_checkout(monkeypatch, tmp_path):

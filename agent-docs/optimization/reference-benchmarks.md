@@ -167,9 +167,12 @@ rendered config are unchanged, and so are the variables that tune a run (`HALO_*
 launches pin.
 
 Ctrl-C, or a SIGINT sent to the driver alone, stops the running launch and every process it started, torchrun's
-workers included and, on a CPU row, a process it double-forked, before the driver exits. The interrupt then propagates;
-a process that outlives SIGKILL is named in a note under it. SIGTERM, which a plain `kill` sends, or SIGKILL ends the
-driver alone and leaves the launch running.
+workers included and, on a CPU row, a process it double-forked, before the driver exits. A stop sends SIGTERM and gives
+a process that ignores it up to 120 seconds before SIGKILL, and so does the stop of a timed-out launch or of a CPU row's
+leftover processes. Ctrl-C during such a stop, or while a CPU row waits out its leftover grace, SIGKILLs those
+processes at once. The interrupt then propagates; a process that outlives SIGKILL is named in a note under it. Ctrl-C
+during that SIGKILL pass ends the driver at once, and a process the pass has already signalled dies all the same.
+SIGTERM, which a plain `kill` sends, or SIGKILL ends the driver alone and leaves the launch running.
 
 Every launch can write into the base tree under `--root`, so `run` hashes it again before each launch starts and after
 the last one. A launch that changed a file of the base tree, or added one Python could import there (a module,
@@ -234,7 +237,7 @@ python scripts/benchmarks/reference/compare.py rl gpt-oss-20b-online-grpo-ep2 --
 The block exists only for a run that passed every check, measured every point of the row and no other, and used the
 base's copy of every kit file, the row's config among them: the base launches with the head's config, so a changed
 config would change the workload of both sides. The kit files are every file and symbolic link under
-`scripts/benchmarks/reference/` in either tree, bytecode caches aside, and the three helpers in `tests/common/` that
+`scripts/benchmarks/reference/` in either tree but its bytecode caches, and the three helpers in `tests/common/` that
 export the base tree. They also hold every file either tree has that Python could import a package or module of the
 driver's imports from, outside that directory: the module or its package's `__init__`, under every suffix Python
 imports, bytecode and extension modules included. In Halo that is `tests/__init__.py`, `tests/common/__init__.py` and
@@ -243,7 +246,12 @@ imports, bytecode and extension modules included. In Halo that is `tests/__init_
 checkout, `scripts/benchmarks.<suffix>` or `scripts/benchmarks/reference.<suffix>`, where `<suffix>` is `.py`, `.pyc`
 or an extension module's. A `repo/` package in `tests/common/` takes the place of `repo.py` the same way. Such a file
 the head adds would run its code in the driver before any launch, where it could start a process the leftover check
-never sees. A link counts by the path it names, and a file only the head has counts as a changed one. Each side runs
+never sees. The bytecode cache of a module among them counts as well when Python would run it with other code in the
+module's place: one whose header Python accepts for the source as it is and whose code is not what the source compiles
+to, or an unchecked hash-based one, which Python runs without reading the source. The base tree is a fresh export and
+holds no cache, so such a cache the head commits denies the block. A cache the driver's own imports or a test run wrote
+holds what its source compiles to, so it does not count. A link counts by the path it names, and a file only the head
+has counts as a changed one. Each side runs
 its own copy of `recording.py` or
 `preparation.py`, and Python imports a module or package beside a script before the standard library's. An A/A run of
 `qwen3-4b-data-processing-cpu16` on 8 cores and their SMT siblings, beside five other runs on the node, whose point's
@@ -637,12 +645,13 @@ It does not enforce the following, so a rerun on a clean machine sets each one u
   the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
   without them and 17.8 s with them, 5 runs each.
 - The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, and a
-  file the head adds can run before that code, so a rerun checks with its own git that this prints nothing:
+  file the head adds can run before that code, so a rerun checks with its own git that this prints nothing. Halo
+  tracks no bytecode and no shared library, so it shows every one a head commits, anywhere:
 
   ```bash
-  git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common ':(glob)*.py' ':(glob)*.pyc' \
-      ':(glob)*.so' ':(glob)*/__init__.*' ':(glob)scripts/benchmarks.*' ':(glob)scripts/benchmarks/__init__.*' \
-      ':(glob)scripts/benchmarks/reference.*' ':(exclude)halo/__init__.py'
+  git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common ':(glob)*.py' ':(glob)**/*.pyc' \
+      ':(glob)**/__pycache__/**' ':(glob)**/*.so' ':(glob)*/__init__.*' ':(glob)scripts/benchmarks.*' \
+      ':(glob)scripts/benchmarks/__init__.*' ':(glob)scripts/benchmarks/reference.*' ':(exclude)halo/__init__.py'
   ```
 
   The driver imports nothing of Halo, but its import path holds the top of the checkout ahead of the interpreter's

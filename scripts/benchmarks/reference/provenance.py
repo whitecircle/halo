@@ -16,7 +16,7 @@ import shutil
 import site
 import subprocess
 import sysconfig
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from scripts.benchmarks.reference.rows import CANONICAL_FILE, KIT_DIR, REPO_ROOT, ROWS_FILE, data_dir, sample_path
@@ -130,12 +130,59 @@ def _imported_module_files(tree: Path) -> set[str]:
     }
 
 
+@functools.cache
+def _compiled_source(source: str, size: int, mtime_ns: int, optimize: int):
+    """The code object compiling ``source`` gives at ``optimize``, as the import system compiles a module; None when it
+    does not compile. ``size`` and ``mtime_ns`` key the cache to the source's state."""
+    try:
+        return compile(Path(source).read_bytes(), source, "exec", dont_inherit=True, optimize=optimize)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _cache_runs_other_code(source: Path, cache: Path) -> bool:
+    """Whether importing ``source`` would run ``cache``, its bytecode cache, holding code objects other than ``source``
+    compiles to, or an unchecked hash-based cache, which Python runs without reading the source. A checked hash-based
+    cache counts whatever hash it holds, as ``--check-hash-based-pycs never`` runs it unchecked; a timestamp cache
+    counts only while its header names the source's modification time and size."""
+    try:
+        data, stat = cache.read_bytes(), source.stat()
+    except OSError:  # no cache
+        return False
+    flags = int.from_bytes(data[4:8], "little")
+    if data[:4] != importlib.util.MAGIC_NUMBER or len(data) < 16 or flags & ~0b11:
+        return False  # Python compiles the source instead
+    if flags == 0b01:
+        return True
+    timestamp = b"".join((value & 0xFFFFFFFF).to_bytes(4, "little") for value in (int(stat.st_mtime), stat.st_size))
+    if not flags & 0b01 and data[8:16] != timestamp:
+        return False  # stale, so Python compiles the source instead
+    try:
+        return marshal.loads(data[16:]) != _compiled_source(str(source), stat.st_size, stat.st_mtime_ns, -1)
+    except (EOFError, TypeError, ValueError):
+        return True
+
+
+def _caches_running_other_code(tree: Path, files: Iterable[str]) -> set[str]:
+    """The bytecode caches of ``tree`` importing a ``.py`` file of ``files`` would run in its place with other code
+    (:func:`_cache_runs_other_code`), by path relative to ``tree``. Under a pycache prefix Python reads none of them."""
+    caches = set()
+    for path in files:
+        source = tree / path
+        if path.endswith(".py") and source.is_file():
+            cache = Path(importlib.util.cache_from_source(source))
+            if cache.is_relative_to(tree) and _cache_runs_other_code(source, cache):
+                caches.add(cache.relative_to(tree).as_posix())
+    return caches
+
+
 def kit_files(*trees: Path) -> list[str]:
     """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`), every file Python
     could import the modules the driver imports outside it from (:func:`_imported_module_files`), and
     :data:`KIT_HELPERS`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
     Python finds a module beside a script before the standard library's, so an entry added there changes what that side
-    runs. Bytecode caches are left out: importing the kit writes them into the head's directory."""
+    runs. A bytecode cache of one of those counts only when importing it would run other code from the cache
+    (:func:`_caches_running_other_code`): importing the kit writes caches into the head's directory."""
     found = {
         path.relative_to(tree).as_posix()
         for tree in trees
@@ -143,6 +190,7 @@ def kit_files(*trees: Path) -> list[str]:
         if "__pycache__" not in path.parts
     }
     found |= {path for tree in trees for path in _imported_module_files(tree)}
+    found |= {path for tree in trees for path in _caches_running_other_code(tree, found | set(KIT_HELPERS))}
     return [*sorted(found - set(KIT_HELPERS)), *KIT_HELPERS]
 
 
@@ -202,16 +250,6 @@ def directory_stats(directories: Sequence[Path]) -> dict[str, tuple[int, int]]:
                     entry = os.lstat(path)
                     stats[path] = (entry.st_size, entry.st_mtime_ns)
     return stats
-
-
-@functools.cache
-def _compiled_source(source: str, size: int, mtime_ns: int, optimize: int):
-    """The code object compiling ``source`` gives at ``optimize``, as the import system compiles a module; None when it
-    does not compile. ``size`` and ``mtime_ns`` key the cache to the source's state."""
-    try:
-        return compile(Path(source).read_bytes(), source, "exec", dont_inherit=True, optimize=optimize)
-    except (OSError, SyntaxError, ValueError):
-        return None
 
 
 def _is_inert_bytecode(path: str) -> bool:
