@@ -734,6 +734,13 @@ def test_dora_on_the_head_is_refused():
         resolve_output_embedding(model, IDENTITY_HEAD_TRANSFORM)
 
 
+def test_replaced_plain_output_head_forward_is_refused():
+    model = tiny_family_model(TINY_DENSE_FAMILY, overrides=TINY)
+    model.get_output_embeddings().forward = lambda hidden: hidden
+    with pytest.raises(ValueError, match="unmodified plain Linear lm_head"):
+        resolve_output_embedding(model, IDENTITY_HEAD_TRANSFORM)
+
+
 def test_metrics_reading_evaluation_logits_are_refused():
     trainer = _trainer(_student(TINY_DENSE_FAMILY, peft=True), _teacher(TINY_DENSE_FAMILY))
     trainer.compute_metrics, trainer.preprocess_logits_for_metrics = (lambda prediction: {}), None

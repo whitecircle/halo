@@ -396,7 +396,7 @@ class DistributedTeacherDistillationTrainer(
             self._projected_student_terms, teacher_head=teacher_head, teacher_rows=teacher_rows
         )
         # Keyword arguments only: the wrapper's forward pre-hooks read the batch, the no-image refusal included.
-        terms = self._chunked_forward_redirection(
+        terms = self._redirect_hidden_state_forward(
             model,
             unwrapped,
             student_terms,
@@ -523,7 +523,7 @@ class DistributedTeacherDistillationTrainer(
         student_terms = functools.partial(
             self._projected_student_group_terms, teacher_head=teacher_head, teacher_rows=teacher_rows, groups=groups
         )
-        terms = self._chunked_forward_redirection(
+        terms = self._redirect_hidden_state_forward(
             model,
             self.accelerator.unwrap_model(model),
             student_terms,

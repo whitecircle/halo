@@ -94,6 +94,7 @@ The script refuses, before the teacher's weights load: an image run (the process
 A LoRA adapter on `lm_head` trains through it: each chunk adds `lora_B(lora_A(dropout(x))) · scaling` to the base weight's logits, the dropout drawn over the whole hidden state as PEFT's own forward draws it. The family's head transform applies as on the [chunked GRPO path](../../models/adding-a-model.md#declare-the-head-transform). Construction refuses:
 
 - a DoRA or other variant adapter on `lm_head`
+- a replaced output-head forward; use an unmodified plain Linear head or the full-logits path
 - a family whose head transform does not verify
 - a composite whose own forward builds its image features into the text model's inputs (Nemotron 3.5 Super VL; every other composite's backbone takes `pixel_values`)
 - `compute_metrics` or `preprocess_logits_for_metrics`, which read evaluation logits this path never builds
