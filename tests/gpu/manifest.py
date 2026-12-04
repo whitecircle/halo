@@ -1143,6 +1143,7 @@ MANIFEST: dict[str, TestSpec] = {
             ),
             Row("--family qwen3 --ep-size 8", nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "qwen3")),
             Row("--family qwen3 --skew --ep-size 8", nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "qwen3")),
+            Row("--family qwen3 --mxfp8 --ep-size 8", nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "qwen3")),
         ),
         timeout=900,
     ),
