@@ -306,8 +306,8 @@ changes in three ways:
   `8·P_e·L_stage/60/ep_size`;
 - the FSDP term adds the unsharded stage gradient the schedule holds across the microbatch loop:
   `4·P_f,stage + 8·P_f,stage/F`, with `F` the stage's 8 ranks;
-- under 1F1B the first stage keeps up to `pp_size` microbatches' layer inputs and GC replay caches in
-  flight.
+- under 1F1B stage `s`, counted from 0, keeps up to `pp_size - s` microbatches' layer inputs and GC replay
+  caches in flight: stage 0 keeps `pp_size`, and at `pp3` stage 1 keeps the two behind its 198 GB at 8k.
 
 Under PP the 8192 tokens/rank cross-node dispatch ceiling does not apply (node-local `ep8`
 still needs `ep_buffer_backend: legacy` past about 64k tokens per rank), and 3 nodes become usable.

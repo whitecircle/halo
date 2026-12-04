@@ -417,7 +417,8 @@ class OptimizerShardStore:
             saved_split = _saved_pipeline_split(saved_partition)
             # The default split can change between versions, so the saving topology alone may not rebuild it.
             remedy = (
-                f"Resume with pipeline_split: {saved_split} at pipeline_parallel_size={len(saved_split)}"
+                f"Resume with pipeline_split: {saved_split} at pipeline_parallel_size={len(saved_split)} (on the "
+                f"command line, --pipeline_split={','.join(map(str, saved_split))})"
                 if saved_split is not None
                 else "Resume under the saving topology"
             )

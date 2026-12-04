@@ -5,6 +5,10 @@ Stage state_dicts must partition the unsplit keys exactly, or a re-based ``layer
 import pytest
 import torch
 from transformers import (
+    DeepseekV4Config,
+    DeepseekV4ForCausalLM,
+    Glm5NextConfig,
+    Glm5NextForConditionalGeneration,
     GptOssConfig,
     Qwen3Config,
     Qwen3ForCausalLM,
@@ -143,6 +147,11 @@ def test_head_weighted_remainder_goes_to_a_middle_stage_before_stage_zero():
     # Qwen3.5-397B-A17B's text shape: 60 layers, a 4-layer layer_types period, a 5.16-layer head.
     part = compute_layer_partition(60, 3, head_layer_equivalents=5.16, boundary_period=4)
     assert [hi - lo for lo, hi in part] == [20, 24, 16], part
+    part = compute_layer_partition(60, 5, head_layer_equivalents=5.16, boundary_period=4)
+    assert [hi - lo for lo, hi in part] == [12, 16, 12, 12, 8], part
+    # The uniform split keeps its order: middle stages first, then stage 0, then the last stage.
+    part = compute_layer_partition(11, 4)
+    assert [hi - lo for lo, hi in part] == [3, 3, 3, 2], part
 
     heavier_stage_zero = []
     for n_layers in range(3, 70):
@@ -577,6 +586,36 @@ def test_the_default_split_validates_at_the_same_pipeline_sizes(family):
             continue
         passing.append(pp_size)
     assert tuple(passing) == _PP_SIZES_PASSING_VALIDATION[family]
+
+
+# transformers' default configs at full size: (model, the pipeline_parallel_size values whose default split
+# validate_partition accepts, those that also leave an expert layer on every stage for EP). Moving the remainder off
+# stage 0 cost each one size: at pp15 DeepSeek-V4's third hash_moe layer leaves stage 0, and at pp12 GLM-5's stage 0
+# holds only its three dense layers.
+_DEFAULT_CONFIG_PP_SIZES = {
+    "deepseek_v4": (lambda: DeepseekV4ForCausalLM(DeepseekV4Config()), range(2, 15), range(2, 15)),
+    "glm5_next": (lambda: Glm5NextForConditionalGeneration(Glm5NextConfig()), range(2, 46), range(2, 12)),
+}
+
+
+@pytest.mark.parametrize("family", list(_DEFAULT_CONFIG_PP_SIZES))
+def test_the_default_split_of_a_full_size_config_validates_at_the_pinned_sizes(family):
+    build, validating, expert_on_every_stage = _DEFAULT_CONFIG_PP_SIZES[family]
+    with torch.device("meta"):
+        model = build()
+    config = getattr(model.config, "text_config", model.config)
+    passing, covered = [], []
+    for pp_size in range(2, config.num_hidden_layers + 1):
+        partition = resolve_layer_partition(model, pp_size)
+        try:
+            validate_partition(model, partition)
+        except ValueError:
+            continue
+        passing.append(pp_size)
+        if all(any(kind != "dense" for kind in config.mlp_layer_types[lo:hi]) for lo, hi in partition):
+            covered.append(pp_size)
+    assert passing == list(validating)
+    assert covered == list(expert_on_every_stage)
 
 
 @pytest.mark.parametrize("family", _UNREGISTERED_FAMILIES)
