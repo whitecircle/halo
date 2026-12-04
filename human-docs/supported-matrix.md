@@ -119,7 +119,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Mistral4, Zaya, DeepSeek-V4, Ling 3.0 and Ring's linear checkpoints | No | No | No | |
 | GLM-5 Next | Yes | Yes | Not run | Not run: the weight-push test has rows for a tiny GLM-5 Next checkpoint on both engines, and none has run against a live server |
 | Qwen3.8-Flash-Next | Yes | Yes, from this repo's image only | Not run | On 1.3.0rc2, tiny composite checkpoints on both engines at two ranks: an exact weight push. No GRPO run on the release checkpoint |
-| Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | GPU validation of this pin is pending. On the earlier 1.3.0rc2 image, Inkling-2-Small on 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 steps each ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
+| Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Inkling-2-Small on this image, 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 rounds each; 5 steps per run carried gradients ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
 | Inkling-2-Mini | No: its spec lists no adapter-sync backend, as no engine run has served it | No | No | |
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
 
