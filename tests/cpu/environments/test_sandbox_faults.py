@@ -702,6 +702,26 @@ def _nested_workspace(root: pathlib.Path) -> Workspace:
     return Workspace(str(root))
 
 
+@pytest.mark.parametrize("unexamined", ["kept.txt", "sub"])
+def test_an_entry_the_record_could_not_examine_counts_as_changed(tmp_path, monkeypatch, unexamined):
+    """The reset removes it and reports a prepared entry gone, so a build it may belong to is dropped."""
+    workspace = _nested_workspace(tmp_path)
+    lstat, target = os.lstat, str(tmp_path / unexamined)
+
+    def too_long(path, *args, **kwargs):
+        if os.fspath(path) == target:
+            raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG), path)
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "lstat", too_long)
+        prepared = workspace.record()
+    assert workspace.reset_to(prepared, {})
+    assert not (tmp_path / unexamined).exists()
+    assert {"kept.txt", "sub"} - {unexamined} <= set(os.listdir(tmp_path))
+    assert not workspace.reset_to(workspace.record(), {})
+
+
 @pytest.mark.parametrize("omitted", ["sub/data.txt", "sub"])
 def test_a_reset_writes_again_an_input_the_record_left_out(tmp_path, omitted):
     """An entry the record could not examine is not recorded, so the reset removes it; a session input there, or

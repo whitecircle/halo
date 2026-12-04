@@ -188,6 +188,12 @@ def _prepared_entry(path: str, relative: str) -> PreparedEntry:
     )
 
 
+def _unexamined_entry(relative: str) -> PreparedEntry:
+    """An entry the record could not examine. Kind 0 is no file type, so no stamp matches it: a reset removes it and
+    counts it as a prepared entry that changed."""
+    return PreparedEntry(path=relative, kind=0, inode=0, changed_ns=0, mode=0, accessed_ns=0, modified_ns=0, xattrs={})
+
+
 def _restore_directory(path: str, prepared: PreparedEntry) -> None:
     """Give a prepared directory back its mode, extended attributes and times, through a descriptor that no link
     planted in its place can give."""
@@ -289,13 +295,16 @@ class Workspace:
     def record(self) -> list[PreparedEntry]:
         """Every entry, the directory itself first and each directory before what it holds, links not followed: what
         a prepare left, which the host wrote and built, so the walk is small. An entry that cannot be examined (a
-        name nested past ``PATH_MAX``) is left out, so a reset removes it."""
+        name nested past ``PATH_MAX``) is recorded as changed, so a reset removes it and reports it gone."""
         found = [_prepared_entry(self.path, "")]
         for directory, subdirectories, names in os.walk(self.path):
             for name in (*subdirectories, *names):
                 path = os.path.join(directory, name)
-                with contextlib.suppress(OSError):
-                    found.append(_prepared_entry(path, os.path.relpath(path, self.path)))
+                relative = os.path.relpath(path, self.path)
+                try:
+                    found.append(_prepared_entry(path, relative))
+                except OSError:
+                    found.append(_unexamined_entry(relative))
         return found
 
     def reset_to(self, prepared: list[PreparedEntry], inputs: dict[str, str]) -> bool:
