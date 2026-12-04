@@ -373,6 +373,13 @@ def test_parse_react_output_reads_a_triple_quoted_code_argument_whole():
     assert step.action_args == {"code": 'import math\nx = 5\nprint(math.sqrt(x), "done")'}
 
 
+def test_parse_react_output_reads_a_call_with_a_comment_after_its_last_argument():
+    """Wrapped on one line, the comment swallows the call's close, and the pattern reader takes the triple quotes for
+    an empty string."""
+    step = parse_react_output("Thought: t\nAction: python(\n    code='''\nprint(1)\n''',  # run it\n)")
+    assert step.action_args == {"code": "\nprint(1)\n"}
+
+
 def test_parse_react_output_keeps_the_pattern_for_text_that_is_no_python_call():
     step = parse_react_output('Thought: t\nAction: search(query="a b", filters={"exact": true}, limit=3)')
     assert step.action_args == {"query": "a b", "filters": {"exact": True}, "limit": 3}
@@ -536,14 +543,50 @@ def test_parse_react_output_reads_no_label_inside_a_call_argument(line, quote):
         ("python(code='''\n# it's four\nanswer: int = 4''')", {"code": "\n# it's four\nanswer: int = 4"}),
         ("run(sizes=[(1, 2)], code='''\nanswer: int = 4''')", {"sizes": [(1, 2)], "code": "\nanswer: int = 4"}),
         ("python (code='''\nanswer: int = 4''')", {"code": "\nanswer: int = 4"}),
+        ("python(  # step 1)\n    code='''\nanswer: int = 4''')", {"code": "\nanswer: int = 4"}),
+        ("python(code=r'''\nanswer: int = 4\n''')", {"code": "\nanswer: int = 4\n"}),
     ],
-    ids=["bracket-in-string", "quote-in-triple-quotes", "nested-brackets", "space-before-bracket"],
+    ids=[
+        "bracket-in-string",
+        "quote-in-triple-quotes",
+        "nested-brackets",
+        "space-before-bracket",
+        "bracket-in-comment",
+        "string-prefix",
+    ],
 )
 def test_parse_react_output_reads_the_arguments_to_their_closing_bracket(action, args):
-    """A bracket inside a string literal closes nothing, a lone quote inside triple quotes opens nothing, and an inner
-    bracket's close is not the call's."""
+    """A bracket inside a string literal or a comment closes nothing, a lone quote inside triple quotes opens nothing,
+    an inner bracket's close is not the call's, and a quote after a string prefix still opens a string."""
     step = parse_react_output(f"Thought: t\nAction: {action}")
     assert (step.action_args, step.final_answer) == (args, None)
+
+
+@pytest.mark.parametrize(
+    ("action", "answer"),
+    [
+        ('calculate(\n    expression="1+1", # don\'t change this\n)', "2 (it's two)"),
+        ('calculate(\n    expression="1+1",  # the \'90s way\n)', "2 (it's two)"),
+        ("web_search(query=O'Reilly)", "A publisher (that's the answer)"),
+        ("web_search(query=C#)", "1) a language"),
+    ],
+    ids=["apostrophe-in-comment", "quote-in-comment", "apostrophe-in-unquoted-value", "hash-in-unquoted-value"],
+)
+def test_parse_react_output_reads_a_final_answer_after_a_stray_quote_in_a_call(action, answer):
+    """A quote in a comment, or a quote or ``#`` inside an unquoted word, opens nothing: read as a string or a comment,
+    it would carry the search for the call's close past the Final Answer line, which the call would then hide."""
+    step = parse_react_output(f"Thought: t\nAction: {action}\nFinal Answer: {answer}")
+    assert step.final_answer == answer
+
+
+@pytest.mark.parametrize(
+    "action", ['calculate(expression="1+1"', "web_search(query=#tag)"], ids=["call-left-open", "close-in-comment"]
+)
+def test_parse_react_output_reads_a_final_answer_after_a_call_left_open(action):
+    """The ``)`` in the answer balances a call left open, or one whose close a comment took, but the line break before
+    the answer is outside any string, so the answer is still read."""
+    step = parse_react_output(f"Thought: t\nAction: {action}\nFinal Answer: 1) two")
+    assert step.final_answer == "1) two"
 
 
 def test_parse_react_output_reads_no_label_inside_a_json_action():
@@ -577,11 +620,13 @@ def test_parse_react_output_reads_labels_after_a_multi_line_call(after, parsed):
         ('calculate(expression="1+1")', ("calculate", {"expression": "1+1"})),
         ('calculate: expression="1+1"', ("calculate", {"expression": "1+1"})),
         ("list_files", ("list_files", {})),
+        ("web_search(query=O'Reilly)", ("web_search", {"query": "O'Reilly"})),
     ],
-    ids=["call", "colon", "bare"],
+    ids=["call", "colon", "bare", "apostrophe-in-unquoted-value"],
 )
 def test_parse_react_output_reads_no_label_inside_a_later_call(first, parsed):
-    """A first action spelled without brackets still lets the later call's arguments be found."""
+    """A first action spelled without brackets, or with an apostrophe in an unquoted value, still lets the later call's
+    arguments be found."""
     second = "Action: python(code='''\nanswer: int = 4''')"
     step = parse_react_output(f"Thought: t\nAction: {first}\n{second}")
     assert (step.action, step.action_args, step.final_answer) == (*parsed, None)

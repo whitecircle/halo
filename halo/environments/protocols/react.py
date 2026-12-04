@@ -55,9 +55,12 @@ _ACTION_RE = re.compile(
 _ACTION_LABEL_RE = re.compile(_ACTION_LABEL, re.IGNORECASE)
 # The bracket that opens an action's arguments: ``tool_name(`` or a JSON object's ``{``.
 _ARGUMENTS_OPEN_RE = re.compile(r"\w+\s*\(|\{")
-# A string literal, closed or running to the end of the text, or a bracket. A one-quote string may span lines, as
-# the pattern reader below takes a code argument written that way.
-_ARGUMENT_TOKEN_RE = re.compile(r"""('''|\"\"\"|'|")(?:\\.|.)*?(?:\1|\Z)|([()\[\]{}])""", re.DOTALL)
+# A string literal, closed or running to the end of the text, a comment, or a bracket. A one-quote string may span
+# lines, as the pattern reader below takes a code argument written that way. A quote or ``#`` right after a letter or
+# digit starts neither, as in an unquoted ``O'Reilly`` or ``C#``, unless the letters are a string prefix such as ``r``.
+_ARGUMENT_TOKEN_RE = re.compile(
+    r"""(?<!\w)(?:[bBfFrRuU]{0,2}('''|\"\"\"|'|")(?:\\.|.)*?(?:\1|\Z)|#[^\n]*)|([()\[\]{}])""", re.DOTALL
+)
 # An action's spellings: ``tool_name(arg=...)``, ``tool_name: arg=...``, a bare ``tool_name``.
 _CALL_ACTION_RE = re.compile(r"^(\w+)\s*\((.*)\)$", re.DOTALL)
 _COLON_ACTION_RE = re.compile(r"^(\w+)\s*:\s*(.*)$", re.DOTALL)
@@ -89,7 +92,8 @@ def _parse_function_args(args_str: str) -> dict[str, Any]:
     if not args_str:
         return args
     with contextlib.suppress(*MALFORMED_LITERAL_ERRORS):
-        call = parse_python_expression(f"_({args_str})")
+        # The close on a line of its own: a comment after the last argument would swallow it.
+        call = parse_python_expression(f"_({args_str}\n)")
         if isinstance(call, ast.Call) and not call.args and all(kw.arg for kw in call.keywords):
             return {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
 
@@ -141,8 +145,8 @@ def _parse_action(action_text: str) -> tuple[str | None, dict[str, Any] | None]:
 
 
 def _find_argument_close(text: str, start: int) -> int | None:
-    """The index just past the bracket that closes the one at ``start``, with brackets inside string literals left
-    uncounted; ``None`` when it never closes."""
+    """The index just past the bracket that closes the one at ``start``, with brackets inside string literals and
+    comments left uncounted; ``None`` when it never closes."""
     depth = 0
     for token in _ARGUMENT_TOKEN_RE.finditer(text, start):
         bracket = token.group(2)
@@ -154,9 +158,11 @@ def _find_argument_close(text: str, start: int) -> int | None:
 
 
 def _join_argument_lines(text: str) -> str:
-    """``text`` with each line break inside an Action's bracketed arguments made a space, so no line of an argument
-    starts a label. Calls are read up to the first that never closes, which stays as written with the text after it.
-    The length is kept, so a match on the result indexes ``text``."""
+    """``text`` with each line break inside a string literal of an Action's bracketed arguments made a space, so no
+    line of a code argument starts a label. A break outside a string stays: a call left open can look closed at a
+    bracket on a later line, and the lines in between keep their labels. Calls are read up to the first that never
+    closes, which stays as written with the text after it. The length is kept, so a match on the result indexes
+    ``text``."""
     pieces, pos, kept = [], 0, 0
     while label := _ACTION_LABEL_RE.search(text, pos):
         pos = label.end()
@@ -166,7 +172,8 @@ def _join_argument_lines(text: str) -> str:
         end = _find_argument_close(text, opener.end() - 1)
         if end is None:
             break
-        pieces += [text[kept:pos], text[pos:end].replace("\n", " ")]
+        joined = _ARGUMENT_TOKEN_RE.sub(lambda t: t[0].replace("\n", " ") if t[1] else t[0], text[pos:end])
+        pieces += [text[kept:pos], joined]
         kept = pos = end
     return "".join(pieces) + text[kept:]
 
