@@ -440,7 +440,7 @@ def _reject_mok(pc: ParallelismConfig) -> None:
         return
     refusals = []
     if pc.ep_size not in MOK_EP_SIZES:
-        refusals.append(f"expert_parallel_size={pc.ep_size} is not one of MoK's {MOK_EP_SIZES}")
+        refusals.append(f"expert_parallel_size={pc.ep_size}, where MoK's tests train {MOK_EP_SIZES} only")
     if pc.ep_size > 1 and pc.ep_scope != "node":
         refusals.append("the EP group spans NVLink domains, which MoK's symmetric-memory exchange cannot reach")
     if not pc.use_grouped_gemm:
@@ -476,7 +476,9 @@ def _reject_mok(pc: ParallelismConfig) -> None:
             f"(set expert_parallel_size={pc.nvlink_domain_size}, or shrink the job to {pc.ep_size} GPUs)"
         )
     if pc.ep_rows_per_device <= 0 or pc.ep_declared_max_length <= 0:
-        refusals.append("no declared token budget (per_device_train_batch_size and max_length) to size its buffers")
+        refusals.append(
+            f"no declared token budget (per_device_train_batch_size and {pc.ep_row_length_field}) to size its buffers"
+        )
     if refusals:
         raise ValueError(
             "moe_backend='mok' cannot run this configuration: " + "; ".join(refusals) + ". Use moe_backend='deepep'."

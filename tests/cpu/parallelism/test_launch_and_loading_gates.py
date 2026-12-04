@@ -23,6 +23,7 @@ from transformers.models.qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_vl import Qwen3VLConfig
 
 from halo.configs.script_arguments import ModelLoadArguments
+from halo.distributed.expert_parallel import mok
 from halo.distributed.mesh import MeshDim
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import reject_custom_parallelism_under_accelerate
@@ -591,6 +592,17 @@ def test_a_moe_with_an_ep_layer_is_refused_qlora_and_accelerate_through_the_same
     with patch.dict(os.environ, _env(launch_env), clear=True):
         with pytest.raises(ValueError, match=refusal):
             _resolve_run_flag(config, _pc(use_grouped_gemm=True), quantization_config=quantization_config)
+
+
+def test_the_run_config_refuses_a_mok_launch_with_no_process_group(monkeypatch):
+    """The MoK refusals are the loader's own call, so the run config has to reach them before the load."""
+    monkeypatch.setattr(mok, "_mok", object)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pc = make_parallelism_config(
+        world_size=4, gpus_per_node=4, ep_size=4, moe_backend="mok", ep_rows_per_device=1, ep_declared_max_length=512
+    )
+    with patch.dict(os.environ, _env({}), clear=True), pytest.raises(ValueError, match="plain python launch"):
+        _resolve_run_flag(Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG), pc)
 
 
 @pytest.mark.parametrize("wraps_experts", [True, False])

@@ -285,10 +285,12 @@ replay and the family's shared expert stay on Halo's path.
   plain `python` launch (it starts no process group; use `torchrun --nproc_per_node=1`) are refused before the
   checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation is not SiLU
   are refused when the layer is built.
-- **Refused at config time:** `expert_parallel_size` outside 1, 4, 8, 16, 32, 64, an EP group spanning NVLink domains,
+- **Refused at config time:** `expert_parallel_size` other than 1 and 4 (MoK's schedule is also built for 8, 16, 32
+  and 64, which no test trains), an EP group spanning NVLink domains,
   TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, `use_grouped_gemm: false`, a non-default `ep_buffer_backend`,
   FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`), a run that declares no
-  token budget, and any low precision on the experts but MoK's MXFP8 recipe below. Several EP groups in one NVLink
+  token budget, online SDPG whose hint template inserts the answer, which no field bounds, and any low precision on
+  the experts but MoK's MXFP8 recipe below. Several EP groups in one NVLink
   domain are refused as under DeepEP: no MoK test runs them, and the remedy is one group (`expert_parallel_size` at
   the domain's size, or a job of that many GPUs).
 - **MXFP8.** `lowp_precision: fp8`, `lowp_backend: native`, `lowp_backward_precision: fp8` (and
@@ -304,21 +306,27 @@ replay and the family's shared expert stay on Halo's path.
   GPU, against 12.0 GiB on DeepEP bf16, and at 33.8, 35.1 and 16.5 GiB at 16,384: MoK's ring holds every routed
   activation, and the bf16 path transposes every bank on each call.
 - **Fixed buffers.** MoK sizes its buffers once and needs the same token count on every rank, so each forward is padded
-  to the run's budget rounded up to 512: `max_length` times the rows of the training batch, or of the evaluation
-  batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`) and that is larger. Padding rows carry zero router weight and move no output or
-  gradient, but they are dispatched and computed: a batch shorter than the budget pays for the whole of it, and a
-  larger evaluation batch is paid on every training step (the config warns). A forward past the budget raises, an
-  unscheduled `evaluate()` on a larger batch included. A packed GRPO micro-batch carries several rows, so a
+  to the run's budget rounded up to 512: the trainer's row length (`max_length`, `max_train_row_tokens` for environment
+  GRPO, the prompt plus completion budgets for online GRPO) times the rows of the largest batch among the training
+  batch, the evaluation batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`), and the
+  reference precompute's under `precompute_ref_log_probs` (`precompute_ref_batch_size`, else the evaluation batch).
+  Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch
+  shorter than the budget pays for the whole of it, and a larger evaluation or precompute batch is paid on every
+  training step (the config warns). A forward past the budget on any rank raises on every rank of the group, which
+  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. A packed GRPO micro-batch carries several rows, so a
   `packed_microbatch_tokens` past the budget is refused at construction, and a round whose rows fit no
   `steps_per_generation` bins of the budget raises on every rank when it is planned. The loss forward of a slot
   carries its bin's rows only, so no bin within the budget passes it.
 - **Schedule and ring.** A rank's schedule holds the most rows any routing can send it, each local expert's rounded
   up to 256 (`_schedule_capacity_multiplier`): MoK traps in its kernel past it, with no message, and its default
   holds half the group's rows. MoK allocates every routed activation at its ring's size and Halo saves them for the
-  backward, `(hidden + 3 × intermediate) × 2` bytes a row per layer; the ring is twice a rank's even share,
+  backward, `(hidden + 3 × intermediate) × 2` bytes a row per layer in bf16 and about half that under MXFP8, which
+  saves them as e4m3 with an e8m0 scale per 32 elements; the ring is twice a rank's even share,
   `2 × capacity × top_k` rows, and a rank routed more replays it.
 - **Costs Halo adds:** MoK always runs a shared expert, which Halo gives zero weights (about 1/top-k more expert FLOPs);
-  the expert banks are transposed to MoK's layout and back on every call (`halo/kernels/batched_transpose.py`).
+  in bf16 the expert banks are transposed to MoK's layout and back on every call
+  (`halo/kernels/batched_transpose.py`), and under MXFP8 only the weight gradients transpose back, as each bank is
+  cast once per optimizer step.
 - **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. Its first forward runs one zero token
   forward and backward through MoK before the `ep.mok` span, so the transposes compile and MoK's kernels load outside
   it, and `cleanup_ep` releases MoK's workspaces.

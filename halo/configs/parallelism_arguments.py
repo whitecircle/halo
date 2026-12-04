@@ -115,7 +115,8 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "'simulated' (the block-scaled fake-quant QAT oracle, any GPU) or 'native' (the MoE experts on "
             "DeepGEMM's fp8 kernels: FP8 x FP8 for 'fp8', FP8 activations x MXFP4 weights for 'mxfp4'; Blackwell "
-            "image, lowp_apply_dense_mlp false). "
+            "image, lowp_apply_dense_mlp false). Under moe_backend 'mok' it runs MoK's MXFP8 kernels, with "
+            "lowp_precision 'fp8' and lowp_backward_precision 'fp8'. "
             "See agent-docs/optimization/low-precision-moe-kernels.md#deepgemm-the-native-fp8fp4-path."
         },
     )
@@ -190,7 +191,7 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "Routed-expert path: 'deepep' (DeepEP dispatch, grouped GEMMs, combine) or 'mok' (Mixture-of-Kittens' "
             "fused dispatch + SwiGLU experts + combine megakernels over NVLink; Blackwell image, families that "
-            "declare it, ep_size 1/4/8/16/32/64 in one NVLink domain, a declared max_length). "
+            "declare it, ep_size 1 or 4 in one NVLink domain, a declared row length). "
             "See agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend."
         },
     )
@@ -368,11 +369,15 @@ def _declared_forward_budget(
     if not (generation_shaped or hasattr(training_config, "max_length")):
         return 0, 0
     batch_sizes = [int(getattr(training_config, "per_device_train_batch_size", 0) or 0)]
+    eval_batch = int(getattr(training_config, "per_device_eval_batch_size", 0) or 0)
     if (generation_shaped or every_forward) and (
         getattr(training_config, "eval_strategy", "no") not in ("no", None)
         or getattr(training_config, "eval_on_start", False)
     ):
-        batch_sizes.append(int(getattr(training_config, "per_device_eval_batch_size", 0) or 0))
+        batch_sizes.append(eval_batch)
+    if every_forward and getattr(training_config, "precompute_ref_log_probs", False):
+        # TRL sweeps the train split and any eval split it is handed at these sizes, whatever eval_strategy says.
+        batch_sizes.append(int(getattr(training_config, "precompute_ref_batch_size", None) or eval_batch))
     rows = trainer_cls.FORWARD_ROWS_PER_EXAMPLE * max(batch_sizes)
     return rows, trainer_cls.declared_row_length(training_config, *row_sources) or 0
 
@@ -450,12 +455,17 @@ def parallelism_config_from_args(
         trainer_cls, training_config, row_sources, every_forward=mok
     )
     train_rows, _ = _declared_forward_budget(trainer_cls, training_config, row_sources)
+    if mok and (uncounted := trainer_cls.uncounted_row_tokens(training_config, *row_sources)):
+        raise ValueError(
+            f"moe_backend='mok' sizes its buffers once from the declared budget, and {trainer_cls.__name__}'s rows "
+            f"carry {uncounted}. Use moe_backend='deepep', whose buffer grows."
+        )
     if mok and rows_per_forward > train_rows > 0 and is_global_main_process():
         logger.warning(
-            f"moe_backend='mok' pads every forward to one token count, here the evaluation batch's "
-            f"({rows_per_forward} rows against {train_rows} in training): each training step computes "
-            f"{rows_per_forward / train_rows:.1f}x its own tokens through the experts. Set "
-            f"per_device_eval_batch_size to the training batch's rows to avoid it."
+            f"moe_backend='mok' pads every forward to one token count, here the largest batch's among an evaluation's "
+            f"and a reference precompute's ({rows_per_forward} rows against {train_rows} in training): each training "
+            f"step computes {rows_per_forward / train_rows:.1f}x its own tokens through the experts. Set "
+            f"per_device_eval_batch_size and precompute_ref_batch_size to the training batch's rows to avoid it."
         )
 
     # Fields both dataclasses spell identically forward themselves; only renames and derivations stay explicit.
@@ -473,6 +483,7 @@ def parallelism_config_from_args(
         lowp=lowp,
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,
+        ep_row_length_field=trainer_cls.ROW_LENGTH_FIELD,
     )
     config = ParallelismConfig(**kwargs)
     # An open-ended generation-shaped row has only the context window to be judged by, which every node-local run

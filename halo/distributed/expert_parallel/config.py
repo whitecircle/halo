@@ -49,11 +49,13 @@ class EPConfig:
         ep_buffer_backend: EPBufferBackend = "auto",
         moe_backend: MoEBackend = "deepep",
         mok_token_capacity: int = 0,
+        mok_budget_field: str = "max_length",
     ):
         """``ep_size`` distributes the experts; ``ep_size * expert_tp_size`` ranks form the full EP process group. Layout
         math runs in stage-local ranks: ``stage_world_size`` is a pipeline stage's width (the
         world without PP), ``stage_base_rank`` its first global rank. ``experts_fsdp_managed``: FSDP2's reduce-scatter
-        is the replicated experts' only sync. ``mok_token_capacity``: the padded per-rank tokens of every MoK forward."""
+        is the replicated experts' only sync. ``mok_token_capacity``: the padded per-rank tokens of every MoK forward, and
+        ``mok_budget_field`` the trainer's field that bounds its rows."""
         self.ep_size = ep_size
         self.expert_tp_size = expert_tp_size
         self.ep_group_size = ep_size * expert_tp_size
@@ -67,6 +69,7 @@ class EPConfig:
         self.ep_buffer_backend = ep_buffer_backend
         self.moe_backend = moe_backend
         self.mok_token_capacity = mok_token_capacity
+        self.mok_budget_field = mok_budget_field
         if stage_base_rank % stage_world_size != 0:
             raise ValueError(
                 f"stage_base_rank ({stage_base_rank}) must be a multiple of stage_world_size "

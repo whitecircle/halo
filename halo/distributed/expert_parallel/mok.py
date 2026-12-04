@@ -13,13 +13,15 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 from halo.kernels.batched_transpose import transpose_last_two
 from halo.kernels.lowp.quantization import WeightVersionCache
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.config import EPConfig
 
-MOK_EP_SIZES = (1, 4, 8, 16, 32, 64)  # the EP sizes MoK's schedule is built for
+MOK_EP_SIZES = (1, 4)  # of the sizes MoK's schedule is built for (1, 4, 8, 16, 32, 64), the ones a test trains
 MOK_ALIGN = 256  # MoK's hidden and intermediate multiple
 # Its route buffer, tokens x top_k x 4 bytes, must split into 2048-byte chunks for any top_k.
 _TOKEN_ALIGN = 512
@@ -268,19 +270,38 @@ class MoKExperts:
     ) -> torch.Tensor:
         """COLLECTIVE over the EP group. ``x`` ``[T, H]``'s routed-expert output ``[T, H]``, each token's
         ``top_experts`` (global ids, ``[T, k]``) weighted by ``router_weights``; ``banks`` are this rank's expert
-        weights in the layer's layout. ``mxfp8`` runs the forward, dgrad and wgrad in MXFP8. Raises when ``T`` exceeds
-        the token count every rank's buffers were sized to."""
+        weights in the layer's layout. ``mxfp8`` runs the forward, dgrad and wgrad in MXFP8. Raises on every rank of
+        the group when any rank's ``T`` exceeds the token count the buffers were sized to."""
         capacity = self._ep_config.mok_token_capacity
-        if x.shape[0] > capacity:
+        carried = self._largest_forward(x, top_experts.shape[1])
+        if carried > capacity:
+            field = self._ep_config.mok_budget_field
             raise RuntimeError(
                 f"moe_backend='mok' sized its buffers to {capacity} tokens per rank from the run's declared budget "
-                f"(max_length x the training batch's rows, or the eval batch's where eval_strategy or eval_on_start "
-                f"schedules an evaluation), but a forward carried {x.shape[0]}. Raise max_length to the longest row "
+                f"({field} x the training batch's rows, or the eval batch's where eval_strategy or eval_on_start "
+                f"schedules an evaluation), but a rank's forward carried {carried}. Raise {field} to the longest row "
                 f"the run feeds, keep an unscheduled evaluation's batch within the training batch's rows, and under "
                 f"packed GRPO lower packed_microbatch_tokens."
             )
         group = self._ep_config.dispatch_ep_group
         return _MoKFn.apply(x, router_weights, top_experts, capacity, group, self._num_experts, mxfp8, *banks)
+
+    def _largest_forward(self, x: torch.Tensor, top_k: int) -> int:
+        """COLLECTIVE over the EP group on a forward's first MoE layer; the rest reuse its answer, as DeepEP's capacity
+        does. The most tokens any rank carries, so a forward past the buffers raises on every rank: a rank that raised
+        alone would leave its peers waiting in MoK's exchange."""
+        tokens = x.shape[0]
+        if self._ep_config.ep_group_size == 1:
+            return tokens
+        group = self._ep_config.dispatch_ep_group
+        cached = capacity_scope.lookup(id(group), top_k) if EP_CAPACITY_DEDUP else None
+        if cached is not None:
+            return max(cached, tokens)
+        largest = torch.tensor([tokens], device=x.device, dtype=torch.int64)
+        dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=group)
+        if EP_CAPACITY_DEDUP:
+            capacity_scope.store(group, id(group), top_k, int(largest))
+        return int(largest)
 
     def warm(self, banks: tuple[torch.Tensor, ...], top_k: int, mxfp8: bool = False) -> None:
         """COLLECTIVE over the EP group. One forward and backward over a zero token, so the bank transposes compile and

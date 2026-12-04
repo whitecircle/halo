@@ -5,6 +5,7 @@ adapter hands MoK the layer's experts in MoK's layouts and back (against an eage
 package runs on Blackwell GPUs only)."""
 
 import dataclasses
+import datetime
 import math
 import sys
 import types
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
@@ -19,6 +21,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
 
+from halo.configs.distillation import SDPGArguments
 from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
 from halo.distributed.expert_parallel import mok
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
@@ -28,9 +31,12 @@ from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel import load_rules
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS
+from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.grpo.rounds.packed_rules import reject_undispatchable_budget, resolve_dispatch_ceiling
+from halo.trainers.preference.dpo import DistributedDPOTrainer
 from tests.common.ep_stubs import stubbed_rank_ep_layer
+from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import create_config
 
 BUDGET = {"ep_rows_per_device": 2, "ep_declared_max_length": 4096}
@@ -62,7 +68,9 @@ def test_pure_node_local_ep_with_a_budget_is_accepted(overrides, lowp):
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"world_size": 2, "gpus_per_node": 2, "ep_size": 2}, "expert_parallel_size=2 is not one of"),
+        ({"world_size": 2, "gpus_per_node": 2, "ep_size": 2}, "expert_parallel_size=2, where MoK's tests train"),
+        ({"world_size": 8, "gpus_per_node": 8, "ep_size": 8}, "expert_parallel_size=8, where MoK's tests train"),
+        ({"ep_rows_per_device": 0, "ep_row_length_field": "max_train_row_tokens"}, "and max_train_row_tokens)"),
         ({"world_size": 16, "gpus_per_node": 8, "ep_size": 16}, "spans NVLink domains"),
         ({"world_size": 8, "gpus_per_node": 8, "ep_size": 4, "expert_tp_size": 2}, "expert_tensor_parallel_size=2"),
         ({"ep_size": 1, "cp_size": 4}, "context_parallel_size=4"),
@@ -229,6 +237,55 @@ def test_an_evaluating_run_sizes_mok_buffers_for_its_eval_batch(backend, rows, c
     assert (config.ep_rows_per_device, config.ep_declared_max_length) == (rows, 1024)
     warned = [r.getMessage() for r in caplog.records if "pads every forward" in r.getMessage()]
     assert len(warned) == (backend == "mok") and all("8.0x its own tokens" in message for message in warned)
+
+
+@pytest.mark.parametrize(
+    ("precompute", "rows"), [({"precompute_ref_batch_size": 8}, 16), ({}, 8), ({"precompute_ref_log_probs": False}, 2)]
+)
+def test_a_reference_precompute_is_in_the_mok_budget(precompute, rows):
+    """TRL sweeps the reference at ``precompute_ref_batch_size``, else the split's batch size, with no evaluation
+    scheduled; DPO forwards two rows an example."""
+    training = SimpleNamespace(
+        per_device_train_batch_size=1,
+        per_device_eval_batch_size=4,
+        max_length=4096,
+        eval_strategy="no",
+        **{"precompute_ref_log_probs": True, **precompute},
+    )
+    config = parallelism_config_from_args(
+        ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False),
+        trainer_cls=DistributedDPOTrainer,
+        training_config=training,
+    )
+    assert config.ep_rows_per_device == rows
+
+
+@pytest.mark.parametrize(
+    ("sdpg", "refused"),
+    [
+        ({}, True),
+        ({"sdpg_beta_base": 0.0}, False),
+        ({"sdpg_hint_template": "The answer is known."}, False),
+    ],
+)
+def test_online_sdpg_with_an_unbounded_answer_in_its_teacher_rows_is_refused(sdpg, refused):
+    """The declared budget counts the hint template's literal text and not the answer it inserts."""
+    arguments = SDPGArguments(**{"sdpg_hint_template": "The answer is {answer}.", "sdpg_beta_base": 1.0, **sdpg})
+    training = SimpleNamespace(per_device_train_batch_size=2, max_prompt_length=1024, max_completion_length=1024)
+
+    def build():
+        return parallelism_config_from_args(
+            ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False),
+            trainer_cls=DistributedSDPGTrainer,
+            training_config=training,
+            row_sources=(arguments,),
+        )
+
+    if refused:
+        with pytest.raises(ValueError, match="the answer sdpg_hint_template inserts .* Use moe_backend='deepep'"):
+            build()
+    else:
+        assert build().ep_row_length_field == "max_prompt_length plus max_completion_length"
 
 
 def test_packed_grpo_is_held_to_the_capacity_the_built_config_declares():
@@ -485,7 +542,7 @@ def test_the_adapter_runs_the_layers_experts_through_mok_layouts_and_back(monkey
     banks = tuple(bank.requires_grad_(True) for bank in (*glu, down))
     seed_grad = _bf16_exact(tokens, hidden)
 
-    ep_config = SimpleNamespace(mok_token_capacity=capacity, dispatch_ep_group=None)
+    ep_config = SimpleNamespace(mok_token_capacity=capacity, dispatch_ep_group=None, ep_group_size=1)
     out = mok.MoKExperts(ep_config, experts, hidden)(x, top_experts, router_weights, banks)
     out.backward(seed_grad)
     got = [out.detach(), x.grad, router_weights.grad, *(bank.grad for bank in banks)]
@@ -516,12 +573,33 @@ def test_the_adapter_runs_the_layers_experts_through_mok_layouts_and_back(monkey
     assert config.schedule_capacity_multiplier == mok._schedule_capacity_multiplier(capacity, top_k, 1, experts)
 
 
+def _experts(ep_group_size: int) -> mok.MoKExperts:
+    config = SimpleNamespace(
+        mok_token_capacity=512,
+        mok_budget_field="max_train_row_tokens",
+        ep_group_size=ep_group_size,
+        dispatch_ep_group=None,
+    )
+    return mok.MoKExperts(config, 4, 8)
+
+
 def test_a_forward_past_the_capacity_raises_before_any_kernel(monkeypatch):
     monkeypatch.setattr(mok, "_mok", lambda: pytest.fail("the over-capacity forward reached MoK"))
-    with pytest.raises(RuntimeError, match="sized its buffers to 512 tokens per rank .* a forward carried 513"):
-        mok.MoKExperts(SimpleNamespace(mok_token_capacity=512), 4, 8)(
-            torch.zeros(513, 8), torch.zeros(513, 2, dtype=torch.long), torch.zeros(513, 2), ()
-        )
+    message = "sized its buffers to 512 tokens per rank .* forward carried 513. Raise max_train_row_tokens"
+    with pytest.raises(RuntimeError, match=message):
+        _experts(1)(torch.zeros(513, 8), torch.zeros(513, 2, dtype=torch.long), torch.zeros(513, 2), ())
+
+
+def _forward_on_rank(rank: int) -> None:
+    tokens = 513 if rank == 0 else 8
+    with pytest.raises(RuntimeError, match="a rank's forward carried 513"):
+        _experts(2)(torch.zeros(tokens, 8), torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2), ())
+    dist.barrier()
+
+
+def test_every_rank_raises_when_one_ranks_forward_passes_the_capacity():
+    """A rank that raised alone would leave its peers waiting in MoK's exchange."""
+    run_gloo_ranks(_forward_on_rank, 2, pg_timeout=datetime.timedelta(seconds=60))
 
 
 if __name__ == "__main__":
