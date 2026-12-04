@@ -39,7 +39,7 @@ TOKEN_SLOTS = (0, 1, -1)
 TOKENS = (8, 300, 700)
 # Relative error of the expert output with LoRA against the reference, which models both GEMMs' MXFP8 inputs: the base
 # output alone is 1.4% off it (the kernels' approximate sigmoid and tanh round some activations to other MXFP8 steps).
-# The deltas are 10% to 40% of the output, so one dropped, or B's gate and up rows taken in the wrong order, fails.
+# The deltas are 8% to 37% of the output, so one dropped, or B's gate and up rows taken in the wrong order, fails.
 TOLERANCE = 0.02
 
 

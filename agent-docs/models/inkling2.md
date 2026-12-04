@@ -141,20 +141,20 @@ On SM100-family Blackwell GPUs, vLLM's quantized experts hold their rows tile-pa
 
 Three Triton kernels carry it: one maps the layout rows to their tokens and experts, one recomputes the activation of the routed rows with the quantizing kernel's arithmetic, and the grouped GEMM masks each row to its adapter slot, so every slot's adapters, stored side by side, take one shrink and one expand per projection. The trainer sends each layer's experts as `mlp.experts.w13_weight` (`lora_A` `[E, r, H]`, `lora_B` `[E, 2I, r]`, rows alternating gate and up as in the checkpoint) and `mlp.experts.w2_weight` (`[E, r, I]`, `[E, H, r]`).
 
-Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py`. GPU validation of this pin is pending.
+Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py --bench`.
 
-Measured on the earlier Inkling 2 build, on the MXFP8 experts at Inkling-2-Small's shapes, with two adapter slots (r8, r16) and tokens on each slot and on none, the check found the output with LoRA at most 1.6% off the reference, the same as the base output alone (1.4%), with deltas of 8% to 37% of the output. Without the down delta the output was 8% to 9% off, which failed the check.
+The maintainer's check at `b03c413` passed on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
 
-On the earlier Inkling 2 build, one B300 ran an expert-layer forward with two r16 slots:
+Two runs on that B300 measured the following expert-layer forward times with slots r8 and r16:
 
 | Tokens | Base | With LoRA |
 |---|---|---|
-| 8 | 0.42 ms | 0.64 ms (+50%) |
-| 256 | 2.02 ms | 2.47 ms (+22%) |
-| 2048 | 2.27 ms | 3.26 ms (+44%) |
-| 8192 | 3.03 ms | 5.04 ms (+67%) |
+| 8 | 0.40 ms | 0.61 to 0.62 ms (+51%, +54%) |
+| 256 | 2.00 to 2.02 ms | 2.45 to 2.47 ms (+22%, +23%) |
+| 2048 | 2.24 to 2.25 ms | 3.26 to 3.27 ms (+45%, +46%) |
+| 8192 | 3.02 to 3.20 ms | 5.08 to 5.22 ms (+73%, +59%) |
 
-The four LoRA grouped GEMMs take most of the added time (0.19 ms at 8 tokens, 1.67 ms at 8192), then the activation recompute (0.28 ms at 8192).
+In one profiler run, the four LoRA grouped GEMMs took 0.21 ms at 8 tokens and 1.81 ms at 8192; the activation recompute took 0.29 ms at 8192.
 
 ## Inkling-2-Mini
 
@@ -185,6 +185,8 @@ One full-attention layer at Inkling-2-Small's shape (48 query and 8 KV heads of 
 Environmental GRPO on DAPO-Math-17k, expert LoRA r8, 8× B300 (two vLLM TP2 engines, EP4 trainer), 32 prompts × 8 samples of up to 4,096 tokens, `packed_microbatch_tokens: 8192`: a step takes 322 s on-policy (rollout 125 s, adapter sync 15 s, forward and backward about 200 s) and 194 s with `enable_prefetch: true`, whose rollout overlaps the previous step's training, so its samples come from the policy one step back. Both are measured on steps 2–4.
 
 Inkling-2-Small, LoRA r16 on attention q/k/v/o and the experts, 4× B300 at EP4 with `frozen_quantized_experts`: the load takes about 17 s per rank from local disk. Over 150 steps GSM8K held-out loss goes from 0.549 to 0.136, ARC-Challenge `acc_norm` from 0.777 to 0.779 and HellaSwag (1k) `acc_norm` from 0.752 to 0.756.
+
+The example runs below used the Halo 1.3.0rc2 training image and were measured on `halo:vllm-0.1.dev25249` for serving.
 
 The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 on two B300s, beside a two-B300 server. The run set `drop_degenerate_groups: false` and no `max_train_row_tokens`, so every turn row trained. Its largest packed micro-batch, 8,172 tokens, peaked at 226.9 GiB allocated of 267.7 (239.4 GiB in `nvidia-smi`). Over steps 2–16 a step took 12.2–52.5 s, the sum of its [`phase_time`](../training-methods/async-grpo/monitoring.md#phase-times) keys: the rollout 4.3–35.9 s, training 3.5–14.6 s (`loss_forward_s` plus `micro_step_s`) and the adapter sync 2.4–2.8 s.
 
