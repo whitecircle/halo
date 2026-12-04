@@ -170,7 +170,31 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 - **Every call counted.** A looped layer's EP block dispatches and combines once per pass, and under gradient checkpointing each call is its own frame, which the backward replays once (`tests/cpu/parallelism/test_ep_gc_replay.py`). The expert-load counts add every pass: a looped layer's row of `moe_expert_token_counts.json` sums to tokens × `top_k` × 3, and the record names each layer's passes (`passes_per_layer`, [Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)). The FLOPs model counts a parameter once per call and the attention layout a looped layer once per pass (`halo/models/introspection/loops.py`), so MFU charges the 48 layer calls.
 - **FSDP2.** A later pass hands each looped layer its messages as an fp32 positional input. The looped layer classes declare it (`_fp32_interlayer_residual`, as Zaya's layer does), so the wrap leaves its forward-input cast off and the messages stay fp32, as on one process. A ZeRO-2 unit never pairs a looped layer with an unlooped one, since its hooks gather at the first layer and reduce after the last (`tests/cpu/parallelism/test_fsdp2_inkling2_loop.py`).
 - **Packing.** The relative-flex kernel and the convolution patches keep each packed document apart on Mini as on Small, and `inkling2_relative_flex` warms Mini's attention classes at load. `tests/cpu/models/test_inkling2_relative_flex.py` and its GPU row run both families.
-- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay and adapter sync are refused too: a replayed selection would need one per pass, and no engine run has served Mini's adapters. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay is refused because a replayed selection would need one per pass. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+
+Mini's attention LoRA uses environmental GRPO's `rollout_adapter_sync` on the same `halo:vllm-0.34.0rc1.dev1133` image as Small. The server keeps the release as its base and loads each adapter from the shared `rollout_adapter_dir`. Full-weight sync, online GRPO, SGLang and expert LoRA are refused. Loop message-gate LoRA (`q/k/v/mlp_message_gate.down_proj`) is refused by adapter sync and engine-adapter export because vLLM stores those controllers as plain parameters without LoRA wrappers. The attention targets and saved-adapter export follow [LoRA](#lora) and [Serving a saved adapter](#serving-a-saved-adapter).
+
+The [environmental-GRPO recipe](../../examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora.yaml) uses EP1 over bf16 experts and the release's fixed three passes. Download, serve and train through the existing Inkling 2 targets:
+
+```bash
+make build-vllm-inkling2        # the shared Small and Mini image
+make up-vllm-inkling2-mini     # download Mini once, serve on GPU 1
+make train-inkling2-mini       # attention LoRA at EP1 on GPU 0
+```
+
+`INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES` override those separate devices on the corresponding target. The release and adapter directories, server port and shared mount follow [Rollouts](#rollouts). The B300 results in [Measured](#measured) cover Small only.
+
+A synthetic integration run at Halo `b50c532` shared one B200 between the EP1 trainer and the vLLM server. The server used the shared Inkling 2 build, based on upstream digest `sha256:7a46a81f0539b4a1b407fe2c29abbe0b130eeee4e4597f4ed357863af9e36086`. The rank-16 adapter targeted only `k_proj` on looped layers 6–17. On the fixed row's 20 scored tokens, the zero adapter reproduced the base server scores exactly and the trainer/server mean absolute log-prob gap was 0.120 nats per token. All three trained updates changed the served scores.
+
+| Step | Step wall time | Adapter sync | Trainer shift from step 0 | Server shift from step 0 |
+|---:|---:|---:|---:|---:|
+| 1 | 84.0 s | 0.562 s | 0.069 nats/token | 0.093 nats/token |
+| 2 | 27.2 s | 0.563 s | 0.042 nats/token | 0.112 nats/token |
+| 3 | 27.6 s | 0.554 s | 0.094 nats/token | 0.228 nats/token |
+
+A repeat test at the same commit and digest used the saved adapter that failed an earlier score check. The largest mean gap between 16 identical requests was 0.0395 nats per token with the default LoRA reduction and 0 with a single-partition shrink kernel (`split_k=1`).
+
+A fresh synthetic 16-step run at the same commit and digest used that opt-in shrink setting and four prompt groups per optimizer step. The zero adapter again reproduced the base server's scores exactly, with a trainer/server gap of 0.120 nats per token. All 16 trained adapter publications changed the served scores, and repeated requests agreed at every publication. Syncs took 0.527–0.587 s. The first optimizer step took 86.4 s, and the remaining steps took 21.4–29.4 s. EP2 adapter sync over frozen quantized experts has not run.
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 

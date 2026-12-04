@@ -120,7 +120,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | GLM-5 Next | Yes | Yes | Not run | Not run: the weight-push test has rows for a tiny GLM-5 Next checkpoint on both engines, and none has run against a live server |
 | Qwen3.8-Flash-Next | Yes | Yes, from this repo's image only | Not run | On 1.3.0rc2, tiny composite checkpoints on both engines at two ranks: an exact weight push. No GRPO run on the release checkpoint |
 | Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Inkling-2-Small on this image, 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 rounds each; 5 steps per run carried gradients ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
-| Inkling-2-Mini | No: its spec lists no adapter-sync backend, as no engine run has served it | No | No | |
+| Inkling-2-Mini | Attention adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Synthetic 3- and 16-step runs passed at EP1 on one B200. EP2 adapter sync has not run. No weight push, expert LoRA or online GRPO ([Mini](../agent-docs/models/inkling2.md#inkling-2-mini) ↗) |
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
 
 A MoE with no family in this table, such as full GLM-4.5 or GLM-4.7 (`glm4_moe`), has
@@ -230,7 +230,7 @@ advanced parallelism. What each family is for:
 | GLM-4 MoE Lite | Yes | Yes | Yes | Yes | Yes | PP on tiny models only |
 | Laguna S / XS 2.1 | Yes | Yes | No | No | Yes | ETP and PP on tiny models only; on SDPA, so use `packing`, not `padding_free` |
 | Inkling-Small | Yes | Yes | No | No | Yes | multimodal MoE; LoRA and PP on tiny models only; PP takes the text tower, no packing |
-| Inkling-2-Mini | Yes | Yes | No | No | No | Inkling-2-Small's layers with layers 6–17 looped three times per forward. The release trains as LoRA on one card at EP1 over bf16 experts, or over frozen NVFP4/MXFP8 experts at EP ≥ 2, and no rollout engine serves it ([details](../agent-docs/models/inkling2.md#inkling-2-mini) ↗) |
+| Inkling-2-Mini | Yes | Yes | No | No | No | Inkling-2-Small's layers with layers 6–17 looped three times per forward. The release trains as LoRA on one card at EP1 over bf16 experts, or over frozen NVFP4/MXFP8 experts at EP ≥ 2. Synthetic 3- and 16-step runs with vLLM attention adapter sync passed at EP1 on the shared image ([details](../agent-docs/models/inkling2.md#inkling-2-mini) ↗) |
 | Inkling-2-Small | Yes | Yes | No | No | No | runs its own FlexAttention kernel on CUDA; the quantized-only release trains as LoRA over frozen NVFP4/MXFP8 experts at EP ≥ 2, run at EP4 on B300; ETP is refused over the frozen experts, so the release takes none; full fine-tuning and ETP run on tiny bf16 models only ([details](../agent-docs/models/inkling2.md) ↗) |
 | Gemma 4 MoE | Yes | Yes | No | No | No | no router balancing; LoRA adapts the language model only |
 | Bailing MoE / Ling | Yes | Yes | Yes | No | No | EP covers Ling 2.0, Ling 3.0 and Ring; CP on Ling 2.0 only, and EP+CP on a tiny-model LoRA test only |

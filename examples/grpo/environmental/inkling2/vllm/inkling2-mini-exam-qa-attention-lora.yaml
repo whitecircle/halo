@@ -1,0 +1,51 @@
+# Mini attention-adapter environmental GRPO, fixed three passes, EP1 over frozen bf16 experts.
+# Separate server and trainer GPUs: make up-vllm-inkling2-mini (GPU 1), then make train-inkling2-mini (GPU 0).
+# The server uses the shared image from make build-vllm-inkling2.
+# agent-docs/models/inkling2.md#inkling-2-mini
+
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+expert_parallel_size: 1
+moe_balancing: none
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+environment_type: exam_qa
+max_turns: 2
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters  # make passes its shared, per-server directory
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 4
+max_concurrent_rollouts: 8
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 512
+rollout_reasoning_end_token: "<|end_message|>"
+enable_prefetch: false
+
+dataset:
+- TIGER-Lab/WebInstruct-verified
+test_size: 0.01
+prompt_field: question
+max_prompt_length: 256
+num_generations: 8
+beta: 0.0
+loss_type: dapo
+scale_rewards: batch
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+use_chunked_grpo_logprobs: true
+loss_forward_importance_weights: true
+max_train_row_tokens: 1536
+learning_rate: 2.0e-05
+lr_scheduler_type: constant
+max_steps: 3
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+output_dir: checkpoints/env-grpo-inkling2-mini-attention-lora
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
