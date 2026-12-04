@@ -1879,6 +1879,32 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
         create_policies_main()
     assert "connection refused" in str(prewrite_exc.value) and "incomplete" not in str(prewrite_exc.value)
 
+    # When a detach response is lost and reattach also fails, the exit line names delete/reattach instead of rerun.
+    monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_a", "--policies", str(policy_file)])
+    with _PolicyApi({"p_sql": _policy("SQL injection", "S1")}, [_halo_condition("p_sql")]) as api:
+
+        def fail_detach_and_reattach_client(**kwargs):
+            def transport_handler(request: httpx2.Request) -> httpx2.Response:
+                response = api._handle(request)
+                if request.url.path == "/api/condition/update":
+                    raise httpx2.ReadTimeout("lost response", request=request)
+                return response
+
+            return orig_client(
+                **kwargs,
+                max_retries=0,
+                http_client=httpx2.Client(transport=httpx2.MockTransport(transport_handler)),
+            )
+
+        monkeypatch.setattr(wc, "WhiteCircle", fail_detach_and_reattach_client)
+        with pytest.raises(SystemExit) as detach_exc:
+            create_policies_main()
+    detach_err = capsys.readouterr().err
+    detach_msg = str(detach_exc.value)
+    assert "p_sql" in detach_err and "warning:" in detach_err
+    assert "delete or reattach" in detach_msg and "warning" in detach_msg
+    assert "rerun to restore it" not in detach_msg
+
 
 @pytest.mark.parametrize(
     ("verdict", "reason"),

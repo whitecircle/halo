@@ -291,7 +291,13 @@ def _prepare_sync(client: WhiteCircle, environment_id: str, sets: dict[str, list
     return _PreparedSync(set_specs=set_specs, specs=specs, condition=condition, plan=plan)
 
 
-def _apply_sync(client: WhiteCircle, environment_id: str, prepared: _PreparedSync) -> dict[str, list[str]]:
+def _apply_sync(
+    client: WhiteCircle,
+    environment_id: str,
+    prepared: _PreparedSync,
+    *,
+    detached_ids: list[str] | None = None,
+) -> dict[str, list[str]]:
     set_specs, specs, condition, plan = prepared
     stale = set(plan.replaced.values())
     if stale:
@@ -312,6 +318,8 @@ def _apply_sync(client: WhiteCircle, environment_id: str, prepared: _PreparedSyn
                 if surviving:
                     client.conditions.update(condition.id, policy_ids=[*kept, *surviving])
             except Exception as reattach_error:
+                if detached_ids is not None:
+                    detached_ids.extend(surviving)
                 print(
                     f"warning: failed to reattach surviving policies {surviving} to {CONDITION_NAME!r} "
                     f"({reattach_error}); the next run may refuse them as foreign",
@@ -361,6 +369,17 @@ def sync(
     return _apply_sync(client, environment_id, prepared)
 
 
+def _write_failure_suffix(*, writing: bool, detached_ids: Sequence[str]) -> str:
+    if detached_ids:
+        return (
+            f" (condition {CONDITION_NAME!r} left policies detached; delete or reattach "
+            "the ids listed in the warning above)"
+        )
+    if writing:
+        return f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)"
+    return ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--environment-id", required=True, help="White Circle environment the policies attach to")
@@ -402,6 +421,7 @@ def main() -> None:
             ) from None
         raise SystemExit(message) from None
     writing = False
+    detached_ids: list[str] = []
     try:
         with client:
             region = _resolve_region(client, args.region)
@@ -411,12 +431,12 @@ def main() -> None:
             else:
                 plan = prepared.plan
                 writing = bool(plan.replaced or plan.updated or plan.created or plan.condition_action != "keep")
-                outcome = _apply_sync(client, args.environment_id, prepared)
+                outcome = _apply_sync(client, args.environment_id, prepared, detached_ids=detached_ids)
     except wc.APIError as e:
-        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
+        suffix = _write_failure_suffix(writing=writing, detached_ids=detached_ids)
         raise SystemExit(f"{e.request.method} {e.request.url.path}: {e}{suffix}") from None
     except wc.WhiteCircleError as e:
-        suffix = f" (condition {CONDITION_NAME!r} may be incomplete; rerun to restore it)" if writing else ""
+        suffix = _write_failure_suffix(writing=writing, detached_ids=detached_ids)
         raise SystemExit(f"{e}{suffix}") from None
     if isinstance(outcome, SyncPlan):
         print(f"condition {CONDITION_NAME}: {outcome.condition_action}")
