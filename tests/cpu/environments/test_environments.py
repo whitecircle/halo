@@ -568,13 +568,12 @@ def test_parse_react_output_reads_the_arguments_to_their_closing_bracket(action,
         ('calculate(\n    expression="1+1", # don\'t change this\n)', "2 (it's two)"),
         ('calculate(\n    expression="1+1",  # the \'90s way\n)', "2 (it's two)"),
         ("web_search(query=O'Reilly)", "A publisher (that's the answer)"),
-        ("web_search(query=C#)", "1) a language"),
     ],
-    ids=["apostrophe-in-comment", "quote-in-comment", "apostrophe-in-unquoted-value", "hash-in-unquoted-value"],
+    ids=["apostrophe-in-comment", "quote-in-comment", "apostrophe-in-unquoted-value"],
 )
 def test_parse_react_output_reads_a_final_answer_after_a_stray_quote_in_a_call(action, answer):
-    """A quote in a comment, or a quote or ``#`` inside an unquoted word, opens nothing: read as a string or a comment,
-    it would carry the search for the call's close past the Final Answer line, which the call would then hide."""
+    """A quote in a comment or inside an unquoted word opens nothing: read as a string, it would carry the search for
+    the call's close past the Final Answer line, which the call would then hide."""
     step = parse_react_output(f"Thought: t\nAction: {action}\nFinal Answer: {answer}")
     assert step.final_answer == answer
 
@@ -590,7 +589,7 @@ def test_parse_react_output_reads_a_final_answer_after_a_call_left_open(action):
 
 
 def test_parse_react_output_reads_no_label_inside_a_json_action():
-    """An escaped quote stays inside its string, so the raw line break after it is still inside the arguments."""
+    """An escaped quote stays inside its string, so the raw line break after it is still inside the string."""
     step = parse_react_output(
         'Thought: t\nAction: {"name": "python", "arguments": {"code": "s = \\"(\\"\nanswer: 4"}}'
     )
@@ -621,12 +620,13 @@ def test_parse_react_output_reads_labels_after_a_multi_line_call(after, parsed):
         ('calculate: expression="1+1"', ("calculate", {"expression": "1+1"})),
         ("list_files", ("list_files", {})),
         ("web_search(query=O'Reilly)", ("web_search", {"query": "O'Reilly"})),
+        ("web_search(query=C#)", ("web_search", {"query": "C#"})),
     ],
-    ids=["call", "colon", "bare", "apostrophe-in-unquoted-value"],
+    ids=["call", "colon", "bare", "apostrophe-in-unquoted-value", "hash-in-unquoted-value"],
 )
 def test_parse_react_output_reads_no_label_inside_a_later_call(first, parsed):
-    """A first action spelled without brackets, or with an apostrophe in an unquoted value, still lets the later call's
-    arguments be found."""
+    """A first action spelled without brackets, or with an apostrophe or a ``#`` in an unquoted value, still lets the
+    later call's arguments be found."""
     second = "Action: python(code='''\nanswer: int = 4''')"
     step = parse_react_output(f"Thought: t\nAction: {first}\n{second}")
     assert (step.action, step.action_args, step.final_answer) == (*parsed, None)

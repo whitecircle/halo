@@ -180,7 +180,8 @@ def _join_argument_lines(text: str) -> str:
 
 def parse_react_output(text: str) -> _ReActStep:
     step = _ReActStep()
-    # Labels are read outside call arguments only, so a code line such as ``answer: int = 4`` stays code.
+    # Labels are read outside the string literals of call arguments, so a code line such as ``answer: int = 4``
+    # stays code.
     label_text = _join_argument_lines(text)
 
     thought_match = _THOUGHT_RE.search(label_text)
