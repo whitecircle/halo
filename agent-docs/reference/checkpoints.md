@@ -242,11 +242,11 @@ from a config the load reads from the checkpoint itself, and the default embeddi
 sentence-transformers loads. A new writer that serializes a training run's config needs `config_export_ready` too;
 `finalize_exported_config` does not apply it.
 
-Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training
-(independent FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save,
-whose dropped original leaves the other half its own key), so when the saved `lm_head` and
-`embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false` on every
-level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
+Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training (independent
+FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save, whose dropped
+original leaves the other half its own key; one copy both halves share is written once and stays tied), so when the
+saved `lm_head` and `embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false`
+on every level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
 
 ## Hub model card
 
@@ -476,7 +476,9 @@ defeats. The resume's selection matches, so it restores the added rows. When an 
 head tensors, the resume keeps this run's added rows with a warning: the saving run kept its own at the same
 mean-resize init, so they differ only by the random draw. It still refuses any other tensor the file lacks. A tied pair is written under one name in the gathered file and under both in the others, each name its own
 copy (`write_adapter_file`: safetensors refuses two keys over one storage); the resume takes a tied tensor's value
-from whichever name the file holds. The PEFT runs whose saves would still drop added rows are refused at
+from whichever name the file holds. A `modules_to_save` copy two wrappers share (`ensure_weight_tying`) is the
+exception: every file writes it under each wrapper's key, since PEFT's load reads every wrapper's key, while the
+gather still resolves it once. The PEFT runs whose saves would still drop added rows are refused at
 construction (`reject_unsaved_grown_vocabulary`): accelerate-managed FSDP (the base Trainer saves with PEFT's own
 check), and LoRA on one layer of an untied embedding pair (PEFT then saves only adapted layers' base weights).
 
