@@ -55,17 +55,17 @@ def _datasets_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
 
 
+def _without_images_column(group: dict) -> dict:
+    del group["images"]
+    return group
+
+
 def _path_part_group(tmp_path) -> dict:
     """An image as a path part inside the prompt, with no images column."""
     path = tmp_path / "image.png"
     noise_image(0).save(path)
     group = _without_images_column(image_group())
     group["prompt"][0]["content"].insert(0, {"type": "image", "path": str(path)})
-    return group
-
-
-def _without_images_column(group: dict) -> dict:
-    del group["images"]
     return group
 
 

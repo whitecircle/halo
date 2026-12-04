@@ -21,7 +21,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.collectives import barrier
 from tests.common.datasets import digit_image
-from tests.common.distributed import shared_scratch_dir
+from tests.common.distributed import shared_output_dir, shared_scratch_dir
 from tests.common.harness import gpu_test_main
 from tests.common.models import QWEN3_6_MOE_35B, QWEN3_VL_2B
 from tests.common.offline_grpo import offline_grpo_config, offline_grpo_trainer
@@ -129,7 +129,7 @@ def run(ctx):
         attn_implementation="flash_attention_2",
     )
     args = offline_grpo_config(
-        ctx.output_dir,
+        shared_output_dir(ctx),
         steps=STEPS,
         save_steps=STEPS,
         seed=0,
