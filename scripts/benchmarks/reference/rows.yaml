@@ -47,7 +47,9 @@
 #               weight-sync row checks instead workload (every launch ran the same arguments), reward, logprob_gap
 #               (the trainer-engine gap) and generation_length (window means over the measured steps, each against
 #               the base's launches). Every repeat of a training row, either side, must also log a finite loss at
-#               every step (finite_loss), whatever checks lists.
+#               every step (finite_loss), whatever checks lists. Every training launch records the parameters each
+#               training step's optimizer steps ran over while they held a gradient (update), which the result block
+#               prints and no row judges.
 #   fits        memory the docs measured at the row's own settings, with the page, or "Not measured."; a preparation
 #               row gives what its cold runs measured on CPU
 #   status      ready (compare.py runs and checks it) | manual (compare.py prints the row's notes; a person starts the
