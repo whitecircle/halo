@@ -75,23 +75,38 @@ def tokenize_prompt_completions(
     post-processor would emit one, before the prompt is cut by ``truncation_mode``."""
     if joint_boundary:
         prompt_ids, _, completion_ids = _split_jointly(prompt, completions, tokenizer)
+        completion_ids = _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
     else:
         prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-        # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
-        completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-        completion_ids = [
-            tokenizer(
-                text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False
-            )["input_ids"]
-            for text in completions
-        ]
+        completion_ids = tokenize_completions_alone(
+            completions, tokenizer, max_completion_length=max_completion_length, eos_token_ids=eos_token_ids
+        )
 
     if lacks_emitted_bos(prompt_ids, tokenizer):
         prompt_ids = [tokenizer.bos_token_id] + prompt_ids
     if is_bounded_length(max_prompt_length):
         keep_start = truncation_mode == "keep_start"
         prompt_ids = prompt_ids[:max_prompt_length] if keep_start else prompt_ids[-max_prompt_length:]
-    return prompt_ids, _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
+    return prompt_ids, completion_ids
+
+
+def tokenize_completions_alone(
+    completions: Sequence[str],
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    max_completion_length: int | None,
+    eos_token_ids: frozenset[int],
+) -> list[list[int]]:
+    """Each completion tokenized on its own, as a stored rollout was sampled, then closed and cut to the budget."""
+    # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
+    completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
+    completion_ids = [
+        tokenizer(text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False)[
+            "input_ids"
+        ]
+        for text in completions
+    ]
+    return _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
 
 
 def tokenize_completions_jointly(

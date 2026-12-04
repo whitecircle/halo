@@ -10,8 +10,10 @@ import torch
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.tuners.tuners_utils import BaseTunerLayer
+from peft.utils.other import ModulesToSaveWrapper
 from torch import nn
 
+from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.kernels.head_logprobs import LowRankDelta, chunked_head_logprobs
 from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -110,8 +112,9 @@ def _active_adapters(tuner: LoraLinear) -> list[str]:
 
 @dataclass(frozen=True)
 class OutputEmbedding:
-    """A model's output embedding as :class:`HeadProjector` reads it: the base linear, the plain LoRA layer wrapping it
-    (``None`` without one) and the family's head transform. Holds modules, never tensors, so it outlives a step."""
+    """A model's output embedding as :class:`HeadProjector` reads it: a plain linear or a stateful
+    ``ModulesToSaveWrapper``, the plain LoRA layer wrapping it (``None`` without one), and the family's head transform.
+    Holds modules, never tensors, so it outlives a step."""
 
     linear: nn.Module
     tuner: LoraLinear | None
@@ -169,21 +172,43 @@ def _head_tuner(model: nn.Module, head: nn.Module) -> BaseTunerLayer | None:
 
 
 def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> OutputEmbedding:
-    """Raises on an output embedding whose PEFT layer :class:`HeadProjector` does not reproduce. Reads module types
-    only, so every rank reaches the same verdict."""
+    """Refuse an output head whose forward :class:`HeadProjector` cannot reproduce, including PEFT variants.
+    Reads module types and forward identity only, so every rank reaches the same verdict."""
     base = base_transformers_model(model)
     head = base.get_output_embeddings()
     if head is None:
         raise ValueError(f"{type(base).__name__} reports no output embedding (get_output_embeddings() is None).")
+    if isinstance(head, ModulesToSaveWrapper):
+        # Keep the wrapper: its weight follows the adapter state at projection time.
+        for candidate in (head.original_module, *head.modules_to_save.values()):
+            if not isinstance(candidate, nn.Linear) or (
+                getattr(candidate.forward, "__func__", None) is not nn.Linear.forward
+                and not runs_local_forward(candidate)
+            ):
+                raise ValueError(
+                    f"Chunked head projection cannot reproduce the {type(candidate).__name__} output embedding "
+                    "inside ModulesToSaveWrapper. Use an unmodified plain Linear lm_head, or set "
+                    "use_chunked_dpo_logprobs, use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
+                )
     tuner = _head_tuner(base, head)
-    if tuner is None:
-        return OutputEmbedding(head, None, transform)
-    if type(tuner) is not LoraLinear:
+    if tuner is not None and type(tuner) is not LoraLinear:
         raise ValueError(
             f"The output embedding is wrapped by a PEFT {type(tuner).__name__}, and the chunked head projection "
             f"adds only a plain LoRA Linear's delta. Use a plain LoraConfig on lm_head, or remove lm_head from "
             f"lora_target_modules."
         )
+    linear = head if tuner is None else tuner.get_base_layer()
+    if not isinstance(linear, ModulesToSaveWrapper) and (
+        not isinstance(linear, nn.Linear)
+        or (getattr(linear.forward, "__func__", None) is not nn.Linear.forward and not runs_local_forward(linear))
+    ):
+        raise ValueError(
+            f"Chunked head projection cannot reproduce the {type(linear).__name__} output embedding. "
+            "Use an unmodified plain Linear lm_head, or set use_chunked_dpo_logprobs, "
+            "use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
+        )
+    if tuner is None:
+        return OutputEmbedding(linear, None, transform)
     variants = [adapter for adapter in _active_adapters(tuner) if adapter in tuner.lora_variant]
     if variants:
         raise ValueError(
@@ -192,4 +217,4 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
             f"only the plain low-rank delta. Use a plain LoRA on lm_head (use_dora: false), or remove lm_head from "
             f"lora_target_modules."
         )
-    return OutputEmbedding(tuner.get_base_layer(), tuner, transform)
+    return OutputEmbedding(linear, tuner, transform)

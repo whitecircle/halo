@@ -71,7 +71,7 @@ A resume with the 1.3.0rc2 run's own YAML stops earlier, at the PEFT target chec
 Environmental GRPO trains LoRA on the release and serves it to vLLM as an adapter (`rollout_adapter_sync`). The server loads the release, NVFP4/MXFP8 experts included, and takes each adapter version by path; the trainer never pushes the base and forms no NCCL group with it ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). Two GPUs serve and two train:
 
 ```bash
-make build-vllm-inkling2  # halo:vllm-0.1.dev25249, the vLLM tag that serves Inkling 2
+make build-vllm-inkling2  # halo:vllm-0.34.0rc1.dev1133, the vLLM tag that serves Inkling 2
 make up-vllm-inkling2      # download the release once, serve it on GPUs 2,3
 make train-inkling2        # the trainer on GPUs 0,1, through halo launch
 ```
@@ -96,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental examples/grpo/environmen
   --nproc 2 --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
 ```
 
-The server is `halo:vllm-0.1.dev25249`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
+The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
 
 The configs set five things for this model:
 
@@ -135,22 +135,24 @@ A padded micro-batch forwards every row at the width of the widest prompt plus t
 
 ### Expert LoRA on the quantized experts
 
-vLLM's quantized experts hold their rows tile-padded and grouped by expert, and the image's bf16 grouped GEMM adds the gate/up delta to the w13 output before the quantizing SwiGLU reads it. The down branch recomputes that SwiGLU in bf16 and adds its delta to the w2 output before the combine. 
+On SM100-family Blackwell GPUs, vLLM's quantized experts hold their rows tile-padded and grouped by expert, and the image's bf16 grouped GEMM adds the gate/up delta to the w13 output before the quantizing SwiGLU reads it. The down branch recomputes that SwiGLU in bf16 and adds its delta to the w2 output before the combine. Other quantized expert backends, including Hopper's Humming path, refuse expert LoRA.
 
 Three Triton kernels carry it: one maps the layout rows to their tokens and experts, one recomputes the activation of the routed rows with the quantizing kernel's arithmetic, and the grouped GEMM masks each row to its adapter slot, so every slot's adapters, stored side by side, take one shrink and one expand per projection. The trainer sends each layer's experts as `mlp.experts.w13_weight` (`lora_A` `[E, r, H]`, `lora_B` `[E, 2I, r]`, rows alternating gate and up as in the checkpoint) and `mlp.experts.w2_weight` (`[E, r, I]`, `[E, H, r]`).
 
-On the MXFP8 experts at Inkling-2-Small's shapes, with two adapter slots (r8, r16) and tokens on each slot and on none, the image's GPU check (`docker run --gpus 1 --entrypoint python3 halo:vllm-0.1.dev25249 /opt/halo/verify_inkling2_expert_lora.py`) finds the output with LoRA at most 1.6% off the reference, the same as the base output alone (1.4%), with deltas of 8% to 37% of the output. Without the down delta the output is 8% to 9% off, which fails the check.
+Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py --bench`.
 
-One expert-layer forward on one B300, two r16 slots:
+The check passed at `b03c413` on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
+
+Two runs on that B300 measured the following expert-layer forward times with slots r8 and r16:
 
 | Tokens | Base | With LoRA |
 |---|---|---|
-| 8 | 0.42 ms | 0.64 ms (+50%) |
-| 256 | 2.02 ms | 2.47 ms (+22%) |
-| 2048 | 2.27 ms | 3.26 ms (+44%) |
-| 8192 | 3.03 ms | 5.04 ms (+67%) |
+| 8 | 0.40 ms | 0.61 to 0.62 ms (+51%, +54%) |
+| 256 | 2.00 to 2.02 ms | 2.45 to 2.47 ms (+22%, +23%) |
+| 2048 | 2.24 to 2.25 ms | 3.26 to 3.27 ms (+45%, +46%) |
+| 8192 | 3.02 to 3.20 ms | 5.08 to 5.22 ms (+73%, +59%) |
 
-The four LoRA grouped GEMMs take most of the added time (0.19 ms at 8 tokens, 1.67 ms at 8192), then the activation recompute (0.28 ms at 8192).
+In one profiler run, the four LoRA grouped GEMMs took 0.21 ms at 8 tokens and 1.81 ms at 8192; the activation recompute took 0.29 ms at 8192.
 
 ## Inkling-2-Mini
 
@@ -182,10 +184,27 @@ Environmental GRPO on DAPO-Math-17k, expert LoRA r8, 8× B300 (two vLLM TP2 engi
 
 Inkling-2-Small, LoRA r16 on attention q/k/v/o and the experts, 4× B300 at EP4 with `frozen_quantized_experts`: the load takes about 17 s per rank from local disk. Over 150 steps GSM8K held-out loss goes from 0.549 to 0.136, ARC-Challenge `acc_norm` from 0.777 to 0.779 and HellaSwag (1k) `acc_norm` from 0.752 to 0.756.
 
+The next two example runs used the Halo 1.3.0rc2 training image and were measured on `halo:vllm-0.1.dev25249` for serving.
+
 The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 on two B300s, beside a two-B300 server. The run set `drop_degenerate_groups: false` and no `max_train_row_tokens`, so every turn row trained. Its largest packed micro-batch, 8,172 tokens, peaked at 226.9 GiB allocated of 267.7 (239.4 GiB in `nvidia-smi`). Over steps 2–16 a step took 12.2–52.5 s, the sum of its [`phase_time`](../training-methods/async-grpo/monitoring.md#phase-times) keys: the rollout 4.3–35.9 s, training 3.5–14.6 s (`loss_forward_s` plus `micro_step_s`) and the adapter sync 2.4–2.8 s.
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-The two examples as shipped, with the row cap and with degenerate groups dropped, also ran 16 steps each on the same GPUs. No row went over the cap, and `nvidia-smi` peaked at 227.7 GiB with attention LoRA and 244.5 GiB with expert LoRA.
+Each shipped example also ran 16 rounds against the server image built at `b03c413` (`halo:vllm-0.34.0rc1.dev1133`) on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 from the 1.3.0 Blackwell image with this branch's tree. The containers ran offline on a local copy of WebInstruct-verified's parquet.
+
+The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
+
+One run per mode, timings from steps 2–16:
+
+| Measurement | Attention LoRA | Expert LoRA |
+|---|---|---|
+| Step, sum of `phase_time` keys | 11.3 to 56.8 s | 21.0 to 87.9 s |
+| Rollout | 4.5 to 36.0 s | 7.5 to 61.8 s |
+| Training, `loss_forward_s` + `micro_step_s` | 2.5 to 22.0 s | 2.5 to 20.5 s |
+| Adapter sync | 2.5 to 3.0 s | 7.2 to 11.5 s |
+| Trainer peak, higher of its two GPUs | 234.4 GiB | 250.4 GiB |
+| Server peak per GPU | 225.8 GiB | 225.1 GiB |
+
+The peaks are `nvidia-smi` samples read every five seconds. The expert run's first sync took 18.5 s; the two server start-to-healthy measurements were 454 s and 504 s. The earlier shipped-example trainer peaks were 227.7 GiB and 244.5 GiB on the 1.3.0rc2 image; the difference was not investigated.
 
 CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_block_residual.py`.

@@ -3,7 +3,7 @@
 A rollout server is a **separate inference container**, vLLM 0.32.0 or SGLang 0.5.22, that generates
 the rollouts during RL. The trainer sends prompts over HTTP and pushes updated weights back over a
 per-server NCCL group through the clients in `halo/weight_sync/`; it never imports either engine
-(ABI-incompatible stacks). Inkling 2 is served from a second vLLM tag, `halo:vllm-0.1.dev25249`, and
+(ABI-incompatible stacks). Inkling 2 is served from a second vLLM tag, `halo:vllm-0.34.0rc1.dev1133`, and
 takes adapters by path in place of a weight push ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only;
 [Async GRPO with Environments](../training-methods/async-grpo/README.md) selects the engine with
 `rollout_backend`. Every other server knob is engine-neutral:
@@ -336,7 +336,7 @@ Refused at construction, with the reason in the message:
 - vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
   `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
 - `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
-- native expert LoRA, which only `halo:vllm-0.1.dev25249` serves, on Inkling 2's experts at the attention adapters'
+- native expert LoRA, which only `halo:vllm-0.34.0rc1.dev1133` serves, on Inkling 2's experts at the attention adapters'
   rank and scaling ([Inkling 2](../models/inkling2.md#rollouts))
 - a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags as one), `lora_bias`, `modules_to_save`,
   `rank_pattern` and `alpha_pattern`
@@ -622,7 +622,7 @@ server that does not answer is logged as unread.
 | Refused | Because |
 |---|---|
 | A server off Halo's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, with none of the patches: experts revert behind a `200`. Each client also refuses it at group formation; serving-only use without a sync stays free |
-| A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.1.dev25249` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
+| A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.34.0rc1.dev1133` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
 | A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged and part of the model keeps serving launch weights, or, for `mistral3` on SGLang, every push answers `500` |
 | A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, and `/server_info` does not show which route `auto` took, so every token past the start may be scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
 | An SGLang server whose window reaches past a tower's scale start other than 16,384 (Devstral Small 2: 8,192) | SGLang 0.5.22 scales every `ministral3` tower from 16,384, so the trainer and it part from the earlier start ([Dense mistral3 towers](#dense-mistral3-towers)) |
@@ -786,11 +786,11 @@ a process resolves, and `VLLM_NCCL_SO_PATH` points pynccl at that wheel so the b
 system copy never wins. A skew fails or hangs `ncclCommInitRank` at `/init_weight_transfer_engine`;
 rebuild the image after any bump of the pin.
 
-The same Dockerfile builds a second tag, `halo:vllm-0.1.dev25249` (`make build-vllm-inkling2`,
+The same Dockerfile builds a second tag, `halo:vllm-0.34.0rc1.dev1133` (`make build-vllm-inkling2`,
 `--build-arg VLLM_ENGINE=inkling2`), from vLLM's Inkling 2 build
 ([Rollout server images](docker.md#rollout-server-images)). It adds Inkling 2's source edits
-(`docker/vllm/patches/patch_vllm_inkling2.py`: its tensor-parallel all-reduce, its `config.json` as the release
-ships it, LoRA on its NVFP4/MXFP8 experts) and sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; it carries no split
+(`docker/vllm/patches/patch_vllm_inkling2.py`: its `config.json` as the release ships it, LoRA on its
+SM100-family Blackwell NVFP4/MXFP8 experts; other expert backends refuse LoRA) and sets `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`; it carries no split
 top-p guard and no runner pin. Every other family is served from `halo:vllm-0.32.0`.
 
 The client takes a server as Halo's image where its identity row names the engine build one of the two tags
@@ -803,7 +803,7 @@ No other engine build is validated. A Halo image whose row names its patches and
 
 ### Config-schema parity
 
-The server parses every checkpoint with its own transformers, the base image's 5.19.0 (5.22.2 on the Inkling 2 tag)
+The server parses every checkpoint with its own transformers, the base image's 5.19.0 (5.23.0 on the Inkling 2 tag)
 (`Dockerfile.vllm` asserts it sits inside vLLM's declared range). `docker/vllm/parity/check.py` runs at
 image build: vLLM's `ModelConfig` must resolve what Halo exports, to a per-layer attention
 geometry, for every family whose EP layer admits weight sync and the vLLM client does not list as
@@ -849,7 +849,7 @@ docker run --gpus all --network=host --ipc=host \
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image compose runs; set it to the prebuilt `public.ecr.aws/whitecircle/halo:vllm-0.32.0`, or to `halo:vllm-0.1.dev25249` for Inkling 2 (`make up-vllm-inkling2` sets it) |
+| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image compose runs; set it to the prebuilt `public.ecr.aws/whitecircle/halo:vllm-0.32.0`, or to `halo:vllm-0.34.0rc1.dev1133` for Inkling 2 (`make up-vllm-inkling2` sets it) |
 | `VLLM_MODEL` | `Qwen/Qwen3-0.6B` | Hub id or local checkpoint |
 | `VLLM_PORT` | `8000` | Bound on the host; drives the serve command, the healthcheck, the container's `VLLM_SERVER_URL` and the Makefile's |
 | `VLLM_CUDA_DEVICES` | `7` | Server GPUs, disjoint from `TRAINER_CUDA_DEVICES` (default `0,1,2,3,4,5,6`; a rank cannot broadcast to itself). Selected via `CUDA_VISIBLE_DEVICES` in a container that sees every GPU: hiding devices instead (`--gpus device=N`) breaks the cross-container P2P import and `/init_weight_transfer_engine` fails with `unhandled cuda error` |
@@ -1227,7 +1227,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Gemma 4 26B-A4B | `ep1`, EP=2, `ep1` attention LoRA | `ep1`, EP=2, `ep1` attention LoRA |
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
-| Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, on `halo:vllm-0.1.dev25249` at TP=2 | refused |
+| Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, measured on `halo:vllm-0.1.dev25249` at TP=2 | refused |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated

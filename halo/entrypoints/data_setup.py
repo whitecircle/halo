@@ -268,8 +268,9 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
 
 
 def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
-    """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
-    redirected method's, which reads the inputs below this forward."""
+    """On a training forward, where the step would otherwise hang to the collective timeout. A call by position is a
+    redirect handing its inputs to a method below this forward, which this hook cannot read; a keyword call is
+    checked."""
     if args or not model.training or kwargs.get("pixel_values") is not None:
         return
     reason = _why_a_batch_holding_no_image_cannot_pair(model)

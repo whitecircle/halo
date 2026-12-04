@@ -77,9 +77,29 @@ def test_dataset_supplied_columns_skip_the_sweep(kind):
 def test_the_trainers_route_the_precompute_through_the_mixin(kind):
     """TRL's own sweep is the cache-file hand-off that fails across nodes."""
     trainer_cls, _ = TRAINERS[kind]
-    assert trainer_cls._precompute_ref_logps is TRLPreferenceMixin._precompute_ref_logps
     mro = trainer_cls.__mro__
+    owner = next(cls for cls in mro if "_precompute_ref_logps" in cls.__dict__)
+    assert owner.__module__.startswith("halo.trainers.")
+    assert mro.index(owner) < mro.index(TRL_BASES[kind])
     assert mro.index(TRLPreferenceMixin) < mro.index(TRL_BASES[kind])
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["full", "bounded"])
+def test_dpo_override_reaches_the_shared_sweep(monkeypatch, bounded):
+    seen = []
+
+    def shared_sweep(self, dataset, name, batch_size):
+        seen.append((dataset, name, batch_size))
+        return dataset
+
+    monkeypatch.setattr(TRLPreferenceMixin, "_precompute_ref_logps", shared_sweep)
+    trainer = precompute_trainer("dpo")
+    trainer.use_chunked_dpo_logprobs = bounded
+    trainer._dpo_scored_datasets = {}
+    dataset = token_rows("dpo")
+
+    assert trainer._precompute_ref_logps(dataset, "train", SWEEP_BATCH_SIZE) is dataset
+    assert seen == [(dataset, "train", SWEEP_BATCH_SIZE)]
 
 
 if __name__ == "__main__":
