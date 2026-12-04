@@ -1856,7 +1856,9 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "unknown-prefix-secret-key")
     with pytest.raises(SystemExit) as region_exc:
         create_policies_main()
-    assert "region" in str(region_exc.value).lower() and "incomplete" not in str(region_exc.value)
+    region_message = str(region_exc.value)
+    assert "--region" in region_message and "WHITECIRCLE_REGION" in region_message
+    assert "incomplete" not in region_message
 
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
 

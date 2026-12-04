@@ -391,9 +391,19 @@ def main() -> None:
     wc = require_whitecircle()
     with open(args.policies) as fh:
         sets = json.load(fh)
+    try:
+        client = wc.WhiteCircle(api_key=key, region=args.region)
+    except wc.WhiteCircleError as e:
+        message = str(e)
+        if args.region is None and "region=" in message:
+            raise SystemExit(
+                f"cannot tell the White Circle region from {API_KEY_VARIABLE}; "
+                f"pass --region ({', '.join(regions)}) or set WHITECIRCLE_REGION"
+            ) from None
+        raise SystemExit(message) from None
     writing = False
     try:
-        with wc.WhiteCircle(api_key=key, region=args.region) as client:
+        with client:
             region = _resolve_region(client, args.region)
             prepared = _prepare_sync(client, args.environment_id, sets)
             if args.dry_run:
