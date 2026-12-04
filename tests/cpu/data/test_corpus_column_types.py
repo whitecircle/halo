@@ -8,6 +8,7 @@ import json
 import logging
 import shutil
 
+import datasets
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict, Features, Json, List, Value
@@ -23,12 +24,15 @@ from tests.common.tokenizers import load_cached_tokenizer
 _CORPUS_LOGGER = "halo.data.sources.corpus"
 _USER = {"role": "user", "content": "What is 2 + 2?"}
 _FOLLOW_UP = {"role": "user", "content": "Check it again."}
+_PAYLOAD_MESSAGE = {"role": Value("string"), "content": Value("string"), "payload": Json()}
 
 
 @pytest.fixture(autouse=True)
 def _isolated_datasets_cache(tmp_path, monkeypatch):
-    """A fresh map cache per test: a hit would hide a map that raises."""
+    """A fresh map cache per test: a hit would hide a map that raises. ``datasets`` read its own cache root at import,
+    so the JSON loader's files follow only the attribute."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "hf_datasets")
 
 
 def _draft(thinking: str | None = None, content: str = "5") -> dict:
@@ -237,7 +241,59 @@ def test_an_entry_saved_again_in_place_is_rewritten_from_its_new_rows(tmp_path):
     assert ds["train"]["chosen"][:2] == [row["chosen"] for row in rows]
 
 
-@pytest.mark.parametrize(("dtype", "value"), [("binary", b"\x00"), ("float64", 1e-12)], ids=["bytes", "float"])
+def _save(tmp_path, name: str, split: Dataset) -> str:
+    path = str(tmp_path / name)
+    DatasetDict(train=split).save_to_disk(path)
+    return path
+
+
+def _thinking_texts() -> Dataset:
+    return Dataset.from_list(
+        [{"conversation": [_draft("t") | {"payload": "{}"}]}],
+        features=Features({"conversation": List(_PAYLOAD_MESSAGE | {"thinking": Value("string")})}),
+    )
+
+
+@pytest.mark.parametrize("other", ["field-typed-apart", "keys-differ"])
+def test_a_json_field_an_entry_holds_keeps_its_stored_text(tmp_path, other):
+    """JSON text given to ``Json`` is stored as it is, and ``datasets`` reads a float from it off in its last digit:
+    the rewrite keeps that text, where text written again from the value read reads back another (``1e-12`` as
+    ``0.0``, ``5e-6`` a digit off). The field is rewritten inside its struct beside a field the other entry types as
+    text, and inside a message that becomes ``Json`` beside an entry whose messages differ in keys."""
+    held = Dataset.from_list(
+        [{"conversation": [_USER | {"payload": '{"tiny":1e-12,"lr":5e-6}', "thinking": None}]}],
+        features=Features({"conversation": List(_PAYLOAD_MESSAGE | {"thinking": Value("null")})}),
+    )
+    assert held[0]["conversation"][0]["payload"]["tiny"] == 1e-12
+    if other == "field-typed-apart":
+        other_path = _save(tmp_path, "texts", _thinking_texts())
+    else:
+        other_path = _write(tmp_path, [{"conversation": _history()}, {"conversation": _history("t")}])
+
+    ds = _load([_save(tmp_path, "held", held), other_path], conversation_field="conversation")
+
+    assert ds["train"][0]["conversation"] == held[0]["conversation"]
+
+
+def test_json_text_datasets_cannot_read_raises_in_the_rewrite(tmp_path):
+    """``Json``'s cast reads only the first five texts of a column, so storage can hold text ``datasets`` cannot read.
+    The rewrite raises on it, as reading the row does, where its writer would store every text of the batch as a str.
+    No conversation column: its empty-row filter reads every column first."""
+    call = {"name": Value("string"), "payload": Json()}
+    texts = ['{"a": 1}'] * 5 + ["hello"]
+    held = Dataset.from_list(
+        [{"prompt": "hi", "calls": [{"name": "f", "payload": text, "note": None}]} for text in texts]
+    ).cast_column("calls", List(call | {"note": Value("null")}))
+    other = Dataset.from_list([{"prompt": "hi", "calls": [{"name": "f", "payload": "{}", "note": "n"}]}]).cast_column(
+        "calls", List(call | {"note": Value("string")})
+    )
+    paths = [_save(tmp_path, "held", held.select([5, 0, 1, 2, 3, 4])), _save(tmp_path, "other", other)]
+
+    with pytest.raises(ValueError, match="stores text that is not JSON \\('hello'\\)"):
+        _load(paths)
+
+
+@pytest.mark.parametrize(("dtype", "value"), [("binary", b"\x00"), ("float64", 0.3)], ids=["bytes", "float"])
 def test_no_type_holding_every_entrys_values_is_refused_naming_the_entries(tmp_path, dtype, value):
     """Bytes and floats do not read back as themselves from JSON text, so a struct holding them takes no ``Json``
     join with an entry that loads the column as ``Json``: the declared column is refused, not dropped or rounded."""
