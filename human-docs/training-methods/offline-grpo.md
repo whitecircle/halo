@@ -17,7 +17,8 @@ trains nothing).
 ```
 
 `completions` holds one message list per completion (usually 4–16) and `rewards` one float per
-completion, in the same order. The method is text-only. No dataset yet?
+completion, in the same order. On a multimodal checkpoint the prompt can also hold images, which every
+completion of the group shares. No dataset yet?
 `halo run inference/reward-model/rejection-sample --output_format offline_grpo` generates candidates
 against a served model, scores them with a reward model, and writes this shape. Rows with completions
 but no rewards: `halo run score-offline-grpo <yaml> --input rows.jsonl --output scored.jsonl --answer_field answer`

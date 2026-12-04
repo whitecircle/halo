@@ -177,7 +177,7 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
             # Resolved before privileged_teacher_pass switches model to eval, matching the student's mode-based bound.
             dense = rows_forward_densely(unwrapped, self._scoring_batch_size())
             with privileged_teacher_pass(model):
-                teacher_hidden = self._chunked_forward_redirection(
+                teacher_hidden = self._redirect_hidden_state_forward(
                     model, unwrapped, self._teacher_hidden_states, unwrapped, *prefix, *completion, dense
                 )
         # The GRPO loss forward hands the student's completion rows to the term, so the student runs forward and
