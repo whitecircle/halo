@@ -128,6 +128,11 @@ Run it from your machine:
 modal run train_halo_modal.py --hub-model-id <YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
 
+This job, like every job on this page, runs the Halo 1.3.0 that the image
+holds at `/workspace`, not your checkout, so changes you made to Halo do not
+reach it. `halo launch` and `whitehalo launch` run that copy even when you
+start them from another directory.
+
 ## Your own dataset with InlineConfig
 
 `dataset` cannot be set on the command line
@@ -292,6 +297,14 @@ Run it with the command below. To log to W&B, add
 ```bash
 modal run train_halo_modal.py::train_multinode
 ```
+
+## Online and environmental GRPO
+
+These methods need a rollout server beside the trainer, in its own container
+from the vLLM or SGLang image, and this page has no Modal recipe for one. Run
+them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
+starts the server and the trainer as two jobs
+([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
 
 ## Checkpoints on the Volume
 

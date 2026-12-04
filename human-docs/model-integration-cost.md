@@ -26,8 +26,9 @@ one import line in the family roster.
   an existing one subclasses that instead: Laguna reuses GLM-4's in 21 lines,
   Qwen3-Next reuses Qwen3.5-MoE's in 25, and Qwen3.8-Flash-Next reuses
   Qwen3-Next's in 11.
-- Every other EP layer file is under 90 lines, except Inkling 2's at 127 (frozen
-  quantized expert banks).
+- Every other EP layer file is under 90 lines, except Muse Spark's at 92. Inkling 2
+  and Muse Spark keep their frozen quantized expert banks in one shared mixin
+  (`halo/distributed/expert_parallel/moe_layer/frozen_banks.py`).
 - GPT-OSS is the outlier at 168, because of its interleaved, biased gate/up
   weights and its own clamped SwiGLU compute.
 
@@ -52,8 +53,8 @@ import, with a CPU test that proves the registration. Remove the copy once
 upstream ships the model.
 
 No model is vendored. The only model classes Halo adds are the
-sequence-classification heads transformers doesn't ship, for Gemma 4 and
-Qwen3.5/3.6 MoE (`halo/models/upstream/seq_cls_heads.py`).
+sequence-classification heads transformers doesn't ship, for Gemma 4,
+Qwen3.5/3.6 MoE and Muse Glimmer (`halo/models/upstream/seq_cls_heads.py`).
 
 The step-by-step procedure for each mode is in
 [Adding a Model](../agent-docs/models/adding-a-model.md) ↗.
