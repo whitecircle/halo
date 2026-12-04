@@ -156,5 +156,12 @@ def test_a_stray_expert_id_at_ep_size_1_raises_from_the_host_count(stray):
     assert moe_route_sort.local_expert_counts(torch.tensor([[0, 3], [3, 1]]), 4) == (1, 1, 0, 2)
 
 
+def test_the_host_count_reads_the_device_once(monkeypatch):
+    """``torch.bincount`` reads its input's min and max back before it counts, two reads beside the one that returns
+    the counts."""
+    monkeypatch.setattr(torch, "bincount", lambda *a, **k: pytest.fail("torch.bincount reads the device twice more"))
+    assert moe_route_sort.local_expert_counts(torch.tensor([[2, 2], [0, 3]]), 4) == (1, 0, 2, 1)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

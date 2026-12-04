@@ -72,6 +72,7 @@ def _scan_kernel(
     align,
     E_PAD: tl.constexpr,
     CHUNK: tl.constexpr,
+    CHECKSUM_MASK: tl.constexpr,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks, each group
     # rounded up to a multiple of align.
@@ -101,7 +102,7 @@ def _scan_kernel(
         tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
         running += tl.sum(h, axis=0)
     ok = (tl.sum(totals, axis=0) == n_valid) & (tl.sum(groups, axis=0) == n_sorted)
-    ok &= (n_weighted < 0) | ((tl.sum(groups * (e + 1), axis=0) & 0x7FFFFFFF) == n_weighted)
+    ok &= (n_weighted < 0) | ((tl.sum(groups * (e + 1), axis=0) & CHECKSUM_MASK) == n_weighted)
     tl.store(ok_ptr, ok.to(tl.int32))
 
 
@@ -202,6 +203,7 @@ class _CountingSort(torch.autograd.Function):
             align,
             E_PAD=e_pad,
             CHUNK=max(1, _SCAN_TILE // e_pad),
+            CHECKSUM_MASK=_CHECKSUM_MASK,
         )
         # Before the placement, as wrong counts would write past the outputs they sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
@@ -290,12 +292,14 @@ def padded_group_rows(counts: Iterable[int], align: int) -> list[int]:
 
 
 def local_expert_counts(experts: torch.Tensor, num_local_experts: int) -> tuple[int, ...]:
-    """Each local expert's slot count, read back from the device: what sizes a padded sort where no receive counts
-    exist (``ep_size`` 1, every id local). Raises on an id outside them, as the dense sort's device assert does."""
-    counts = torch.bincount(experts.flatten().clamp(min=-1) + 1, minlength=num_local_experts + 1).tolist()
-    if counts[0] or len(counts) > num_local_experts + 1:
+    """Each local expert's slot count, in one read from the device (``torch.bincount`` would add two for its range):
+    what sizes a padded sort where no receive counts exist (``ep_size`` 1, every id local). Raises on an id outside
+    them, as the dense sort's device assert does."""
+    bins = experts.flatten().clamp(-1, num_local_experts) + 1
+    below, *counts, above = sync_free_bincount(bins, num_local_experts + 2, dtype=torch.long).tolist()
+    if below or above:
         raise RuntimeError(NONLOCAL_EXPERT_ID_MESSAGE)
-    return tuple(counts[1:])
+    return tuple(counts)
 
 
 def sort_routing_by_expert(
