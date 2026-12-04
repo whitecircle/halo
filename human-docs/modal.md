@@ -306,6 +306,49 @@ them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
 starts the server and the trainer as two jobs
 ([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
 
+## Serving with vLLM
+
+To serve a trained model or a LoRA adapter, for example to score it, use the
+vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`
+(`vllm-0.1.dev25249-1.3.0` for Inkling 2). On Image Builder `2025.06`, a Modal
+function on either image fails in Modal's own startup with
+`No module named 'grpclib'`, before your code runs. Python runs only the first
+`sitecustomize` module on its path. The image's `PYTHONPATH` puts Halo's first,
+which loads the vLLM patches, so Modal's own, which puts Modal's dependencies
+on the path, never runs. Install the Modal client into the image, so that Modal
+imports from the image's own packages:
+
+```python
+import modal
+
+vllm_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
+    .entrypoint([])
+    .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
+    # Off for a server other people can reach; see below.
+    .env({"VLLM_SERVER_DEV_MODE": "0"})
+)
+```
+
+For Modal 1.7.0 the install adds Modal and eight packages it needs, and changes
+no version already in the image. Keep the image's `PYTHONPATH`: with Modal's
+path first or alone, Modal starts, but none of Halo's vLLM patches load
+([vLLM server patches](../agent-docs/infrastructure/rollout-servers.md#vllm-server-patches) ↗).
+
+The image turns on vLLM's development routes, which RL weight sync drives. They
+let any caller sleep or pause the engine, load weights into it and call methods
+on its workers, so turn them off with `VLLM_SERVER_DEV_MODE=0` on a server that
+only answers requests
+([the routes](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗).
+
+In the function, start `vllm serve` with the flags in
+[A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and your
+adapter's path on the Volume. Until the model has loaded, the port refuses
+connections, so poll `http://localhost:8000/health` until it answers 200
+before you send the first request. For clients outside Modal, expose the port
+as a web endpoint. Modal's
+[vLLM example](https://modal.com/docs/examples/vllm_inference) shows how.
+
 ## Checkpoints on the Volume
 
 List and download them with:

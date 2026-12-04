@@ -188,6 +188,71 @@ The VLM path refuses an image part with no payload, and every path refuses video
 
 Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
 
+### Training rows on a chat server
+
+vLLM 0.32.0's `/v1/chat/completions` answers a training row's image part with HTTP 400 (`Unsupported chat content part type: 'image'`). It takes an image as `{"type": "image_url", "image_url": {"url": ...}}`, where the URL is an `http(s)` URL the server downloads, a `data:` URI, or a `file://` path under the directory the server names in `--allowed-local-media-path`. A bare path is refused.
+
+A row loaded through `datasets` carries every key that any part of its column holds, so a text part reads `{"type": "text", "image": null, "text": ...}` and an image part gains `"text": null`. vLLM passes a text part's extra keys on to the template, and Qwen3-VL's template renders a user or tool part that holds an `image` key as an image, null or not. A row whose image parts are converted and whose nulls are kept therefore renders each user text part as one more image slot, with its text gone. The conversion has to drop null keys too, as training does.
+
+This converter runs wherever Halo is installed. It rebuilds the messages as training reads them, from a conversation stored as a JSON string, the `images` column and HuggingFaceM4 pairs too, and drops null keys. It writes each image as a PNG `data:` URI in the mode training decoded it in, and a CMYK image, which PNG cannot hold, as RGBA. On every payload form above, and for RGBA, LA, L, P, 1-bit and CMYK images, vLLM loads from the URI the RGB pixels that Qwen3-VL's processor took from the same row in training, since both flatten transparency onto white:
+
+```python
+import base64
+import io
+import json
+
+from halo.data.conversation import fold_system_into_conversation, resolve_json_value
+from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
+from halo.data.vlm_render import decode_image_part
+
+
+def image_url_part(part):
+    image = decode_image_part(part)
+    if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        image = image.convert("RGBA")  # a mode PNG cannot hold, such as CMYK
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def wire_tool_call(call):
+    """The call with its arguments as the JSON text the request takes."""
+    arguments = call["function"]["arguments"]
+    if isinstance(arguments, str):
+        return call
+    return {**call, "function": {**call["function"], "arguments": json.dumps(arguments, ensure_ascii=False)}}
+
+
+def to_chat_messages(conversation, images=None, system_prompt=None, model_supports_system_role=True):
+    """A training row's messages as /v1/chat/completions takes them: images is the row's images column, and
+    system_prompt and model_supports_system_role are the run's."""
+    messages = fold_system_into_conversation(
+        normalize_vlm_conversation(resolve_json_value(conversation), images),
+        system_prompt,
+        model_supports_system_role,
+        demote_existing_system=False,
+    )
+    for message in messages:
+        if message.get("tool_calls"):
+            message["tool_calls"] = [wire_tool_call(call) for call in message["tool_calls"]]
+            if message["content"] == "":
+                message["content"] = None  # "" reaches a list-content template as one empty text part, which is truthy
+        if isinstance(message["content"], list):
+            message["content"] = [
+                image_url_part(part) if part.get("type") == "image"
+                else {key: value for key, value in part.items() if value is not None}
+                for part in message["content"]
+            ]
+    return messages
+```
+
+The converter applies the run's `system_prompt` and `model_supports_system_role` as a VLM run does. Where the model has a system role, a row that opens with its own system turn keeps it and takes no prompt. A run that declares no image data takes the text path, which without the system role also folds a row's own system turn into the user turn after it.
+
+vLLM 0.32.0's request model takes a tool call's `arguments` only as JSON text, and refuses a call without `id` or `type`. The converter writes a mapping as JSON text. It also sends an empty tool-call turn's content as null, because vLLM passes `""` to Qwen3-VL's template as one empty text part, after which the template writes an extra newline. vLLM parses the text back into the mapping before the template renders, so the call renders as in training. A row whose arguments are text the template writes as stored ([Tool-call arguments](#tool-call-arguments)), such as compact JSON under Qwen3's template, renders on the server with the spacing of `json.dumps` instead.
+
+vLLM turns a `thinking` part into a `text` part before the template renders, so the Mistral Small 4 and Command A+ templates render it on the server as plain text. An assistant turn's `reasoning` or `reasoning_content` key reaches the template under both names, with the `reasoning` text where a turn holds both, and a `thinking` key is dropped.
+
 ## Preference (DPO/SMPO)
 
 DPO and SMPO share the format below; full history goes in `prompt`.
