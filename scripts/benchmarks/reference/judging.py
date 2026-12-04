@@ -740,11 +740,17 @@ def changed_kit_files(result: Mapping) -> list[str]:
 def result_block_problems(result: Mapping) -> list[str]:
     """Why ``result`` gives no result block; ``[]`` when it gives one. A kit file that differs from the base's copy
     gives none, the row's config among them: the base is launched with the head's copy, so a changed config changes
-    the workload of both sides and the block would name a reference row that was not measured."""
+    the workload of both sides and the block would name a reference row that was not measured. Nor does a CPU result
+    whose measured point holds no ``whole_launch`` check, which an earlier kit wrote."""
     verdict = result["verdict"]
     problems = [f"a check failed: {failure}" for failure in verdict["failed"]]
     if not verdict["points_measured"]:
         problems.append("no point fits on both sides, so there is no gain")
+    unjudged = [p["point"] for p in _measured(result["points"]) if "whole_launch" not in p["checks"]]
+    if result["unit"] in CPU_UNITS and unjudged:
+        problems.append(
+            f"{', '.join(unjudged)} holds no whole_launch check: an earlier kit wrote this result, so run the row again"
+        )
     if missing := result["points_missing"]:
         problems.append(f"--points left out {', '.join(missing)}; the result block reports every point of the row")
     if extra := result["points_outside_row"]:

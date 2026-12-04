@@ -857,6 +857,26 @@ def test_a_preparation_row_warms_each_side_up_once_runs_every_repeat_cold_and_gi
     assert _calls(tmp_path) == 8, "a resumed run reads every repeat back and so warms nothing up"
 
 
+def test_report_names_why_a_cpu_result_an_earlier_kit_wrote_has_no_block(tmp_path, monkeypatch, capsys):
+    """An earlier kit wrote a passing CPU result with neither the whole_launch check nor each side's share of its
+    pinned CPUs, both of which the block prints."""
+    _, base, _ = _preparation_checkout(tmp_path, monkeypatch)
+    out = tmp_path / "result"
+    assert compare.run(_preparation_args(tmp_path, base, "result")) == 0
+    result = json.loads((out / "result.json").read_text())
+    (point,) = result["points"]
+    del point["checks"]["whole_launch"]
+    for side in judging.SIDES:
+        del point[f"{side}_cpu_share"], point[f"{side}_cgroup_cpu_share"]
+    (out / "result.json").write_text(json.dumps(result))
+    capsys.readouterr()
+    assert compare.main(["report", str(out)]) == 1
+    assert capsys.readouterr().out.endswith(
+        "No result block:\n- whole sample holds no whole_launch check: an earlier kit wrote this result, so run the "
+        "row again\n"
+    )
+
+
 def test_a_preparation_run_resumed_on_other_cpus_measures_every_launch_again(tmp_path, monkeypatch):
     held = os.sched_getaffinity(0)
     if len(held) < 2:
