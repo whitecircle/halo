@@ -258,6 +258,7 @@ def _quant_weight(w: torch.Tensor, fmt: QuantFormat, cacheable: bool = True):
 
     # A non-leaf `.to(bf16)` copy churns its id at _version 0.
     cacheable = cacheable and w.is_leaf
+    # ``w`` must be the optimizer's own Parameter: the step hook finds the weights it advances by identity.
     fingerprint = w._version
     if cacheable:
         cached = _weight_caches[fmt].get(w, fingerprint)
