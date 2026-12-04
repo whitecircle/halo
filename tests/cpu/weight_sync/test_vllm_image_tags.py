@@ -15,7 +15,7 @@ import types
 import pytest
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
-from halo.models.moe.family_specs import INKLING2
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_server_flags
 from halo.weight_sync.clients.base import EngineImage
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
@@ -91,6 +91,23 @@ def test_the_inkling2_targets_serve_and_dial_one_port():
     assert not re.search(r"\b8000\b", serve + train), "a port is spelled by hand"
     assert re.search(r"^VLLM_SERVER_URL \?= http://localhost:\$\(VLLM_PORT\)$", MAKEFILE, re.MULTILINE)
     assert "rollout_server_url" in {field.name for field in dataclasses.fields(AsyncRolloutConfig)}
+
+
+@pytest.mark.parametrize("port", [8000, 8001])
+def test_the_mini_targets_reuse_the_shared_image_and_adapter_directory(port):
+    serve, train = (
+        _make_dry_run(target, f"VLLM_PORT={port}").stdout
+        for target in ("up-vllm-inkling2-mini", "train-inkling2-mini")
+    )
+    assert "hf download thinkingmachines/Inkling-2-Mini --local-dir /scratch/models/Inkling-2-Mini" in serve
+    assert f"VLLM_IMAGE={INKLING2_TAG.tag}" in serve and "VLLM_TP=1" in serve
+    assert "VLLM_CUDA_DEVICES=1" in serve and "-e CUDA_VISIBLE_DEVICES=0" in train
+    assert "--nproc 1" in train and "inkling2-mini-exam-qa-attention-lora.yaml" in train
+    assert f"mkdir -p /scratch/adapters-vllm-{port}" in serve
+    assert f"--rollout_adapter_dir=/scratch/adapters-vllm-{port}" in train
+    assert f"--rollout_server_url=http://localhost:{port}" in train
+    small, _ = _dry_run_inkling2()
+    assert "hf download thinkingmachines/Inkling-2-Small --local-dir /scratch/models/Inkling-2-Small" in small
 
 
 def _make_dry_run(
@@ -271,7 +288,9 @@ def _verify(server, model_types) -> None:
     verify_server_flags([server.url], needs, backend=VLLMWeightSyncClient.BACKEND_KEY, connection_timeout=5.0)
 
 
-@pytest.mark.parametrize("model_types", [("qwen3_5_moe",), (), *[(each,) for each in INKLING2.model_types]])
+@pytest.mark.parametrize(
+    "model_types", [("qwen3_5_moe",), (), *[(each,) for each in (*INKLING2.model_types, *INKLING2_LOOP.model_types)]]
+)
 def test_a_family_passes_the_preflight_on_its_own_tag(server, model_types):
     server.identity = f"{VLLMWeightSyncClient.image_for(model_types).build}|{PATCHES}"
     _verify(server, model_types)
@@ -282,6 +301,9 @@ def test_a_family_passes_the_preflight_on_its_own_tag(server, model_types):
     [
         (("inkling2",), RELEASE, INKLING2_TAG),
         (("inkling2", "inkling2_text"), RELEASE, INKLING2_TAG),
+        (("inkling2_loop",), RELEASE, INKLING2_TAG),
+        (("inkling2_loop_text",), RELEASE, INKLING2_TAG),
+        (("inkling2_loop", "inkling2_loop_text"), RELEASE, INKLING2_TAG),
         (("qwen3_5_moe",), INKLING2_TAG, RELEASE),
         (("glm5_next",), INKLING2_TAG, RELEASE),
         ((), INKLING2_TAG, RELEASE),
@@ -298,10 +320,21 @@ def test_a_family_on_the_other_tag_is_refused_with_the_image_that_serves_it(serv
     assert f"Serve from {served.tag}" not in message
 
 
-def test_a_server_off_both_tags_is_sent_to_the_image_of_the_run_s_family(server):
+@pytest.mark.parametrize("model_type", [*INKLING2.model_types, *INKLING2_LOOP.model_types])
+def test_a_server_off_both_tags_is_sent_to_the_image_of_the_run_s_family(server, model_type):
     server.toolkit_image = False
     with pytest.raises(ValueError, match=re.escape(f"Serve from {INKLING2_TAG.tag} ({INKLING2_TAG.make_target})")):
-        _verify(server, ("inkling2",))
+        _verify(server, (model_type,))
+
+
+@pytest.mark.parametrize("model_type", INKLING2_LOOP.model_types)
+def test_mini_adapter_sync_keeps_the_quantized_launch_base(server, model_type):
+    server.identity = f"{INKLING2_TAG.build}|{PATCHES}"
+    server.quantization, server.moe_backend = "inkling2", "auto"
+    needs = ServerRequirements(is_moe=True, model_types=(model_type,), pushes_base=False)
+    verify_server_flags([server.url], needs, backend="vllm", connection_timeout=5.0)
+    with pytest.raises(ValueError, match="weights are quantized"):
+        verify_server_flags([server.url], needs._replace(pushes_base=True), backend="vllm", connection_timeout=5.0)
 
 
 @pytest.mark.parametrize("script", ["environmental.py", "online.py"])
@@ -319,9 +352,10 @@ def test_each_script_tells_the_preflight_the_model_s_types(script):
 
 def test_only_a_family_no_push_reaches_is_served_from_another_tag():
     """Group formation takes the release build alone, which holds while every family on another tag pushes no base."""
-    assert set(VLLMWeightSyncClient.FAMILY_IMAGES) == set(INKLING2.model_types)
+    assert set(VLLMWeightSyncClient.FAMILY_IMAGES) == set(INKLING2.model_types) | set(INKLING2_LOOP.model_types)
     assert set(VLLMWeightSyncClient.FAMILY_IMAGES.values()) == {INKLING2_TAG}
     assert INKLING2.weight_sync_refusal is not None
+    assert INKLING2_LOOP.weight_sync_refusal is not None
 
 
 if __name__ == "__main__":

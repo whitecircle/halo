@@ -11,7 +11,7 @@ import requests
 import torch
 
 from halo.env import parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, INKLING2_LOOP
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -55,12 +55,12 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     BACKEND_NAME = "vLLM"
     ENGINE_RELEASE = "vLLM 0.32.0"
     # The two tags Dockerfile.vllm builds, with the engine build each one's build asserts (docker/vllm/verify_image.py).
-    # Inkling 2 is served from vLLM's Inkling 2 build alone, and no other family is.
+    # Inkling 2 Small and Mini share the Inkling 2 build; other families use the release.
     IMAGE = EngineImage(tag="halo:vllm-0.32.0", build="0.32.0", make_target="make build-vllm")
     INKLING2_IMAGE = EngineImage(
         tag="halo:vllm-0.34.0rc1.dev1133", build="0.34.0rc1.dev1133+g647a76866", make_target="make build-vllm-inkling2"
     )
-    FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types, INKLING2_IMAGE)
+    FAMILY_IMAGES = dict.fromkeys((*INKLING2.model_types, *INKLING2_LOOP.model_types), INKLING2_IMAGE)
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
     REPORTS_INSTANCE_ID = True
     CHUNK_STAGER = PackedChunkStager

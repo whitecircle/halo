@@ -1402,7 +1402,7 @@ def _inkling2_peft(family: str, targets: tuple[str, ...]) -> torch.nn.Module:
     return get_peft_model(model, LoraConfig(r=8, lora_alpha=16, target_modules=list(targets))).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("family", ["inkling2_text", "inkling2"])
+@pytest.mark.parametrize("family", ["inkling2_text", "inkling2", "inkling2_loop_text", "inkling2_loop"])
 def test_inkling2_attention_adapters_reach_the_release_names_vllm_packs(family):
     """vLLM loads Inkling 2's adapters under the release's names and packs wq_du/wk_dv/wv_dv/wr_du into qkvr."""
     model = _inkling2_peft(family, _INKLING2_ATTENTION)
@@ -1414,6 +1414,19 @@ def test_inkling2_attention_adapters_reach_the_release_names_vllm_packs(family):
     layer0 = {key.split(".attn.")[1].split(".")[0] for key in hub if ".layers.0.attn." in key}
     assert layer0 == {"wq_du", "wk_dv", "wv_dv", "wr_du", "wo_ud"}
     assert all(".model.llm.layers." in key for key in hub), "the release's layer path"
+
+
+@pytest.mark.parametrize("family", ["inkling2_loop_text", "inkling2_loop"])
+@pytest.mark.parametrize("gate", ["q", "k", "v", "mlp"])
+def test_loop_message_gate_adapters_are_refused_despite_the_down_proj_suffix(family, gate):
+    target = f"{gate}_message_gate.down_proj"
+    model = _inkling2_peft(family, (target,))
+
+    with pytest.raises(ValueError, match="loop message-gate module") as refused:
+        reject_unadaptable_model(model, _NO_PARALLELISM, VLLMWeightSyncClient)
+
+    assert target in str(refused.value)
+    assert "controllers are plain parameters and serve no LoRA" in str(refused.value)
 
 
 def test_an_adapted_module_the_hub_layout_fuses_or_splits_is_refused():
@@ -1436,6 +1449,18 @@ class _ExpertLoraLayer:
     [
         ("inkling2_text", VLLMWeightSyncClient, 2.0, None),
         ("inkling2_text", VLLMWeightSyncClient, 1.0, "another rank or scaling"),
+        (
+            "inkling2_loop_text",
+            VLLMWeightSyncClient,
+            2.0,
+            f"{VLLMWeightSyncClient.INKLING2_IMAGE.tag} serves no routed-expert adapter",
+        ),
+        (
+            "inkling2_loop",
+            VLLMWeightSyncClient,
+            2.0,
+            f"{VLLMWeightSyncClient.INKLING2_IMAGE.tag} serves no routed-expert adapter",
+        ),
         (
             "inkling2_text",
             SGLangWeightSyncClient,
@@ -1461,10 +1486,12 @@ def test_native_expert_lora_is_served_only_where_the_engine_takes_it(family, cli
     ("family", "client_cls", "server"),
     [
         ("inkling2_text", VLLMWeightSyncClient, VLLMWeightSyncClient.INKLING2_IMAGE.tag),
+        ("inkling2_loop_text", VLLMWeightSyncClient, VLLMWeightSyncClient.INKLING2_IMAGE.tag),
+        ("inkling2_loop", VLLMWeightSyncClient, VLLMWeightSyncClient.INKLING2_IMAGE.tag),
         ("qwen3_moe", VLLMWeightSyncClient, VLLMWeightSyncClient.IMAGE.tag),
         ("inkling2_text", SGLangWeightSyncClient, SGLangWeightSyncClient.ENGINE_RELEASE),
     ],
-    ids=["inkling2-vllm", "qwen3_moe-vllm", "inkling2-sglang"],
+    ids=["inkling2-vllm", "mini-text-vllm", "mini-composite-vllm", "qwen3_moe-vllm", "inkling2-sglang"],
 )
 def test_an_unservable_adapted_module_names_the_server_the_model_needs(family, client_cls, server, monkeypatch):
     """vLLM serves Inkling 2 from its own tag, so the refusal names that tag, not the release every other family
