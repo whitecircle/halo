@@ -17,7 +17,8 @@ from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import ReferenceAlternatives, warn_unparallelized_reference
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.config_access import model_type_matches
-from halo.models.introspection.unwrapping import unwrap_framework_wrappers
+from halo.models.introspection.module_tree import media_module_names
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distillation.divergences import (
     ProjectedTarget,
@@ -81,6 +82,22 @@ def _reject_misaligned_responses(student_mask: torch.Tensor, target_mask: torch.
             f"{target_counts.tolist()} (target): the batch breaks the SelfDistill collators' response "
             f"alignment contract (require_aligned_responses), so rows would pair across samples."
         )
+
+
+def _find_image_path_dropout(composite: torch.nn.Module, vision_config) -> str | None:
+    """What drops out in train mode on the composite's towers and projectors, an adapter's ``lora_dropout`` included,
+    or ``None``. The teacher pass runs in eval mode, so replaying the student's features would carry it there."""
+    if vision_config.attention_dropout > 0:
+        return f"vision_config.attention_dropout={vision_config.attention_dropout}"
+    return next(
+        (
+            f"{name} (p={module.p})"
+            for tower in media_module_names(composite)
+            for name, module in composite.get_submodule(tower).named_modules(prefix=tower)
+            if isinstance(module, torch.nn.Dropout) and module.p > 0
+        ),
+        None,
+    )
 
 
 class DistributedSelfDistillationTrainer(
@@ -395,15 +412,28 @@ class DistributedSelfDistillationTrainer(
         )
 
     def _install_vision_reuse(self, model) -> bool:
-        """Cache the student's image features and replay them on the teacher pass; returns whether reuse is active."""
+        """Cache the student's image features and replay them on the teacher pass; returns whether reuse is active.
+        Patched on the composite both loss paths call: a ``PeftModel`` answers ``.model`` with the root, whose method
+        no forward calls."""
         if self._vision_reuse_setup:
             return self._vision_reuse_active
         self._vision_reuse_setup = True
 
-        inner = unwrap_framework_wrappers(model)
+        inner = base_transformers_model(model)
         mm = getattr(inner, "model", None)
         config = getattr(inner, "config", None)
         if not (model_type_matches(config, *_VISION_REUSE_MODEL_TYPES) and hasattr(mm, "get_image_features")):
+            return False
+        off = None
+        if self.sdpg.sdpg_beta_base == 0.0:
+            off = "sdpg_beta_base is 0, so no teacher pass runs"
+        elif (dropout := _find_image_path_dropout(mm, config.vision_config)) is not None:
+            off = f"{dropout} drops out in train mode, and the teacher pass runs in eval mode"
+        if off is not None:
+            if is_global_main_process():
+                logger.info(
+                    f"Vision-feature reuse off for the OPD teacher forward (model_type={config.model_type}): {off}"
+                )
             return False
 
         original = mm.get_image_features
@@ -419,7 +449,10 @@ class DistributedSelfDistillationTrainer(
         mm.get_image_features = cached_get_image_features
         self._vision_reuse_active = True
         if is_global_main_process():
-            logger.info(f"Vision-feature reuse enabled for OPD teacher forward (model_type={config.model_type})")
+            logger.info(
+                f"Vision-feature reuse on for the OPD teacher forward (model_type={config.model_type}): the teacher "
+                f"pass replays the student pass's image features"
+            )
         return True
 
     def _weighted_cross_entropy(self, logits, labels, sample_weights):
