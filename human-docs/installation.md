@@ -44,6 +44,7 @@ Pick the image that matches your GPUs:
 | B200 / B300 | `halo:blackwell` | Flash Attention 4 + 2 |
 | H100 / H200 | `halo:hopper` | Flash Attention 3 + 2 |
 | A100, RTX 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
+| RTX PRO 6000, RTX 50-series (no expert parallelism) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP, which needs NVLink between the GPUs; not validated |
 
 Pull a prebuilt image from Amazon ECR Public (no login or AWS account needed) and
 give it the local name:

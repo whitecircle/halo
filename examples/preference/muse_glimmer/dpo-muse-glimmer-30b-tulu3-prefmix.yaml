@@ -1,0 +1,58 @@
+# DPO — Muse Glimmer 30B on the Tulu-3 preference mixture, FSDP2 on one 8-GPU node (reference model auto-loaded from
+# model_name_or_path).
+# Ran 20 steps on 4x B300 (one run): agent-docs/models/muse-glimmer.md#status.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/preference/dpo.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset ---
+dataset: allenai/llama-3.1-tulu-3-8b-preference-mixture
+test_size: 0.005
+
+# --- DPO Hyperparameters ---
+beta: 0.1
+loss_type: sigmoid
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2
+gradient_accumulation_steps: 8
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-07
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Sequence Lengths ---
+# DPO has no training-side prompt cap: TRL truncates prompt + completion to max_length keep_start,
+# so an over-long prompt eats its own completion. generation_max_prompt_length bounds eval generation only.
+max_length: 4096
+generation_max_prompt_length: 2048
+
+# --- Output ---
+output_dir: checkpoints/dpo-muse-glimmer-30b-tulu3-prefmix
+save_steps: 200
+eval_strategy: steps
+eval_steps: 200
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Data ---
+dataloader_num_workers: 2
+
+# --- PEFT (optional) ---
+use_peft: false
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true

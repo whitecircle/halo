@@ -488,6 +488,7 @@ REGISTERED_BACKBONES = {
     "Glm5NextTextModel",
     "NemotronHModel",
     "Qwen4ExpTextModel",
+    "MuseGlimmerTextModel",
 }
 _TINY_FAMILIES = {**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 _UNREGISTERED_FAMILIES = ("bailing_moe", "cohere2_moe", "lfm2_moe", "mistral4", "qwen3_next")

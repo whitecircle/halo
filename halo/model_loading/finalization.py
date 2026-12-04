@@ -17,6 +17,7 @@ from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
+from halo.models.moe.family_specs import MODELOPT_QUANT_METHOD
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -97,11 +98,9 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
         )
 
 
-# The quantization Inkling-2-Mini's release declares, whose experts transformers dequantizes on load.
-_DEQUANTIZED_RELEASE_METHOD = "modelopt"
-
-
-def _quant_method(quantization_config) -> str | None:
+def get_quant_method(quantization_config) -> str | None:
+    """The ``quant_method`` a config's ``quantization_config`` names, as a ``config.json`` dict or a transformers
+    quantization config."""
     if isinstance(quantization_config, dict):
         return quantization_config.get("quant_method")
     return getattr(quantization_config, "quant_method", None)
@@ -116,7 +115,8 @@ def drop_dequantized_quantization_config(model: nn.Module) -> None:
     conversions = getattr(model, "_weight_conversions", None) or ()
     config = getattr(model, "config", None)
     claim = getattr(config, "quantization_config", None)
-    if _quant_method(claim) == _DEQUANTIZED_RELEASE_METHOD and any(map(dequantizes_loop_experts, conversions)):
+    # Inkling-2-Mini's release declares ModelOpt's quantization, whose experts transformers dequantizes on load.
+    if get_quant_method(claim) == MODELOPT_QUANT_METHOD and any(map(dequantizes_loop_experts, conversions)):
         del config.quantization_config
 
 

@@ -693,6 +693,7 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | DeepSeek-V4 (`deepseek_v4`) | ✗ | ✗ | both map per-expert `w1/w2/w3` where the gather emits the fused pair |
 | Laguna (`laguna`) | ✓ | ✗ | SGLang's `load_weights` asserts every routed-expert tensor of every sparse layer per call; vLLM's loader drops the exported balancing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
 | Step-3.7 (`step3p7`, `step3p5`) | ✓ | ✗ | `Step3p5ForCausalLM.load_weights` asserts full parameter coverage per call |
+| Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
@@ -705,7 +706,10 @@ alone. A MoE with no family spec is refused on both. These sync on both, expert 
 - Qwen3.8-Flash-Next ([RL weight sync](../models/qwen4_exp.md#rl-weight-sync)), on SGLang only through an image
   carrying the mix-up patch below
 
-Per-family server flags: [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm),
+Muse Glimmer is one of the dense families: `test_weight_push_exact.py --family muse_glimmer` and its `--reach` rows
+passed on both engines on 8× B300, one run each, on the 1.3.0 release candidates of the two images ([Muse Glimmer](../models/muse-glimmer.md#rollout-engines)).
+
+Per-family server flags: [Muse Glimmer](../models/muse-glimmer.md#rollout-engines), [Step-3.7](../models/step3p7.md#serving-for-grpo-vllm),
 [Nemotron-H](../models/nemotron-h.md#checkpoints-and-serving), [GLM-5 Next](../models/glm5-next.md#rl-weight-sync).
 The vLLM column is `halo:vllm-0.32.0`; the Inkling 2 tag serves Inkling 2 alone ([vLLM](#vllm)).
 

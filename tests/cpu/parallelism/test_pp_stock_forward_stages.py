@@ -22,6 +22,7 @@ CHAINED_FAMILIES = (
     "gpt_oss",
     "inkling_text",
     "laguna",
+    "muse_glimmer",
     "qwen3",
     "qwen3_5",
     "qwen3_5_moe_text",
