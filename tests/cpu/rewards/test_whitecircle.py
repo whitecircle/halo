@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
+import ray
 import whitecircle as wc
 from whitecircle import _base_client as wc_base_client
 
@@ -454,12 +455,29 @@ def test_event_rate_limit_resends_whole_conversation_under_new_session_id(server
     assert [e["event_id"] for e in bodies[1]["events"]] == ["e0", "e1"]
     assert [e["event_id"] for e in bodies[2]["events"]] == ["e2", "e3"]
     assert len(clock.sleeps) == 2 and all(wait > whitecircle._EVENT_RATE_LIMIT_WINDOW_S for wait in clock.sleeps)
-    messages = [record.getMessage() for record in caplog.records if record.name == whitecircle.__name__]
-    resend_logs = [m for m in messages if "resending 4 events" in m]
-    wait_logs = [m for m in messages if "pacer waiting" in m]
-    assert len(resend_logs) == 1 and "attempt 1/2" in resend_logs[0] and "wait " in resend_logs[0]
-    assert len(wait_logs) == 2 and any("4 events" in m for m in wait_logs) and any("2 events" in m for m in wait_logs)
-    assert all(KEY not in m and "env_test" not in m for m in messages)
+    records = [record for record in caplog.records if record.name == whitecircle.__name__]
+    resend_records = [r for r in records if "resending 4 events" in r.getMessage()]
+    wait_records = [r for r in records if "pacer waiting" in r.getMessage()]
+    assert len(resend_records) == 1 and resend_records[0].levelno == logging.WARNING
+    assert "attempt 1/2" in resend_records[0].getMessage() and "wait " in resend_records[0].getMessage()
+    # First wait of the blocked cooldown window logs at WARNING; subsequent sliding-window waits log at INFO.
+    assert len(wait_records) == 2
+    assert wait_records[0].levelno == logging.WARNING and "4 events" in wait_records[0].getMessage()
+    assert wait_records[1].levelno == logging.INFO and "2 events" in wait_records[1].getMessage()
+    assert all(KEY not in r.getMessage() and "env_test" not in r.getMessage() for r in records)
+
+    # A second wait inside the same blocked window logs at INFO rather than repeating WARNING.
+    caplog.clear()
+    pacer = whitecircle._EventPacer()
+    pacer.record(True, 1, 4)
+    take1, wait1, events1, first1 = pacer.try_acquire(4)
+    take2, wait2, events2, first2 = pacer.try_acquire(4)
+    assert take1 == 0 and take2 == 0 and wait1 > 0 and wait2 > 0
+    assert first1 is True and first2 is False
+    whitecircle._log_throttle_wait(wait1, events1, first_blocked=first1)
+    whitecircle._log_throttle_wait(wait2, events2, first_blocked=first2)
+    blocked_levels = [r.levelno for r in caplog.records if r.name == whitecircle.__name__]
+    assert blocked_levels == [logging.WARNING, logging.INFO]
 
 
 def test_event_rate_limit_gives_up_after_max_retries_and_skips_non_rate_limit_failures(server, monkeypatch):
@@ -866,6 +884,13 @@ def test_event_pacer_acquire_clamps_index_when_limit_shrinks_under_populated_tim
     assert take == 2
     assert clock.now > whitecircle._EVENT_RATE_LIMIT_WINDOW_S
 
+    # Near _blocked_until, try_acquire floors the wait at _PACER_JITTER_RANGE_S[0] and adds per-caller jitter.
+    pacer._blocked_until = clock.now + 1e-4
+    low, high = whitecircle._PACER_JITTER_RANGE_S
+    waits = [pacer.try_acquire(2)[1] for _ in range(8)]
+    assert all(low + low <= wait <= low + high for wait in waits)
+    assert len(set(waits)) > 1
+
 
 @pytest.mark.parametrize("max_concurrency", [1, 16])
 def test_event_pacer_three_terms_in_one_process_finish_with_zero_failures(server, monkeypatch, max_concurrency):
@@ -960,6 +985,161 @@ def test_event_pacer_headerless_recovers_above_one_on_twenty_events_per_second(s
     pacer = whitecircle._resolve_pacer(term.region, KEY)
     assert pacer._limit is not None and pacer._limit > 1
     assert clock.now < 30.0
+
+
+@pytest.mark.parametrize("with_headers", [False, True])
+def test_event_pacer_shared_vs_separate_actors_simulation(server, monkeypatch, with_headers):
+    if with_headers and not _SDK_HAS_RATE_LIMIT:
+        pytest.skip("installed whitecircle SDK does not expose EventsCheckResult.rate_limit")
+
+    turns = [
+        msg
+        for turn in range(12)
+        for msg in ({"role": "assistant", "content": f"s{turn}"}, {"role": "user", "content": f"o{turn}"})
+    ]
+    episodes = [
+        ScoringSample(
+            prompt=[{"role": "user", "content": f"task {i}"}],
+            completion=[*turns, {"role": "assistant", "content": "done"}],
+            final_answer="done",
+        )
+        for i in range(16)
+    ]
+
+    def simulate(*, shared: bool) -> int:
+        whitecircle._pacers.clear()
+        clock = _install_virtual_clock(monkeypatch, seed=11)
+        server(_fixed_window_rate_limiter(clock, limit=5, with_headers=with_headers, rtt=0.02))
+        scorers = []
+        for actor in range(4):
+            if not shared:
+                whitecircle._pacers.clear()
+            term = WhiteCircleTerm(name=f"a{actor}", environment_id="env_test", view="full", max_retries=4)
+            scorers.append(WhiteCircleScorer(term))
+        assert len({id(s._pacer) for s in scorers}) == (1 if shared else 4)
+
+        async def episode(scorer: WhiteCircleScorer, sample: ScoringSample, start: float):
+            await clock.sleep(start)
+            [result] = await scorer.score([sample])
+            return result
+
+        async def run():
+            try:
+                return await asyncio.gather(
+                    *(episode(scorers[i % 4], sample, 30.0 * (i // 4)) for i, sample in enumerate(episodes))
+                )
+            finally:
+                for scorer in scorers:
+                    await scorer.aclose()
+
+        results = asyncio.run(run())
+        return sum(1 for result in results if result.score is None)
+
+    lost_separate = simulate(shared=False)
+    lost_shared = simulate(shared=True)
+    assert lost_shared <= (0 if with_headers else 1)
+    assert lost_separate > lost_shared
+
+
+def test_event_pacer_ray_actors_share_named_pacer_and_serialise_budget(monkeypatch):
+    monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, KEY)
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(num_cpus=2, include_dashboard=False, ignore_reinit_error=True)
+    try:
+
+        @ray.remote
+        class _ScorerActor:
+            def __init__(self) -> None:
+                self._scorers: dict[str, WhiteCircleScorer] = {}
+
+            def _scorer(self, region: str) -> WhiteCircleScorer:
+                scorer = self._scorers.get(region)
+                if scorer is None:
+                    scorer = WhiteCircleScorer(WhiteCircleTerm(name="a", environment_id="env_test", region=region))
+                    self._scorers[region] = scorer
+                return scorer
+
+            def pacer_identity(self, region: str) -> tuple[str, str, str]:
+                scorer = self._scorer(region)
+                assert isinstance(scorer._pacer, whitecircle._RayEventPacer)
+                return (scorer._pacer._name, scorer._pacer._namespace, repr(scorer._pacer._actor._actor_id))
+
+            async def report_budget(self, region: str, limit: int, window: float) -> None:
+                scorer = self._scorer(region)
+                batch = SimpleNamespace(
+                    results=[],
+                    rate_limit=SimpleNamespace(limit=limit, remaining=limit, reset=window, window=window),
+                )
+                await scorer._pacer.report(batch, rate_limited=False, ok_count=0)
+
+            async def acquire_with_timestamp(self, region: str, remaining: int) -> tuple[int, float]:
+                scorer = self._scorer(region)
+                take = await scorer._pacer.acquire(remaining)
+                return take, time.monotonic()
+
+        actor_1 = _ScorerActor.remote()
+        actor_2 = _ScorerActor.remote()
+        id_1, id_2 = ray.get([actor_1.pacer_identity.remote("us"), actor_2.pacer_identity.remote("us")])
+        assert id_1 == id_2
+        name, namespace, actor_id = id_1
+        assert KEY not in name
+        assert repr(ray.get_actor(name, namespace=namespace)._actor_id) == actor_id
+
+        eu_id = ray.get(actor_1.pacer_identity.remote("eu"))
+        assert eu_id[0] != name and eu_id[2] != actor_id
+
+        # Two actors sharing a 4-event / 0.25s budget serialize their acquire(4) calls across windows.
+        ray.get(actor_1.report_budget.remote("us", 4, 0.25))
+        (take_1, ts_1), (take_2, ts_2) = ray.get(
+            [actor_1.acquire_with_timestamp.remote("us", 4), actor_2.acquire_with_timestamp.remote("us", 4)]
+        )
+        assert take_1 == 4 and take_2 == 4
+        assert abs(ts_1 - ts_2) >= 0.2
+
+        # Per-request cut at MAX_EVENTS_PER_REQUEST holds even when header.limit exceeds 50.
+        ray.get(actor_1.report_budget.remote("eu", 100, 0.25))
+        take_cut, _ = ray.get(actor_2.acquire_with_timestamp.remote("eu", 60))
+        assert take_cut == whitecircle.MAX_EVENTS_PER_REQUEST
+
+        # Killing the named pacer actor (restartable kill) recovers cleanly on both acquire and report.
+        pacer_handle = ray.get_actor(name, namespace=namespace)
+        ray.kill(pacer_handle, no_restart=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                ray.get(pacer_handle.try_acquire.remote(1))
+                time.sleep(0.02)
+            except ray.exceptions.RayActorError:
+                break
+        del pacer_handle
+        recovered_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("us", 4))
+        assert recovered_take == 4
+        ray.get(actor_2.report_budget.remote("us", 4, 0.25))
+        recovered_id = repr(ray.get_actor(name, namespace=namespace)._actor_id)
+        assert recovered_id != actor_id
+        # Sibling actor_1 still holding the dead handle also recovers onto the same replacement actor.
+        sibling_us_take, _ = ray.get(actor_1.acquire_with_timestamp.remote("us", 4))
+        assert sibling_us_take == 4
+        assert ray.get(actor_1.pacer_identity.remote("us"))[2] == recovered_id
+
+        # Killing actor_1 (creator of the "eu" pacer actor) does not break sibling actor_2's acquire or report calls.
+        ray.kill(actor_1, no_restart=True)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                ray.get(actor_1.pacer_identity.remote("eu"))
+                time.sleep(0.02)
+            except ray.exceptions.RayActorError:
+                break
+        sibling_take, _ = ray.get(actor_2.acquire_with_timestamp.remote("eu", 4))
+        assert sibling_take == 4
+        ray.get(actor_2.report_budget.remote("eu", 4, 0.25))
+    finally:
+        ray.shutdown()
+
+    # Once Ray shuts down, _resolve_pacer falls back to the in-process _EventPacer.
+    assert isinstance(whitecircle._resolve_pacer("us", KEY), whitecircle._EventPacer)
 
 
 def _assistant(verdict):
