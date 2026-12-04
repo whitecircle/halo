@@ -39,7 +39,10 @@ def _record(rank: int, dp_rank: int, dp_size: int, tokens: list[int], **fields) 
         "peak_allocated_gib": 10.0,
         "peak_reserved_gib": 12.0,
         "first_step_end": 160.0,
+        "window_start": 200.0,
         "process_start": 100.0,
+        "stepped_parameters": [4] * len(tokens),
+        "parameter_steps": [1] * len(tokens),
     }
     return record | fields
 
@@ -284,6 +287,65 @@ def test_peaks_and_time_to_first_step_take_the_worst_rank():
     summary = _summary(records)
     assert (summary["peak_mem_allocated_gib"], summary["peak_mem_reserved_gib"]) == (30.0, 40.0)
     assert summary["time_to_first_step_s"] == 70.0
+
+
+def test_the_time_to_the_measured_window_takes_the_worst_rank_and_the_optimizer_steps_are_kept_per_rank():
+    tokens = [10] * len(STEP_TIMES)
+    records = [
+        _record(0, 0, 2, tokens, window_start=230.0),
+        _record(1, 1, 2, tokens, process_start=90.0, stepped_parameters=[4, 4, 4, 0, 4, 4, 4]),
+    ]
+    summary = _summary(records)
+    assert summary["time_to_window_s"] == 130.0
+    assert summary["stepped_parameters"] == {"0": [4] * len(STEP_TIMES), "1": [4, 4, 4, 0, 4, 4, 4]}
+    assert summary["parameter_steps"] == {"0": [1] * len(STEP_TIMES), "1": [1] * len(STEP_TIMES)}
+    assert _summary([_record(0, 0, 1, tokens, window_start=None)])["time_to_window_s"] is None
+
+
+def test_the_recorder_counts_the_parameters_each_training_steps_optimizer_steps_ran_over_with_a_gradient():
+    recorder = recording.BatchRecorder()
+    handle = recording.install_optimizer_step_hook(recorder)
+    try:
+        weight, bias = torch.nn.Parameter(torch.ones(2)), torch.nn.Parameter(torch.zeros(1))
+        adamw, sgd = torch.optim.AdamW([weight]), torch.optim.SGD([bias], lr=0.1)
+        (weight.sum() + bias.sum()).backward()
+        adamw.step()  # one optimizer per parameter: a split layout
+        sgd.step()
+        recorder.close_step()
+        recorder.close_step()  # no optimizer step
+        adamw.step()
+        adamw.step()  # the same parameter stepped twice
+        recorder.close_step()
+        adamw.zero_grad()
+        sgd.zero_grad()
+        adamw.step()  # a step over parameters that hold no gradient: no backward ran
+        sgd.step()
+        recorder.close_step()
+    finally:
+        handle.remove()
+    weight.grad = torch.ones(2)
+    adamw.step()
+    recorder.close_step()
+    assert recorder.stepped_parameters == [2, 0, 1, 0, 0]
+    assert recorder.parameter_steps == [1, 0, 2, 0, 0]
+
+
+def test_the_callback_marks_the_end_of_the_step_before_the_measured_window(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 0)
+    callback = recording.RecordingCallback(recording.BatchRecorder(), "s.py", "c.yaml", 0.0)
+    callback.on_train_begin(None, None, None)
+    for step in range(1, recording.MEASURED_FROM_STEP + 1):
+        before = recording.time.time()
+        callback.on_step_end(None, None, None)
+        if step < recording.MEASURED_FROM_STEP - 1:
+            assert callback.window_start is None, step
+        elif step == recording.MEASURED_FROM_STEP - 1:
+            assert before <= callback.window_start <= recording.time.time()
+            start = callback.window_start
+    assert callback.window_start == start and callback.first_step_end is not None
+    assert callback.recorder.stepped_parameters == [0] * recording.MEASURED_FROM_STEP
 
 
 def test_process_start_reads_the_boot_clock_not_uptime():

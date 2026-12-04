@@ -45,9 +45,9 @@ def _counting_impl(monkeypatch) -> list[int]:
     calls = []
     impl = LogprobScoringMixin._chunked_logps_impl
 
-    def counting(self, unwrapped_model, input_ids, *args):
+    def counting(self, unwrapped_model, input_ids, *args, **kwargs):
         calls.append(input_ids.size(0))
-        return impl(self, unwrapped_model, input_ids, *args)
+        return impl(self, unwrapped_model, input_ids, *args, **kwargs)
 
     monkeypatch.setattr(LogprobScoringMixin, "_chunked_logps_impl", counting)
     return calls

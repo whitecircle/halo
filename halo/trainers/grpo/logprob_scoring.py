@@ -16,6 +16,7 @@ from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
@@ -27,10 +28,8 @@ from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.balancing import iter_balancing_routers
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import segment_markers_for
-from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
@@ -130,16 +129,37 @@ def _completion_window(parts: Sequence[torch.Tensor], width: int) -> torch.Tenso
     return torch.stack([F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.size(0))) for part in parts])
 
 
+def _vision_inputs_for_rows(
+    vision_inputs: dict[str, torch.Tensor], rows: slice, batch_rows: int, columns: slice | None = None
+) -> dict[str, torch.Tensor]:
+    """``vision_inputs`` for ``rows`` of the batch: the per-token tensors cut like the ids, the rest whole. The rest are
+    row-major (``pixel_values`` holds every image's patches back to back), so a batch of several rows takes them only
+    whole."""
+    columns = slice(None) if columns is None else columns
+    cut = rows.indices(batch_rows) != (0, batch_rows, 1) or columns != slice(None)
+    row_major = sorted(key for key in vision_inputs if key not in SEQUENCE_ALIGNED_VISION_KEYS)
+    if cut and row_major and batch_rows > 1:
+        raise RuntimeError(
+            f"A {batch_rows}-row batch holding {row_major} reached a scoring forward over part of its rows, and "
+            "row-major image tensors cannot be cut per row. Score such a batch whole, one forward for all its rows."
+        )
+    return {
+        key: value[rows, columns] if key in SEQUENCE_ALIGNED_VISION_KEYS else value
+        for key, value in vision_inputs.items()
+    }
+
+
+def uses_dense_rows(config, attn_implementation: str | None, batch_size: int) -> bool:
+    """Whether the chunked path forwards each row alone. Mandatory under FA4 (exact RoPE positions and rank-uniform
+    collective counts) and where attention reads row indices (:func:`attention_reads_row_positions`); at
+    ``batch_size == 1`` a padded row otherwise costs its rank's widest prompt+completion in every layer."""
+    return attn_implementation == "flash_attention_4" or batch_size == 1 or attention_reads_row_positions(config)
+
+
 def rows_forward_densely(model, batch_size: int) -> bool:
-    """Mandatory under FA4 (exact RoPE positions and rank-uniform collective counts) and where attention reads row
-    indices (:func:`attention_reads_row_positions`); at ``batch_size == 1`` a padded row otherwise costs its rank's
-    widest prompt+completion in every layer."""
+    """:func:`uses_dense_rows` on the attention backend the model's config holds."""
     config = getattr(model, "config", None)
-    return (
-        effective_attn_implementation(config) == "flash_attention_4"
-        or batch_size == 1
-        or attention_reads_row_positions(config)
-    )
+    return uses_dense_rows(config, effective_attn_implementation(config), batch_size)
 
 
 def _completion_term_rows(
@@ -250,22 +270,15 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         kernels it launches compile and load here, on every rank, and not between a MoE dispatch and its combine in
         the first step. The gradients it leaves are dropped, and the expert loads it counted are reset so no bias
         update sees its tokens."""
-        model = self.model
         mask = torch.ones_like(input_ids)
-        was_training = model.training
-        model.train()
-        try:
+
+        def score(model):
             logps, _, _ = self._get_per_token_logps_and_entropies(
                 model, input_ids, mask, logits_to_keep, compute_entropy=compute_entropy
             )
-            logps.sum().backward()
-            self._finish_fsdp2_backward(model)
-        finally:
-            model.zero_grad(set_to_none=True)
-            model.train(was_training)
-            for router in iter_balancing_routers(model):
-                router.expert_load_counter = None
-        barrier()
+            return logps
+
+        self._warm_scoring_forward(score)
 
     @contextmanager
     def _reference_policy(self) -> Iterator[nn.Module]:
@@ -309,22 +322,32 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return torch.cat([completion_ids.unsqueeze(-1), candidates.to(completion_ids.dtype)], dim=-1)
 
     def _chunked_completion_logps(
-        self, model, input_ids, attention_mask, logits_to_keep, batch_size=None, compute_entropy=False
+        self,
+        model,
+        input_ids,
+        attention_mask,
+        logits_to_keep,
+        batch_size=None,
+        compute_entropy=False,
+        *,
+        vision_inputs: dict[str, torch.Tensor] | None = None,
     ):
         """Redirects through the wrapper so its pre-forward hooks fire (FSDP2 unshards root params, ``lm_head``
-        included) before the sweep runs on the unwrapped module. An armed completion term's values come back as an
-        output of that forward, so FSDP2 gathers the head again before the backward recomputes them."""
+        included) before the sweep runs on the unwrapped module. The call goes as keyword arguments, so the hooks that
+        read the batch (the refusal of a batch holding no image) see it. An armed completion term's values come back as
+        an output of that forward, so FSDP2 gathers the head again before the backward recomputes them."""
         unwrapped = self.accelerator.unwrap_model(model)
-        logps, entropies, term_values = self._chunked_forward_redirection(
+        logps, entropies, term_values = self._redirect_hidden_state_forward(
             model,
             unwrapped,
             self._chunked_logps_impl,
-            unwrapped,
-            input_ids,
-            attention_mask,
-            logits_to_keep,
-            batch_size,
-            compute_entropy,
+            unwrapped_model=unwrapped,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            logits_to_keep=logits_to_keep,
+            batch_size=batch_size,
+            compute_entropy=compute_entropy,
+            **(vision_inputs or {}),
         )
         if term_values is not None:
             self._armed_completion_term.per_token.append(term_values)
@@ -337,18 +360,20 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         wrapper = find_ulysses_model(unwrapped)
         if wrapper is None:
             raise TypeError("CP GRPO scoring requires a UlyssesModel")
-        return self._chunked_forward_redirection(
+        return self._redirect_hidden_state_forward(
             model, unwrapped, self._cp_chunked_logps_impl, wrapper, input_ids, attention_mask, labels
         )
 
     def _chunked_logps_impl(
-        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, **vision_inputs
     ):
         """``(logps, entropies, term_values)``, the last the armed completion term's ``[rows, C]`` values, else
-        ``None``."""
+        ``None``. ``vision_inputs`` are a composite's processor tensors for the whole batch."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
         if self._packs_microbatches and self.model.training:
+            if vision_inputs:
+                raise RuntimeError("Packed micro-batches carry no vision inputs; an image batch reached one.")
             logps, entropies = self._packed_logps(
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
             )
@@ -363,8 +388,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             rows = slice(start, start + batch_size)
             completion_ids = ids[:, -logits_to_keep:]
             targets = self._scored_targets(completion_ids, rows)
+            chunk_vision = _vision_inputs_for_rows(vision_inputs, rows, input_ids.size(0))
             if not dense:
-                hidden = self._backbone_hidden_state(unwrapped_model, ids, mask, logits_to_keep)  # (b, ltk, H)
+                hidden = self._backbone_hidden_state(
+                    unwrapped_model, ids, mask, logits_to_keep, **chunk_vision
+                )  # (b, ltk, H)
                 inputs = head.head_inputs(hidden)
                 logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
                 all_logps.append(logps)
@@ -375,7 +403,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             # Dense rows: one sweep over every row's real completion tokens, the window's zero tail masked
             # downstream, so the head pays the rows' lengths, not the padded width, and runs once.
             hidden, widths = self._dense_last_hidden_state(
-                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows])
+                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows]), **chunk_vision
             )
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
@@ -456,15 +484,24 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
         return host_row_spans(armed)
 
-    def _dense_last_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None):
+    def _dense_last_hidden_state(
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None, **vision_inputs
+    ):
         """Each row's width is at least 1 so it stays autograd-connected (a pruned row drops its FSDP/EP backward
         collectives). Trimming with ``attention_mask=None`` keeps FA4 on its dense kernel and restores positions
         ``[0, len)``, so a row scores as it does alone. ``spans`` are the rows' :meth:`_row_spans_for` when the caller
-        holds them."""
+        holds them. ``vision_inputs`` reach a one-row batch alone, its per-token tensors trimmed like its ids."""
         spans, n_comps = spans if spans is not None else dense_row_spans(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
+        batch_rows = input_ids.size(0)
         rows = [
-            self._backbone_hidden_state(unwrapped_model, input_ids[i : i + 1, lo:hi], None, width)[0, -width:]
+            self._backbone_hidden_state(
+                unwrapped_model,
+                input_ids[i : i + 1, lo:hi],
+                None,
+                width,
+                **_vision_inputs_for_rows(vision_inputs, slice(i, i + 1), batch_rows, slice(lo, hi)),
+            )[0, -width:]
             for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
         ]
         return torch.cat(rows), widths

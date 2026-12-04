@@ -158,11 +158,12 @@ flight on each trainer rank: the Gemma recipe can hold 96 at once over its three
 
 White Circle projects with a per-second Event limit count every Event in a batch across a fixed one-second window
 (promo projects allow 5 Events per second). When any Event comes back with `Rate limit exceeded`, Halo discards that
-attempt, paces that process's scorers to the project's Event budget, and resends the whole completion under a fresh
-session id up to `max_retries` times. Pacing is per process, keyed on region and API key, so terms on one trainer rank
-share a pacer while separate trainer ranks do not coordinate. On a rate-limited project, lower `max_concurrency` (down
-to `1`), combine separate `whitecircle` terms into fewer terms where possible, and raise `max_retries` for long
-conversations. Multi-rank runs on a low project limit need a higher `max_retries` or a higher Event limit.
+attempt and paces scorers for that region and API key to the project's Event budget. It then resends the whole
+completion under a fresh session id up to `max_retries` times. When Ray is initialized, all environment actors in the
+run's namespace share one named Ray pacer actor, so `max_retries` does not need raising for multiple actors. Without
+Ray, pacing is per process: terms on one trainer rank share a pacer while separate trainer ranks do not coordinate. On a
+rate-limited project, lower `max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where
+possible, and on multi-rank runs without Ray raise `max_retries` or use a higher Event limit.
 
 If White Circle cannot score a reply (an outage, rate limiting past the retries, a policy the environment no longer
 selects), that term counts 0 in the reply's reward, unless every term failed on it, in which case the reply leaves its

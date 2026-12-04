@@ -677,5 +677,146 @@ def test_features_given_type_the_columns_and_none_types_as_returned(tmp_path, fe
     assert mapped["prompt"][:] == [_joined(prompt) for prompt in _PROMPTS]
 
 
+_PINNED = Features(
+    {
+        "index": Value("int64"),
+        "answer": Json(),
+        "messages": List({"role": Value("string"), "content": Json()}),
+        "items": List(Json()),
+    }
+)
+# Strs of JSON text at each ``Json`` leaf, beside a str that is none and values that are no str.
+_PINNED_ROW = {
+    "answer": "42",
+    "messages": [
+        {"role": "system", "content": '{"task": "math"}'},
+        {"role": "user", "content": "null"},
+        {"role": "user", "content": "plain"},
+        {"role": "user", "content": [{"type": "text", "text": "q"}]},
+    ],
+    "items": ["[3, 1, 2]", {"a": 1}, 7],
+}
+
+
+def _pinned_row(row):
+    _calls.append(row["index"])
+    return _PINNED_ROW
+
+
+def _pinned_batch(batch):
+    return {name: [value] * len(batch["index"]) for name, value in _PINNED_ROW.items()}
+
+
+async def _pinned_row_async(row):
+    return _PINNED_ROW
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize(
+    ("fn", "map_kwargs"),
+    [(_pinned_row, {}), (_pinned_batch, {"batched": True}), (_pinned_row_async, {})],
+    ids=["rows", "batched", "async"],
+)
+def test_a_string_of_json_text_under_pinned_features_reads_back_the_string(num_proc, fn, map_kwargs):
+    """``datasets`` stores a str of JSON text at a ``Json`` leaf as the JSON it already is, under ``features=`` too."""
+    loaded = Dataset.from_dict({"index": list(range(4))})
+
+    mapped = coordinated_map(loaded, fn, desc="pinned", num_proc=num_proc, features=_PINNED, **map_kwargs)
+
+    assert mapped.features == _PINNED
+    assert mapped.remove_columns("index").to_list() == [_PINNED_ROW] * len(loaded)
+
+
+_STORED = Features(
+    {"index": Value("int64"), "answer": Json(), "messages": List({"role": Value("string"), "content": Json()})}
+)
+_STORED_ROW = {"answer": "42", "messages": [{"role": "user", "content": "null"}, {"role": "user", "content": "plain"}]}
+
+
+def _stored_json_text() -> Dataset:
+    """Rows whose ``Json`` leaves store strs of JSON text, quoted as a cast from a string column keeps them."""
+    quoted = {
+        "answer": json.dumps(_STORED_ROW["answer"]),
+        "messages": [message | {"content": json.dumps(message["content"])} for message in _STORED_ROW["messages"]],
+    }
+    text = Features(
+        {
+            "index": Value("int64"),
+            "answer": Value("string"),
+            "messages": List({"role": Value("string"), "content": Value("string")}),
+        }
+    )
+    return Dataset.from_list([{"index": i} | quoted for i in range(4)], features=text).cast(_STORED)
+
+
+def _count_read_messages(row):
+    return {"count": len(row["messages"]) + len(row["answer"])}
+
+
+def _count_read_messages_in_batch(batch):
+    return {
+        "count": [
+            len(messages) + len(answer) for messages, answer in zip(batch["messages"], batch["answer"], strict=False)
+        ]
+    }
+
+
+def _append_in_place(row):
+    row["messages"].append({"role": "user", "content": "true"})
+    return {"count": len(row["messages"])}
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize("pinned", [False, True], ids=["input-features", "features-given"])
+@pytest.mark.parametrize(
+    ("fn", "map_kwargs"),
+    [(_count_read_messages, {}), (_count_read_messages_in_batch, {"batched": True})],
+    ids=["rows", "batched"],
+)
+def test_a_column_the_function_only_reads_keeps_its_strings_of_json_text(num_proc, pinned, fn, map_kwargs):
+    """``datasets`` writes a column the function read and did not return from the value it read, so a stored str of
+    JSON text would come back as the value it parses to."""
+    loaded = _stored_json_text()
+    assert loaded.remove_columns("index").to_list() == [_STORED_ROW] * len(loaded)
+    if pinned:
+        map_kwargs = map_kwargs | {"features": Features({**_STORED, "count": Value("int64")})}
+
+    mapped = coordinated_map(loaded, fn, desc="read only", num_proc=num_proc, **map_kwargs)
+
+    assert mapped.remove_columns(["index", "count"]).to_list() == [_STORED_ROW] * len(loaded)
+    assert mapped["count"][:] == [4] * len(loaded)
+
+
+def test_a_column_changed_in_place_and_not_returned_is_written_as_changed():
+    loaded = _stored_json_text()
+
+    mapped = coordinated_map(loaded, _append_in_place, desc="in place", num_proc=1)
+
+    assert mapped["messages"][:] == [[*_STORED_ROW["messages"], {"role": "user", "content": "true"}]] * len(loaded)
+
+
+def test_a_pinned_cache_written_before_the_escaping_is_not_served():
+    loaded = Dataset.from_dict({"index": list(range(4))})
+    stale_name = map_cache_file_name("map", _pinned_row, loaded, "stale pinned", {"features": _PINNED})
+    stale = loaded.map(_pinned_row, features=_PINNED, cache_file_name=os.path.join(datasets_cache_dir(), stale_name))
+    assert stale["answer"][0] == 42  # what datasets alone writes: the value the str parses to
+    _calls.clear()
+
+    mapped = coordinated_map(loaded, _pinned_row, desc="stale pinned", num_proc=1, features=_PINNED)
+
+    assert _calls
+    assert mapped["answer"][:] == ["42"] * len(loaded)
+
+
+def test_a_value_off_its_pinned_feature_is_left_for_the_writer():
+    """No escape walks a value whose containers are not the feature's: the writer raises on it as ``datasets`` does."""
+    loaded = Dataset.from_dict({"index": [0]})
+
+    with pytest.raises(Exception, match="messages|struct|dict|list|str"):
+        coordinated_map(
+            loaded, lambda row: _PINNED_ROW | {"messages": "42"}, desc="off shape", num_proc=1, features=_PINNED
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
