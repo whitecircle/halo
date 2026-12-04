@@ -1806,23 +1806,43 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     assert "replace (remove + recreate) (1):\n  SQL injection" in out
     assert "drop (detach from condition) (1):\n  Dropped policy (p_old)" in out
 
-    # Real run with EU key prefix infers region: eu and prints policies: and checklist: blocks.
+    # Real run with EU key prefix infers region: eu, summarizes changes with ids before rewards:, and prints
+    # policies: and checklist: blocks.
     monkeypatch.setattr(sys, "argv", ["prog", "--environment-id", "env_b", "--policies", str(policy_file)])
-    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S1"),
+            "p_cmd": _policy("Command injection", "C", role_list=[]),
+            "p_old": _policy("Dropped policy", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_old")],
+    ) as api:
         bind_api(api)
         create_policies_main()
     yaml_out = capsys.readouterr().out
-    assert "rewards:" in yaml_out
-    assert "    region: eu" in yaml_out
-    assert "    policies: [" in yaml_out and "    checklist: [" in yaml_out
+    new_ids = {p["name"]: pid for pid, p in api.policies.items()}
+    rewards_pos = yaml_out.index("rewards:")
+    assert "updated in place (1):\n  Command injection (p_cmd)" in yaml_out[:rewards_pos]
+    assert f"replaced (1):\n  SQL injection (p_sql -> {new_ids['SQL injection']})" in yaml_out[:rewards_pos]
+    assert f"created (1):\n  Quality · Off-task ({new_ids['Quality · Off-task']})" in yaml_out[:rewards_pos]
+    assert "detached (1):\n  Dropped policy (p_old)" in yaml_out[:rewards_pos]
+    assert "    region: eu" in yaml_out[rewards_pos:]
+    assert "    policies: [" in yaml_out[rewards_pos:] and "    checklist: [" in yaml_out[rewards_pos:]
 
-    # US key prefix omits region:.
+    # US key prefix omits region:, and an unchanged run prints no change summary before rewards:.
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wc-test-secret-key")
-    with _PolicyApi({"p_cmd": _policy("Command injection", "C")}, [_halo_condition("p_cmd")]) as api:
+    with _PolicyApi(
+        {
+            "p_sql": _policy("SQL injection", "S2"),
+            "p_cmd": _policy("Command injection", "C"),
+            "p_off": _policy("Quality · Off-task", "O"),
+        },
+        [_halo_condition("p_sql", "p_cmd", "p_off")],
+    ) as api:
         bind_api(api)
         create_policies_main()
     us_out = capsys.readouterr().out
-    assert "rewards:" in us_out and "region:" not in us_out
+    assert us_out.startswith("rewards:\n") and "region:" not in us_out
 
     # APIError on write exits with method, path, and recovery guidance.
     with (

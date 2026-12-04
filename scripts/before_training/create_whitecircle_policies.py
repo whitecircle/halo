@@ -422,6 +422,21 @@ def main() -> None:
             print(f"{verb} ({len(entries)}):", *entries, sep="\n  ")
         return
 
+    ids_by_name = {
+        spec["name"]: pid
+        for set_name, members in prepared.set_specs.items()
+        for spec, pid in zip(members, outcome[set_name], strict=True)
+    }
+    plan = prepared.plan
+    for verb, entries in (
+        ("updated in place", [f"{name} ({pid})" for name, pid in plan.updated.items()]),
+        ("replaced", [f"{name} ({old_id} -> {ids_by_name[name]})" for name, old_id in plan.replaced.items()]),
+        ("created", [f"{name} ({ids_by_name[name]})" for name in plan.created]),
+        ("detached", [f"{name} ({pid})" for name, pid in plan.dropped]),
+    ):
+        if entries:
+            print(f"{verb} ({len(entries)}):", *entries, sep="\n  ")
+
     print("rewards:")
     for name, ids in outcome.items():
         print(f"  - source: whitecircle\n    name: {name}\n    environment_id: {args.environment_id}")
