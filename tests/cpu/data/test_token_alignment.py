@@ -1,16 +1,16 @@
 #!/usr/bin/env python
 """The byte alignment of a student's and a teacher's tokenization of one training row, on real tokenizers: every group
 spells the same text on both sides, the closer of an open last turn and the text a normalizing teacher reads included,
-the map drops a row over ``max_length`` on either side and keys its cache on the teacher, and the collator pads the
-teacher's columns beside the student's batch."""
+the vocabulary map pairs entries of the same bytes, the map drops a row over ``max_length`` on either side and keys its
+cache on the teacher, and the collator pads the teacher's columns beside the student's batch."""
 
 import copy
 import re
 
 import pytest
 from datasets import Dataset
-from tokenizers import decoders, normalizers
-from transformers import DataCollatorForLanguageModeling
+from tokenizers import Tokenizer, decoders, models, normalizers
+from transformers import AddedToken, DataCollatorForLanguageModeling, PreTrainedTokenizerFast
 
 from halo.data.chat_render import probe_tokenizer_specials, tokenize_rendered
 from halo.data.collators.factory import select_data_collator
@@ -21,6 +21,7 @@ from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.token_alignment import (
     ALIGNED_ROW_COLUMNS,
     align_byte_spans,
+    build_vocabulary_map,
     reject_tokenizer_without_byte_offsets,
     resolve_unicode_form,
     supports_byte_offsets,
@@ -208,6 +209,18 @@ def test_groups_close_where_both_sides_end_on_one_byte_and_zero_width_tokens_joi
     assert align_byte_spans(student, teacher) == ([-1, 0, 0, 1, -1], [0, 0, 1, 1])
 
 
+def test_the_vocabulary_map_pairs_entries_of_the_same_bytes_and_leaves_special_tokens_out():
+    glm, qwen = _glm_and_qwen()
+    student_ids, teacher_ids = build_vocabulary_map(qwen, glm)
+    assert len(student_ids) == len(set(student_ids)) == len(set(teacher_ids)) > 50_000
+    assert teacher_ids == sorted(teacher_ids)
+    for student_id, teacher_id in list(zip(student_ids, teacher_ids, strict=True))[::997]:
+        assert qwen.decode([student_id]).encode() == glm.decode([teacher_id]).encode()
+    assert qwen.convert_tokens_to_ids("Ġthe") in student_ids
+    assert qwen.convert_tokens_to_ids("<|endoftext|>") not in student_ids
+    assert glm.convert_tokens_to_ids("<|endoftext|>") not in teacher_ids
+
+
 def test_a_byte_fallback_student_aligns_with_a_byte_level_teacher():
     """Gemma 4 spells a space as ``▁`` and U+13000 and U+2A6D6, which its vocabulary lacks, as ``<0xXX>`` pieces."""
     gemma, qwen = load_cached_tokenizer(GEMMA4_26B_A4B), load_cached_tokenizer(QWEN3_0_6B)
@@ -223,6 +236,37 @@ def test_a_byte_fallback_student_aligns_with_a_byte_level_teacher():
     )
     assert sum(piece.startswith("<0x") for piece in gemma.convert_ids_to_tokens(row["input_ids"])) == 16
     _assert_groups_spell_the_same_text(gemma, qwen, row)
+    student_ids, teacher_ids = build_vocabulary_map(gemma, qwen)
+    pairs = dict(zip(teacher_ids, student_ids, strict=True))
+    assert pairs[qwen.convert_tokens_to_ids("Ġthe")] == gemma.convert_tokens_to_ids("▁the")
+    assert gemma.convert_tokens_to_ids("<0xF0>") not in student_ids
+    for teacher_id, student_id in list(pairs.items())[::997]:
+        assert gemma.decode([student_id]).encode() == qwen.decode([teacher_id]).encode()
+
+
+def test_an_added_token_the_decoder_rewrites_is_left_out_of_the_vocabulary_map():
+    """Gemma 4's added ``▁zqxj`` matches the text ``▁zqxj`` but decodes as `` zqxj``, Qwen3's the same content decodes
+    as itself; an added token the decoder keeps pairs as before."""
+    gemma, qwen = load_cached_tokenizer(GEMMA4_26B_A4B), load_cached_tokenizer(QWEN3_0_6B)
+    for tokenizer in (gemma, qwen):
+        tokenizer.add_tokens([AddedToken("▁zqxj", normalized=False), AddedToken("<zqxj>", normalized=False)])
+    assert gemma.decode(gemma.convert_tokens_to_ids(["▁zqxj"])) == " zqxj"
+    assert qwen.decode(qwen.convert_tokens_to_ids(["▁zqxj"])) == "▁zqxj"
+    student_ids, teacher_ids = build_vocabulary_map(gemma, qwen)
+    pairs = dict(zip(teacher_ids, student_ids, strict=True))
+    assert gemma.convert_tokens_to_ids("▁zqxj") not in student_ids
+    assert qwen.convert_tokens_to_ids("▁zqxj") not in teacher_ids
+    assert pairs[qwen.convert_tokens_to_ids("<zqxj>")] == gemma.convert_tokens_to_ids("<zqxj>")
+
+
+def test_vocabularies_that_spell_no_entry_alike_are_refused():
+    def one_entry(piece: str) -> PreTrainedTokenizerFast:
+        return PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE(vocab={piece: 0}, merges=[])))
+
+    with pytest.raises(
+        ValueError, match="spell no entry with the same bytes, so distill_loss: uld_hybrid has no matched entry"
+    ):
+        build_vocabulary_map(one_entry("a"), one_entry("b"))
 
 
 @pytest.mark.parametrize("gemma_side", ["teacher", "student"])

@@ -4,7 +4,7 @@ Fit a student to a separate, frozen teacher's token-level distribution over a fi
 
 Trainer `DistributedTeacherDistillationTrainer`, script `scripts/training/distillation/teacher_distill.py` (text or VLM). EP, TP and ETP apply to the student. CP and PP are rejected, since every loss needs a second whole-model forward through the teacher, which no stage or sequence shard holds ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
 
-Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). Every loss but `uld` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
+Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). Every loss but `uld` and `uld_hybrid` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
 
 ## Configuration
 
@@ -40,7 +40,7 @@ The teacher loads in the run's own dtype (an fp32 run scored against a bf16 teac
 
 `reset_sinks` applies to both models, and a GptOss teacher is refused under `reset_sinks: true` before any weight loads. A frozen teacher never trains back from neutralized sinks, and gpt-oss-20b without them predicts about 6 nats/token (KL) away from its pretrained self. Set `reset_sinks: false` so both keep their sinks live and frozen ([GPT-OSS → Attention sinks](../../models/gpt-oss.md#attention-sinks)). The trainer also refuses a teacher whose load stamped neutralized sinks, for a teacher built outside the script.
 
-Each term of a token-level loss is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do. `uld` takes its distillation term over compared groups instead ([Cross-tokenizer](#cross-tokenizer)).
+Each term of a token-level loss is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do. `uld` and `uld_hybrid` take their distillation term over compared groups instead ([Cross-tokenizer](#cross-tokenizer)).
 
 ### Loss types
 
@@ -54,10 +54,11 @@ Each term of a token-level loss is one mean over the micro-batch's supervised to
 | `jensen_shannon` | Generalized JSD at `distill_jsd_beta` ([below](#generalized-jsd)); symmetric at the default `0.5` |
 | `slim` | `KL(teacher ‖ student)` weighted per token by `1 - exp(-teacher_prob[label] / student_prob[label])`, a detached weight |
 | `uld` | Teacher of another tokenizer: L1 between the two sides' sorted probabilities per aligned token group ([below](#cross-tokenizer)) |
+| `uld_hybrid` | Teacher of another tokenizer: generalized JSD on the vocabulary entries both spell alike, sorted L1 on the rest |
 
 `slim` takes the weighting that [SLIM](https://openreview.net/forum?id=2fc5GOPYip)'s text describes, larger where the teacher is more confident in the gold token than the student. It does not take the paper's loss. The paper's Eq. 4 prints the inverse ratio, `1 − exp(−s/t)`, and adds the weighted soft cross-entropy over a top-5% teacher to a unit-weight CE term. Here the full teacher distribution is used, and CLM keeps its `1 − distill_alpha` weight.
 
-`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon`, `slim` and `uld`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence but `uld` is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
+`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon`, `slim`, `uld` and `uld_hybrid`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence but `uld` and `uld_hybrid` is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
 
 Both KL directions are per-token divergences at the dataset's prefixes. Sequence-level reverse KL is an expectation over prefixes the student samples itself, the on-policy objective [online SDPG](online-sdpg.md) trains; off-policy `reverse_kl` applies the mode-seeking pull per token only. Likewise, `kl_divergence` equals the sequence-level forward KL only when the dataset completions were sampled from the teacher.
 
@@ -75,7 +76,7 @@ It approximates the full-vocabulary objective. Merging tokens into one bin never
 
 ### Cross-tokenizer
 
-`uld` distills from a teacher whose tokenizer differs from the student's ([ULD](https://arxiv.org/abs/2402.12030); TRL GOLD's `ULDLoss` with `uld_token_merge_strategy: bayesian`, whose values on one row a test pins at TRL 1.19.0). A teacher of the student's tokenizer is refused: the token-level losses compare it exactly.
+`uld` and `uld_hybrid` distill from a teacher whose tokenizer differs from the student's ([ULD](https://arxiv.org/abs/2402.12030); TRL GOLD's `ULDLoss` with `uld_token_merge_strategy: bayesian`, whose values on one row a test pins at TRL 1.19.0). A teacher of the student's tokenizer is refused: the token-level losses compare it exactly.
 
 The data map renders each conversation with the student's chat template and hands the teacher the text the student's ids spell, the token that closes an open last turn included (GLM's `<|user|>`). The teacher reads the student's chat markup as plain text: a marker its vocabulary also holds as a special token, as `<|im_end|>` with two ChatML models, tokenizes to that one token. Each side's tokens get byte spans from the fast tokenizer's offsets (the span rules of TRL's `trl.experimental.utils`), and a group closes wherever both sides end a token on the same byte.
 
@@ -83,7 +84,7 @@ A tokenizer that normalizes Unicode reads bytes the raw text lacks (Qwen's NFC c
 
 Per group, each side's distribution merges by the chain rule: the softened log-probs at the group's last token plus the log-probs of its earlier tokens, so a one-token group keeps its plain distribution. A group is compared when every student token in it is supervised and neither side holds the row's first token, which no logit predicts. `distillation_loss` is one mean over the micro-batch's compared groups, and `sft_loss` stays the mean over its supervised tokens.
 
-`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. It is not scaled by `distill_temperature²`, as in GOLD.
+`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. `uld_hybrid` pairs the vocabulary entries the two tokenizers spell with the same bytes (special tokens and bytes two entries spell left out) and adds the generalized JSD at `distill_jsd_beta` over those entries to the sorted L1 over the rest. The JSD term floors each merged probability at 1e-8 as GOLD does. `distill_uld_matched_weight` weighs it and the L1 term takes the rest; `null` uses the matched entries' share of the teacher's vocabulary. Neither loss is scaled by `distill_temperature²`, as in GOLD.
 
 The script refuses, before the teacher's weights load: an image run (the processor renders those rows), `tokenizer_backend: gigatoken` (it returns no offsets), and a tokenizer that is not a fast ByteLevel BPE or a byte-fallback BPE whose decoder keeps the leading space (Llama 2 and Mistral v0.1 strip it). The config refuses `apply_hard_labels`, whose gate is per student token. `use_chunked_distillation_loss` applies: the teacher's backbone runs on its own ids and each side is projected at its own group rows, every chunk of the merge and the sort under a checkpoint.
 
@@ -101,7 +102,7 @@ A LoRA adapter on `lm_head` trains through it: each chunk adds `lora_B(lora_A(dr
 
 A step raises on an `lm_head` adapter merged into its weight while adapters are disabled, which PEFT's forward would unmerge first.
 
-The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. `uld` counts 5 planes (10 B in bf16, 20 B in fp32), since it also holds each side's gathered group rows and their gradient. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
+The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. `uld` and `uld_hybrid` count 5 planes (10 B in bf16, 20 B in fp32), since they also hold each side's gathered group rows and their gradient. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
 
 On one RTX 5070 Ti (Qwen3.5-0.8B from Qwen3.5-2B, LoRA on `lm_head`) the chunked path fit 16,384-token rows where the default path stopped at 4,096. With every position supervised it ran 5–7% fewer tokens/s. With half of each row supervised, as `train_on_completions_only` leaves a prompt, it ran about 35% more, since prompt positions are never projected.
 
@@ -159,11 +160,12 @@ Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the
 | `distillation_loss` | The divergence term; should fall as the student matches the teacher |
 | `sft_loss` | Hard-label CE, logged at every alpha — a metric only when `distill_alpha: 1.0` |
 | `distillation_coef` | The mean gold-token gate; logged with `apply_hard_labels` |
-| `aligned_token_frac` | `uld`: the share of supervised student tokens in a compared group; a low value means most groups straddle the prompt's end |
+| `aligned_token_frac` | `uld` and `uld_hybrid`: the share of supervised student tokens in a compared group; a low value means most groups straddle the prompt's end |
+| `uld_matched_loss`, `uld_unmatched_loss` | `uld_hybrid`: the JSD term over the matched entries and the sorted L1 over the rest, before weighting |
 
 Failure signatures:
 
-- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer. Set `distill_loss: uld` for a teacher of another tokenizer.
+- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer. Set `distill_loss: uld` or `uld_hybrid` for a teacher of another tokenizer.
 - A raise naming fewer logit rows than the tokenizer means one model's embedding is smaller than the tokenizer.
 - An OOM on the first step comes from both models being resident beside the student's and the teacher's `[tokens, vocab]` logits ([memory](README.md)). Set `use_chunked_distillation_loss: true` ([Chunked loss](#chunked-loss)), use PEFT on the student and gradient checkpointing, or lower `max_length`.
 - Most rows dropped at prep means `max_length` is below many conversations, which are dropped, not truncated.

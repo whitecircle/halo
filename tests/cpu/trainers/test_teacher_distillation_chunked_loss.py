@@ -394,6 +394,8 @@ ALIGNED_GROUPS = (
     ([-1, 1, 2, 1, 1, 3, 1, 2, 1, 2, 1], [2, 1, 1, 2, 1, 1, 2, 1, 2, 1]),
     ([2, 2, 1, 3, 2, 2, 4], [1, 2, 1, 2, 1, 2, 2]),
 )
+# Every 13th student entry paired with a teacher entry, in teacher-id order.
+VOCABULARY_MAP = (torch.arange(0, 1000, 13), torch.arange(3, 80))
 
 
 def _group_ids(sizes: list[int], width: int) -> list[int]:
@@ -403,14 +405,17 @@ def _group_ids(sizes: list[int], width: int) -> list[int]:
     return ids + [-1] * (width - len(ids))
 
 
-def _aligned_trainer(distill_loss: str, *, peft: bool = True, **loss_overrides):
+def _aligned_trainer(distill_loss: str, *, peft: bool = True, jsd_beta: float = 0.5, **loss_overrides):
     student = _student(TINY_DENSE_FAMILY, peft=peft)
     teacher = _teacher(TINY_DENSE_FAMILY, {"hidden_size": 64, "intermediate_size": 96, "vocab_size": TEACHER_VOCAB})
     trainer = _trainer(student, teacher, **loss_overrides)
     trainer.args.distill_loss = distill_loss
     trainer._aligned_groups = True
     trainer._vocab_widths = (student.config.vocab_size, TEACHER_VOCAB)
-    trainer._group_comparison = require_group_comparison(distill_loss)
+    trainer._group_comparison = require_group_comparison(
+        distill_loss, jsd_beta=jsd_beta, vocabulary_map=VOCABULARY_MAP
+    )
+    trainer._matched_weight = len(VOCABULARY_MAP[1]) / TEACHER_VOCAB
     return trainer
 
 
@@ -431,6 +436,8 @@ def _aligned_batch(vocab: int, supervised: list[list[int]]) -> dict[str, torch.T
 ALIGNED_CASES = [
     {"distill_loss": "uld"},
     {"distill_loss": "uld", "distill_alpha": 0.5},
+    {"distill_loss": "uld_hybrid"},
+    {"distill_loss": "uld_hybrid", "jsd_beta": 0.0, "distill_alpha": 0.5},
 ]
 
 
@@ -466,7 +473,7 @@ def test_head_rows_past_the_tokenizer_s_ids_move_no_aligned_group_loss_or_gradie
 
 
 def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
-    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer = _aligned_trainer("uld_hybrid", distill_alpha=0.5)
     trainer.model.eval()
     batch = _aligned_batch(trainer.model.config.vocab_size, RAGGED)
 
@@ -484,14 +491,15 @@ def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
 
 
 def test_an_aligned_group_micro_batch_without_supervision_still_reaches_every_trainable_parameter():
-    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer = _aligned_trainer("uld_hybrid", distill_alpha=0.5)
     loss, grads, _ = _step(trainer, _aligned_batch(trainer.model.config.vocab_size, [[], []]), chunked=True)
     assert loss == 0
     assert all(grad is not None for grad in grads.values()), [name for name, grad in grads.items() if grad is None]
 
 
-def test_an_aligned_group_backward_holds_no_vocabulary_wide_tensor():
-    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_an_aligned_group_backward_holds_no_vocabulary_wide_tensor(distill_loss):
+    trainer = _aligned_trainer(distill_loss, distill_alpha=0.5)
     trainer.args.use_chunked_distillation_loss = True
     saved = []
 
@@ -517,12 +525,13 @@ class _SortShapes(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(monkeypatch):
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(distill_loss, monkeypatch):
     """A sort chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, five fp32
     planes, so its rows are a fifth of what one plane of the budget would allow."""
     budget = 20 * 1024
     monkeypatch.setattr(logprob_kernels, "LOGIT_CHUNK_ELEMENTS", budget)
-    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer = _aligned_trainer(distill_loss, distill_alpha=0.5)
     trainer.args.use_chunked_distillation_loss = True
     with _SortShapes() as sorts:
         loss = trainer.compute_loss(trainer.model, _aligned_batch(trainer.model.config.vocab_size, RAGGED))

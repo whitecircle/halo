@@ -285,23 +285,44 @@ def test_distill_jsd_beta_that_is_not_a_number_raises(beta):
         TeacherDistillationConfig(**_CPU_OK, distill_loss="jensen_shannon", distill_jsd_beta=beta)
 
 
-@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name != "jensen_shannon"])
+@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name not in ("jensen_shannon", "uld_hybrid")])
 def test_distill_jsd_beta_with_another_loss_raises(loss):
-    """Only jensen_shannon reads β, so a set β beside any other loss would be silently ignored."""
+    """Only jensen_shannon and uld_hybrid read β, so a set β beside any other loss would be silently ignored."""
     with pytest.raises(ValueError, match=rf"distill_loss={loss} {_REFUSED}.*distill_jsd_beta"):
         TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, distill_jsd_beta=0.3)
 
 
+@pytest.mark.parametrize("loss", ["jensen_shannon", "uld_hybrid"])
 @pytest.mark.parametrize("beta", [0.0, 0.3, 1.0])
-def test_distill_jsd_beta_with_jensen_shannon_builds(beta):
-    cfg = TeacherDistillationConfig(**_CPU_OK, distill_loss="jensen_shannon", distill_jsd_beta=beta)
+def test_distill_jsd_beta_with_a_loss_reading_it_builds(loss, beta):
+    cfg = TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, distill_jsd_beta=beta)
     assert cfg.distill_jsd_beta == beta
 
 
-def test_apply_hard_labels_with_an_aligned_group_loss_raises():
-    """The gold-token gate is per student token, and uld scores per token group."""
-    with pytest.raises(ValueError, match=rf"distill_loss=uld {_REFUSED}.*apply_hard_labels"):
-        TeacherDistillationConfig(**_CPU_OK, distill_loss="uld", apply_hard_labels=True)
+@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name != "uld_hybrid"])
+def test_distill_uld_matched_weight_with_another_loss_raises(loss):
+    """Only uld_hybrid weighs a matched term, so a set weight beside any other loss would be silently ignored."""
+    with pytest.raises(ValueError, match=rf"distill_loss={loss} {_REFUSED}.*distill_uld_matched_weight"):
+        TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, distill_uld_matched_weight=0.5)
+
+
+@pytest.mark.parametrize("weight", [-0.1, 1.1, math.nan])
+def test_distill_uld_matched_weight_outside_the_unit_interval_raises(weight):
+    with pytest.raises(ValueError, match="distill_uld_matched_weight"):
+        TeacherDistillationConfig(**_CPU_OK, distill_loss="uld_hybrid", distill_uld_matched_weight=weight)
+
+
+@pytest.mark.parametrize("weight", [None, 0.0, 0.7, 1.0])
+def test_distill_uld_matched_weight_with_uld_hybrid_builds(weight):
+    cfg = TeacherDistillationConfig(**_CPU_OK, distill_loss="uld_hybrid", distill_uld_matched_weight=weight)
+    assert cfg.distill_uld_matched_weight == weight
+
+
+@pytest.mark.parametrize("loss", ["uld", "uld_hybrid"])
+def test_apply_hard_labels_with_an_aligned_group_loss_raises(loss):
+    """The gold-token gate is per student token, and these losses score per token group."""
+    with pytest.raises(ValueError, match=rf"distill_loss={loss} {_REFUSED}.*apply_hard_labels"):
+        TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, apply_hard_labels=True)
 
 
 def test_distill_jsd_beta_cross_check_sees_a_cli_override(tmp_path):

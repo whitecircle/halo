@@ -1,7 +1,10 @@
 #!/usr/bin/env python
-"""``uld`` through the teacher-distillation trainer's ``compute_loss``: the value TRL 1.19.0's GOLD ``ULDLoss`` gives on
-the same row, the groups a micro-batch compares, a real tool-use row's, and zero for one tokenizer on both sides."""
+"""``uld`` and ``uld_hybrid`` through the teacher-distillation trainer's ``compute_loss``: the values TRL 1.19.0's GOLD
+``ULDLoss`` gives on the same row, the groups a micro-batch compares, a real tool-use row's, zero for one tokenizer on
+both sides, and ``jensen_shannon`` left bitwise as it was when its log-prob core was split out for the hybrid's matched
+term."""
 
+import math
 import types
 from collections import defaultdict
 
@@ -14,6 +17,7 @@ from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.token_alignment import align_byte_spans
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.trainers.distillation.divergences import generalized_jsd_loss, softened_log_probs, temperature_rescaled
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distillation.uld import require_group_comparison, resolve_aligned_groups
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
@@ -25,9 +29,20 @@ STUDENT_SPANS = [(0, 2), (2, 3), (3, 6), (6, 8), (8, 9), (9, 12), (12, 13)]
 TEACHER_SPANS = [(0, 2), (2, 4), (4, 6), (6, 9), (9, 10), (10, 13)]
 STUDENT_IDS = [3, 1, 4, 1, 5, 9, 2]
 TEACHER_IDS = [2, 7, 1, 8, 2, 8]
+# (student id, teacher id) of the entries both vocabularies spell alike; adaptive weight 4 / TEACHER_VOCAB.
+MATCHED = [(4, 0), (1, 2), (7, 5), (9, 8)]
 # trl.experimental.gold.ULDLoss at TRL 1.19.0, uld_token_merge_strategy=bayesian, use_extended_uld=True, both
-# temperatures TEMPERATURE, uld_crossentropy_weight=0.
-GOLD_LOSS = 0.40357062220573425
+# temperatures TEMPERATURE, uld_crossentropy_weight=0: (distill_loss, beta, matched weight, logit scale) -> (loss,
+# matched, unmatched). At scale 12 the matched log-probs fall below the 1e-8 floor GOLD clamps them to.
+GOLD_VALUES = {
+    ("uld", 0.5, None, 1.0): (0.40357062220573425, None, None),
+    ("uld_hybrid", 0.5, None, 1.0): (0.1697036474943161, 0.03896164521574974, 0.27429723739624023),
+    ("uld_hybrid", 0.0, None, 1.0): (0.3547621965408325, 0.4553433656692505, 0.27429723739624023),
+    ("uld_hybrid", 1.0, None, 1.0): (0.1711546778678894, 0.042226459830999374, 0.27429723739624023),
+    ("uld_hybrid", 0.3, 0.7, 1.0): (0.10916686058044434, 0.038396697491407394, 0.27429723739624023),
+    ("uld_hybrid", 0.5, None, 12.0): (0.1867624968290329, 1.8314127601115615e-06, 0.3361710011959076),
+    ("uld_hybrid", 0.0, None, 12.0): (0.18677063286304474, 2.015793688769918e-05, 0.3361710011959076),
+}
 # GOLD runs the same fp32 ops in another order (a padded L1 sum, logsumexp of a stack): a few fp32 ulps.
 GOLD_RTOL = 1e-6
 TOOLS = [
@@ -56,10 +71,10 @@ TOOL_CONVERSATION = [
 ]
 
 
-def _gold_logits(rows: int, vocab: int, phase: float) -> torch.Tensor:
+def _gold_logits(rows: int, vocab: int, phase: float, scale: float) -> torch.Tensor:
     t = torch.arange(rows, dtype=torch.float64).unsqueeze(1)
     v = torch.arange(vocab, dtype=torch.float64)
-    return (3 * torch.sin(0.7 * t * vocab + 1.3 * v + phase) + 0.5 * torch.cos(2.1 * v - t)).float()
+    return scale * (3 * torch.sin(0.7 * t * vocab + 1.3 * v + phase) + 0.5 * torch.cos(2.1 * v - t)).float()
 
 
 class _FixedLogits(nn.Module):
@@ -71,19 +86,32 @@ class _FixedLogits(nn.Module):
         return types.SimpleNamespace(logits=self.logits)
 
 
-def _trainer(alpha: float = 1.0, teacher_vocab: int = TEACHER_VOCAB):
+def _trainer(
+    distill_loss: str = "uld",
+    jsd_beta: float = 0.5,
+    matched_weight: float | None = None,
+    scale: float = 1.0,
+    alpha: float = 1.0,
+    teacher_vocab: int = TEACHER_VOCAB,
+):
     trainer = object.__new__(DistributedTeacherDistillationTrainer)
-    trainer.model = _FixedLogits(_gold_logits(len(STUDENT_IDS), STUDENT_VOCAB, 0.1))
-    trainer.teacher_model = _FixedLogits(_gold_logits(len(TEACHER_IDS), teacher_vocab, 0.4)).requires_grad_(False)
+    trainer.model = _FixedLogits(_gold_logits(len(STUDENT_IDS), STUDENT_VOCAB, 0.1, scale))
+    trainer.teacher_model = _FixedLogits(_gold_logits(len(TEACHER_IDS), teacher_vocab, 0.4, scale)).requires_grad_(
+        False
+    )
     trainer.args = types.SimpleNamespace(
-        distill_loss="uld",
+        distill_loss=distill_loss,
         distill_alpha=alpha,
         distill_temperature=TEMPERATURE,
         use_chunked_distillation_loss=False,
     )
     trainer._aligned_groups = True
     trainer._vocab_widths = (STUDENT_VOCAB, teacher_vocab)
-    trainer._group_comparison = require_group_comparison("uld")
+    vocabulary_map = tuple(torch.tensor(ids) for ids in zip(*sorted(MATCHED, key=lambda pair: pair[1]), strict=True))
+    trainer._group_comparison = require_group_comparison(
+        distill_loss, jsd_beta=jsd_beta, vocabulary_map=vocabulary_map
+    )
+    trainer._matched_weight = len(MATCHED) / teacher_vocab if matched_weight is None else matched_weight
     trainer._peft_has_been_casted_to_bf16 = False
     trainer.accelerator = types.SimpleNamespace(device=torch.device("cpu"))
     trainer._warned_empty_labels = True
@@ -108,10 +136,16 @@ def _gold_batch() -> dict[str, torch.Tensor]:
     }
 
 
-def test_the_loss_is_trl_gold_s_on_the_same_row():
-    trainer = _trainer()
+@pytest.mark.parametrize(("case", "expected"), GOLD_VALUES.items(), ids=[str(case) for case in GOLD_VALUES])
+def test_the_loss_is_trl_gold_s_on_the_same_row(case, expected):
+    trainer = _trainer(*case)
     loss = trainer.compute_loss(trainer.model, _gold_batch())
-    torch.testing.assert_close(loss.item(), GOLD_LOSS, rtol=GOLD_RTOL, atol=0)
+    loss_value, matched, unmatched = expected
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss.item(), loss_value, rtol=GOLD_RTOL, atol=0)
+    if matched is not None:
+        torch.testing.assert_close(trainer.stored["uld_matched_loss"].item(), matched, rtol=GOLD_RTOL, atol=0)
+        torch.testing.assert_close(trainer.stored["uld_unmatched_loss"].item(), unmatched, rtol=GOLD_RTOL, atol=0)
     assert trainer.stored["aligned_token_frac"].item() == 1.0
     loss.backward()
     assert trainer.model.logits.grad.abs().sum() > 0
@@ -142,19 +176,21 @@ def _reference_loss(trainer) -> float:
 
 def test_a_teacher_wider_than_the_student_adds_its_probabilities_past_the_student_s_width():
     """The recipes' teacher has the larger vocabulary. The reference reproduces GOLD's value on the row first."""
-    torch.testing.assert_close(_reference_loss(_trainer()), GOLD_LOSS, rtol=GOLD_RTOL, atol=0)
+    torch.testing.assert_close(
+        _reference_loss(_trainer()), GOLD_VALUES[("uld", 0.5, None, 1.0)][0], rtol=GOLD_RTOL, atol=0
+    )
     trainer = _trainer(teacher_vocab=STUDENT_VOCAB + 4)
     loss = trainer.compute_loss(trainer.model, _gold_batch())
     torch.testing.assert_close(loss.item(), _reference_loss(trainer), rtol=GOLD_RTOL, atol=0)
 
 
 def test_the_cross_entropy_term_trains_under_alpha_below_one():
-    trainer = _trainer(alpha=0.25)
+    trainer = _trainer("uld", 0.5, None, alpha=0.25)
     batch = _gold_batch()
     loss = trainer.compute_loss(trainer.model, batch)
     logits = trainer.model.logits.detach()[0, :-1]
     cross_entropy = nn.functional.cross_entropy(logits, batch["labels"][0, 1:])
-    expected = 0.25 * GOLD_LOSS + 0.75 * cross_entropy.item()
+    expected = 0.25 * GOLD_VALUES[("uld", 0.5, None, 1.0)][0] + 0.75 * cross_entropy.item()
     torch.testing.assert_close(loss.item(), expected, rtol=GOLD_RTOL, atol=0)
     torch.testing.assert_close(trainer.stored["sft_loss"], cross_entropy, rtol=GOLD_RTOL, atol=0)
 
@@ -193,7 +229,7 @@ def test_only_groups_fully_supervised_and_predicted_on_both_sides_are_compared()
 
 
 def test_a_micro_batch_with_no_supervised_group_scores_zero_and_still_backpropagates():
-    trainer = _trainer()
+    trainer = _trainer("uld_hybrid", 0.5, None)
     batch = _gold_batch()
     batch["labels"][:] = LABEL_IGNORE_INDEX
     loss = trainer.compute_loss(trainer.model, batch)
@@ -204,7 +240,7 @@ def test_a_micro_batch_with_no_supervised_group_scores_zero_and_still_backpropag
 
 
 def test_a_batch_collated_without_the_teacher_columns_is_refused():
-    trainer = _trainer()
+    trainer = _trainer("uld", 0.5, None)
     batch = {k: v for k, v in _gold_batch().items() if k not in ("teacher_attention_mask", "student_group_ids")}
     with pytest.raises(ValueError, match=r"lacks \['student_group_ids', 'teacher_attention_mask'\]"):
         trainer.compute_loss(trainer.model, batch)
@@ -311,6 +347,37 @@ def test_one_tokenizer_on_both_sides_with_equal_logits_scores_zero():
     assert trainer.stored["aligned_token_frac"].item() == 1.0, "every supervised token must be compared"
     trainer = _trainer_on(logits, logits + 0.5 * _seeded_logits(*logits.shape, seed=1))
     assert trainer.compute_loss(trainer.model, batch).item() > 1e-2
+
+
+def _jensen_shannon_before_the_split(student_logits, teacher_logits, temperature, jsd_beta):
+    """``generalized_jsd_loss`` as it read before its log-prob core moved to ``generalized_jsd_terms``."""
+    student_logprobs = softened_log_probs(student_logits, temperature)
+    teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
+    if jsd_beta == 0.0:
+        return temperature_rescaled(teacher_logprobs.exp() * (teacher_logprobs - student_logprobs), temperature)
+    if jsd_beta == 1.0:
+        return temperature_rescaled(student_logprobs.exp() * (student_logprobs - teacher_logprobs), temperature)
+    mixture_logprobs = torch.logaddexp(teacher_logprobs + math.log(jsd_beta), student_logprobs + math.log1p(-jsd_beta))
+    teacher_term = teacher_logprobs.exp() * (teacher_logprobs - mixture_logprobs)
+    student_term = student_logprobs.exp() * (student_logprobs - mixture_logprobs)
+    return temperature_rescaled(jsd_beta * teacher_term + (1.0 - jsd_beta) * student_term, temperature)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("temperature", [1.0, 2.0])
+@pytest.mark.parametrize("beta", [0.0, 0.3, 0.5, 1.0])
+def test_jensen_shannon_is_bitwise_what_it_was(beta, temperature, dtype):
+    generator = torch.Generator().manual_seed(0)
+    student = (4 * torch.randn(3, 5, 64, generator=generator)).to(dtype).requires_grad_()
+    teacher = (4 * torch.randn(3, 5, 64, generator=generator)).to(dtype)
+    teacher[0, 0, :7] = -math.inf
+    loss = generalized_jsd_loss(student, teacher, temperature, jsd_beta=beta)
+    (gradient,) = torch.autograd.grad(loss.sum(), student)
+    reference = _jensen_shannon_before_the_split(student, teacher, temperature, beta)
+    (reference_gradient,) = torch.autograd.grad(reference.sum(), student)
+    # Bitwise, a NaN where the old gradient had one: the floored -inf logits give reverse KL an overflowing gradient.
+    torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+    torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0, equal_nan=True)
 
 
 if __name__ == "__main__":

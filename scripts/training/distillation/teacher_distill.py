@@ -150,13 +150,13 @@ def _reject_unaligned_run(args, *, is_vlm: bool) -> None:
     and the gigatoken backend, which returns no offsets."""
     if is_vlm:
         raise ValueError(
-            "distill_loss: uld aligns text tokenizations by bytes, and this run takes the VLM path, whose "
+            "distill_loss: uld and uld_hybrid align text tokenizations by bytes, and this run takes the VLM path, whose "
             "rows the processor renders with image tokens. Distill a text run, or use a teacher of the student's "
             "tokenizer with a token-level distill_loss."
         )
     if args.tokenizer_backend != "hf":
         raise ValueError(
-            f"distill_loss: uld reads each token's byte offsets, which tokenizer_backend="
+            f"distill_loss: uld and uld_hybrid read each token's byte offsets, which tokenizer_backend="
             f"{args.tokenizer_backend!r} does not return. Set tokenizer_backend: hf."
         )
 
