@@ -105,8 +105,9 @@ class DistributedRewardTrainer(DistributedTrainerMixin, TRLDatasetPrepMixin, Rew
     def _prepare_dataset(self, dataset, processing_class, args, dataset_name: str):
         """COLLECTIVE. A text split goes to TRL's preparation with its reply columns typed by
         :func:`retype_reward_replies` to hold the prompt TRL's tokenize map writes into them. A VLM split renders both
-        sides whole, keeping images as PIL objects, since tokenizing before placeholder expansion would not match the
-        batch. Through ``self._processor``, as the base ctor's inner tokenizer cannot expand placeholders."""
+        sides whole and stores the images for the collator to expand, since tokenizing before placeholder expansion
+        would not match the batch. Through ``self._processor``, as the base ctor's inner tokenizer cannot expand
+        placeholders."""
         if not self._is_vlm:
             dataset = retype_reward_replies(dataset, dataset_name)
             return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
@@ -132,6 +133,8 @@ class DistributedRewardTrainer(DistributedTrainerMixin, TRLDatasetPrepMixin, Rew
             desc=f"Rendering {dataset_name} VLM preference dataset",
             features=vlm_preference_features(dataset),
             fn_kwargs={"processing_class": processor},
+            # Read undecoded, each image can be stored as its source file.
+            decode_images=False,
         )
         if args.max_length is None:
             return dataset

@@ -175,7 +175,13 @@ Messages carry text and images:
 {"prompt": [{"role": "user", "content": [{"type": "image", "image": "<image_data>"}, {"type": "text", "text": "What's in this image?"}]}, {"role": "assistant", "content": "A sunset over the ocean."}]}
 ```
 
-The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file path, PIL Image, or raw bytes. So do the transformers chat format's spellings of the part: `path`, `base64`, and `url` for a local path, `file://` or a `data:` URI. An `http(s)` URL is refused, since training fetches nothing. Text-only messages keep the plain `"content": str` form. A conversation stored as a JSON string parses the same as on the text path.
+The `image` field accepts: base64 data URI (`data:image/png;base64,...`), file path, PIL Image, raw bytes, or an `Image` column's `{"bytes", "path"}`. So do the transformers chat format's spellings of the part: `path`, `base64`, and `url` for a local path, `file://` or a `data:` URI. An `http(s)` URL in `url` is refused rather than downloaded. Text-only messages keep the plain `"content": str` form. A conversation stored as a JSON string parses the same as on the text path.
+
+The map stores each image as the source encoded it, in the file's own bytes and format. The collator then decodes the source's pixels, and a JPEG or WebP is never compressed a second time. A file path is read in RGB, and a file whose pixels that conversion changes is stored as PNG. An image handed over already decoded, such as a PIL Image made in memory, is stored in a lossless format: PNG, a palette's transparency included, or TIFF for a mode other than 1, L, LA, P, RGB and RGBA.
+
+Every image given as a file, in any of these forms, decodes through the `datasets` `Image` column, which turns an image upright by its orientation tag: the EXIF block's, or else one in a PNG's raw EXIF profile or in XMP. An image embedded in a part therefore reads upright as one in an image column does, in the map, the offline bake and the collator alike (`decode_image`, `halo/data/vlm_render.py`). A PIL Image not opened from a file is taken as it is. The column's read raises on a tag Pillow reads but cannot write back after turning the image, and would raise again at collation, so the map turns the pixels by that orientation itself and stores them losslessly as above: such a file reads upright too. The read also raises on metadata Pillow cannot parse, such as an EXIF block with a broken header or a raw profile that is not hex. Pillow reads no orientation from such a file, and the map stores its pixels unturned. A file whose pixels do not decode, or that is missing, raises in the map.
+
+A `{"bytes", "path"}` value that names a local file and holds no bytes is stored as that reference, and so is a PIL Image opened from a file, as an `Image` column stores one; the file must stay readable for training, as it must for the source dataset. A value that names a remote file is fetched once, in the map, and stored, as an `Image` column's own read fetches it.
 
 Hub datasets that store images in a separate column train via `images_field`, which injects the column into the first user turn. The paired `{user, assistant}` turn shape of the HuggingFaceM4 `texts` column is normalized to role/content messages ([SFT → Vision-language models](../training-methods/sft.md#vision-language-models)).
 
@@ -376,6 +382,15 @@ with no `features=` over a dataset with a `Json` column in any split also hashes
 `Json` leaf, whatever its dataset holds. A change to that typing maps those once more, every split of
 such a dataset. Every other map keeps its cache files. A `features=` schema enters the key whole, so a
 map that pins a column at another type maps again.
+
+`coordinated_map(..., decode_images=False)` gives the function each `Image` value as stored,
+`{"bytes", "path"}`, so an image it returns as handed keeps its encoded bytes. Such a map pins
+`features=`, and `coordinated_map` raises without it: unpinned, the output would type a passed-on image
+column as the undecoded input does and hand every later reader those dicts. A column whose `Image`
+feature names a `mode` stays decoded, since its read converts. The key records the choice, so a cache
+file written while the images were decoded, holding re-encoded copies, is never served to such a map.
+The SFT, teacher-distillation and self-distillation image maps (`prepare_vlm_dataset`) read their images
+this way, and so do the SMPO and reward models' image maps.
 
 `coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
 a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
