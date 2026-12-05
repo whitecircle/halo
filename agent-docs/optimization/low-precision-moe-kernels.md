@@ -239,17 +239,53 @@ The export writes these per quantized weight `<name>`:
 
 For a bf16 source the dequantized weight reproduces the simulated QAT forward exactly (relerr 0); `halo.kernels.lowp.quantization.dequantize` is the reference reader (its nvfp4 `global_scale` is the reciprocal of the stored one). Serving engines do not load this manifest as-is.
 
+`--dequantized` writes a plain checkpoint instead: each weight the export would quantize, read back from its block-scaled form and stored under its own name at the source's dtype, with no manifest and no `quantization_config`. Under `--export_format compressed-tensors` the read-back includes the gate/up scale sharing described below, so the values are the ones vLLM decodes. A bf16 forward over that checkpoint is the export served with bf16 activations, which the [loss report](#calibrating-nvfp4-input-scales) scores. A weight whose dtype cannot hold its dequantized values exactly (an fp16 weight below fp16's range) is refused.
+
 ### Serving the export with vLLM
 
 `--export_format compressed-tensors` writes the same weights in the layout compressed-tensors' compressors read, which vLLM loads through its `compressed-tensors` quantization method. The default stays `block_scaled`, since a checkpoint with fused 3-D expert banks, which this layout refuses, would otherwise fail by default.
 
 - mxfp8 keeps unpacked `e4m3` data under `<name>.weight`. mxfp4 and nvfp4 pack it under `<name>.weight_packed`. Every format stores `<name>.weight_scale`, nvfp4 adds `<name>.weight_global_scale`, and no format writes `weight_shape`.
-- `config.json` carries the `quantization_config` compressed-tensors serializes for its MXFP8, MXFP4 and NVFP4A16 presets, with `re:` targets that match exactly the quantized modules. MX declares dynamic input activations, as QAT quantized both GEMM operands. nvfp4 is weight-only, since an engine's W4A4 needs a calibrated static input scale.
+- `config.json` carries the `quantization_config` compressed-tensors serializes for its MXFP8, MXFP4 and NVFP4A16 presets, with `re:` targets that match exactly the quantized modules. MX declares dynamic input activations, as QAT quantized both GEMM operands. nvfp4 is weight-only, since an engine's W4A4 needs a calibrated static input scale, which [the calibration pass](#calibrating-nvfp4-input-scales) measures and no export reads yet.
 - vLLM reads a MoE expert as one Linear per `<experts>.<i>.<proj>`, so a fused 3-D bank is refused before any write. Un-fuse it first with `scripts/after_training/unfuse_moe_experts.py`.
 - vLLM takes one scheme per fused layer, a dense MLP's `gate_proj` with its `up_proj` and all three projections of an expert, so an `--include` or `--exclude` that quantizes only part of one is refused before any write. A dense `down_proj` stands alone.
 - vLLM loads `gate_proj` and `up_proj` (an expert's `w1` and `w3`) into one merged layer and can decode nvfp4 under one global scale for it: a dense `gate_up_proj` takes the largest stored divisor, and most MoE backends take the gate's. QAT quantizes each projection with its own power-of-two global scale, so the two can differ. The export writes each pair under the larger of its two global scales and steps the other projection's `e4m3` block scales down by the same power of two. That is exact unless a stepped-down scale falls below `e4m3`'s smallest normal (2^-6) and rounds to a subnormal, which moves a served weight by at most half a subnormal step times the `e2m1` max, about 2e-6 of the layer's largest weight, far inside nvfp4's own error. Those scales are written rounded, the largest change is logged before the write, and the export refuses only if it passes the `--verify` tolerance.
 
 The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its kernels for these formats run weight-only, so served logprobs track the quantized weights, not the QAT forward, whose activations are fake-quantized too. The CPU tier holds the written `quantization_config` to what that release's compressed-tensors serializes for each preset, recorded by `tests/common/compressed_tensors_presets.py` in the upstream image `Dockerfile.vllm` builds on. Once `Dockerfile.vllm` builds another vLLM release, that check fails until the record is taken again in that release's upstream image.
+
+### Calibrating nvfp4 input scales
+
+An engine that serves nvfp4 with quantized activations (W4A4) loads one static global scale per quantized input, where the simulated forward takes it from each tensor it receives. `scripts/after_training/calibrate_lowp.py` measures those scales over a fixed draw of dataset rows and writes them to a directory of their own. No export reads that directory yet, so the compressed-tensors nvfp4 export stays weight-only.
+
+```bash
+python scripts/after_training/calibrate_lowp.py <calibration>.yaml                        # one rank
+torchrun --nproc_per_node=2 scripts/after_training/calibrate_lowp.py <calibration>.yaml   # two ranks, EP or DP
+```
+
+The config is an SFT config. The tool builds the SFT trainer through `build_trainer` of `scripts/training/sft.py` and runs that trainer's evaluation loop over the rows, forward only, so the checkpoint, the dataset rendering, `max_length` and the parallelism layout load as an SFT run of the config loads them, and a MoE calibrates under the expert parallelism that trains it. Three fields are its own: `calibration_rows` rows (512 unless set) are drawn from the tokenized train split under `calibration_seed`, and `calibration_baseline` names an earlier pass to report against. `output_dir` receives the result.
+
+- **Observed inputs.** Under `lowp_precision: fp4` the pass observes the input of every module `lowp_computing_modules` lists, the roster the run's `lowp_*` scope produced: each converted dense projection (a forward pre-hook), and each projection of an EP layer's grouped GEMM, named as the layer stores its 3-D expert weights (`gate_proj`, `up_proj` and `down_proj`, `gate_up_proj` and `down_proj` where they are fused, GptOss's `gate_proj_gmm` and `up_proj_gmm` beside `down_proj`, or Nemotron-H's `up_proj` and `down_proj`), handed over by the layer's `set_expert_input_observer` ahead of the fake-quant. The kernel warm-up is not observed, and the per-expert loop path refuses an observer. The forward is the simulated W4A4 one, so a deeper layer is measured on what it receives once the layers before it are quantized. Under `lowp_precision: bf16` nothing is observed and the pass only scores.
+- **Statistics.** Per site, the largest absolute input and the number of tokens that reached it: one value for a dense projection, named by its module, and one per expert in global expert order for an EP layer's `<layer>.<projection>`. Each rank fills its own experts' entries, and one MAX and one SUM across the ranks make the totals. A NaN enters the MAX as inf, so the non-finite refusal sees it whichever rank held it. Every rank derives the scales from the totals, so a refused site raises on all of them.
+- **Scale.** `input_global_scale` is stored like the export's `weight_global_scale`: the reciprocal of `nvfp4_global_scale(amax)`, a power of two. Under it a block quantizes exactly as under the simulated forward's own scale, since the two differ by a power of two that the block's `e4m3` scale takes up. There are two exceptions: an input past `E4M3_MAX × E2M1_MAX` times that divisor, which is at least the calibrated abs-max, clips, and a block so far under the calibrated abs-max that its `e4m3` scale turns subnormal loses precision.
+- **Unreached experts.** An expert no row reached, or one that received only zeros, takes the scale of the largest abs-max among its projection's experts, never `1.0`, which would stand for an abs-max of 2,688. The manifest counts them per site and the pass warns with the total. A projection no row reached on any expert, or a non-finite abs-max, is refused with nothing written.
+- **Files.** `lowp_calibration.json` records `version`, `lowp_precision`, `format`, the `lowp_*` `scope`, `model`, `rows` (`split`, `count`, `seed`, `tokens`, `max_length`, the `labels` settings `train_on_completions_only` and `train_on_last_assistant_only`, which pick the scored tokens, and a `fingerprint` over every row's token ids), `layout`, `eval_loss`, and per site its `kind` (`dense` or `experts`), `groups` and `unreached` count. `lowp_calibration.safetensors`, written by an observing pass only, holds `<site>.input_amax`, `<site>.input_tokens` and `<site>.input_global_scale`. Both files carry one `generation`, and a reader refuses statistics beside another pass's manifest. A baseline is refused when its rows or its `labels` differ.
+- **Refused before any load.** The MX precisions, whose inputs take a scale per block at run time. A non-default `lowp_backend` under fp4. Tensor, context, expert-tensor and pipeline parallelism, `init_from_scratch`, `use_peft` (merge the adapter first) and `token_sources`. Padding, which is `per_device_eval_batch_size` above 1 or a `pad_to_multiple_of` without `padding_free`: padded positions run through every observed GEMM, so the statistics would follow which rows share a batch. `generate_eval_examples`, whose generated tokens would be observed beside the rows. A dataset saved in shards across several ranks, where each rank would draw its own rows. In the pass, `calibration_rows` must be a multiple of the data-parallel rank count times `per_device_eval_batch_size`, since the evaluation loader fills a short last batch with repeated rows.
+
+The loss an export costs is read in three steps over the same rows:
+
+```bash
+# 1. The source in bf16 (lowp_precision: bf16, output_dir: <calibration>/bf16)
+python scripts/after_training/calibrate_lowp.py <bf16>.yaml
+# 2. The weights the export serves, as a plain checkpoint
+python scripts/after_training/quantize_to_lowp.py \
+    --input_dir <checkpoint> --output_dir <checkpoint>-nvfp4-served \
+    --format nvfp4 --export_format compressed-tensors --dequantized
+# 3. Those weights in bf16 against step 1
+#    (model_name_or_path: <checkpoint>-nvfp4-served, calibration_baseline: <calibration>/bf16)
+python scripts/after_training/calibrate_lowp.py <a16>.yaml
+```
+
+Step 3 logs the loss increase and records it under `baseline` (`dir`, `model`, `lowp_precision`, `eval_loss`, `loss_increase`): bf16 against the export dequantized with bf16 activations, which is what the weight-only export serves. A baseline whose rows `fingerprint` differs is refused on every rank before the forward. The fp4 pass's own `eval_loss` is the simulated W4A4 loss over those rows.
 
 ## Usage
 

@@ -200,8 +200,14 @@ _MAX_SHARD_SIZE_TOOLS = tuple(path for path in _tool_paths() if "--max_shard_siz
 _HUB_SOURCE_TOOLS = tuple(
     (path, path not in _NO_REVISION_TOOLS) for path in _tool_paths() if "--model_id" in _tool_options(path)
 )
+# Tools that take a run's SFT config, where ``dtype`` is the run's own field and no load flag.
+_RUN_CONFIG_TOOLS = frozenset({"scripts/after_training/calibrate_lowp.py"})
 # Any spelling, so a re-spelled one (``--torch_dtype``) is swept too.
-_DTYPE_TOOLS = tuple(path for path in _tool_paths() if any("dtype" in option for option in _tool_options(path)))
+_DTYPE_TOOLS = tuple(
+    path
+    for path in _tool_paths()
+    if path not in _RUN_CONFIG_TOOLS and any("dtype" in option for option in _tool_options(path))
+)
 _DEVICE_MAP_TOOLS = tuple(path for path in _tool_paths() if "--device_map" in _tool_options(path))
 
 
@@ -219,6 +225,7 @@ def test_the_derived_rosters_cover_the_tool_tree():
     assert len(_DTYPE_TOOLS) >= 3, _DTYPE_TOOLS
     assert len(_DEVICE_MAP_TOOLS) >= 3, _DEVICE_MAP_TOOLS
     assert set(paths) >= _NO_REVISION_TOOLS, sorted(_NO_REVISION_TOOLS - set(paths))
+    assert set(paths) >= _RUN_CONFIG_TOOLS, sorted(_RUN_CONFIG_TOOLS - set(paths))
 
 
 def test_the_shared_flag_module_is_reachable_to_a_bare_interpreter(tmp_path: Path):

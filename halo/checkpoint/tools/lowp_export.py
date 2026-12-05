@@ -241,6 +241,19 @@ def _quantized_tensors(
     return entries
 
 
+def _dequantized_weight(name: str, tensor: torch.Tensor, quantized: BlockScaledTensor) -> torch.Tensor:
+    """``quantized`` read back at ``tensor``'s dtype. A block-scaled value is a code times its scales, at most six
+    significant bits, so the cast is exact at bf16 and wider; any other source dtype raises."""
+    served = dequantize(quantized)
+    cast = served.to(tensor.dtype)
+    if not torch.equal(cast.to(served.dtype), served):
+        raise ValueError(
+            f"{name!r} is stored as {tensor.dtype}, which cannot hold its dequantized values exactly, so --dequantized "
+            f"would write weights the export does not serve. Convert the checkpoint to bf16 or fp32 first."
+        )
+    return cast.cpu().contiguous()
+
+
 def _round_trip_relerr(name: str, tensor: torch.Tensor, quantized: BlockScaledTensor) -> float:
     """The relative error of ``quantized`` dequantized against ``tensor``; a non-finite one raises."""
     rel = (
@@ -271,6 +284,9 @@ class _ExportPlan:
     export_format: ExportFormat = BLOCK_SCALED
     # nvfp4 under compressed-tensors: each merged-layer partition's shared global scale (``_merged_global_scales``).
     merged_global_scales: dict[str, torch.Tensor] = field(default_factory=dict)
+    # Write each selected weight back dequantized under its own name: the weights the export serves, loadable as a
+    # plain checkpoint.
+    dequantized: bool = False
 
 
 @dataclass
@@ -508,7 +524,10 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
             shared = plan.merged_global_scales[name]
             tally.rescaled += not torch.equal(q.global_scale.cpu(), shared)
             q, _ = _share_global_scale(q, shared)
-        out_tensors.update(_quantized_tensors(name, t, q, plan.export_format))
+        if plan.dequantized:
+            out_tensors[name] = _dequantized_weight(name, t, q)
+        else:
+            out_tensors.update(_quantized_tensors(name, t, q, plan.export_format))
         tally.quantized.append(name)
         tally.weight_axes[name] = axis
         if verify:
@@ -613,7 +632,12 @@ def quantize_checkpoint(
     keep_last_blocks: int = LowpSpec.keep_last_blocks,
     verify: bool = False,
     export_format: ExportFormat = DEFAULT_EXPORT_FORMAT,
+    dequantized: bool = False,
 ) -> None:
+    """``dequantized`` writes a plain checkpoint instead: every weight the export would block-scale, read back from
+    its quantized form under its own name and dtype, beside the source's config. It holds the weights ``export_format``
+    serves, the merged layers' shared nvfp4 scales included, so a bf16 forward over it is the export served with bf16
+    activations."""
     if export_format not in get_args(ExportFormat):
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
     inc, exc = re.compile(include), re.compile(exclude)
@@ -635,7 +659,16 @@ def quantize_checkpoint(
         moe_family=fused_expert_axis is not None,
     )
     plan = _ExportPlan(
-        fmt, inc, exc, kept_blocks, apply_dense_mlp, apply_moe_experts, fused_expert_axis, input_dir, export_format
+        fmt,
+        inc,
+        exc,
+        kept_blocks,
+        apply_dense_mlp,
+        apply_moe_experts,
+        fused_expert_axis,
+        input_dir,
+        export_format,
+        dequantized=dequantized,
     )
     _reject_empty_export(plan)
     targets = None
@@ -680,7 +713,19 @@ def quantize_checkpoint(
         "kept_blocks": sorted(kept_blocks),
     }
     block = FORMAT_BLOCK_SIZE[fmt]
-    _write_manifest(
-        input_dir, output_dir, fmt, block, tally.quantized, tally.weight_axes, scope, export_format, targets
-    )
+    if dequantized:
+        # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an
+        # earlier export left in output_dir would describe blocks it no longer stores; the copy restores a source's own.
+        stale_manifest = os.path.join(output_dir, "quantization_config.json")
+        if os.path.exists(stale_manifest):
+            os.remove(stale_manifest)
+        copy_checkpoint_aux_files(input_dir, output_dir)
+        logger.info(
+            f"--dequantized: wrote the {len(tally.quantized)} weights below as the {export_format} {fmt} export "
+            f"serves them, under their own names; {output_dir} loads as a plain checkpoint."
+        )
+    else:
+        _write_manifest(
+            input_dir, output_dir, fmt, block, tally.quantized, tally.weight_axes, scope, export_format, targets
+        )
     _log_export(tally, fmt, verify=verify)

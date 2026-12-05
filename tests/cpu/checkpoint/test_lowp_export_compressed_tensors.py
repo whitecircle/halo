@@ -9,6 +9,7 @@ place of Halo's ``block_scaled`` manifest, which it refuses.
   targets that match exactly the quantized modules under the engine's matching rule.
 - What an engine cannot load quantized is refused before any write. An nvfp4 pair whose shared scale rounds is
   written rounded, with the largest change logged, and refused only past the --verify tolerance.
+- ``--dequantized`` writes a plain checkpoint holding each quantized weight as those rules decode it from the export.
 The training image does not install compressed-tensors: the expected config is the library's own serialization,
 recorded in the upstream image ``Dockerfile.vllm`` builds on (``tests.common.compressed_tensors_presets``), and the
 decoders mirror its compressors."""
@@ -395,6 +396,85 @@ def test_the_script_passes_export_format_through(tmp_path):
         assert json.load(f)["quantization_config"]["quant_method"] == "compressed-tensors"
     with mock.patch.object(sys, "argv", argv):
         assert script.parse_args().export_format == DEFAULT_EXPORT_FORMAT
+
+
+def _dequantized(tmp_path, fmt: str, **kwargs) -> dict[str, torch.Tensor]:
+    """The ``dequantized`` twin of the export ``_export`` wrote from ``tmp_path / "src"``."""
+    twin = str(tmp_path / "twin")
+    quantize_checkpoint(str(tmp_path / "src"), twin, fmt, dequantized=True, **kwargs)
+    with open(os.path.join(twin, "config.json")) as f:
+        assert json.load(f) == {"model_type": "qwen3_moe"}, "the twin is a plain checkpoint: no quantization stamp"
+    assert not os.path.exists(os.path.join(twin, "quantization_config.json"))
+    return load_file(os.path.join(twin, "model.safetensors"))
+
+
+@pytest.mark.parametrize("fmt", get_args(QuantFormat))
+def test_the_dequantized_checkpoint_holds_the_weights_the_export_serves(tmp_path, fmt):
+    """Each weight the export block-scales is stored as compressed-tensors decodes it from that export, under its own
+    name and dtype, and every other tensor as the source holds it: a bf16 forward over the twin is the export served
+    with bf16 activations."""
+    source, saved, _config, _manifest = _export(tmp_path, fmt)
+    served = _dequantized(tmp_path, fmt, export_format=COMPRESSED_TENSORS)
+    assert set(served) == set(source)
+    quantized = {f"{module}.weight" for module in _quantized_modules()}
+    for name, tensor in source.items():
+        assert served[name].dtype == tensor.dtype and served[name].shape == tensor.shape, name
+        if name not in quantized:
+            assert torch.equal(served[name], tensor), f"{name} is not quantized and must be copied"
+            continue
+        decoded = _compressed_tensors_dequant(saved, name.removesuffix(".weight"), fmt)
+        assert torch.equal(served[name], decoded), f"{name} is not the weight the export decodes to"
+        assert not torch.equal(served[name], tensor), f"{name} was written unquantized"
+
+
+def test_the_dequantized_checkpoint_follows_a_shared_scale_that_rounds(tmp_path):
+    """Where the merged layer's shared nvfp4 scale rounds a partition's block scales, the engine serves the rounded
+    weight, not the QAT forward's, and so does the twin."""
+    source, saved, _config, _manifest = _export(tmp_path, "nvfp4", ckpt=_pair_whose_shared_scale_rounds())
+    served = _dequantized(tmp_path, "nvfp4", export_format=COMPRESSED_TENSORS)
+    up = "model.layers.0.mlp.up_proj"
+    assert torch.equal(served[f"{up}.weight"], _compressed_tensors_dequant(saved, up, "nvfp4"))
+    assert not torch.equal(served[f"{up}.weight"], fake_quant(source[f"{up}.weight"], "nvfp4"))
+
+
+@pytest.mark.parametrize("fmt", get_args(QuantFormat))
+def test_the_dequantized_block_scaled_checkpoint_holds_the_qat_forwards_weights(tmp_path, fmt):
+    """Halo's own layout quantizes every weight under its own scales, as the simulated forward does."""
+    source = _weights()
+    _write(tmp_path / "src", source)
+    served = _dequantized(tmp_path, fmt)
+    for module in _quantized_modules():
+        name = f"{module}.weight"
+        assert torch.equal(served[name], fake_quant(source[name], fmt)), name
+
+
+def test_a_dequantized_export_over_an_earlier_export_drops_its_manifest(tmp_path):
+    """The earlier export's manifest would describe block-scaled tensors the twin no longer stores."""
+    _write(tmp_path / "src", _weights())
+    quantize_checkpoint(str(tmp_path / "src"), str(tmp_path / "twin"), "nvfp4")
+    assert os.path.exists(tmp_path / "twin" / "quantization_config.json")
+    _dequantized(tmp_path, "nvfp4")
+
+
+def test_a_source_dtype_that_cannot_hold_the_dequantized_weights_is_refused(tmp_path):
+    """Half precision runs out of exponent under 2^-14, where a block-scaled value keeps its bits."""
+    tiny = {name: (tensor.float() * 1e-6).to(torch.float16) for name, tensor in _weights(blocks=1).items()}
+    _write(tmp_path / "src", tiny)
+    with pytest.raises(ValueError, match="cannot hold its dequantized values exactly"):
+        quantize_checkpoint(str(tmp_path / "src"), str(tmp_path / "twin"), "nvfp4", dequantized=True)
+
+
+def test_the_script_passes_dequantized_through(tmp_path):
+    script = load_script_module("scripts/after_training/quantize_to_lowp.py")
+    source = _weights(blocks=1)
+    src, out = _write(tmp_path / "src", source), tmp_path / "out"
+    argv = ["quantize_to_lowp.py", "--input_dir", src, "--output_dir", str(out), "--format", "nvfp4"]
+    with mock.patch.object(sys, "argv", [*argv, "--dequantized"]):
+        script.main()
+    gate = "model.layers.0.mlp.gate_proj.weight"
+    assert torch.equal(load_file(out / "model.safetensors")[gate], fake_quant(source[gate], "nvfp4"))
+    with mock.patch.object(sys, "argv", argv):
+        assert script.parse_args().dequantized is False
 
 
 if __name__ == "__main__":
