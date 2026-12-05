@@ -14,6 +14,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
+from halo.models.attention.selection import resolve_build_attn_implementation
 from halo.models.introspection.param_roles import fp32_pin_matches
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
     since ``from_config`` hands anything else to ``__init__``."""
     kwargs: dict = {"dtype": dtype}
     if "attn_implementation" in model_kwargs:
-        kwargs["attn_implementation"] = model_kwargs["attn_implementation"]
+        kwargs["attn_implementation"] = resolve_build_attn_implementation(config, model_kwargs["attn_implementation"])
     dropped = sorted(set(model_kwargs) - set(kwargs))
     if dropped:
         logger.info(f"Config-only meta shell for {model_class.__name__} ignores load-only kwargs: {dropped}")
@@ -169,6 +170,10 @@ def instantiate_on_meta(
     naming shards this filesystem lacks (a per-node pipeline save)."""
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
     dtype = resolve_load_dtype(dtype, config)
+    if "attn_implementation" in model_kwargs:
+        model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
+            config, model_kwargs["attn_implementation"]
+        )
     if not config_only:
         try:
             model = model_class.from_pretrained(
