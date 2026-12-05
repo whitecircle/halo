@@ -14,6 +14,8 @@ export HALO_WHITECIRCLE_RATE_LIMIT_RETRIES="${HALO_WHITECIRCLE_RATE_LIMIT_RETRIE
 export HALO_WHITECIRCLE_SHARE_CHECKS=1                                              # one check per completion across terms
 VLLM_HOST="${VLLM_HOST:-127.0.0.1}"
 STAGE="${1:-all}"
+STAGE1_STEPS="${STAGE1_STEPS:-150}"   # the submitted run: stage 1 to step 150, stage 2 to step 100
+STAGE2_STEPS="${STAGE2_STEPS:-100}"
 
 halo run prepare-baxbench-prompts --output-dir data/baxbench
 
@@ -21,15 +23,15 @@ if [[ "$STAGE" == all || "$STAGE" == 1 ]]; then
   # Stage 1: one White Circle term over 21 policies. Constant learning rate, so stopping at step 150 is the
   # submitted run's checkpoint-150.
   halo launch grpo/online configs/qwen3-4b-secure-code-whitecircle.yaml -- \
-    --vllm_server_host="$VLLM_HOST" --vllm_server_port=8000 --max_steps=150 \
-    --save_strategy=steps --save_steps=150 --save_only_model=true --report_to=none \
+    --vllm_server_host="$VLLM_HOST" --vllm_server_port=8000 --max_steps="$STAGE1_STEPS" \
+    --save_strategy=steps --save_steps="$STAGE1_STEPS" --save_only_model=true --report_to=none \
     --output_dir=checkpoints/run1
 fi
 
 if [[ "$STAGE" == all || "$STAGE" == 2 ]]; then
   # Stage 2: the reward split into weighted terms, from stage 1's checkpoint. The submitted model is step 100.
   halo launch grpo/online configs/qwen3-4b-secure-code-whitecircle-v2.yaml -- \
-    --vllm_server_host="$VLLM_HOST" --vllm_server_port=8000 --max_steps=100 \
-    --save_strategy=steps --save_steps=100 --save_only_model=true --report_to=none \
+    --vllm_server_host="$VLLM_HOST" --vllm_server_port=8000 --max_steps="$STAGE2_STEPS" \
+    --save_strategy=steps --save_steps="$STAGE2_STEPS" --save_only_model=true --report_to=none \
     --output_dir=checkpoints/run2
 fi
