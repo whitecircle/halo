@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """The fused Triton dequant of a frozen expert bank equals the eager oracle bit for bit, for NVFP4 and MXFP8 banks at
-Inkling 2's expert widths, on every e2m1 code, the NaN and smallest e8m0 scales and subnormal fp8 scales; a bank's
-expert slices take the same kernel with their own scales, on the binaries the warm-up compiles; and it times both paths
-on a real bank."""
+Inkling 2's expert widths, on every e2m1 code, the NaN and smallest e8m0 scales and subnormal fp8 scales, and for
+NVFP4 banks at Muse Spark's widths with a global scale per expert and gate/up half; a bank's expert slices take the
+same kernel with their own scales, on the binaries the warm-up compiles; and it times both paths on a real bank and
+the fused one on Spark's banks at EP8 and EP4."""
 
 import torch
 
@@ -22,10 +23,18 @@ DEV = "cuda"
 SHAPES = ((4608, 4608), (4608, 2304))
 # An odd row count at one block of columns: a one-expert slice's MXFP8 scales start off 16-byte alignment.
 ODD_ROWS_SHAPE = (3, 256)
+# Muse Spark's: gate/up [2M, H_moe] with one global scale per half, down [H_moe, M], at 4096 each; (N, K, groups).
+SPARK_SHAPES = ((8192, 4096, 2), (4096, 4096, 1))
+# Local experts of the release's 256 at EP8 and EP4.
+SPARK_LOCAL_EXPERTS = (32, 64)
 
 
 def _eager(data, scales, global_scale, quant_format) -> torch.Tensor:
+    """The block-scaled oracle, a global of ``[E]`` or ``[E, G]`` broadcast to each row's group."""
     packed = quant_format == "nvfp4"
+    if global_scale is not None:
+        per_expert = global_scale.reshape(data.shape[0], -1)
+        global_scale = per_expert.repeat_interleave(data.shape[1] // per_expert.shape[1], dim=1)[..., None]
     return dequantize(
         BlockScaledTensor(
             data=data,
@@ -34,14 +43,14 @@ def _eager(data, scales, global_scale, quant_format) -> torch.Tensor:
             axis=-1,
             packed=packed,
             pow2_scale=not packed,
-            global_scale=None if global_scale is None else global_scale.view(-1, 1, 1),
+            global_scale=global_scale,
         )
     )
 
 
-def _bank(quant_format: str, experts: int, n: int, k: int, generator: torch.Generator):
+def _bank(quant_format: str, experts: int, n: int, k: int, generator: torch.Generator, groups: int = 0):
     """Random bank whose first rows hold the edge values: every e2m1 code, e8m0 codes 0 and 255, subnormal and zero fp8
-    scales."""
+    scales; an NVFP4 global per expert, or with ``groups`` per expert and row group."""
     block = FORMAT_BLOCK_SIZE[quant_format]
     if quant_format == "nvfp4":
         data = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device=DEV, generator=generator)
@@ -50,7 +59,8 @@ def _bank(quant_format: str, experts: int, n: int, k: int, generator: torch.Gene
         scale_values = torch.rand((experts, n, k // block), device=DEV, generator=generator) * 448
         scale_values[0, 0, :4] = torch.tensor([0.0, 2.0**-9, 2.0**-7, 448.0])
         scales = scale_values.to(torch.float8_e4m3fn)
-        global_scale = torch.rand(experts, device=DEV, generator=generator) * 1e-3 + 1e-6
+        shape = (experts, groups) if groups else (experts,)
+        global_scale = torch.rand(shape, device=DEV, generator=generator) * 1e-3 + 1e-6
         return data, scales, global_scale
     values = (torch.randn((experts, n, k), device=DEV, generator=generator) * 100).clamp(-448, 448)
     data = values.to(torch.float8_e4m3fn)
@@ -104,6 +114,27 @@ def check_bank_slices() -> None:
             log(f"  {quant_format} [{n}, {k}]: every expert range is bit-identical to eager")
 
 
+def check_per_half_global_bitwise() -> None:
+    """Muse Spark's banks: each half of a gate/up row reads its own global, on the whole bank and on expert slices."""
+    generator = torch.Generator(device=DEV).manual_seed(4)
+    experts = 5
+    for n, k, groups in SPARK_SHAPES:
+        data, scales, global_scale = _bank("nvfp4", experts, n, k, generator, groups=groups)
+        if groups > 1:
+            assert (global_scale[:, 0] != global_scale[:, 1]).all(), "premise: the halves' globals differ"
+        bank = FrozenExpertBank("nvfp4", data, scales, global_scale)
+        assert supports_fused_dequant(bank.data, bank.in_features), f"K={k} is off the fused path"
+        for start, end in ((0, experts), (1, 4), (experts - 1, experts)):
+            fused = bank.dequantize_linear(start, end)
+            eager = _eager(data[start:end], scales[start:end], global_scale[start:end], "nvfp4")
+            differing = _bitwise_difference(fused, eager)
+            assert differing == 0, f"[{n}, {k}] x {groups} groups, experts [{start}, {end}): {differing} bits differ"
+        if groups > 1:
+            swapped = _eager(data, scales, global_scale.flip(1), "nvfp4")
+            assert _bitwise_difference(bank.dequantize_linear(), swapped) > 0, "control: swapped halves still match"
+        log(f"  nvfp4 [{n}, {k}] x {groups} global groups: bit-identical to eager")
+
+
 def _compiled_binaries() -> int:
     device = torch.cuda.current_device()
     return sum(len(kernel.device_caches[device][0]) for kernel in (_nvfp4_bank_kernel, _mxfp8_bank_kernel))
@@ -120,6 +151,9 @@ def check_warm_up_leaves_no_compile() -> None:
         for quant_format in ("nvfp4", "mxfp8")
         for n, k in (*SHAPES, ODD_ROWS_SHAPE)
     ]
+    # Spark's gate/up: a one-expert slice hands in its own two globals and the row count of one half.
+    n, k, groups = SPARK_SHAPES[0]
+    banks.append(FrozenExpertBank("nvfp4", *_bank("nvfp4", experts, n, k, generator, groups=groups)))
     for kernel in (_nvfp4_bank_kernel, _mxfp8_bank_kernel):
         kernel.device_caches.clear()
     warm_fused_dequant_kernels(banks)
@@ -165,14 +199,43 @@ def check_speed() -> None:
     assert times["fused"] < times["eager"], "the fused dequant is slower than eager"
 
 
+def check_spark_speed(metrics: dict[str, float]) -> None:
+    """One layer's banks at EP8 and EP4: gate/up and down, fused, as one expert GEMM's forward dequantizes them."""
+    generator = torch.Generator(device=DEV).manual_seed(5)
+    for experts in SPARK_LOCAL_EXPERTS:
+        layer_ms = 0.0
+        for n, k, groups in SPARK_SHAPES:
+            bank = FrozenExpertBank("nvfp4", *_bank("nvfp4", experts, n, k, generator, groups=groups))
+            bank.dequantize_linear()
+            torch.cuda.synchronize()
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(5):
+                bank.dequantize_linear()
+            end.record()
+            end.synchronize()
+            ms = start.elapsed_time(end) / 5
+            layer_ms += ms
+            metrics[f"spark_{experts}x{n}x{k}_ms"] = ms
+            gbytes = experts * n * k * 2.5 / 1e9
+            log(f"  Spark {experts} experts [{n}, {k}] x {groups} groups: {ms:.2f} ms ({gbytes / ms * 1e3:.0f} GB/s)")
+            del bank
+            torch.cuda.empty_cache()
+        metrics[f"spark_{experts}_experts_layer_ms"] = layer_ms
+        log(f"  Spark layer at {experts} local experts: {layer_ms:.2f} ms per dequant of both banks")
+
+
 @gpu_test_main(exact_world_size=1, prefix="frozen_bank_fused_dequant", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
+    metrics: dict[str, float] = {}
     record_check(checks, "bitwise", check_bitwise)
     record_check(checks, "bank_slices", check_bank_slices)
+    record_check(checks, "per_half_global_bitwise", check_per_half_global_bitwise)
     record_check(checks, "warm_up_leaves_no_compile", check_warm_up_leaves_no_compile)
     record_check(checks, "speed", check_speed)
-    return {"checks": checks}
+    record_check(checks, "spark_speed", lambda: check_spark_speed(metrics))
+    return {"checks": checks, "metrics": metrics}
 
 
 if __name__ == "__main__":

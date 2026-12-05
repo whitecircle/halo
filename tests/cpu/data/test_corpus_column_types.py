@@ -315,7 +315,7 @@ def test_entries_that_agree_are_not_rewritten(tmp_path, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("a corpus whose entries agree was rewritten")
 
-    monkeypatch.setattr(corpus, "_retyped_split", refuse)
+    monkeypatch.setattr(corpus, "retype_columns", refuse)
     paths = [_write(tmp_path, [_preference(False)] * 2), _write(tmp_path, [_preference(False)] * 3)]
 
     _load(paths)
@@ -327,7 +327,7 @@ def test_a_declared_column_one_entry_holds_only_as_nulls_is_filled_not_rewritten
     def refuse(*args, **kwargs):
         raise AssertionError("an entry holding the column only as nulls was rewritten")
 
-    monkeypatch.setattr(corpus, "_retyped_split", refuse)
+    monkeypatch.setattr(corpus, "retype_columns", refuse)
     plain, untooled = _tools(False), {"conversation": [_USER, _draft(None, "4")], "tools": None}
     paths = [_write(tmp_path, [plain] * 2), _write(tmp_path, [untooled] * 2)]
 
@@ -338,14 +338,14 @@ def test_a_declared_column_one_entry_holds_only_as_nulls_is_filled_not_rewritten
 
 def test_a_rewritten_entry_loads_from_its_cache_on_the_next_run(tmp_path, monkeypatch):
     written = []
-    retyped_split = corpus._retyped_split
+    retype_columns = corpus.retype_columns
 
     def record(*args, **kwargs):
-        split = retyped_split(*args, **kwargs)
+        split = retype_columns(*args, **kwargs)
         written.append([cache_file["filename"] for cache_file in split.cache_files])
         return split
 
-    monkeypatch.setattr(corpus, "_retyped_split", record)
+    monkeypatch.setattr(corpus, "retype_columns", record)
     paths = [_write(tmp_path, [_sft(False)] * 2), _write(tmp_path, [_sft(False), _sft(True)])]
 
     first = _load(paths, conversation_field="conversation")

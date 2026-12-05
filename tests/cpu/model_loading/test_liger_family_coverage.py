@@ -57,6 +57,11 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
+    # No GPU row has compared the kernel with the eager norms yet, so the spec declares no role.
+    "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
+    # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
+    # weight rounds differently.
+    "muse_spark": {"MuseSparkTextCenteredRMSNorm"},
 }
 
 # A clamp, trained output scale or differently named projection means the fused kernel would not compute what the

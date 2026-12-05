@@ -1,5 +1,6 @@
-"""Off-policy teacher→student knowledge distillation: a separate frozen teacher scores fixed dataset completions. EP/TP
-on the student; CP unsupported (would require wrapping both models)."""
+"""Off-policy teacher→student knowledge distillation: a separate frozen teacher scores fixed dataset completions, token
+by token against a teacher of the student's tokenizer, on byte-aligned token groups against one of another tokenizer.
+EP/TP on the student; CP unsupported (would require wrapping both models)."""
 
 import functools
 import logging
@@ -18,10 +19,12 @@ from transformers import (
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.trainer_callback import TrainerCallback
 
-from halo.configs.distillation import TeacherDistillationConfig
+from halo.configs.distillation import TeacherDistillationConfig, is_aligned_group_loss
+from halo.data.collators.teacher_tokens import TEACHER_BATCH_COLUMNS
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.dtype import resolve_training_dtype
+from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.lowp_compute import lowp_converted_modules
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
@@ -33,9 +36,11 @@ from halo.models.attention.gpt_oss_sinks import (
     stamped_sinks_policy,
 )
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distillation.divergences import (
     ProjectedTarget,
     hard_labels_coefficient,
+    has_same_token_ids,
     logits_forward_inputs,
     place_frozen_scorer,
     pooled_token_mean,
@@ -46,6 +51,14 @@ from halo.trainers.distillation.divergences import (
     token_divergence,
     token_divergence_and_cross_entropy,
     uses_hard_labels,
+)
+from halo.trainers.distillation.uld import (
+    AlignedGroups,
+    aligned_group_terms,
+    require_group_comparison,
+    resolve_aligned_chunk_rows,
+    resolve_aligned_groups,
+    resolve_aligned_vocab_widths,
 )
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth, warn_if_full_logits_large
@@ -60,8 +73,9 @@ from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 logger = logging.getLogger(__name__)
 
 # Logits planes the full-logits path holds at its peak, each in the run's precision: both models' logits, and the
-# student's gradient plane in the backward.
+# student's gradient plane in the backward. uld also keeps each side's gathered group rows and their gradient.
 _FULL_LOGITS_PLANES = 3
+_ALIGNED_FULL_LOGITS_PLANES = 5
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,16 @@ def require_distill_loss(args: TeacherDistillationConfig) -> Callable:
     return loss_fn
 
 
+def reject_token_loss_across_tokenizers(distill_loss: str, tokenizer, teacher_tokenizer) -> None:
+    """Refuse a token-level ``distill_loss`` against a teacher whose vocabulary differs from the student's."""
+    if not is_aligned_group_loss(distill_loss) and not has_same_token_ids(tokenizer, teacher_tokenizer):
+        raise ValueError(
+            f"distill_loss={distill_loss!r} compares the two models' logits token id by token id, and the teacher's "
+            f"tokenizer has another vocabulary. Set distill_loss: uld, which compares a teacher of another "
+            f"tokenizer on byte-aligned token groups, or use a teacher of the student's tokenizer."
+        )
+
+
 def reject_lowp_teacher(teacher_model: nn.Module) -> None:
     """Refuse a teacher holding low-precision modules. ``lowp_precision`` fake-quantizes the student only: the
     teacher's logits are the target, and a quantized target would train the student toward its own rounding."""
@@ -99,11 +123,13 @@ class DistributedTeacherDistillationTrainer(
     HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer
 ):
     """Loss is ``distill_alpha * L_distill + (1 - distill_alpha) * L_clm``, each term one mean over the micro-batch's
-    supervised tokens. The teacher is not parallelized and runs no-grad."""
+    supervised tokens (``L_distill`` over its compared groups under ``uld``). The teacher is not
+    parallelized and runs no-grad."""
 
     _tag_names = ["trl", "distillation", "knowledge-distillation"]
     LOSS_IS_OWN_MEAN = True
     _chunked_loss_modules: _ChunkedLossModules | None = None
+    _aligned_groups = False
     # Quantization-aware distillation: the student loads through the SFT loader, which applies lowp; the teacher loads
     # frozen through a path that never does, and the constructor refuses one that holds a converted module.
     SUPPORTS_LOWP_PRECISION = True
@@ -184,7 +210,11 @@ class DistributedTeacherDistillationTrainer(
             student_model, peft_config, args, disable_dropout=False
         )
 
-        self.distillation_loss_fn = require_distill_loss(args)
+        self._aligned_groups = is_aligned_group_loss(args.distill_loss)
+        if self._aligned_groups:
+            keep_all_dataset_columns(args)
+        else:
+            self.distillation_loss_fn = require_distill_loss(args)
 
         self.teacher_model = teacher_model
 
@@ -205,15 +235,29 @@ class DistributedTeacherDistillationTrainer(
         self.model.add_model_tags(self._tag_names)
 
         self._configure_distributed_modes()
-        self._vocab_width, device = place_frozen_scorer(
-            self.teacher_model, self.model, resolve_tokenizer(self.processing_class), teacher_tokenizer
-        )
-        reject_topk_covering_vocab(self.args.distill_topk, self._vocab_width, self.model)
+        tokenizer = resolve_tokenizer(self.processing_class)
+        if self._aligned_groups:
+            device = self._configure_aligned_groups(tokenizer, teacher_tokenizer)
+        else:
+            reject_token_loss_across_tokenizers(self.args.distill_loss, tokenizer, teacher_tokenizer)
+            self._vocab_width, device = place_frozen_scorer(
+                self.teacher_model, self.model, tokenizer, teacher_tokenizer
+            )
+            reject_topk_covering_vocab(self.args.distill_topk, self._vocab_width, self.model)
         if self.args.use_chunked_distillation_loss:
             self._reject_unchunkable_loss()
         self._warn_if_full_logits_large()
         if is_global_main_process():
             logger.info(f"Teacher model moved to {device} and set to eval mode")
+
+    def _configure_aligned_groups(self, tokenizer, teacher_tokenizer) -> torch.device:
+        """Place the teacher and bind the group comparison."""
+        self._vocab_widths = resolve_aligned_vocab_widths(
+            self.model.config, self.teacher_model.config, tokenizer, teacher_tokenizer
+        )
+        device = place_and_freeze(self.teacher_model, self.model)
+        self._group_comparison = require_group_comparison(self.args.distill_loss)
+        return device
 
     def _reject_unchunkable_loss(self) -> None:
         """Raise where ``use_chunked_distillation_loss`` cannot reproduce the full-logits loss, before the first step.
@@ -238,7 +282,8 @@ class DistributedTeacherDistillationTrainer(
             LogitsWidth(args.max_length, "max_length"),
             vocab,
             self.accelerator.device,
-            bytes_per_logit=_FULL_LOGITS_PLANES * resolve_training_dtype(args).itemsize,
+            bytes_per_logit=(_ALIGNED_FULL_LOGITS_PLANES if self._aligned_groups else _FULL_LOGITS_PLANES)
+            * resolve_training_dtype(args).itemsize,
             loss="distillation loss",
             remedy="Set use_chunked_distillation_loss: true to project the logits a chunk of positions at a time",
         )
@@ -268,26 +313,31 @@ class DistributedTeacherDistillationTrainer(
         real_rows = self.eval_split_rows(hard_labels.size(0))
         supervised[real_rows:] = False
 
-        model_inputs = logits_forward_inputs(inputs)
-        if self.args.use_chunked_distillation_loss:
-            student_outputs = CausalLMOutputWithPast()
-            distillation_loss, token_cross_entropy, gate = self._projected_loss_terms(
-                model, model_inputs, hard_labels, supervised
-            )
-            # The terms are taken at the supervised positions alone, so each one counts.
-            supervised = torch.ones_like(distillation_loss, dtype=torch.bool)
-        else:
-            student_outputs, distillation_loss, token_cross_entropy, gate = self._full_logits_loss_terms(
-                model, model_inputs, hard_labels
-            )
+        model_inputs = logits_forward_inputs({k: v for k, v in inputs.items() if k not in TEACHER_BATCH_COLUMNS})
         metrics = {}
+        if self._aligned_groups:
+            student_outputs, distillation_loss, sft_loss = self._aligned_group_losses(
+                model, inputs, model_inputs, hard_labels, supervised, metrics
+            )
+        else:
+            if self.args.use_chunked_distillation_loss:
+                student_outputs = CausalLMOutputWithPast()
+                distillation_loss, token_cross_entropy, gate = self._projected_loss_terms(
+                    model, model_inputs, hard_labels, supervised
+                )
+                # The terms are taken at the supervised positions alone, so each one counts.
+                supervised = torch.ones_like(distillation_loss, dtype=torch.bool)
+            else:
+                student_outputs, distillation_loss, token_cross_entropy, gate = self._full_logits_loss_terms(
+                    model, model_inputs, hard_labels
+                )
 
-        if self.args.apply_hard_labels:
-            distillation_loss = gate * distillation_loss
-            metrics["distillation_coef"] = pooled_token_mean(gate, supervised)
+            if self.args.apply_hard_labels:
+                distillation_loss = gate * distillation_loss
+                metrics["distillation_coef"] = pooled_token_mean(gate, supervised)
 
-        distillation_loss = pooled_token_mean(distillation_loss, supervised)
-        sft_loss = pooled_token_mean(token_cross_entropy, supervised)
+            distillation_loss = pooled_token_mean(distillation_loss, supervised)
+            sft_loss = pooled_token_mean(token_cross_entropy, supervised)
 
         loss = self.args.distill_alpha * distillation_loss
         if self.args.distill_alpha != 1.0:
@@ -391,3 +441,143 @@ class DistributedTeacherDistillationTrainer(
             vocab=student_head.width,
             trains_cross_entropy=self.args.distill_alpha != 1.0,
         )
+
+    def _aligned_group_losses(self, model, inputs, model_inputs, hard_labels, supervised, metrics):
+        """``(student outputs, distillation, cross-entropy)``: the distillation term one mean over the micro-batch's
+        compared groups, the cross-entropy one mean over its supervised tokens. Adds ``aligned_token_frac``, the
+        supervised student tokens' share in a compared group, to ``metrics``."""
+        missing = [name for name in TEACHER_BATCH_COLUMNS if name not in inputs]
+        if missing:
+            raise ValueError(
+                f"distill_loss={self.args.distill_loss!r} needs the batch's teacher columns and it lacks {missing}. "
+                f"Collate with TeacherTokensCollator over rows mapped with the teacher tokenizer."
+            )
+        groups = resolve_aligned_groups(
+            inputs["student_group_ids"],
+            inputs["teacher_group_ids"],
+            inputs["input_ids"],
+            inputs["teacher_input_ids"],
+            supervised,
+        )
+        teacher_inputs = {
+            "input_ids": inputs["teacher_input_ids"],
+            "attention_mask": inputs["teacher_attention_mask"],
+            "use_cache": False,
+        }
+        if self.args.use_chunked_distillation_loss:
+            student_outputs = CausalLMOutputWithPast()
+            group_terms, token_cross_entropy = self._projected_group_terms(
+                model, model_inputs, teacher_inputs, hard_labels, supervised, groups
+            )
+            cross_entropy_mask = torch.ones_like(token_cross_entropy, dtype=torch.bool)
+        else:
+            student_outputs, group_terms, token_cross_entropy = self._full_logits_group_terms(
+                model, model_inputs, teacher_inputs, hard_labels, groups
+            )
+            cross_entropy_mask = supervised
+        compared = torch.ones(groups.count, dtype=torch.bool, device=group_terms.device)
+        group_loss = group_terms.squeeze(-1)
+        metrics["aligned_token_frac"] = groups.aligned_tokens / supervised.sum().clamp(min=1)
+        return (
+            student_outputs,
+            pooled_token_mean(group_loss, compared),
+            pooled_token_mean(token_cross_entropy, cross_entropy_mask),
+        )
+
+    def _full_logits_group_terms(self, model, model_inputs, teacher_inputs, hard_labels, groups: AlignedGroups):
+        """``(student outputs, [groups, C] terms, cross-entropy per position)`` from both models' full logits."""
+        student_width, teacher_width = self._vocab_widths
+        with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
+            student_outputs = model(**model_inputs)
+        student_logits = student_outputs.logits[..., :-1, :student_width]
+        with torch.no_grad():
+            teacher_logits = self.teacher_model(**teacher_inputs).logits[..., :-1, :teacher_width]
+            teacher_rows = teacher_logits[groups.teacher.rows, groups.teacher.columns]
+        rows_are_logits = nn.Identity()
+        group_terms = aligned_group_terms(
+            rows_are_logits,
+            [student_logits[groups.student.rows, groups.student.columns]],
+            rows_are_logits,
+            [teacher_rows],
+            groups,
+            self._group_comparison,
+            self.args.distill_temperature,
+            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths),
+        )
+        with torch.set_grad_enabled(self.args.distill_alpha != 1.0 and torch.is_grad_enabled()):
+            token_cross_entropy = shifted_token_cross_entropy(student_logits, hard_labels)
+        return student_outputs, group_terms, token_cross_entropy
+
+    def _projected_group_terms(self, model, model_inputs, teacher_inputs, hard_labels, supervised, groups):
+        """``([groups, C] terms, cross-entropy per supervised position)``, with no ``[tokens, V]`` logits built: the
+        student's head projects its supervised positions, then its group rows, in one redirected forward."""
+        modules = self._resolve_chunked_loss_modules()
+        rows, columns = supervised.nonzero().unbind(-1)
+        width = supervised.size(1) + 1
+        with torch.no_grad():
+            teacher_hidden = modules.teacher.backbone(**teacher_inputs).last_hidden_state
+            teacher_head = modules.teacher.head.projector(self._vocab_widths[1])
+            teacher_rows = teacher_head.head_inputs_at(
+                teacher_hidden, groups.teacher.positions(teacher_hidden.size(1))
+            )
+        student_terms = functools.partial(
+            self._projected_student_group_terms, teacher_head=teacher_head, teacher_rows=teacher_rows, groups=groups
+        )
+        terms = self._redirect_hidden_state_forward(
+            model,
+            self.accelerator.unwrap_model(model),
+            student_terms,
+            hard_labels=hard_labels[rows, columns],
+            positions=torch.cat([rows * width + columns, groups.student.positions(width)]),
+            **model_inputs,
+        )
+        cross_entropy, group_terms = terms.split([rows.numel(), terms.numel() - rows.numel()])
+        # The column count is spelled out: with no group compared, the flat terms hold no element to infer it from.
+        return group_terms.view(groups.count, 1), cross_entropy
+
+    def _projected_student_group_terms(
+        self,
+        *,
+        hard_labels: torch.Tensor,
+        positions: torch.Tensor,
+        teacher_head: HeadProjector,
+        teacher_rows: list[torch.Tensor],
+        groups: AlignedGroups,
+        **model_inputs,
+    ) -> torch.Tensor:
+        """The supervised positions' cross-entropy, then the flattened group terms, as one tensor: run inside the
+        redirected forward, where FSDP2 has gathered the student's head. One head-input selection for both, so each
+        LoRA dropout mask is drawn once."""
+        modules = self._resolve_chunked_loss_modules()
+        autocast = functools.partial(peft_bf16_autocast, self._peft_has_been_casted_to_bf16, self.accelerator.device)
+        student_width = self._vocab_widths[0]
+        with autocast():
+            hidden = self._backbone_last_hidden_state(modules.student.backbone, **model_inputs)
+            student_head = modules.student.head.projector(student_width)
+            student_rows = student_head.head_inputs_at(hidden, positions)
+
+        def student_logits(*rows: torch.Tensor) -> torch.Tensor:
+            with autocast():
+                return student_head.project(*rows)
+
+        supervised_rows = hard_labels.numel()
+        cross_entropy = projected_distillation_terms(
+            student_logits,
+            [rows[:supervised_rows] for rows in student_rows],
+            [],
+            hard_labels,
+            self.args.distill_temperature,
+            vocab=student_width,
+            trains_cross_entropy=self.args.distill_alpha != 1.0,
+        )
+        group_terms = aligned_group_terms(
+            student_logits,
+            [rows[supervised_rows:] for rows in student_rows],
+            teacher_head.project,
+            teacher_rows,
+            groups,
+            self._group_comparison,
+            self.args.distill_temperature,
+            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths),
+        )
+        return torch.cat([cross_entropy.flatten(), group_terms.flatten()])

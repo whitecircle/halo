@@ -83,17 +83,22 @@ def gather_adapter_state(peft_model: PeftModel, *, retain: bool = True) -> dict:
     frozen base on every rank; empty off ``retain``, which joins every gather and keeps nothing. Buffers ride along
     because a ``modules_to_save`` clone with a balancing buffer would otherwise KeyError PEFT's key lookup at the first
     save. Only ``retain`` runs that lookup, so its failure is joined."""
-    full_state = gather_full_tensors(
-        (
-            (name, t.data)
-            for name, t in itertools.chain(peft_model.named_parameters(), persistent_buffers(peft_model))
-            if _is_adapter_relevant(name)
-        ),
-        retain=retain,
-    )
+    by_tensor: dict[int, tuple[torch.Tensor, list[str]]] = {}
+    for name, tensor in itertools.chain(
+        peft_model.named_parameters(remove_duplicate=False), persistent_buffers(peft_model)
+    ):
+        if id(tensor) not in by_tensor:
+            by_tensor[id(tensor)] = (tensor, [name])
+        elif ".modules_to_save." in name:
+            # PEFT reads each wrapper's copy under that wrapper's name, one copy two wrappers share
+            # (ensure_weight_tying) too; the gather stays one per tensor, under its first name.
+            by_tensor[id(tensor)][1].append(name)
+    relevant = [(tensor, names) for tensor, names in by_tensor.values() if _is_adapter_relevant(names[0])]
+    gathered = gather_full_tensors(((names[0], tensor.data) for tensor, names in relevant), retain=retain)
     guard = DeferredRankFailure("Building the PEFT adapter state")
     state = {}
     if retain:
+        full_state = {alias: gathered[names[0]] for _, names in relevant for alias in names}
         state = guard.run(
             partial(
                 get_peft_model_state_dict,

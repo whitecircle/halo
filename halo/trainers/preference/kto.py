@@ -17,6 +17,7 @@ import torch
 from trl import KTOTrainer
 
 from halo.data.completion_spans import completion_labels
+from halo.data.pipeline.preferences import unpair_preference_split
 from halo.kernels.logprobs import sequence_logprobs
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.pipeline_loss_adapter import PipelineLossAdapter, row_count_normalizer, rows_with_labels
@@ -70,6 +71,13 @@ class DistributedKTOTrainer(TRLPreferenceMixin, DistributedTrainerMixin, TRLData
                 "metric in a non-PP run."
             ),
         )
+
+    def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+        """COLLECTIVE. Chosen/rejected pairs go to TRL's preparation unpaired by :func:`unpair_preference_split`, at
+        ``dataset_num_proc`` as TRL unpairs them: TRL's map types the completion column it writes from each worker's
+        rows."""
+        dataset = unpair_preference_split(dataset, dataset_name, args.dataset_num_proc)
+        return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
 
     def _reference_columns(self) -> tuple[str, ...]:
         """``ref_KL_logps`` only when the loss carries a KL term (``calculate_KL``, never under PP)."""

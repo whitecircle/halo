@@ -70,7 +70,9 @@ torchrun --nproc_per_node=8 scripts/training/distillation/self_distill.py \
 
 The data path follows the run, so a multimodal student trained on text-only rows takes the text path. An image run maps raw conversations into `history`/`images` through the shared `prepare_vlm_dataset`, keeping the privileged columns, and collates with `SelfDistillVLMDataCollator`.
 
-A VLM run drops at prep the rows whose hinted teacher text alone is over `max_length`, and its audit refuses a misaligned row there, world-uniform. Image tokens, which neither check counts, still raise at collation when they push a branch over. Keep `max_length` headroom for the hint. The hint is text-only and does not change the image grid, so the teacher forward shares the student's image features; for `lfm2_vl` they are cached and replayed to skip a vision-tower re-encode.
+A VLM run drops at prep the rows whose hinted teacher text alone is over `max_length`, and its audit refuses a misaligned row there, world-uniform. Image tokens, which neither check counts, still raise at collation when they push a branch over. Keep `max_length` headroom for the hint.
+
+The hint is text-only and does not change the image grid, so the teacher forward shares the student's image features. For `lfm2_vl` they are cached and replayed to skip a vision-tower re-encode while the OPD term is on, with adapters or without. A dropout in the tower or projector keeps the re-encode, since the teacher pass runs in eval mode: an adapter's `lora_dropout` there counts, and so does the vision config's `attention_dropout`. Rank 0 logs whether the replay is on, and the reason when it is off.
 
 ## Chunked loss
 

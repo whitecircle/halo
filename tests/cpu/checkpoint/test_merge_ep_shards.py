@@ -42,6 +42,7 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.laguna import EPLagunaMoELayer
 from halo.distributed.expert_parallel.families.lfm2 import EPLfm2MoELayer
 from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELayer
+from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
 from halo.distributed.expert_parallel.families.qwen3_next import EPQwen3NextMoELayer
@@ -798,6 +799,7 @@ def _roundtrip_vs_gathered(layer_cls, model_type, container):
         (EPGlm5NextMoELayer, "glm5_next", "mlp"),
         (EPDeepseekV4MoELayer, "deepseek_v4", "mlp"),
         (EPMistral4MoELayer, "mistral4", "mlp"),
+        (EPMuseSparkMoELayer, "muse_spark", "mlp"),
         (EPZayaMoELayer, "zaya", "mlp"),
         (EPGemma4MoELayer, "gemma4", "mlp.experts"),
         # No Qwen3.8-Flash-Next row: its sharded save is refused, since the merge has no n-gram table to carry.
@@ -806,6 +808,35 @@ def _roundtrip_vs_gathered(layer_cls, model_type, container):
 def test_full_merge_matches_gathered_save(layer_cls, model_type, container):
     """Through the real merge script and the real gather."""
     _roundtrip_vs_gathered(layer_cls, model_type, container)
+
+
+def test_a_muse_spark_merge_carries_the_norm_inside_the_experts_container_as_saved():
+    """Muse Spark's post-expert norm is a replicated tensor whose hub key sits inside the experts container, beside the
+    sharded banks; the merge must pass it through, not read it as an expert tensor."""
+    ep_size = 2
+    per = E // ep_size
+    norm = torch.randn(H, dtype=torch.bfloat16)
+    gate_up = torch.randn(E, H, 2 * M, dtype=torch.bfloat16)
+    down = torch.randn(E, M, H, dtype=torch.bfloat16)
+    shard0 = {
+        f"{PREFIX_MLP}.gate_up_proj.shard_0": gate_up[:per].clone(),
+        f"{PREFIX_MLP}.down_proj.shard_0": down[:per].clone(),
+        f"{PREFIX_MLP}.experts.post_expert_norm.weight": norm,
+    }
+    shard1 = {
+        f"{PREFIX_MLP}.gate_up_proj.shard_1": gate_up[per:].clone(),
+        f"{PREFIX_MLP}.down_proj.shard_1": down[per:].clone(),
+    }
+    with tempfile.TemporaryDirectory() as input_dir, tempfile.TemporaryDirectory() as output_dir:
+        _write_ep_checkpoint(input_dir, "muse_spark", [shard0, shard1], ep_size)
+        merge_ep_shards(input_dir, output_dir, verbose=False)
+        merged = _load_merged(output_dir)
+
+    assert set(merged) == {
+        f"{PREFIX_MLP}.experts.{name}" for name in ("gate_up_proj", "down_proj", "post_expert_norm.weight")
+    }
+    assert torch.equal(merged[f"{PREFIX_MLP}.experts.post_expert_norm.weight"], norm)
+    assert torch.equal(merged[f"{PREFIX_MLP}.experts.down_proj"], down.transpose(1, 2))
 
 
 def test_merge_renames_module_spellings_to_hub_spellings():

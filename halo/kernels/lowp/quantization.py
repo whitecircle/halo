@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import torch
 from torch._dynamo.exc import TorchDynamoException
+from torch.optim.optimizer import register_optimizer_step_post_hook
 from triton.runtime.jit import JITFunction
 
 from halo.env import env_flag
@@ -119,6 +120,9 @@ def _fused_along(
 
 _compiled_round_trip = None
 _compile_failed = False
+# Every live WeightVersionCache, whose cached weights an optimizer step advances once the hook is registered.
+_version_caches: weakref.WeakSet[WeightVersionCache] = weakref.WeakSet()
+_steps_advance_cached_weight_versions = False
 
 
 @dataclass(frozen=True)
@@ -382,12 +386,32 @@ def fake_quant(t: torch.Tensor, fmt: QuantFormat, axis: int = -1) -> torch.Tenso
     return _FakeQuant.apply(t, fmt, axis)
 
 
+def _advance_cached_weight_versions(optimizer: torch.optim.Optimizer, args, kwargs) -> None:
+    # Live objects never share an ``id``, so a cached weight whose ``id`` the optimizer holds is that parameter.
+    stepped = {id(param) for group in optimizer.param_groups for param in group["params"]}
+    cached = {id(weight): weight for cache in _version_caches for weight in cache.weights() if id(weight) in stepped}
+    if cached:
+        torch.autograd.graph.increment_version(list(cached.values()))
+
+
+def _ensure_steps_advance_cached_weight_versions() -> None:
+    """Every optimizer step in the process advances the version counter of each cached weight it holds, whatever built
+    the optimizer: torch's fused steps and the bitsandbytes and flashoptim kernels write without advancing it. A step
+    that did advance it loses nothing to the second advance, as the weight is cast again once per step either way."""
+    global _steps_advance_cached_weight_versions
+    if not _steps_advance_cached_weight_versions:
+        register_optimizer_step_post_hook(_advance_cached_weight_versions)
+        _steps_advance_cached_weight_versions = True
+
+
 class WeightVersionCache:
-    """Keyed by tensor identity plus a caller fingerprint, for values derived once per optimizer step. A ``weakref``
-    finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
+    """Keyed by tensor identity plus a caller fingerprint holding the weight's ``_version``, for values derived once
+    per optimizer step: an optimizer step advances the ``_version`` of each of its weights the cache holds an entry
+    for. A ``weakref`` finalizer evicts a collected weight's entry, so its reused ``id`` never serves a stale hit."""
 
     def __init__(self) -> None:
         self._entries: dict[int, tuple[weakref.ref, tuple, object]] = {}
+        _version_caches.add(self)
 
     def get(self, weight: torch.Tensor, fingerprint: tuple) -> object | None:
         entry = self._entries.get(id(weight))
@@ -399,10 +423,17 @@ class WeightVersionCache:
         return value
 
     def put(self, weight: torch.Tensor, fingerprint: tuple, value: object) -> None:
+        # Ahead of the first entry, so no optimizer step leaves a cached weight's fingerprint unchanged.
+        _ensure_steps_advance_cached_weight_versions()
         wid = id(weight)
         entries = self._entries
         ref = weakref.ref(weight, lambda _ref, wid=wid: entries.pop(wid, None))
         entries[wid] = (ref, fingerprint, value)
+
+    def weights(self) -> list[torch.Tensor]:
+        """The live weights the cache holds an entry for."""
+        # Over a copy: a weight freed during the walk, by a collection or another thread, pops its entry from the dict.
+        return [weight for ref, _, _ in list(self._entries.values()) if (weight := ref()) is not None]
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -430,6 +461,7 @@ def cached_fake_quant(weight: torch.Tensor, fmt: QuantFormat, axis: int = -1) ->
     Only leaf params cache, as a fp32 master's ``weight.to(bf16)`` copy churns its ``id`` at ``_version`` 0."""
     if not weight.is_leaf or not env_flag("HALO_LOWP_WEIGHT_CACHE", default=True):
         return fake_quant(weight, fmt, axis)
+    # ``weight`` must be the optimizer's own Parameter: the step hook finds the weights it advances by identity.
     fingerprint = (weight._version, fmt, axis)
     dequant = _weight_dequant_cache.get(weight, fingerprint)
     if dequant is None:

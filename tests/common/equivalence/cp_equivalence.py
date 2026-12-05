@@ -55,6 +55,7 @@ from tests.common.models import TINY_MISTRAL4_CONFIG, TINY_QWEN35_MOE_CONFIG
 from tests.common.parallelism import single_process_ep_config
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
     TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
     TINY_QWEN3_VL_FAMILY,
@@ -102,6 +103,8 @@ FAMILIES: dict[str, CPFamily] = {
             }
         },
     ),
+    # Sliding RoPE and full NoPE layers under one weightless q/k norm and an output gate, behind a composite.
+    "muse_glimmer": CPFamily(TINY_DENSE_FAMILIES["muse_glimmer"], moe=False),
     # Full attention in every layer: gated DeltaNet layers run a sequence-axis scan Ulysses refuses.
     "qwen3_5_moe_text": CPFamily(
         TINY_MOE_FAMILIES["qwen3_5_moe_text"],

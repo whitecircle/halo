@@ -10,7 +10,12 @@ from typing import Any, get_type_hints
 from datasets import Features, Sequence, Value
 from PIL import Image
 
-from halo.data.chat_render import has_open_final_assistant_turn, render_chat_template, resolve_final_turn_closer
+from halo.data.chat_render import (
+    has_open_final_assistant_turn,
+    render_chat_template,
+    resolve_final_turn_closer,
+    supports_string_content,
+)
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_SOURCE_KEYS,
@@ -61,10 +66,26 @@ def _decode_message_fields(message: dict[str, Any]) -> dict[str, Any]:
     return {**restored, **json.loads(fields)} if fields else restored
 
 
+def _as_text_part(message: dict[str, Any]) -> dict[str, Any]:
+    """The message with a non-empty string content as one text part. An empty or absent one stays, as a template
+    testing the content would read an empty part as content."""
+    content = message.get("content")
+    return (
+        {**message, "content": [{"type": "text", "text": content}]}
+        if isinstance(content, str) and content
+        else message
+    )
+
+
 def render_vlm_text(processor, history: list[dict[str, Any]], **template_kwargs) -> str:
     """Every VLM path renders here, so an artifact, a runtime batch and a preference pair tokenize alike: each message
-    whole again, its tool calls' arguments as the processor's template takes them (:func:`render_chat_template`)."""
-    return render_chat_template(processor, [_decode_message_fields(message) for message in history], **template_kwargs)
+    whole again, its content as the row holds it, a string as a text part only under a template that writes no string
+    (:func:`~halo.data.chat_render.supports_string_content`), and its tool calls' arguments as the processor's
+    template takes them (:func:`render_chat_template`)."""
+    messages = [_decode_message_fields(message) for message in history]
+    if not supports_string_content(processor):
+        messages = [_as_text_part(message) for message in messages]
+    return render_chat_template(processor, messages, **template_kwargs)
 
 
 def render_vlm_training_text(
@@ -243,8 +264,8 @@ def extract_conversation_images(
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
 ) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """The conversation with each image replaced by a bare placeholder, and the decoded images. Each message keeps every
-    key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
+    """The conversation with each image replaced by a bare placeholder, and the decoded images. Each message keeps its
+    content as given and every key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
     reject_unsupported_media_parts(conversation, "This row")
     # Without a system role the prompt is folded into the first turn, not emitted as one the template drops.
     conversation = fold_system_into_conversation(
@@ -259,14 +280,10 @@ def extract_conversation_images(
         content = msg.get("content")
         fields = _encode_message_fields(msg)
 
-        if content is None or content == "":
-            # As the text path hands it over: a template tests an empty content (Qwen3-VL's newline before a call,
-            # Inkling's empty turn), where an empty text part reads as text and no part as no turn.
+        if content is None or isinstance(content, str):
+            # As the text path hands it over: a template may write a string apart from the same text as a part
+            # (Ministral 3's tool reply, Gemma 4's system turn).
             history.append({"role": role, "content": content, **fields})
-        elif isinstance(content, str):
-            # Parts-form: the mapped schema's Json content would read a string holding JSON ("42") back as its value.
-            # Processors render parts-form text byte-identically.
-            history.append({"role": role, "content": [{"type": "text", "text": content}], **fields})
         elif isinstance(content, list):
             new_content = []
             for item in content:

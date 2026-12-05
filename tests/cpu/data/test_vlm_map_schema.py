@@ -14,6 +14,7 @@ from PIL import Image
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.data.pipeline import map_cache_key, vlm_rows
 from halo.data.pipeline.map_cache_key import _closure_fingerprint, function_cache_id
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.vlm_rows import build_vlm_row_processor, prepare_vlm_dataset, vlm_map_features
 
 # The rows a map writer types a column from when nothing pins it.
@@ -40,7 +41,7 @@ def test_mixed_modality_multiproc_map_with_pinned_features():
     ds = _mixed_dataset()
     process = build_vlm_row_processor(conversation_field="texts", images_field="images")
     out = ds.map(
-        process,
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         num_proc=2,
         remove_columns=["texts"],
         features=vlm_map_features(),
@@ -51,9 +52,7 @@ def test_mixed_modality_multiproc_map_with_pinned_features():
     assert image_row["history"][0]["content"][0] == {"type": "image"}
     assert isinstance(image_row["images"][0], Image.Image), "Image feature must round-trip to PIL"
     assert text_row["images"] == []
-    assert text_row["history"][0]["content"] == [{"type": "text", "text": "text question 3"}], (
-        "text rows must share the parts-form schema"
-    )
+    assert text_row["history"][0]["content"] == "text question 3", "a string content must read back as written"
 
 
 @pytest.mark.parametrize("keep", [(), ("answer",)], ids=["no-kept-column", "kept-column"])

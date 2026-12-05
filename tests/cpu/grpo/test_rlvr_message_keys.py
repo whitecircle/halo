@@ -235,6 +235,19 @@ def test_a_row_over_the_prompt_budget_is_dropped_beside_a_turn_without_content(t
     assert mapped["train"]["answer"][:] == [row["answer"] for i, row in enumerate(rows) if i != 2]
 
 
+def test_a_row_over_the_prompt_budget_is_dropped_with_a_thinking_part(tmp_path, monkeypatch, tokenizer):
+    """A ``thinking`` part is text to a template, so its row is dropped like any other over the budget."""
+    reply = [{"type": "thinking", "thinking": "Two and two."}, {"type": "text", "text": "4"}]
+    turns = [{"role": "user", "content": _PARTS}, {"role": "assistant", "content": reply}]
+    rows = [{"prompt": turns * (40 if i == 2 else 1) + _PARTS_PROMPT, "answer": str(i)} for i in range(6)]
+
+    loaded, mapped = _process(tmp_path, monkeypatch, tokenizer, rows, num_proc=1, max_prompt_length=100)
+
+    assert mapped["train"].features["conversation"] == loaded["train"].features["prompt"]
+    assert mapped["train"]["answer"][:] == [row["answer"] for i, row in enumerate(rows) if i != 2]
+    assert mapped["train"]["conversation"][:] == [row["prompt"] for i, row in enumerate(rows) if i != 2]
+
+
 @pytest.mark.parametrize("system_prompt", [None, "Be brief."], ids=["no-system-prompt", "system-prompt"])
 def test_a_prompt_list_of_fixed_length_takes_the_system_turn(tokenizer, system_prompt):
     """A list typed at one message has no room for the added turn."""

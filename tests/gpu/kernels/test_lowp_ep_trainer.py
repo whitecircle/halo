@@ -1,10 +1,11 @@
 #!/usr/bin/env python
-"""Low-precision EP expert weights re-quantize after every fused AdamWBF16 step, through the trainer.
+"""Low-precision EP expert weights re-quantize after every optimizer step, through the trainer.
 
-``cached_fake_quant`` keys on ``weight._version``. The fused kernel writes through raw pointers ATen never sees, so
-only ``increment_version`` advances the key; without it the cache serves the step-0 quantization for the whole run.
-``--native`` runs the same step through the DeepGEMM kernel, whose cast keeps the same per-version cache; the Hopper
-image has no ``deep_gemm``, so there the load must refuse ``lowp_backend: native``.
+``cached_fake_quant`` keys on ``weight._version``, which every optimizer step advances for each weight the cache holds.
+AdamWBF16's fused step, whose Triton kernel writes through raw pointers ATen never sees, also advances it itself;
+``--optimizer adamw_torch_fused`` trains under torch's fused AdamW, whose step leaves it alone. ``--native`` runs the
+same step through the DeepGEMM kernel, whose cast keeps the same per-version cache; the Hopper image has no
+``deep_gemm``, so there the load must refuse ``lowp_backend: native``.
 """
 
 import argparse
@@ -42,6 +43,12 @@ TOTAL_STEPS = 3
 # Two arms quantizing the same weights agree up to bf16 reduction noise. A stale step-0 quantization on this tiny model
 # can stay under this bar too, so the cached entry itself is checked against the weight it stands for.
 LOSS_RTOL = 1e-3
+# The ParallelismConfig knobs of each --optimizer: AdamWBF16 by default under bf16, or with it off torch's fused AdamW,
+# the default ``optim``, over the tensor-type groups ``fp32_non_ep_params`` builds.
+OPTIMIZER_KNOBS = {
+    "adamw_bf16": {},
+    "adamw_torch_fused": {"bf16_optimizer": False, "fp32_non_ep_params": True},
+}
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--precision", choices=tuple(LOWP_RECIPES), required=True)
@@ -51,7 +58,12 @@ parser.add_argument(
 )
 parser.add_argument("--ep-size", type=int, choices=(1, 2), default=2, help="1 trains FSDP2-managed experts")
 parser.add_argument("--checkpointing", action="store_true", help="Train under gradient checkpointing")
+parser.add_argument(
+    "--optimizer", choices=tuple(OPTIMIZER_KNOBS), default="adamw_bf16", help="The optimizer that steps"
+)
 ARGS = parser.parse_args()
+if ARGS.optimizer == "adamw_torch_fused" and ARGS.ep_size == 1:
+    parser.error("--optimizer adamw_torch_fused needs --ep-size 2: FSDP2-managed experts are never cached")
 QUANT_FORMAT = LOWP_RECIPES[ARGS.precision].quant_format
 # Expert weights are stored ``[E, K, N]``.
 CONTRACTION_AXIS = 1
@@ -152,8 +164,11 @@ class _CallsPerForward(TrainerCallback):
 def _train(
     ctx, checkpoint: str, tokenizer, output_dir: str, entry_is_current, lowp: LowpSpec | None = None, callbacks=()
 ) -> tuple[list[float], _ExpertVersions, bool]:
-    """The run's losses, the expert version counters and weight-cache checks it saw, and whether AdamWBF16 stepped it."""
-    pc = ParallelismConfig(ep_size=ARGS.ep_size, lowp=lowp or LowpSpec(precision=ARGS.precision))
+    """The run's losses, the expert version counters and weight-cache checks it saw, and whether the --optimizer
+    stepped it."""
+    pc = ParallelismConfig(
+        ep_size=ARGS.ep_size, lowp=lowp or LowpSpec(precision=ARGS.precision), **OPTIMIZER_KNOBS[ARGS.optimizer]
+    )
     model, _ = load_distributed_model(
         checkpoint, pc, torch.bfloat16, trust_remote_code=False, attn_implementation="eager", use_liger_kernel=False
     )
@@ -187,26 +202,34 @@ def _train(
         trainer.add_callback(callback)
     trainer.train()
     optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+    if ARGS.optimizer == "adamw_bf16":
+        requested = isinstance(optimizer, AdamWBF16)
+    else:
+        requested = type(optimizer) is torch.optim.AdamW and all(group["fused"] for group in optimizer.param_groups)
     losses = step_losses(trainer)
     finish_phase(trainer)
-    return losses, versions, isinstance(optimizer, AdamWBF16)
+    return losses, versions, requested
 
 
-def _versions_advanced(versions: _ExpertVersions) -> bool:
+def _versions_advanced(versions: _ExpertVersions, by: int | None = None) -> bool:
+    """Every expert weight's version rises across every step, by exactly ``by`` when given."""
     steps = versions.per_step
     return (
         len(steps) == TOTAL_STEPS
         and bool(versions.weights)
         and all(
-            all(later > earlier for earlier, later in zip(before, after, strict=True))
+            all(
+                later > earlier if by is None else later == earlier + by
+                for earlier, later in zip(before, after, strict=True)
+            )
             for before, after in zip(steps, steps[1:], strict=False)
         )
     )
 
 
-def _shared_checks(versions: _ExpertVersions, adamw_bf16: bool) -> dict[str, bool]:
-    return {
-        "fused_adamw_bf16_stepped_the_run": adamw_bf16,
+def _shared_checks(versions: _ExpertVersions, requested_optimizer: bool) -> dict[str, bool]:
+    checks = {
+        "the_requested_optimizer_stepped_the_run": requested_optimizer,
         "expert_weight_versions_advance_every_step_on_every_rank": world_all(_versions_advanced(versions)),
         # FSDP2 manages the experts at ep_size 1 and pins their version counter, so nothing of theirs is cached.
         "cached_entries_were_compared_wherever_weights_are_cached": world_all(
@@ -214,17 +237,22 @@ def _shared_checks(versions: _ExpertVersions, adamw_bf16: bool) -> dict[str, boo
         ),
         "cached_entries_quantize_the_current_weight": world_all(versions.stale == 0),
     }
+    if ARGS.optimizer == "adamw_torch_fused":
+        # The first forward's kernel warm-up caches every bank and torch's fused step leaves the counter alone, so the
+        # caches' step hook alone advances each bank, once a step even where both DeepGEMM casts hold it.
+        checks["each_expert_weight_advances_once_a_step"] = world_all(_versions_advanced(versions, by=1))
+    return checks
 
 
 def _run_simulated(ctx, checkpoint: str, tokenizer) -> dict:
-    cached, versions, adamw_bf16 = _train(
+    cached, versions, requested_optimizer = _train(
         ctx, checkpoint, tokenizer, os.path.join(ctx.output_dir, "cached"), _simulated_entry_is_current
     )
     os.environ["HALO_LOWP_WEIGHT_CACHE"] = "0"
     uncached, _, _ = _train(ctx, checkpoint, tokenizer, os.path.join(ctx.output_dir, "uncached"), None)
     del os.environ["HALO_LOWP_WEIGHT_CACHE"]
 
-    checks = _shared_checks(versions, adamw_bf16)
+    checks = _shared_checks(versions, requested_optimizer)
     checks["both_arms_ran_every_step"] = len(cached) == len(uncached) == TOTAL_STEPS
     errors = [abs(a - b) / max(abs(b), 1e-6) for a, b in zip(cached, uncached, strict=False)]
     checks["cached_losses_match_the_uncached_quantization"] = bool(errors) and max(errors) <= LOSS_RTOL
@@ -256,7 +284,7 @@ def _run_native(ctx, checkpoint: str, tokenizer) -> dict:
     flag_reads = _count_calls(lowp_compute, "verify_finite_mxfp4_weights")
     cached_casts = _record_cached_casts()
     warmed, forwards = _CallsBeforeTheLastStep(wgrad_calls), _CallsPerForward(flag_reads)
-    losses, versions, adamw_bf16 = _train(
+    losses, versions, requested_optimizer = _train(
         ctx,
         checkpoint,
         tokenizer,
@@ -266,7 +294,7 @@ def _run_native(ctx, checkpoint: str, tokenizer) -> dict:
         callbacks=(warmed, forwards),
     )
 
-    checks = _shared_checks(versions, adamw_bf16)
+    checks = _shared_checks(versions, requested_optimizer)
     checks["ran_every_step"] = len(losses) == TOTAL_STEPS and all(math.isfinite(loss) for loss in losses)
     checks["one_route_for_the_whole_run"] = world_all(native_calls[0] > 0 and simulated_calls[0] == 0)
     # The MXFP4 weight cast only flags a NaN weight on the device: one read a forward of the last converted layer, which
@@ -294,7 +322,7 @@ def _run_native(ctx, checkpoint: str, tokenizer) -> dict:
 @gpu_test_main(
     exact_world_size=2,
     prefix=f"lowp_ep_trainer_{ARGS.precision}{f'_native_{ARGS.backward}' if ARGS.native else ''}_ep{ARGS.ep_size}"
-    f"{'_checkpointed' if ARGS.checkpointing else ''}",
+    f"{'_checkpointed' if ARGS.checkpointing else ''}{'' if ARGS.optimizer == 'adamw_bf16' else f'_{ARGS.optimizer}'}",
 )
 def run(ctx):
     torch.cuda.set_device(ctx.device)

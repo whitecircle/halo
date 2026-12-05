@@ -107,7 +107,7 @@ Under `pipeline_parallel_size > 1` DPO is precompute-only and text-only: no stag
 
 `dpo.py` trains a VLM checkpoint on image+text pairs. The model class follows the checkpoint, the data path follows the **dataset**: text-only pairs on a natively multimodal model take the text pipeline, hub-shape normalization included.
 
-An `images`/`image` column puts TRL in vision mode with `DataCollatorForVisionPreference`, except on a family declaring `refuses_trl_image_rows` (Nemotron-H), refused before the load. Those rows must already be contract-shaped, with `prompt` a message list and `chosen` / `rejected` continuation-only, since TRL normalizes no hub shapes. `tools_field` and `reasoning_effort_field` are refused: the vision render passes no `tools=` and reads a level only from TRL's own `chat_template_kwargs` column. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)); train it on images with SFT or distillation.
+An `images`/`image` column puts TRL in vision mode with `DataCollatorForVisionPreference`, except on a family declaring `refuses_trl_image_rows` (Nemotron-H), refused before the load. The trainer first shapes each image message pair to the contract ([Preference](../../data/dataset-formats.md#preference-dposmpo)). `tools_field` and `reasoning_effort_field` are refused: the vision render passes no `tools=` and reads a level only from TRL's own `chat_template_kwargs` column. A prefix-LM checkpoint (PaliGemma) is refused on image rows before the model load ([Modality support](../../reference/trainer-architecture.md#modality-support)); train it on images with SFT or distillation.
 
 Set `images_field: <column>` when the dataset stores images under another name. The script renames it to `images`, the spelling TRL probes for, before the dispatch. A name the splits do not carry raises at dataset preparation, after the policy and the reference have loaded.
 
@@ -126,7 +126,7 @@ Covering tests:
 - `tests/gpu/trainers/preference/test_dpo.py`, `test_dpo_vlm.py` and `test_pref_ep_expert_lora_reference.py`
 - bounded scoring: `tests/cpu/trainers/test_chunked_dpo.py`; dense DP2 and Qwen3-MoE EP2 token scores, references, every parameter gradient, two SGD updates and a zero-target rank against a full FP32 head in `tests/gpu/trainers/preference/test_dpo_chunked_equivalence.py` (dense FP32 masters with FP32 or BF16 compute; ordinary BF16 EP parameters); train, eval, save, resume and stock HF export in `test_dpo_chunked_lifecycle.py` beside it
 - pipeline parallelism on precomputed reference log-probs: `tests/gpu/parallelism/pp/test_pp_preference_precompute.py --trainer dpo`, and its save, exact resume and export: `test_pp_trainer_checkpoints.py --trainer dpo`
-- precompute resume, over `tests/common/preference_precompute_e2e.py`: `tests/gpu/parallelism/ep/test_ep_preference_precompute_resume.py` (Qwen3-MoE and the dense model in the core tier; every other EP family, with TP and EP+TP where its attention has a TP plan, and EP+ETP on four ranks for every EP family in the full tier)
+- precompute resume, over `tests/common/preference_precompute_e2e.py`: `tests/gpu/parallelism/ep/test_ep_preference_precompute_resume.py` (Qwen3-MoE and the dense model in the core tier; every other EP family, with TP and EP+TP where its attention has a TP plan, and EP+ETP on four ranks for every EP family whose spec admits expert TP in the full tier)
 
 ## What to watch
 

@@ -63,6 +63,20 @@ def _tracked_fqns(osd) -> set[str]:
     }
 
 
+def _saved_pipeline_split(saved_partition) -> list[int] | None:
+    """The ``pipeline_split`` that rebuilds a saved ``pp_stage_partition``; None unless it is contiguous ``[lo, hi)``
+    ranges from layer 0."""
+    if not isinstance(saved_partition, list | tuple) or not saved_partition:
+        return None
+    counts, expected_lo = [], 0
+    for entry in saved_partition:
+        if not isinstance(entry, list | tuple) or len(entry) != 2 or entry[0] != expected_lo or entry[1] <= entry[0]:
+            return None
+        counts.append(entry[1] - entry[0])
+        expected_lo = entry[1]
+    return counts
+
+
 def _reimpose_group_settings(param_groups: list[dict], settings: list[dict]) -> str | None:
     """Write this run's ``settings`` over the rebuilt param groups; returns why a group kept the shard's values (a
     drifted group count), or None. Restores every pair it can, so a caller unwinding another error keeps it."""
@@ -400,12 +414,20 @@ class OptimizerShardStore:
             saved_entry = saved_partition[config.pp_rank]
         partition_ok = saved.fingerprint is not None and saved_entry is not None and list(saved_entry) == live_range
         if not rank_consensus(partition_ok).all_ok:
+            saved_split = _saved_pipeline_split(saved_partition)
+            # The default split can change between versions, so the saving topology alone may not rebuild it.
+            remedy = (
+                f"Resume with pipeline_split: {saved_split} at pipeline_parallel_size={len(saved_split)} (on the "
+                f"command line, --pipeline_split={','.join(map(str, saved_split))})"
+                if saved_split is not None
+                else "Resume under the saving topology"
+            )
             raise RuntimeError(
                 f"PP optimizer resume from {checkpoint}: the saved pp_stage_partition ({saved_partition}) is absent "
                 f"or does not match the live layer partition (stage {config.pp_rank} holds layers {live_range}) on "
-                "at least one rank. The shards only restore under the identical layer split that wrote them. "
-                "Resume under the saving topology, or delete every optimizer_shard_*.pt and optimizer_meta.pt to "
-                "explicitly accept an optimizer warm restart."
+                "at least one rank. The shards only restore under the identical layer split that wrote them, and "
+                f"under PP allow_optimizer_warm_restart does not bypass this. {remedy}, or delete every "
+                "optimizer_shard_*.pt and optimizer_meta.pt to explicitly accept an optimizer warm restart."
             )
 
     def _resolve_absent_shards(self, checkpoint: str, *, shard_any: bool, fp_any: bool) -> None:

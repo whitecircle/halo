@@ -2,6 +2,7 @@
 
 import json
 import logging
+import unicodedata
 import weakref
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ _tokenizer_specials_cache: "weakref.WeakKeyDictionary[Any, _TokenizerSpecials]" 
 # Each probe's result beside the text of the template it was probed on, as a run sets its template on a loaded
 # tokenizer.
 _wire_form_support_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[bool, bool]]]" = weakref.WeakKeyDictionary()
+_string_content_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[str, bool]]]" = weakref.WeakKeyDictionary()
 _turn_closer_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, int | None]]]" = weakref.WeakKeyDictionary()
 
 
@@ -156,6 +158,14 @@ def render_tool_round_probe(template_owner: Any, arguments: Any, *, with_tools: 
     return _render_probe(template_owner, conversation, with_tools=with_tools)
 
 
+def render_reasoning_probe(template_owner: Any) -> str | None:
+    """The chat template's text for a user turn and one reply carrying its reasoning (``reasoning_content``) beside its
+    answer; ``None`` where it raises. ``template_owner`` is the tokenizer or processor whose template renders the
+    rows."""
+    conversation = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "t"}]
+    return _render_probe(template_owner, conversation, with_tools=False)
+
+
 def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: bool) -> bool:
     """Whether the chat template writes a tool call whose ``arguments`` is JSON text (the OpenAI wire form) as that
     text, or as it writes the mapping. False where it renders the mapping and raises on the text, as a template writing
@@ -173,6 +183,27 @@ def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: 
         as_mapping = render_tool_round_probe(tokenizer, arguments, with_tools=with_tools)
         verdicts[with_tools] = as_text is not None and (as_mapping is None or as_text == as_mapping or wire in as_text)
     return verdicts[with_tools]
+
+
+def _writes_probe_texts(template_owner: Any, conversation: list[dict[str, Any]], texts: tuple[str, ...]) -> bool:
+    """Whether the chat template renders ``conversation`` with every one of ``texts`` in it."""
+    rendered = _render_probe(template_owner, conversation, with_tools=False)
+    return rendered is not None and all(text in rendered for text in texts)
+
+
+def supports_string_content(template_owner: Any) -> bool:
+    """Whether the chat template of ``template_owner`` writes a message's string content. False only where it writes
+    a text part's text and not the same text as a string, as a template looping over the content with no string branch
+    does (LLaVA's); one writing neither tells nothing and takes the content as given. Probed once per template."""
+    verdicts = _template_probe_results(_string_content_cache, template_owner)
+    if "string" not in verdicts:
+        texts = ("Which shape is this?", "A probe shape.")
+        as_string = [{"role": role, "content": text} for role, text in zip(("user", "assistant"), texts, strict=True)]
+        as_parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in as_string]
+        verdicts["string"] = _writes_probe_texts(template_owner, as_string, texts) or not _writes_probe_texts(
+            template_owner, as_parts, texts
+        )
+    return verdicts["string"]
 
 
 def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: Any, *, with_tools: bool) -> Any:
@@ -244,14 +275,27 @@ def render_generation_prompt(
     return text
 
 
+def _shift_offsets_past_bos(encoded: Any, bos_length: int) -> None:
+    """In place: the prepended BOS takes the ``bos_length`` characters of rendered BOS text the tokenizer did not read,
+    every later span moves past them."""
+    offsets = encoded["offset_mapping"]
+    encoded["offset_mapping"] = [(0, bos_length)] + [
+        (start + bos_length, end + bos_length) for start, end in offsets[1:]
+    ]
+
+
 def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generation: bool = False, **tokenizer_kwargs):
     """Tokenize so each special appears once: a post-processor prepending BOS gets the text with its rendered BOS
     stripped, any other keeps the text verbatim and adds specials only when it appends a suffix (Zaya's EOS).
     ``for_generation`` strips the appended suffix so a prompt never ends on a terminator; a training row drops it only
-    as a duplicate of a render terminator that survived truncation."""
+    as a duplicate of a render terminator that survived truncation. An ``offset_mapping`` indexes ``text`` itself, the
+    stripped BOS text spanned by the prepended BOS."""
     specials = probe_tokenizer_specials(tokenizer)
     if specials.adds_leading_bos:
-        encoded = tokenizer(_strip_leading_bos(text, tokenizer), add_special_tokens=True, **tokenizer_kwargs)
+        read_text = _strip_leading_bos(text, tokenizer)
+        encoded = tokenizer(read_text, add_special_tokens=True, **tokenizer_kwargs)
+        if "offset_mapping" in encoded and len(read_text) < len(text):
+            _shift_offsets_past_bos(encoded, len(text) - len(read_text))
     else:
         add_special_tokens = bool(specials.trailing_special_ids)
         encoded = tokenizer(text, add_special_tokens=add_special_tokens, **tokenizer_kwargs)
@@ -349,17 +393,19 @@ def close_final_assistant_turn(
     eos_token_ids: frozenset[int],
     *,
     with_tools: bool,
-) -> None:
+) -> int | None:
     """Append the closing token :func:`resolve_final_turn_closer` names, in place, to a training row
-    :func:`has_open_final_assistant_turn` finds open; ``with_tools`` is whether the row declares tools."""
+    :func:`has_open_final_assistant_turn` finds open, and return it; ``None`` for a row left as it was. ``with_tools``
+    is whether the row declares tools."""
     input_ids = encoded["input_ids"]
     if not has_open_final_assistant_turn(input_ids, conversation, tokenizer, eos_token_ids):
-        return
+        return None
     closer = resolve_final_turn_closer(tokenizer, conversation[-1], eos_token_ids, with_tools=with_tools)
     width = len(input_ids)
     for name, column in encoded.items():
         if isinstance(column, list) and len(column) == width:
             column.append(closer if name == "input_ids" else column[-1])
+    return closer
 
 
 def tokenize_training_conversation(
@@ -367,13 +413,25 @@ def tokenize_training_conversation(
     conversation: list[dict[str, Any]],
     row: dict[str, Any],
     eos_token_ids: frozenset[int],
+    *,
+    return_offsets_mapping: bool = False,
+    unicode_form: str | None = None,
     **render_kwargs,
-):
+) -> tuple[Any, str]:
     """``conversation`` rendered by :func:`render_conversation` under ``render_kwargs`` and tokenized as an untruncated
-    training row, the last assistant turn closed where the template leaves it open (:func:`close_final_assistant_turn`).
-    ``eos_token_ids`` are the model's terminators."""
-    rendered = render_conversation(tokenizer, conversation, row, **render_kwargs)
-    encoded = tokenize_rendered(tokenizer, rendered, truncation=False, padding=False)
+    training row, the last assistant turn closed where the template leaves it open (:func:`close_final_assistant_turn`),
+    and the text its ids spell: the render, normalized to ``unicode_form`` when given, then the closer's decoded text,
+    which its ``offset_mapping`` span covers. ``eos_token_ids`` are the model's terminators."""
+    text = render_conversation(tokenizer, conversation, row, **render_kwargs)
+    if unicode_form is not None:
+        text = unicodedata.normalize(unicode_form, text)
+    offsets = {"return_offsets_mapping": True} if return_offsets_mapping else {}
+    encoded = tokenize_rendered(tokenizer, text, truncation=False, padding=False, **offsets)
     with_tools = resolve_row_tools(row, render_kwargs.get("tools_field")) is not None
-    close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
-    return encoded
+    closer = close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
+    if closer is not None:
+        closer_text = tokenizer.decode([closer])
+        if return_offsets_mapping:
+            encoded["offset_mapping"][-1] = (len(text), len(text) + len(closer_text))
+        text += closer_text
+    return encoded, text
