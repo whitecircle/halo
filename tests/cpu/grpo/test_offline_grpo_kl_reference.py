@@ -283,6 +283,7 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _precompute_reference=False,
         parallelism_config=ParallelismConfig(),
         ref_model=ref_model,
+        _reference_image_features=None,
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),
         _get_per_token_logps=per_token_logps,
         _joined_rows=OfflineGRPOTrainer._joined_rows,
