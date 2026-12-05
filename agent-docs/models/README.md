@@ -90,7 +90,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 Every MoE family shares three settings:
 
-- **Distribution.** [EP](../parallelism/expert-parallelism.md) (DeepEP) shards experts across GPUs, orthogonal to data parallelism. Add [ETP](../parallelism/expert-tensor-parallelism.md) (expert-FFN sharding) or [TP](../parallelism/tensor-parallelism.md) (attention) for more headroom.
+- **Distribution.** [EP](../parallelism/expert-parallelism.md) (DeepEP, or Mixture-of-Kittens on Qwen3 and Qwen3.5/3.6 MoE under [`moe_backend: mok`](../parallelism/expert-parallelism.md#mixture-of-kittens-backend)) shards experts across GPUs, orthogonal to data parallelism. Add [ETP](../parallelism/expert-tensor-parallelism.md) (expert-FFN sharding) or [TP](../parallelism/tensor-parallelism.md) (attention) for more headroom.
 - **Expert compute.** [Grouped GEMM](../optimization/grouped-gemm.md) (`use_grouped_gemm`, SM90+) batches the per-expert matmuls.
 - **Load balancing.** `moe_balancing` picks the router balancing mode, and `auto` resolves per family ([Callbacks → MoE balancing modes](../training-methods/callbacks.md#moe-balancing-modes)). Which families export an explicit `bias_update` is the slot table under [BalancingBiasCallback](../training-methods/callbacks.md#balancingbiascallback).
 

@@ -212,6 +212,8 @@ class DistributedTrainerMixin(
     # Rows come from generation, so the config has no ``max_length``: the bound is :meth:`declared_row_length`, and an
     # unbounded one is judged only where the Gin ceiling applies.
     GENERATION_SHAPED_ROWS: ClassVar[bool] = False
+    # The config field ``declared_row_length`` reads, as a refusal names it.
+    ROW_LENGTH_FIELD: ClassVar[str] = "max_length"
     # The loss runs outside the forward with no labels (the GRPO family): no router aux term, no Liger CE.
     POLICY_GRADIENT_LOSS: ClassVar[bool] = False
     SYNCS_TO_EXTERNAL_GENERATOR: ClassVar[bool] = False
@@ -227,6 +229,12 @@ class DistributedTrainerMixin(
         """The longest row one forward carries as the config bounds it, or ``None`` where it does not (the model's
         context window then bounds it); ``sources`` are further objects that carry the bound."""
         return bounded_row_length(training_config, *sources)
+
+    @classmethod
+    def uncounted_row_tokens(cls, training_config, *sources) -> str | None:
+        """What a forward's rows carry past ``declared_row_length``, or None. A backend whose buffers cannot grow
+        refuses a run with any."""
+        return None
 
     @classmethod
     def reject_undeclared_axes(cls, *, cp_size: int, pp_size: int) -> None:
@@ -708,5 +716,5 @@ class DistributedTrainerMixin(
         # Layers already collected freed nothing (a finalizer must not run a collective); swept here instead.
         freed = free_unclaimed_ep_buffers()
         if (count > 0 or freed > 0) and is_global_main_process():
-            logger.info(f"✓ Released {count} DeepEP layers, freed {freed} buffers")
+            logger.info(f"✓ Released {count} EP layers, freed {freed} buffers")
         barrier()
