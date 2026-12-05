@@ -275,7 +275,7 @@ A merged LoRA adapter is the exception. Training computes `Q(W)x + BAx`, the ada
 `--export_format compressed-tensors` writes the same weights in the layout compressed-tensors' compressors read, which vLLM loads through its `compressed-tensors` quantization method. The default stays `block_scaled`, since a checkpoint with fused 3-D expert banks, which this layout refuses, would otherwise fail by default.
 
 - mxfp8 keeps unpacked `e4m3` data under `<name>.weight`. mxfp4 and nvfp4 pack it under `<name>.weight_packed`. Every format stores `<name>.weight_scale`, nvfp4 adds `<name>.weight_global_scale`, and no format writes `weight_shape`.
-- `config.json` carries the `quantization_config` compressed-tensors serializes for its MXFP8, MXFP4 and NVFP4A16 presets, with `re:` targets that match exactly the quantized modules. MX declares dynamic input activations, as QAT quantized both GEMM operands. nvfp4 is weight-only, since an engine's W4A4 needs a calibrated static input scale, which [the calibration pass](#calibrating-nvfp4-input-scales) measures and no export reads yet.
+- `config.json` carries the `quantization_config` compressed-tensors serializes for its MXFP8, MXFP4 and NVFP4A16 presets, with `re:` targets that match exactly the quantized modules. MX declares dynamic input activations, as QAT quantized both GEMM operands. nvfp4 is weight-only (NVFP4A16), since an engine's W4A4 needs a calibrated static input scale, unless `--calibration` names the directory [the calibration pass](#calibrating-nvfp4-input-scales) wrote: then the config is compressed-tensors' NVFP4 preset, activations quantized under those scales (W4A4), and each quantized module also stores `<name>.input_global_scale` ([Exporting the scales](#exporting-the-scales)).
 - vLLM reads a MoE expert as one Linear per `<experts>.<i>.<proj>`, so a fused 3-D bank is refused before any write. A family whose hub checkpoint stores one tensor per expert (its spec's `per_expert_keys`) un-fuses first with `scripts/after_training/unfuse_moe_experts.py`. A family whose hub layout is fused (gpt-oss, Gemma 4, Mistral 4, ZAYA, a bf16 Muse Spark) has no compressed-tensors export of its experts, as the un-fuse tool refuses it. vLLM loads gpt-oss's and Gemma 4's experts only fused, and vLLM 0.32.0 registers no class for Mistral 4, ZAYA or Muse Spark ([Which families each engine serves](../infrastructure/rollout-servers.md#which-families-each-engine-serves)). gpt-oss serves quantized only from its release's own MXFP4 `<proj>_blocks` / `<proj>_scales` layout, which this export does not write. Serve those families in bf16, or keep `block_scaled` for Halo's own reader. Stock vLLM 0.32.0 registers no `qwen4_moe` class; `halo:vllm-0.32.0` serves Qwen4's composite release through a source edit, and a compressed-tensors Qwen4 export is unverified there.
 - A gateless MoE (Nemotron-H: up and down projections, no gate) has no compressed-tensors expert export either. vLLM 0.32.0's compressed-tensors MoE method reads one scheme off expert 0's gate, up and down projections, looks the missing gate up as `None` and raises `All MoE projections need to have same quantization scheme`, so the export refuses before any write. Its dense projections export with `--no-lowp_apply_moe_experts`, which matches the run only if it left its experts in bf16.
 - vLLM takes one scheme per fused layer, a dense MLP's `gate_proj` with its `up_proj` and all three projections of an expert, so an `--include` or `--exclude` that quantizes only part of one is refused before any write. A dense `down_proj` stands alone.
@@ -285,7 +285,7 @@ The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its
 
 ### Calibrating nvfp4 input scales
 
-An engine that serves nvfp4 with quantized activations (W4A4) loads one static global scale per quantized input, where the simulated forward takes it from each tensor it receives. `scripts/after_training/calibrate_lowp.py` measures those scales over a fixed draw of dataset rows and writes them to a directory of their own. No export reads that directory yet, so the compressed-tensors nvfp4 export stays weight-only.
+An engine that serves nvfp4 with quantized activations (W4A4) loads one static global scale per quantized input, where the simulated forward takes it from each tensor it receives. `scripts/after_training/calibrate_lowp.py` measures those scales over a fixed draw of dataset rows and writes them to a directory of their own, and `quantize_to_lowp.py --calibration` writes them into a compressed-tensors nvfp4 export ([Exporting the scales](#exporting-the-scales)).
 
 ```bash
 python scripts/after_training/calibrate_lowp.py <calibration>.yaml                        # one rank
@@ -315,7 +315,33 @@ python scripts/after_training/quantize_to_lowp.py \
 python scripts/after_training/calibrate_lowp.py <a16>.yaml
 ```
 
-Step 3 logs the loss increase and records it under `baseline` (`dir`, `model`, `lowp_precision`, `eval_loss`, `loss_increase`): bf16 against the export dequantized with bf16 activations, which is what the weight-only export serves. A baseline whose rows `fingerprint` differs is refused on every rank before the forward. The fp4 pass's own `eval_loss` is the simulated W4A4 loss over those rows.
+Step 3 logs the loss increase and records it under `baseline` (`dir`, `model`, `lowp_precision`, `eval_loss`, `loss_increase`): bf16 against the export dequantized with bf16 activations, which is what the weight-only export serves. A baseline whose rows `fingerprint` differs is refused on every rank before the forward. The fp4 pass's own `eval_loss` is the simulated W4A4 loss over those rows, whose activation scale is each tensor's own. What a W4A4 export costs under its static scales is read from an engine's logprobs ([Serving W4A4 on Hopper](#serving-w4a4-on-hopper)).
+
+#### Exporting the scales
+
+```bash
+python scripts/after_training/quantize_to_lowp.py \
+    --input_dir <checkpoint> --output_dir <checkpoint>-nvfp4-w4a4 \
+    --format nvfp4 --export_format compressed-tensors --calibration <calibration>
+```
+
+- **What is written.** Each module the export quantizes gets `<module>.input_global_scale`, shape `[1]`, fp32, the pass's `input_global_scale` for its input. A dense projection reads the site of its own name. An expert's projection `<layer>.<experts>.<i>.<proj>` reads its EP layer's site at index `i`, by the projection's position in the family's per-expert layout: `gate_up_proj` for gate and up where the layer observed them fused (one input feeds both), else `gate_proj` or `up_proj`, and `down_proj`. Every expert has a value, an unreached one its projection's largest ([Unreached experts](#calibrating-nvfp4-input-scales)). vLLM loads a dense layer's partitions into one `input_global_scale` per partition and quantizes under their largest, and a MoE layer's into `w13_input_global_scale` `[E, 2]` and `w2_input_global_scale` `[E]`.
+- **The config** is what compressed-tensors serializes for its NVFP4 preset: `input_activations` with `dynamic: "local"` (block scales at run time under the static global one) and `observer: "static_minmax"`, recorded beside the other presets by `tests/common/compressed_tensors_presets.py`. `quantization_config.json` records the pass under `input_scales` (`dir`, `model`, `rows`, `seed`, `tokens`, `fingerprint`, `eval_loss`), `null` for a weight-only export.
+- **Refused before any write.** `--calibration` with mxfp8 or mxfp4, whose activations take a scale per block at run time, with Halo's own `block_scaled` layout, which no engine reads, and with `--dequantized`, scored with bf16 activations. A directory of a scoring-only pass, or of a pass over another format or another `lowp_*` scope than the export restates. A module the export quantizes that no site of its kind covers, a site no module of the export reads, and an expert site counting other experts than the checkpoint holds: each means the pass observed another model or scope. vLLM allocates its input scales with `torch.empty` and fills only what the checkpoint holds, so a scale left out would load as uninitialized memory with no error.
+
+#### Serving W4A4 on Hopper
+
+vLLM 0.32.0 builds a W4A4 layer from the export (`use_a16=False`), but on Hopper the default kernels never quantize an activation: the nvfp4 linear goes to Marlin and the MoE to Marlin or Humming, which read no input scale, so the export serves as W4A16. `--linear-backend emulation --moe-backend emulation` quantize each activation under the checkpoint's static scale. 
+
+Measured on one H200 (vLLM 0.32.0, Dec 2026) over 256 held-out UltraChat rows, the export calibrated on 512 others, loss against bf16 in the same engine:
+
+| | Qwen3-0.6B | Qwen3-30B-A3B-Instruct-2507 |
+|---|---:|---:|
+| W4A4 export, emulation | +58.2 mnat | +5.9 mnat |
+| W4A4 export, default kernels | +36.7 mnat | +6.3 mnat |
+| A16 export, default kernels | +36.7 mnat | +6.3 mnat |
+
+The default kernels serve the W4A4 export as the A16 one. Under emulation the scales vLLM holds are the export's (56 of 56 linears, 48 of 48 MoE layers, where the MoE backend keeps one per layer, its experts' largest input range). The emulation MoE backend refuses the A16 scheme, so its W4A4 row is set against Humming's A16, which computes otherwise. These are bf16 releases quantized after training, not QAT checkpoints.
 
 ## Usage
 

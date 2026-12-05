@@ -1,10 +1,12 @@
 """The calibration directory ``scripts/after_training/calibrate_lowp.py`` writes: per-module input statistics with the
-nvfp4 input scales derived from them, and the manifest naming the rows, scope and loss they came from."""
+nvfp4 input scales derived from them, and the manifest naming the rows, scope and loss they came from. An export
+reads the scales back per checkpoint module (:func:`calibrated_input_scales`)."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -15,6 +17,7 @@ from safetensors.torch import load_file
 from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.format import SAFETENSORS_METADATA
 from halo.kernels.lowp.calibration import stored_input_global_scale
+from halo.models.moe.family_specs import experts_container_attrs, per_expert_layouts
 
 CALIBRATION_MANIFEST_FILE = "lowp_calibration.json"
 CALIBRATION_STATISTICS_FILE = "lowp_calibration.safetensors"
@@ -27,6 +30,16 @@ INPUT_GLOBAL_SCALE_SUFFIX = ".input_global_scale"
 _GENERATION_METADATA_KEY = "lowp_calibration_generation"
 DENSE_SITE = "dense"
 EXPERTS_SITE = "experts"
+# The key compressed-tensors' W4A4 nvfp4 schemes load a module's static input scale from, beside its weight.
+INPUT_GLOBAL_SCALE_KEY = "input_global_scale"
+# What an EP layer names its grouped projections, by position in a per-expert layout (gate, up, down): the pass names
+# its sites by the layer's own weights, and every layout an export can read holds these names (Nemotron-H's gateless
+# up_proj and down_proj at positions 1 and 2). A layer storing its GLU fused observes gate and up as one, since both
+# read the same input. GPT-OSS's grouped *_gmm sites never meet an export, which refuses its fused banks.
+_EP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_EP_FUSED_GLU = "gate_up_proj"
+# The scope fields a pass records, which an export restates.
+_SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
 
 
 @dataclass(frozen=True)
@@ -128,3 +141,94 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
             f"two files were not written together."
         )
     return manifest, tensors
+
+
+def _expert_site(module: str, sites: dict) -> tuple[str | None, int]:
+    """``(site, expert index)`` an expert's projection ``<layer>.<experts>.<i>.<proj>`` reads its input scale from: the
+    EP layer ``<layer>``'s grouped projection at the same position of the per-expert layout. None for any other module."""
+    containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
+    match = re.fullmatch(rf"(?P<layer>.+)\.(?:{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)", module)
+    if match is None:
+        return None, 0
+    layout = next((keys for keys in per_expert_layouts() if match["proj"] in keys), None)
+    if layout is None:
+        return None, 0
+    position = layout.index(match["proj"])
+    fused = f"{match['layer']}.{_EP_FUSED_GLU}"
+    site = fused if position < 2 and fused in sites else f"{match['layer']}.{_EP_PROJECTIONS[position]}"
+    return site, int(match["index"])
+
+
+def calibrated_input_scales(
+    calibration_dir: str, modules: list[str], *, fmt: str, scope: dict
+) -> tuple[dict[str, torch.Tensor], dict]:
+    """``({module: its input_global_scale, shape [1]}, provenance)`` for each of ``modules``, the checkpoint modules an
+    export quantizes, from the pass ``calibration_dir`` records. A dense module reads the site of its own name. An
+    expert's projection reads its EP layer's site at its expert index, gate and up the same value when the layer
+    observed them as one. Refused before anything is written: a pass that observed another format or another
+    ``lowp_*`` scope, a module no site of its kind covers, a site no module reads, and an expert site counting other
+    experts than the checkpoint holds."""
+    manifest, tensors = read_calibration(calibration_dir)
+    if manifest.get("format") != fmt:
+        raise ValueError(
+            f"{calibration_dir} holds input statistics of a {manifest.get('format')!r} pass, and this export writes "
+            f"{fmt}. Calibrate under the lowp_precision whose format the export writes."
+        )
+    recorded = {name: manifest["scope"].get(name) for name in _SCOPE_FIELDS}
+    restated = {name: scope[name] for name in _SCOPE_FIELDS}
+    if recorded != restated:
+        raise ValueError(
+            f"{calibration_dir} was measured under the lowp_* scope {recorded}, and this export quantizes under "
+            f"{restated}: the modules each one quantizes differ. Pass the scope the calibration pass ran with."
+        )
+    sites = manifest["sites"]
+    scales: dict[str, torch.Tensor] = {}
+    uncovered: list[str] = []
+    read_by_site: dict[str, set[int]] = {}
+    for module in modules:
+        site, index = _expert_site(module, sites)
+        kind = EXPERTS_SITE if site is not None else DENSE_SITE
+        site = module if site is None else site
+        if sites.get(site, {}).get("kind") != kind:
+            uncovered.append(module)
+            continue
+        values = tensors[f"{site}{INPUT_GLOBAL_SCALE_SUFFIX}"]
+        if index >= values.numel():
+            uncovered.append(module)
+            continue
+        scales[module] = values[index].reshape(1).float().clone()
+        read_by_site.setdefault(site, set()).add(index)
+    if uncovered:
+        raise ValueError(
+            f"{len(uncovered)} module(s) this export quantizes have no input statistics in {calibration_dir} (first "
+            f"few: {uncovered[:4]}), so no static scale stands for their inputs. The pass observed other modules: "
+            f"calibrate the checkpoint this export reads, under its scope."
+        )
+    unread = sorted(set(sites) - set(read_by_site))
+    if unread:
+        raise ValueError(
+            f"{calibration_dir} holds input statistics for {len(unread)} site(s) no module of this export reads (first "
+            f"few: {unread[:4]}): the pass observed another model or another scope than this export quantizes."
+        )
+    miscounted = sorted(
+        site
+        for site, read in read_by_site.items()
+        if sites[site]["kind"] == EXPERTS_SITE and read != set(range(sites[site]["groups"]))
+    )
+    if miscounted:
+        site = miscounted[0]
+        raise ValueError(
+            f"{calibration_dir} counts {sites[site]['groups']} experts at {site!r}, and the checkpoint holds "
+            f"{len(read_by_site[site])} there: the statistics come from another model."
+        )
+    rows = manifest["rows"]
+    provenance = {
+        "dir": calibration_dir,
+        "model": manifest["model"],
+        "rows": rows["count"],
+        "seed": rows["seed"],
+        "tokens": rows["tokens"],
+        "fingerprint": rows["fingerprint"],
+        "eval_loss": manifest["eval_loss"],
+    }
+    return scales, provenance
