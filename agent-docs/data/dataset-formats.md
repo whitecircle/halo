@@ -232,7 +232,7 @@ from halo.data.vlm_render import decode_image_part
 
 
 def image_url_part(part):
-    image = decode_image_part(part)
+    image = decode_image_part(part).pixels
     if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
         image = image.convert("RGBA")  # a mode PNG cannot hold, such as CMYK
     png = io.BytesIO()
