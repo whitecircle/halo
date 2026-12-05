@@ -38,7 +38,7 @@ A sixth backend, `mock`, returns fabricated snippets and is refused unless `HALO
 Grading is all-or-nothing, 1 or 0 (`halo/rewards/graders/matching.py`), weighted by the reward's `environment` term ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
 1. `exact_match` compares case-insensitively, after normalization.
-2. `numeric_match` compares every number in the response with the one value the expected answer states (`$18` and `18 dollars` expect 18). The tolerance is `rtol=0.01` / `atol=1e-6`. A gold written as an integer caps the band at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer (`895` grades wrong for `902`). A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` read as one number.
+2. `numeric_match` compares every number in the response with the one value the expected answer states (`$18` and `18 dollars` expect 18). The tolerance is `rtol=0.01` / `atol=1e-6`. A gold written as an integer caps the band at half a unit (0.5, or 0.005 for an integer percent), so it accepts no other integer (`895` grades wrong for `902`). The capped band is half-open, so a value exactly halfway rounds up and pays one gold (`902.5` grades right for `903` and wrong for `902`). A non-finite gold matches nothing. Percentages are divided by 100, and `3,500` or `10\,000` read as one number.
 
 A float tells neighboring integer golds apart below 2^53 in magnitude, and integer percents below about 7.0e15%. A gold that a dataset rounded to an integer is graded as exact too, so `1497` grades wrong for `1500 J`. In WebInstruct-verified's train split, 4,734 of the 62,688 `Float` golds that state one finite value are written as integers.
 
@@ -57,7 +57,8 @@ The response must commit to one value. These grade 0:
 
 Not operands: a power after a letter is a unit exponent (`9.8 m/s^2`), and a digit after a letter is part of a token
 (`H2O`), not a number. A number before a letter reads as a number plus a unit, so `2x` is not caught, nor are word
-forms (`square root of 2`).
+forms (`square root of 2`). An exponent belongs to its number under either sign (`1.5e+3`, `1.5e-3`), while
+`2e + 3`, written with spaces, is an expression.
 
 ### Normalization
 

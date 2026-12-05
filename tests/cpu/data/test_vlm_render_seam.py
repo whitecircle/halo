@@ -2,7 +2,9 @@
 """Every VLM render goes through ``render_vlm_text`` with ``add_generation_prompt=False``, and a mapped row declares
 its template variables through ``vlm_row_template_kwargs``, whose ``tools`` branch tells ``is None`` from falsiness.
 A re-spelled call opts out of both, so one conversation can tokenize differently in a preference pair than in SFT.
-Pins the kwargs, which a stub can see."""
+Pins the conversation and kwargs of each render, which a stub can see."""
+
+import copy
 
 import pytest
 from PIL import Image
@@ -11,16 +13,20 @@ from halo.data.pipeline.preferences import render_vlm_preference_row, tokenize_v
 from halo.data.vlm_render import render_vlm_text, vlm_row_template_kwargs
 
 IMAGE_TOKEN = "<image>"
+# The prompt of :func:`_row` as the seam hands it over, its image a bare placeholder, then each side whole, its reply a
+# string as written.
+PROMPT = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe the picture"}]}]
+SIDES = [[*PROMPT, {"role": "assistant", "content": reply}] for reply in ("A red square", "A blue circle")]
 
 
 class _RecordingProcessor:
-    """Records every ``apply_chat_template`` call's kwargs; renders a stable, prefix-safe string."""
+    """Records every ``apply_chat_template`` call's conversation and kwargs; renders a stable, prefix-safe string."""
 
     def __init__(self):
-        self.calls: list[dict] = []
+        self.calls: list[tuple[list[dict], dict]] = []
 
     def apply_chat_template(self, messages, **kwargs):
-        self.calls.append(kwargs)
+        self.calls.append((copy.deepcopy(messages), kwargs))
         rendered = []
         for message in messages:
             content = message["content"]
@@ -30,6 +36,10 @@ class _RecordingProcessor:
                 )
             rendered.append(f"[{message['role']}] {content} [end]\n")
         return "".join(rendered)
+
+    def kwargs_rendering(self, conversation: list[dict]) -> list[dict]:
+        """The kwargs of each call that rendered ``conversation``; a template probe renders one of its own."""
+        return [kwargs for messages, kwargs in self.calls if messages == conversation]
 
 
 class _RecordingTokenizer:
@@ -56,10 +66,12 @@ def _row():
 
 
 def _seam_contract(processor):
-    """The kwargs the seam passes for a conversation carrying no tools."""
-    processor.calls.clear()
-    render_vlm_text(processor, [{"role": "user", "content": "x"}])
-    return processor.calls[0]
+    """The kwargs the seam passes for a conversation carrying no tools. Leaves the processor's template probed, so the
+    renders that follow are the row's alone."""
+    conversation = [{"role": "user", "content": "x"}]
+    render_vlm_text(processor, conversation)
+    (contract,) = processor.kwargs_rendering(conversation)
+    return contract
 
 
 def test_the_preference_map_renders_through_the_seam():
@@ -70,9 +82,9 @@ def test_the_preference_map_renders_through_the_seam():
     processor.calls.clear()
     render_vlm_preference_row(_row(), processor)
 
-    assert processor.calls, "the preference map must render through the shared seam"
-    for call in processor.calls:
-        assert call == contract, f"preference render used {call}, the seam passes {contract}"
+    assert processor.calls == [(side, contract) for side in SIDES], (
+        f"the preference map must render each side through the seam, which passes {contract}"
+    )
     assert contract["add_generation_prompt"] is False
     assert "tools" not in contract, "a toolless row must pass NO tools key (templates test `is defined`)"
 
@@ -92,9 +104,9 @@ def test_the_smpo_vlm_row_renders_through_the_seam(monkeypatch):
         truncation_mode="keep_end",
     )
 
-    assert len(processor.calls) == 3, "prompt + chosen + rejected renders"
-    for call in processor.calls:
-        assert call == contract, f"SMPO VLM render used {call}, the seam passes {contract}"
+    assert processor.calls == [(conversation, contract) for conversation in (PROMPT, *SIDES)], (
+        f"SMPO must render the prompt and each side through the seam, which passes {contract}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -111,12 +123,12 @@ def test_a_mapped_row_declares_only_the_variables_it_carries(row, declared):
     """An explicit ``tools: []`` still declares the key, so the row renders under the template's tool branch; a null
     level declares none, so a template's own default applies."""
     processor = _RecordingProcessor()
+    conversation = [{"role": "user", "content": "x"}]
 
-    render_vlm_text(processor, [{"role": "user", "content": "x"}], **vlm_row_template_kwargs(row))
+    render_vlm_text(processor, conversation, **vlm_row_template_kwargs(row))
 
-    assert {key: processor.calls[0][key] for key in ("tools", "reasoning_effort") if key in processor.calls[0]} == (
-        declared
-    )
+    (kwargs,) = processor.kwargs_rendering(conversation)
+    assert {key: kwargs[key] for key in ("tools", "reasoning_effort") if key in kwargs} == declared
 
 
 if __name__ == "__main__":

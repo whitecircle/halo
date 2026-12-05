@@ -11,7 +11,7 @@ import requests
 import torch
 
 from halo.env import parse_flag
-from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS
+from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
     CLEANUP_TIMEOUT_S,
@@ -58,7 +58,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
     # Inkling 2 is served from vLLM's Inkling 2 build alone, and no other family is.
     IMAGE = EngineImage(tag="halo:vllm-0.32.0", build="0.32.0", make_target="make build-vllm")
     INKLING2_IMAGE = EngineImage(
-        tag="halo:vllm-0.1.dev25249", build="0.1.dev25249+gb974b306f", make_target="make build-vllm-inkling2"
+        tag="halo:vllm-0.34.0rc1.dev1133", build="0.34.0rc1.dev1133+g647a76866", make_target="make build-vllm-inkling2"
     )
     FAMILY_IMAGES = dict.fromkeys(INKLING2.model_types, INKLING2_IMAGE)
     GROUP_HOST_ENV = "VLLM_GROUP_HOST"
@@ -126,6 +126,11 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             f"{ENGINE_RELEASE}'s deepseek_v4 loader maps per-expert w1/w2/w3 names where the gather emits the fused pair"
         ),
         **unservable_bailing_model_types(ENGINE_RELEASE),
+        **dict.fromkeys(
+            MUSE_SPARK.model_types,
+            f"{ENGINE_RELEASE} registers no Muse Spark class, and its transformers maps no muse_spark model_type; "
+            "train it with offline GRPO, which needs no server (agent-docs/models/muse-spark.md#serving)",
+        ),
     }
     # The Laguna loader registers the bias under an internal name and skips the exported hub key.
     DROPPED_BALANCING_BIAS_MODEL_TYPES = frozenset({"laguna"})

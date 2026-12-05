@@ -2,7 +2,7 @@
 
 Thinking Machines' `Inkling2ForConditionalGeneration` (`thinkingmachines/Inkling-2-Small`, NVFP4 experts; `-MXFP8`, MXFP8 experts) is a multimodal MoE. Its text tower routes each of its 48 layers to 384 experts with top-8 selection and no shared expert, at hidden 4608.
 
-The hub ships no bf16 release. Its `config.json` declares `quant_method: modelopt`, which transformers 5.24 cannot load, so the release trains only through [frozen quantized experts](#frozen-quantized-experts): LoRA over the shipped NVFP4/MXFP8 experts under EP ≥ 2.
+The hub ships no bf16 release. Its `config.json` declares `quant_method: modelopt`, which transformers 5.24 cannot load, so the release trains only through [frozen quantized experts](#frozen-quantized-experts): LoRA over the shipped NVFP4/MXFP8 experts under EP ≥ 2. Without the option `reject_unsupported_model` refuses it off `config.json`, before the process groups.
 
 `transformers.models.inkling2` exists since transformers 5.23.0; the image's pin is in [Docker → Image matrix](../infrastructure/docker.md#image-matrix). The composite config's `model_type` is `inkling2`, the text config's `inkling2_text`. Inkling-2-Mini, the family's looped model, has [its own section](#inkling-2-mini).
 
@@ -27,11 +27,9 @@ bf16 experts take the base fused-GLU storage, gather and sharded merge. That inc
 
 ## Frozen quantized experts
 
-`frozen_quantized_experts: true` keeps each rank's slice of the release's packed experts in their shipped precision as a frozen base, with or without expert LoRA over it. Each expert GEMM dequantizes its bank to bf16, forward and backward; no bf16 copy persists between GEMMs.
+`frozen_quantized_experts: true` keeps each rank's slice of the release's packed experts in their shipped precision as a frozen base, with or without expert LoRA over it. The contract it shares with every family (requirements, loading, the refused gathers, export) is under [Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks).
 
-Requirements, enforced at config time: `expert_parallel_size` ≥ 2, `expert_tensor_parallel_size: 1`, `ep_lazy_loading: true`, `merge_expert_lora_on_save: false`, `use_peft: true` with a LoRA target outside the routed experts, and `lowp_precision: bf16` or `lowp_apply_moe_experts: false`. The last holds because a bank's GEMM reads the packed weights, so the expert fake-quant would never run. MFU and S-MFU count the banks as frozen expert weights. Every family other than Inkling 2 is refused off `config.json`, before the process groups (`reject_unsupported_model`); the loader refuses bf16 expert tensors.
-
-A frozen layer refuses every expert gather (a merged save, weight sync, a gathered export), so a run saves its adapters. These adapters resume a Halo run and serve on vLLM over the release ([Serving a saved adapter](#serving-a-saved-adapter)); they have no merged export: `merge_peft_adapters.py` refuses an adapter that rewrites a tensor the base stores packed (the release's `w13_weight` / `w2_weight`), as a delta folded into packed values gives no weight. The bank buffers are non-persistent: checkpoints never carry them, and every load reads them from the release.
+A run saves its adapters. They resume a Halo run and serve on vLLM over the release ([Serving a saved adapter](#serving-a-saved-adapter)). They have no merged export: `merge_peft_adapters.py` refuses an adapter that rewrites a tensor the base stores packed (the release's `w13_weight` / `w2_weight`), as a delta folded into packed values gives no weight.
 
 The release layout, per layer and projection (`w13_weight` is the interleaved gate/up, `w2_weight` the down projection):
 
@@ -40,14 +38,14 @@ The release layout, per layer and projection (`w13_weight` is the interleaved ga
 | 0–39 (`-Small`) | NVFP4 | `uint8` nibbles `[E, N, K/2]`, one scale per 16 elements along `K`, per-expert `_amax`, scalar `_outer_scale_denominator` |
 | 40–47 (`-Small`) | MXFP8 | `float8_e4m3fn` `[E, N, K]`, one scale per 32 elements along `K` |
 
-The family spec declares the layout once (`INKLING2.frozen_expert_slots`, `halo/models/moe/family_specs.py`); the loader and the EP layer both read it. `apply_frozen_bank_slots` (`halo/model_loading/parallel/frozen_experts.py`) swaps each meta expert container's bf16 `gate_up_proj` / `down_proj` for buffers sized from the safetensors headers before the lazy plan runs. The packed weight takes the weight's own name, its scale transformers' `<weight>_scale_inv` target (de-interleaved by row with the weight), and NVFP4's sidecars `w13_weight_amax` / `w13_weight_outer_scale_denominator` (and `w2_…`). Each rank reads only its expert rows. The EP layer builds one `FrozenExpertBank` per projection; an NVFP4 bank's per-expert global scale is `amax / outer_scale_denominator`.
+The family spec declares the layout once (`INKLING2.frozen_expert_slots` with `AMAX_DENOMINATOR_SIDECARS`, `halo/models/moe/family_specs.py`); the loader and the EP layer both read it. The packed weight takes the weight's own name, its scale transformers' `<weight>_scale_inv` target (de-interleaved by row with the weight), and NVFP4's sidecars `w13_weight_amax` / `w13_weight_outer_scale_denominator` (and `w2_…`). An NVFP4 bank's per-expert global scale is `amax / outer_scale_denominator`.
 
 The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]` shape in bf16. Every non-expert tensor loads as `from_pretrained` loads it. `tests/gpu/parallelism/ep/test_lazy_load_inkling2_frozen.py` pins a tiny release-layout checkpoint against its bf16 dequantization: the banks, the loss, and an adapter step that leaves the banks unchanged.
 
 ## What is refused
 
 - **CP.** The short convolutions run over the sequence axis, so a CP shard severs their receptive field, and the relative-logits bias and sink cannot pass through `flash_attn_func`. Validation rejects the convolution classes by name.
-- **ETP over frozen experts.** `frozen_quantized_experts` refuses `expert_tensor_parallel_size` > 1 at config time: a bank is sliced on the expert axis only, so every expert-TP rank would hold the full FFN width. ETP runs on bf16 experts.
+- **ETP over frozen experts.** `frozen_quantized_experts` refuses `expert_tensor_parallel_size` > 1 at config time ([why](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). ETP runs on bf16 experts.
 - **TP.** The selective-TP planner cannot shard the per-layer head geometry (`swa_*`), the K/V convolutions or the relative-logits projection.
 - **PP.** Refused by name: the attention residuals' block states are a stack that one activation at a stage boundary does not carry ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 - **Packing.** On a packed row (`position_ids` restarting at 0) the family's patches stop every short-convolution tap at its document's start, and `inkling2_relative_flex` reads the documents off `position_ids`, so the on-policy GRPO trainers' `packed_microbatch_tokens` and SFT's `packing` train it ([Document isolation](../data/collators.md#document-isolation-under-packing)). The convolutions isolate one `[1, N]` row: a `[B > 1, N]` `position_ids` that restarts inside a row raises. `padding_free` is refused: it needs a varlen flash kernel.
@@ -73,7 +71,7 @@ A resume with the 1.3.0rc2 run's own YAML stops earlier, at the PEFT target chec
 Environmental GRPO trains LoRA on the release and serves it to vLLM as an adapter (`rollout_adapter_sync`). The server loads the release, NVFP4/MXFP8 experts included, and takes each adapter version by path; the trainer never pushes the base and forms no NCCL group with it ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)). Two GPUs serve and two train:
 
 ```bash
-make build-vllm-inkling2  # halo:vllm-0.1.dev25249, the vLLM tag that serves Inkling 2
+make build-vllm-inkling2  # halo:vllm-0.34.0rc1.dev1133, the vLLM tag that serves Inkling 2
 make up-vllm-inkling2      # download the release once, serve it on GPUs 2,3
 make train-inkling2        # the trainer on GPUs 0,1, through halo launch
 ```
@@ -98,11 +96,12 @@ CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental examples/grpo/environmen
   --nproc 2 --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
 ```
 
-The server is `halo:vllm-0.1.dev25249`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
+The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
 
-The configs set four things for this model:
+The configs set five things for this model:
 
 - `pad_token: "<|endoftext|>"`: the release's tokenizer names no pad token, and environmental GRPO pads its batch rows.
+- `rollout_reasoning_end_token: "<|end_message|>"`: the close the server's `inkling` reasoning parser forces when a thinking cap binds ([Forced reasoning closes](../training-methods/async-grpo/objective.md#forced-reasoning-closes)). The default `</think>` is plain text to this tokenizer, so a run that adds a cap raises at trainer construction. Neither example sets a cap.
 - The training shape ([Memory on two B300s](#memory-on-two-b300s)): `per_device_train_batch_size: 1` and `gradient_accumulation_steps: 4`, four trajectories per rank and step, one group of `num_generations: 4`; `packed_microbatch_tokens: 8192`, which packs the step's turn rows into at most four micro-batches; `max_train_row_tokens: 4096`, half that budget, so any two rows share a micro-batch and a rank's eight rows fit the four within it (a row over the cap leaves the batch; uncapped, a round needing more than four is rebalanced into four past the budget); and `use_chunked_grpo_logprobs: true`, which the packing requires.
 - Attention LoRA targets the text tower alone (`'.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'`), since the vision tower's attention also names `q_proj` / `k_proj` / `v_proj`. vLLM packs `wq_du` / `wk_dv` / `wv_dv` / `wr_du` into its `qkvr` layer and serves `wo_ud` apart.
 - Expert LoRA lists its targets, `[o_proj.linear, gate_up_proj, down_proj]`: a regex string drops the expert targets, and these names stay off the vision tower. Expert and attention adapters share one rank and scaling.
@@ -136,22 +135,24 @@ A padded micro-batch forwards every row at the width of the widest prompt plus t
 
 ### Expert LoRA on the quantized experts
 
-vLLM's quantized experts hold their rows tile-padded and grouped by expert, and the image's bf16 grouped GEMM adds the gate/up delta to the w13 output before the quantizing SwiGLU reads it. The down branch recomputes that SwiGLU in bf16 and adds its delta to the w2 output before the combine. 
+On SM100-family Blackwell GPUs, vLLM's quantized experts hold their rows tile-padded and grouped by expert, and the image's bf16 grouped GEMM adds the gate/up delta to the w13 output before the quantizing SwiGLU reads it. The down branch recomputes that SwiGLU in bf16 and adds its delta to the w2 output before the combine. Other quantized expert backends, including Hopper's Humming path, refuse expert LoRA.
 
 Three Triton kernels carry it: one maps the layout rows to their tokens and experts, one recomputes the activation of the routed rows with the quantizing kernel's arithmetic, and the grouped GEMM masks each row to its adapter slot, so every slot's adapters, stored side by side, take one shrink and one expand per projection. The trainer sends each layer's experts as `mlp.experts.w13_weight` (`lora_A` `[E, r, H]`, `lora_B` `[E, 2I, r]`, rows alternating gate and up as in the checkpoint) and `mlp.experts.w2_weight` (`[E, r, I]`, `[E, H, r]`).
 
-On the MXFP8 experts at Inkling-2-Small's shapes, with two adapter slots (r8, r16) and tokens on each slot and on none, the image's GPU check (`docker run --gpus 1 --entrypoint python3 halo:vllm-0.1.dev25249 /opt/halo/verify_inkling2_expert_lora.py`) finds the output with LoRA at most 1.6% off the reference, the same as the base output alone (1.4%), with deltas of 8% to 37% of the output. Without the down delta the output is 8% to 9% off, which fails the check.
+Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py --bench`.
 
-One expert-layer forward on one B300, two r16 slots:
+The check passed at `b03c413` on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
+
+Two runs on that B300 measured the following expert-layer forward times with slots r8 and r16:
 
 | Tokens | Base | With LoRA |
 |---|---|---|
-| 8 | 0.42 ms | 0.64 ms (+50%) |
-| 256 | 2.02 ms | 2.47 ms (+22%) |
-| 2048 | 2.27 ms | 3.26 ms (+44%) |
-| 8192 | 3.03 ms | 5.04 ms (+67%) |
+| 8 | 0.40 ms | 0.61 to 0.62 ms (+51%, +54%) |
+| 256 | 2.00 to 2.02 ms | 2.45 to 2.47 ms (+22%, +23%) |
+| 2048 | 2.24 to 2.25 ms | 3.26 to 3.27 ms (+45%, +46%) |
+| 8192 | 3.02 to 3.20 ms | 5.08 to 5.22 ms (+73%, +59%) |
 
-The four LoRA grouped GEMMs take most of the added time (0.19 ms at 8 tokens, 1.67 ms at 8192), then the activation recompute (0.28 ms at 8192).
+In one profiler run, the four LoRA grouped GEMMs took 0.21 ms at 8 tokens and 1.81 ms at 8192; the activation recompute took 0.29 ms at 8192.
 
 ## Inkling-2-Mini
 
@@ -183,10 +184,27 @@ Environmental GRPO on DAPO-Math-17k, expert LoRA r8, 8× B300 (two vLLM TP2 engi
 
 Inkling-2-Small, LoRA r16 on attention q/k/v/o and the experts, 4× B300 at EP4 with `frozen_quantized_experts`: the load takes about 17 s per rank from local disk. Over 150 steps GSM8K held-out loss goes from 0.549 to 0.136, ARC-Challenge `acc_norm` from 0.777 to 0.779 and HellaSwag (1k) `acc_norm` from 0.752 to 0.756.
 
+The next two example runs used the Halo 1.3.0rc2 training image and were measured on `halo:vllm-0.1.dev25249` for serving.
+
 The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 on two B300s, beside a two-B300 server. The run set `drop_degenerate_groups: false` and no `max_train_row_tokens`, so every turn row trained. Its largest packed micro-batch, 8,172 tokens, peaked at 226.9 GiB allocated of 267.7 (239.4 GiB in `nvidia-smi`). Over steps 2–16 a step took 12.2–52.5 s, the sum of its [`phase_time`](../training-methods/async-grpo/monitoring.md#phase-times) keys: the rollout 4.3–35.9 s, training 3.5–14.6 s (`loss_forward_s` plus `micro_step_s`) and the adapter sync 2.4–2.8 s.
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-The two examples as shipped, with the row cap and with degenerate groups dropped, also ran 16 steps each on the same GPUs. No row went over the cap, and `nvidia-smi` peaked at 227.7 GiB with attention LoRA and 244.5 GiB with expert LoRA.
+Each shipped example also ran 16 rounds against the server image built at `b03c413` (`halo:vllm-0.34.0rc1.dev1133`) on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 from the 1.3.0 Blackwell image with this branch's tree. The containers ran offline on a local copy of WebInstruct-verified's parquet.
+
+The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
+
+One run per mode, timings from steps 2–16:
+
+| Measurement | Attention LoRA | Expert LoRA |
+|---|---|---|
+| Step, sum of `phase_time` keys | 11.3 to 56.8 s | 21.0 to 87.9 s |
+| Rollout | 4.5 to 36.0 s | 7.5 to 61.8 s |
+| Training, `loss_forward_s` + `micro_step_s` | 2.5 to 22.0 s | 2.5 to 20.5 s |
+| Adapter sync | 2.5 to 3.0 s | 7.2 to 11.5 s |
+| Trainer peak, higher of its two GPUs | 234.4 GiB | 250.4 GiB |
+| Server peak per GPU | 225.8 GiB | 225.1 GiB |
+
+The peaks are `nvidia-smi` samples read every five seconds. The expert run's first sync took 18.5 s; the two server start-to-healthy measurements were 454 s and 504 s. The earlier shipped-example trainer peaks were 227.7 GiB and 244.5 GiB on the 1.3.0rc2 image; the difference was not investigated.
 
 CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_block_residual.py`.

@@ -1,0 +1,44 @@
+# Inkling-2-Mini LoRA SFT on one GPU at EP1: experts dequantized to bf16 and frozen, LoRA r16 on attention.
+# Derived from examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml; launched with
+# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+model_revision: fcd43a4241eb71e9f56f5f4d4bb125438cc613d9
+pad_token: "<|endoftext|>"
+moe_balancing: none
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+assistant_message_template: "<|message_model|>"
+learning_rate: 1.0e-04
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

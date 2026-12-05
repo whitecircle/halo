@@ -321,6 +321,9 @@ def test_sft_resolves_every_terminator_set_with_the_models_generation_config():
         )
 
 
+_JOINED_CHECKS = ("reject_image_columns", "reject_preprocessed_pixel_columns")
+
+
 def test_post_load_column_checks_join_across_ranks_on_the_loaders_shard_verdict():
     """On a sharded load each rank checks its own shards: a check outside the join raises on one rank while its peers
     wait in the next collective."""
@@ -344,9 +347,15 @@ def test_post_load_column_checks_join_across_ranks_on_the_loaders_shard_verdict(
                     assert isinstance(sharded, ast.Name) and sharded.id in flags, (
                         f"{script.name}:{join.lineno} joins its checks on another verdict than the loader's"
                     )
-                    joined |= {id(call) for stmt in node.body for call in _named_calls(stmt, "reject_image_columns")}
-            for call in _named_calls(func, "reject_image_columns"):
-                assert id(call) in joined, f"{script.name}:{call.lineno} checks image columns outside the join"
+                    joined |= {
+                        id(call)
+                        for stmt in node.body
+                        for check in _JOINED_CHECKS
+                        for call in _named_calls(stmt, check)
+                    }
+            for check in _JOINED_CHECKS:
+                for call in _named_calls(func, check):
+                    assert id(call) in joined, f"{script.name}:{call.lineno} runs {check} outside the join"
 
 
 def _run_main_with_yaml(module, yaml_body: str, tmp_path: Path):
@@ -558,6 +567,7 @@ def test_the_vision_arguments_contract_is_not_vacuous():
         "sft.py",
         "dpo.py",
         "kto.py",
+        "offline.py",
         "smpo.py",
         "reward_model.py",
         "self_distill.py",

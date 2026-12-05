@@ -57,7 +57,7 @@ def _trainer_and_wrapped(*, scheduled_on_module):
         seen["min_log_prob"] = min_log_prob
         raise _Sentinel
 
-    me._get_per_token_logps = lambda _model, input_ids, _mask, logits_to_keep: torch.zeros(
+    me._get_per_token_logps = lambda _model, input_ids, _mask, logits_to_keep, _vision: torch.zeros(
         input_ids.size(0), logits_to_keep
     )
     me._token_objective = _fake_objective

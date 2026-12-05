@@ -5,6 +5,10 @@ Stage state_dicts must partition the unsplit keys exactly, or a re-based ``layer
 import pytest
 import torch
 from transformers import (
+    DeepseekV4Config,
+    DeepseekV4ForCausalLM,
+    Glm5NextConfig,
+    Glm5NextForConditionalGeneration,
     GptOssConfig,
     Qwen3Config,
     Qwen3ForCausalLM,
@@ -25,11 +29,12 @@ from halo.distributed.pipeline_parallel.partition import (
     compute_layer_partition,
     head_cost_layer_equivalents,
     layer_types_period,
+    resolve_layer_partition,
     validate_partition,
 )
 from halo.distributed.pipeline_parallel.stage import StageLayout, build_pipeline_stage
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
-from halo.models.introspection.module_tree import backbone_with_layers
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.config_fields import ROUTER_TOPK_FIELDS
 from tests.common.models import TINY_GPTOSS_CONFIG, TINY_INKLING_PP_OVERRIDES, TINY_QWEN3_CONFIG, TINY_STEP3P7_CONFIG
@@ -125,6 +130,41 @@ def test_partition_is_balanced_and_favours_the_ends():
     sizes = [hi - lo for lo, hi in compute_layer_partition(10, 4)]
     assert max(sizes) - min(sizes) <= 1, sizes
     assert sizes[1] >= sizes[0] and sizes[2] >= sizes[3], f"ends should not be heaviest: {sizes}"
+
+
+def test_head_weighted_remainder_goes_to_a_middle_stage_before_stage_zero():
+    """Spread over the front stages, the last front part is a middle stage of the pipeline, not an end."""
+    qwen3_8b = Qwen3Config(
+        hidden_size=4096,
+        vocab_size=151936,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=12288,
+    )
+    part = compute_layer_partition(36, 4, head_layer_equivalents=head_cost_layer_equivalents(qwen3_8b))
+    assert [hi - lo for lo, hi in part] == [9, 10, 10, 7], part
+    # Qwen3.5-397B-A17B's text shape: 60 layers, a 4-layer layer_types period, a 5.16-layer head.
+    part = compute_layer_partition(60, 3, head_layer_equivalents=5.16, boundary_period=4)
+    assert [hi - lo for lo, hi in part] == [20, 24, 16], part
+    part = compute_layer_partition(60, 5, head_layer_equivalents=5.16, boundary_period=4)
+    assert [hi - lo for lo, hi in part] == [12, 16, 12, 12, 8], part
+    # The uniform split keeps its order: middle stages first, then stage 0, then the last stage.
+    part = compute_layer_partition(11, 4)
+    assert [hi - lo for lo, hi in part] == [3, 3, 3, 2], part
+
+    heavier_stage_zero = []
+    for n_layers in range(3, 70):
+        for pp in range(3, min(n_layers, 9) + 1):
+            for period in (1, 2, 4):
+                for quarters in range(1, 49):
+                    part = compute_layer_partition(
+                        n_layers, pp, head_layer_equivalents=quarters / 4, boundary_period=period
+                    )
+                    sizes = [hi - lo for lo, hi in part]
+                    if sizes[0] > min(sizes[1:-1]):
+                        heavier_stage_zero.append((n_layers, pp, period, quarters / 4, sizes))
+    assert not heavier_stage_zero, f"stage 0 holds more layers than a middle stage: {heavier_stage_zero[:5]}"
 
 
 def test_partition_rejects_more_stages_than_layers():
@@ -488,6 +528,7 @@ REGISTERED_BACKBONES = {
     "Glm5NextTextModel",
     "NemotronHModel",
     "Qwen4ExpTextModel",
+    "MuseGlimmerTextModel",
 }
 _TINY_FAMILIES = {**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 _UNREGISTERED_FAMILIES = ("bailing_moe", "cohere2_moe", "lfm2_moe", "mistral4", "qwen3_next")
@@ -507,29 +548,75 @@ def test_the_bias_export_table_covers_every_registered_moe_family():
     assert set(_PP_MOE_EXPORTS_BIAS) == registered
 
 
-@pytest.mark.parametrize(
-    "family",
-    [
-        "qwen3",
-        "qwen3_5",
-        "gpt_oss",
-        "qwen3_5_moe_text",
-        "qwen3_5_moe",
-        "step3p7",
-        "deepseek_v4",
-        "glm5_next",
-        "qwen3_moe",
-        "glm4_moe_lite",
-        "laguna",
-        "inkling_text",
-        "inkling_mm_model",
-        "nemotron_h",
-        "qwen4_exp_text",
-    ],
-)
+# The pipeline_parallel_size values whose default split validate_partition accepts on each registered family's tiny
+# model. The rest put a boundary off the layer_types period. DeepSeek-V4's hash_moe layers stay on stage 0 at both.
+_PP_SIZES_PASSING_VALIDATION = {
+    "qwen3": (2, 3, 4, 5, 6, 7, 8),
+    "qwen3_5": (2,),
+    "gpt_oss": (2, 3, 4),
+    "qwen3_5_moe_text": (),
+    "qwen3_5_moe": (),
+    "step3p7": (2,),
+    "deepseek_v4": (2, 3),
+    "glm5_next": (2, 3, 4),
+    "qwen3_moe": (2, 3, 4, 5, 6, 7, 8),
+    "glm4_moe_lite": (2,),
+    "laguna": (),
+    "inkling_text": (),
+    "inkling_mm_model": (),
+    "nemotron_h": (2, 3, 4, 5, 6),
+    "qwen4_exp_text": (2, 3, 4),
+}
+
+
+@pytest.mark.parametrize("family", list(_PP_SIZES_PASSING_VALIDATION))
 def test_every_registered_family_passes_the_structure_gate(family):
     model = tiny_family_model(_TINY_FAMILIES[family])
     reject_unsupported_pp_model(model, "none")
+
+
+@pytest.mark.parametrize("family", list(_PP_SIZES_PASSING_VALIDATION))
+def test_the_default_split_validates_at_the_same_pipeline_sizes(family):
+    """Moving the remainder off stage 0 must not push a boundary off the layer_types period or a family's state."""
+    model = tiny_family_model(_TINY_FAMILIES[family])
+    passing = []
+    for pp_size in range(2, len(decoder_layers(backbone_with_layers(model))) + 1):
+        try:
+            validate_partition(model, resolve_layer_partition(model, pp_size))
+        except ValueError:
+            continue
+        passing.append(pp_size)
+    assert tuple(passing) == _PP_SIZES_PASSING_VALIDATION[family]
+
+
+# transformers' default configs at full size: (model, the pipeline_parallel_size values whose default split
+# validate_partition accepts, those that also leave an expert layer on every stage for EP). Moving the remainder off
+# stage 0 cost each one size: at pp15 DeepSeek-V4's third hash_moe layer leaves stage 0, and at pp12 GLM-5's stage 0
+# holds only its three dense layers.
+_DEFAULT_CONFIG_PP_SIZES = {
+    "deepseek_v4": (lambda: DeepseekV4ForCausalLM(DeepseekV4Config()), range(2, 15), range(2, 15)),
+    "glm5_next": (lambda: Glm5NextForConditionalGeneration(Glm5NextConfig()), range(2, 46), range(2, 12)),
+}
+
+
+@pytest.mark.parametrize("family", list(_DEFAULT_CONFIG_PP_SIZES))
+def test_the_default_split_of_a_full_size_config_validates_at_the_pinned_sizes(family):
+    build, validating, expert_on_every_stage = _DEFAULT_CONFIG_PP_SIZES[family]
+    with torch.device("meta"):
+        model = build()
+    config = getattr(model.config, "text_config", model.config)
+    passing, covered = [], []
+    for pp_size in range(2, config.num_hidden_layers + 1):
+        partition = resolve_layer_partition(model, pp_size)
+        try:
+            validate_partition(model, partition)
+        except ValueError:
+            continue
+        passing.append(pp_size)
+        if all(any(kind != "dense" for kind in config.mlp_layer_types[lo:hi]) for lo, hi in partition):
+            covered.append(pp_size)
+    assert passing == list(validating)
+    assert covered == list(expert_on_every_stage)
 
 
 @pytest.mark.parametrize("family", _UNREGISTERED_FAMILIES)

@@ -55,7 +55,7 @@ Pipeline parallelism refuses it at trainer construction (`reject_pp_named_optimi
 
 The [non-finite step guard](../reference/trainer-architecture.md#non-finite-steps) reads the gradient norm back before every FlashAdamW step and skips a non-finite one on the host: `flashoptim`'s fused kernel takes no device skip flag, so FlashAdamW keeps the one host sync per step that AdamWBF16 and Muon avoid.
 
-The wrapper registers a step post-hook that advances each stepped parameter's version counter. `flashoptim`'s fused Triton update stores through raw pointers ATen never sees, and the low-precision weight-quantization cache keys on that counter ([Low-Precision MoE](low-precision-moe-kernels.md)).
+`flashoptim`'s fused Triton update stores through raw pointers ATen never sees, so it leaves each parameter's version counter where it was. After every optimizer step, the low-precision weight caches advance it for the weights they hold ([Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path)).
 
 **An unevenly sharded parameter fails the first checkpoint.** `flashoptim`'s `state_dict` refuses any FSDP2 DTensor parameter whose sharded dimension does not divide the mesh, so the trainer's all-or-nothing shard save raises at the first checkpoint. Training itself is unaffected. `_warn_if_uneven_shards` (`halo/optimizers/flash_adamw.py`) warns at optimizer build. Set `save_only_model: true` for weights-only checkpoints, or keep optimizer state by picking dimensions divisible by the shard world or another `optim`.
 

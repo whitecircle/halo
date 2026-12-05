@@ -2,6 +2,8 @@
 against an OpenAI-compatible endpoint (vLLM or OpenRouter), the records it persists, and the report."""
 
 import asyncio
+import hashlib
+import itertools
 import json
 import logging
 import math
@@ -9,7 +11,7 @@ import os
 import re
 import statistics
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -58,18 +60,19 @@ _DRIVER_FAULT_KEY = "_driver_fault"
 EVAL_STATS_KEY = "_eval_stats"
 
 
-def _serialized_message(message: Message) -> dict[str, Any]:
-    record = message.to_dict()
+def _serialized_message(message: Message, include_reasoning: bool) -> dict[str, Any]:
+    record = message.to_dict(include_thinking=include_reasoning)
     record.update({name: value for name in _SERIALIZED_TURN_FIELDS if (value := getattr(message, name)) is not None})
     return record
 
 
-def serialize_trajectory(traj: Trajectory) -> dict[str, Any]:
-    """Every message, and ``info`` without the row payload and the private ``_``-prefixed grading stamps."""
+def serialize_trajectory(traj: Trajectory, include_reasoning: bool = False) -> dict[str, Any]:
+    """Every message, each turn's reasoning only under ``include_reasoning``, and ``info`` without the row payload and
+    the private ``_``-prefixed grading stamps."""
     info = {k: v for k, v in traj.info.items() if not k.startswith("_") and k != CONTEXT_KEY}
     info["eval_stats"] = traj.info.get(EVAL_STATS_KEY)
     return {
-        "messages": [_serialized_message(m) for m in traj.messages],
+        "messages": [_serialized_message(m, include_reasoning) for m in traj.messages],
         "total_reward": traj.total_reward,
         "done": traj.done,
         "truncated": traj.truncated,
@@ -246,6 +249,14 @@ async def _request_turn(
         raise
 
 
+def resolve_request_seed(run_seed: int, row: int, sample: int, request: int) -> int:
+    """The ``seed`` request ``request`` of sample ``sample`` of the eval's ``row``-th example sends under ``--seed``: the
+    first 31 bits of a SHA-256 over the four, the same in every process, Python build and platform (``hash`` salts a
+    string per process and ties an int tuple's value to the interpreter build) and inside every endpoint's seed range."""
+    digest = hashlib.sha256(f"{run_seed}:{row}:{sample}:{request}".encode()).digest()
+    return int.from_bytes(digest[:4], "big") >> 1
+
+
 async def run_episode(
     env: EnvironmentBase,
     prompt: str | list[dict[str, Any]],
@@ -254,17 +265,27 @@ async def run_episode(
     *,
     rollout: RolloutConfig,
     extra_body: dict[str, Any],
+    seeds: Iterator[int] | None = None,
 ) -> Trajectory:
-    """``extra_body`` is laid over every request's body (:func:`resolve_eval_extra_body`). A generation lost past the
-    retries closes the episode on what it earned, stamped :data:`_DRIVER_FAULT_KEY` unless the request itself caused
-    it."""
+    """``extra_body`` is laid over every request's body (:func:`resolve_eval_extra_body`), and each request takes the
+    next of ``seeds`` as its ``seed`` where given. A generation lost past the retries closes the episode on what it
+    earned, stamped :data:`_DRIVER_FAULT_KEY` unless the request itself caused it."""
     context, effort = _bind_eval_effort(env, prompt, context, rollout)
+
+    async def request_turn(
+        messages: list[dict[str, Any]], turn: RolloutConfig, turn_effort: EpisodeEffort
+    ) -> TurnGeneration:
+        # One seed per request: engines key their noise on seed and position, so a seed shared by an episode's turns
+        # would repeat noise wherever two turns sample the same positions.
+        body = extra_body if seeds is None else {**extra_body, "seed": next(seeds)}
+        return await _request_turn(client, env, body, messages, turn, turn_effort)
+
     played = await play_episode(
         env,
         prompt,
         context,
         effort,
-        partial(_request_turn, client, env, extra_body),
+        request_turn,
         rollout,
         log_prefix="eval episode",
         keep_lost=lambda exc: True,
@@ -318,9 +339,12 @@ async def collect_results(
     success_threshold: float = 1.0,
     max_workers: int = 32,
     collect_trajectories: bool = False,
+    include_reasoning: bool = False,
+    seed: int | None = None,
 ) -> list[dict[str, Any]]:
     """One ``{"group", "id", "samples"}`` result per example. The trainer's turn-cap gate (:func:`efforts_by_level`)
-    runs first, so a bad level refuses the run up front."""
+    runs first, so a bad level refuses the run up front, and a ``seed`` in ``HALO_EVAL_EXTRA_BODY`` raises when
+    ``num_samples > 1`` or beside ``seed``, which seeds each request by :func:`resolve_request_seed`."""
     efforts_by_level(
         env,
         max_tokens=rollout.max_tokens,
@@ -329,28 +353,44 @@ async def collect_results(
         max_answer_tokens=rollout.max_answer_tokens,
     )
     extra_body = resolve_eval_extra_body(env, rollout)
+    if seed is not None and "seed" in extra_body:
+        raise ValueError(
+            "HALO_EVAL_EXTRA_BODY sets seed and --seed is given, so a request would have two seeds. Drop seed from "
+            "HALO_EVAL_EXTRA_BODY: --seed derives one per row, sample and request."
+        )
+    if num_samples > 1 and "seed" in extra_body:
+        # Every sample of a row sends the same first request, so one seed makes them one draw.
+        raise ValueError(
+            f"HALO_EVAL_EXTRA_BODY sets seed, which every request of all {num_samples} samples of a row would send, "
+            "so they would come back alike and success@k would measure one sample. Drop seed for --num_samples > 1."
+        )
     tasks = [task_prompt(example["prompt"]) for example in examples]
     semaphore = asyncio.Semaphore(max_workers)
 
-    async def sample(example: dict[str, Any], task: Any) -> dict[str, Any]:
+    async def sample(row: int, index: int, example: dict[str, Any], task: Any) -> dict[str, Any]:
+        seeds = None if seed is None else (resolve_request_seed(seed, row, index, n) for n in itertools.count())
         # Isolated: an escaping exception would cancel the sibling tasks in the gather.
         try:
             async with semaphore:
-                traj = await run_episode(env, task, example["context"], client, rollout=rollout, extra_body=extra_body)
+                traj = await run_episode(
+                    env, task, example["context"], client, rollout=rollout, extra_body=extra_body, seeds=seeds
+                )
             rec = _sample_record(env, traj, success_threshold)
             if collect_trajectories:
-                rec["trajectory"] = serialize_trajectory(traj)
+                rec["trajectory"] = serialize_trajectory(traj, include_reasoning)
             return rec
         except Exception as e:  # one bad episode must not sink the batch
             reason = describe_exception(e)
             logger.warning(f"Eval episode failed (id={example.get('id')}): {reason}")
             return {"reward": 0.0, "success": False, "stats": {}, "error": reason}
 
-    async def one(example: dict[str, Any], task: Any) -> dict[str, Any]:
-        samples = await asyncio.gather(*[sample(example, task) for _ in range(num_samples)])
+    async def one(row: int, example: dict[str, Any], task: Any) -> dict[str, Any]:
+        samples = await asyncio.gather(*[sample(row, index, example, task) for index in range(num_samples)])
         return {"group": example.get("group"), "id": example.get("id"), "samples": samples}
 
-    return await asyncio.gather(*[one(example, task) for example, task in zip(examples, tasks, strict=True)])
+    return await asyncio.gather(
+        *[one(row, example, task) for row, (example, task) in enumerate(zip(examples, tasks, strict=True))]
+    )
 
 
 def _mean_or_nan(values: Iterable[float]) -> float:

@@ -12,8 +12,10 @@ path and TRL's real buffer and loss, the dense arm (Qwen3-0.6B, FSDP2 ZeRO-3) ch
 4. the dealt gradients, through the FSDP2 reduce-scatter, stray from the shuffled run's no further than twice as
    far as a third run in another shuffle's micro-batch order does: bf16 gradient accumulation rounds differently
    in every order, so the bound is that measured floor, not a fixed one;
-5. with ``--timed``, the dealt no-grad pass is faster than the batch-order one by ``_MIN_SPEEDUP``, while two
-   batch-order passes time closer than that, a wall-clock bound kept out of the core row.
+5. with ``--timed``, the dealt no-grad pass is faster than the batch-order one by ``_MIN_SPEEDUP`` on longer rows
+   in all rounds but two of ``_TIMED_ROUNDS``, each timing both orders, a wall-clock bound kept out of the core row.
+   All rounds but two under ``_NOT_FASTER`` fail as a lost speedup; any other miss is a busy host or a deal that
+   lost part of its speedup, which a rerun on an idle host tells apart.
 
 ``--moe`` runs a tiny Qwen3-MoE at ``ep_size = 2`` (DeepEP dispatch, FSDP2 over the dense parameters), where a
 dealt row's routing has to travel with the row, under the trainer's routing-replay injector:
@@ -35,6 +37,8 @@ row-order remap.
 
 import argparse
 import math
+import os
+import statistics
 
 import torch
 import torch.distributed as dist
@@ -53,7 +57,7 @@ from tests.common.length_deal import (
     loss_host,
     scoring_host,
     stacked,
-    timed_no_grad_pass,
+    timed_no_grad_rounds,
     train_round,
     world_accelerator,
 )
@@ -76,11 +80,15 @@ FLOOR_GRAD_FACTOR = 2.0
 # Another order's bf16 accumulation moves these gradients by about 2e-2; a floor past this is no longer rounding and
 # would license any dealt gradient under it.
 FLOOR_GRAD_CEILING = 5e-2
-# Batch order pairs each row with the peer's row of the mirrored length rank. Measured on 2x B300: 0.983 s against the
-# dealt 0.861 s (1.14x), short of the token counts' 1.5x because both orders pay per-row cost. The bar keeps half that
-# gain.
-_MIN_SPEEDUP = 1.07
-_TIMED_REPEATS = 3
+# The timed rows, 2048 .. 32768 tokens, put most of each pass on the GPU. On the rows above, the per-row CPU cost a busy
+# host inflates spreads single rounds from 0.70x to 1.24x.
+TIMED_ROW_TOKENS = [2048 + 2048 * i for i in range(ROWS)]
+# A run's rounds on 2x B300 without its two lowest and two highest: 1.22x to 1.41x on a host shared with other jobs
+# (1-minute load 64 to 193), 1.25x to 1.32x with 96 busy CPU processes added, 0.998x to 1.002x with batch order in
+# place of the dealt one.
+_MIN_SPEEDUP = 1.15
+_NOT_FASTER = 1.05
+_TIMED_ROUNDS = 8
 # Tiny Qwen3-MoE (hidden 256, the DeepEP wire width) on rows of 64 .. 424 tokens, inside its 512 positions.
 MOE_FAMILY = "qwen3_moe"
 MOE_ROW_TOKENS = [64 + 24 * i for i in range(ROWS)]
@@ -155,19 +163,33 @@ def run_dense(ctx) -> dict:
         assert torch.equal(dealt, plain), f"dealt recompute differs from batch order by up to {diff}"
 
     def dealt_pass_is_faster():
-        first = timed_no_grad_pass(host, batch, None, _TIMED_REPEATS)
-        dealt = timed_no_grad_pass(host, batch, order, _TIMED_REPEATS)
-        # The control: the un-dealt order timed again, whose gap to the first pass is timing noise alone.
-        again = timed_no_grad_pass(host, batch, None, _TIMED_REPEATS)
-        natural, undealt = min(first, again), max(first, again) / min(first, again)
-        metrics["no_grad_s_batch_order"], metrics["no_grad_s_dealt"] = natural, dealt
-        metrics["no_grad_speedup"], metrics["no_grad_undealt_ratio"] = natural / dealt, undealt
+        timed = reversed_order_round(ctx, TIMED_ROW_TOKENS, DENSE_VOCAB)
+        timed_order = host._no_grad_row_order(stacked(timed)[1], "train")
+        load_before = os.getloadavg()[0]
+        rounds = timed_no_grad_rounds(host, timed, [None, timed_order], _TIMED_ROUNDS)
+        load_after = os.getloadavg()[0]
+        ratios = sorted(batch_s / dealt_s for batch_s, dealt_s in rounds)
+        # The two rounds at either end are set aside: a burst of host load moves single rounds.
+        low, high, speedup = ratios[2], ratios[-3], statistics.median(ratios)
+        metrics.update(no_grad_speedup=speedup, no_grad_speedup_low=low, no_grad_speedup_high=high)
+        metrics.update(no_grad_load1_before=load_before, no_grad_load1_after=load_after)
+        metrics["no_grad_s_batch_order"] = statistics.median(batch_s for batch_s, _ in rounds)
+        metrics["no_grad_s_dealt"] = statistics.median(dealt_s for _, dealt_s in rounds)
+        load = f"1-minute load {load_before:.1f} before, {load_after:.1f} after"
         log(
-            f"  no-grad pass: batch order {first:.3f}s / {again:.3f}s, dealt {dealt:.3f}s "
-            f"({natural / dealt:.2f}x; batch order against itself {undealt:.3f}x)"
+            f"  no-grad pass, {_TIMED_ROUNDS} rounds: batch order {' '.join(f'{b:.3f}' for b, _ in rounds)} s, "
+            f"dealt {' '.join(f'{d:.3f}' for _, d in rounds)} s; speedup {speedup:.3f}x, rounds {low:.3f}x .. "
+            f"{high:.3f}x without the two lowest and two highest; {load}"
         )
-        assert undealt < _MIN_SPEEDUP, f"two batch-order passes differ by {undealt:.3f}x: the bar is inside the noise"
-        assert natural / dealt >= _MIN_SPEEDUP, f"dealt pass only {natural / dealt:.2f}x faster"
+        assert high >= _NOT_FASTER, (
+            f"the dealt pass lost its speedup: median {speedup:.3f}x, all rounds but two under {_NOT_FASTER}x ({load})"
+        )
+        assert low >= _MIN_SPEEDUP, (
+            f"the rounds ran {low:.3f}x to {high:.3f}x without the two lowest and two highest, under the "
+            f"{_MIN_SPEEDUP}x bar at the low end and not all under {_NOT_FASTER}x ({load}). Either a busy host's CPUs "
+            "slowed the dealt pass's short rows or the deal lost part of its speedup: rerun on an idle host, where "
+            "rounds that stay between the bars mean the deal regressed"
+        )
 
     record_check(checks, "recompute_is_bitwise", recompute_is_bitwise)
     record_check(checks, "ranks_pair_length_ranks", lambda: _ranks_pair_length_ranks(ctx, mask, order))

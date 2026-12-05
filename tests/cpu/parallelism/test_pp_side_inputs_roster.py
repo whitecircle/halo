@@ -33,6 +33,7 @@ ROSTER = {
     "Glm5NextTextModel": TINY_MOE_FAMILIES["glm5_next"],
     "Qwen4ExpTextModel": TINY_MOE_FAMILIES["qwen4_exp_text"],
     "NemotronHModel": TINY_MOE_FAMILIES["nemotron_h"],
+    "MuseGlimmerTextModel": TINY_DENSE_FAMILIES["muse_glimmer"],
 }
 # The kwarg later stages take the token ids under.
 TOKEN_ID_READERS = {"Qwen4ExpTextModel": "ple_input_ids"}

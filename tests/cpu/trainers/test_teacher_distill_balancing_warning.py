@@ -75,6 +75,7 @@ _MAIN_STEPS = (
     "apply_text_path_padding_side",
     "configure_adapter_training",
     "apply_vision_options",
+    "reject_token_loss_across_tokenizers",
     "resolve_shared_vocab_width",
     "reject_topk_covering_vocab",
     "_load_distill_teacher",

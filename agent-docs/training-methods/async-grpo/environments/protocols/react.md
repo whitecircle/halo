@@ -13,7 +13,9 @@ Observation: 100
 Final Answer: 110
 ```
 
-An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error.
+An action's arguments are read as a Python call of literals (a triple-quoted `code` argument arrives whole), else by a `name=value` pattern. Arguments neither reads bind as none, which a tool with a required argument refuses as a tool error. An `Action:` that spells no call gets the format hint. Neither is an episode error. One action runs per turn: the first, read up to the next `Thought:`, `Action:` or `Observation` line, so a second action or a made-up observation after it is ignored.
+
+A line inside a string literal in an action's brackets, `tool_name(...)` or a JSON action's `{...}`, is not read as a label. So a code line such as `answer: int = 4` or `observation = x` neither becomes the Final Answer nor ends the action, while a line outside any string keeps its label even where a bracket further on balances a call left open. Brackets and quotes inside a string literal or a `#` comment are skipped when the closing bracket is found, and a quote or `#` right after a letter or digit, as in an unquoted `O'Reilly` or `C#`, starts neither, though a string prefix such as the `r` of `r'''` still opens a string. A call that never closes is read line by line, and so is every call after it, since where its arguments end is unknown.
 
 ## Configuration
 

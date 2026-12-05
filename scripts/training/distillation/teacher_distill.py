@@ -6,12 +6,18 @@ import os
 
 from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase
 
-from halo.configs.distillation import TeacherDistillationConfig, TeacherDistillScriptArguments
+from halo.configs.distillation import (
+    TeacherDistillationConfig,
+    TeacherDistillScriptArguments,
+    is_aligned_group_loss,
+)
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.collator_rules import evaluation_batch_size, rows_reach_varlen_kernel
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.padded import DataCollatorForCausalLMWithPadding
+from halo.data.collators.teacher_tokens import TeacherTokensCollator
+from halo.data.token_alignment import reject_tokenizer_without_byte_offsets
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -52,7 +58,11 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distillation.divergences import reject_topk_covering_vocab, resolve_shared_vocab_width
-from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
+from halo.trainers.distillation.teacher_distillation import (
+    DistributedTeacherDistillationTrainer,
+    reject_token_loss_across_tokenizers,
+)
+from halo.trainers.distillation.uld import resolve_aligned_vocab_widths
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +145,22 @@ def _text_distill_collator(args, tokenizer, model_config, generation_config):
     ) or DataCollatorForCausalLMWithPadding(tokenizer=tokenizer, mlm=False)
 
 
+def _reject_unaligned_run(args, *, is_vlm: bool) -> None:
+    """Refuse what an aligned-group run cannot read the byte offsets of: an image run, whose rows the processor renders,
+    and the gigatoken backend, which returns no offsets."""
+    if is_vlm:
+        raise ValueError(
+            "distill_loss: uld aligns text tokenizations by bytes, and this run takes the VLM path, whose "
+            "rows the processor renders with image tokens. Distill a text run, or use a teacher of the student's "
+            "tokenizer with a token-level distill_loss."
+        )
+    if args.tokenizer_backend != "hf":
+        raise ValueError(
+            f"distill_loss: uld reads each token's byte offsets, which tokenizer_backend="
+            f"{args.tokenizer_backend!r} does not return. Set tokenizer_backend: hf."
+        )
+
+
 def _teacher_is_student_checkpoint(args, model_config) -> bool:
     """The same path once both resolve against the working directory, so ``ckpt`` and its absolute spelling match. Two
     hub ids resolve alike only when spelled alike."""
@@ -158,8 +184,13 @@ def main():
 
     ds, dataset_presharded = load_script_datasets(args, parallelism_config, conversation_field=args.conversation_field)
     is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
+    aligned_groups = is_aligned_group_loss(training_config.distill_loss)
+    if aligned_groups:
+        _reject_unaligned_run(args, is_vlm=is_vlm)
 
     teacher_tokenizer, teacher_config = _load_teacher_metadata(args=args, model_config=model_config)
+    if aligned_groups:
+        reject_tokenizer_without_byte_offsets(teacher_tokenizer, "teacher")
     _reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
     # One request for both loads, so the forwards compared token by token take the same backend where both accept it.
     attn_default = default_padded_attn_implementation(
@@ -190,8 +221,12 @@ def main():
     apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm)
 
     # Before any teacher weight loads (the trainer checks again).
-    vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
-    reject_topk_covering_vocab(training_config.distill_topk, vocab_width, student_model)
+    if aligned_groups:
+        resolve_aligned_vocab_widths(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
+    else:
+        reject_token_loss_across_tokenizers(training_config.distill_loss, tokenizer, teacher_tokenizer)
+        vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
+        reject_topk_covering_vocab(training_config.distill_topk, vocab_width, student_model)
     teacher_model = _load_distill_teacher(
         args=args,
         model_config=model_config,
@@ -226,8 +261,11 @@ def main():
             student_model.config,
             student_model.generation_config,
             desc="Processing distillation dataset",
+            teacher_tokenizer=teacher_tokenizer if aligned_groups else None,
         )
         data_collator = _text_distill_collator(args, tokenizer, student_model.config, student_model.generation_config)
+        if aligned_groups:
+            data_collator = TeacherTokensCollator(data_collator)
 
     log_script_dataset_examples({"train": train_dataset, "test": eval_dataset}, tokenizer, args, training_config)
 

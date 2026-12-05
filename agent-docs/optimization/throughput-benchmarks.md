@@ -775,3 +775,5 @@ torchrun --nproc_per_node=1 \
 ```bash
 for seq in 4096 8192 16384; do torchrun --nproc_per_node=8 tests/gpu/profiling/benchmark_smpo_ep.py --ep 8 --cp 2 --seq $seq; done
 ```
+
+To compare a change with a base commit on a real model, with checks that the same rows train to the same losses, use the [reference benchmarks](reference-benchmarks.md).

@@ -1,5 +1,5 @@
-"""Sequence-classification heads transformers 5.24 does not ship (Gemma 4, MoE Qwen3.5/3.6), registered at import; a
-release that lands a native head takes precedence."""
+"""Sequence-classification heads transformers 5.24 does not ship (Gemma 4, MoE Qwen3.5/3.6, Muse Glimmer), registered at
+import; a release that lands a native head takes precedence."""
 
 from transformers import AutoModelForSequenceClassification
 from transformers.modeling_layers import GenericForSequenceClassification
@@ -9,6 +9,7 @@ from transformers.models.auto.modeling_auto import (
 )
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4PreTrainedModel
+from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerPreTrainedModel
 from transformers.models.qwen3_5_moe import Qwen3_5MoePreTrainedModel, Qwen3_5MoeTextConfig
 
 from halo.models.introspection.modality import config_declares_multimodality
@@ -30,6 +31,10 @@ class Gemma4TextForSequenceClassification(GenericForSequenceClassification, Gemm
     """A CausalLM SFT on a text-only artifact writes ``model_type: gemma4_text``, which the composite head refuses."""
 
     config_class = Gemma4TextConfig
+
+
+class MuseGlimmerForSequenceClassification(GenericForSequenceClassification, MuseGlimmerPreTrainedModel):
+    """Pooled-score head over the composite Muse Glimmer backbone."""
 
 
 class Qwen3_5MoeForSequenceClassification(GenericForSequenceClassification, Qwen3_5MoePreTrainedModel):

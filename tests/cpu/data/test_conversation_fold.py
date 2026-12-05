@@ -90,10 +90,7 @@ def test_process_vlm_conversation_fold_unchanged():
         model_supports_system_role=False,
     )
     assert images == []
-    assert history == [
-        {"role": "user", "content": [{"type": "text", "text": "sys\nhi"}]},
-        {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
-    ]
+    assert history == [{"role": "user", "content": "sys\nhi"}, {"role": "assistant", "content": "hello"}]
 
 
 class RenderTokenizer:

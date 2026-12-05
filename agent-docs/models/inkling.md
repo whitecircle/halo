@@ -53,11 +53,8 @@ scattered at the `image_token_id` placeholders, backpropagates into the vision t
 shards (`tests/gpu/parallelism/ep/test_ep_vlm_inkling.py`, EP=2 against the undistributed composite).
 
 Image-text SFT takes the VLM data path (`VLMDataCollator` with `processing_inkling`); the multi-node runs below
-trained text-only data through the same class. The VLM path hands a message's text to the template as a text part,
-and Inkling's template writes a tool reply's content only when it is a string. A tool reply therefore renders empty
-in every row of a VLM run, a text-only row of an image dataset included, because the run picks the data path
-(`is_vlm_run_across_ranks`). A run with no image data takes the text pipeline and renders the reply whole. CP rejects
-the class outright, so multimodal training is EP/ETP-only.
+trained text-only data through the same class. CP rejects the class outright, so multimodal training is
+EP/ETP-only.
 
 ## Multi-node EP
 
