@@ -331,7 +331,7 @@ vLLM on B200: set `VLLM_ATTENTION_BACKEND=FLASH_ATTN` where FlashInfer JIT-fails
 
 ## Masked matmul attention
 
-GLM-5 Next's DSA layers attend over a boolean `[B, 1, S, S]` mask holding about 1,900 keys per query, at most 2,051, which flash kernels refuse, so stock SDPA runs them on torch's mem-efficient kernel on Blackwell, a general one that scores every key of the row, and on cuDNN on Hopper, the one architecture where cuDNN takes this head width (mem-efficient there too under a cuDNN before 9.26, [Known issues](#known-issues)). By default on Blackwell, `apply_family_patches` replaces the `sdpa` slot of `modeling_glm5_next`'s own `AttentionInterface` instance, the local override transformers documents, with `masked_matmul_attention` (`halo/models/attention/masked_matmul.py`). The config still names `sdpa`, so the mask, selection, warm-up and layout code read what they always did, and a tree registry installed later wraps this instance.
+GLM-5 Next's DSA layers attend over a boolean `[B, 1, S, S]` mask holding about 1,900 keys per query, at most 2,051, which flash kernels refuse, so stock SDPA runs them on torch's mem-efficient kernel on Blackwell, a general one that scores every key of the row, and on cuDNN on Hopper, the one architecture where cuDNN takes this head width (mem-efficient there too under a cuDNN before 9.26, [Known issues](#known-issues)). By default on Blackwell and Hopper, `apply_family_patches` replaces the `sdpa` slot of `modeling_glm5_next`'s own `AttentionInterface` instance, the local override transformers documents, with `masked_matmul_attention` (`halo/models/attention/masked_matmul.py`). The config still names `sdpa`, so the mask, selection, warm-up and layout code read what they always did, and a tree registry installed later wraps this instance.
 
 - **The forward** runs SDPA's mem-efficient kernel, `torch._scaled_dot_product_efficient_attention`, one batch row and one tile of queries at a time, over the tile's keys and its part of the mask as an additive bias. Called directly, it takes no backend flag. Grad is off inside the autograd function, so it records no backward of its own, and it returns the tile's output and log-sum-exp. A query with no key gets a zero output and a zero log-sum-exp.
 - **The backward** replaces that kernel's, rebuilding each tile's fp32 scores and applying the closed form FlashAttention and tree sparse attention use: `d_scores = probs * (g @ v^T - sum(g * out)) * scale`, `d_q = d_scores @ k`, `d_k += d_scores^T @ q`, `d_v += probs^T @ g`, with `d_k` and `d_v` summed in fp32 by the GEMM itself. One Triton launch per tile (`halo/kernels/masked_softmax.py`) takes the scores, `g @ v^T`, the mask, the saved log-sum-exp and `sum(g * out)` to 16-bit `probs` and `d_scores`, as separate element-wise passes over every score would run at memory bandwidth; `warm_attention_kernels` compiles it at load, so no rank compiles mid-step. A frozen input skips its products. It saves `q`, `k`, `v`, the mask, the output and the log-sum-exp, no scores.
@@ -342,7 +342,23 @@ GLM-5 Next's DSA layers attend over a boolean `[B, 1, S, S]` mask holding about 
 
 Against torch's mem-efficient kernel on real masks, on one B300 at 64 heads of 256 in bf16 (`scripts/profiling/benchmark_dsa_attention.py`), a forward, its recompute and a backward run 4.95× faster at 7,678 tokens and 5.13× at 15,659. The forward takes 16.6 ms against 25.4 and 65.9 ms against 105.6, the backward 15.1 ms against 188.4 and 61.0 ms against 777.8. Against an fp32 reference the output and `d_v` errors match and the `d_q` and `d_k` errors are about 18% lower. A call's peak above its inputs is 7.34 GiB against 1.54 and 8.65 GiB against 3.36, which leaves a training run's peak where it was ([GLM-5 Next → Throughput](../models/glm5-next.md#throughput)).
 
-On Hopper the kernel runs only under `HALO_DSA_MATMUL=1`, and under a cuDNN before 9.26 the [cuDNN SDPA guard](#known-issues) moves stock SDPA from cuDNN to the mem-efficient kernel. On one H200 (cuDNN 9.19, the same shape, synthetic masks of about 1,800 keys per query), a forward and a backward take 16.5 and 52.9 ms on cuDNN, 32.4 and 245.6 ms on mem-efficient and 20.1 and 23.5 ms on this kernel at 8,192 tokens, and 71.0 and 204.6, 135.5 and 966.9, and 73.2 and 96.3 ms at 16,384. The kernel's call peaks at 7.50 and 9.00 GiB against 1.65 and 3.53 on mem-efficient.
+On Hopper stock SDPA runs this head on cuDNN, or on the mem-efficient kernel under a cuDNN before 9.26, where the [cuDNN SDPA guard](#known-issues) turns cuDNN off. On one H200 (cuDNN 9.19, the same shape, synthetic masks of about 1,800 keys per query), a forward and a backward take 16.5 and 52.9 ms on cuDNN, 32.4 and 245.6 ms on mem-efficient and 20.1 and 23.5 ms on this kernel at 8,192 tokens, and 71.0 and 204.6, 135.5 and 966.9, and 73.2 and 96.3 ms at 16,384. The kernel's call peaks at 7.50 and 9.00 GiB against 1.65 and 3.53 on mem-efficient, about 5.9 GiB more per call at 8,192 tokens.
+
+In a training step the kernel beats both, so it is on by default on Hopper too. A LoRA step (r=32) at `ep8` on 8× H200 over GLM-5.3-Flash cut to its first 8 layers at the release's widths (3 dense and 5 MoE layers of 288 experts, 6 KDA and 2 DSA, 39.74B parameters, random init), full rows of real text, reentrant checkpointing, 8 micro-steps of one row, the mean of steps 2 to 6, one run per arm, cuDNN 9.19. The cuDNN arm lifts the guard, which full rows leave safe, as no padded key tile reaches the bug it guards:
+
+| `max_length` | Attention | tok/s/GPU | s/step | Peak allocated, GiB |
+|---|---|---:|---:|---:|
+| 8,192 | this kernel | 10,190 | 6.43 | 30.88 |
+| | cuDNN | 9,638 | 6.80 | 29.09 |
+| | mem-efficient | 6,322 | 10.37 | 29.09 |
+| 16,384 | this kernel | 8,721 | 15.03 | 40.37 |
+| | cuDNN | 7,851 | 16.70 | 40.37 |
+| | mem-efficient | 4,257 | 30.79 | 40.37 |
+| 32,768 | this kernel | 6,270 | 41.81 | 62.92 |
+| | cuDNN | 5,583 | 46.96 | 62.92 |
+| | mem-efficient | 2,521 | 104.0 | 62.92 |
+
+The step's peak shows the kernel's extra memory at 8,192 tokens (1.79 GiB) and not at 16,384 or 32,768, where another part of the step peaks higher. `HALO_DSA_MATMUL=0` keeps stock SDPA where the memory matters more.
 
 ## Block-sparse attention (Qwen3.8-Flash-Next)
 

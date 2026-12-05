@@ -20,6 +20,7 @@ from halo.kernels.fp32_matmul import GEMM_ALIGNMENT
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import masked_matmul as kernel
+from halo.models.attention.backend_setup import CUDNN_SDPA_HOPPER_FIXED_VERSION
 from halo.models.attention.masked_matmul import (
     _MaskedMatmulAttention,
     _plan_tiles,
@@ -638,17 +639,41 @@ def test_the_knob_off_restores_stock(monkeypatch, stock_registry, value):
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS
 
 
-@pytest.mark.parametrize(("blackwell", "installed"), [(True, True), (False, False)])
-def test_the_knob_defaults_on_blackwell_only(monkeypatch, stock_registry, blackwell, installed):
+@pytest.mark.parametrize(
+    ("arch", "cudnn", "installed"),
+    [
+        ("blackwell", CUDNN_SDPA_HOPPER_FIXED_VERSION - 700, True),
+        ("blackwell", CUDNN_SDPA_HOPPER_FIXED_VERSION, True),
+        # Hopper under the cuDNN SDPA guard, where stock SDPA runs mem-efficient, and past it, where it runs cuDNN: the
+        # kernel's backward beats both, so the default does not read the guard.
+        ("hopper", CUDNN_SDPA_HOPPER_FIXED_VERSION - 700, True),
+        ("hopper", CUDNN_SDPA_HOPPER_FIXED_VERSION, True),
+        ("other", CUDNN_SDPA_HOPPER_FIXED_VERSION - 700, False),
+    ],
+    ids=["blackwell-guarded-cudnn", "blackwell-fixed-cudnn", "hopper-guarded-cudnn", "hopper-fixed-cudnn", "other"],
+)
+def test_the_knob_defaults_on_blackwell_and_hopper(monkeypatch, stock_registry, arch, cudnn, installed):
     monkeypatch.delenv("HALO_DSA_MATMUL", raising=False)
-    monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: blackwell)
+    monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: arch == "blackwell")
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: arch == "hopper")
+    monkeypatch.setattr(torch.backends.cudnn, "version", lambda: cudnn)
     apply_family_patches(_glm5_config(), "sdpa")
     assert (modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention) is installed
+
+
+@pytest.mark.parametrize("arch", ["hopper", "blackwell"])
+def test_the_knob_off_keeps_stock_where_the_kernel_defaults_on(monkeypatch, stock_registry, arch):
+    monkeypatch.setenv("HALO_DSA_MATMUL", "0")
+    monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: arch == "blackwell")
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: arch == "hopper")
+    apply_family_patches(_glm5_config(), "sdpa")
+    assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS
 
 
 def test_the_knob_turns_the_kernel_on_beside_a_gpu_it_does_not_default_to(monkeypatch, stock_registry):
     monkeypatch.setenv("HALO_DSA_MATMUL", "1")
     monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: False)
+    monkeypatch.setattr(kernel, "is_hopper_gpu", lambda: False)
     apply_family_patches(_glm5_config(), "sdpa")
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention
 
