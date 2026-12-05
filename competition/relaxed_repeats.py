@@ -14,6 +14,7 @@ sys.path[0] = os.getcwd()
 sys.dont_write_bytecode = True
 
 import functools  # noqa: E402
+import json  # noqa: E402
 from collections.abc import Callable, Mapping, Sequence  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -85,19 +86,40 @@ def _judge_point_at_one(judge_point: Callable, point, base, head, checks: Sequen
 
 
 def _judge_preview_row(judge_row: Callable, repeats: int, points: Sequence[Mapping]) -> dict:
-    """``judge_row(points)`` as a preview's verdict: never a pass, :func:`_preview_mark` first among its failures, and
-    at 1 repeat no gain, since the report's gain line counts points outside a noise margin that no point has."""
+    """``judge_row(points)`` as a preview's verdict: never a pass, :func:`_preview_mark` first among its failures. At 1
+    repeat it carries no gain, since the report's gain line counts points outside a noise margin that no point has;
+    the geometric mean of the points' bare ratios goes under ``preview_raw_gain``."""
     verdict = judge_row(points)
-    unbanded = {"gain": None, "points_outside_noise": None} if repeats == 1 else {}
+    unbanded = (
+        {"gain": None, "points_outside_noise": None, "preview_raw_gain": verdict["gain"]} if repeats == 1 else {}
+    )
     failed = [_preview_mark(repeats), *verdict["failed"]]
     return verdict | unbanded | {"failed": failed, "pass": False, "preview": True}
+
+
+def _raw_gain_line(out: Path) -> str | None:
+    """The last line of a 1-repeat preview, from the result under ``out``: the geometric mean of its points' bare
+    ratios, which the report's gain line leaves out. None when the run wrote no such result."""
+    path = out / "result.json"
+    result = json.loads(path.read_text()) if path.is_file() else {}
+    verdict = result.get("verdict", {})
+    if "preview_raw_gain" not in verdict:
+        return None
+    gain = verdict["preview_raw_gain"]
+    count = f"{verdict['points_measured']} of {len(result['points'])} points"
+    if gain is None:
+        return f"[preview] raw gain over {count}: -"
+    return (
+        f"[preview] raw gain over {count}: {gain:.3f} ({gain - 1:+.1%}), the geometric mean of one launch a side "
+        "with no noise margin, never a judged result"
+    )
 
 
 def _run_preview(command: Callable, args, repeats: int) -> int:
     """compare.py's ``command`` (``run`` or ``rl``) on ``args`` as a preview at ``repeats`` a side, judged as
     :func:`_judge_preview_row` says, with :func:`_no_margin` and no loss_mean at 1 repeat, its result under
-    ``<root>/previews/<row>`` unless ``--out`` names a directory. A count outside :data:`PREVIEW_REPEATS` raises
-    SystemExit before any launch."""
+    ``<root>/previews/<row>`` unless ``--out`` names a directory. A 1-repeat preview ends with
+    :func:`_raw_gain_line`. A count outside :data:`PREVIEW_REPEATS` raises SystemExit before any launch."""
     if repeats not in PREVIEW_REPEATS:
         raise SystemExit(
             f"a preview takes 1 or 2 repeats a side, got {repeats}: measure {KIT_FLOOR} or more with "
@@ -110,7 +132,10 @@ def _run_preview(command: Callable, args, repeats: int) -> int:
         compare.judge_point = functools.partial(_judge_point_at_one, compare.judge_point)
     compare.judge_row = functools.partial(_judge_preview_row, compare.judge_row, repeats)
     print(f"[preview] {_preview_mark(repeats)}", flush=True)  # noqa: T201
-    return command(args)
+    status = command(args)
+    if (line := _raw_gain_line(Path(args.out))) is not None:
+        print(line, flush=True)  # noqa: T201
+    return status
 
 
 def _preview(argv: Sequence[str]) -> int:

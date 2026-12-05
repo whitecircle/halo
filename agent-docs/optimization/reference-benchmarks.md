@@ -293,7 +293,9 @@ the typical relative deviation of the point's repeats from their side's median. 
 its own margin. From 3 repeats on one slow launch moves neither median; at 2 a side's median is the mean of its two
 launches, so one slow launch moves it. `result.json` records `noise_margin` per point. A preview at 1 repeat has no
 spread to set a margin by, so its `noise_margin` and `within_noise` are null and a point's speedup is the ratio of its
-two launches. The row then has no gain, and `loss_mean` is not computed.
+two launches. The row's `gain` is then null and `loss_mean` is not computed. The preview ends with a `[preview] raw gain`
+line, the geometric mean of those ratios, which `result.json` holds as `verdict.preview_raw_gain`; no noise margin
+stands behind it.
 
 On one 8x B300 node, 10 launches per side of identical gpt-oss-20b code at EP8, 4,096 tokens and batch 1 spread
 0.54% (coefficient of variation), and one launch of the 20 ran 5.7% slow. Drawn from those rates, the rule called

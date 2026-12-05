@@ -313,10 +313,16 @@ def test_a_preview_measures_a_cpu_row_at_one_and_two_repeats_into_a_result_no_re
             assert (point["noise_margin"], point["within_noise"]) == (None, None)
             assert point["speedup"] == pytest.approx(1005 / 1001)
             assert (result["verdict"]["gain"], result["verdict"]["points_outside_noise"]) == (None, None)
+            assert result["verdict"]["preview_raw_gain"] == pytest.approx(1005 / 1001)
+            assert printed.endswith(
+                "[preview] raw gain over 1 of 1 points: 1.004 (+0.4%), the geometric mean of one launch a side with "
+                "no noise margin, never a judged result\n"
+            )
             assert "; loss_mean, where the row lists it, is not computed; " in mark
             assert mark.endswith("band is its floor alone, so a FAIL there may be noise to confirm at 2 repeats")
         else:
             assert mark == "PREVIEW at 2 repeats per side, never a judged result"
+            assert "preview_raw_gain" not in result["verdict"] and "raw gain" not in printed
             assert point["within_noise"] and point["speedup"] == result["verdict"]["gain"] == 1.0
         # A fresh process of the plain kit.
         plain_kit()
@@ -347,6 +353,7 @@ def test_a_preview_at_one_repeat_judges_each_check_one_launch_a_side_allows_and_
     assert relaxed.main(["preview", *_run_argv(tmp_path, "r", base, out)]) == 1
     one = json.loads((out / "result.json").read_text())
     assert one["repeats"] == 1 and one["verdict"]["failed"] == [mark]
+    assert one["verdict"]["preview_raw_gain"] == pytest.approx(1501 / 1001) and one["verdict"]["gain"] is None
     assert [point["key"] for point in one["points"]] == ["1024x1", "1024x4"]
     for point in one["points"]:
         assert {name: check["pass"] for name, check in point["checks"].items()} == dict.fromkeys(
@@ -386,8 +393,15 @@ def test_a_preview_judges_an_rl_row_from_one_or_two_results_a_side(tmp_path, mon
         argv = ["preview", "rl", "rl", "--base", base, *given, "--root", str(tmp_path / "root"), "--out", str(out)]
         capsys.readouterr()
         assert relaxed.main(argv) == 1
-        assert capsys.readouterr().out.endswith(f"No result block:\n- a check failed: {mark}\n")
+        raw_gain = (
+            "[preview] raw gain over 1 of 1 points: 1.200 (+20.0%), the geometric mean of one launch a side with no "
+            "noise margin, never a judged result\n"
+        )
+        assert capsys.readouterr().out.endswith(
+            f"No result block:\n- a check failed: {mark}\n" + (raw_gain if count == 1 else "")
+        )
         result = json.loads((out / "result.json").read_text())
+        assert result["verdict"].get("preview_raw_gain") == (pytest.approx(1.2) if count == 1 else None)
         (point,) = result["points"]
         assert result["repeats"] == count and result["verdict"]["failed"] == [mark]
         assert all(check["pass"] for check in point["checks"].values())
