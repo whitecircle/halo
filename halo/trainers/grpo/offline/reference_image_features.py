@@ -49,16 +49,24 @@ def _find_adapted_media_module(model: nn.Module, media: list[str]) -> str | None
     return None
 
 
+def _log_second_encode(reason: str) -> None:
+    if is_global_main_process():
+        logger.info(f"The reference encodes the images again: {reason}.")
+
+
 class ReferenceImageFeatures:
     """Hooks on the multimodal model below the root: :meth:`recording` keeps each policy forward's image features
     beside the shape of its ``pixel_values``, and :meth:`replaying` hands them, in order, to the reference forwards as
     ``mm_encoder_outputs``. Order and shape match the forwards, not tensor identity: FSDP2 casts ``pixel_values`` to a
-    new tensor on every forward."""
+    new tensor on every forward. A family whose forward returns no ``image_outputs`` keeps the second encode from its
+    first image forward on."""
 
     def __init__(self, multimodal_model: nn.Module, media: list[nn.Module]):
         self._media = media
+        self._pixel_position = list(inspect.signature(multimodal_model.forward).parameters).index("pixel_values")
         self._kept: list[tuple[torch.Size, ModelOutput]] = []
         self._handed: ModelOutput | None = None
+        self._returns_features = True
         self._recording = False
         self._replaying = False
         multimodal_model.register_forward_pre_hook(self._swap_pixels_for_features, with_kwargs=True)
@@ -68,7 +76,7 @@ class ReferenceImageFeatures:
     def recording(self) -> Iterator[None]:
         """Keeps nothing while dropout runs in a tower or projector, as the reference's encode would then differ."""
         self._kept = []
-        self._recording = not any(
+        self._recording = self._returns_features and not any(
             module.training and _uses_dropout(module) for tower in self._media for module in tower.modules()
         )
         try:
@@ -96,10 +104,10 @@ class ReferenceImageFeatures:
     def _swap_pixels_for_features(self, module, args, kwargs):
         if not self._replaying or not self._kept:
             return None
-        if args:
+        if len(args) > self._pixel_position:
             raise RuntimeError(
-                f"{type(module).__name__} was called by position while the reference reads the policy's image "
-                "features, and only a keyword call shows its pixel_values. Call it with keywords."
+                f"{type(module).__name__} took its pixel_values by position while the reference reads the policy's "
+                "image features, which replace pixel_values only as a keyword. Pass pixel_values by keyword."
             )
         pixel_values = kwargs.get("pixel_values")
         if pixel_values is None:
@@ -130,11 +138,9 @@ class ReferenceImageFeatures:
             return
         features = getattr(output, "image_outputs", None)
         if features is None:
-            raise RuntimeError(
-                f"{type(module).__name__} took pixel_values and returned no image_outputs, so the reference cannot "
-                "take the policy's image features from it. Its forward does not return them as transformers' families "
-                "do; build_reference_image_features has to keep this family on the second encode."
-            )
+            self._returns_features = self._recording = False
+            _log_second_encode(f"{type(module).__name__} returns no image_outputs")
+            return
         self._kept.append((kwargs["pixel_values"].shape, features))
 
 
@@ -153,6 +159,5 @@ def build_reference_image_features(model: nn.Module) -> ReferenceImageFeatures |
         if is_global_main_process():
             logger.info("The reference takes the policy's image features and skips the image encoder.")
         return ReferenceImageFeatures(multimodal_model, [model.get_submodule(name) for name in media])
-    if is_global_main_process():
-        logger.info(f"The reference encodes the images again: {reason}.")
+    _log_second_encode(reason)
     return None

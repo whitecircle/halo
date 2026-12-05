@@ -163,9 +163,11 @@ def _worker(rank: int, out: str, case: dict) -> None:
     smallest_grad = min(
         (float(grad.abs().max()) if grad is not None else 0.0 for grad in grads_on.values()), default=0.0
     )
+    moved = _largest_difference(blind_grads, grads_off)
     (worst,) = _reduced([error], dist.ReduceOp.MAX)
+    # A missing or non-finite gradient counts as no movement, so it cannot pass as the control.
     least_grad, least_moved, least_compared = _reduced(
-        [smallest_grad, _largest_difference(blind_grads, grads_off), float(len(grads_on))], dist.ReduceOp.MIN
+        [smallest_grad, moved if math.isfinite(moved) else 0.0, float(len(grads_on))], dist.ReduceOp.MIN
     )
     with open(os.path.join(out, f"rank{rank}.json"), "w") as handle:
         json.dump(

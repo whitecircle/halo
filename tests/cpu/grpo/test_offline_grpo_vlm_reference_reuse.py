@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 """OfflineGRPOTrainer's adapters-off reference takes the policy pass's image features instead of encoding the images
 again: reference log-probs, loss and gradients stay bitwise those of a second encode, and the tower runs once per
-policy pass. A tower that dropout, an adapter or a saved module changes between the passes encodes twice; a run with
-no live adapters-off reference, or a backbone that takes no features, installs nothing."""
+policy pass. A tower that dropout, an adapter or a saved module changes between the passes encodes twice, and so does
+a backbone that returns no features; a run with no live adapters-off reference, or a backbone that takes no features,
+installs nothing."""
 
+import inspect
 import logging
 from collections import Counter
 
@@ -11,7 +13,7 @@ import pytest
 import torch
 from accelerate import PartialState
 from datasets import Dataset
-from peft import LoraConfig
+from peft import LoraConfig, get_peft_model
 from torch import nn
 from transformers import TrainerCallback
 
@@ -19,10 +21,11 @@ from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.module_tree import hidden_state_backbone, media_module_names
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.trainers.grpo.offline.reference_image_features import build_reference_image_features
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import offline_grpo_config
 from tests.common.offline_grpo_vlm import VLM_PROCESSOR, image_group, noise_image, qwen3_vl_policy
-from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MINISTRAL3_VLM_FAMILY, TINY_MOE_VLM_FAMILIES, tiny_family_model
 from tests.common.tiny_processors import tiny_processor
 
 PartialState(cpu=True)
@@ -108,6 +111,14 @@ def _count_tower_children(model) -> Counter:
 def _record_encodes(model) -> list[torch.Tensor]:
     encodes = []
     model.model.visual.register_forward_hook(lambda _m, _a, output: encodes.append(output.pooler_output.detach()))
+    return encodes
+
+
+def _counted_encodes(trainer) -> list[int]:
+    encodes = []
+    trainer.model.get_submodule(media_module_names(trainer.model)[0]).register_forward_hook(
+        lambda *_: encodes.append(1)
+    )
     return encodes
 
 
@@ -401,15 +412,16 @@ def test_each_reference_forward_takes_the_features_of_its_own_policy_forward(tmp
     features = trainer._reference_image_features
     batches = [trainer._joined_rows(trainer._prepare_inputs(batch)) for batch in trainer.get_train_dataloader()]
     assert len(batches) == 2 and all(_holds_pixels(rows[3]) for rows in batches)
-    with torch.no_grad(), trainer._reference_policy() as reference:
-        expected = [trainer._get_per_token_logps(reference, *rows) for rows in batches]
+    with torch.no_grad():
+        expected_policy = [trainer._get_per_token_logps(trainer.model, *rows) for rows in batches]
+        with trainer._reference_policy() as reference:
+            expected = [trainer._get_per_token_logps(reference, *rows) for rows in batches]
     assert not torch.equal(expected[0], expected[1]), "the two batches score alike; an order swap would not show"
     with features.recording():
-        for rows in batches:
-            trainer._get_per_token_logps(trainer.model, *rows)
+        policy = [trainer._get_per_token_logps(trainer.model, *rows) for rows in batches]
     with torch.no_grad(), trainer._reference_policy() as reference, features.replaying():
         replayed = [trainer._get_per_token_logps(reference, *rows) for rows in batches]
-    for logps, want in zip(replayed, expected, strict=True):
+    for logps, want in zip(policy + replayed, expected_policy + expected, strict=True):
         assert torch.equal(logps, want)
 
 
@@ -448,10 +460,7 @@ def test_pixels_cast_to_a_new_tensor_at_each_forward_still_take_the_policys_feat
     with features.recording():
         trainer._get_per_token_logps(trainer.model, ids, mask, keep, vision_inputs)
     backbone.register_forward_pre_hook(_new_pixel_tensor, with_kwargs=True, prepend=True)
-    encodes = []
-    trainer.model.get_submodule(media_module_names(trainer.model)[0]).register_forward_hook(
-        lambda *_: encodes.append(1)
-    )
+    encodes = _counted_encodes(trainer)
     with torch.no_grad(), trainer._reference_policy() as reference, features.replaying():
         replayed = trainer._get_per_token_logps(reference, ids, mask, keep, vision_inputs)
     assert encodes == [], "the reference encoded the images again"
@@ -472,16 +481,32 @@ def test_a_backbone_that_does_not_return_the_handed_features_is_refused(tmp_path
         trainer._get_per_token_logps(reference, ids, mask, keep, vision_inputs)
 
 
-def test_a_positional_backbone_call_is_refused_while_replaying(tmp_path):
-    trainer, features, (ids, *_) = _recorded_policy_pass(tmp_path)
+def test_input_ids_by_position_still_take_the_policys_features(tmp_path):
+    """LLaVA-NeXT's and Granite 4 Vision's roots pass input_ids to the backbone by position and the pixels by keyword;
+    the reference still reads the policy's features and scores as a second encode would."""
+    trainer, features, (ids, mask, _, vision_inputs) = _recorded_policy_pass(tmp_path)
     backbone = hidden_state_backbone(trainer.model)
+    with torch.no_grad(), trainer._reference_policy():
+        expected = backbone(ids, attention_mask=mask, **vision_inputs).last_hidden_state
+    encodes = _counted_encodes(trainer)
+    with torch.no_grad(), trainer._reference_policy(), features.replaying():
+        replayed = backbone(ids, attention_mask=mask, **vision_inputs).last_hidden_state
+    assert encodes == [], "the reference encoded the images again"
+    assert torch.equal(replayed, expected)
+
+
+def test_pixels_by_position_are_refused_while_replaying(tmp_path):
+    """The features replace pixel_values as a keyword; pixels passed by position would reach the forward beside them."""
+    trainer, features, (_, _, _, vision_inputs) = _recorded_policy_pass(tmp_path)
+    backbone = hidden_state_backbone(trainer.model)
+    before_pixels = list(inspect.signature(backbone.forward).parameters).index("pixel_values")
     with (
-        pytest.raises(RuntimeError, match="was called by position"),
+        pytest.raises(RuntimeError, match="took its pixel_values by position"),
         torch.no_grad(),
         trainer._reference_policy(),
         features.replaying(),
     ):
-        backbone(ids)
+        backbone(*[None] * before_pixels, vision_inputs["pixel_values"])
 
 
 def test_features_no_reference_forward_read_are_refused(tmp_path):
@@ -497,17 +522,39 @@ def test_features_no_reference_forward_read_are_refused(tmp_path):
         pass
 
 
-def test_a_backbone_that_returns_no_image_outputs_is_refused(tmp_path):
-    """The policy's features come from the backbone's image_outputs; without them the reference would encode the
-    images again silently."""
+def test_a_backbone_that_returns_no_image_outputs_keeps_the_second_encode(tmp_path, caplog):
+    """Chameleon's, Emu3's and Granite 4 Vision's backbones take mm_encoder_outputs but return no image_outputs: the
+    first image forward turns the reuse off with one log line, and every later step encodes twice."""
     processor = tiny_processor(VLM_PROCESSOR)
-    trainer = _trainer(tmp_path, qwen3_vl_policy(processor), processor)
-    features = trainer._reference_image_features
-    assert features is not None
-    hidden_state_backbone(trainer.model).register_forward_hook(_without_image_outputs, prepend=True)
-    ids, mask, keep, vision_inputs = trainer._joined_rows(_image_batch(trainer))
-    with pytest.raises(RuntimeError, match="returned no image_outputs"), features.recording():
-        trainer._get_per_token_logps(trainer.model, ids, mask, keep, vision_inputs)
+    model = qwen3_vl_policy(processor)
+    hidden_state_backbone(model).register_forward_hook(_without_image_outputs, prepend=True)
+    calls = _count_tower_children(model)
+    trainer = _trainer(tmp_path, model, processor)
+    assert trainer._reference_image_features is not None
+    spy = _Spy(trainer, calls)
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        trainer.train()
+        with torch.no_grad():
+            trainer.compute_loss(trainer.model, _image_batch(trainer))
+    assert [image for _, image in spy.losses] == [True, True]
+    for counts, _ in spy.losses:
+        assert counts and set(counts.values()) == {2}, counts
+    assert caplog.text.count("returns no image_outputs") == 1, caplog.text
+
+
+@pytest.mark.parametrize(
+    ("family", "tower"), [(TINY_MINISTRAL3_VLM_FAMILY, "Pixtral"), (TINY_MOE_VLM_FAMILIES["lfm2_vl"], "SigLIP 2")]
+)
+def test_q_and_v_targets_reach_a_pixtral_or_siglip_tower_by_suffix(caplog, family, tower):
+    """Pixtral's and SigLIP's attention name their projections q_proj and v_proj, so those targets adapt the tower too
+    and the reference with the adapters off encodes other features. Targets kept on the language model install."""
+    torch.manual_seed(0)
+    adapted = get_peft_model(tiny_family_model(family), _LORA)
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        assert build_reference_image_features(adapted) is None, tower
+    assert "an adapter sits on" in caplog.text and "vision_tower" in caplog.text, caplog.text
+    language_only = LoraConfig(r=2, lora_alpha=4, target_modules=r".*language_model.*\.(q_proj|v_proj)")
+    assert build_reference_image_features(get_peft_model(tiny_family_model(family), language_only)) is not None, tower
 
 
 def test_a_backbone_that_takes_no_features_installs_nothing(tmp_path, caplog):
