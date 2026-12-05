@@ -77,8 +77,6 @@ def native_api(monkeypatch):
     )
     monkeypatch.setattr(lora, "hf_tp", api)
     monkeypatch.setattr(lora, "_get_parameter_plan", lambda name, plan, *, is_weight=False: plan.get(name))
-    monkeypatch.setattr(lora.peft_import_utils, "is_transformers_dtensor_tp", True, raising=False)
-    monkeypatch.setattr(lora.peft_lora_model, "add_lora_tp_hooks_dtensor", lambda: None, raising=False)
     return api
 
 
@@ -215,7 +213,7 @@ def test_preflight_refuses_a_renamed_input_embedding_by_identity(preflight_model
 def test_requested_tp_size_must_match_native_mesh(preflight_model, postflight_model, postflight):
     with pytest.raises(ValueError, match="mesh size 2.*Halo tp_size=4"):
         if postflight:
-            lora.validate_native_tp_lora_model(postflight_model, tp_size=4)
+            lora.verify_native_tp_lora_model(postflight_model, tp_size=4)
         else:
             lora.validate_native_tp_lora_config(preflight_model, _config(), tp_size=4)
 
@@ -237,7 +235,7 @@ def test_postflight_accepts_native_structure_without_mutation(postflight_model):
     before = {name: id(param) for name, param in postflight_model.named_parameters()}
     layer = postflight_model.get_base_model().q_proj
     forward = layer.lora_B["default"].forward
-    lora.validate_native_tp_lora_model(postflight_model, tp_size=2)
+    lora.verify_native_tp_lora_model(postflight_model, tp_size=2)
     assert {name: id(param) for name, param in postflight_model.named_parameters()} == before
     assert layer.lora_B["default"].forward is forward
 
@@ -247,65 +245,65 @@ def test_postflight_refuses_local_fan_in_or_out_metadata(postflight_model, targe
     layer = getattr(postflight_model.get_base_model(), target)
     setattr(layer, field, 4)
     with pytest.raises(ValueError, match="local-shard layer metadata.*wrong fan-in"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_missing_native_forward(postflight_model):
     factor = postflight_model.get_base_model().q_proj.lora_B["default"]
     factor.forward = nn.Linear.forward.__get__(factor, nn.Linear)
     with pytest.raises(ValueError, match="missing the native Transformers factor forward"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_wrong_sharded_factor_placement(postflight_model, mesh):
     factor = postflight_model.get_base_model().q_proj.lora_B["default"]
     factor.weight = _place(nn.Parameter(torch.zeros(8, 4)), mesh, Replicate())
     with pytest.raises(ValueError, match="incorrect TP placement"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_a_dtensor_replicated_half(postflight_model, mesh):
     factor = postflight_model.get_base_model().q_proj.lora_A["default"]
     factor.weight = _place(factor.weight, mesh, Replicate())
     with pytest.raises(ValueError, match="plain replicated factor"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_wrong_global_factor_shape(postflight_model):
     factor = postflight_model.get_base_model().q_proj.lora_A["default"]
     factor.weight = nn.Parameter(torch.zeros(4, 4))
     with pytest.raises(ValueError, match="bias-free Linear of shape"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_unfrozen_base_parameter(postflight_model):
     postflight_model.get_base_model().lm_head.weight.requires_grad_(True)
     with pytest.raises(ValueError, match="freeze every base parameter.*lm_head"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_frozen_adapter(postflight_model):
     postflight_model.get_base_model().q_proj.lora_A["default"].weight.requires_grad_(False)
     with pytest.raises(ValueError, match="unexpectedly frozen"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_scaling_drift(postflight_model):
     postflight_model.get_base_model().q_proj.scaling["default"] *= 2
     with pytest.raises(ValueError, match="inconsistent adapter metadata"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_multiple_adapters(postflight_model):
     postflight_model.peft_config["second"] = copy.deepcopy(postflight_model.peft_config["default"])
     with pytest.raises(ValueError, match="exactly one adapter"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_a_nondefault_adapter_name(postflight_model):
     postflight_model.peft_config["named"] = postflight_model.peft_config.pop("default")
     with pytest.raises(ValueError, match="adapter name 'default'.*checkpoint save and resume"):
-        lora.validate_native_tp_lora_model(postflight_model)
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 def test_postflight_refuses_a_head_adapter_even_with_literal_colwise_plan(postflight_model):
@@ -313,21 +311,7 @@ def test_postflight_refuses_a_head_adapter_even_with_literal_colwise_plan(postfl
     base.lm_head = base.q_proj
     base.tp_plan["lm_head"] = "colwise"
     with pytest.raises(ValueError, match="input/output embedding module"):
-        lora.validate_native_tp_lora_model(postflight_model)
-
-
-@pytest.mark.parametrize("feature", ["peft_flag", "peft_hook", "hf_module", "hf_install"])
-def test_missing_native_dependency_features_fail_loud(preflight_model, native_api, monkeypatch, feature):
-    if feature == "peft_flag":
-        monkeypatch.setattr(lora.peft_import_utils, "is_transformers_dtensor_tp", False)
-    elif feature == "peft_hook":
-        monkeypatch.setattr(lora.peft_lora_model, "add_lora_tp_hooks_dtensor", None)
-    elif feature == "hf_module":
-        monkeypatch.setattr(lora, "hf_tp", None)
-    else:
-        monkeypatch.setattr(native_api.ALL_PARALLEL_STYLES["rowwise"], "install_forward", None)
-    with pytest.raises(RuntimeError, match="installed runtime lacks that API"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.verify_native_tp_lora_model(postflight_model)
 
 
 if __name__ == "__main__":

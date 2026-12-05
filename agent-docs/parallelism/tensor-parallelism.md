@@ -304,7 +304,7 @@ rank.
 
 | Knob | Under TP | Gate |
 |---|---|---|
-| `use_peft` / LoRA | native PEFT LoRA on ordinary colwise/rowwise linears is supported for dense SFT with pure TP and DP=1; other trainers, MoE, EP+TP and unsupported adapter options are rejected | `reject_lora_under_tp`, `validate_native_tp_lora_model` |
+| `use_peft` / LoRA | native PEFT LoRA on ordinary colwise/rowwise linears is supported for dense SFT with pure TP and DP=1, with `lora_dropout: 0.0` set explicitly (TRL otherwise defaults to the rejected 0.05); other trainers, MoE, EP+TP and unsupported adapter options are rejected | `reject_lora_under_tp`, `verify_native_tp_lora_model` |
 | native EP expert LoRA | rejected — the grouped expert adapters ride the EP-distributed expert weights, which both TP gates skip by param identity, so no adapter shape under EP+TP is gradient- or save/merge-covered. Train expert LoRA under EP without TP | same |
 | QLoRA / `load_in_4bit` | rejected — the TP loaders materialize plain de-quantized weights | `model_loading/parallel/load_rules.py` |
 | `fsdp_reshard_after_forward` | rejected at `data_parallel_size > 1` — a plain all-gather on TP-sharded DTensor params has no registered sharding strategy | `_reject_fsdp_settings` |

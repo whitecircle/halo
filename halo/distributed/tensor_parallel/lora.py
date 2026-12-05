@@ -5,24 +5,17 @@ from __future__ import annotations
 import copy
 import math
 
-import peft.import_utils as peft_import_utils
 import torch.nn as nn
 from peft import LoraConfig, PeftModel
 from peft.tuners.lora import model as peft_lora_model
 from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.tuners.tuners_utils import BaseTunerLayer, _maybe_include_all_linear_layers, check_target_module_exists
 from torch.distributed.tensor import DTensor, Shard
+from transformers.distributed import tensor_parallel as hf_tp
 from transformers.distributed.parallel_utils import _get_parameter_plan
 
 from halo.distributed.mesh import MeshDim
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
-
-try:
-    from transformers.distributed import tensor_parallel as hf_tp
-except ImportError:
-    # Older supported training dependencies do not expose the native DTensor TP API.
-    hf_tp = None
-
 
 _CONFIG_FIELDS = frozenset(
     {
@@ -44,11 +37,6 @@ _CONFIG_FIELDS = frozenset(
     }
 )
 _NATIVE_STYLES = frozenset({"colwise", "rowwise"})
-_RUNTIME_ERROR = (
-    "Native TP LoRA requires PEFT's DTensor integration and Transformers' native TP styles "
-    "(PEFT >= 0.22.0 and Transformers >= 5.17). The installed runtime lacks that API; "
-    "use LoRA without TP or use a compatible training image."
-)
 
 
 def validate_native_tp_lora_config(model: nn.Module, peft_config: LoraConfig, *, tp_size: int | None = None) -> None:
@@ -57,11 +45,10 @@ def validate_native_tp_lora_config(model: nn.Module, peft_config: LoraConfig, *,
     This does not change the model, configuration, initialization or TP transforms. The caller
     owns the dense-model, trainer and parallel-axis eligibility gates.
     """
-    _require_native_runtime()
     _validate_config(peft_config)
     mesh, plan = _native_mesh_and_plan(model, tp_size)
     if isinstance(model, PeftModel):
-        raise ValueError("An existing PEFT model needs validate_native_tp_lora_model, not adapter reinjection.")
+        raise ValueError("An existing PEFT model needs verify_native_tp_lora_model, not adapter reinjection.")
 
     scan_config = copy.deepcopy(peft_config)
     if scan_config.target_modules is None:
@@ -81,13 +68,12 @@ def validate_native_tp_lora_config(model: nn.Module, peft_config: LoraConfig, *,
         raise ValueError("Native TP LoRA target_modules matched no supported colwise/rowwise nn.Linear layer.")
 
 
-def validate_native_tp_lora_model(model: nn.Module, *, tp_size: int | None = None) -> None:
+def verify_native_tp_lora_model(model: nn.Module, *, tp_size: int | None = None) -> None:
     """Verify the native adapter geometry, transforms and frozen-base training contract.
 
     Layer metadata must describe the global projection, not its local shard. This exposes an
     initializer using local fan-in without guessing from weights that may already be trained.
     """
-    _require_native_runtime()
     if not isinstance(model, PeftModel):
         raise ValueError("Native TP LoRA requires a PEFT model with one active LoRA adapter.")
     configs = model.peft_config
@@ -156,22 +142,6 @@ def validate_native_tp_lora_model(model: nn.Module, *, tp_size: int | None = Non
         raise ValueError(
             f"Native TP LoRA must freeze every base parameter; unexpected trainable parameters: {unfrozen}."
         )
-
-
-def _require_native_runtime() -> None:
-    if not getattr(peft_import_utils, "is_transformers_dtensor_tp", False):
-        raise RuntimeError(_RUNTIME_ERROR)
-    if not callable(getattr(peft_lora_model, "add_lora_tp_hooks_dtensor", None)):
-        raise RuntimeError(_RUNTIME_ERROR)
-    if hf_tp is None or not callable(_get_parameter_plan):
-        raise RuntimeError(_RUNTIME_ERROR)
-    styles = getattr(hf_tp, "ALL_PARALLEL_STYLES", {})
-    for name in _NATIVE_STYLES:
-        style = styles.get(name)
-        if style is None or any(
-            not callable(getattr(style, api, None)) for api in ("validate_param", "shard_param", "install_forward")
-        ):
-            raise RuntimeError(_RUNTIME_ERROR)
 
 
 def _validate_config(config: LoraConfig) -> None:

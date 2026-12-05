@@ -393,7 +393,7 @@ class DistributedTrainerMixin(
         # Validate the live adapter layout before any wrapping changes its parameter geometry.
         if config.is_tp_mode:
             model = self._top_level_model()
-            reject_lora_under_tp(model, config, sft=self.SUPPORTS_TP_LORA)
+            reject_lora_under_tp(model, config, supports_tp_lora=self.SUPPORTS_TP_LORA)
             self._native_tp_lora = find_peft_model(model) is not None
         if (peft_model := find_peft_model(self.model)) is not None:
             apply_expert_lora_trainability(peft_model)

@@ -10,7 +10,7 @@ from halo.checkpoint.parallel.adapters import live_adapter_tensors
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import fsdp2_param_groups
-from halo.distributed.tensor_parallel.lora import validate_native_tp_lora_config, validate_native_tp_lora_model
+from halo.distributed.tensor_parallel.lora import validate_native_tp_lora_config, verify_native_tp_lora_model
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.tokenizer_setup import vocabulary_grown
@@ -177,12 +177,12 @@ def reject_unrealized_expert_lora(model, expert_lora) -> None:
         )
 
 
-def validate_tp_lora_scope(model, config, *, sft: bool) -> None:
+def validate_tp_lora_scope(model, config, *, supports_tp_lora: bool) -> None:
     """Admit only native dense SFT adapters on an unquantized, pure TP layout with DP=1."""
     if not isinstance(model, nn.Module):
         raise ValueError("Native TP LoRA needs a preloaded HF-native TP model, not a model ID.")
     if (
-        not sft
+        not supports_tp_lora
         or config.data_parallel_size != 1
         or config.ep_size != 1
         or config.is_expert_tp_mode
@@ -200,17 +200,17 @@ def validate_tp_lora_scope(model, config, *, sft: bool) -> None:
         raise ValueError("Native TP LoRA requires an ordinary floating-point base model, not a quantized base.")
 
 
-def validate_tp_lora_request(model, peft_config, config, *, sft: bool) -> None:
+def validate_tp_lora_request(model, peft_config, config, *, supports_tp_lora: bool) -> None:
     """Check a trainer-supplied adapter before TRL injects it into a TP model."""
     if peft_config is None or not config.is_tp_mode:
         return
-    validate_tp_lora_scope(model, config, sft=sft)
+    validate_tp_lora_scope(model, config, supports_tp_lora=supports_tp_lora)
     if isinstance(model, PeftModel):
         raise ValueError("Pass either a PEFT-wrapped TP model or peft_config, not both.")
     validate_native_tp_lora_config(model, peft_config, tp_size=config.tp_size)
 
 
-def reject_lora_under_tp(model, config=None, *, sft: bool = False) -> None:
+def reject_lora_under_tp(model, config=None, *, supports_tp_lora: bool = False) -> None:
     """Refuse TP adapters outside the validated native dense SFT path."""
     if model_has_expert_lora(model):
         raise ValueError(
@@ -226,21 +226,19 @@ def reject_lora_under_tp(model, config=None, *, sft: bool = False) -> None:
         )
     if not isinstance(model, PeftModel) and not tuner_adapter_param_ids(model):
         return
-    if config is not None and sft:
-        validate_tp_lora_scope(model, config, sft=True)
-        validate_native_tp_lora_model(model, tp_size=config.tp_size)
+    if config is not None and supports_tp_lora:
+        validate_tp_lora_scope(model, config, supports_tp_lora=True)
+        verify_native_tp_lora_model(model, tp_size=config.tp_size)
         return
     raise ValueError(
         "LoRA/PEFT adapters are not supported with Tensor Parallelism (tensor_parallel_size > 1).\n"
-        "TP shards the attention/MLP base layers as DTensors, but PEFT adapters are added as "
-        "plain tensors outside the TP graph: the replicated adapter matrix diverges across "
-        "ranks (per-rank init, never broadcast) and the sharded one is corrupted by the TP "
-        "replicated-grad sync. The resulting adapter is rank-inconsistent and will not reload "
-        "correctly.\n\n"
+        "Native PEFT 0.22 LoRA participates in pure TP for dense SFT, but this trainer or "
+        "parallel layout has not been checked for its loss, adapter gradients and checkpoint lifecycle.\n\n"
         "Use one of:\n"
         "  - LoRA with FSDP2 data parallelism (no TP)\n"
         "  - LoRA with Context Parallelism (CP) and/or pure Expert-TP (ETP) — attention "
         "weights stay unsharded there, so the adapter is replicated and correct\n"
+        "  - Dense SFT with native LoRA under pure TP and DP=1\n"
         "  - Full fine-tuning under TP (no adapters)"
     )
 

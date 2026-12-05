@@ -21,7 +21,7 @@ from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
 from halo.distributed.tensor_parallel.hf_plan import finish_hf_tp_load
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
-from halo.distributed.tensor_parallel.lora import validate_native_tp_lora_model
+from halo.distributed.tensor_parallel.lora import verify_native_tp_lora_model
 from halo.model_loading.parallel.tp import _toolkit_tp_mesh
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
@@ -127,7 +127,7 @@ def native_forward_parts(factor) -> dict:
 
 
 def assert_native_factors(model) -> None:
-    validate_native_tp_lora_model(model)
+    verify_native_tp_lora_model(model)
     layers = lora_layers(model)
     assert layers, "no LoRA factors were injected"
     for name, layer in layers.items():

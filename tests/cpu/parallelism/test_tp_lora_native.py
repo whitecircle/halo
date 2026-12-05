@@ -16,12 +16,18 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
+from peft import PeftModel
 from torch.distributed.tensor import DTensor
+from transformers import LlamaForCausalLM
 
+from halo.checkpoint.parallel.adapters import save_peft_adapters
+from halo.checkpoint.parallel.resume_weights import load_resume_weights
 from halo.distributed.tensor_parallel.plain_params import register_per_head_norm_params
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin
+from tests.common.checkpoint_io import load_context, save_context
 from tests.common.gloo import run_gloo_ranks
+from tests.common.parallelism import make_parallelism_config
 from tests.common.tp_lora_native import (
     ADAPTER_SEED,
     INPUT_SEED,
@@ -106,9 +112,9 @@ def test_native_forward_backward_accumulation_and_halo_clipping(checkpoint_path,
     _run_workers(_equivalence_worker, world_size, checkpoint_path, checkpointing, max_norm)
 
 
-def _initialization_worker(rank, world_size, path, initialization):
+def _initialization_worker(rank, world_size, path):
     torch.set_num_threads(1)
-    model = native_model(path, world_size, initialization=initialization)
+    model = native_model(path, world_size)
     assert_replicas_equal(model, world_size)
     failures = []
     for name, layer in lora_layers(model).items():
@@ -119,45 +125,29 @@ def _initialization_worker(rank, world_size, path, initialization):
         local = sharded.to_local()
         peers = [torch.empty_like(local) for _ in range(world_size)]
         dist.all_gather(peers, local)
-        if (name.endswith("o_proj") or initialization in (False, "orthogonal")) and all(
-            torch.equal(peer, peers[0]) for peer in peers[1:]
-        ):
+        if name.endswith("o_proj") and all(torch.equal(peer, peers[0]) for peer in peers[1:]):
             failures.append(f"{name}: the initializer repeated one local tile across TP ranks")
-        if initialization is True and name.endswith("o_proj"):
+        if name.endswith("o_proj"):
             bound = 1 / math.sqrt(layer.get_base_layer().weight.shape[1])
             if full(a).abs().max() > bound + 1e-7:
                 failures.append(f"{name}: rowwise A used local rather than global fan-in")
-        if initialization in (True, "gaussian"):
-            assert torch.count_nonzero(full(b)) == 0
-        if initialization == "gaussian":
-            a_std = full(a).std().item()
-            if not 0.5 / LORA_RANK <= a_std <= 2 / LORA_RANK:
-                failures.append(f"{name}: gaussian A std {a_std} does not match 1/r")
-        if initialization == "orthogonal":
-            # Half the rank's orthonormal rows contribute unit-variance samples, scaled by 1/10.
-            expected_std = math.sqrt((LORA_RANK // 2) / LORA_RANK) / 10
-            for factor_name, factor in (("A", a), ("B", b)):
-                factor_std = full(factor).std().item()
-                if not 0.5 * expected_std <= factor_std <= 2 * expected_std:
-                    failures.append(f"{name}: orthogonal {factor_name} std {factor_std} has the wrong scale")
+        assert torch.count_nonzero(full(b)) == 0
     assert not failures, "\n".join(failures)
 
 
-@pytest.mark.parametrize("initialization", [True])
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_named_tp_initialization_has_global_shapes_fan_in_and_no_tiling(checkpoint_path, initialization, world_size):
-    _run_workers(_initialization_worker, world_size, checkpoint_path, initialization)
+def test_named_tp_initialization_has_global_shapes_fan_in_and_no_tiling(checkpoint_path, world_size):
+    _run_workers(_initialization_worker, world_size, checkpoint_path)
 
 
-def _rank_seed_worker(rank, world_size, path, initialization):
+def _rank_seed_worker(rank, world_size, path):
     torch.set_num_threads(1)
-    model = native_model(path, world_size, initialization=initialization, adapter_seed=ADAPTER_SEED + rank)
+    model = native_model(path, world_size, adapter_seed=ADAPTER_SEED + rank)
     assert_replicas_equal(model, world_size)
 
 
-@pytest.mark.parametrize("initialization", [True])
-def test_native_initialization_synchronizes_replicas_with_per_rank_seeds(checkpoint_path, initialization):
-    _run_workers(_rank_seed_worker, 2, checkpoint_path, initialization)
+def test_native_initialization_synchronizes_replicas_with_per_rank_seeds(checkpoint_path):
+    _run_workers(_rank_seed_worker, 2, checkpoint_path)
 
 
 def _optimizer_worker(rank, world_size, path, autocast_adapter_dtype, max_norm):
@@ -261,6 +251,68 @@ def _generation_worker(rank, world_size, path, use_cache):
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_native_no_grad_evaluation_and_generate_match_plain_model(checkpoint_path, use_cache):
     _run_workers(_generation_worker, 2, checkpoint_path, use_cache)
+
+
+def _adapter_checkpoint_worker(rank, world_size, path, save_dir, merged_logits):
+    torch.set_num_threads(1)
+    model = native_model(path, world_size)
+    with torch.no_grad():
+        for layer in lora_layers(model).values():
+            weight = layer.lora_B["default"].weight
+            (weight.to_local() if isinstance(weight, DTensor) else weight).fill_(0.05)
+    factors = {
+        f"{name}.{factor_name}": full(getattr(layer, factor_name)["default"].weight)
+        for name, layer in lora_layers(model).items()
+        for factor_name in ("lora_A", "lora_B")
+    }
+    tokens = torch.tensor([[1, 9, 12, 3, 7, 4, 8]])
+    model.eval()
+    with torch.no_grad():
+        expected = model(input_ids=tokens, use_cache=False).logits
+    config = make_parallelism_config(world_size=world_size, gpus_per_node=world_size, tp_size=world_size)
+    save_peft_adapters(save_context(model, config, is_save_rank=rank == 0, training_checkpoint=True), save_dir)
+    if merged_logits:
+        if rank == 0:
+            base = LlamaForCausalLM.from_pretrained(path, dtype=torch.float32, attn_implementation="eager")
+            reloaded = PeftModel.from_pretrained(base, save_dir).eval()
+            with torch.no_grad():
+                loaded = reloaded(input_ids=tokens, use_cache=False).logits
+                merged = reloaded.merge_and_unload()(input_ids=tokens, use_cache=False).logits
+            torch.testing.assert_close(loaded, expected, rtol=RTOL, atol=ATOL)
+            torch.testing.assert_close(merged, expected, rtol=RTOL, atol=ATOL)
+        return
+    with torch.no_grad():
+        for layer in lora_layers(model).values():
+            for factor_name in ("lora_A", "lora_B"):
+                weight = getattr(layer, factor_name)["default"].weight
+                (weight.to_local() if isinstance(weight, DTensor) else weight).zero_()
+    with torch.no_grad():
+        zeroed = model(input_ids=tokens, use_cache=False).logits
+    assert not torch.allclose(zeroed, expected, rtol=RTOL, atol=ATOL)
+    load_ctx = load_context(model, config, tp_rank=rank)
+    assert load_resume_weights(load_ctx, save_dir, model)
+    for name, layer in lora_layers(model).items():
+        for factor_name in ("lora_A", "lora_B"):
+            torch.testing.assert_close(
+                full(getattr(layer, factor_name)["default"].weight), factors[f"{name}.{factor_name}"], rtol=0, atol=0
+            )
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids=tokens, use_cache=False).logits, expected, rtol=0, atol=0)
+    with torch.no_grad():
+        for layer in lora_layers(model).values():
+            weight = layer.lora_B["default"].weight
+            (weight.to_local() if isinstance(weight, DTensor) else weight).zero_()
+    assert load_resume_weights(load_ctx, save_dir, model, for_best_model=True)
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids=tokens, use_cache=False).logits, expected, rtol=0, atol=0)
+
+
+def test_native_tp_adapter_resume_restores_live_factors_and_logits(checkpoint_path, tmp_path):
+    _run_workers(_adapter_checkpoint_worker, 2, checkpoint_path, str(tmp_path / "resume"), False)
+
+
+def test_native_tp_saved_adapter_merges_to_the_same_logits(checkpoint_path, tmp_path):
+    _run_workers(_adapter_checkpoint_worker, 2, checkpoint_path, str(tmp_path / "merge"), True)
 
 
 def _negative_collective_worker(rank, world_size, path, target):
