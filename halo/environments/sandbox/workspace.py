@@ -63,6 +63,12 @@ class PreparedEntry:
     def stamp(self) -> Stamp:
         return Stamp(self.kind, self.inode, self.changed_ns)
 
+    @property
+    def unlisted(self) -> bool:
+        """A directory the record could not list, so it holds no entry for anything beneath it. It is told apart from a
+        listed one by inode 0, which Linux filesystems give no entry."""
+        return self.kind == stat.S_IFDIR and self.inode == 0
+
 
 class _Identity(NamedTuple):
     device: int
@@ -201,10 +207,13 @@ def _prepared_entry(path: str, relative: str) -> PreparedEntry:
     )
 
 
-def _unexamined_entry(relative: str) -> PreparedEntry:
-    """An entry the record could not examine. Kind 0 is no file type, so no stamp matches it: a reset removes it and
-    counts it as a prepared entry that changed."""
-    return PreparedEntry(path=relative, kind=0, inode=0, changed_ns=0, mode=0, accessed_ns=0, modified_ns=0, xattrs={})
+def _unexamined_entry(relative: str, kind: int) -> PreparedEntry:
+    """An entry the record could not examine: ``kind`` 0, no file type, for one it could not read, and ``S_IFDIR`` for
+    a directory it could not list. Linux filesystems give no entry inode 0, so no stamp matches it: a reset removes it
+    and counts it as a prepared entry that changed."""
+    return PreparedEntry(
+        path=relative, kind=kind, inode=0, changed_ns=0, mode=0, accessed_ns=0, modified_ns=0, xattrs={}
+    )
 
 
 def _examined_entry(path: str, relative: str) -> PreparedEntry:
@@ -215,7 +224,7 @@ def _examined_entry(path: str, relative: str) -> PreparedEntry:
     except OSError as error:
         if error.errno not in _PROGRAM_CAUSED:
             raise
-        return _unexamined_entry(relative)
+        return _unexamined_entry(relative, 0)
 
 
 def _restore_directory(path: str, prepared: PreparedEntry) -> None:
@@ -253,6 +262,16 @@ def _remove_entries(directory: str, entries: dict[str, int]) -> None:
             # Refused right after the restore means an escaped child locked it; it stays.
             with contextlib.suppress(FileNotFoundError, PermissionError):
                 os.remove(path)
+
+
+def _directories_above(path: str) -> set[str]:
+    """Every directory above ``path``, a relative path in the working directory."""
+    found = set()
+    parent = os.path.dirname(path)
+    while parent:
+        found.add(parent)
+        parent = os.path.dirname(parent)
+    return found
 
 
 class Workspace:
@@ -333,17 +352,19 @@ class Workspace:
             relative = os.path.relpath(error.filename, self.path)
             if relative == os.curdir or error.errno not in _PROGRAM_CAUSED:
                 raise error
-            found[relative] = _unexamined_entry(relative)
+            found[relative] = _unexamined_entry(relative, stat.S_IFDIR)
         return list(found.values())
 
     def reset_to(self, prepared: list[PreparedEntry], inputs: dict[str, str]) -> bool:
         """Return the directory to what :meth:`record` gave: what was added goes, at any depth of the prepared tree,
-        and so does a prepared entry whose type, inode or change time differs; each of ``inputs`` (content by
-        normalized path, as :meth:`record` keys an entry) not found in place is written again, recorded or not, and
-        each prepared directory still in place gets its mode, extended attributes and times back. Whether a prepared
-        entry went, which its writer then writes again. Only prepared directories found in place are listed and
-        nothing under a changed entry is looked at, so no link a program planted is followed and nothing it left makes
-        this raise, short of a prepared directory given more extended attribute names than ``listxattr`` returns."""
+        and so does a prepared entry whose type, inode or change time differs; each prepared directory still in place
+        gets its mode, extended attributes and times back. Each of ``inputs`` (content by normalized path, as
+        :meth:`record` keys an entry) is written again when its recorded entry went or it lies under a directory the
+        record could not list, except one at a directory above another such input, since both cannot exist; any other
+        input stays as the run found it. Whether a prepared entry went, which its writer then writes again. Only
+        prepared directories found in place are listed and nothing under a changed entry is looked at, so no link a
+        program planted is followed and nothing it left makes this raise, short of a prepared directory given more
+        extended attribute names than ``listxattr`` returns."""
         self.restore_owner_access()
         recorded = {entry.path: entry for entry in prepared}
         directories, kept = [""], {""}
@@ -370,9 +391,11 @@ class Workspace:
                 kept.add(path)
             _remove_entries(parent, stale)
         gone = recorded.keys() - kept
-        for path, content in inputs.items():
-            if path not in kept:
-                self.write(path, content)
+        unlisted = {path for path in gone if recorded[path].unlisted}
+        due = {path for path in inputs if path in gone or unlisted & _directories_above(path)}
+        # Of two nested inputs the lower is written: the record held a directory at the upper's path, or never saw it.
+        for path in due - set().union(*map(_directories_above, due)):
+            self.write(path, inputs[path])
         for path in directories:
             if path in kept:
                 _restore_directory(os.path.join(self.path, path), recorded[path])
