@@ -578,9 +578,9 @@ on-policy trainers compose to write the completions record under `save_completio
 under TRL's `log_completions`). `offline/` holds `trainer.py`, `offline_rules.py` (its construction refusals),
 `group_rows.py` (one tokenized row per stored completion, carrying its advantage), `group_sampler.py`,
 `pipeline_loss.py`, `reference.py` (the reference mode, the run-start
-sweep, the checkpoint payload and evaluation reuse), `reference_cache.py` (the storage of its
-frozen-reference scores) and `reference_image_features.py` (the policy pass's image features, handed to a
-reference scored with the adapters off).
+sweep, the checkpoint payload and evaluation reuse) and `reference_cache.py` (the storage of its
+frozen-reference scores). Its image runs encode through the shared `halo/trainers/image_encodes.py`: each
+distinct image of a micro-batch once, and the policy pass's features for a reference scored with the adapters off.
 
 `environmental/` holds the async GRPO trainer, one concern per module: `trainer.py`
 (`DistributedAsyncEnvironmentalGRPOTrainer`: construction, the round entry, `compute_loss`, `log`),

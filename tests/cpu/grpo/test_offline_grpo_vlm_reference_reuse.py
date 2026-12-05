@@ -24,13 +24,14 @@ from transformers import (
 )
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
+from halo.data.vlm_render import UNIQUE_IMAGES_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.module_tree import hidden_state_backbone, media_module_names
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
-from halo.trainers.grpo.offline.reference_image_features import build_reference_image_features
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.image_encodes import build_image_encodes
 from tests.common.offline_grpo import offline_grpo_config
-from tests.common.offline_grpo_vlm import VLM_PROCESSOR, image_group, noise_image, qwen3_vl_policy
+from tests.common.offline_grpo_vlm import VLM_PROCESSOR, image_group, noise_image, qwen3_vl_policy, vlm_rows
 from tests.common.tiny_models import TINY_MINISTRAL3_VLM_FAMILY, TINY_MOE_VLM_FAMILIES, tiny_family_model
 from tests.common.tiny_processors import tiny_processor
 
@@ -39,7 +40,7 @@ PartialState(cpu=True)
 _IMAGE_GROUPS = [image_group(noise_image(seed), rewards=(1.0, -float(seed))) for seed in range(2)]
 _TEXT_GROUP = image_group(None)
 _LORA = LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
-_LOG = "halo.trainers.grpo.offline.reference_image_features"
+_LOG = "halo.trainers.image_encodes"
 
 
 @pytest.fixture(autouse=True)
@@ -128,6 +129,15 @@ def _counted_encodes(trainer) -> list[int]:
     return encodes
 
 
+def _count_encoded_images(model) -> list[int]:
+    """The images of each tower forward, read off the patch grid it takes."""
+    images = []
+    model.model.visual.register_forward_pre_hook(
+        lambda _m, _a, kwargs: images.append(kwargs["grid_thw"].size(0)), with_kwargs=True
+    )
+    return images
+
+
 def _holds_pixels(vision_inputs: dict) -> bool:
     return vision_inputs.get("pixel_values") is not None
 
@@ -168,11 +178,16 @@ def _image_batch(trainer) -> dict:
     return trainer._prepare_inputs(batch)
 
 
+def _zero_pixels(inputs: dict) -> dict:
+    zeroed = inputs | {"pixel_values": torch.zeros_like(inputs["pixel_values"])}
+    if UNIQUE_IMAGES_KEY in inputs:
+        zeroed[UNIQUE_IMAGES_KEY] = _zero_pixels(inputs[UNIQUE_IMAGES_KEY])
+    return zeroed
+
+
 def _with_zero_pixels(batch: dict) -> dict:
-    vision_inputs = batch[VISION_INPUTS_KEY]
-    return batch | {
-        VISION_INPUTS_KEY: vision_inputs | {"pixel_values": torch.zeros_like(vision_inputs["pixel_values"])}
-    }
+    """The batch's pixels zeroed, the distinct images' with them."""
+    return batch | {VISION_INPUTS_KEY: _zero_pixels(batch[VISION_INPUTS_KEY])}
 
 
 def _one_step(tmp_path, *, reuse: bool, chunked: bool, gradient_checkpointing: bool):
@@ -183,9 +198,8 @@ def _one_step(tmp_path, *, reuse: bool, chunked: bool, gradient_checkpointing: b
     model = qwen3_vl_policy(processor)
     calls = _count_tower_children(model)
     trainer = _trainer(tmp_path, model, processor, chunked=chunked, gradient_checkpointing=gradient_checkpointing)
-    assert trainer._reference_image_features is not None, "a LoRA image run with kl_beta installs the reuse"
-    if not reuse:
-        trainer._reference_image_features = None
+    assert trainer._image_encodes._reuses, "a LoRA image run with kl_beta installs the reuse"
+    trainer._image_encodes._reuses = reuse
     _perturb(trainer.model, "lora_B")
     spy = _Spy(trainer, calls)
     gradients = _KeepGradients()
@@ -241,9 +255,8 @@ def test_evaluate_encodes_each_image_batch_once(tmp_path):
         trainer = _trainer(
             tmp_path / str(reuse), model, processor, eval_groups=[*_IMAGE_GROUPS, _TEXT_GROUP, *_IMAGE_GROUPS]
         )
-        assert trainer._reference_image_features is not None
-        if not reuse:
-            trainer._reference_image_features = None
+        assert trainer._image_encodes._reuses
+        trainer._image_encodes._reuses = reuse
         _perturb(trainer.model, "lora_B")
         spy = _Spy(trainer, calls)
         metrics = trainer.evaluate()
@@ -282,7 +295,7 @@ def test_dropout_in_the_tower_keeps_the_second_encode_while_training(tmp_path, a
     calls = _count_tower_children(model)
     encodes = _record_encodes(model)
     trainer = _trainer(tmp_path, model, processor, disable_dropout=disable_dropout)
-    assert trainer._reference_image_features is not None
+    assert trainer._image_encodes._reuses
     spy = _Spy(trainer, calls)
     batch = _image_batch(trainer)
 
@@ -331,7 +344,7 @@ def test_an_adapted_tower_keeps_the_second_encode(tmp_path, caplog, peft_config,
     encodes = _record_encodes(model)
     with caplog.at_level(logging.INFO, logger=_LOG):
         trainer = _trainer(tmp_path, model, processor, peft_config=peft_config)
-    assert trainer._reference_image_features is None
+    assert not trainer._image_encodes._reuses
     assert f"an adapter sits on base_model.model.model.{adapted}" in caplog.text
     _perturb(trainer.model, marker)
     batch = _image_batch(trainer)
@@ -350,59 +363,68 @@ def test_an_adapted_tower_keeps_the_second_encode(tmp_path, caplog, peft_config,
     assert torch.equal(reference, expected)
 
 
-@pytest.mark.parametrize(
-    ("peft", "kl_beta", "is_vlm"),
-    [(True, 0.1, False), (False, 0.1, True), (True, 0.0, True)],
-    ids=["text_run", "full_fine_tune_sweep", "kl_beta_0"],
-)
-def test_a_run_without_a_live_adapters_off_reference_installs_nothing(tmp_path, peft, kl_beta, is_vlm):
-    """A text run has no images, a full fine-tune sweeps its reference at construction, and kl_beta 0 scores no
-    reference: hooks on the backbone would only cost."""
+def test_a_text_run_installs_nothing(tmp_path):
     processor = tiny_processor(VLM_PROCESSOR)
     model = qwen3_vl_policy(processor)
     backbone = model.model
     hooks = len(backbone._forward_pre_hooks), len(backbone._forward_hooks)
     groups = [{"prompt": "Describe the image .", "completions": ["A square of noise .", "noise ."], "rewards": [1, 0]}]
-    trainer = _trainer(
-        tmp_path,
-        model,
-        processor,
-        peft_config=_LORA if peft else None,
-        kl_beta=kl_beta,
-        is_vlm=is_vlm,
-        train_groups=_IMAGE_GROUPS if is_vlm else groups,
-    )
-    assert trainer._reference_image_features is None
+    trainer = _trainer(tmp_path, model, processor, is_vlm=False, train_groups=groups)
+    assert trainer._image_encodes is None
     assert (len(backbone._forward_pre_hooks), len(backbone._forward_hooks)) == hooks
 
 
-def test_a_native_expert_lora_run_installs_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("peft", "kl_beta"), [(False, 0.1), (True, 0.0)], ids=["full_fine_tune_sweep", "kl_beta_0"])
+def test_a_run_without_a_live_adapters_off_reference_keeps_no_features(tmp_path, caplog, peft, kl_beta):
+    """A full fine-tune sweeps its reference at construction and kl_beta 0 scores none, so no pass reads the policy's
+    features; the distinct images are still encoded once."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        trainer = _trainer(
+            tmp_path, qwen3_vl_policy(processor), processor, peft_config=_LORA if peft else None, kl_beta=kl_beta
+        )
+    assert not trainer._image_encodes._reuses
+    assert "distinct images once" in caplog.text and "The reference" not in caplog.text, caplog.text
+
+
+def _repeated_image_batch(trainer, processor) -> dict:
+    """Both rows of one image group, so the batch holds its image twice."""
+    rows = vlm_rows(processor, [_IMAGE_GROUPS[0]])
+    return trainer._prepare_inputs(trainer.data_collator([rows[0], rows[1]]))
+
+
+def test_a_native_expert_lora_run_encodes_its_reference_from_pixels(tmp_path, monkeypatch):
     """Native expert LoRA scores its reference on a separately loaded base, whose backbone the policy's hooks never
-    see: the policy pass would keep features no reference forward reads, and every step would raise."""
+    see: the reference keeps the batch's pixel_values while the policy encodes the distinct images once."""
     # The distributed setup refuses expert_lora on a model with no expert layer; the reference is chosen before it.
     monkeypatch.setattr(OfflineGRPOTrainer, "_configure_distributed_modes", lambda self: None)
     processor = tiny_processor(VLM_PROCESSOR)
-    model = qwen3_vl_policy(processor)
-    backbone = model.model
-    hooks = len(backbone._forward_pre_hooks), len(backbone._forward_hooks)
+    reference = qwen3_vl_policy(processor).eval()
+    reference_images = _count_encoded_images(reference)
     trainer = _trainer(
         tmp_path,
-        model,
+        qwen3_vl_policy(processor),
         processor,
         peft_config=None,
-        ref_model=qwen3_vl_policy(processor).eval(),
+        ref_model=reference,
         parallelism_config=ParallelismConfig(expert_lora=ExpertLoraSpec(r=2, alpha=4)),
     )
     assert trainer.ref_model is not None and not trainer._precompute_reference, "not the live-base reference mode"
-    assert trainer._reference_image_features is None
-    assert (len(backbone._forward_pre_hooks), len(backbone._forward_hooks)) == hooks
+    assert not trainer._image_encodes._reuses
+    policy_images = _count_encoded_images(trainer.model)
+    batch = _repeated_image_batch(trainer, processor)
+    for _ in range(2):
+        trainer.compute_loss(trainer.model, batch)
+    # The first image forward encodes every row's images, to learn the layout the distinct images take.
+    assert policy_images == [2, 1], "the policy encodes each distinct image once"
+    assert reference_images == [2, 2]
 
 
 def _recorded_policy_pass(tmp_path):
     processor = tiny_processor(VLM_PROCESSOR)
     trainer = _trainer(tmp_path, qwen3_vl_policy(processor), processor)
-    features = trainer._reference_image_features
-    assert features is not None
+    features = trainer._image_encodes
+    assert features._reuses
     ids, mask, keep, vision_inputs = trainer._joined_rows(_image_batch(trainer))
     with features.recording():
         trainer._get_per_token_logps(trainer.model, ids, mask, keep, vision_inputs)
@@ -415,7 +437,7 @@ def test_each_reference_forward_takes_the_features_of_its_own_policy_forward(tmp
     processor = tiny_processor(VLM_PROCESSOR)
     trainer = _trainer(tmp_path, qwen3_vl_policy(processor), processor)
     _perturb(trainer.model, "lora_B")
-    features = trainer._reference_image_features
+    features = trainer._image_encodes
     batches = [trainer._joined_rows(trainer._prepare_inputs(batch)) for batch in trainer.get_train_dataloader()]
     assert len(batches) == 2 and all(_holds_pixels(rows[3]) for rows in batches)
     with torch.no_grad():
@@ -538,7 +560,7 @@ def test_a_backbone_that_returns_no_image_outputs_keeps_the_second_encode(tmp_pa
     hidden_state_backbone(model).register_forward_hook(_without_image_outputs, prepend=True)
     calls = _count_tower_children(model)
     trainer = _trainer(tmp_path, model, processor)
-    assert trainer._reference_image_features is not None
+    assert trainer._image_encodes._reuses
     spy = _Spy(trainer, calls)
     with caplog.at_level(logging.INFO, logger=_LOG):
         trainer.train()
@@ -559,10 +581,11 @@ def test_q_and_v_targets_reach_a_pixtral_or_siglip_tower_by_suffix(caplog, famil
     torch.manual_seed(0)
     adapted = get_peft_model(tiny_family_model(family), _LORA)
     with caplog.at_level(logging.INFO, logger=_LOG):
-        assert build_reference_image_features(adapted) is None, tower
+        assert not build_image_encodes(adapted, reference_reads_policy=True)._reuses, tower
     assert "an adapter sits on" in caplog.text and "vision_tower" in caplog.text, caplog.text
     language_only = LoraConfig(r=2, lora_alpha=4, target_modules=r".*language_model.*\.(q_proj|v_proj)")
-    assert build_reference_image_features(get_peft_model(tiny_family_model(family), language_only)) is not None, tower
+    language_adapted = get_peft_model(tiny_family_model(family), language_only)
+    assert build_image_encodes(language_adapted, reference_reads_policy=True)._reuses, tower
 
 
 def _tiny_idefics(version: int) -> nn.Module:
@@ -586,24 +609,25 @@ def _tiny_idefics(version: int) -> nn.Module:
 def test_a_saved_connector_keeps_the_second_encode(caplog, version):
     """Idefics2's and Idefics3's projector is their connector, which no tower or projector name spells. Saved beside
     adapters kept on the language model, it changes with the adapters off, so the reference encodes again; the same
-    adapters and a saved head install."""
+    adapters with a saved head take the policy's features."""
     language_only = r".*text_model.*\.(q_proj|v_proj)"
     saved = LoraConfig(r=2, lora_alpha=4, target_modules=language_only, modules_to_save=["connector"])
     with caplog.at_level(logging.INFO, logger=_LOG):
-        assert build_reference_image_features(get_peft_model(_tiny_idefics(version), saved)) is None
+        encodes = build_image_encodes(get_peft_model(_tiny_idefics(version), saved), reference_reads_policy=True)
+    assert not encodes._reuses
     assert "an adapter sits on base_model.model.model.connector," in caplog.text, caplog.text
     head = LoraConfig(r=2, lora_alpha=4, target_modules=language_only, modules_to_save=["lm_head"])
-    assert build_reference_image_features(get_peft_model(_tiny_idefics(version), head)) is not None
+    assert build_image_encodes(get_peft_model(_tiny_idefics(version), head), reference_reads_policy=True)._reuses
 
 
-def test_a_backbone_naming_no_language_model_installs_nothing(caplog):
+def test_a_backbone_naming_no_language_model_keeps_the_second_encode(caplog):
     """Where get_decoder() answers the multimodal model itself, nothing tells the image path from the text path, so
     the reference encodes again."""
     adapted = get_peft_model(_tiny_idefics(3), LoraConfig(r=2, lora_alpha=4, target_modules=r".*text_model.*\.q_proj"))
     backbone = hidden_state_backbone(adapted)
     backbone.get_decoder = lambda: backbone
     with caplog.at_level(logging.INFO, logger=_LOG):
-        assert build_reference_image_features(adapted) is None
+        assert not build_image_encodes(adapted, reference_reads_policy=True)._reuses
     assert "names no language model apart from itself" in caplog.text, caplog.text
 
 
@@ -611,7 +635,7 @@ def test_mlp_targets_reach_idefics2s_connector(caplog):
     """Idefics2's connector projects through gate_proj, up_proj and down_proj, so MLP targets adapt it too."""
     mlp = LoraConfig(r=2, lora_alpha=4, target_modules=["gate_proj", "up_proj", "down_proj"])
     with caplog.at_level(logging.INFO, logger=_LOG):
-        assert build_reference_image_features(get_peft_model(_tiny_idefics(2), mlp)) is None
+        assert not build_image_encodes(get_peft_model(_tiny_idefics(2), mlp), reference_reads_policy=True)._reuses
     assert "an adapter sits on base_model.model.model.connector.modality_projection" in caplog.text, caplog.text
 
 
@@ -621,7 +645,7 @@ def test_a_backbone_that_takes_no_features_installs_nothing(tmp_path, caplog):
     model = tiny_family_model(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"])
     with caplog.at_level(logging.INFO, logger=_LOG):
         trainer = _trainer(tmp_path, model, tiny_processor("nemotron_h_omni"))
-    assert trainer._reference_image_features is None
+    assert trainer._image_encodes is None
     assert "takes no mm_encoder_outputs" in caplog.text
 
 

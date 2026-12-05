@@ -19,10 +19,13 @@ from datasets import Dataset
 from peft import LoraConfig
 from transformers import Trainer
 
+from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
+from halo.data.vlm_render import UNIQUE_IMAGES_KEY
 from halo.distributed import fsdp, mesh
 from halo.models.introspection.module_tree import hidden_state_backbone, media_module_names
 from halo.trainers.grpo.offline import trainer as offline_trainer
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.image_encodes import build_image_encodes
 from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import offline_grpo_config
 from tests.common.offline_grpo_vlm import VLM_PROCESSOR, image_group, noise_image, qwen3_vl_policy, vlm_rows
@@ -44,6 +47,12 @@ _CASES = {
     # FSDP2's bf16 policy casts pixel_values to a new tensor at every forward, so the two passes never share one.
     "full-zero2-bf16": {"chunked": False, "reshard": False, "checkpointing": False, "bf16": True},
     "chunked-zero2-bf16": {"chunked": True, "reshard": False, "checkpointing": False, "bf16": True},
+}
+# The same runs with the reuse on, the image rank's two rows of one group encoding their image once or twice.
+_UNIQUE_CASES = {
+    "full-zero2": _CASES["full-zero2"],
+    "chunked-zero3-checkpointing": _CASES["chunked-zero3-checkpointing"],
+    "chunked-zero2-bf16": _CASES["chunked-zero2-bf16"],
 }
 
 
@@ -73,7 +82,11 @@ def _trainer(rank: int, output_dir: str, case: dict, processor, *, reuse: bool) 
     parallelism = make_parallelism_config(
         world_size=WORLD, gpus_per_node=WORLD, rank=rank, fsdp_reshard_after_forward=case["reshard"]
     )
-    without_reuse = patch.object(offline_trainer, "build_reference_image_features", return_value=None)
+    without_reuse = patch.object(
+        offline_trainer,
+        "build_image_encodes",
+        lambda model, reference_reads_policy: build_image_encodes(model, reference_reads_policy=False),
+    )
     with (
         patch.object(fsdp, "build_dp_mesh", partial(mesh.build_dp_mesh, device_type="cpu")),
         nullcontext() if reuse else without_reuse,
@@ -111,9 +124,12 @@ def _step(trainer: OfflineGRPOTrainer, batch: dict) -> tuple[float, dict[str, to
 
 
 def _counted_encodes(trainer: OfflineGRPOTrainer) -> list[int]:
+    """The images of each tower forward, read off the patch grid it takes."""
     encodes = []
     tower = trainer.model.get_submodule(media_module_names(trainer.model)[0])
-    tower.register_forward_hook(lambda *_: encodes.append(1))
+    tower.register_forward_pre_hook(
+        lambda _m, _a, kwargs: encodes.append(kwargs["grid_thw"].size(0)), with_kwargs=True
+    )
     return encodes
 
 
@@ -122,6 +138,16 @@ def _blind_reference_pixels(_module, args, kwargs):
     if torch.is_grad_enabled() or kwargs.get("pixel_values") is None:
         return None
     return args, {**kwargs, "pixel_values": torch.zeros_like(kwargs["pixel_values"])}
+
+
+def _with_zero_distinct_pixels(batch: dict) -> dict:
+    """The image rank's distinct images zeroed; a text rank's batch holds none."""
+    vision_inputs = batch[VISION_INPUTS_KEY]
+    if UNIQUE_IMAGES_KEY not in vision_inputs:
+        return batch
+    distinct = vision_inputs[UNIQUE_IMAGES_KEY]
+    zeroed = distinct | {"pixel_values": torch.zeros_like(distinct["pixel_values"])}
+    return batch | {VISION_INPUTS_KEY: vision_inputs | {UNIQUE_IMAGES_KEY: zeroed}}
 
 
 def _largest_difference(first: dict, second: dict) -> float:
@@ -142,20 +168,31 @@ def _reduced(values: list[float], op: dist.ReduceOp) -> list[float]:
     return tensor.tolist()
 
 
-def _worker(rank: int, out: str, case: dict) -> None:
+def _worker(rank: int, out: str, case: dict, unique: bool) -> None:
+    """With ``unique``, both runs reuse the policy's features and the second encodes every row's image; a no-grad
+    forward first learns the layout of the family's features. Without it, the second run's reference encodes
+    again."""
     processor = tiny_processor(VLM_PROCESSOR)
     group = image_group(noise_image(0)) if rank == IMAGE_RANK else image_group(None)
     rows = vlm_rows(processor, [group])
-    steps, encodes = {}, {}
-    for reuse in (True, False):
-        trainer = _trainer(rank, os.path.join(out, f"run-{reuse}"), case, processor, reuse=reuse)
-        counted = _counted_encodes(trainer)
+    steps, encodes, trainers, batches = {}, {}, {}, {}
+    for on in (True, False):
+        trainer = _trainer(rank, os.path.join(out, f"run-{on}"), case, processor, reuse=on or unique)
+        trainer.data_collator.encode_unique_images = unique and on
         batch = trainer.data_collator([rows[0], rows[1]])
-        steps[reuse] = _step(trainer, batch)
-        encodes[reuse] = len(counted)
-    # The control: the reference given other pixels must move the step, or the match below proves nothing.
-    hidden_state_backbone(trainer.model).register_forward_pre_hook(_blind_reference_pixels, with_kwargs=True)
-    _, blind_grads = _step(trainer, batch)
+        if unique:
+            with torch.no_grad():
+                trainer.compute_loss(trainer.model, trainer._prepare_inputs(batch))
+        counted = _counted_encodes(trainer)
+        steps[on] = _step(trainer, batch)
+        encodes[on] = list(counted)
+        trainers[on], batches[on] = trainer, batch
+    # The control: the images given other pixels must move the step, or the match below proves nothing.
+    if unique:
+        _, blind_grads = _step(trainers[True], _with_zero_distinct_pixels(batches[True]))
+    else:
+        hidden_state_backbone(trainer.model).register_forward_pre_hook(_blind_reference_pixels, with_kwargs=True)
+        _, blind_grads = _step(trainer, batch)
 
     (loss_on, grads_on), (loss_off, grads_off) = steps[True], steps[False]
     loss_error = abs(loss_on - loss_off)
@@ -163,7 +200,7 @@ def _worker(rank: int, out: str, case: dict) -> None:
     smallest_grad = min(
         (float(grad.abs().max()) if grad is not None else 0.0 for grad in grads_on.values()), default=0.0
     )
-    moved = _largest_difference(blind_grads, grads_off)
+    moved = _largest_difference(blind_grads, grads_on if unique else grads_off)
     (worst,) = _reduced([error], dist.ReduceOp.MAX)
     # A missing or non-finite gradient counts as no movement, so it cannot pass as the control.
     least_grad, least_moved, least_compared = _reduced(
@@ -182,19 +219,31 @@ def _worker(rank: int, out: str, case: dict) -> None:
         )
 
 
+def _check(tmp_path, expected_encodes: list[list[int]]) -> None:
+    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(WORLD)]
+    for rank, result in enumerate(results):
+        assert result["encodes"] == (expected_encodes if rank == IMAGE_RANK else [[], []]), (rank, result)
+    result = results[0]
+    assert result["least_compared"] > 0, "no adapter took a gradient to compare"
+    assert result["least_grad"] > 0, "an adapter's reduced gradient is zero on some rank"
+    assert result["least_moved"] > 0, "the pixels never reached the step's gradient"
+    assert result["worst"] == 0.0, result
+
+
 @pytest.mark.parametrize("case", list(_CASES))
 def test_an_image_rank_and_a_text_rank_reuse_the_policys_image_features(tmp_path, case):
     """A reuse that loses a hook under the wrap encodes twice; one that hands the reference other features, or skips a
     reduce on one rank, moves a gradient or hangs past the harness's timeout."""
-    run_gloo_ranks(_worker, WORLD, str(tmp_path), _CASES[case], pg_timeout=PG_TIMEOUT)
-    results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(WORLD)]
-    for rank, result in enumerate(results):
-        assert result["encodes"] == ([1, 2] if rank == IMAGE_RANK else [0, 0]), (rank, result)
-    result = results[0]
-    assert result["least_compared"] > 0, "no adapter took a gradient to compare"
-    assert result["least_grad"] > 0, "an adapter's reduced gradient is zero on some rank"
-    assert result["least_moved"] > 0, "the reference's pixels never reached the step's gradient"
-    assert result["worst"] == 0.0, result
+    run_gloo_ranks(_worker, WORLD, str(tmp_path), _CASES[case], False, pg_timeout=PG_TIMEOUT)
+    _check(tmp_path, [[2], [2, 2]])
+
+
+@pytest.mark.parametrize("case", list(_UNIQUE_CASES))
+def test_an_image_rank_and_a_text_rank_encode_each_distinct_image_once(tmp_path, case):
+    """The image rank's two rows of one group take their image encoded once, under the wrap and its bf16 cast, and the
+    step's loss and every reduced gradient stay those of the encode over both rows."""
+    run_gloo_ranks(_worker, WORLD, str(tmp_path), _UNIQUE_CASES[case], True, pg_timeout=PG_TIMEOUT)
+    _check(tmp_path, [[1], [2]])
 
 
 if __name__ == "__main__":

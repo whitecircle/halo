@@ -45,6 +45,7 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPODataCollatorWithPadding,
     OfflineGRPOVLMDataCollatorWithPadding,
 )
+from halo.data.vlm_render import split_unique_images
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
@@ -84,11 +85,8 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
-from halo.trainers.grpo.offline.reference_image_features import (
-    ReferenceImageFeatures,
-    build_reference_image_features,
-)
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
+from halo.trainers.image_encodes import ImageEncodes, build_image_encodes
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -125,8 +123,8 @@ class OfflineGRPOTrainer(
         "ref_logps": ("positive", "negative"),
         "ref_logps_unclamped": ("negative",),
     }
-    # Set at construction where a reference scored with the adapters off can take the policy pass's image features.
-    _reference_image_features: ReferenceImageFeatures | None = None
+    # Set at construction on an image run whose multimodal model takes its image features as mm_encoder_outputs.
+    _image_encodes: ImageEncodes | None = None
 
     def __init__(
         self,
@@ -253,8 +251,12 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
-        if is_vlm and self.beta != 0.0 and not self._precompute_reference and self.ref_model is None:
-            self._reference_image_features = build_reference_image_features(self.accelerator.unwrap_model(self.model))
+        if is_vlm:
+            self._image_encodes = build_image_encodes(
+                self.accelerator.unwrap_model(self.model),
+                reference_reads_policy=self.beta != 0.0 and not self._precompute_reference and self.ref_model is None,
+            )
+            self.data_collator.encode_unique_images = self._image_encodes is not None
         self._finish_offline_init(train_dataset, eval_dataset)
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
@@ -382,8 +384,8 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        image_features = self._reference_image_features
-        with image_features.recording() if image_features else nullcontext():
+        image_encodes = self._image_encodes
+        with image_encodes.recording() if image_encodes else nullcontext():
             logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
         ref_logps = None
@@ -396,7 +398,7 @@ class OfflineGRPOTrainer(
                 with (
                     torch.no_grad(),
                     self._reference_policy() as reference,
-                    image_features.replaying() if image_features else nullcontext(),
+                    image_encodes.replaying() if image_encodes else nullcontext(),
                 ):
                     ref_logps = self._get_per_token_logps(
                         reference, input_ids, attention_mask, logits_to_keep, vision_inputs
@@ -466,7 +468,14 @@ class OfflineGRPOTrainer(
         return input_ids, attention_mask, completion_ids.size(1), batch.get(VISION_INPUTS_KEY, {})
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision_inputs):
-        if self._scores_full_logits:
+        """A batch's distinct images reach the policy's hooks; a separate reference model encodes every row's."""
+        unique_images, vision_inputs = split_unique_images(vision_inputs)
+        encodes = self._image_encodes if unique_images is not None and model is not self.ref_model else None
+        with encodes.encoding(unique_images) if encodes else nullcontext():
+            if not self._scores_full_logits:
+                return self._chunked_completion_logps(
+                    model, input_ids, attention_mask, logits_to_keep, vision_inputs=vision_inputs
+                )[0]
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids,
@@ -474,16 +483,8 @@ class OfflineGRPOTrainer(
                 logits_to_keep=logits_to_keep + 1,
                 **vision_inputs,
             ).logits
-            logits = logits[:, :-1, :]  # (B, L-1, V)
-
-            input_ids = input_ids[:, -logits_to_keep:]
-            logits = logits[:, -logits_to_keep:]
-            selected_logps = selective_log_softmax(logits, input_ids)
-        else:
-            selected_logps, _ = self._chunked_completion_logps(
-                model, input_ids, attention_mask, logits_to_keep, vision_inputs=vision_inputs
-            )
-        return selected_logps
+        logits = logits[:, :-1, :]  # (B, L-1, V)
+        return selective_log_softmax(logits[:, -logits_to_keep:], input_ids[:, -logits_to_keep:])
 
     @property
     def _scores_full_logits(self) -> bool:

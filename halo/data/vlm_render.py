@@ -1,5 +1,5 @@
-"""VLM render primitives: the chat render, the processor call, the over-length refusal, image decoding and
-the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
+"""VLM render primitives: the chat render, the processor call and its pass over a batch's distinct images, the
+over-length refusal, image decoding and the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
 
 import base64
 import dataclasses
@@ -7,6 +7,7 @@ import io
 import json
 from typing import Any, get_type_hints
 
+import torch
 from datasets import Features, Sequence, Value
 from PIL import Image
 
@@ -41,6 +42,9 @@ VLM_OUTPUT_FEATURES = Features(
 
 # Per-token processor tensors (M-RoPE): padded and swapped with ``input_ids``, never row-major concatenated.
 SEQUENCE_ALIGNED_VISION_KEYS = frozenset({"mm_token_type_ids", "token_type_ids"})
+# A batch's distinct images, processed once each beside the row-order inputs, and their positions per image slot.
+UNIQUE_IMAGES_KEY = "unique_images"
+IMAGE_SLOTS_KEY = "image_slots"
 # The history message key holding, as JSON text, every key the message carries beside its role and content (tool calls,
 # reasoning, a tool reply's call id and name): the mapped schema pins one struct for every message, which would drop a
 # key it does not name, and JSON text keeps a call's arguments exact.
@@ -143,6 +147,44 @@ def run_vlm_processor(processor, texts, row_images, **overrides):
         raise ValueError(
             "Processor raised StopIteration — the text's image placeholder count does not match the provided images."
         ) from exc
+
+
+def process_unique_images(
+    processor, texts: list[str], row_images: list[list], row_keys: list[str]
+) -> dict[str, torch.Tensor] | None:
+    """The processor's image tensors over each distinct image list of the batch once, rows of one key holding the same
+    list, and under :data:`IMAGE_SLOTS_KEY` each row's images in order as their positions among the distinct images.
+    ``None`` where no two rows hold the same list. A row's text only carries its placeholders to the processor."""
+    first_slot: dict[str, int] = {}
+    distinct: list[int] = []
+    distinct_images = 0
+    slots: list[int] = []
+    for row, (images, key) in enumerate(zip(row_images, row_keys, strict=True)):
+        if not images:
+            continue
+        if key not in first_slot:
+            first_slot[key] = distinct_images
+            distinct.append(row)
+            distinct_images += len(images)
+        slots.extend(range(first_slot[key], first_slot[key] + len(images)))
+    if len(distinct) == sum(bool(images) for images in row_images):
+        return None
+    encoded = run_vlm_processor(
+        processor, [texts[row] for row in distinct], [row_images[row] for row in distinct], padding=True
+    )
+    images = {
+        key: value
+        for key, value in encoded.items()
+        if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS
+    }
+    return {**images, IMAGE_SLOTS_KEY: torch.tensor(slots)}
+
+
+def split_unique_images(vision_inputs: dict[str, Any]) -> tuple[dict[str, torch.Tensor] | None, dict[str, Any]]:
+    """``vision_inputs``' distinct images under :data:`UNIQUE_IMAGES_KEY`, if any, and the model's inputs without
+    them."""
+    rest = {key: value for key, value in vision_inputs.items() if key != UNIQUE_IMAGES_KEY}
+    return vision_inputs.get(UNIQUE_IMAGES_KEY), rest
 
 
 def reject_over_length_vlm_batch(encoded, max_length: int | None, subject: str) -> None:
