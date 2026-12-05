@@ -3,7 +3,9 @@
 Each stub scores tokens through its own table, so a dropped term or unshifted labels miss the independent oracle."""
 
 import contextlib
+import copy
 import dataclasses
+import functools
 import inspect
 import sys
 import types
@@ -13,6 +15,7 @@ from unittest import mock
 import pytest
 import torch
 from peft import LoraConfig
+from tokenizers import decoders, normalizers
 from torch import nn
 from torch.nn.functional import cross_entropy, log_softmax, softmax
 from transformers import Trainer
@@ -21,6 +24,7 @@ import halo.kernels.logprobs as logprob_kernels
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
 import scripts.training.distillation.teacher_distill as teacher_distill_script
 from halo.configs.distillation import TeacherDistillationConfig
+from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints.model_setup import PolicyLoad
 from halo.entrypoints.script import ScriptContext
@@ -33,8 +37,9 @@ from halo.trainers.distillation.divergences import (
     teacher_topk_loss,
 )
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
-from tests.common.models import QWEN3_0_6B
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from halo.trainers.distillation.uld import uld_terms
+from tests.common.models import GLM4_FLASH, QWEN3_0_6B
+from tests.common.tiny_models import TINY_MOE_FAMILIES, byte_fallback_tokenizer, tiny_family_model
 from tests.common.tokenizers import load_cached_tokenizer
 
 VOCAB = 11
@@ -58,6 +63,7 @@ class _TokenTableModel(nn.Module):
         self.table = nn.Parameter(torch.randn(VOCAB, rows, generator=torch.Generator().manual_seed(seed)))
         self.config = types.SimpleNamespace(get_text_config=lambda: types.SimpleNamespace(vocab_size=rows))
         self.device = torch.device("cpu")
+        self.generation_config = None
 
     def forward(self, input_ids, attention_mask=None, use_cache=None):
         self.last_logits = self.table[input_ids]
@@ -88,7 +94,7 @@ _LOSS_KNOBS = (
 def _args(**overrides) -> types.SimpleNamespace:
     """The ``TeacherDistillationConfig`` loss knobs the constructor reads, at their defaults unless overridden."""
     defaults = {f.name: f.default for f in dataclasses.fields(TeacherDistillationConfig) if f.name in _LOSS_KNOBS}
-    return types.SimpleNamespace(**{**defaults, **overrides})
+    return types.SimpleNamespace(**{**defaults, "remove_unused_columns": True, **overrides})
 
 
 def _trainer(distill_loss="kl_divergence", *, apply_hard_labels=False, alpha=ALPHA, peft_casted=False):
@@ -144,9 +150,22 @@ def _oracle(trainer, *, gate: bool = False, slim: bool = False):
     return ALPHA * distill + (1 - ALPHA) * clm, distill, clm
 
 
-def _construct(args, *, peft_config=None, teacher_model=None, compared_width=None, student_rows=VOCAB):
+def _rows_config(rows: int) -> types.SimpleNamespace:
+    return types.SimpleNamespace(get_text_config=lambda: types.SimpleNamespace(vocab_size=rows))
+
+
+def _construct(
+    args,
+    *,
+    peft_config=None,
+    teacher_model=None,
+    compared_width=None,
+    student_rows=VOCAB,
+    tokenizer=None,
+    teacher_tokenizer=None,
+):
     student = nn.Linear(2, 2)
-    student.config = types.SimpleNamespace(get_text_config=lambda: types.SimpleNamespace(vocab_size=student_rows))
+    student.config = _rows_config(student_rows)
 
     def init_config(self, kwargs, **explicit):
         self.parallelism_config = explicit["parallelism_config"]
@@ -161,13 +180,14 @@ def _construct(args, *, peft_config=None, teacher_model=None, compared_width=Non
         mock.patch.object(
             teacher_distillation, "place_frozen_scorer", return_value=(compared_width, torch.device("cpu"))
         ),
+        mock.patch.object(teacher_distillation, "place_and_freeze", return_value=torch.device("cpu")),
     ):
         return DistributedTeacherDistillationTrainer(
             student_model=student,
             teacher_model=teacher_model if teacher_model is not None else nn.Linear(2, 2),
-            teacher_tokenizer=_Tokenizer(TOKENS),
+            teacher_tokenizer=teacher_tokenizer or _Tokenizer(TOKENS),
             args=args,
-            processing_class=_Tokenizer(TOKENS),
+            processing_class=tokenizer or _Tokenizer(TOKENS),
             peft_config=peft_config,
             parallelism_config=ParallelismConfig(),
         )
@@ -373,9 +393,13 @@ class _TeacherWeightsLoaded(Exception):
     """Raised by the stubbed teacher weight load: the script got past every check before it."""
 
 
-def _run_teacher_script(tmp_path, teacher_tokens, extra_yaml=""):
+def _run_teacher_script(
+    tmp_path, teacher_tokens, extra_yaml="", *, tokenizer=None, teacher_tokenizer=None, rows=VOCAB, **extra_stubs
+):
     """Drive the script's ``main()`` with every load stubbed, the teacher's tokenizer and config included."""
-    student = _TokenTableModel(seed=0)
+    student = _TokenTableModel(seed=0, rows=rows)
+    tokenizer = tokenizer or _Tokenizer(TOKENS)
+    teacher_tokenizer = teacher_tokenizer or _Tokenizer(teacher_tokens)
     stubs = {
         "init_training_script": lambda *a, **k: ScriptContext(
             parallelism_config=ParallelismConfig(),
@@ -386,14 +410,15 @@ def _run_teacher_script(tmp_path, teacher_tokens, extra_yaml=""):
         ),
         "load_script_datasets": lambda *a, **k: (None, False),
         "resolve_vlm_run": lambda *a, **k: False,
-        "load_policy_model": lambda *a, **k: PolicyLoad(student, _Tokenizer(TOKENS), _Tokenizer(TOKENS), False),
+        "load_policy_model": lambda *a, **k: PolicyLoad(student, tokenizer, tokenizer, False),
         "apply_max_length": lambda config, args, model, tokenizer: tokenizer,
         "install_resolved_tokenizer": lambda processing_class, tokenizer: tokenizer,
         "apply_text_path_padding_side": lambda *a, **k: None,
         "configure_adapter_training": lambda *a, **k: None,
-        "AutoTokenizer": types.SimpleNamespace(from_pretrained=lambda *a, **k: _Tokenizer(teacher_tokens)),
+        "AutoTokenizer": types.SimpleNamespace(from_pretrained=lambda *a, **k: teacher_tokenizer),
         "AutoConfig": types.SimpleNamespace(from_pretrained=lambda *a, **k: student.config),
         "_load_distill_teacher": mock.Mock(side_effect=_TeacherWeightsLoaded),
+        **extra_stubs,
     }
     config = tmp_path / "config.yaml"
     config.write_text(
@@ -412,7 +437,7 @@ def _run_teacher_script(tmp_path, teacher_tokens, extra_yaml=""):
 
 def test_the_script_refuses_a_teacher_tokenizer_before_any_teacher_weight_loads(tmp_path):
     """A wrong-family teacher must not be downloaded and loaded on every rank before it is refused."""
-    with pytest.raises(ValueError, match="disagree on"):
+    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld, which compares"):
         _run_teacher_script(tmp_path, {**TOKENS, "t1": 2, "t2": 1})
     with pytest.raises(_TeacherWeightsLoaded):
         _run_teacher_script(tmp_path, TOKENS)
@@ -436,6 +461,154 @@ def test_the_text_collator_keeps_the_real_eos_label_when_pad_is_eos():
     labels = collator(rows)["labels"]
     assert labels[:, -1].tolist() == [tokenizer.eos_token_id, LABEL_IGNORE_INDEX]
     assert labels[1, 1].item() == tokenizer.eos_token_id
+
+
+# Rows past every real tokenizer used below, so no width check fires on the stub models.
+_REAL_ROWS = 160_000
+
+
+def _qwen_and_glm():
+    return load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(GLM4_FLASH)
+
+
+def test_an_aligned_group_run_reaches_the_teacher_load_only_with_a_teacher_of_another_tokenizer(tmp_path):
+    qwen, glm = _qwen_and_glm()
+    run = functools.partial(
+        _run_teacher_script, tmp_path, TOKENS, "distill_loss: uld\n", tokenizer=qwen, rows=_REAL_ROWS
+    )
+    with pytest.raises(ValueError, match="The teacher's tokenizer has the student's vocabulary"):
+        run(teacher_tokenizer=qwen)
+    student_load = mock.Mock(side_effect=AssertionError("the student loaded before the teacher tokenizer's refusal"))
+    with pytest.raises(ValueError, match="The teacher tokenizer .* is not a fast ByteLevel BPE"):
+        run(teacher_tokenizer=_Tokenizer(TOKENS), load_policy_model=student_load)
+    with pytest.raises(ValueError, match=f"The student has vocab_size={VOCAB} logit rows and its tokenizer"):
+        run(teacher_tokenizer=glm, rows=VOCAB)
+    with pytest.raises(_TeacherWeightsLoaded):
+        run(teacher_tokenizer=glm)
+
+
+@pytest.mark.parametrize(
+    ("normalizer", "match"),
+    [
+        (normalizers.NFD(), r"different forms \['NFC', 'NFD'\]"),
+        (normalizers.NFKC(), "The teacher tokenizer .* normalizes Unicode to NFKC, a compatibility form"),
+    ],
+    ids=["other-form", "compatibility-form"],
+)
+def test_an_aligned_group_run_refuses_a_teacher_unicode_form_before_any_teacher_weight_loads(
+    tmp_path, normalizer, match
+):
+    qwen, glm = _qwen_and_glm()
+    teacher = copy.deepcopy(glm)
+    teacher.backend_tokenizer.normalizer = normalizer
+    with pytest.raises(ValueError, match=match):
+        _run_teacher_script(
+            tmp_path, TOKENS, "distill_loss: uld\n", tokenizer=qwen, teacher_tokenizer=teacher, rows=_REAL_ROWS
+        )
+
+
+def test_an_aligned_group_run_refuses_a_student_whose_decoder_strips_the_leading_space_before_the_teacher_loads(
+    tmp_path,
+):
+    """A ``Strip`` decoder (Llama 2, Mistral v0.1) leaves the student's pieces unable to spell the text; the same
+    tokenizer without it reaches the teacher load."""
+    _, glm = _qwen_and_glm()
+    run = functools.partial(
+        _run_teacher_script, tmp_path, TOKENS, "distill_loss: uld\n", teacher_tokenizer=glm, rows=_REAL_ROWS
+    )
+    with pytest.raises(ValueError, match="The student tokenizer 'org/byte-fallback' is not a fast ByteLevel BPE"):
+        run(tokenizer=byte_fallback_tokenizer(decoders.Strip(" ", 1, 0)))
+    with pytest.raises(_TeacherWeightsLoaded):
+        run(tokenizer=byte_fallback_tokenizer())
+
+
+@pytest.mark.parametrize(
+    ("extra_yaml", "stubs", "match"),
+    [
+        ("", {"resolve_vlm_run": lambda *a, **k: True}, "this run takes the VLM path"),
+        ("tokenizer_backend: gigatoken\n", {}, "tokenizer_backend='gigatoken' does not return"),
+    ],
+    ids=["vlm", "gigatoken"],
+)
+def test_an_aligned_group_run_refuses_what_has_no_byte_offsets_before_the_teacher_metadata_loads(
+    tmp_path, extra_yaml, stubs, match
+):
+    fetch = mock.Mock(side_effect=AssertionError("the teacher metadata loaded before the refusal"))
+    with pytest.raises(ValueError, match=match):
+        _run_teacher_script(
+            tmp_path,
+            TOKENS,
+            f"distill_loss: uld\n{extra_yaml}",
+            AutoTokenizer=types.SimpleNamespace(from_pretrained=fetch),
+            **stubs,
+        )
+    fetch.assert_not_called()
+
+
+class _TrainerBuilt(Exception):
+    """Raised by the stubbed trainer: the script handed it every argument."""
+
+
+@pytest.mark.parametrize("distill_loss", ["kl_divergence", "uld"])
+def test_the_script_maps_rows_with_the_teacher_tokenizer_and_wraps_the_collator_only_for_aligned_groups(
+    tmp_path, distill_loss
+):
+    qwen, glm = _qwen_and_glm()
+    teacher_tokenizer = glm if distill_loss == "uld" else qwen
+    split = mock.Mock(return_value=(None, None))
+    trainer_cls = mock.Mock(side_effect=_TrainerBuilt)
+    with pytest.raises(_TrainerBuilt):
+        _run_teacher_script(
+            tmp_path,
+            TOKENS,
+            f"distill_loss: {distill_loss}\n",
+            tokenizer=qwen,
+            teacher_tokenizer=teacher_tokenizer,
+            rows=_REAL_ROWS,
+            _load_distill_teacher=lambda **kwargs: nn.Linear(1, 1),
+            _teacher_takes_image_class=lambda *a, **k: False,
+            _text_distill_collator=lambda *a, **k: mock.Mock(),
+            prepare_chat_text_split=split,
+            log_model_info=lambda *a, **k: None,
+            log_script_dataset_examples=lambda *a, **k: None,
+            configure_balancing_and_build_callbacks=lambda *a, **k: [],
+            barrier=lambda: None,
+            DistributedTeacherDistillationTrainer=trainer_cls,
+        )
+    aligned = distill_loss == "uld"
+    assert split.call_args.kwargs["teacher_tokenizer"] is (glm if aligned else None)
+    collator = trainer_cls.call_args.kwargs["data_collator"]
+    assert isinstance(collator, TeacherTokensCollator) is aligned
+    assert trainer_cls.call_args.kwargs["teacher_tokenizer"] is teacher_tokenizer
+
+
+def _aligned_construct(distill_loss, teacher_tokenizer, **overrides):
+    qwen, _ = _qwen_and_glm()
+    teacher = nn.Linear(2, 2)
+    teacher.config = _rows_config(_REAL_ROWS)
+    return _construct(
+        _args(distill_loss=distill_loss, **overrides),
+        teacher_model=teacher,
+        student_rows=_REAL_ROWS,
+        tokenizer=qwen,
+        teacher_tokenizer=teacher_tokenizer,
+    )
+
+
+def test_an_aligned_group_trainer_keeps_the_teacher_columns_and_compares_each_tokenizer_s_ids():
+    qwen, glm = _qwen_and_glm()
+    trainer = _aligned_construct("uld", glm)
+    assert trainer.args.remove_unused_columns is False, "the trainer would strip the teacher's columns"
+    assert trainer._vocab_widths == (len(qwen), len(glm))
+    assert trainer._group_comparison is uld_terms
+
+
+def test_a_directly_built_trainer_refuses_a_loss_that_cannot_compare_its_teacher():
+    qwen, glm = _qwen_and_glm()
+    with pytest.raises(ValueError, match="The teacher's tokenizer has the student's vocabulary"):
+        _aligned_construct("uld", qwen)
+    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld, which compares"):
+        _aligned_construct("kl_divergence", glm)
 
 
 if __name__ == "__main__":

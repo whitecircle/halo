@@ -392,6 +392,11 @@ def pooled_token_mean(per_token_loss: torch.Tensor, mask: torch.Tensor) -> torch
     return total / mask.sum(dtype=torch.float32).clamp(min=1.0)
 
 
+def has_same_token_ids(tokenizer, other_tokenizer) -> bool:
+    """Whether both tokenizers map every token to the same id, so their logit rows pair by id."""
+    return tokenizer.get_vocab() == other_tokenizer.get_vocab()
+
+
 def verify_same_token_ids(tokenizer, scorer_tokenizer) -> None:
     """A divergence pairs logit rows by token id."""
     differing = set(tokenizer.get_vocab().items()) ^ set(scorer_tokenizer.get_vocab().items())
