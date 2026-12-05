@@ -51,6 +51,20 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+    # A calibration pass's reader of every grouped projection's operand (``set_expert_input_observer``); None = off.
+    _expert_input_observer: Callable[[str, torch.Tensor, torch.Tensor], None] | None = None
+
+    def set_expert_input_observer(self, observer: Callable[[str, torch.Tensor, torch.Tensor], None] | None) -> None:
+        """Hand ``observer`` each grouped projection's ``(weight_attr, x, offs)`` ahead of its GEMM: the tokens sorted
+        by local expert, as the quantizer receives them, and their int32 group ends. None detaches. The kernel warm-up
+        is no receive and is not observed. Refused on the per-expert loop, which never reaches the grouped path."""
+        if observer is not None and not self._use_grouped_mm:
+            raise ValueError(
+                f"{type(self).__name__} computes its experts on the per-expert loop, where no grouped projection runs "
+                f"and set_expert_input_observer would observe nothing. The grouped path needs torch's grouped GEMM "
+                f"(an SM90+ GPU)."
+            )
+        self._expert_input_observer = observer
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -192,6 +206,7 @@ class EPExpertComputeMixin:
         also has a kernel for long groups, which these few rows per expert never reach."""
         experts, adapters_enabled = self.experts_per_rank, self._expert_adapters_enabled
         self._expert_adapters_enabled = True
+        observer, self._expert_input_observer = self._expert_input_observer, None
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
             with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
@@ -209,6 +224,7 @@ class EPExpertComputeMixin:
                         warm_fp8_wgrad(*bank.shape, dtype, device)
         finally:
             self._expert_adapters_enabled = adapters_enabled
+            self._expert_input_observer = observer
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """The expert activation over a synthetic ``[T, 2M]``, in the operand layout the compute path hands
@@ -298,6 +314,8 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted."""
+        if self._expert_input_observer is not None:
+            self._expert_input_observer(weight_attr, x, offs)
         out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).

@@ -100,7 +100,7 @@ TOOL_BUILDS = frozenset(
 NON_MODEL_BUILDERS = frozenset(
     {
         ("scripts/training/grpo/offline.py", "main"),
-        ("scripts/training/sft.py", "main"),
+        ("scripts/training/sft.py", "build_trainer"),
         ("halo/rewards/terms.py", "from_config"),
         ("halo/rewards/terms.py", "parse_reward_terms"),
         ("halo/entrypoints/data_setup.py", "prepare_script_preference_data"),
