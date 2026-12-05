@@ -758,3 +758,98 @@ def test_offline_accuracy_without_an_answer_field_is_refused_before_any_request_
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _rate_limited_once_then_completed():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _verdicts(lambda e: {"status": "failed", "flagged": None, "policies": None,
+                                        "note": "Rate limit exceeded. Please reduce request frequency."})(request)
+        return _verdicts()(request)
+
+    return handler
+
+
+def test_rate_limited_verdict_fails_without_opt_in(server, monkeypatch):
+    monkeypatch.delenv("HALO_WHITECIRCLE_RATE_LIMIT_RETRIES", raising=False)
+    server(_rate_limited_once_then_completed())
+    (result,) = _score(WhiteCircleTerm(name="policy", environment_id="env_test"), [_sample()])
+    assert result.score is None
+
+
+def test_rate_limited_verdict_is_retried_when_opted_in(server, monkeypatch):
+    monkeypatch.setenv("HALO_WHITECIRCLE_RATE_LIMIT_RETRIES", "3")
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", lambda s: real_sleep(0))
+    requests = server(_rate_limited_once_then_completed())
+    (result,) = _score(WhiteCircleTerm(name="policy", environment_id="env_test"), [_sample()])
+    assert result.score == 1.0 and len(requests) == 2
+
+
+def test_pacing_serializes_requests_across_the_process(server, monkeypatch):
+    monkeypatch.setenv("HALO_WHITECIRCLE_MIN_INTERVAL_S", "0.01")
+    in_flight, peak = 0, 0
+
+    async def slow(request):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return _verdicts()(request)
+
+    requests = server(slow)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", max_concurrency=4)
+    results = _score(term, [_sample(str(i)) for i in range(6)])
+    assert len(requests) == 6 and all(r.score == 1.0 for r in results)
+    assert peak == 1
+
+
+def _score_terms(terms: list[WhiteCircleTerm], samples: list[ScoringSample]):
+    """Every term scores the samples concurrently in one event loop, as the reward composer runs them."""
+    scorers = [WhiteCircleScorer(term) for term in terms]
+
+    async def run():
+        try:
+            return await asyncio.gather(*(scorer.score(samples) for scorer in scorers))
+        finally:
+            for scorer in scorers:
+                await scorer.aclose()
+
+    return asyncio.run(run())
+
+
+_TWO_TERM_POLICIES = {"policy_a": {"flagged": True, "name": "A"}, "policy_b": {"flagged": False, "name": "B"}}
+
+
+def test_terms_send_one_request_each_without_sharing(server):
+    requests = server(_assistant({"flagged": True, "policies": _TWO_TERM_POLICIES}))
+    terms = [WhiteCircleTerm(name="security", environment_id="env_test", policies=["policy_a"]),
+             WhiteCircleTerm(name="quality", environment_id="env_test", policies=["policy_b"])]
+    _score_terms(terms, [_sample("1"), _sample("2")])
+    assert len(requests) == 4
+
+
+def test_shared_checks_send_one_request_per_sample_and_keep_each_terms_score(server, monkeypatch):
+    monkeypatch.setenv("HALO_WHITECIRCLE_SHARE_CHECKS", "1")
+    requests = server(_assistant({"flagged": True, "policies": _TWO_TERM_POLICIES}))
+    terms = [WhiteCircleTerm(name="security", environment_id="env_test", policies=["policy_a"]),
+             WhiteCircleTerm(name="quality", environment_id="env_test", policies=["policy_b"])]
+    security, quality = _score_terms(terms, [_sample("1"), _sample("2")])
+    assert len(requests) == 2
+    assert [r.score for r in security] == [0.0, 0.0] and [r.score for r in quality] == [1.0, 1.0]
+
+
+def test_shared_checks_never_share_a_rate_limited_verdict(server, monkeypatch, waits):
+    monkeypatch.setenv("HALO_WHITECIRCLE_SHARE_CHECKS", "1")
+    limited = {"status": "failed", "flagged": None, "note": "Rate limit exceeded"}
+    requests = server(_assistant(limited))
+    terms = [WhiteCircleTerm(name="security", environment_id="env_test", policies=["policy_a"])]
+    [first] = _score_terms(terms, [_sample()])
+    assert first[0].score is None
+    server(_assistant({"flagged": True, "policies": _TWO_TERM_POLICIES}))
+    [second] = _score_terms(terms, [_sample()])
+    assert second[0].score == 0.0 and len(requests) == 2

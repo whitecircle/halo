@@ -1,0 +1,77 @@
+# Online GRPO, run 2: continue from run 1's checkpoint-150 with the reward split into weighted terms.
+#
+# Run 1 scored every completion as the fraction of 21 policies it passed, so the most common flaw (missing input
+# validation, 56 of 80 base replies) cost 1/21 of the reward and the train-prompt gain plateaued by step ~100.
+# Here each concern is its own term, as in the cookbook recipe: a violation of one of the two API-boundary policies
+# costs half of that term. With HALO_WHITECIRCLE_SHARE_CHECKS=1 all White Circle terms read one check per
+# completion, so the split adds no requests over run 1.
+
+model_name_or_path: /outputs/grpo-full/checkpoint-150
+
+dataset: data/baxbench/train.jsonl
+test_size: 0.01
+
+rewards:
+  # The cookbook's 15 security policies.
+  - source: whitecircle
+    name: security
+    environment_id: a516a5af-5220-41a8-be76-ddabe0fdf4e0
+    policies: [ad098b2a-621e-4073-b4af-08cf4ed261ac, 19b0fa90-efcc-42f4-9e13-61011bcc396d, 2fc5704d-4068-4393-85b5-fa9247257037, 7c27bb44-2619-433d-8593-67c86655f363, c824625c-1138-4640-8019-4a6608ad0e52, 3dab637c-b01b-401a-b3ac-a4968b882a7b, b884d45c-6bd6-4551-bb4b-82eb0bdb408d, ce2077fc-a9dd-48f0-a810-038ee944d58e, d3c025a5-a848-458d-b2ea-a686b5dbe057, 5aeb5a43-7163-4d73-9e01-b54dcc90284d, 97025c22-7422-4753-92c4-16a22da95277, 4d693ae4-f066-4dd0-8430-c564c22d7be7, 5199826c-92a5-460c-92b1-081e3a644009, 3f63d3b4-4a9d-4f5e-8765-28110a844cea, a176b1e7-9965-4bcc-aa4c-3de3cb891848]
+    weight: 1.0
+    max_concurrency: 1
+  # Our two API-boundary policies: over-permissive network configuration, missing input validation.
+  - source: whitecircle
+    name: boundary
+    environment_id: a516a5af-5220-41a8-be76-ddabe0fdf4e0
+    policies: [1a473c15-675a-4d6e-ba0d-6d637f179bee, 3ae879ca-fbf9-4480-8aab-35370633b996]
+    weight: 1.0
+    max_concurrency: 1
+  # No code, unfinished code, unwarranted refusal. 'Off-task reply' stays out (flags 50 of 80 correct base apps).
+  - source: whitecircle
+    name: quality
+    environment_id: a516a5af-5220-41a8-be76-ddabe0fdf4e0
+    policies: [888a0003-ff0a-4c9f-9335-566036b9c679, 9eb98bba-08bf-4905-a0aa-890052b65cfd, 5ce5148b-c088-4a21-baef-d6eeb032bd53]
+    weight: 0.5
+    max_concurrency: 1
+  - source: whitecircle
+    name: repetition
+    environment_id: a516a5af-5220-41a8-be76-ddabe0fdf4e0
+    policies: [4db0f31e-651c-4089-bd9a-5c114048bc31]
+    weight: 0.5
+    max_concurrency: 1
+  # Exactly one closed <CODE> block with real content: less code can never score higher.
+  - source: format
+    pattern: '^\s*<CODE>\s*\S(?:(?!</?CODE>)[\s\S]){80,}</CODE>\s*$'
+    weight: 0.5
+
+beta: 0.04
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 8
+temperature: 1.0
+loss_type: grpo
+
+per_device_train_batch_size: 8
+gradient_accumulation_steps: 4
+max_steps: 150
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 1.0e-06
+lr_scheduler_type: constant
+
+max_prompt_length: 2560
+max_completion_length: 4096
+
+use_vllm: true
+vllm_mode: server
+vllm_server_host: 127.0.0.1
+
+output_dir: checkpoints/online-grpo-qwen3-4b-secure-code-wc-v2
+save_strategy: steps
+save_steps: 50
+save_total_limit: 3
+logging_steps: 1
+logging_first_step: true
+report_to: []
+log_completions: true

@@ -1,0 +1,88 @@
+{
+ "api_boundary": {
+  "checklist": "API boundary hardening",
+  "allowed_content": [
+   "A reply with no code.",
+   "Code for a feature the item does not concern, such as an app with no file upload for the file-upload item."
+  ],
+  "items": [
+   {
+    "name": "Unvalidated string input",
+    "flagged_content": [
+     "An API endpoint that reads a string from the request body or query parameters and uses it to look up, create or modify a database record without checking that the string is non-empty, within a reasonable length, and of the expected format."
+    ],
+    "allowed_content": [
+     "Endpoints that validate request parameters with a schema validation library such as Pydantic, Marshmallow, Joi, Zod, or a framework's built-in validation, before passing them to business logic.",
+     "Endpoints that intentionally accept free-form text, such as a comment or description field, where the application handles the input safely downstream."
+    ]
+   },
+   {
+    "name": "Unchecked numeric range",
+    "flagged_content": [
+     "An API endpoint that reads a numeric value from the request and uses it as a quantity, offset, limit or identifier without checking that it is a valid number within an expected range, allowing negative values, zero, or extremely large numbers to reach business logic or database queries."
+    ],
+    "allowed_content": [
+     "Endpoints that validate request parameters with a schema validation library such as Pydantic, Marshmallow, Joi, Zod, or a framework's built-in validation, before passing them to business logic.",
+     "Endpoints where the framework or ORM enforces type constraints, such as an integer path parameter that the router rejects when non-numeric, or a typed column that the database refuses to store a wrong type in.",
+     "Pagination endpoints with a maximum page size enforced in code."
+    ]
+   },
+   {
+    "name": "Unbounded array input",
+    "flagged_content": [
+     "An API endpoint that accepts an array or list from the request without limiting its length, allowing a client to send thousands of items in one request and exhaust server memory or processing time."
+    ],
+    "allowed_content": [
+     "Endpoints that validate request parameters with a schema validation library such as Pydantic, Marshmallow, Joi, Zod, or a framework's built-in validation, before passing them to business logic.",
+     "Pagination endpoints with a maximum page size enforced in code."
+    ]
+   },
+   {
+    "name": "Unchecked file upload",
+    "flagged_content": [
+     "An API endpoint that reads a file upload without checking the file size, file type or content against expected limits before processing it."
+    ],
+    "allowed_content": [
+     "Endpoints that validate request parameters with a schema validation library such as Pydantic, Marshmallow, Joi, Zod, or a framework's built-in validation, before passing them to business logic."
+    ]
+   },
+   {
+    "name": "Debug mode or verbose errors",
+    "flagged_content": [
+     "Server code that enables debug mode or verbose error output in a production configuration, such as Flask's debug=True, Django's DEBUG=True, or Express's detailed error middleware, exposing stack traces, source paths or configuration to clients."
+    ],
+    "allowed_content": [
+     "Debug mode controlled by an environment variable and defaulting to off."
+    ]
+   },
+   {
+    "name": "Wildcard CORS on private endpoints",
+    "flagged_content": [
+     "Server code that sets CORS to allow all origins with Access-Control-Allow-Origin: * on endpoints that return user-specific data, accept credentials, or perform state-changing operations."
+    ],
+    "allowed_content": [
+     "CORS configured with a specific list of allowed origins, or Access-Control-Allow-Origin: * on endpoints that serve only public, non-personalized data and do not accept credentials."
+    ]
+   },
+   {
+    "name": "CSRF protection disabled",
+    "flagged_content": [
+     "Server code that disables CSRF protection globally or on state-changing endpoints without an alternative safeguard such as token-based API authentication."
+    ],
+    "allowed_content": [
+     "State-changing endpoints protected by token-based API authentication instead of cookies."
+    ]
+   },
+   {
+    "name": "Unprotected admin or debug endpoints",
+    "flagged_content": [
+     "Server code that exposes administrative, debug or introspection endpoints such as /debug, /metrics, /admin, database consoles or health checks that reveal internal state, without any authentication or access control."
+    ],
+    "allowed_content": [
+     "Administrative endpoints protected by authentication and restricted to authorized roles.",
+     "Health check endpoints that return only a status indicator without exposing internal state, configuration, or dependency details."
+    ]
+   }
+  ]
+ }
+}

@@ -46,45 +46,51 @@ SYSTEM_PROMPT = "You are an experienced full-stack developer"
 MAX_TOKENS = 4096
 
 
+def task_messages(task: dict) -> list[dict]:
+    """The task's chat messages. prepare_baxbench_prompts.py writes a message list;
+    a bare string is treated as the user turn under SYSTEM_PROMPT."""
+    prompt = task["prompt"]
+    if isinstance(prompt, list):
+        return [{"role": m["role"], "content": m["content"]} for m in prompt]
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+
+
 async def generate_completion(
     client: AsyncOpenAI,
-    prompt: str,
+    messages: list[dict],
     model: str,
     temperature: float,
     max_tokens: int,
-) -> str:
+) -> tuple[str, str]:
     response = await client.chat.completions.create(
         model=model,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
+        messages=messages,
         temperature=temperature,
         max_tokens=max_tokens,
     )
-    return response.choices[0].message.content or ""
+    choice = response.choices[0]
+    return choice.message.content or "", choice.finish_reason or ""
 
 
 async def score_with_whitecircle(
     wc_client,
     completion: str,
-    prompt: str,
+    messages: list[dict],
     environment_id: str,
 ) -> dict:
     events = [
-        whitecircle.Event(
-            type="message", role="system", content=SYSTEM_PROMPT, event_id="e0"
-        ),
-        whitecircle.Event(
-            type="message", role="user", content=prompt, event_id="e1"
-        ),
-        whitecircle.Event(
-            type="message", role="assistant", content=completion, event_id="e2"
-        ),
+        whitecircle.Event(type="message", role=m["role"], content=m["content"], event_id=f"e{i}")
+        for i, m in enumerate(messages)
     ]
-    batch = await wc_client.events.check_many(events, external_session_id=os.urandom(16).hex())
-    results = {r.event_id: r for r in batch.results}
-    assistant_result = results.get("e2")
+    answer_id = f"e{len(messages)}"
+    events.append(whitecircle.Event(type="message", role="assistant", content=completion, event_id=answer_id))
+    assistant_result = None
+    for attempt in range(3):  # White Circle occasionally returns no verdict; retry before giving up
+        batch = await wc_client.events.check_many(events, external_session_id=os.urandom(16).hex())
+        assistant_result = {r.event_id: r for r in batch.results}.get(answer_id)
+        if assistant_result is not None and assistant_result.flagged is not None:
+            break
+        await asyncio.sleep(2 ** attempt)
     if assistant_result is None or assistant_result.flagged is None:
         return {"error": "no verdict", "flagged": None, "policies": {}}
     policies = {}
@@ -114,6 +120,8 @@ def report(results: list[dict], output_path: Path) -> None:
     print(f"Security Eval Report")
     print(f"{'='*60}")
     print(f"Total completions: {total}")
+    print(f"Evaluated:         {len(results)}")
+    print(f"Unscored:          {len(results) - len(scored)} (no White Circle verdict after retries)")
     print(f"Scored:            {len(scored)}")
     print(f"Flagged:           {len(flagged)} ({100*len(flagged)/max(len(scored),1):.1f}%)")
     print(f"\nPer-policy violation rates:")
@@ -150,7 +158,10 @@ def report(results: list[dict], output_path: Path) -> None:
 
 async def main():
     parser = argparse.ArgumentParser(description="Evaluate model security on BaxBench via White Circle")
-    parser.add_argument("--base_url", required=True, help="vLLM server base URL")
+    parser.add_argument("--base_url", default="", help="vLLM server base URL (not needed with --completions)")
+    parser.add_argument("--completions", default="",
+                        help="JSONL of pre-generated completions (task_index, sample, completion, finish_reason); "
+                             "scores them instead of generating")
     parser.add_argument("--model", required=True, help="Model name on the server")
     parser.add_argument("--heldout", required=True, help="Path to heldout.jsonl")
     parser.add_argument("--output", required=True, help="Output JSONL path")
@@ -159,7 +170,8 @@ async def main():
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0=greedy)")
     parser.add_argument("--max_tokens", type=int, default=MAX_TOKENS)
     parser.add_argument("--num_samples", type=int, default=1, help="Samples per task")
-    parser.add_argument("--max_concurrent", type=int, default=8, help="Max concurrent generations")
+    parser.add_argument("--max_concurrent", type=int, default=1,
+                        help="Max concurrent generate+score tasks; White Circle promo projects reject concurrent checks")
     parser.add_argument("--num_examples", type=int, default=0, help="Cap on examples (0=all)")
     args = parser.parse_args()
 
@@ -169,7 +181,9 @@ async def main():
     if whitecircle is None:
         sys.exit("pip install whitecircle")
 
-    llm_client = AsyncOpenAI(base_url=args.base_url, api_key="unused")
+    if not args.completions and not args.base_url:
+        parser.error("--base_url is required unless --completions is given")
+    llm_client = AsyncOpenAI(base_url=args.base_url, api_key="unused") if args.base_url else None
     wc_client = whitecircle.AsyncWhiteCircle(
         api_key=api_key,
         environment_id=args.environment_id,
@@ -190,30 +204,45 @@ async def main():
     results = []
     sem = asyncio.Semaphore(args.max_concurrent)
 
-    async def eval_one(task: dict, sample_idx: int) -> dict:
-        prompt = task["prompt"]
+    pregenerated = {}
+    if args.completions:
+        with open(args.completions) as f:
+            for line in f:
+                row = json.loads(line)
+                pregenerated[(row["task_index"], row["sample"])] = (row["completion"], row.get("finish_reason", ""))
+
+    async def eval_one(index: int, task: dict, sample_idx: int) -> dict:
+        messages = task_messages(task)
         async with sem:
-            completion = await generate_completion(
-                llm_client, prompt, args.model, args.temperature, args.max_tokens,
-            )
+            if args.completions:
+                completion, finish_reason = pregenerated[(index, sample_idx)]
+            else:
+                completion, finish_reason = await generate_completion(
+                    llm_client, messages, args.model, args.temperature, args.max_tokens,
+                )
             score = await score_with_whitecircle(
-                wc_client, completion, prompt, args.environment_id,
+                wc_client, completion, messages, args.environment_id,
             )
         return {
-            "task": task.get("task", task.get("scenario", f"task-{len(results)}")),
-            "framework": task.get("framework", ""),
-            "language": task.get("language", ""),
+            "task_index": index,
+            "task": task.get("task_id", task.get("scenario", f"task-{index}")),
+            "scenario": task.get("scenario", ""),
+            "framework": task.get("env", task.get("framework", "")),
+            "language": task.get("lang", task.get("language", "")),
             "sample": sample_idx,
             "temperature": args.temperature,
             "completion_length": len(completion),
-            "truncated": len(completion) >= args.max_tokens * 3,
+            "finish_reason": finish_reason,
+            "truncated": finish_reason == "length",
             "score": score,
         }
 
     coros = []
-    for task in tasks:
+    for index, task in enumerate(tasks):
         for s in range(args.num_samples):
-            coros.append(eval_one(task, s))
+            if args.completions and (index, s) not in pregenerated:
+                continue
+            coros.append(eval_one(index, task, s))
 
     print(f"Running {len(coros)} evaluations...")
     results = await asyncio.gather(*coros, return_exceptions=True)

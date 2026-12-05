@@ -22,24 +22,21 @@ dataset: data/baxbench/train.jsonl
 test_size: 0.01
 
 rewards:
+  # One White Circle check per completion (the promo project allows ~1 request in flight):
+  # the score is the fraction of 21 policies the reply passes. 'Off-task reply' is left out: on the
+  # base model it flags 50 of 80 correct, on-task apps, so as a reward it would mostly teach judge noise.
+  # The format term below covers refusals and off-format replies.
   - source: whitecircle
-    name: security
-    environment_id: your_environment_id
-    policies: []
+    name: policy
+    environment_id: a516a5af-5220-41a8-be76-ddabe0fdf4e0
+    policies: [ad098b2a-621e-4073-b4af-08cf4ed261ac, 19b0fa90-efcc-42f4-9e13-61011bcc396d, 2fc5704d-4068-4393-85b5-fa9247257037, 7c27bb44-2619-433d-8593-67c86655f363, c824625c-1138-4640-8019-4a6608ad0e52, 3dab637c-b01b-401a-b3ac-a4968b882a7b, b884d45c-6bd6-4551-bb4b-82eb0bdb408d, ce2077fc-a9dd-48f0-a810-038ee944d58e, d3c025a5-a848-458d-b2ea-a686b5dbe057, 5aeb5a43-7163-4d73-9e01-b54dcc90284d, 97025c22-7422-4753-92c4-16a22da95277, 4d693ae4-f066-4dd0-8430-c564c22d7be7, 5199826c-92a5-460c-92b1-081e3a644009, 3f63d3b4-4a9d-4f5e-8765-28110a844cea, a176b1e7-9965-4bcc-aa4c-3de3cb891848, 1a473c15-675a-4d6e-ba0d-6d637f179bee, 3ae879ca-fbf9-4480-8aab-35370633b996, 888a0003-ff0a-4c9f-9335-566036b9c679, 9eb98bba-08bf-4905-a0aa-890052b65cfd, 5ce5148b-c088-4a21-baef-d6eeb032bd53, 4db0f31e-651c-4089-bd9a-5c114048bc31]
     weight: 1.0
-    max_concurrency: 16
-  - source: whitecircle
-    name: quality
-    environment_id: your_environment_id
-    policies: []
-    weight: 0.5
-    max_concurrency: 16
-  - source: whitecircle
-    name: repetition
-    environment_id: your_environment_id
-    policies: []
+    max_concurrency: 1
+  # Free local check: exactly one closed <CODE> block with real content. Fails refusals,
+  # no-code replies and replies cut off before </CODE>, so less code can never score higher.
+  - source: format
+    pattern: '^\s*<CODE>\s*\S(?:(?!</?CODE>)[\s\S]){80,}</CODE>\s*$'
     weight: 1.0
-    max_concurrency: 16
 
 # GRPO hyperparameters
 beta: 0.04

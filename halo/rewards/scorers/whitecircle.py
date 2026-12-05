@@ -4,6 +4,10 @@ over ``POST /api/events``."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
+import threading
+import time
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -25,6 +29,88 @@ _CONFIDENCE = "confidence"
 _ERROR_BODY_CHARS = 200
 # Upper bound on one SDK retry delay, used to cap total wall-clock wait across retries.
 _MAX_RETRY_DELAY_S = 8.0
+_RATE_LIMIT_BACKOFF_CAP_S = 16.0
+
+# Opt-in pacing for rate-limited White Circle projects (promo plans reject concurrent checks and answer
+# them HTTP 200 with a failed status, which the SDK does not retry). Off by default. The pace is
+# process-wide: a thread lock spans every event loop and scorer, and a per-loop asyncio lock keeps
+# coroutines of one loop from blocking each other's thread on it.
+_process_lock = threading.Lock()
+_loop_locks: dict[int, asyncio.Lock] = {}
+_last_request = [0.0]
+# Opt-in (HALO_WHITECIRCLE_SHARE_CHECKS=1): terms on one environment check the same events, and one check returns every
+# policy the environment selects, so the terms of a sample share one request instead of sending one each.
+_SHARED_CHECKS_MAX = 4096
+_shared_checks: dict[tuple, asyncio.Future] = {}
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _rate_limited(results: dict) -> bool:
+    return any(
+        result is not None and result.status != "completed" and "rate limit" in (result.note or "").lower()
+        for result in results.values()
+    )
+
+
+def _events_key(environment_id: str, region: object, events: Sequence) -> tuple:
+    digest = hashlib.sha256()
+    for event in events:
+        digest.update(repr(sorted(vars(event).items()) if hasattr(event, "__dict__") else event).encode())
+    return id(asyncio.get_running_loop()), environment_id, str(region), digest.hexdigest()
+
+
+async def _shared(key: tuple, fetch):
+    """``fetch()`` once per key while sharing is on; a failed or rate-limited check is never shared."""
+    if os.environ.get("HALO_WHITECIRCLE_SHARE_CHECKS", "") != "1":
+        return await fetch()
+    future = _shared_checks.get(key)
+    if future is not None:
+        try:
+            return await asyncio.shield(future)
+        except Exception:
+            return await fetch()
+    future = asyncio.get_running_loop().create_future()
+    _shared_checks[key] = future
+    if len(_shared_checks) > _SHARED_CHECKS_MAX:
+        for stale in list(_shared_checks)[: len(_shared_checks) - _SHARED_CHECKS_MAX]:
+            _shared_checks.pop(stale, None)
+    try:
+        results = await fetch()
+    except Exception as e:
+        _shared_checks.pop(key, None)
+        future.set_exception(e)
+        future.exception()  # retrieved here so an unawaited share never logs "exception was never retrieved"
+        raise
+    if _rate_limited(results):
+        _shared_checks.pop(key, None)
+    future.set_result(results)
+    return results
+
+
+async def _paced(request):
+    """Run ``request()`` one at a time per process, at least HALO_WHITECIRCLE_MIN_INTERVAL_S apart."""
+    interval = _env_number("HALO_WHITECIRCLE_MIN_INTERVAL_S", 0.0)
+    if interval <= 0:
+        return await request()
+    loop_lock = _loop_locks.setdefault(id(asyncio.get_running_loop()), asyncio.Lock())
+    async with loop_lock:
+        await asyncio.to_thread(_process_lock.acquire)
+        try:
+            wait = _last_request[0] + interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await request()
+            finally:
+                _last_request[0] = time.monotonic()
+        finally:
+            _process_lock.release()
 
 
 def require_whitecircle():
@@ -103,18 +189,35 @@ class WhiteCircleScorer(Scorer):
             deadline = (
                 self.term.request_timeout * (self.term.max_retries + 1) + _MAX_RETRY_DELAY_S * self.term.max_retries
             )
-            for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
-                try:
-                    async with asyncio.timeout(deadline):
-                        batch = await client.events.check_many(chunk, external_session_id=session)
-                except TimeoutError:
-                    raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
-                except wc.APIStatusError as e:
-                    raise RuntimeError(
-                        f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
-                    ) from None
-                results.update({result.event_id: result for result in batch.results})
+            retries = int(_env_number("HALO_WHITECIRCLE_RATE_LIMIT_RETRIES", 0))
+
+            async def fetch() -> dict[str, EventResult]:
+                results: dict[str, EventResult] = {}
+                for attempt in range(retries + 1):
+                    results = {}
+                    session = uuid.uuid4().hex
+                    for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
+                        chunk = events[start : start + MAX_EVENTS_PER_REQUEST]
+
+                        async def request(chunk=chunk, session=session):
+                            async with asyncio.timeout(deadline):
+                                return await client.events.check_many(chunk, external_session_id=session)
+
+                        try:
+                            batch = await _paced(request)
+                        except TimeoutError:
+                            raise TimeoutError(f"POST /api/events exceeded its {deadline:g} s deadline") from None
+                        except wc.APIStatusError as e:
+                            raise RuntimeError(
+                                f"POST /api/events answered {e.status_code}: {e.message[:_ERROR_BODY_CHARS]}"
+                            ) from None
+                        results.update({result.event_id: result for result in batch.results})
+                    if attempt == retries or not _rate_limited(results):
+                        break
+                    await asyncio.sleep(min(2.0**attempt, _RATE_LIMIT_BACKOFF_CAP_S))
+                return results
+
+            results = await _shared(_events_key(self.term.environment_id, self.term.region, events), fetch)
             return self._verdict([results.get(event_id) for event_id in policy_ids])
         except Exception as e:
             return ScoreResult(None, error=self._failed("check", e))
