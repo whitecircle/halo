@@ -113,8 +113,8 @@ def test_normalized_output_feeds_extract_conversation_images():
     history, images = extract_conversation_images(conv)
     assert images == [img]
     assert history[0]["content"][0] == {"type": "image"}, "processor placeholder must replace inline image data"
-    # Uniform parts-form: string contents become text parts so the Arrow column schema is stable.
-    assert history[1] == {"role": "assistant", "content": [{"type": "text", "text": "the page text"}]}
+    # A string content stays as written: a template may write it apart from a text part.
+    assert history[1] == {"role": "assistant", "content": "the page text"}
 
 
 @pytest.mark.parametrize("payload", [b"", ""], ids=["empty-bytes", "empty-path"])

@@ -6,14 +6,15 @@ everything but the host-runnable gates ([Contributing → Ground rules](../contr
 - `halo:hopper` runs on H100/H200 (SM90) with FA2, FA3 and DeepEP.
 - `halo:blackwell` runs on B200 (SM100) and B300 (SM103) with FA2, FA4 and DeepEP, and has no FA3.
 - `halo:vllm-0.32.0` is the vLLM rollout server, a separate container.
-- `halo:vllm-0.1.dev25249` is the vLLM rollout server for Inkling 2, the only family it serves.
+- `halo:vllm-0.34.0rc1.dev1133` is the vLLM rollout server for Inkling 2, the only family it serves.
 - `halo:sglang-0.5.22` is the SGLang rollout server, a separate container.
 
-All five are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
+Release images are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
 (anonymous pulls, no AWS account; [Registry](#registry)), or build credential-free from source
 ([Building](#building)) under these local names. A published image holds its release's dependencies, so it runs
 the checkout of its own release tag, and a checkout of `main` needs an image built from it. The images are
 x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does not provide.
+Build the Inkling 2 image locally for this checkout; its new pin is not yet published.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
 tiers run on 580.159.03), and the NVIDIA Container Toolkit.
@@ -118,7 +119,7 @@ docker run -d --rm --name <job> \
 | cuBLAS `nvidia-cublas` 13.8.0.4 (CUDA 13.4.3), overriding torch's locked 13.1.0.3; asserted at build | Yes | Yes |
 | NVSHMEM (`nvidia-nvshmem-cu13`, transitive via torch) | Yes | Yes |
 | `nvidia-cutlass-dsl` 4.6.2 (CUDA 13 runtime flavor only) + `quack-kernels` 0.6.4 | Yes | Yes |
-| `flash-linear-attention` 0.6.0 + `causal-conv1d` 1.6.2.post1, built at `uv.lock`'s pins (FLA's Blackwell state-kernel restriction: [Qwen3.5](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) | Yes | Yes |
+| `flash-linear-attention` 0.6.0 + `causal-conv1d` 1.6.2.post1, built at `uv.lock`'s pins (FLA's Blackwell state-kernel restriction and its Hopper gated-backward refusal: [Qwen3.5](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) | Yes | Yes |
 | FlashAdamW (`flashoptim==0.1.4`) | Yes | Yes |
 | DeepGEMM (2.8.2, commit `5081f85`; native fp8/fp4 grouped MoE GEMM behind `lowp_backend: native`; JIT-compiles at runtime) | No | Yes |
 | Mixture-of-Kittens (commit `f3a8bd2`, the fused MoE kernels behind `moe_backend: mok`) | No | Yes |
@@ -143,7 +144,7 @@ The build needs no GPU (it cross-compiles via `TORCH_CUDA_ARCH_LIST`) and no cre
 make build-hopper
 make build-blackwell
 make build-vllm      # halo:vllm-0.32.0
-make build-vllm-inkling2   # halo:vllm-0.1.dev25249, Dockerfile.vllm with --build-arg VLLM_ENGINE=inkling2
+make build-vllm-inkling2   # halo:vllm-0.34.0rc1.dev1133, Dockerfile.vllm with --build-arg VLLM_ENGINE=inkling2
 make build-sglang    # halo:sglang-0.5.22
 make build-all       # all five
 
@@ -263,11 +264,11 @@ job, so there is no separate `-efa` tag. The launch env per fabric:
 
 `halo:vllm-0.32.0` is upstream `vllm/vllm-openai:v0.32.0` and `halo:sglang-0.5.22` upstream
 `lmsysorg/sglang:v0.5.22`, each with the `uv.lock` NCCL, the EFA userspace and the weight-sync patches
-asserted at build. `halo:vllm-0.1.dev25249` is the same `Dockerfile.vllm` over vLLM's Inkling 2 build, vLLM main
-with the Inkling 2 model ([vllm-project/vllm#67325](https://github.com/vllm-project/vllm/pull/67325)); it serves
+asserted at build. `halo:vllm-0.34.0rc1.dev1133` is the same `Dockerfile.vllm` over vLLM's Inkling 2 build, vLLM main
+at commit `647a76866b4559a74e27d1c6b55fbffe85c07ce4`; it serves
 Inkling 2 and no other family ([Inkling 2](../models/inkling2.md#rollouts)). Its base is upstream's
-`vllm/vllm-openai:inkling-2-small`, a moving tag, pinned by digest, and the build asserts the engine reports
-`0.1.dev25249+gb974b306f`. Each image pins its own torch and transformers, so the trainer never imports
+`vllm/vllm-openai` pinned by digest, and the build asserts the engine reports
+`0.34.0rc1.dev1133+g647a76866`. Each image pins its own torch and transformers, so the trainer never imports
 either engine.
 
 The compose files require one host path each, with no fallback: `HALO_SCRATCH` for
@@ -282,12 +283,12 @@ Prebuilt images live on Amazon ECR Public:
 ```bash
 docker pull public.ecr.aws/whitecircle/halo:blackwell     # or :hopper
 docker pull public.ecr.aws/whitecircle/halo:vllm-0.32.0
-docker pull public.ecr.aws/whitecircle/halo:vllm-0.1.dev25249   # Inkling 2 only
+make build-vllm-inkling2   # Inkling 2's new pin is not yet published
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
 Each moving tag has an immutable release pin: `blackwell-1.3.0`, `hopper-1.3.0`, `vllm-0.32.0-1.3.0`,
-`vllm-0.1.dev25249-1.3.0`, `sglang-0.5.22-1.3.0`. There is deliberately no `latest`, which would let a Hopper host pull a
+`sglang-0.5.22-1.3.0`. There is deliberately no `latest`, which would let a Hopper host pull a
 Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
 the trainer's `ncclUniqueId` through a shim at the trainer's module path. Pin a release by pulling its
 tag and retagging it under the local name the `make` targets use:
@@ -378,3 +379,6 @@ def train():
     )
     volume.commit()
 ```
+
+On Modal's Image Builder `2025.06`, a function on a vLLM server image fails at startup until the Modal client is
+installed into the image ([Modal → Serving with vLLM](../../human-docs/modal.md#serving-with-vllm)).

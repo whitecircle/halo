@@ -1,0 +1,52 @@
+# Inkling-2-Small LoRA SFT over the release's frozen NVFP4/MXFP8 experts, EP=4 on 4 GPUs (one dispatch group).
+# Derived from examples/grpo/environmental/inkling2/vllm/inkling2-small-exam-qa-attention-lora-ep2.yaml and
+# agent-docs/models/inkling2.md (frozen quantized experts): EP >= 2, ETP 1, lazy loading, bf16 low precision,
+# a LoRA target outside the routed experts, no merge of expert LoRA on save.
+model_name_or_path: thinkingmachines/Inkling-2-Small
+model_revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+expert_parallel_size: 4
+expert_tensor_parallel_size: 1
+frozen_quantized_experts: true
+ep_lazy_loading: true
+lowp_precision: bf16
+merge_expert_lora_on_save: false
+save_sharded_ep: false
+pad_token: "<|endoftext|>"
+moe_balancing: none
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+assistant_message_template: "<|message_model|>"
+learning_rate: 2.0e-05
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

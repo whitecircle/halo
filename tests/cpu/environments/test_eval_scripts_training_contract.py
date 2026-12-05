@@ -277,7 +277,9 @@ def test_the_coding_eval_takes_the_level_the_training_env_was_built_with(tmp_pat
 def test_the_meta_line_records_the_whole_generation_contract(contract, tmp_path):
     rollout = rollout_config_from_args(_args(), contract, _env(contract), default_temperature=0.2)
     traj_path = tmp_path / "trajectories.jsonl"
-    args = _args(output_path=None, dataset="d", config=None, training_config=contract.path)
+    args = _args(
+        output_path=None, dataset="d", config=None, training_config=contract.path, save_reasoning=True, seed=7
+    )
     env = SimpleNamespace(max_turns=7, system_prompt="sp", get_tools_schema=lambda: None)
 
     write_eval_outputs(
@@ -294,6 +296,8 @@ def test_the_meta_line_records_the_whole_generation_contract(contract, tmp_path)
     meta = json.loads(traj_path.read_text().splitlines()[0])
     assert meta["split"] == "train"
     assert meta["max_turns"] == 7, "the meta line records the cap the env resolved"
+    assert meta["save_reasoning"] is True, "a reader tells reasoning not saved from none sampled"
+    assert meta["seed"] == 7, "the run seed every request's seed derives from"
     assert meta["training_config"] == contract.path
     assert meta["rollout"]["chat_template_kwargs"] == {"preserve_thinking": True}
     assert meta["rollout"]["stop_token_ids"] == [_CALL_TOKEN_ID]

@@ -1,10 +1,12 @@
 """Multi-dataset corpora: per-entry ratios and subsets, one schema over every entry, and train/test concatenation."""
 
 from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 from datasets import Dataset, DatasetDict, Value, concatenate_datasets
 
+from halo.data.pipeline.column_retyping import find_agreed_feature, is_null_feature, retype_columns
 from halo.data.render_columns import (
     drop_empty_conversation_rows,
     has_render_column,
@@ -12,7 +14,7 @@ from halo.data.render_columns import (
     reject_missing_render_column,
     resolve_declared_render_columns,
 )
-from halo.data.sources.paths import reject_partial_splits
+from halo.data.sources.paths import TRAIN_TEST_SPLITS, reject_partial_splits
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -106,6 +108,35 @@ def _reject_template_column_nowhere(paths: list, datasets: list, knob: str, colu
         )
 
 
+def _agree_column_types(paths: list[str], datasets: list[DatasetDict], declared_columns: Mapping[str, str]) -> None:
+    """COLLECTIVE: in place, each column every train and test split holds, and each declared one, at the one feature
+    :func:`find_agreed_feature` finds over the splits holding it, the splits typing it otherwise rewritten. A column
+    with no such feature stays as each split types it, for the pin to refuse or the intersection to drop. So does a
+    column whose splits differ only where one holds nothing but nulls, which the pin fills."""
+    splits = {
+        (entry, name): entry_ds[name]
+        for entry, entry_ds in enumerate(datasets)
+        for name in TRAIN_TEST_SPLITS
+        if name in entry_ds
+    }
+    shared = set.intersection(*(set(split.column_names) for split in splits.values()))
+    first = next(iter(splits.values()))
+    targets: dict[tuple[int, str], dict[str, Any]] = {}
+    for column in dict.fromkeys([*(c for c in first.column_names if c in shared), *declared_columns.values()]):
+        held = {key: split.features[column] for key, split in splits.items() if column in split.column_names}
+        if len({str(feature) for feature in held.values() if not is_null_feature(feature)}) < 2:
+            continue
+        agreed = find_agreed_feature(list(held.values()))
+        if agreed is None:
+            continue
+        for key, feature in held.items():
+            if str(feature) != str(agreed):
+                targets.setdefault(key, {})[column] = agreed
+    for (entry, name), split_targets in targets.items():
+        desc = f"Typing {list(split_targets)} of {paths[entry]} ({name}) as the other datasets do"
+        datasets[entry][name] = retype_columns(datasets[entry][name], split_targets, desc)
+
+
 def _find_common_columns(datasets):
     """Columns every dataset carries with one feature type, in the first's order. A list: the order becomes the
     concatenation's column order, which maps keying on ``column_names`` read; a set's is hash-randomized per rank."""
@@ -129,7 +160,8 @@ def _null_column(dataset: Dataset, column: str, feature) -> Dataset:
     """``dataset`` with ``column`` all null at ``feature``, in place of any it holds."""
     if column in dataset.column_names:
         dataset = dataset.remove_columns(column)
-    return dataset.add_column(column, [None] * len(dataset), feature=feature)
+    # Cast from Arrow's null type: Arrow builds no array of a ``Json`` feature from Python None values.
+    return dataset.add_column(column, [None] * len(dataset)).cast_column(column, feature)
 
 
 def _pin_declared_columns(
@@ -152,8 +184,10 @@ def _pin_declared_columns(
         if len(typed) > 1:
             held = "; ".join(f"{key} in {sorted(holders[key])}" for key in typed)
             raise ValueError(
-                f"{knob}='{column}' is a type mismatch across the configured datasets ({held}): the concatenation "
-                f"would drop the column from every row. Store it with one type in every dataset."
+                f"{knob}='{column}' is a type mismatch across the configured datasets ({held}), and no one type holds "
+                f"every dataset's values: the concatenation would drop the column from every row. Store it with one "
+                f"type in every dataset: one shape (a string or a list) and one type per field everywhere, and a "
+                f"float, bytes or date field as text where another dataset's dicts differ in keys."
             )
         target = typed[0] if typed else untyped
         datasets = [
@@ -239,8 +273,8 @@ def build_corpus(
     template_columns: Mapping[str, str | None],
 ) -> DatasetDict:
     """One train/test ``DatasetDict``. Each entry is checked and filtered on its own, so a refusal names the offending
-    dataset; declared render columns are pinned through the concatenation. ``template_columns`` maps each optional
-    template knob to the column it names."""
+    dataset; the entries agree on each shared column's type, and declared render columns are pinned through the
+    concatenation. ``template_columns`` maps each optional template knob to the column it names."""
     declared_render_columns = resolve_declared_render_columns(
         conversation_knob, conversation_field if conversation_declared else None, template_columns
     )
@@ -256,6 +290,8 @@ def build_corpus(
     for knob, column in template_columns.items():
         if column:
             _reject_template_column_nowhere(paths, datasets, knob, column)
+    # Before the subsets, whose selections a retyping map's cache name would not tell apart.
+    _agree_column_types(paths, datasets, declared_render_columns)
 
     subsets = [
         subset_dataset_dict(entry_ds, ratio, seed + i)

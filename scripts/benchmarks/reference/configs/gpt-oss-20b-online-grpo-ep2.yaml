@@ -1,0 +1,50 @@
+# Online GRPO on gpt-oss-20b against one vLLM server, EP=2 on 2 trainer GPUs.
+# Derived from examples/grpo/online/gptoss/online-grpo-gptoss-20b-ep-smoke.yaml: every key but its run keys.
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+attn_implementation: flash_attention_4
+reset_sinks: false
+expert_parallel_size: 2
+dataset: openai/gsm8k:main@train
+test_size: 0.01
+prompt_field: question
+system_prompt: Solve the problem step by step and put your final numeric answer in \boxed{}.
+rewards:
+- source: accuracy
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 4
+temperature: 1.0
+loss_type: grpo
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 1
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 1.0e-06
+max_prompt_length: 256
+max_completion_length: 1024
+use_vllm: true
+vllm_mode: server
+vllm_server_host: 127.0.0.1
+output_dir: checkpoints/online-grpo-gptoss-20b-ep-smoke
+log_completions: true
+num_completions_to_print: 2
+use_peft: false
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+
+# --- RL protocol: the same in every rl and weight-sync config (agent-docs/optimization/reference-benchmarks.md) ---
+max_steps: 20
+lr_scheduler_type: constant
+warmup_steps: 0
+seed: 42
+data_seed: 42
+eval_strategy: "no"
+eval_on_start: false
+save_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: [tensorboard]
+log_phase_times: true
+vllm_importance_sampling_correction: true

@@ -3,8 +3,8 @@
 the loss, every trainable gradient and every metric agree, for each OPD loss, with and without the frozen reference,
 the EOS exclusion and the confidence weights, with a LoRA adapter (and its dropout) on ``lm_head``, a
 ``modules_to_save`` head, a reference with padded vocabulary rows, a composite's image rows (LFM2-VL replaying its
-image features on the teacher pass) and in eval mode. Construction refuses what the chunked path cannot serve and
-weighs the default path's logits planes."""
+image features on the teacher pass, under adapters too, unless its image path drops out) and in eval mode.
+Construction refuses what the chunked path cannot serve and weighs the default path's logits planes."""
 
 import logging
 import types
@@ -21,6 +21,8 @@ import halo.trainers.full_logits_memory as full_logits_memory
 from halo.configs.distillation import SDPGArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.trainers.distillation import self_distillation
 from halo.trainers.distillation.divergences import require_divergence
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
 from halo.trainers.sft import DistributedSFTTrainer
@@ -357,24 +359,116 @@ def test_image_rows_match_the_full_logits_path():
     assert (with_pixels - without_pixels).abs() > 1e-3
 
 
-def test_lfm2_vl_replays_the_student_s_image_features_on_the_teacher_pass():
-    """Both paths compute the image features once per step and replay them on the privileged teacher pass."""
+def _lfm2_vl(lora: dict | None) -> tuple[nn.Module, dict[str, torch.Tensor]]:
+    """The tiny LFM2-VL in training mode and its image row, under a LoRA whose every ``lora_B`` is drawn non-zero."""
     torch.manual_seed(0)
     model, image_row, _ = composite_model_and_rows("lfm2_vl")
-    trainer = _trainer(model.train())
-    trainer._vision_reuse_setup = False
-    calls = []
-    original = model.model.get_image_features
+    if lora is not None:
+        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, **lora))
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "lora_B" in name:
+                    param.normal_(std=0.5)
+    return model.train(), image_row
+
+
+def _counted_image_encodes(model: nn.Module) -> list[int]:
+    """Calls of the composite's ``get_image_features``, the one both loss paths reach with or without an adapter."""
+    composite = base_transformers_model(model).model
+    original, calls = composite.get_image_features, []
 
     def counted(*args, **kwargs):
         calls.append(1)
         return original(*args, **kwargs)
 
-    model.model.get_image_features = counted
+    composite.get_image_features = counted
+    return calls
+
+
+def _lfm2_vl_steps(lora: dict | None, *, reuse_forced_off: bool):
+    """``(trainer, image encodes, [full-logits step, chunked step])`` on a fresh model, the reuse left to the trainer
+    or forced off."""
+    model, image_row = _lfm2_vl(lora)
+    encodes = _counted_image_encodes(model)
+    trainer = _trainer(model)
+    trainer._vision_reuse_setup = reuse_forced_off
     batch = _image_batch(image_row)
-    _assert_paths_agree(trainer, batch, rtol=1e-4)
+    return trainer, encodes, [_step(trainer, batch, chunked=chunked) for chunked in (False, True)]
+
+
+def _assert_steps_equal(steps, expected):
+    for (loss, grads, metrics), (expected_loss, expected_grads, expected_metrics) in zip(steps, expected, strict=True):
+        assert torch.equal(loss, expected_loss), (loss, expected_loss)
+        assert metrics.keys() == expected_metrics.keys()
+        assert grads.keys() == expected_grads.keys()
+        for name, grad in grads.items():
+            assert (grad is None) == (expected_grads[name] is None), name
+            assert grad is None or torch.equal(grad, expected_grads[name]), name
+
+
+# Adapters on the text tower alone, with their dropout, and on q_proj and v_proj, which SigLIP2's attention spells too.
+_TEXT_TOWER_LORA = {"target_modules": r".*language_model.*\.(q_proj|v_proj)", "lora_dropout": 0.25}
+_TOWER_LORA = {"target_modules": ["q_proj", "v_proj"], "lora_dropout": 0.0}
+_REPLAYING_SETUPS = pytest.mark.parametrize(
+    "lora", [None, _TEXT_TOWER_LORA, _TOWER_LORA], ids=["no_adapter", "lora_text_tower", "lora_tower_no_dropout"]
+)
+
+
+@_REPLAYING_SETUPS
+def test_lfm2_vl_replays_the_student_s_image_features_on_the_teacher_pass(caplog, lora):
+    """Both paths compute the image features once per step and replay them on the privileged teacher pass, under a
+    ``PeftModel`` too, whose ``.model`` is the root rather than the composite the forwards call."""
+    model, image_row = _lfm2_vl(lora)
+    encodes = _counted_image_encodes(model)
+    trainer = _trainer(model)
+    trainer._vision_reuse_setup = False
+    with caplog.at_level(logging.INFO, logger=self_distillation.__name__):
+        _assert_paths_agree(trainer, _image_batch(image_row), rtol=1e-4)
     assert trainer._vision_reuse_active
-    assert len(calls) == 2, f"one image-feature pass per step expected, saw {len(calls)} over two steps"
+    assert len(encodes) == 2, f"one image-feature pass per step expected, saw {len(encodes)} over two steps"
+    assert any("Vision-feature reuse on" in record.getMessage() for record in caplog.records), caplog.text
+
+
+@_REPLAYING_SETUPS
+def test_replayed_image_features_leave_the_loss_and_every_gradient_unchanged(lora):
+    """With no dropout on the image path, the student's train-mode features are the eval-mode teacher's own, so the
+    replay changes nothing a re-encoding run computes, bit for bit."""
+    trainer, encodes, steps = _lfm2_vl_steps(lora, reuse_forced_off=False)
+    _, reencodes, expected = _lfm2_vl_steps(lora, reuse_forced_off=True)
+    assert trainer._vision_reuse_active
+    assert (len(encodes), len(reencodes)) == (2, 4)
+    _assert_steps_equal(steps, expected)
+
+
+def test_lfm2_vl_encodes_again_where_a_lora_dropout_reaches_the_vision_tower(caplog):
+    """The student's train-mode pass drops out inside the tower and the teacher's eval-mode pass does not, so the
+    teacher encodes the images itself and its target is a re-encoding run's. Replaying would move that target."""
+    lora = {**_TOWER_LORA, "lora_dropout": 0.25}
+    model, image_row = _lfm2_vl(lora)
+    composite = base_transformers_model(model).model
+    pixels = {key: image_row[key] for key in ("pixel_values", "spatial_shapes", "pixel_attention_mask")}
+    with torch.no_grad():
+        train_mode = torch.cat(composite.get_image_features(**pixels).pooler_output)
+        model.eval()
+        eval_mode = torch.cat(composite.get_image_features(**pixels).pooler_output)
+    assert (train_mode - eval_mode).abs().max() > 1e-3, "the dropout must move the features, or this sees nothing"
+
+    with caplog.at_level(logging.INFO, logger=self_distillation.__name__):
+        trainer, encodes, steps = _lfm2_vl_steps(lora, reuse_forced_off=False)
+    _, _, expected = _lfm2_vl_steps(lora, reuse_forced_off=True)
+    assert not trainer._vision_reuse_active
+    assert len(encodes) == 4
+    assert any(
+        "Vision-feature reuse off" in record.getMessage() and "lora_dropout" in record.getMessage()
+        for record in caplog.records
+    ), caplog.text
+    _assert_steps_equal(steps, expected)
+
+    with mock.patch.object(self_distillation, "_find_image_path_dropout", return_value=None):
+        replayed, _, replaying = _lfm2_vl_steps(lora, reuse_forced_off=False)
+    assert replayed._vision_reuse_active
+    for (loss, _, _), (expected_loss, _, _) in zip(replaying, expected, strict=True):
+        assert (loss - expected_loss).abs() > 1e-5, "replaying the dropped-out features must move the teacher target"
 
 
 _GIB = 1024**3

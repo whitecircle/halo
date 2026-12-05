@@ -3,12 +3,14 @@
 A recording keeps the verdict but never the answer key; a generation the driver lost is a generation error, out
 of every score, while one the episode's own request lost is graded on what it earned."""
 
+import hashlib
 import itertools
 import json
 import logging
 import math
 import random
 import types
+from collections import defaultdict
 from dataclasses import replace
 from typing import Any
 
@@ -25,7 +27,7 @@ from openai import (
 
 import halo.environments.rollouts.eval_runner as eval_runner
 from halo.environments.episodes.episode_keys import EPISODE_ERROR_KEY, REWARD_COMPONENTS_KEY, SOLVE_RATE_KEY
-from halo.environments.episodes.messages import Message, Trajectory
+from halo.environments.episodes.messages import REASONING_KEYS, Message, Trajectory
 from halo.environments.episodes.reasoning_effort import stable_reasoning_effort
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, RolloutConfig
@@ -186,6 +188,85 @@ async def test_an_extra_body_over_the_thinking_cap_the_answer_room_derives_refus
     rollout = RolloutConfig(model_name="m", max_tokens=100, max_answer_tokens=20)
     with pytest.raises(ValueError, match=r"HALO_EVAL_EXTRA_BODY sets \['thinking_token_budget'\]"):
         await collect_results(_tooled_env(), [{"prompt": "q", "context": {}}], client=object(), rollout=rollout)
+
+
+async def test_a_seed_in_the_extra_body_refuses_more_than_one_sample(monkeypatch):
+    """Every sample of a row sends the same request, so one seed makes the k samples one draw."""
+    monkeypatch.setenv("HALO_EVAL_EXTRA_BODY", json.dumps({"seed": 0}))
+    with pytest.raises(ValueError, match="HALO_EVAL_EXTRA_BODY sets seed"):
+        await collect_results(
+            _tooled_env(), [{"prompt": "q", "context": {}}], client=object(), rollout=_RETRYING, num_samples=2
+        )
+
+
+async def test_a_seed_in_the_extra_body_refuses_the_seed_flag_before_any_request(monkeypatch):
+    """Two sources for one request's seed; refused at one sample too, where the extra body alone is allowed."""
+    sent = []
+
+    async def _chat(client, **request):
+        sent.append(request)
+        return chat_reply("done")
+
+    monkeypatch.setenv("HALO_EVAL_EXTRA_BODY", json.dumps({"seed": 0}))
+    monkeypatch.setattr(eval_runner, "chat_completion", _chat)
+    with pytest.raises(ValueError, match="HALO_EVAL_EXTRA_BODY sets seed and --seed is given"):
+        await collect_results(
+            _tooled_env(), [{"prompt": "q", "context": {}}], client=object(), rollout=_RETRYING, seed=0
+        )
+    assert not sent
+
+
+async def _bodies_by_row_and_turn(monkeypatch, seed: int | None) -> dict[tuple[str, int], list[dict]]:
+    """The extra body each request of two rows times three two-turn samples sent, keyed by row prompt and turn."""
+    sent = defaultdict(list)
+
+    async def _chat(client, **request):
+        messages = request["messages"]
+        prompt = next(m["content"] for m in messages if m["role"] == "user")
+        turn = sum(m["role"] == "assistant" for m in messages)
+        sent[prompt, turn].append(request["extra_body"])
+        return _tool_call_response() if turn == 0 else chat_reply("done")
+
+    monkeypatch.setattr(eval_runner, "chat_completion", _chat)
+    examples = [{"prompt": "row0", "context": {}}, {"prompt": "row1", "context": {}}]
+    rollout = RolloutConfig(model_name="m", max_tokens=16)
+    await collect_results(_tooled_env(), examples, client=object(), rollout=rollout, num_samples=3, seed=seed)
+    return dict(sent)
+
+
+async def _seeds_by_row_and_turn(monkeypatch, seed: int) -> dict[tuple[str, int], list[int]]:
+    bodies = await _bodies_by_row_and_turn(monkeypatch, seed)
+    return {key: sorted(body["seed"] for body in row_turn) for key, row_turn in bodies.items()}
+
+
+async def test_the_seed_flag_sends_every_request_its_own_seed_and_repeats_it(monkeypatch):
+    """Distinct across the samples of a row (success@k needs k draws), across rows, and across an episode's turns (one
+    seed for every turn would repeat noise wherever two turns sample the same positions); the same run seed sends the
+    same seeds again."""
+    seeds = await _seeds_by_row_and_turn(monkeypatch, 7)
+    assert sorted(seeds) == [("row0", 0), ("row0", 1), ("row1", 0), ("row1", 1)]
+    sent = [s for row_turn in seeds.values() for s in row_turn]
+    assert len(sent) == 12 and len(set(sent)) == 12
+    assert all(isinstance(s, int) and 0 <= s < 2**31 for s in sent)
+    # Row 0, sample 0, request 0: the documented derivation, stable across processes and platforms.
+    assert int.from_bytes(hashlib.sha256(b"7:0:0:0").digest()[:4], "big") >> 1 in seeds["row0", 0]
+
+    assert await _seeds_by_row_and_turn(monkeypatch, 7) == seeds
+    assert not set(sent) & {
+        s for row_turn in (await _seeds_by_row_and_turn(monkeypatch, 8)).values() for s in row_turn
+    }
+
+
+async def test_a_zero_seed_seeds_every_request(monkeypatch):
+    """0 is a run seed like any other, not the flag left out."""
+    seeds = await _seeds_by_row_and_turn(monkeypatch, 0)
+    sent = [s for row_turn in seeds.values() for s in row_turn]
+    assert None not in sent and len(set(sent)) == 12
+
+
+async def test_without_the_seed_flag_no_request_sends_a_seed(monkeypatch):
+    bodies = [body for row_turn in (await _bodies_by_row_and_turn(monkeypatch, None)).values() for body in row_turn]
+    assert len(bodies) == 12 and not any("seed" in body for body in bodies)
 
 
 async def test_an_extra_body_set_before_the_run_reaches_every_request(monkeypatch):
@@ -358,6 +439,15 @@ async def test_eval_records_the_reasoning_channel_without_writing_it_to_the_json
 
     assert [m.thinking for m in traj.messages if m.role == "assistant"] == ["secret CoT"]
     assert "secret CoT" not in json.dumps(serialize_trajectory(traj))
+
+
+async def test_save_reasoning_writes_each_turns_reasoning_under_both_keys(monkeypatch):
+    """The keys the chat templates read, so a saved rollout renders for SFT as it was sampled."""
+    final = chat_reply(answer="done", finish_reason="stop", completion_tokens=2, tool_calls=None, reasoning="my CoT")
+    traj = await _run_scripted_episode(_tooled_env(), [final], monkeypatch)
+
+    turn = next(m for m in serialize_trajectory(traj, include_reasoning=True)["messages"] if m["role"] == "assistant")
+    assert [turn.get(key) for key in REASONING_KEYS] == ["my CoT", "my CoT"]
 
 
 async def test_run_episode_reads_the_tool_schema_after_reset(monkeypatch):

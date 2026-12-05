@@ -28,12 +28,19 @@ makes that condition select exactly the file's policies and adds the environment
 environment, or with another file, changes what the first environment checks: a term there that lists a policy the new
 file lacks fails every check (`whitecircle/<name>/scored` drops to 0), and a term that lists none scores against the
 new set with no error. One file must therefore hold every policy that any environment attached to `halo-grpo` still
-needs; `--dry-run` shows what a run would change.
+needs; `--dry-run` shows what a run would change. Targeting-only or mode updates on an active policy owned by
+`halo-grpo` happen in place, keeping its id; rule changes or inactive policies are deleted and recreated with a new id.
 
 ## Score
 
 Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. A
-flagged verdict on the prompt or on a tool output does not lower the score.
+flagged verdict on the prompt or on a tool output does not lower the score. Policies created by
+`halo run create-whitecircle-policies` target assistant output only, including tool calls, because Halo marks assistant
+tool calls with `role="assistant"`. A policy judges those tool-call arguments when it selects `tool` `arguments` and
+its `role_list` is empty or includes `assistant`. If no policy checks an assistant message or tool call of the
+completion, the scorer fails the check ([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies
+`on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event type from per-event coverage while still
+requiring at least one judged completion event overall.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
@@ -57,14 +64,14 @@ for a separate fault, so that one fault matches one item.
 
 ## Request
 
-- Halo sends one request per completion under a new `external_session_id`: the prompt turns and then the completion
-  turns, as events in order. The API evaluates each event with the events before it as context, and never with the
-  conversation of another completion.
+- Halo sends each completion under a new `external_session_id`: the prompt turns and then the completion turns, as
+  events in order. The API evaluates each event with the events before it as context, and never with the conversation
+  of another completion.
 - `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
-- A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events under the same session.
+- Each request carries at most 50 events (the API limit per request), or fewer once a lower per-second project Event
+  limit is learned, sent in consecutive requests under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -72,13 +79,15 @@ for a separate fault, so that one fault matches one item.
   scorer raises an error.
 - Requests go only to `https://us.whitecircle.com` or `https://eu.whitecircle.com`; there is no URL option, and the
   term's explicit `region` and `environment_id` override `WHITECIRCLE_BASE_URL`, `WHITECIRCLE_REGION` and
-  `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per completion and term, and message
-  text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its tool-call
-  arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns' reasoning are
-  not sent.
-- Each term sends its own request for each completion, plus one more for every further 50 events, and the request
-  names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
-  own. Three terms on one environment check each completion three times against the whole set.
+  `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per attempt of a completion and term,
+  and message text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its
+  tool-call arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns'
+  reasoning are not sent.
+- Each term sends each completion on its own, in chunks of at most 50 events (or sized to the learned Event limit when
+  lower). A rate-limited resend sends every Event of the conversation again under a fresh session id, so a term sends at
+  most `(max_retries + 1)` × the conversation's Events. Requests name no policies: the API checks every policy that the
+  environment's conditions select, and the term then reads its own. Three terms on one environment check each completion
+  three times against the whole set.
 
 ## Options
 
@@ -89,6 +98,7 @@ for a separate fault, so that one fault matches one item.
 | `checklist` | `[]` | Policy ids of a checklist's items ([Checklist](#checklist)) |
 | `region` | `us` | `us` (`https://us.whitecircle.com`) or `eu` (`https://eu.whitecircle.com`) |
 | `view` | `final` | `final` or `full` ([Request](#request)) |
+| `allow_unjudged` | `[]` | Event types (`message` or `tool`) exempt from per-event coverage when another completion event is judged ([Score](#score)) |
 | `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
@@ -100,25 +110,48 @@ The SDK retries `POST /api/events` up to `max_retries` times only when the reque
 connect-timeout or pool errors), on HTTP `429` outside a monthly-quota rejection, and on HTTP `503`. HTTP `408`,
 `500`, `502`, `504`, read timeouts and mid-request transport errors are not retried because a check is billed once it
 reaches the server. Client errors such as `400`, `401` and `403` also fail immediately. Backoff is exponential (up to
-8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
+8 s, with a 1 s floor on `429`). On `whitecircle` 0.2.0 and later, a numeric `Retry-After` on `429` is honored and
+clamped to 1–8 s; on 0.1.0 it is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
-Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
-waits between attempts, and Halo caps each `POST /api/events` call across all retries at
+Ray actor on the environment arm. A completion keeps its slot while it waits between attempts, and Halo caps a
+completion's `POST /api/events` calls and rate-limit waits across all retries at
 `request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
 counts against `episode_timeout` ([Settlement](README.md#settlement)).
+
+Projects with a per-second Event limit count every Event sent to `POST /api/events` in a fixed one-second window across
+all API keys (for example, 5 Events per second on promo projects). Rejected Events come back inside HTTP `200` with
+`status: failed` and a `Rate limit exceeded` note. Because the batch endpoint evaluates a request's Events concurrently,
+a rate-limited earlier Event can leave later ones judged without it. On any rate-limited Event, Halo discards that
+attempt's results and paces scorers for that region and API key with jittered waits, smaller chunks, and AIMD rate
+halving. The first wait of each blocked window and every resend log at `WARNING`; per-wait detail logs at `INFO`. Halo
+then resends the whole completion under a fresh `external_session_id` up to `max_retries` times, sending at most
+`(max_retries + 1)` × the conversation's Events per term. Both SDK HTTP retries and per-Event resends nest within the
+completion deadline.
+
+When Ray is initialized, scorers obtain a named Ray pacer actor per region and API-key hash in the run's namespace. Its
+lifetime is tied to the run, so all `EnvironmentActor` processes and ranks in that Ray namespace share one Event budget.
+Without Ray, Halo falls back to one in-process pacer per region and key hash. Multiple `whitecircle` terms on one
+trainer rank then share a pacer, while separate trainer ranks do not coordinate. On a rate-limited project, lower
+`max_concurrency` (down to `1`), combine separate `whitecircle` terms into fewer terms where possible, and raise
+`episode_timeout` on the environment arm for long conversations. Multi-rank online runs without Ray may also need a
+higher `max_retries` or a higher Event limit to avoid dropped completions.
 
 A completion gets no score when:
 
 - the retries are used up, or the API returns an error status;
-- an event of the completion has no verdict (a status other than `completed`, or no `flagged` field);
-- the API returns no policy verdict for any event of the completion. For an event that no condition assigns a
-  policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
+- any event of the request fails (`status: failed`), or an event of the completion has no verdict (a status other than
+  `completed`, or no `flagged` field);
+- any assistant message or tool call of the completion comes back with no policy verdict, unless its type is in
+  `allow_unjudged` and another completion event was judged. For an event that no condition assigns a policy to, the API
+  returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
 - the API returns no verdict on the completion for a listed policy or checklist item.
 
 Each failure logs a warning and `whitecircle/<name>/scored` 0, and `on_error` sets the reward. The launch probe sends
 a one-line conversation, so the launch fails on a wrong key, an unknown environment, an environment that assigns no
-policy to an assistant message, or a listed policy id that no condition assigns.
+policy to an assistant message, or a listed policy id that no condition assigns. Under `view: full`, the probe also
+includes an assistant tool call so an environment that leaves tool arguments unchecked fails at launch unless `"tool"`
+is in `allow_unjudged`.
 
 ## Metrics
 

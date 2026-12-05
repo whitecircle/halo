@@ -55,3 +55,16 @@ def add_eval_args(parser: argparse.ArgumentParser) -> None:
         help="Optional output folder for trajectories; the file is auto-named per run from the model "
         "and the dataset/split it ran on.",
     )
+    parser.add_argument(
+        "--save_reasoning",
+        action="store_true",
+        help="Keep each assistant turn's reasoning in the trajectory file, under both reasoning keys the chat "
+        "templates read. Off by default, so a shared file carries no chain of thought.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed every request from this run seed, the row, the sample and the request, so a k-sample eval draws the "
+        "same samples again where the server's seeding is deterministic. Off by default: no request sends a seed.",
+    )

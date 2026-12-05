@@ -499,21 +499,30 @@ class RolloutManager:
             actor_cls.remote(i, self.env_type, self.env_config, self._actor_pause_clock)
             for i in range(self.num_workers)
         ]
-        self._started = True
-        built = asyncio.gather(*(actor.build_scorers.remote() for actor in self._actors))
+        # A task, since a cancelled bare gather keeps a CancelledError nobody retrieves, which asyncio logs as an error.
+        built = asyncio.create_task(
+            _awaited(asyncio.gather(*(actor.build_scorers.remote() for actor in self._actors)))
+        )
         try:
             # Bounded as an episode is: an actor Ray cannot place, or a constructor that hangs, would hold the start.
-            await asyncio.wait_for(built, self.rollout_config.episode_timeout)
-        except TimeoutError:
+            # `wait` returns at the deadline instead of raising, so a TimeoutError from `result()` is an actor's own.
+            done, _ = await asyncio.wait([built], timeout=self.rollout_config.episode_timeout)
+            if not done:
+                raise RuntimeError(
+                    f"The {self.num_workers} environment actors did not build their environments within "
+                    f"episode_timeout={self.rollout_config.episode_timeout}s: Ray could not place them all, or an "
+                    f"environment constructor hangs. Check `ray status` for pending actors, or raise episode_timeout "
+                    f"for a slow constructor."
+                )
+            built.result()
+        except BaseException:
             # Killed, not shut down: an actor Ray has not placed, or one still inside its constructor, runs no call.
+            built.cancel()
             for actor in (*self._actors, self._actor_pause_clock):
                 ray.kill(actor)
-            self._actors, self._actor_pause_clock, self._started = [], None, False
-            raise RuntimeError(
-                f"The {self.num_workers} environment actors did not build their environments within episode_timeout="
-                f"{self.rollout_config.episode_timeout}s: Ray could not place them all, or an environment constructor "
-                f"hangs. Check `ray status` for pending actors, or raise episode_timeout for a slow constructor."
-            ) from None
+            self._actors, self._actor_pause_clock = [], None
+            raise
+        self._started = True
         logger.info(f"Started {len(self._actors)} environment actors")
 
     async def shutdown(self):

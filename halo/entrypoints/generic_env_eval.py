@@ -12,6 +12,7 @@ from halo.data.sources.loading import load_dataset_split
 from halo.entrypoints.eval_contract import (
     load_training_contract,
     reject_flag_owned_env_kwargs,
+    reject_trajectory_flags_without_a_path,
     resolve_setting,
     resolve_trajectory_path,
     rollout_config_from_args,
@@ -82,6 +83,7 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
         raise SystemExit("--env_type is required unless --training_config names an environment_type")
     env_kwargs = json.loads(args.env_kwargs)
     reject_flag_owned_env_kwargs(env_kwargs, _FLAG_OWNED_ENV_KWARGS)
+    reject_trajectory_flags_without_a_path(args)
     turns_override = {"max_turns": args.max_turns} if args.max_turns is not None else {}
     # The training run's env config first, the flags over it: an eval under a contract grades as the run did.
     env = build_environment(env_type, {**trained_env, **turns_override, **env_kwargs})
@@ -107,6 +109,8 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
                 success_threshold=args.success_threshold,
                 max_workers=args.max_workers,
                 collect_trajectories=bool(traj_path),
+                include_reasoning=args.save_reasoning,
+                seed=args.seed,
             )
         )
     finally:

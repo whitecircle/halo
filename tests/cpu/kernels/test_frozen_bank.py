@@ -10,18 +10,20 @@ import torch.nn.functional as F
 from halo.kernels.lowp import dequant_triton, frozen_bank
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from tests.common.repo import probe_findings
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 _NVFP4_DENOMINATOR = 448.0 * 6.0
 
 
-def _random_nvfp4_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExpertBank:
+def _random_nvfp4_bank(experts: int, n: int, k: int, seed: int = 0, *, groups: int = 0) -> FrozenExpertBank:
+    """A global scale per expert, or with ``groups`` one per expert and row group, ``[E, groups]``."""
     generator = torch.Generator().manual_seed(seed)
     data = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, generator=generator)
     # Positive, finite e4m3 block scales spread over several binades.
     scales = (torch.rand((experts, n, k // 16), generator=generator) * 4 + 0.25).to(torch.float8_e4m3fn)
-    amax = torch.rand((experts,), generator=generator) * 3 + 0.5
+    amax = torch.rand((experts, groups) if groups else (experts,), generator=generator) * 3 + 0.5
     return FrozenExpertBank("nvfp4", data, scales, amax / _NVFP4_DENOMINATOR)
 
 
@@ -33,12 +35,17 @@ def _random_mxfp8_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExp
 
 
 def _reference_nvfp4(bank: FrozenExpertBank) -> torch.Tensor:
-    """The release arithmetic written out: code x e4m3 block scale x amax / denominator, rounded once to bf16."""
+    """The release arithmetic written out: code x e4m3 block scale x the global scale of the row's expert and group
+    (group ``n // (N / G)``), rounded once to bf16."""
     lut = torch.tensor(_E2M1)
     codes = torch.stack([bank.data & 15, bank.data >> 4], dim=-1).long().flatten(-2)
     values = lut[codes]
     block = bank.scales.float().repeat_interleave(16, dim=-1)
-    return (values * block * bank.global_scale.view(-1, 1, 1)).to(torch.bfloat16)
+    per_expert = bank.global_scale.reshape(bank.num_experts, -1)
+    rows = torch.arange(bank.out_features)
+    per_row = per_expert[:, rows // (bank.out_features // per_expert.shape[1])]
+    # Block scale times global first, then the element, as ModelOpt's dequantize and every engine multiply them.
+    return (values * (block * per_row[:, :, None])).to(torch.bfloat16)
 
 
 def _reference_mxfp8(bank: FrozenExpertBank) -> torch.Tensor:
@@ -72,6 +79,34 @@ def test_nvfp4_global_scale_is_per_expert():
     torch.testing.assert_close(scaled[1], base[1] * 2, rtol=0, atol=0)
 
 
+def test_a_per_half_global_dequantizes_as_the_release_arithmetic():
+    """Muse Spark's fused gate/up: one global scale per expert and half, column 0 the gate rows, column 1 the up."""
+    bank = _random_nvfp4_bank(experts=5, n=8, k=64, groups=2)
+    assert not torch.equal(bank.global_scale[:, 0], bank.global_scale[:, 1]), "premise: the halves differ"
+    torch.testing.assert_close(bank.dequantize_linear(), _reference_nvfp4(bank), rtol=0, atol=0)
+    torch.testing.assert_close(bank.dequantize_linear(1, 4), _reference_nvfp4(bank)[1:4], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("column", "scaled_rows"), [(0, slice(0, 4)), (1, slice(4, 8))], ids=["gate", "up"])
+def test_each_global_column_scales_only_its_own_half(column, scaled_rows):
+    bank = _random_nvfp4_bank(experts=3, n=8, k=32, groups=2)
+    factor = torch.ones(2)
+    factor[column] = 2.0
+    scaled = FrozenExpertBank("nvfp4", bank.data, bank.scales, bank.global_scale * factor)
+    base, moved = bank.dequantize_linear().float(), scaled.dequantize_linear().float()
+    kept_rows = slice(4, 8) if column == 0 else slice(0, 4)
+    assert base[:, scaled_rows].abs().max() > 0
+    torch.testing.assert_close(moved[:, scaled_rows], base[:, scaled_rows] * 2, rtol=0, atol=0)
+    torch.testing.assert_close(moved[:, kept_rows], base[:, kept_rows], rtol=0, atol=0)
+
+
+def test_a_one_column_global_dequantizes_as_the_per_expert_one_bit_for_bit():
+    """Inkling 2's ``[E]`` and ``[E, 1]`` are one arithmetic."""
+    bank = _random_nvfp4_bank(experts=6, n=8, k=64)
+    column = FrozenExpertBank("nvfp4", bank.data, bank.scales, bank.global_scale[:, None])
+    assert torch.equal(column.dequantize_linear().view(torch.int16), bank.dequantize_linear().view(torch.int16))
+
+
 def test_mxfp8_dequantization_matches_the_release_arithmetic():
     bank = _random_mxfp8_bank(experts=5, n=8, k=96)
     torch.testing.assert_close(bank.dequantize_linear(), _reference_mxfp8(bank), rtol=0, atol=0)
@@ -96,8 +131,30 @@ def test_chunked_dequantization_equals_one_pass():
             "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(3)
         ),
         lambda: FrozenExpertBank("mxfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 1), None),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 3)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 0)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(3, 2)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 2, 1)
+        ),
     ],
-    ids=["nvfp4-no-global", "mxfp8-with-global", "scale-grid", "global-count", "unknown-format"],
+    ids=[
+        "nvfp4-no-global",
+        "mxfp8-with-global",
+        "scale-grid",
+        "global-count",
+        "unknown-format",
+        "groups-not-dividing-rows",
+        "no-groups",
+        "grouped-global-count",
+        "global-rank-3",
+    ],
 )
 def test_malformed_banks_are_refused(bad):
     with pytest.raises(ValueError):
@@ -152,7 +209,15 @@ def test_the_fused_launcher_refuses_a_bank_its_predicate_rejects(in_features):
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, "nvfp4")
 
 
-@pytest.mark.parametrize("make_bank", [_random_nvfp4_bank, _random_mxfp8_bank], ids=["nvfp4", "mxfp8"])
+def _random_per_half_nvfp4_bank(experts: int, n: int, k: int) -> FrozenExpertBank:
+    return _random_nvfp4_bank(experts, n, k, groups=2)
+
+
+@pytest.mark.parametrize(
+    "make_bank",
+    [_random_nvfp4_bank, _random_per_half_nvfp4_bank, _random_mxfp8_bank],
+    ids=["nvfp4", "nvfp4-per-half", "mxfp8"],
+)
 def test_a_cuda_bank_hands_the_fused_kernel_its_expert_slices(make_bank, fused_launches):
     """Experts ``[2, 5)`` reach the kernel with their own rows of data, block scales and global scale."""
     plain = make_bank(6, 4, FUSED_DEQUANT_BLOCK)
@@ -218,7 +283,7 @@ def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
     (
         (dequant_triton._mxfp8_bank_kernel, "scales_ptr", "do_not_specialize_on_alignment"),
         (dequant_triton._nvfp4_bank_kernel, "global_ptr", "do_not_specialize_on_alignment"),
-        (dequant_triton._nvfp4_bank_kernel, "rows_per_expert", "do_not_specialize"),
+        (dequant_triton._nvfp4_bank_kernel, "rows_per_scale", "do_not_specialize"),
     ),
 )
 def test_a_one_expert_slice_runs_the_binary_its_bank_warmed(kernel, argument, setting):
@@ -227,6 +292,21 @@ def test_a_one_expert_slice_runs_the_binary_its_bank_warmed(kernel, argument, se
     a one-row expert hands in a count of 1; unspecialized, each runs the binary the warm-up compiled."""
     params = {param.name: param for param in kernel.params}
     assert getattr(params[argument], setting)
+
+
+_INTERPRETED_MARKER = "DEQUANT_MISMATCHES:"
+_INTERPRETED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.dequant_kernel_reference import interpreted_dequant_findings
+print({_INTERPRETED_MARKER!r} + "|".join(interpreted_dequant_findings()))
+"""
+
+
+def test_the_kernel_reads_each_rows_global_from_its_group():
+    """The launcher and the kernel source under Triton's interpreter, in a fresh process: a per-expert global, one
+    column, Spark's two halves and four groups, whole banks and expert slices, against the written-out arithmetic."""
+    assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 
 
 def _grouped_inputs(bank: FrozenExpertBank, rows_per_expert: tuple[int, ...]):

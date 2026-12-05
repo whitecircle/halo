@@ -22,7 +22,7 @@ The hub checkpoints store the experts one tensor per expert (`mlp.experts.{i}.{g
 
 Attention resolves as on [Qwen3.5](qwen3_5.md#full-attention-qwen3_5moeattention), read off the 256-wide heads. It runs FA4's head_dim-256 path on Blackwell, the padded scripts included, and SDPA under `full_determinism`. SFT rows that hold several documents take FA2 when `attn_implementation` is unset ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). The shipped recipe pins that FA2 for its packed rows, on Hopper too.
 
-Packed rows isolate as on Qwen3.5: the collators emit `seq_idx` and `cu_seq_lens_q` for the GatedDeltaNet layers, and packing is refused without the `fla` / `causal-conv1d` kernels that read them ([Document isolation](../data/collators.md#document-isolation-under-packing)).
+Packed rows isolate as on Qwen3.5: the collators emit `seq_idx` and `cu_seq_lens_q` for the GatedDeltaNet layers, and packing is refused without the `fla` / `causal-conv1d` kernels that read them ([Document isolation](../data/collators.md#document-isolation-under-packing)). On Hopper their gated chunk backward runs as on Qwen3.5 ([Linear attention](qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)).
 
 ## Balancing
 

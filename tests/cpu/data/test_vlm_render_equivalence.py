@@ -12,6 +12,7 @@ from datasets import Dataset, Features, Value
 from PIL import Image
 
 from halo.data.collators.vlm import VLMDataCollator
+from halo.data.pipeline.map_column_types import build_pinned_map_fn
 from halo.data.pipeline.vlm_rows import _VLM_SIGNATURE_COLUMNS, build_vlm_row_processor, vlm_map_features
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_vlm_dataset
@@ -186,8 +187,9 @@ def _bake(processor, dataset: Dataset, images_field: str | None) -> Dataset:
 
 def _runtime_batch(processor, dataset: Dataset, images_field: str | None) -> dict:
     """The batch an untouched runtime VLM SFT run builds from this dataset's single row."""
+    process = build_vlm_row_processor(conversation_field="conversation", images_field=images_field)
     mapped = dataset.map(
-        build_vlm_row_processor(conversation_field="conversation", images_field=images_field),
+        build_pinned_map_fn(process, vlm_map_features(), batched=False),
         remove_columns=sorted(set(dataset.column_names) - set(_VLM_SIGNATURE_COLUMNS)),
         features=vlm_map_features(),
         load_from_cache_file=False,

@@ -40,6 +40,7 @@ max_concurrent_rollouts: 16
 rollout_temperature: 1.0
 rollout_top_p: 1.0
 rollout_max_tokens: 2048
+rollout_reasoning_end_token: "<|end_message|>"  # the close vLLM's inkling parser forces at a thinking cap (</think> is plain text to this tokenizer)
 enable_prefetch: false
 
 # --- Dataset ---

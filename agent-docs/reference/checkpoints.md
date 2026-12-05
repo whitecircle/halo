@@ -242,11 +242,11 @@ from a config the load reads from the checkpoint itself, and the default embeddi
 sentence-transformers loads. A new writer that serializes a training run's config needs `config_export_ready` too;
 `finalize_exported_config` does not apply it.
 
-Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training
-(independent FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save,
-whose dropped original leaves the other half its own key), so when the saved `lm_head` and
-`embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false` on every
-level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
+Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training (independent
+FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save, whose dropped
+original leaves the other half its own key; one copy both halves share is written once and stays tied), so when the
+saved `lm_head` and `embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false`
+on every level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
 
 ## Hub model card
 
@@ -327,9 +327,11 @@ takes the fused pair; it registers no class for
 Mistral4 or Ring's architecture, and its Zaya loader reads a per-expert layout the gathered export does
 not carry.
 
-Under `frozen_quantized_experts` an Inkling 2 run writes no full-model export: its EP layers refuse every gather,
-merged save and weight sync, so the run saves adapters, which `scripts/after_training/export_engine_adapter.py`
-writes as the directory vLLM loads ([Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)).
+Under `frozen_quantized_experts` a run writes no full-model export: its frozen EP layers refuse every gather,
+merged save and weight sync, so the run saves adapters ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
+An Inkling 2 run's adapters go through `scripts/after_training/export_engine_adapter.py`, which writes the directory
+vLLM loads ([Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)). A Muse Spark
+run's attention adapters merge into the NVFP4 release with the streaming merge ([NVFP4 release](../models/muse-spark.md#nvfp4-release)).
 
 **MLA backend on Blackwell.** flashinfer's MLA kernel rejects GLM-4 MoE Lite's head config on SM100+, so
 serve with vLLM `--attention-backend CUTLASS_MLA` or SGLang `--attention-backend triton`.
@@ -341,6 +343,44 @@ Every writer (the gathered and EP saves, the base-Trainer save, the weight sync,
 export stores `model.*` under its `*_text` config; `reattach_vision_tower.py` restores the multimodal
 layout ([Qwen3.5/3.6](../models/qwen3_5.md)). A family whose composite keeps its text tower elsewhere declares where
 (`text_only_layout`, [Adding a model](../models/adding-a-model.md#text-only-load-of-a-composite)).
+
+### LoRA adapters on vLLM
+
+vLLM 0.32.0 loads the directory [PEFT saving](#peft-lora-saving) writes beside the base the run trained:
+`vllm serve <base> --enable-lora --max-lora-rank <R> --lora-modules <name>=<dir>`. A request whose `model` is `<name>`
+runs the adapter, and the base's name runs the base. An adapter the loader refuses stops the server at startup.
+The loader reads neither `base_model_name_or_path` nor `revision` from `adapter_config.json`, so `<base>` loads at
+the Hub's default revision unless `--revision` names the commit the adapter records. The tokenizer follows
+`--revision`. vLLM renders every model name it serves with `<base>`'s chat template, or the file `--chat-template`
+names, and reads no tokenizer or template from an adapter directory. A run that set `chat_template` saved the
+template it trained on beside the adapter as `chat_template.jinja`, which `--chat-template <dir>/chat_template.jinja`
+serves; without one, that file holds the base's own template.
+
+- `--max-lora-rank` takes 1, 8, 16, 32, 64, 128, 256, 320 or 512 and defaults to 16; any other value fails argument
+  parsing. The loader refuses an adapter whose `r`, or any `rank_pattern` entry, is larger
+  (`LoRA rank 24 is greater than max_lora_rank 16.`), so round `lora_r` up to the next value: `lora_r: 24` serves
+  at 32.
+- The loader refuses `use_dora: true` (`vLLM does not yet support DoRA.`) and any `lora_modules_to_save` entry
+  other than a classification head's `classifier` or `score` (`vLLM only supports modules_to_save being either None
+  or ["classifier", "score"] for classification models.`), and loads those two only into the classification head
+  of a model it serves for classification. It also refuses the adapter of a run that grew its
+  vocabulary, whose file holds the grown embedding and head (on Qwen3-VL,
+  `base_model.model.language_model.lm_head.weight is unsupported LoRA weight`). `merge-peft-adapters` folds each of
+  these into a full checkpoint ([PEFT → Merging adapters](../optimization/peft.md#merging-adapters)), which you
+  serve in the base's place, with no LoRA flags.
+- vLLM reads no `training_provenance.json`, so a GptOss adapter trained with `reset_sinks: true` runs over the
+  base's live attention sinks. Merge it to serve the neutralized sinks it trained with
+  ([GPT-OSS → Attention sinks](../models/gpt-oss.md#attention-sinks)).
+- `lora_target_modules: all-linear` on a vision-language model adapts the vision tower and its mergers as well; on
+  Qwen3-VL those are the `qkv`, `attn.proj`, `linear_fc1` and `linear_fc2` modules under `model.visual.`. The loader
+  accepts their keys, since it expects every linear module name the model holds, and applies them only under
+  `--enable-tower-connector-lora`, which vLLM marks experimental. Without the flag the tower runs its base weights
+  with no error. The startup log then prints one INFO line naming `enable_tower_connector_lora` and a
+  `no matching PunicaWrapper is found; <module> will be ignored` warning for each tower and merger module, whatever
+  the adapter holds, so read the adapter's own keys: its tower tensors are the ones in `adapter_model.safetensors`
+  whose names hold `model.visual.`. A regex on the language model, as the
+  [Ministral 3 LoRA recipe](../../examples/sft/ministral3/ministral3-14b-ultrachat-lora.yaml) sets it, keeps the
+  adapter off the tower, and a merged checkpoint carries the tower's trained weights.
 
 ## Saving by parallelism mode
 
@@ -450,8 +490,8 @@ failure), `tokenizer.*`.
 
 `adapter_config.json` names the base as the run read it: `base_model_name_or_path` and, for a Hub base, `revision`,
 the commit every rank agreed on at load. It is PEFT's own field, so `AutoPeftModel` reads the base there too, and an
-expert-only save writes the same two keys. A local base and an `init_from_scratch` run record no revision. Every tool
-that loads an adapter's base reads it at that commit ([PEFT → Merging adapters](../optimization/peft.md#merging-adapters)).
+expert-only save writes the same two keys. A local base records no revision. Every tool that loads an adapter's
+base reads it at that commit ([PEFT → Merging adapters](../optimization/peft.md#merging-adapters)).
 
 | Mode | LoRA params | Saving rank | Collective |
 |------|-------------|-------------|:----------:|
@@ -460,7 +500,9 @@ that loads an adapter's base reads it at that commit ([PEFT → Merging adapters
 | **FSDP2** | DTensors (sharded across DP mesh) | Global rank 0 (shared FS) / local rank 0 | Yes |
 | **QLoRA + CP** | Regular tensors (no DTensor adapters) | Save rank | No |
 
-LoRA is rejected at construction under TP / EP+TP. The saver checks for DTensor adapters before the CP branch, so
+LoRA is rejected at construction under TP / EP+TP, and over weights `load_distributed_model` drew, which both adapter
+savers refuse too ([Pre-training → Random initialization](../training-methods/pretraining.md#random-initialization)).
+The saver checks for DTensor adapters before the CP branch, so
 LoRA+CP, at any data-parallel size, holds FSDP2-sharded DTensor adapters (a CP run is wrapped over the whole rank
 block) and routes through the FSDP2 path; only QLoRA+CP takes the collective-free CP branch. Under EP the native grouped expert
 adapters are gathered into the same `adapter_model.safetensors`; a directory holding them carries a `peft_type`
@@ -476,7 +518,9 @@ defeats. The resume's selection matches, so it restores the added rows. When an 
 head tensors, the resume keeps this run's added rows with a warning: the saving run kept its own at the same
 mean-resize init, so they differ only by the random draw. It still refuses any other tensor the file lacks. A tied pair is written under one name in the gathered file and under both in the others, each name its own
 copy (`write_adapter_file`: safetensors refuses two keys over one storage); the resume takes a tied tensor's value
-from whichever name the file holds. The PEFT runs whose saves would still drop added rows are refused at
+from whichever name the file holds. A `modules_to_save` copy two wrappers share (`ensure_weight_tying`) is the
+exception: every file writes it under each wrapper's key, since PEFT's load reads every wrapper's key, while the
+gather still resolves it once. The PEFT runs whose saves would still drop added rows are refused at
 construction (`reject_unsaved_grown_vocabulary`): accelerate-managed FSDP (the base Trainer saves with PEFT's own
 check), and LoRA on one layer of an untied embedding pair (PEFT then saves only adapted layers' base weights).
 

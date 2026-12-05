@@ -136,14 +136,16 @@ def reject_across_ranks(local_reason: str | None, what: str, exc_type: type[Exce
 
 
 def _raise_joined_failure(failure: BaseException | None, join: Callable[[str | None], None]) -> None:
-    """``join`` a recorded ``failure``; the failing rank re-raises it, chained under the join's error."""
+    """``join`` a recorded ``failure``; the failing rank re-raises it with its own cause chain, the join's error added
+    as a note."""
     if failure is None:
         join(None)
         return
     try:
         join(f"{type(failure).__name__}: {failure}")
     except RuntimeError as uniform:
-        raise failure from uniform
+        failure.add_note(f"{type(uniform).__name__}: {uniform}")
+    # A raise inside the handler would make the join's error the failure's implicit context, replacing its own.
     raise failure
 
 

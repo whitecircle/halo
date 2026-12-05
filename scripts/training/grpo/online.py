@@ -2,6 +2,7 @@
 """RLVR online GRPO against a vLLM server, scored by the config's ``rewards`` terms. Modes: EP, TP, ETP (no CP); the
 rollout server takes its own GPUs, so size the launch to the remaining ones."""
 
+from datasets import DatasetDict, Features, Value
 from trl import GRPOConfig
 
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
@@ -14,11 +15,13 @@ from halo.data.conversation import (
     as_conversation,
     chat_template_kwargs,
     fold_system_into_conversation,
+    resolve_conversation_feature,
     template_column_kwargs,
 )
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import blank_conversation
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
+from halo.data.sources.paths import TRAIN_TEST_SPLITS
 from halo.data.vlm_detection import reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
@@ -103,6 +106,47 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
     return process_for_rlvr
 
 
+def rlvr_map_features(args: OnlineGRPOScriptArguments, features: Features) -> Features:
+    """The RLVR map's columns over a split typed ``features``, pinned: ``datasets`` would type ``conversation``, a
+    column the map adds, from each worker's first rows, so messages that differ in keys, or a key null in all of a
+    worker's first rows, give workers types that do not concatenate."""
+    conversation = resolve_conversation_feature(features[args.prompt_field], args.system_prompt)
+    return Features({"prompt": Value("string"), "conversation": conversation, "answer": Value("string")})
+
+
+def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
+    """COLLECTIVE: the train and test splits' rows as :func:`build_rlvr_row_fn` renders them, in the columns of
+    :func:`rlvr_map_features` alone, the rows over ``max_prompt_length`` dropped. A split the run does not read is
+    left out: it may lack the prompt column."""
+    process_for_rlvr = build_rlvr_row_fn(args, tokenizer)
+    processed = {}
+    for name in TRAIN_TEST_SPLITS:
+        if name not in ds:
+            continue
+        split = ds[name]
+        features = rlvr_map_features(args, split.features)
+        # Split by split: the pinned schema names every output column, at the type its own split's prompt holds.
+        processed[name] = coordinated_map_and_filter(
+            DatasetDict({name: split}),
+            process_for_rlvr,
+            filter_field="prompt",
+            remove_columns=[column for column in split.column_names if column not in features],
+            desc="Processing dataset for RLVR Online GRPO",
+            cache_key_extras={
+                "system_prompt": args.system_prompt,
+                **template_column_kwargs(args),
+                "prompt_field": args.prompt_field,
+                "answer_field": args.answer_field,
+                "max_prompt_length": args.max_prompt_length,
+                # Steers the prompt at map time, and the closure holding it is a dataclass the cache
+                # fingerprint skips, so a changed effort would otherwise reuse the old rendering.
+                "reasoning_effort": args.reasoning_effort,
+            },
+            features=features,
+        )[name]
+    return DatasetDict(processed)
+
+
 def main():
     args, grpo_config, model_config, dist_args = parse_script_args(
         OnlineGRPOScriptArguments, GRPOConfig, ModelArguments, ParallelismArguments
@@ -181,26 +225,7 @@ def main():
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     log_model_info(model, tokenizer)
 
-    original_columns = list(ds["train"].column_names)
-    columns_to_remove = [col for col in original_columns if col not in ["prompt", "conversation", "answer"]]
-
-    processed_ds = coordinated_map_and_filter(
-        ds,
-        build_rlvr_row_fn(args, tokenizer),
-        filter_field="prompt",
-        remove_columns=columns_to_remove,
-        desc="Processing dataset for RLVR Online GRPO",
-        cache_key_extras={
-            "system_prompt": args.system_prompt,
-            **template_column_kwargs(args),
-            "prompt_field": args.prompt_field,
-            "answer_field": args.answer_field,
-            "max_prompt_length": args.max_prompt_length,
-            # Steers the prompt at map time, and the closure holding it is a dataclass the cache
-            # fingerprint skips, so a changed effort would otherwise reuse the old rendering.
-            "reasoning_effort": args.reasoning_effort,
-        },
-    )
+    processed_ds = process_dataset(args, tokenizer, ds)
 
     train_dataset = processed_ds["train"]
     eval_dataset = processed_ds.get("test", None)

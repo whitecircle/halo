@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 
 from datasets import Dataset
+from transformers import ProcessorMixin
 
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -10,6 +11,7 @@ from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.runtime.consensus import reject_across_ranks
 from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.grpo.logprob_scoring import uses_dense_rows
 from halo.trainers.grpo.offline.reference import ReferenceMode
 from halo.trainers.parallelism.pipeline_rules import reject_pp_compute_metrics, reject_pp_peft
 
@@ -22,6 +24,59 @@ def require_tokenizer(processing_class):
             "tokenized with it at construction, and its pad id pads every batch."
         )
     return resolve_tokenizer(processing_class)
+
+
+def require_processor(processing_class) -> ProcessorMixin:
+    """An image run's ``processing_class``, which renders and expands its prompts."""
+    if not isinstance(processing_class, ProcessorMixin):
+        raise ValueError(
+            f"is_vlm=True needs the checkpoint's processor as processing_class, got {type(processing_class).__name__}: "
+            f"the image rows are templated and their image placeholders expanded through it. Pass the processor, or "
+            f"train on text."
+        )
+    return processing_class
+
+
+def reject_offline_vlm_parallelism(parallelism_config) -> None:
+    """An image run's refusals, read off the parallelism config alone, so the script can raise them before the model
+    load."""
+    if parallelism_config is None:
+        return
+    if parallelism_config.is_cp_mode:
+        raise ValueError(
+            "Offline GRPO on image data does not support context parallelism: the sequence split scatters a prompt's "
+            "expanded image placeholders across ranks while each rank keeps every pixel. Drop context_parallel_size."
+        )
+    if parallelism_config.is_pp_mode:
+        raise ValueError(
+            "Offline GRPO on image data does not support pipeline parallelism: a stage's forward takes hidden states, "
+            "and the fixed-shape P2P contract carries no pixels to the vision tower. Drop pipeline_parallel_size."
+        )
+
+
+def _rows_per_batch(args) -> int:
+    """The most rows one forward of this run holds, train or eval."""
+    return max(args.per_device_train_batch_size, args.per_device_eval_batch_size if uses_evaluation(args) else 0)
+
+
+def reject_image_batches_cut_per_row(args, config, attn_implementation: str | None) -> None:
+    """Refuse an image run whose chunked log-probs would cut a batch of two or more rows into one forward per row (FA4,
+    or a family whose attention reads row positions): the processor's ``pixel_values`` are row-major, so no row's
+    pixels can be cut from them. Reads the config, the attention backend and the batch sizes only, so the script can
+    raise it before the model load and every rank reaches the same verdict."""
+    rows = _rows_per_batch(args)
+    if rows < 2 or not uses_dense_rows(config, attn_implementation, rows):
+        return
+    remedies = (
+        "set per_device_train_batch_size and per_device_eval_batch_size to 1, and raise gradient_accumulation_steps"
+    )
+    if not attention_reads_row_positions(config):
+        remedies += ", or set use_chunked_grpo_logprobs: false"
+    raise ValueError(
+        f"Offline GRPO on image data with use_chunked_grpo_logprobs scores a batch of {rows} rows one row at a time "
+        f"on {config.model_type} under {attn_implementation} attention, and a row's pixels cannot be cut from the "
+        f"batch's row-major pixel_values. To train it, {remedies}."
+    )
 
 
 def reject_offline_pp_options(args, parallelism_config, peft_config, compute_metrics) -> None:
@@ -65,7 +120,7 @@ def forwards_rows_alone(args, parallelism_config, config) -> bool:
         return False
     if parallelism_config is None or not parallelism_config.is_pp_mode:
         return True
-    rows = max(args.per_device_train_batch_size, args.per_device_eval_batch_size if uses_evaluation(args) else 0)
+    rows = _rows_per_batch(args)
     if rows > 1:
         raise ValueError(
             f"{config.model_type}'s attention reads a token's row index, and offline GRPO under pipeline parallelism "

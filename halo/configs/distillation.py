@@ -27,6 +27,13 @@ TEMPERATURE_FREE_DISTILL_LOSSES = frozenset({"mse", "cosine_similarity"})
 # Reverse KL and JSD also weight by the student's, whose likely tokens may fall into the tail bin; slim weighs each
 # token by its gold label, which a bin no longer indexes; MSE and cosine compare raw logits, which can't be binned.
 TOPK_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
+# The teacher-distillation losses that compare a teacher of another tokenizer on byte-aligned token groups, the keys
+# of the trainer-side table (``uld.GROUP_COMPARISONS``) a test pins them to.
+AlignedGroupDistillLoss = Literal["uld"]
+
+
+def is_aligned_group_loss(distill_loss: str) -> bool:
+    return distill_loss in get_args(AlignedGroupDistillLoss)
 
 
 @dataclass
@@ -277,19 +284,27 @@ class TeacherDistillationConfig(
     DatasetNumProcArguments, ChunkedDistillationArguments, ValidatedConfig, TrainingArguments
 ):
     distill_loss: Literal[
-        "kl_divergence", "reverse_kl", "mse", "soft_cross_entropy", "cosine_similarity", "jensen_shannon", "slim"
+        "kl_divergence",
+        "reverse_kl",
+        "mse",
+        "soft_cross_entropy",
+        "cosine_similarity",
+        "jensen_shannon",
+        "slim",
+        AlignedGroupDistillLoss,
     ] = field(
         default="kl_divergence",
         metadata={
             "help": "Distillation loss: kl_divergence (forward KL), reverse_kl, mse, soft_cross_entropy, "
-            "cosine_similarity, jensen_shannon (generalized JSD at distill_jsd_beta) or slim."
+            "cosine_similarity, jensen_shannon (generalized JSD at distill_jsd_beta) or slim, against a teacher of "
+            "the student's tokenizer; uld (sorted-probability L1) against a teacher of another tokenizer."
         },
     )
     distill_temperature: float = field(
         default=1.0,
         metadata={
             "help": "Softmax temperature for the temperature-based distillation losses "
-            "(kl_divergence, reverse_kl, soft_cross_entropy, jensen_shannon, slim). Refused off its default under "
+            "(kl_divergence, reverse_kl, soft_cross_entropy, jensen_shannon, slim, uld). Refused off its default under "
             "mse and cosine_similarity, whose definitions take no temperature."
         },
     )
@@ -320,7 +335,7 @@ class TeacherDistillationConfig(
         metadata={
             "help": "Scale the distillation term per token by the detached gold-token gate "
             "(1 - student_prob[label]) * teacher_prob[label]. Refused under slim, which applies its own "
-            "gold-token weight."
+            "gold-token weight, and under uld, whose terms are per token group."
         },
     )
     max_length: int | None = field(
@@ -342,6 +357,8 @@ class TeacherDistillationConfig(
         require_finite(owner, ge=0, le=1, distill_alpha=self.distill_alpha, distill_jsd_beta=self.distill_jsd_beta)
         if self.distill_loss != "jensen_shannon":
             reject_non_default_args(f"Distillation under distill_loss={self.distill_loss}", self, "distill_jsd_beta")
+        if is_aligned_group_loss(self.distill_loss):
+            reject_non_default_args(f"Distillation under distill_loss={self.distill_loss}", self, "apply_hard_labels")
         require_int(owner, ge=1, **present(distill_topk=self.distill_topk))
         if self.distill_loss not in TOPK_DISTILL_LOSSES:
             reject_non_default_args(f"Distillation under distill_loss={self.distill_loss}", self, "distill_topk")

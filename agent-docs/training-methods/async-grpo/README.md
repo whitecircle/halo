@@ -49,6 +49,8 @@ entry, or an `answer_field` renamed away from `answer`, that names no column rai
   environment builds the conversation itself. A content-part list hands over its `text` parts concatenated. A
   conversation with no `user` turn, or whose last `user` turn carries any other part, fails the batch on every rank;
   the script refuses an image part earlier, while it processes the dataset.
+- The processed rows hold the prompt messages, the answer and the `context_fields` columns as they loaded, whatever
+  keys the messages carry and at any worker count ([Dataset Formats → Dataset maps](../../data/dataset-formats.md#dataset-maps)).
 - The trainer forces `remove_unused_columns: false` (warning when a config sets it true): pruning would strip `answer`
   and the `context_fields` columns.
 - The environment owns the system turn, the tool schema and the episode's level: there is no `system_prompt` field,
