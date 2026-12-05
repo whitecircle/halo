@@ -31,11 +31,9 @@ from halo.checkpoint.tools.offline_export import (
 )
 from halo.checkpoint.writing import StreamingShardWriter, cast_to_save_dtype
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
+from halo.kernels.lowp.static_fp8 import dequantize_static_fp8, is_static_fp8_sidecar, static_fp8_scale_fits
 
 logger = logging.getLogger(__name__)
-
-# Mistral's quant sidecars, matched exactly: the per-weight dequant scale and the static activation scales.
-_STATIC_SIDECAR_SUFFIXES = (SCALE_SUFFIX, "_activation_scale", ".activation_scale")
 
 
 @dataclass(frozen=True)
@@ -196,38 +194,15 @@ def block_fp8_rules(source: str) -> DequantRules:
     )
 
 
-def _is_static_fp8_sidecar(name: str) -> bool:
-    return name.endswith(_STATIC_SIDECAR_SUFFIXES)
-
-
-def _scale_layout_ok(weight_shape: tuple[int, ...], scale_shape: tuple[int, ...]) -> bool:
-    """One scalar per matrix, or one scale per expert for a 3-D bank ``[E, ...]``."""
-    if math.prod(scale_shape) == 1:
-        return True
-    squeezed = tuple(dim for dim in scale_shape if dim != 1)
-    return len(weight_shape) == 3 and squeezed == (weight_shape[0],)
-
-
-def _dequantize_static_fp8(weight: torch.Tensor, scale: torch.Tensor, name: str) -> torch.Tensor:
-    scale = scale.squeeze().float()
-    if scale.numel() == 1:
-        return (weight.float() * scale).to(torch.bfloat16)
-    if scale.dim() == 1 and weight.dim() == 3 and scale.shape[0] == weight.shape[0]:
-        return (weight.float() * scale.view(-1, 1, 1)).to(torch.bfloat16)
-    raise ValueError(
-        f"Unsupported FP8 scale layout for {name}: weight={tuple(weight.shape)}, scale={tuple(scale.shape)}"
-    )
-
-
 def _convert_static_fp8(name: str, tensor: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
-    return cast_to_save_dtype(tensor) if scale is None else _dequantize_static_fp8(tensor, scale, name)
+    return cast_to_save_dtype(tensor) if scale is None else dequantize_static_fp8(tensor, scale, name)
 
 
 def static_fp8_rules(_source: str) -> DequantRules:
     """Per-matrix or per-expert static scales; unquantized floats land as bf16, so the preflight sizes them so."""
 
     def validate_scale(name: str, shape: tuple[int, ...], scale_shape: tuple[int, ...]) -> None:
-        if not _scale_layout_ok(shape, scale_shape):
+        if not static_fp8_scale_fits(shape, scale_shape):
             raise ValueError(f"Unsupported FP8 scale layout for {name}: weight={shape}, scale={scale_shape}")
 
     def passthrough_nbytes(header) -> int:
@@ -237,7 +212,7 @@ def static_fp8_rules(_source: str) -> DequantRules:
 
     return DequantRules(
         scale_suffix=SCALE_SUFFIX,
-        is_sidecar=_is_static_fp8_sidecar,
+        is_sidecar=is_static_fp8_sidecar,
         validate_scale=validate_scale,
         convert=_convert_static_fp8,
         passthrough_nbytes=passthrough_nbytes,
