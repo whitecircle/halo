@@ -10,7 +10,7 @@ import re
 import pytest
 from datasets import Dataset
 from tokenizers import Tokenizer, decoders, models, normalizers
-from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerFast
+from transformers import AddedToken, DataCollatorForLanguageModeling, PreTrainedTokenizerFast
 
 from halo.data.chat_render import probe_tokenizer_specials, tokenize_rendered
 from halo.data.collators.factory import select_data_collator
@@ -242,6 +242,21 @@ def test_a_byte_fallback_student_aligns_with_a_byte_level_teacher():
     assert gemma.convert_tokens_to_ids("<0xF0>") not in student_ids
     for teacher_id, student_id in list(pairs.items())[::997]:
         assert gemma.decode([student_id]).encode() == qwen.decode([teacher_id]).encode()
+
+
+def test_an_added_token_the_decoder_rewrites_is_left_out_of_the_vocabulary_map():
+    """Gemma 4's added ``▁zqxj`` matches the text ``▁zqxj`` but decodes as `` zqxj``, Qwen3's the same content decodes
+    as itself; an added token the decoder keeps pairs as before."""
+    gemma, qwen = load_cached_tokenizer(GEMMA4_26B_A4B), load_cached_tokenizer(QWEN3_0_6B)
+    for tokenizer in (gemma, qwen):
+        tokenizer.add_tokens([AddedToken("▁zqxj", normalized=False), AddedToken("<zqxj>", normalized=False)])
+    assert gemma.decode(gemma.convert_tokens_to_ids(["▁zqxj"])) == " zqxj"
+    assert qwen.decode(qwen.convert_tokens_to_ids(["▁zqxj"])) == "▁zqxj"
+    student_ids, teacher_ids = build_vocabulary_map(gemma, qwen)
+    pairs = dict(zip(teacher_ids, student_ids, strict=True))
+    assert gemma.convert_tokens_to_ids("▁zqxj") not in student_ids
+    assert qwen.convert_tokens_to_ids("▁zqxj") not in teacher_ids
+    assert pairs[qwen.convert_tokens_to_ids("<zqxj>")] == gemma.convert_tokens_to_ids("<zqxj>")
 
 
 def test_vocabularies_that_spell_no_entry_alike_are_refused():

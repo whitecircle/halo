@@ -224,17 +224,20 @@ def align_byte_spans(
 
 def _vocabulary_bytes(tokenizer: PreTrainedTokenizerBase) -> dict[bytes, int]:
     """Each vocabulary entry's bytes, keyed to its id: a ByteLevel piece through the byte alphabet, a byte-fallback piece
-    with ``▁`` for a space, an added token as its content. A special token, a ``<0xXX>`` byte piece and bytes two
-    entries spell are left out, so every key names one entry."""
+    with ``▁`` for a space, an added token as its content. A special token, a ``<0xXX>`` byte piece, an added token
+    whose content the decoder rewrites (it matches its content but decodes as other text) and bytes two entries spell
+    are left out, so every key names one entry."""
     byte_level = _is_byte_level(tokenizer.backend_tokenizer)
+    decoder = tokenizer.backend_tokenizer.decoder
     added = tokenizer.added_tokens_decoder
     spelled: dict[bytes, int] = {}
     repeated: set[bytes] = set()
     for piece, token_id in tokenizer.get_vocab().items():
         if token_id in added:
-            if added[token_id].special:
+            content = added[token_id].content
+            if added[token_id].special or (decoder is not None and decoder.decode([content]) != content):
                 continue
-            text = added[token_id].content.encode("utf-8")
+            text = content.encode("utf-8")
         elif not byte_level and _BYTE_FALLBACK_PIECE.fullmatch(piece):
             continue
         else:
