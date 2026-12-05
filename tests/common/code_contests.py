@@ -38,6 +38,23 @@ int main() {
     std::cout << "ran " << word << std::endl;
 }
 """
+# A C++ program that echoes its input word and whether a file named "marker" was there ("leak") or not ("clean"),
+# then leaves one, which a reset must remove before the next run.
+CPP_LEAVING_A_MARKER = r"""#include <cstdio>
+#include <iostream>
+#include <string>
+#include <unistd.h>
+int main() {
+    std::string word;
+    std::cin >> word;
+    bool seen = access("marker", F_OK) == 0;
+    FILE* marker = std::fopen("marker", "w");
+    if (marker == nullptr || std::fclose(marker) != 0) {
+        return 3;
+    }
+    std::cout << word << (seen ? " leak" : " clean") << std::endl;
+}
+"""
 # Print the user.leak attribute of their working directory and their source ("-" where unset), then set both to
 # their input, which a reset must take away before the next run.
 XATTR_PLANTERS = {

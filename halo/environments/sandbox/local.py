@@ -302,7 +302,7 @@ class LocalSubprocessSandbox(SandboxExecutor):
             for name, content in files.items():
                 workspace.write(name, utf8_encodable(content))
             workspace.write(spec.source_name, utf8_encodable(code))
-        except (SessionPathError, PermissionError) as exc:
+        except (SessionPathError, PermissionError, NotADirectoryError) as exc:
             return SandboxResult(stderr=f"working directory tampered: {exc}", returncode=TAMPERED_WORKDIR_RETURNCODE)
         return None
 
@@ -406,21 +406,24 @@ class LocalSession(SandboxSession):
     def _prepare(self, spec: LanguageSpec, code: str, files: dict[str, str] | None) -> SandboxResult | None:
         """Write ``code`` + ``files`` and build when ``spec`` compiles; None once the program is runnable.
         Every registered compile writes ``./main``, so a session keeps one build and its verdict until language, source
-        or ``files`` change; any other write through the session drops it, since it may have changed a header."""
+        or ``files`` change; any other write through the session drops it, since it may have changed a header. A write,
+        compile or record that raises leaves the session no build and no prepared record."""
         key = (spec.name, code, tuple(sorted((files or {}).items())))
         if spec.is_compiled and self._build is not None and self._build[0] == key:
             return self._build[1]
         self._build = None
         self.workspace.restore_owner_access()
+        # A reset to an earlier prepare's record would remove what the turns since then left. A refused write keeps
+        # it: the reset after the refusal removes what the program tampered with.
+        earlier, self._prepared = self._prepared, None
         refused = self._executor._write_sources(self.workspace, spec, code, files)
         if refused is not None:
+            self._prepared = earlier
             return refused
-        if spec.is_compiled:
-            failure = self._executor._compile(self.workdir, spec)
-            self._build = (key, failure)
-        else:
-            failure = None
+        failure = self._executor._compile(self.workdir, spec) if spec.is_compiled else None
         self._prepared = self.workspace.record()
+        if spec.is_compiled:
+            self._build = (key, failure)
         return failure
 
     def reset_to_prepared(self) -> None:

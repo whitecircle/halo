@@ -4,6 +4,7 @@ its own user, so these tests need root. The live test (a few programs in a real 
 ``HALO_MODAL_LIVE=1``, the Modal SDK and Modal credentials."""
 
 import contextlib
+import errno
 import math
 import os
 import shutil
@@ -39,7 +40,12 @@ from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Outcome, RunProgram, decode
 from halo.environments.sandbox.runner_session import SESSION_UIDS
 from halo.environments.tasks.coding.grading import run_solution_against_tests
-from tests.common.code_contests import CPP_REPLACING_ITS_BINARY, XATTR_PLANTERS, user_xattr_dir
+from tests.common.code_contests import (
+    CPP_LEAVING_A_MARKER,
+    CPP_REPLACING_ITS_BINARY,
+    XATTR_PLANTERS,
+    user_xattr_dir,
+)
 from tests.common.session_users import worker_session_uids
 
 _MIB = 1024 * 1024
@@ -72,7 +78,8 @@ class _Stream:
 
 
 class _FakeProcess:
-    """Runs the runner locally; an expired exec ``timeout`` returns -1 as Modal's ``wait()`` does."""
+    """Runs the runner locally, after ``modal.runner_prelude`` in the same process; an expired exec ``timeout`` returns
+    -1 as Modal's ``wait()`` does."""
 
     def __init__(self, modal, argv, timeout):
         self._modal, self._argv, self._timeout = modal, argv, timeout
@@ -93,7 +100,7 @@ class _FakeProcess:
             return
         request = decode(self.stdin.data)
         self._modal.requests.append(request)
-        argv = [sys.executable, *self._argv[1:]]
+        argv = [sys.executable, *self._argv[1:3], self._modal.runner_prelude + self._argv[3]]
         with self._modal.lock:
             self._modal.in_flight += 1
             self._modal.peak_in_flight = max(self._modal.peak_in_flight, self._modal.in_flight)
@@ -143,6 +150,7 @@ def _fake_modal():
         fail_next_streams=0,
         fail_next_creates=0,
         runner_returncode=None,
+        runner_prelude="",
         resume=None,
         reached=threading.Event(),
         lock=threading.Lock(),
@@ -353,6 +361,58 @@ def test_a_reset_writes_again_an_input_a_test_changed(executor, spelling, path):
     assert [result.stdout for result in results] == ["KEPT\n"] * 3, results
 
 
+# Run ahead of the runner in its process: os.{call} on {target!r} fails with errno {code} when made under the runner's
+# function {within}.
+_RUNNER_FAULT = (
+    "import os as _os, sys as _sys\n"
+    "_real = _os.{call}\n"
+    "def _under(frame, name):\n"
+    "    while frame is not None and frame.f_code.co_name != name:\n"
+    "        frame = frame.f_back\n"
+    "    return frame is not None\n"
+    "def _faulty(path, *args, **kwargs):\n"
+    "    if path == {target!r} and _under(_sys._getframe(1), {within!r}):\n"
+    "        raise OSError({code}, _os.strerror({code}), path)\n"
+    "    return _real(path, *args, **kwargs)\n"
+    "_os.{call} = _faulty\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted", "expected"),
+    [("every", ["host fault"] * 3), ("first", ["host fault", "two clean\n", "three clean\n"])],
+)
+@pytest.mark.parametrize(
+    ("within", "call", "name", "code"),
+    [
+        ("record", "lstat", "main", errno.EIO),
+        ("record", "scandir", ".", errno.EIO),
+        ("record", "open", ".", errno.ENOTDIR),
+        ("run_program", "open", "main.cpp", errno.ENOSPC),
+    ],
+    ids=["EIO-lstat-main", "EIO-scandir", "ENOTDIR-open", "ENOSPC-write-source"],
+)
+def test_a_host_fault_in_the_runners_prepare_fails_the_test_as_infra(
+    modal, executor, within, call, name, code, faulted, expected
+):
+    """An I/O error while the runner records the prepared tree, on ``./main`` (lstat) or listing the working directory
+    (scandir), any error reading the working directory itself, ENOTDIR included, and a full disk writing the source
+    fail that call as a backend error, so no later test runs a binary the reset removed (exit 127) or starts from what
+    an earlier test left, and no program is judged for a host fault. What an earlier turn left is not checked as on
+    local: Modal starts the call after a failed one in a new sandbox, while the fake keeps the directory past
+    ``terminate()``."""
+    outcomes = []
+    with executor.open_session() as session:
+        target = os.path.normpath(os.path.join(session.workdir, name))
+        modal.runner_prelude = _RUNNER_FAULT.format(call=call, target=target, code=code, within=within)
+        for result in session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"):
+            outcomes.append("host fault" if result.error and os.strerror(code) in result.error else result.stdout)
+            if faulted == "first":
+                modal.runner_prelude = ""
+    assert outcomes == expected
+
+
 @pytest.mark.parametrize("language", ["python", "cpp"])
 def test_what_a_test_sets_on_its_directory_and_source_reaches_no_later_test(modal, monkeypatch, language):
     """Extended attributes a program sets on its working directory or its source go with the reset."""
@@ -554,6 +614,18 @@ def test_directory_replaced_by_a_file_is_the_programs_runtime_error(executor):
     assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
     res = session.run("print(1)", files={"pkg/mod.py": "X = 2\n"})
     assert res.error is None and res.returncode not in (0, None) and "tampered" in res.stderr
+
+
+def test_a_file_write_under_a_directory_replaced_by_a_file_is_refused_not_infra(modal, executor):
+    """``write_file`` under a directory the program replaced by a file raises ``ValueError``, a priced tool error, and
+    the sandbox carries on: the runner failing instead would be an infra error that voids the episode for what the
+    program did."""
+    session = executor.open_session()
+    session.write_file("pkg/mod.py", "X = 1\n")
+    assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
+    with pytest.raises(ValueError, match="Not a directory"):
+        session.write_file("pkg/other.py", "Y = 2\n")
+    assert not modal.sandboxes[0].terminated
 
 
 def test_tree_nested_past_the_recursion_limit_is_removed(executor):

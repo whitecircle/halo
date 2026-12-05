@@ -19,16 +19,14 @@
 model_name_or_path: Qwen/Qwen3.8-27B
 model_revision: 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0  # a download made by commit records no main ref, so an offline load needs it
 model_name: Qwen/Qwen3.8-27B   # the id the rollout servers serve, whatever path the launch passes for the weights
-chat_template: jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja  # states the episode's reasoning effort level; the stock template has no effort variable
+chat_template: jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja  # states the episode's reasoning effort level; the hub template raises on high, which random can draw
 force_chat_template: true      # pins this file whatever the checkpoint ships; serve with the same file
 attn_implementation: flash_attention_2
-# No output_router_logits: the aux loss is inert under a policy-gradient objective, and the flag would still
-# record a [tokens, num_experts] router-logit plane per MoE layer on every forward.
 # train_on_sampled_tokens (default on) needs the server flag --return-tokens-as-token-ids.
 
 # --- Parallelism (6 train GPUs: pure data-parallel, DP=6; the servers hold the other 2) ---
-fsdp_reshard_after_forward: true   # ZeRO-3: the full weight copy ZeRO-2 keeps (~54 GB a rank) ran a full-length row's
-                                   # backward out of memory; per-layer gathers overlap the compute of these bins
+fsdp_reshard_after_forward: true   # ZeRO-3: beside the full weight copy ZeRO-2 keeps (~54 GB a rank), a full-length
+                                   # row's backward runs out of memory; per-layer gathers overlap the compute of these bins
 
 # --- Full fine-tune (no PEFT) ---
 use_peft: false
@@ -48,8 +46,8 @@ environment_kwargs:
   timeout_per_test: 5
   max_grading_seconds: 300   # wall-clock budget per submission grade, no test-count limit; a stop before any failure leaves the group baseline, one after is a failure;
                              # 300 lets a slow but correct python program finish a large pool, which low effort's single submission needs
-  stop_on_first_failure: true   # a failing test ends the grade: every test runs in a fresh jail, and a wrong program would
-                               # spend the grading budget on tests already decided (the policy reads the pass count so far)
+  stop_on_first_failure: true   # a failing test ends the grade: a wrong program would otherwise spend the grading budget
+                               # on tests already decided (the policy reads the pass count so far)
   reasoning_effort: random   # drawn once per generation group (shared conditioning), not per episode
   max_length_cutoff_recoveries: 2  # two recoveries, cut and empty turns together: the third such turn ends the episode truncated
   # reasoning_budget is the reasoning an episode spends free, summed over its turns, and reasoning_price what the
@@ -93,8 +91,7 @@ rewards:
 
 # --- Ray Workers ---
 rollout_actor_budget: 96   # per node, 16 actors per rank: each actor is a process with its own sandbox gate, so the launch sets
-                           # HALO_SANDBOX_MAX_CONCURRENCY=1 and the host runs at most 96 jails (jail setup serializes on the
-                           # kernel's mount-namespace lock: a test waits about jails in flight / 350 s)
+                           # HALO_SANDBOX_MAX_CONCURRENCY=1 and the host runs at most 96 programs at once
 max_concurrent_rollouts: 16  # per round, each round in flight holding its own: 2 rounds x 16 x 6 ranks / 2 servers = 96 requests a
                              # server, past the ~64 where decode saturates and within its 2.6M-token KV at a ~26k live context a
                              # request; a train round's 48 rows run in waves, the round in flight beside it keeping the engines full
@@ -145,7 +142,7 @@ max_prompt_length: null
 # --- GRPO objective: KL-free, bands as the trust region ---
 num_generations: 16          # a group needs one solve to carry a contrast: sixteen rollouts give a problem solved one time in ten one
 use_chunked_grpo_logprobs: true # required by packed_microbatch_tokens; full logits over Qwen3.8's ~248k vocab OOM anyway
-max_train_row_tokens: 64000   # a training rank's memory bound (the 35B recipe's, which peaked near 250 GB a B300 rank); a longer row leaves the batch
+max_train_row_tokens: 64000   # a training rank's memory bound (the 35B recipe's, whose peak is near 250 GB a B300 rank); a longer row leaves the batch
 loss_type: dapo
 beta: 0.0                   # KL-free: the IS bands below are the trust region
 num_iterations: 1
@@ -173,7 +170,7 @@ mask_truncated_completions: false  # `truncated` = the max_turns or output-budge
 # --- Training ---
 per_device_train_batch_size: 1
 packed_microbatch_tokens: 32768  # rows packed into one varlen call per 32,768-token bin: the dense 27B's update runs well
-                                 # below its GEMM rate on 12k bins, and 64k bins left too little headroom for long rows
+                                 # below its GEMM rate on 12k bins, and 64k bins leave too little headroom for long rows
 per_device_eval_batch_size: 1      # one eval trajectory per loss forward; eval_rollout_batch_size sizes the rollout round
 eval_rollout_batch_size: 16       # rows per rank per eval rollout round, at most max_concurrent_rollouts: 16 x 6 ranks = 96
                                   # requests in flight at once, so the band's test split takes one round

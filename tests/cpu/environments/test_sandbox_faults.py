@@ -37,7 +37,7 @@ from halo.environments.sandbox.limits import LOCAL_FSIZE_LIMIT, TAMPERED_WORKDIR
 from halo.environments.sandbox.local import LocalSubprocessSandbox
 from halo.environments.sandbox.remote import RemoteSandbox
 from halo.environments.sandbox.repl import format_sandbox_repl_output
-from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult
+from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult, run_reporting_faults
 from halo.environments.sandbox.workspace import Workspace, grant_owner
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.grading import GradingSpec, grade_solution, run_solution_against_tests
@@ -49,7 +49,7 @@ from halo.rewards.scorers.base import Scorer, ScoreResult
 from halo.rewards.terms import JudgeTerm
 from halo.trainers.grpo.environmental.step_batch import rollout_valid_mask
 from halo.trainers.grpo.objective.advantages import group_relative_advantages
-from tests.common.code_contests import RecordingSandboxSession, StubSandbox
+from tests.common.code_contests import CPP_LEAVING_A_MARKER, RecordingSandboxSession, StubSandbox
 from tests.common.repo import REPO_ROOT
 
 _TOOL_ERROR_PENALTY = 0.1
@@ -561,6 +561,101 @@ def test_a_tree_nested_past_path_max_breaks_no_later_turn(backend, monkeypatch):
         shutil.rmtree(base, ignore_errors=True)
 
 
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted_records", "expected"),
+    [(3, ["host fault"] * 3), (1, ["host fault", "two clean\n", "three clean\n"])],
+)
+@pytest.mark.parametrize(("call", "name"), [("lstat", "earlier"), ("lstat", "."), ("scandir", ".")])
+@pytest.mark.parametrize("backend", ["local", "bubblewrap"])
+def test_a_host_fault_in_the_record_fails_the_test_as_infra(
+    backend, call, name, faulted_records, expected, monkeypatch
+):
+    """An I/O error while a prepare records its tree, on what an earlier turn left or on the working directory's own
+    entry (lstat), or listing that directory (scandir), is the host's, not a program's leftover: its test is a backend
+    error and the session keeps neither its build nor an earlier prepare's record, so no later test runs a binary the
+    reset removed (exit 127) or starts from what an earlier test left, and no reset removes what an earlier turn left."""
+    real = getattr(os, call)
+    faults_left = faulted_records
+    with _executor(backend).open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        target = os.path.normpath(os.path.join(session.workdir, name))
+
+        def faulty(path, *args, **kwargs):
+            nonlocal faults_left
+            # Only the record's own call: through _prepared_entry, or os.walk's listing.
+            if faults_left and path == target and sys._getframe(1).f_code.co_name in ("_prepared_entry", "walk"):
+                faults_left -= 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, call, faulty)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and "Input/output error" in result.error else result.stdout for result in results
+    ]
+    assert outcomes == expected and kept, results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("step", "code"), [("_write_sources", errno.ENOSPC), ("_compile", errno.EAGAIN)], ids=["write", "compile"]
+)
+def test_a_prepare_step_the_host_fails_keeps_what_an_earlier_turn_left(monkeypatch, step, code):
+    """A source write the host fails (a full disk) or a compile whose launch raises (a fork refused for lack of
+    processes) fails its test as a backend error and leaves the session no earlier prepare's record, so the reset after
+    it removes nothing an earlier turn left and the next test builds afresh."""
+    executor = LocalSubprocessSandbox()
+    real = getattr(executor, step)
+    failures = [OSError(code, os.strerror(code))]
+
+    def failing_once(*args):
+        if failures:
+            raise failures.pop()
+        return real(*args)
+
+    with executor.open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        monkeypatch.setattr(executor, step, failing_once)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and os.strerror(code) in result.error else result.stdout for result in results
+    ]
+    assert outcomes == ["host fault", "two clean\n", "three clean\n"] and kept, results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_source_write_refused_for_a_planted_link_fails_only_its_own_test():
+    """A link an earlier turn left at the source's name refuses the first test's write, as that test's runtime error;
+    the reset after it, to the earlier prepare's record, removes the link, so the next test writes, builds and runs."""
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("import os\nos.symlink('/nonexistent', 'main.cpp')").ok
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+    outcomes = ["tampered" if "tampered" in result.stderr else result.stdout for result in results]
+    assert outcomes == ["tampered", "two clean\n", "three clean\n"], results
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+def test_a_files_write_under_a_directory_replaced_by_a_file_fails_only_its_own_test():
+    """A file an earlier turn put where a ``files=`` directory was refuses the first test's write, as that test's
+    runtime error; the reset after it removes the file, so the next tests write, build and run."""
+    files = {"lib/data.txt": "D"}
+    results = []
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("import shutil\nshutil.rmtree('lib')\nopen('lib', 'w').close()", files=files).ok
+        for word in ("one", "two", "three"):
+            results.append(
+                run_reporting_faults(
+                    session.run, CPP_LEAVING_A_MARKER, stdin=word, timeout=10.0, language="cpp", files=files
+                )
+            )
+            session.reset_to_prepared()
+    outcomes = ["tampered" if "tampered" in result.stderr else result.stdout for result in results]
+    assert outcomes == ["tampered", "two clean\n", "three clean\n"], results
+
+
 def test_closing_a_session_never_raises(tmp_path, monkeypatch):
     """What the removal cannot delete stays on disk; the episode's cleanup goes on."""
 
@@ -724,12 +819,151 @@ def test_an_entry_the_record_could_not_examine_counts_as_changed(tmp_path, monke
 
 @pytest.mark.parametrize("omitted", ["sub/data.txt", "sub"])
 def test_a_reset_writes_again_an_input_the_record_left_out(tmp_path, omitted):
-    """An entry the record could not examine is not recorded, so the reset removes it; a session input there, or
-    under it, still comes back."""
+    """An input the record holds no entry for, alone or with the directory above it, as under a directory the record
+    could not list, is removed by the reset and written again."""
     workspace = _nested_workspace(tmp_path)
-    prepared = [entry for entry in workspace.record() if entry.path != omitted]
+    prepared = [
+        entry for entry in workspace.record() if entry.path != omitted and not entry.path.startswith(f"{omitted}/")
+    ]
     workspace.reset_to(prepared, {"sub/data.txt": "x"})
     assert (tmp_path / "sub" / "data.txt").read_text() == "x" and (tmp_path / "kept.txt").read_text() == "y"
+
+
+def _on_call(monkeypatch, call: str, path: pathlib.Path, effect) -> list[int]:
+    """``os.<call>`` on ``path``, named or through a descriptor on it, returns ``effect(made)``, ``made()`` making the
+    call. Returns the errno of each ``OSError`` the call raises there."""
+    real = getattr(os, call)
+    target = str(path)
+    raised = []
+
+    def instead(subject, *args, **kwargs):
+        def made():
+            return real(subject, *args, **kwargs)
+
+        named = os.readlink(f"/proc/self/fd/{subject}") if isinstance(subject, int) else os.fspath(subject)
+        if named != target:
+            return made()
+        try:
+            return effect(made)
+        except OSError as error:
+            raised.append(error.errno)
+            raise
+
+    monkeypatch.setattr(os, call, instead)
+    return raised
+
+
+def _raising(code: int, path: pathlib.Path):
+    """An effect that fails the call on ``path`` as the call itself would, naming it."""
+
+    def effect(made):
+        raise OSError(code, os.strerror(code), str(path))
+
+    return effect
+
+
+def _after(change, path: pathlib.Path):
+    """An effect that makes ``change(path)`` the first time, then the call."""
+    pending = [True]
+
+    def effect(made):
+        if pending:
+            pending.clear()
+            change(path)
+        return made()
+
+    return effect
+
+
+def _removed(path: pathlib.Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _parent_replaced_by_a_file(path: pathlib.Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.write_text("")
+
+
+def _parent_replaced_by_a_link_to_itself(path: pathlib.Path) -> None:
+    shutil.rmtree(path.parent)
+    path.parent.symlink_to(path.parent.name)
+
+
+# Each errno a program can cause while the record reads its tree: the call that returns it, the entry that call is
+# made on, what the program does to the tree just before it, and what the record then holds no entry for. With no
+# change the call raises the errno in its place, as only NFS (ESTALE), a deeper tree (ENAMETOOLONG), a recorder that is
+# not root (EACCES), a race (ENODATA) or a filesystem with no per-inode attribute cap (E2BIG) makes it.
+_PROGRAM_CAUSED_FAULTS = (
+    (errno.ENOENT, "lstat", "kept.txt", _removed, ()),
+    (errno.ENOTDIR, "lstat", "sub/data.txt", _parent_replaced_by_a_file, ()),
+    (errno.ELOOP, "lstat", "sub/data.txt", _parent_replaced_by_a_link_to_itself, ()),
+    (errno.ESTALE, "lstat", "kept.txt", None, ()),
+    (errno.ENAMETOOLONG, "lstat", "kept.txt", None, ()),
+    (errno.EACCES, "open", "sub", None, ()),
+    (errno.ENODATA, "getxattr", "sub", None, ()),
+    (errno.E2BIG, "listxattr", "sub", None, ()),
+    (errno.ENOENT, "scandir", "sub", _removed, ("sub/data.txt",)),
+)
+
+
+@pytest.mark.parametrize(
+    ("code", "call", "name", "change", "unlisted"),
+    _PROGRAM_CAUSED_FAULTS,
+    ids=[f"{errno.errorcode[code]}-{call}" for code, call, *_ in _PROGRAM_CAUSED_FAULTS],
+)
+def test_the_record_counts_what_its_program_spoiled_as_changed_and_raises_on_a_host_fault(
+    tmp_path, monkeypatch, code, call, name, change, unlisted
+):
+    """An errno a program can cause at a call the record makes records the entry it hits, or the directory whose
+    listing it hits, as changed (kind 0, which no stamp matches); an I/O error at that call is the host's and raises."""
+    workspace = _nested_workspace(tmp_path)
+    entry = tmp_path / name
+    if call == "getxattr":  # read only for a name listxattr gives, here one removed before it is read
+        _on_call(monkeypatch, "listxattr", entry, lambda made: ["user.gone"])
+    with monkeypatch.context() as patched:
+        _on_call(patched, call, entry, _raising(errno.EIO, entry))
+        with pytest.raises(OSError) as host_fault:
+            workspace.record()
+    assert host_fault.value.errno == errno.EIO
+    raised = _on_call(monkeypatch, call, entry, _raising(code, entry) if change is None else _after(change, entry))
+    kinds = {prepared.path: prepared.kind for prepared in workspace.record()}
+    assert raised == [code]
+    assert kinds.keys() == {"", "sub", "sub/data.txt", "kept.txt"} - set(unlisted)
+    assert [path for path, kind in kinds.items() if kind == 0] == [name]
+
+
+@pytest.mark.parametrize("code", [errno.ESTALE, errno.EACCES, errno.E2BIG], ids=errno.errorcode.get)
+@pytest.mark.parametrize("call", ["lstat", "open", "listxattr", "scandir"])
+def test_the_record_raises_on_any_error_reading_or_listing_the_working_directory(tmp_path, monkeypatch, call, code):
+    """Any errno, even one a program can cause, since a reset cannot remove the directory itself: recorded as
+    unexamined, it would be given mode 0 by the reset; left unlisted, the reset would remove what the prepare built and
+    report no change."""
+    workspace = _nested_workspace(tmp_path)
+    raised = _on_call(monkeypatch, call, tmp_path, _raising(code, tmp_path))
+    with pytest.raises(OSError) as error:
+        workspace.record()
+    assert error.value.errno == code and raised == [code]
+
+
+def test_a_reset_writes_again_only_the_inputs_it_does_not_find_in_place(tmp_path, monkeypatch):
+    """An input the run removed is written again; one still in place is left as it is, so its change time stays and
+    the next reset still finds it in place."""
+    workspace = _nested_workspace(tmp_path)
+    prepared = workspace.record()
+    (tmp_path / "kept.txt").unlink()
+    written = []
+    write = Workspace.write
+
+    def recording(self, name, content):
+        written.append(name)
+        write(self, name, content)
+
+    monkeypatch.setattr(Workspace, "write", recording)
+    assert workspace.reset_to(prepared, {"sub/data.txt": "x", "kept.txt": "y"})
+    assert written == ["kept.txt"] and (tmp_path / "kept.txt").read_text() == "y"
 
 
 @pytest.mark.parametrize("field", ["kind", "inode", "changed_ns"])

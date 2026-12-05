@@ -148,7 +148,7 @@ Its hub chat template, which Qwen3.8-Flash-Next shares:
 - With thinking on (the default), `reasoning_effort` must be `xhigh` (the default), `medium` or `low`; any other value raises `TemplateError`, so online GRPO's `reasoning_effort: high`, or `random`, which can draw it, fails the render. `xhigh` and `low` add a reasoning-effort system turn.
 - `preserve_thinking` defaults to true: every assistant turn renders a `<think>` block, empty when the message carries no `reasoning_content`.
 
-Pin a Halo template with `force_chat_template` where those renders are not the training target, as the shipped SFT configs do.
+Pin a Halo template with `force_chat_template` where those renders are not the training target, as the Qwen3.8-27B env GRPO recipe does.
 
 ## Qwen3.8-2.4T-A95B
 
@@ -184,8 +184,7 @@ A Qwen3.8-27B run pins `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`: i
 with the hub's own effort lines and levels ([Qwen3.8-27B](#qwen38-27b)), `enable_thinking` and `preserve_thinking`,
 except that `high` renders as the hub's `xhigh`, and under `preserve_thinking: false` a turn carrying no reasoning
 renders no block, where the hub renders an empty one after the last user query. Every environment level runs,
-`random` included, and no level reads as `xhigh`. With thinking off the template states no level, so a thinking-off
-run takes a single one.
+`random` included. With thinking off the template states no level, so a thinking-off run takes a single one.
 
 Both serve like the Qwen3.6 file, with the family's tool parser
 ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).

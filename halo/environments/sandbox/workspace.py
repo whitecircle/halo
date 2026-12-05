@@ -11,6 +11,19 @@ from typing import NamedTuple
 
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _NOT_A_REGULAR_FILE = (errno.ELOOP, errno.EISDIR, errno.ENXIO)
+# How reading an entry of a program's tree, or listing one of its directories, fails because of what the program did:
+# the entry was removed (ESTALE on NFS), replaced, or changed in mode (EACCES) or extended attributes (ENODATA) while
+# the walk read it; it is nested past PATH_MAX; or it holds more extended attribute names than listxattr returns.
+_PROGRAM_CAUSED = (
+    errno.ENOENT,
+    errno.ESTALE,
+    errno.ENOTDIR,
+    errno.ELOOP,
+    errno.EACCES,
+    errno.ENODATA,
+    errno.ENAMETOOLONG,
+    errno.E2BIG,
+)
 
 
 class SessionPathError(ValueError):
@@ -194,6 +207,17 @@ def _unexamined_entry(relative: str) -> PreparedEntry:
     return PreparedEntry(path=relative, kind=0, inode=0, changed_ns=0, mode=0, accessed_ns=0, modified_ns=0, xattrs={})
 
 
+def _examined_entry(path: str, relative: str) -> PreparedEntry:
+    """The entry at ``path``, or an unexamined one when reading it fails with an errno a program can cause. Raises
+    ``OSError`` for any other errno."""
+    try:
+        return _prepared_entry(path, relative)
+    except OSError as error:
+        if error.errno not in _PROGRAM_CAUSED:
+            raise
+        return _unexamined_entry(relative)
+
+
 def _restore_directory(path: str, prepared: PreparedEntry) -> None:
     """Give a prepared directory back its mode, extended attributes and times, through a descriptor that no link
     planted in its place can give."""
@@ -294,26 +318,32 @@ class Workspace:
 
     def record(self) -> list[PreparedEntry]:
         """Every entry, the directory itself first and each directory before what it holds, links not followed: what
-        a prepare left, which the host wrote and built, so the walk is small. An entry that cannot be examined (a
-        name nested past ``PATH_MAX``) is recorded as changed, so a reset removes it and reports it gone."""
-        found = [_prepared_entry(self.path, "")]
-        for directory, subdirectories, names in os.walk(self.path):
+        a prepare left, which the host wrote and built, so the walk is small. An entry whose read fails with an errno a
+        program can cause (``_PROGRAM_CAUSED``), or a directory whose listing fails so, is recorded as changed, so a
+        reset removes it and reports it gone. Raises ``OSError`` for any other errno, a host fault such as an I/O
+        error, and for any error reading or listing the directory itself, which a reset cannot remove."""
+        found = {"": _prepared_entry(self.path, "")}
+        unlisted: list[OSError] = []
+        for directory, subdirectories, names in os.walk(self.path, onerror=unlisted.append):
             for name in (*subdirectories, *names):
                 path = os.path.join(directory, name)
                 relative = os.path.relpath(path, self.path)
-                try:
-                    found.append(_prepared_entry(path, relative))
-                except OSError:
-                    found.append(_unexamined_entry(relative))
-        return found
+                found[relative] = _examined_entry(path, relative)
+        for error in unlisted:
+            relative = os.path.relpath(error.filename, self.path)
+            if relative == os.curdir or error.errno not in _PROGRAM_CAUSED:
+                raise error
+            found[relative] = _unexamined_entry(relative)
+        return list(found.values())
 
     def reset_to(self, prepared: list[PreparedEntry], inputs: dict[str, str]) -> bool:
         """Return the directory to what :meth:`record` gave: what was added goes, at any depth of the prepared tree,
-        and so does a prepared entry whose type, inode or change time differs; each of ``inputs`` (content by path)
-        not found in place is written again, recorded or not, and each prepared directory still in place gets its
-        mode, extended attributes and times back. Whether a prepared entry went, which its writer then writes again.
-        Only prepared directories found in place are listed and nothing under a changed entry is looked at, so no link
-        a program planted is followed and nothing it left makes this raise."""
+        and so does a prepared entry whose type, inode or change time differs; each of ``inputs`` (content by
+        normalized path, as :meth:`record` keys an entry) not found in place is written again, recorded or not, and
+        each prepared directory still in place gets its mode, extended attributes and times back. Whether a prepared
+        entry went, which its writer then writes again. Only prepared directories found in place are listed and
+        nothing under a changed entry is looked at, so no link a program planted is followed and nothing it left makes
+        this raise, short of a prepared directory given more extended attribute names than ``listxattr`` returns."""
         self.restore_owner_access()
         recorded = {entry.path: entry for entry in prepared}
         directories, kept = [""], {""}

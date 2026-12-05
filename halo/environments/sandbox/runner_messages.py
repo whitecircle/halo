@@ -48,8 +48,8 @@ class ListFiles:
 
 @dataclass(frozen=True)
 class Reset:
-    """Return the working directory to ``prepared`` before the operation, writing again each of ``inputs`` that a
-    run changed."""
+    """Return the working directory to ``prepared`` before the operation, writing again each of ``inputs`` (named by
+    normalized path) not found in place."""
 
     prepared: list[PreparedEntry]
     inputs: list[SourceFile]
