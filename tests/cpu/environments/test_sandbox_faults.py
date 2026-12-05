@@ -626,6 +626,46 @@ def test_a_prepare_step_the_host_fails_keeps_what_an_earlier_turn_left(monkeypat
     assert outcomes == ["host fault", "two clean\n", "three clean\n"] and kept, results
 
 
+def _called_under(function_name: str) -> bool:
+    """Whether a function of that name is on the caller's stack."""
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_name != function_name:
+        frame = frame.f_back
+    return frame is not None
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted_writes", "expected"),
+    [(3, ["host fault"] * 3), (1, ["host fault", "two clean\n", "three clean\n"])],
+    ids=["every", "first"],
+)
+def test_a_full_disk_opening_the_source_is_a_backend_error(monkeypatch, faulted_writes, expected):
+    """ENOSPC opening the source inside the source write is the host's, not what a program left in the way: its test
+    is a backend error, never the tampered verdict, and the earlier turn's file stays."""
+    real = os.open
+    faults_left = faulted_writes
+    with LocalSubprocessSandbox().open_session() as session:
+        assert session.run("open('earlier', 'w').close()").ok
+        target = os.path.join(os.path.realpath(session.workdir), "main.cpp")
+
+        def faulty(path, *args, **kwargs):
+            nonlocal faults_left
+            if faults_left and path == target and _called_under("_write_sources"):
+                faults_left -= 1
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", faulty)
+        results = list(session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"))
+        kept = os.path.isfile(os.path.join(session.workdir, "earlier"))
+    outcomes = [
+        "host fault" if result.error and os.strerror(errno.ENOSPC) in result.error else result.stdout
+        for result in results
+    ]
+    assert outcomes == expected and kept, results
+
+
 @pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
 def test_a_source_write_refused_for_a_planted_link_fails_only_its_own_test():
     """A link an earlier turn left at the source's name refuses the first test's write, as that test's runtime error;
