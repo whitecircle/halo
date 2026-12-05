@@ -1209,6 +1209,10 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_native_mxfp4_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200
     ),
+    # The same life from a static-FP8 Mistral Small 4 release, and the release the gate refuses kept off EP as fp8.
+    "parallelism/ep/test_static_fp8_roundtrip.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "mistral4"), timeout=1200
+    ),
     # The same life under the layouts with a load and save path of their own.
     "parallelism/ep/test_native_mxfp4_layouts.py": TestSpec(
         nproc=4,
@@ -1224,6 +1228,10 @@ MANIFEST: dict[str, TestSpec] = {
     # from_pretrained on rank 0.
     "parallelism/ep/test_gptoss_native_mxfp4_ep8.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "gptoss"), timeout=2400
+    ),
+    # The static-FP8 Mistral Small 4 release at EP8, against the converter's output computed from it.
+    "parallelism/ep/test_mistral4_static_fp8_ep8.py": TestSpec(
+        nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "mistral4"), timeout=3600
     ),
     # Three loads of gpt-oss-20b: the rank-0 reference, the no-EP load on every rank, the EP model.
     "parallelism/ep/test_ep_vs_no_ep.py": TestSpec(
