@@ -217,7 +217,7 @@ NVLink.
 | 3 | `ep2/4/8` node | ≤8 | 24 | 386–1,544 | 35–63 | **>420** | — | 117–407 | ✗ experts alone exceed HBM |
 | 3 | `ep3` + `etp8` global | 24 | 3 | 129 | 29 | 178 | 240 | **278** | ✗ `512 % 3 ≠ 0`, and the `ep_size`-governed load peak would not fit either |
 | 3 | `ep2/4/8/16` global | — | — | — | — | — | — | — | ✗ rejected at config (`_reject_ep_group`) |
-| 3 | `pp3` × `ep8` node | 8 per stage | 8 | 155 | 22 | 216 | 334 | 51 | ✓ at 8k, the one legal 3-node layout, at the [PP costs](#pipeline-parallel-cells); ✗ at 32k |
+| 3 | `pp3` × `ep8` node | 8 per stage | 8 | 155 | 17 | 198 | 279 | 51 | ✓ at 8k, the one legal 3-node layout, at the [PP costs](#pipeline-parallel-cells), its peak on stage 1; ✗ at 32k, where stage 0's three microbatches in flight set the peak |
 | **4** (32) | **`ep32` global** | 32 | 32 | 97 | 28 | **169** | 303 | 45 | ✓ |
 | 4 | `ep4` + `etp8` global | 32 | 4 | 97 | 28 | 149 | 221 | 214 | ✓ experimental axis |
 | 4 | `ep32` global + `tp8` | 32 | 4 | 97 | 39 | 180 | 314 | 45 | ✓ but strictly worse than `ep32` |
@@ -287,7 +287,7 @@ Node-scope EP caps `X` at 8. `_reject_ep_group` requires `nvlink_domain_size % e
 same ceiling makes node-scope EP useless at 2, 4 and 8 nodes too.
 
 No EP layout survives without PP; at 24 GPUs only `pp3 × ep8` fits outside experimental PP+ETP. Each stage is one
-node holding 24, 20 or 16 of the 60 layers, so `ep8` node-local divides the 512 experts and stage 0
+node holding 20, 24 or 16 of the 60 layers, so `ep8` node-local divides the 512 experts and stage 1
 carries 155 GB of them ([Pipeline-parallel cells](#pipeline-parallel-cells)). `pp3 × etp8` passes the
 config gate with the same expert share per rank, but PP+ETP is verified on tiny models only; `pp3 × ep2`
 passes and does not fit. Without PP, use 2 nodes
@@ -298,15 +298,16 @@ passes and does not fit. Without PP, use 2 nodes
 `Qwen3_5MoeTextModel` is [PP-registered](pipeline-parallelism.md#model-support), so whole-node stages
 with `ep8` inside each keep every dispatch on NVLink; only the boundary activations cross RDMA. The
 default split is head-weighted on the 4-layer `layer_types` period (`[32, 28]` at `pp2`,
-`[24, 20, 16]` at `pp3`, `[16, 16, 16, 12]` at `pp4`), so stage 0 is the largest, and its matrix row
+`[20, 24, 16]` at `pp3`, `[16, 16, 16, 12]` at `pp4`). The matrix row is the stage with the highest
+peak: stage 0 at `pp2`, and at `pp3` stage 1 at 8k and stage 0 at 32k. Against an unsplit run it
 changes in three ways:
 
 - the experts and the replicated router and shared expert hold only the stage's layers:
   `8·P_e·L_stage/60/ep_size`;
 - the FSDP term adds the unsharded stage gradient the schedule holds across the microbatch loop:
   `4·P_f,stage + 8·P_f,stage/F`, with `F` the stage's 8 ranks;
-- under 1F1B the first stage keeps up to `pp_size` microbatches' layer inputs and GC replay caches in
-  flight.
+- under 1F1B stage `s`, counted from 0, keeps up to `pp_size - s` microbatches' layer inputs and GC replay
+  caches in flight: stage 0 keeps `pp_size`, and at `pp3` stage 1 keeps the two behind its 198 GB at 8k.
 
 Under PP the 8192 tokens/rank cross-node dispatch ceiling does not apply (node-local `ep8`
 still needs `ep_buffer_backend: legacy` past about 64k tokens per rank), and 3 nodes become usable.
@@ -331,7 +332,7 @@ at the [costs above](#pipeline-parallel-cells).
 | Nodes | Cell | Crosses on | Steady `b1 s8192` | Why |
 |---|---|---|---:|---|
 | 2 | `ep16 --ep_scope=global` + `unfreeze_layers_patterns` | RDMA all-to-all | ≈155 GB partial (263 GB full FT, ✗) | the only layout that loads; full fine-tuning fits only at `s4096`, no headroom for 32k or `b>1` |
-| 3 | `pp3` × `ep8` node, `moe_balancing: none` | boundary activations only | 216 GB | the one layout that fits outside experimental PP+ETP ([The 3-node case](#the-3-node-case)); trains unbalanced |
+| 3 | `pp3` × `ep8` node, `moe_balancing: none` | boundary activations only | 198 GB | the one layout that fits outside experimental PP+ETP ([The 3-node case](#the-3-node-case)); trains unbalanced |
 | 4 | **`ep32 --ep_scope=global`** | RDMA all-to-all | 169 GB | first comfortable point on memory — but the binding limit is the 8192 tokens/rank cross-node dispatch ceiling, not the 90 GB spare |
 | 8 | **`ep64 --ep_scope=global`** | RDMA all-to-all | 122 GB | memory headroom to spare, same 8192 tokens/rank ceiling on `b × max_length`; `ep8 + etp8` if the fabric is EFA |
 

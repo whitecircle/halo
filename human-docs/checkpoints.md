@@ -59,7 +59,10 @@ split that wrote it: a changed fingerprint or a failed restore raises, even with
 A save is safe to interrupt: `save_total_limit` never deletes a checkpoint
 before its successor is complete. LoRA runs restore the adapters onto the base,
 and MoE router-balancing state is restored automatically. Checkpoints from Halo
-1.1.0 and later resume on this release; merge a sharded EP save first.
+1.1.0 and later resume on this release; merge a sharded EP save first. A PP
+checkpoint saved at a `pipeline_parallel_size` of 3 or more by an earlier release
+can hold a layer split the default no longer computes: resume it with the
+`pipeline_split` the error prints.
 `load_best_model_at_end` is refused on a full fine-tune under CP, on an MoE with
 EP layers, and under TP with several replicas
 ([full mechanics](../agent-docs/reference/checkpoints.md#resuming-training) ↗).
@@ -135,10 +138,56 @@ only where the pinned engine reads that family's layout:
   ([per-engine loaders](../agent-docs/reference/checkpoints.md#serving-on-vllm--sglang) ↗).
 - **Sharded EP saves** need `merge-ep-shards` first, and per-node PP saves
   `merge-pp-stages`.
-- **LoRA runs** serve as base plus adapter, or merged.
+- **LoRA runs** serve as base plus adapter, or merged
+  ([A LoRA adapter on vLLM](#a-lora-adapter-on-vllm)).
 
 Serving during training, for the RL methods, is
 [Rollout Servers](rollout-servers.md).
+
+### A LoRA adapter on vLLM
+
+vLLM serves a LoRA adapter beside the base it was trained on, so one server
+answers for both. Start it from the
+[vLLM image](rollout-servers.md#start-a-vllm-server) of your Halo release, here
+for a Qwen3-VL adapter trained with `lora_r: 64`:
+
+```bash
+vllm serve Qwen/Qwen3-VL-4B-Instruct \
+    --enable-lora --max-lora-rank 64 --lora-modules my-adapter=/path/to/checkpoint-500 \
+    --enable-auto-tool-choice --tool-call-parser hermes
+```
+
+- Send `"model": "my-adapter"` to run the adapter, and the base's name to run
+  the base.
+- vLLM loads the base at the Hub's default revision and ignores the `revision`
+  your adapter records in `adapter_config.json`. Pass that commit with
+  `--revision` to serve the base you trained on.
+- If your run set `chat_template`, add
+  `--chat-template /path/to/checkpoint-500/chat_template.jinja`. vLLM renders
+  with the base's template otherwise and never reads the one beside your
+  adapter. The file renders requests for the base's name too, so serve the
+  base from a second server if it needs its own template.
+- `--max-lora-rank` defaults to 16 and takes only some values, so set it to
+  your `lora_r` or the next one up: `lora_r: 24` needs 32
+  ([values](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
+- The tool parser depends on the family
+  ([Tool parsers](rollout-servers.md#tool-parsers)). Qwen3-VL writes its calls
+  in the `<tool_call>` form that `hermes` reads.
+
+If vLLM cannot load your adapter, the server stops at startup. On a vision
+model, `lora_target_modules: all-linear` adapts the vision tower too, and vLLM
+applies the tower's adapters only under its experimental
+`--enable-tower-connector-lora`. Without it the tower runs its base weights
+and nothing fails. A GPT-OSS adapter trained with `reset_sinks: true` runs
+over the base's live attention sinks. In each case, merge the adapter with
+`merge-peft-adapters` and serve the merged directory
+([what vLLM refuses or skips](../agent-docs/reference/checkpoints.md#lora-adapters-on-vllm) ↗).
+The Ministral 3 LoRA recipe sets `lora_target_modules` on the language model
+alone, so its adapter stays off the tower.
+
+To score a vision model on training rows, convert their image parts first.
+The server answers HTTP 400 to the image part a training row holds
+([conversion](../agent-docs/data/dataset-formats.md#training-rows-on-a-chat-server) ↗).
 
 ## Uploading to the HuggingFace Hub
 

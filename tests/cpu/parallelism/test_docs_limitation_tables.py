@@ -62,7 +62,7 @@ _CATCH_ALL_ROW = "anything else"
 
 # Spelled out, so the count is checked against the derivation.
 _EP_FLAG_COUNT_SENTENCE = re.compile(r"declares (\w+) capabilities")
-_NUMBER_WORDS = {word: n for n, word in enumerate(("four", "five", "six", "seven", "eight", "nine"), start=4)}
+_NUMBER_WORDS = {word: n for n, word in enumerate(("four", "five", "six", "seven", "eight", "nine", "ten"), start=4)}
 
 _FAMILY_AXES = ("EP", "ETP", "CP", "TP", "PP")
 
@@ -257,7 +257,8 @@ def _modeling_classes(model_type: str) -> frozenset[str]:
 
 def _derived_family_verdicts(model_type: str) -> dict[str, str]:
     classes = _modeling_classes(model_type)
-    is_moe = find_moe_family_spec(model_type) is not None
+    spec = find_moe_family_spec(model_type)
+    is_moe = spec is not None
     # CP needs a wrapped attention class and no layer carrying state along the sequence axis.
     cp = bool(classes & ULYSSES_ATTENTION_MAP.keys()) and not classes & _UNSUPPORTED_SEQUENCE_AXIS_LAYERS.keys()
     # A MoE takes the selective attention-only path; a dense model shards off its config's own HF plan, which must
@@ -270,7 +271,9 @@ def _derived_family_verdicts(model_type: str) -> dict[str, str]:
         )
     )
     pp = any(PP_SPEC_MAP[name].validated for name in classes & PP_SPEC_MAP.keys())
-    verdicts = {"EP": "Yes" if is_moe else "—", "ETP": "Yes" if is_moe else "—"}
+    # Every EP family runs expert TP unless its spec refuses it.
+    etp = ("No" if spec.expert_tp_refusal else "Yes") if is_moe else "—"
+    verdicts = {"EP": "Yes" if is_moe else "—", "ETP": etp}
     return verdicts | {axis: "Yes" if ok else "No" for axis, ok in (("CP", cp), ("TP", tp), ("PP", pp))}
 
 

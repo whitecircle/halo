@@ -639,14 +639,14 @@ def _reference_writer_failure_worker(rank: int, root: str, shared: bool) -> None
             def fail_publish(source, destination):
                 raise OSError(errno.ENOSPC, "reference writer ran out of space")
 
-            # The writer raises its own error, chained under the verdict every peer raises.
+            # The writer raises its own error, noted with the verdict every peer raises.
             failing = rank == failing_rank
             with pytest.MonkeyPatch.context() as patch:
                 if failing:
                     patch.setattr(atomic_mod.os, "replace", fail_publish)
                 with pytest.raises(OSError if failing else RuntimeError, match="out of space") as raised:
                     trainer._persist_trainer_sidecars(second)
-            verdict = str(raised.value.__cause__ if failing else raised.value)
+            verdict = raised.value.__notes__[-1] if failing else str(raised.value)
             assert f"1 of {_REFERENCE_WORLD_SIZE} rank(s)" in verdict
             assert f"rank {failing_rank}" in verdict
             assert trainer._reference_immutable_path == previous

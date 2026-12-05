@@ -298,6 +298,12 @@ def test_distill_jsd_beta_with_jensen_shannon_builds(beta):
     assert cfg.distill_jsd_beta == beta
 
 
+def test_apply_hard_labels_with_an_aligned_group_loss_raises():
+    """The gold-token gate is per student token, and uld scores per token group."""
+    with pytest.raises(ValueError, match=rf"distill_loss=uld {_REFUSED}.*apply_hard_labels"):
+        TeacherDistillationConfig(**_CPU_OK, distill_loss="uld", apply_hard_labels=True)
+
+
 def test_distill_jsd_beta_cross_check_sees_a_cli_override(tmp_path):
     """A CLI override of one side of the pair must trip the guard the YAML value would."""
     config = tmp_path / "distill.yaml"

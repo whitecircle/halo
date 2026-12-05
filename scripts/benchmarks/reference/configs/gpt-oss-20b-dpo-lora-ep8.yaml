@@ -1,0 +1,49 @@
+# DPO on gpt-oss-20b, LoRA r64 on attention, EP=8 on 8 GPUs.
+# Derived from examples/preference/gptoss/dpo-gptoss-20b-tulu3-prefmix-ep.yaml: every key but its run keys.
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+model_init_kwargs:
+  router_aux_loss_coef: 0.001
+attn_implementation: flash_attention_4
+expert_parallel_size: 8
+beta: 0.1
+loss_type: sigmoid
+gradient_checkpointing: false
+learning_rate: 5.0e-07
+max_length: ${REF_SEQ}
+generation_max_prompt_length: 2048
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true

@@ -16,6 +16,7 @@
   "EPGroupLimitedMoELayerBase",
   "EPStep3p7MoELayer",
   "EPNemotronHMoELayer",
+  "EPMuseSparkMoELayer",
   "EPMistral4MoELayer",
   "EPInkling2MoELayer",
   "EPInkling2LoopMoELayer",
@@ -39,6 +40,7 @@
   "BailingMoeV3SparseMoeBlock": "EPBailingMoELayer",
   "Step3p7SparseMoeBlock": "EPStep3p7MoELayer",
   "NemotronHMoE": "EPNemotronHMoELayer",
+  "MuseSparkMoE": "EPMuseSparkMoELayer",
   "Mistral4MoE": "EPMistral4MoELayer",
   "Inkling2SparseMoeBlock": "EPInkling2MoELayer",
   "Inkling2LoopSparseMoeBlock": "EPInkling2LoopMoELayer",
@@ -71,6 +73,8 @@
   "step3p5": "EPStep3p7MoELayer",
   "nemotron_h": "EPNemotronHMoELayer",
   "nemotron_h_omni": "EPNemotronHMoELayer",
+  "muse_spark": "EPMuseSparkMoELayer",
+  "muse_spark_text": "EPMuseSparkMoELayer",
   "mistral4": "EPMistral4MoELayer",
   "mistral3": "EPMistral4MoELayer",
   "inkling2": "EPInkling2MoELayer",
@@ -106,6 +110,8 @@
   "lfm2_vl",
   "mistral3",
   "mistral4",
+  "muse_spark",
+  "muse_spark_text",
   "nemotron_h",
   "nemotron_h_omni",
   "qwen3_5_moe",
@@ -228,6 +234,18 @@
    ],
    "config_flag": "use_expert_bias"
   },
+  "muse_spark": {
+   "attrs": [
+    "gate.e_score_correction_bias"
+   ],
+   "config_flag": null
+  },
+  "muse_spark_text": {
+   "attrs": [
+    "gate.e_score_correction_bias"
+   ],
+   "config_flag": null
+  },
   "nemotron_h": {
    "attrs": [
     "gate.e_score_correction_bias"
@@ -267,6 +285,7 @@
   "Qwen3VLTextAttention": "Qwen3MoeUlyssesAttention",
   "Qwen3_5MoeAttention": "Qwen3_5MoeUlyssesAttention",
   "Qwen3_5Attention": "Qwen3_5MoeUlyssesAttention",
+  "MuseGlimmerTextAttention": "MuseGlimmerUlyssesAttention",
   "GptOssAttention": "GptOssUlyssesAttention",
   "Cohere2MoeAttention": "Cohere2MoeUlyssesAttention",
   "BailingMoeV2Attention": "BailingMoeV2UlyssesAttention",
@@ -280,6 +299,7 @@
   "GptOssModel",
   "InklingTextModel",
   "LagunaModel",
+  "MuseGlimmerTextModel",
   "Qwen3Model",
   "Qwen3MoeModel",
   "Qwen3_5TextModel",
@@ -303,6 +323,8 @@
   "GraniteMoeSWAForCausalLM": "GraniteHeadTransform",
   "GraniteMoeSharedForCausalLM": "GraniteHeadTransform",
   "GraniteMoeHybridForCausalLM": "GraniteHeadTransform",
+  "MuseGlimmerForConditionalGeneration": "MuseHeadTransform",
+  "MuseSparkForConditionalGeneration": "MuseHeadTransform",
   "CohereForCausalLM": "CohereHeadTransform",
   "Cohere2ForCausalLM": "CohereHeadTransform",
   "Cohere2MoeForCausalLM": "CohereHeadTransform",
@@ -671,6 +693,27 @@
   },
   {
    "model_types": [
+    "muse_glimmer",
+    "muse_glimmer_text"
+   ],
+   "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
+   "rms_norm": [],
+   "rms_norm_casting_mode": "llama",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "liger",
+   "gated_rms_norm": [],
+   "glu_mlp": [],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
     "inkling_text",
     "inkling_mm_model"
    ],
@@ -861,6 +904,29 @@
   },
   {
    "model_types": [
+    "muse_spark",
+    "muse_spark_text"
+   ],
+   "modeling_module": "transformers.models.muse_spark.modeling_muse_spark",
+   "rms_norm": [
+    "MuseSparkRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "native",
+   "gated_rms_norm": [],
+   "glu_mlp": [],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
     "bailing_moe",
     "bailing_moe_linear"
    ],
@@ -918,6 +984,7 @@
  "sequence-classification heads": {
   "Gemma4Config": "Gemma4ForSequenceClassification",
   "Gemma4TextConfig": "Gemma4TextForSequenceClassification",
+  "MuseGlimmerConfig": "MuseGlimmerForSequenceClassification",
   "Qwen3_5MoeConfig": "Qwen3_5MoeForSequenceClassification",
   "Qwen3_5MoeTextConfig": "Qwen3_5MoeTextForSequenceClassification"
  },

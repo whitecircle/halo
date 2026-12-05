@@ -1,6 +1,9 @@
 #!/usr/bin/env python
 """Adapter saves must carry the buffers of ``modules_to_save`` clones.
-PEFT serializes a clone's whole state dict, so a parameters-only filter would KeyError at the first ``save_steps``."""
+PEFT serializes a clone's whole state dict, so a parameters-only filter would KeyError at the first ``save_steps``. The
+gather resolves each tensor once, under its first name, so a copy two wrappers share adds no collective."""
+
+import itertools
 
 import pytest
 import torch
@@ -12,10 +15,27 @@ import halo.runtime.consensus as consensus_mod
 import halo.runtime.dtensor as dtensor_mod
 from halo.checkpoint.parallel.adapters import gather_adapter_state
 from halo.checkpoint.writing import adapter_save_dtype_caster
+from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.balancing import is_balancing_state_key
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_DENSE_FAMILY,
+    TINY_MOE_FAMILIES,
+    TINY_MOE_VLM_FAMILIES,
+    tiny_family_model,
+)
 
 ALL_FAMILIES = {**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES, **TINY_DENSE_FAMILIES}
+# Adapters on a tied tiny Qwen3, each touching the pair another way.
+TIED_ADAPTERS = {
+    "one_copy_for_both": {
+        "target_modules": ["q_proj"],
+        "modules_to_save": ["embed_tokens"],
+        "ensure_weight_tying": True,
+    },
+    "head_copy": {"target_modules": ["q_proj"], "modules_to_save": ["lm_head"]},
+    "head_lora": {"target_modules": ["q_proj", "lm_head"]},
+}
 
 
 class _Gate(nn.Module):
@@ -75,6 +95,33 @@ def test_off_the_writer_the_state_joins_every_gather_and_keeps_nothing(monkeypat
     assert gather_adapter_state(peft_model)
     assert gather_adapter_state(peft_model, retain=False) == {}
     assert gathers["retained"] == gathers["dropped"] > 0
+
+
+@pytest.mark.parametrize("adapter", sorted(TIED_ADAPTERS))
+def test_the_gather_resolves_each_tensor_once_under_its_first_name(monkeypatch, adapter):
+    """Every rank enters one collective per gathered tensor, so the set and order stay as the deduplicated walk names
+    them whatever name PEFT reads a tensor under."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_DENSE_FAMILY, overrides={"tie_word_embeddings": True})
+    peft_model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, **TIED_ADAPTERS[adapter]))
+    walked = [
+        name
+        for name, _ in itertools.chain(peft_model.named_parameters(), persistent_buffers(peft_model))
+        if adapters_mod._is_adapter_relevant(name)
+    ]
+    gathered = []
+    real_gather = adapters_mod.gather_full_tensors
+
+    def recording_gather(items, *, retain):
+        items = list(items)
+        gathered.append(([name for name, _ in items], retain))
+        return real_gather(items, retain=retain)
+
+    monkeypatch.setattr(adapters_mod, "gather_full_tensors", recording_gather)
+    gather_adapter_state(peft_model)
+    gather_adapter_state(peft_model, retain=False)
+
+    assert gathered == [(walked, True), (walked, False)]
 
 
 def test_a_failing_peft_lookup_reaches_the_peers_through_a_join(monkeypatch):

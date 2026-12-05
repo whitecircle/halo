@@ -11,6 +11,7 @@ from halo.model_loading.lazy_safetensors.materialization import (
     WeightAction,
     WeightPlan,
     materialize_empty_like,
+    reject_oversized_load,
     stream_planned_weights,
 )
 from halo.model_loading.parallel.expert_fuser import ExpertFuser, FusionTask
@@ -50,6 +51,8 @@ def load_planned_weights(
     ) or (frozenset(), None)
     if fuser is not None and fusion_tasks is None:
         fusion_tasks = guard.run(partial(fuser.detect_tasks, base.weight_map, base.disk_to_model, base.model_keys))
+    fused = [(task.model_key, len(task.experts)) for task in fusion_tasks or ()]
+    guard.run(partial(reject_oversized_load, model, plans, fused=fused, dtype=dtype, keep_fp32=masters, device=device))
     fused_keys: set[str] = set()
     if fusion_tasks:
         fused_keys = (

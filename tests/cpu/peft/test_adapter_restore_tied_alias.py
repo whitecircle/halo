@@ -1,12 +1,13 @@
 #!/usr/bin/env python
-"""An adapter resume of a tied-embedding model takes a tied tensor's value under any of its names.
-The gathered save names the tensor once; the live selection a resume checks names it under both."""
+"""An adapter resume of a tied-embedding model takes a tied tensor's value under any of its names. The gathered save
+names a tied base tensor once, and the ``modules_to_save`` copy PEFT's ``ensure_weight_tying`` gives both halves under
+each wrapper's name, as PEFT's own save does and its load requires; the live selection a resume checks names both."""
 
 import os
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -52,15 +53,35 @@ def untied_dir(tmp_path_factory) -> str:
     return _checkpoint(tmp_path_factory, tied=False)
 
 
-def _resized_peft_model(base_dir: str, *, seed: int):
-    """Grown vocabulary, LoRA on ``q_proj``/``v_proj``, and every tensor the adapter saves drawn from ``seed``."""
+def _peft_model(base_dir: str, peft_config: LoraConfig, *, seed: int, grown: bool):
+    """``peft_config`` over the base, its vocabulary grown when ``grown``, and every tensor the adapter saves drawn
+    from ``seed``."""
     model = Qwen3ForCausalLM.from_pretrained(base_dir)
-    model.resize_token_embeddings(GROWN_VOCAB)
-    peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]))
+    if grown:
+        model.resize_token_embeddings(GROWN_VOCAB)
+    peft_model = get_peft_model(model, peft_config)
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for tensor in live_adapter_tensors(peft_model).values():
             tensor.copy_(torch.randn(tensor.shape, generator=generator))
+    return peft_model
+
+
+def _resized_peft_model(base_dir: str, *, seed: int):
+    """Grown vocabulary and LoRA on ``q_proj``/``v_proj``."""
+    return _peft_model(base_dir, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]), seed=seed, grown=True)
+
+
+def _halves_share_one_copy(peft_model) -> bool:
+    head, embedding = peft_model.get_output_embeddings(), peft_model.get_input_embeddings()
+    return head.modules_to_save["default"].weight is embedding.modules_to_save["default"].weight
+
+
+def _shared_copy_model(base_dir: str, half: str, *, seed: int, grown: bool = False):
+    """LoRA on ``q_proj`` and one ``modules_to_save`` copy of ``half`` both halves compute with."""
+    peft_config = LoraConfig(r=4, target_modules=["q_proj"], modules_to_save=[half], ensure_weight_tying=True)
+    peft_model = _peft_model(base_dir, peft_config, seed=seed, grown=grown)
+    assert _halves_share_one_copy(peft_model), "premise: ensure_weight_tying gives both halves one copy"
     return peft_model
 
 
@@ -103,6 +124,54 @@ def test_a_genuinely_missing_tensor_of_an_untied_model_is_still_refused(untied_d
     with pytest.raises(RuntimeError, match="lm_head"):
         restore_adapters(str(tmp_path), fresh, is_cp_mode=False)
     assert torch.equal(fresh.get_output_embeddings().weight, before)
+
+
+@pytest.mark.parametrize("half", ["embed_tokens", "lm_head"])
+def test_one_copy_both_halves_share_saves_as_peft_saves_it(tied_dir, tmp_path, half):
+    trained = _shared_copy_model(tied_dir, half, seed=1)
+    gathered = _gathered_save(trained, str(tmp_path / "gathered"))
+    trained.save_pretrained(str(tmp_path / "own"))
+    own = load_file(os.path.join(tmp_path, "own", ADAPTER_SAFETENSORS_FILE))
+
+    assert {EMBED_KEY, HEAD_KEY} <= set(gathered), sorted(gathered)
+    assert sorted(gathered) == sorted(own)
+    differing = sorted(key for key in own if not torch.equal(gathered[key], own[key]))
+    assert not differing, f"the gathered save's values differ from PEFT's own save: {differing}"
+
+
+@pytest.mark.parametrize("half", ["embed_tokens", "lm_head"])
+def test_one_copy_both_halves_share_reloads_through_peft_and_the_resume(tied_dir, tmp_path, half):
+    trained = _shared_copy_model(tied_dir, half, seed=1)
+    saved = _gathered_save(trained, str(tmp_path))
+    expected = live_adapter_tensors(trained)
+
+    loaded = PeftModel.from_pretrained(Qwen3ForCausalLM.from_pretrained(tied_dir), str(tmp_path))
+    assert _halves_share_one_copy(loaded), "PEFT's load split the copy both halves share"
+    assert torch.equal(loaded.get_input_embeddings().modules_to_save["default"].weight, saved[EMBED_KEY])
+
+    fresh = _shared_copy_model(tied_dir, half, seed=2)
+    assert restore_adapters(str(tmp_path), fresh, is_cp_mode=False) is not None
+    restored = live_adapter_tensors(fresh)
+    assert sorted(restored) == sorted(expected)
+    for key, tensor in restored.items():
+        assert torch.equal(tensor, expected[key]), key
+    assert _halves_share_one_copy(fresh), "the resume split the copy both halves share"
+
+
+def test_a_grown_vocabulary_with_one_copy_both_halves_share_restores(tied_dir, tmp_path):
+    trained = _shared_copy_model(tied_dir, "embed_tokens", seed=1, grown=True)
+    saved = _gathered_save(trained, str(tmp_path))
+    assert {EMBED_KEY, HEAD_KEY} <= set(saved) and saved[EMBED_KEY].shape[0] == GROWN_VOCAB
+    fresh = _shared_copy_model(tied_dir, "embed_tokens", seed=2, grown=True)
+
+    assert restore_adapters(str(tmp_path), fresh, is_cp_mode=False) is not None
+
+    expected = live_adapter_tensors(trained)
+    restored = live_adapter_tensors(fresh)
+    assert sorted(restored) == sorted(expected)
+    for key, tensor in restored.items():
+        assert torch.equal(tensor, expected[key]), key
+    assert _halves_share_one_copy(fresh)
 
 
 if __name__ == "__main__":

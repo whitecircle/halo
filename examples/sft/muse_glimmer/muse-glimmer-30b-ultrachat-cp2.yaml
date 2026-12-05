@@ -1,0 +1,59 @@
+# SFT — Muse Glimmer 30B full fine-tune on long rows, Ulysses context parallelism 2 x FSDP2 data parallelism 4 on one
+# 8-GPU node. The release's two KV heads cap context_parallel_size at 2.
+# The release is a dense muse_glimmer composite (vision tower + text decoder) and loads whole as
+# MuseGlimmerForConditionalGeneration; text rows never reach the tower, so its weights save as they shipped.
+# Ran 20 steps on 8x B300 (one run): agent-docs/models/muse-glimmer.md#status.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- Parallelism ---
+context_parallel_size: 2              # the most the two KV heads take
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 16       # 1 x 16 x 4 data-parallel ranks = a 64-conversation effective batch
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 32
+
+# --- Sequence Length & Packing ---
+max_length: 32768                     # each rank holds 16,384 positions
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-muse-glimmer-30b-ultrachat-cp2
+eval_strategy: steps
+eval_steps: 500
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- PEFT ---
+use_peft: false
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"

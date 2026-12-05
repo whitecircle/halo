@@ -1,5 +1,6 @@
 """PEFT adapter parameters a tuner layer holds beside the module it wraps, the adapters that split a tied embedding
-pair, and the LoRA merge reproduced out of place. Rank-local; a sharded fold lives in ``halo.distributed.lora_fold``."""
+pair or give it one copy, and the LoRA merge reproduced out of place. Rank-local; a sharded fold lives in
+``halo.distributed.lora_fold``."""
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -89,11 +90,9 @@ def _computed_weight(module: torch.nn.Module) -> object:
     return adapter_base_module(module).weight
 
 
-def adapted_tied_embeddings(model: torch.nn.Module) -> dict[str, str]:
-    """Module path → role (``input embedding``, ``output head``) of each half of ``model``'s tied embedding pair that an
-    adapter makes compute with a weight the other half does not: a LoRA layer adds its delta to one half's weight, a
-    ``modules_to_save`` copy replaces it. Empty when the model has no output head, the pair is untied, no adapter
-    touches it, or both halves compute with one copy."""
+def _tied_embedding_halves(model: torch.nn.Module) -> dict[str, torch.nn.Module]:
+    """Role (``input embedding``, ``output head``) → module of ``model``'s embedding pair where their adapter-free
+    weights are one tensor; empty when the model has no output head or the pair is untied."""
     # The head first: transformers answers None for it where get_input_embeddings raises (CLIPModel, Wav2Vec2Model).
     head = embedding_module(model, "output")
     if head is None:
@@ -101,13 +100,35 @@ def adapted_tied_embeddings(model: torch.nn.Module) -> dict[str, str]:
     halves = {"input embedding": embedding_module(model, "input"), "output head": head}
     if halves["input embedding"] is None:
         return {}
-    bases = {role: getattr(adapter_base_module(module), "weight", None) for role, module in halves.items()}
-    if bases["input embedding"] is None or bases["input embedding"] is not bases["output head"]:
+    embedding, head_weight = (getattr(adapter_base_module(module), "weight", None) for module in halves.values())
+    return halves if embedding is not None and embedding is head_weight else {}
+
+
+def adapted_tied_embeddings(model: torch.nn.Module) -> dict[str, str]:
+    """Module path → role (``input embedding``, ``output head``) of each half of ``model``'s tied embedding pair that an
+    adapter makes compute with a weight the other half does not: a LoRA layer adds its delta to one half's weight, a
+    ``modules_to_save`` copy replaces it. Empty when the model has no output head, the pair is untied, no adapter
+    touches it, or both halves compute with one copy."""
+    halves = _tied_embedding_halves(model)
+    if not halves:
         return {}
+    base = adapter_base_module(halves["input embedding"]).weight
     computed = {role: _computed_weight(module) for role, module in halves.items()}
     if computed["input embedding"] is computed["output head"]:
         return {}
-    return {find_module_path(model, halves[role]): role for role in halves if computed[role] is not bases[role]}
+    return {find_module_path(model, halves[role]): role for role in halves if computed[role] is not base}
+
+
+def copy_sharing_tied_embeddings(model: torch.nn.Module) -> dict[str, str]:
+    """Module path → role of both halves of ``model``'s tied embedding pair when they compute with one
+    ``modules_to_save`` copy in place of their shared weight (PEFT's ``ensure_weight_tying``); empty otherwise."""
+    halves = _tied_embedding_halves(model)
+    if not halves or not all(isinstance(module, ModulesToSaveWrapper) for module in halves.values()):
+        return {}
+    embedding_copy, head_copy = (_computed_weight(module) for module in halves.values())
+    if embedding_copy is not head_copy or embedding_copy is adapter_base_module(halves["input embedding"]).weight:
+        return {}
+    return {find_module_path(model, module): role for role, module in halves.items()}
 
 
 def lora_adapted_tied_embeddings(model: torch.nn.Module) -> dict[str, str]:

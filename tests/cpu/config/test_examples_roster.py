@@ -329,8 +329,9 @@ def test_example_thinking_budget_has_a_server_side_parser(subtests):
 
 
 def test_vllm_example_names_a_reasoning_close_its_tokenizer_writes(subtests):
-    """A marker the tokenizer does not write (``</think>`` on Gemma 4 or gpt-oss) only warns at startup, and every
-    forced close then trains with the episode's advantage. SGLang enforces no budget, so forces no close to find."""
+    """A marker the tokenizer does not write (``</think>`` on Gemma 4, gpt-oss or Inkling 2) refuses a capped run at
+    trainer construction, after every rank has loaded the model. SGLang enforces no budget, so forces no close to
+    find."""
     for config in ENV_GRPO_EXAMPLES:
         with subtests.test(example_id(config)):
             parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
@@ -338,6 +339,51 @@ def test_vllm_example_names_a_reasoning_close_its_tokenizer_writes(subtests):
                 continue
             tokenizer = load_cached_tokenizer(parsed_field(parsed, "model_name_or_path"), trust_remote_code=True)
             resolve_reasoning_end_ids(tokenizer, parsed_field(parsed, "rollout_reasoning_end_token"))
+
+
+_REASONING_PARSER = re.compile(r"--reasoning-parser[= ]([\w-]+)")
+# What each vLLM reasoning parser forces when a thinking budget runs out, read off the vLLM images: the parser's
+# reasoning_end_str, or for the toolkit's openai_gptoss plugin its reasoning_forced_end_str. None where the parser
+# names neither: vLLM then refuses a request that carries a thinking budget, so no close is ever forced.
+_FORCED_REASONING_CLOSES = {
+    "qwen3": "</think>",
+    "gemma4": "<channel|>",
+    "inkling": "<|end_message|>",
+    "muse_glimmer": None,
+    "openai_gptoss": "<|end|><|start|>assistant<|channel|>final<|message|>",
+}
+
+
+def test_vllm_example_names_the_close_its_reasoning_parser_forces(subtests):
+    """Reads no tokenizer, so it holds where the check above skips on an uncached model. A close the tokenizer writes
+    but the parser does not force leaves every forced close in the loss with no error."""
+    for config in ENV_GRPO_EXAMPLES:
+        with subtests.test(example_id(config)):
+            parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
+            names = set(_REASONING_PARSER.findall(comment_block(config)))
+            if parsed_field(parsed, "rollout_backend") == "sglang" or not names:
+                continue  # no budget binds: SGLang enforces none, and vLLM refuses one without a parser
+            assert len(names) == 1, f"the launch instructions name several reasoning parsers: {sorted(names)}"
+            (name,) = names
+            assert name in _FORCED_REASONING_CLOSES, (
+                f"no forced close is known for --reasoning-parser {name}: read the parser's reasoning_end_str in the "
+                "vLLM image and add it to _FORCED_REASONING_CLOSES"
+            )
+            forced = _FORCED_REASONING_CLOSES[name]
+            if forced is None:
+                caps = [
+                    knob
+                    for knob in ("rollout_max_thinking_tokens", "rollout_max_answer_tokens")
+                    if parsed_field(parsed, knob) is not None
+                ]
+                assert not caps, (
+                    f"--reasoning-parser {name} names no end string, so vLLM refuses the thinking budget {caps} "
+                    "sends on every rollout: unset it"
+                )
+                continue
+            assert parsed_field(parsed, "rollout_reasoning_end_token") == forced, (
+                f"--reasoning-parser {name} forces {forced!r} at a thinking cap: set rollout_reasoning_end_token to it"
+            )
 
 
 # Run-wide spellings of what each level's effort profile carries (``reasoning_budget``, ``reasoning_price``).

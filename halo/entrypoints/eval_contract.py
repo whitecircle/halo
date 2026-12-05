@@ -143,6 +143,20 @@ def reject_flag_owned_env_kwargs(env_kwargs: dict, flag_owned: tuple[str, ...]) 
             raise SystemExit(f"set the {key} with --{key}, not --env_kwargs, which would override the flag")
 
 
+def reject_trajectory_flags_without_a_path(args: argparse.Namespace) -> None:
+    """An empty ``--save_trajectories`` or ``--trajectory_dir`` reads as unset, so the run would end with no trajectory
+    file, and ``--save_reasoning`` has no file to write into without one of them."""
+    for flag in ("save_trajectories", "trajectory_dir"):
+        if getattr(args, flag) == "":
+            raise SystemExit(
+                f"--{flag} names no path, so the run would write no trajectory file: give it a path or leave it out"
+            )
+    if args.save_reasoning and args.save_trajectories is None and args.trajectory_dir is None:
+        raise SystemExit(
+            "--save_reasoning writes into the trajectory file: add --save_trajectories or --trajectory_dir"
+        )
+
+
 def resolve_trajectory_path(args: argparse.Namespace, *parts: str) -> str | None:
     """``--save_trajectories``, or a file under ``--trajectory_dir`` named from the model and parts."""
     if args.save_trajectories is not None:
@@ -186,6 +200,8 @@ def write_eval_outputs(
         "rollout": asdict(rollout),
         "training_config": args.training_config,
         "num_samples": num_samples,
+        "save_reasoning": args.save_reasoning,
+        "seed": args.seed,
         "system_prompt": env.system_prompt,
         "tools": env.get_tools_schema(),
         **(meta_extra or {}),

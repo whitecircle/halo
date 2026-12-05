@@ -6,6 +6,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 
 - [GPU training theory](../reference/gpu-training-theory.md): the roofline, the limits a training step hits on one GPU and across many, and why each kernel exists; each number is marked as measured on one B300, a specification or computed.
 - [Throughput benchmarks](throughput-benchmarks.md): 1.2.0 against 1.1.0 on twelve shapes, the comparison with TRL, NeMo AutoModel and Megatron Bridge, GRPO against Miles, then tokens/s/GPU and achieved TFLOPS on B300 across parallelism modes, sequence lengths, and model sizes.
+- [Reference benchmarks](reference-benchmarks.md): fixed rows on real models that measure a base commit and your checkout in one job, judge the speedup per shape against its noise margin, and check that the same rows train to the same losses.
 - [Halo vs stock TRL](halo-vs-stock-trl.md): Halo 1.2.0 against `trl.SFTTrainer` 1.17.1 at matched model, rows and kernels, covering layouts, ratios, TRL's expert parallelism and gpt-oss long context.
 
 ## Memory

@@ -67,11 +67,16 @@ class Scorer(ABC):
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
         """Failures come back as a result with ``error`` set."""
 
+    @property
+    def probe_sample(self) -> ScoringSample:
+        """The sample :meth:`verify` grades at launch."""
+        return _PROBE_SAMPLE
+
     async def verify(self) -> None:
         """Grade the probe through a client released before returning: the launch probe and the Ray actor run on
         different loops, and a client's pool binds to its loop. A verdict never reached raises."""
         try:
-            result = await self.score_one(_PROBE_SAMPLE)
+            result = await self.score_one(self.probe_sample)
         finally:
             await self.aclose()
         if result.score is None:

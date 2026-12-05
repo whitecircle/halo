@@ -15,7 +15,7 @@ record:
 | SFT (incl. VLM) | `prompt` | `List[Dict]` |
 | DPO / SMPO | `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]` (`prompt` may be `str`) |
 | Reward | `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]` (`prompt` may be `str`) |
-| KTO | `prompt`, `completion`, `label` | `List[Dict]`, `List[Dict]`/`str`, `bool` |
+| KTO | `prompt`, `completion`, `label`, or text `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]`, `List[Dict]`/`str`, `bool`; a pair's `chosen`/`rejected` `List[Dict]` or `str` |
 | Offline GRPO | `prompt`, `completions`, `rewards` | `List[Dict]`, `List[List[Dict]]`, `List[float]` |
 | Classification | `prompt` or `text_field`, `label` | `List[Dict]`/`str`, a label or a list of labels (strings or ints) |
 | Online GRPO | `prompt`, `answer` | `str`/`List[Dict]`, `str` |
@@ -66,9 +66,14 @@ Mixing sources has side effects:
   conversation column your config names, or the load raises naming the source.
   The tools and reasoning-effort columns it names are null-filled where a source
   lacks them or holds only nulls.
-- Columns whose types differ between sources are dropped. This is the usual
-  reason a field goes missing. The conversation, tools or reasoning-effort column
-  your config names is refused instead.
+- A column the sources type differently is kept where one type holds every
+  source's values exactly: a message key that is always null in one source takes
+  the others' type, and messages whose keys differ between sources each keep
+  their own. With no such type the column is dropped: a string in one source and
+  a list in another, messages whose keys differ where a field holds a float, or
+  a whole column that one source holds only as nulls. The conversation, tools or
+  reasoning-effort column your config names is refused instead
+  ([Splits and combining](../agent-docs/data/dataset-formats.md#splits-and-combining) ↗).
 - Every entry of a list loads whole on every rank, a sharded one included, and
   a pre-processed dataset is detected only at a single path. Point `dataset` at
   a single path to use either.

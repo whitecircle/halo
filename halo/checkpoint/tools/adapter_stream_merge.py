@@ -276,15 +276,16 @@ class _MergePlan:
 
 
 def _unmergeable_remedy(holds_expert_lora: bool) -> str:
-    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a tied embedding pair
-    untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
+    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a split tied embedding
+    pair untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
     pair."""
     if holds_expert_lora:
         return (
             "an adapter holding native expert LoRA has no in-memory merge, which would drop its expert deltas: train "
-            "with merge_expert_lora_on_save: true, whose gathered save folds both halves and writes a tied embedding "
-            "pair untied. That flag refuses a LoRA on either half of a tied pair, so list such a half in "
-            "lora_modules_to_save instead of lora_target_modules, or leave it out"
+            "with merge_expert_lora_on_save: true, whose gathered save folds both halves, writing a copy of one half "
+            "of a tied embedding pair untied and one copy both halves share tied. That flag refuses a LoRA on either "
+            "half of a tied pair, so list such a half in lora_modules_to_save instead of lora_target_modules, or "
+            "leave it out"
         )
     return "a dense adapter merges in memory with merge_peft_adapters.py without --streaming"
 
@@ -557,8 +558,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     if tied_rewrites:
         raise ValueError(
             f"The adapter at {adapter_dir} rewrites {tied_rewrites}, which the base at {base_dir} ties to another "
-            f"tensor (tie_word_embeddings): the run computed the two with different weights, and the streaming merge, "
-            f"which keeps the base's keys and config, would write one weight for both; {remedy}."
+            f"tensor (tie_word_embeddings). The streaming merge keeps the base's keys and config, which hold one "
+            f"tensor for both halves, so it refuses a rewrite of either half, whether the run computed the two with "
+            f"different weights or from one copy both share (ensure_weight_tying); {remedy}."
         )
     neutralizes_sinks = _has_neutralized_sinks(adapter_dir)
     sinks = {key for key in base if is_sink_key(key)} if neutralizes_sinks else set()

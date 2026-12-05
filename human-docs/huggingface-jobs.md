@@ -99,6 +99,11 @@ job = run_job(
 print(f"Submitted HF Job: {job.id} ({job.url})")
 ```
 
+This job, like every training job on this page, runs the Halo 1.3.0 that the
+image holds at `/workspace`, not your checkout, so changes you made to Halo do
+not reach it. `halo launch` and `whitehalo launch` run that copy even when you
+start them from another directory.
+
 ### whitehalo inside a job
 
 To use [whitehalo](whitehalo.md) in the job, for its `--request-json` input or
@@ -274,9 +279,11 @@ hf jobs run --detach \
 
 ## RTX PRO 6000
 
-The auto-selected FlashAttention-4 does not run on the RTX PRO 6000
-([Supported hardware](supported-matrix.md#runtime)), so use the Blackwell image
-with `--attn_implementation=sdpa`:
+The auto-selected FlashAttention-4 does not run on the RTX PRO 6000, and
+expert parallelism does not either, because DeepEP needs NVLink between the
+GPUs ([Supported hardware](supported-matrix.md#runtime)). Nothing has been
+validated on the card. Use the Blackwell image with
+`--attn_implementation=sdpa`:
 
 ```bash
 hf jobs run --detach \

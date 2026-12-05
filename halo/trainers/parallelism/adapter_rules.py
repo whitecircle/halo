@@ -12,7 +12,13 @@ from halo.distributed.fsdp import fsdp2_param_groups
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.tokenizer_setup import vocabulary_grown
 from halo.models.introspection.unwrapping import find_peft_model
-from halo.models.peft_adapters import lora_adapted_tied_embeddings, lora_fold_targets, tuner_adapter_param_ids
+from halo.models.peft_adapters import (
+    adapted_tied_embeddings,
+    copy_sharing_tied_embeddings,
+    lora_adapted_tied_embeddings,
+    lora_fold_targets,
+    tuner_adapter_param_ids,
+)
 
 
 def reject_peft_lora_in_ep_layers(model) -> None:
@@ -199,14 +205,31 @@ def reject_lora_under_tp(model) -> None:
     )
 
 
-def reject_unexportable_tied_embedding_lora(model) -> None:
-    """Refuse a LoRA on either half of a tied embedding pair beside native expert LoRA, whatever
-    ``merge_expert_lora_on_save`` says: no tool exports such an adapter. Structural, so every rank raises alike."""
-    if not model_has_expert_lora(model):
+def reject_unexportable_tied_embedding_lora(model, *, merge_expert_lora_on_save: bool) -> None:
+    """Beside native expert LoRA, refuse LoRA on a tied half and require a merged save for a copy that splits the pair
+    or that both halves share. Structural, so every rank raises alike."""
+    if not model_has_expert_lora(model) or (peft_model := find_peft_model(model)) is None:
         return
-    peft_model = find_peft_model(model)
-    lora = lora_adapted_tied_embeddings(peft_model) if peft_model is not None else {}
+    lora = lora_adapted_tied_embeddings(peft_model)
     if not lora:
+        if not merge_expert_lora_on_save and (copies := adapted_tied_embeddings(peft_model)):
+            leaves = ", ".join(sorted({path.rpartition(".")[2] for path in copies}))
+            raise ValueError(
+                f"lora_modules_to_save changes the {' and '.join(copies.values())} ({', '.join(copies)}) of a tied "
+                "embedding pair beside native expert LoRA. The in-memory merge refuses native expert LoRA. "
+                "The streaming merge keeps the base's keys and config, so it cannot write separate weights for the "
+                "tied pair. Set merge_expert_lora_on_save: true to save the pair untied, "
+                f"or remove {leaves} from lora_modules_to_save."
+            )
+        if not merge_expert_lora_on_save and (shared := copy_sharing_tied_embeddings(peft_model)):
+            raise ValueError(
+                f"PEFT's ensure_weight_tying gives the input embedding and the output head ({', '.join(shared)}) of a "
+                "tied embedding pair one modules_to_save copy beside native expert LoRA, and no tool exports that "
+                "adapter: the in-memory merge refuses native expert LoRA, and the streaming merge, which keeps the "
+                "base's keys and config, refuses a rewrite of either tied half. Set merge_expert_lora_on_save: true, "
+                "whose merged save writes the copy once with the pair tied, or leave both halves out of the "
+                "LoraConfig's modules_to_save."
+            )
         return
     leaves = ", ".join(sorted({path.rpartition(".")[2] for path in lora}))
     raise ValueError(

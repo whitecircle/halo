@@ -29,7 +29,7 @@ from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_nor
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.peft_adapters import adapted_tied_embeddings
-from halo.models.peft_targets import lora_target_paths
+from halo.models.peft_targets import lora_target_paths, reject_lora_targets_hidden_by_cp
 from halo.runtime.consensus import reject_across_ranks, reject_divergent_settings
 
 if TYPE_CHECKING:
@@ -290,7 +290,7 @@ def resolve_lora_target_modules(model: torch.nn.Module, peft_config, matched: se
 
 def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> object | None:
     """COLLECTIVE: the run's ``LoraConfig``, with the name matches PEFT cannot adapt excluded and a target PEFT would
-    rewrite resolved to the module paths it matches."""
+    rewrite resolved to the module paths it matches. Raises on a target the CP attention wrapper's level hides."""
     targets = model_config.lora_target_modules
     # PEFT reads its sentinel only as a bare string, case-insensitively, while a one-entry list stays a
     # list: ModelArguments keeps one from the YAML or the command line, and the expert peel can leave one.
@@ -300,6 +300,7 @@ def build_peft_config(model: torch.nn.Module, model_config: ModelArguments) -> o
         model_config.lora_target_modules = INCLUDE_LINEAR_LAYERS_SHORTHAND
     peft_config = get_peft_config(model_config)
     if peft_config is not None and getattr(peft_config, "target_modules", None):
+        reject_lora_targets_hidden_by_cp(model, peft_config)
         matched = lora_target_paths(model, peft_config)
         _exclude_unadaptable_lora_targets(model, peft_config, matched)
         peft_config.target_modules = resolve_lora_target_modules(model, peft_config, matched)

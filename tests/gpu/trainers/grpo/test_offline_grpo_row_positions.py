@@ -83,9 +83,9 @@ def run(ctx):
     checks = {"takes_the_chunked_scorer": trainer._use_chunked_grpo_logprobs}
 
     batch = _first_left_padded_batch(trainer)
-    ids, mask, keep = trainer._joined_rows(batch)
+    ids, mask, keep, vision_inputs = trainer._joined_rows(batch)
     with torch.no_grad():
-        together = trainer._get_per_token_logps(trainer.model, ids, mask, keep)
+        together = trainer._get_per_token_logps(trainer.model, ids, mask, keep, vision_inputs)
         worst = 0.0
         for row in range(ids.size(0)):
             completion = int(batch["completion_attention_mask"][row].sum())

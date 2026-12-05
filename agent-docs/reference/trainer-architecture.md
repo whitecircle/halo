@@ -85,7 +85,7 @@ precision each split was scored in (`LOGPROB_PRECISION_KEY`;
 [DPO](../training-methods/preference/dpo.md#resuming-a-precompute-run),
 [offline GRPO](../training-methods/grpo/offline.md#reference-model)).
 
-DPO and KTO share one `TRLPreferenceMixin` (`preference/trl_preference.py`), first in their bases: it
+DPO and KTO share one `TRLPreferenceMixin` (`preference/trl_preference.py`), ahead of their distributed and TRL bases: it
 runs their construction (TRL's Liger path off, reference resume, distributed config, reference gates,
 TRL's construction-time reference hash skipped), rebinds TRL's log-prob functions to fp32 ones, and runs
 the reference sweep on the DP axis. Ahead of `DistributedTrainerMixin` its sidecar hook wins over the
@@ -93,6 +93,7 @@ checkpointing default; ahead of the TRL base its rebinds wrap TRL's loss and ref
 declares `REFERENCE_COLUMNS` and its Liger reason; `CTOR_POSITIONS` is derived from the TRL base's
 signature per subclass. SMPO, DPO and KTO construction refusals are pure functions in
 `preference/preference_rules.py`.
+DPO's opt-in `ChunkedDPOScoringMixin` precedes it and replaces policy and reference scoring inside the wrapped root forward; the shared reference lifecycle stays unchanged ([bounded head scoring](../training-methods/preference/dpo.md#bounded-head-scoring)).
 Offline GRPO's `reference_cache.py` streams current-batch scores to filesystem-aware writers and
 maps the ordered ragged token values; its reference mixin attaches those buffers without repacking
 them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
@@ -184,7 +185,7 @@ and aux-loss MoE balancing are rejected later, at the model split
 
 ## Modality support
 
-Modality routing differs by method. SFT, SMPO, DPO, reward modeling and the distillation scripts key
+Modality routing differs by method. SFT, SMPO, DPO, reward modeling, offline GRPO and the distillation scripts key
 on the **run** (`is_vlm_run_across_ranks`): the VLM data path needs a multimodal checkpoint *and* declared image
 data, so text-only rows on a natively-multimodal model (Qwen3.5/3.6, Gemma 4, Inkling) train through
 the text pipeline with packing available ([declaration rules](../data/dataset-formats.md#sft-vlm)).
@@ -192,7 +193,7 @@ the text pipeline with packing available ([declaration rules](../data/dataset-fo
 KTO routes its data path off the **dataset** (TRL's own column probe), as
 `scripts/training/preference/kto.py` states. The model class always follows the checkpoint. SFT,
 DPO, KTO, SMPO and distillation load the processing class by the rule in
-[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling loads the processor
+[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling and offline GRPO load the processor
 for an image run only.
 
 | Method | Vision | Notes |
@@ -204,7 +205,8 @@ for an image run only.
 | Self-distillation (SDPG offline) | Yes | Privileged hint appended to the last user turn; teacher branch fails loud on overflow |
 | Reward | Yes, on score-headed families | `DataCollatorForVLMPreference` expands images into the shared prompt at collation. Refused before the load on a multimodal family with no sequence-classification head. See [Reward — VLMs](../training-methods/reward-modeling.md#vision-language) |
 | Classification | No | Same head roster as reward modeling, but the classification script has no vision data path; multimodal architectures still train on text |
-| GRPO (offline / online / async) | No | Text rollouts |
+| Offline GRPO | Yes | Images in the prompt only; each group's prompt is expanded at map time and an over-budget group dropped. CP, PP and a prefix-LM checkpoint (PaliGemma) are refused before the model load. See [Offline GRPO — Images](../training-methods/grpo/offline.md#images) |
+| GRPO (online / async) | No | Text rollouts |
 | Embedding | No | Text towers only |
 
 The data contract is the same across methods: conversations carry typed content parts

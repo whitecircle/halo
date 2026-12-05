@@ -14,7 +14,7 @@ from halo.data.completion_spans import (
     reject_untrainable_completions,
     resolve_span_bounds,
 )
-from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
+from halo.data.turn_markers import TEXT_PROBE_CONVERSATIONS, reject_missing_response_marker, resolve_eos_token_ids
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
@@ -31,18 +31,12 @@ from halo.models.attention.prefix_lm import has_prefix_lm_attention, prefix_lm_t
 
 logger = logging.getLogger(__name__)
 
-# Two exchanges in the VLM render's parts form, so a template ending a turn at the next role marker (GLM) closes one.
-_PROBE_CONVERSATION = [
-    {"role": role, "content": [{"type": "text", "text": text}]}
-    for role, text in (("user", "q"), ("assistant", "a"), ("user", "q"), ("assistant", "a"))
-]
-
 
 def _reject_rendered_bos(processor, tokenizer) -> None:
     """Refuse a chat template that renders ``<bos>`` for a prefix-LM processor, which puts one after each row's
     last image itself: a row would hold two, as would every prompt the same template renders for serving."""
     bos = tokenizer.bos_token
-    if bos and bos in render_vlm_text(processor, _PROBE_CONVERSATION):
+    if bos and bos in render_vlm_text(processor, TEXT_PROBE_CONVERSATIONS[0]):
         raise ValueError(
             f"The chat template renders {bos}, which this prefix-LM (PaliGemma) processor already puts after each "
             f"row's last image, so every row would hold two. Remove the BOS from the chat template (a Gemma "
@@ -86,7 +80,7 @@ class VLMDataCollator:
         if train_on_completions_only:
             reject_untrainable_completions(
                 lambda conversation: render_vlm_text(processor, conversation),
-                (_PROBE_CONVERSATION,),
+                TEXT_PROBE_CONVERSATIONS,
                 tokenizer,
                 response_prompt_template,
                 self.eos_token_ids,

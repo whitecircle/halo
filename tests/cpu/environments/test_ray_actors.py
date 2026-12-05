@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import dataclasses
+import gc
 import importlib
 import json
 import os
@@ -12,6 +13,7 @@ import time
 from contextvars import ContextVar
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 import ray
 
@@ -346,6 +348,136 @@ async def test_the_pool_and_its_clock_prefer_this_node_and_spill_off_a_busy_one(
 
     affinity = {"node_id": "node", "soft": True, "_spill_on_unavailable": True}
     assert spawned == [("clock", affinity), ("actor", affinity), ("actor", affinity)]
+
+
+class _BuildingSpawner:
+    """Stands in for a ``@ray.remote`` class whose handles run ``build`` as their ``build_scorers``."""
+
+    def __init__(self, name: str, build):
+        self.name, self.build = name, build
+
+    def options(self, *, scheduling_strategy):
+        return self
+
+    def remote(self, *args):
+        return SimpleNamespace(name=self.name, build_scorers=SimpleNamespace(remote=self.build))
+
+
+def _manager_over_building_pool(monkeypatch, build, *, episode_timeout: float = 1200) -> tuple[RolloutManager, list]:
+    """A two-actor manager whose pool runs ``build`` without Ray, and the handles ``ray.kill`` receives."""
+    killed: list = []
+    runtime = SimpleNamespace(get_node_id=lambda: "node")
+    monkeypatch.setattr(
+        ray_actors,
+        "ray",
+        SimpleNamespace(is_initialized=lambda: True, get_runtime_context=lambda: runtime, kill=killed.append),
+    )
+    monkeypatch.setattr(ray_actors, "NodeAffinitySchedulingStrategy", lambda **kwargs: kwargs)
+    monkeypatch.setattr(ray_actors, "EnvironmentActor", _BuildingSpawner("actor", build))
+    monkeypatch.setattr(ray_actors, "_RemoteEnginePauseClock", _BuildingSpawner("clock", build))
+    manager = ray_actors.RolloutManager(
+        num_workers=2,
+        env_type="react_math",
+        env_config={},
+        server_urls=["http://localhost:8000"],
+        rollout_config=ray_actors.RolloutConfig(episode_timeout=episode_timeout),
+        max_concurrent_rollouts=2,
+    )
+    return manager, killed
+
+
+async def test_start_releases_actors_and_stays_unstarted_when_build_scorers_raises(monkeypatch):
+    async def fail_build():
+        raise RuntimeError("missing WHITECIRCLE_API_KEY")
+
+    manager, killed = _manager_over_building_pool(monkeypatch, fail_build)
+
+    with pytest.raises(RuntimeError, match="missing WHITECIRCLE_API_KEY"):
+        await manager.start()
+    assert not manager._started
+    assert manager._actors == [] and manager._actor_pause_clock is None
+    assert [handle.name for handle in killed] == ["actor", "actor", "clock"]
+
+
+async def test_builds_still_pending_at_the_start_deadline_are_cancelled(monkeypatch):
+    """A build left running would keep awaiting an actor the start has just killed, and a cancellation that leaves an
+    error nobody retrieves is logged by asyncio as an error of its own."""
+    cancelled: list[bool] = []
+    unretrieved: list[str] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unretrieved.append(context["message"]))
+
+    async def hang():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    manager, killed = _manager_over_building_pool(monkeypatch, hang, episode_timeout=0.05)
+
+    with pytest.raises(RuntimeError, match="did not build their environments within episode_timeout=0.05s"):
+        await manager.start()
+    await asyncio.sleep(0.05)  # the cancelled builds settle
+    gc.collect()
+    assert cancelled == [True, True]
+    assert unretrieved == []
+    assert not manager._started
+    assert [handle.name for handle in killed] == ["actor", "actor", "clock"]
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [TimeoutError, aiohttp.ServerTimeoutError, ray.exceptions.GetTimeoutError],
+    ids=["builtin", "aiohttp", "ray"],
+)
+async def test_a_timeout_an_environment_raises_fails_the_start_as_its_own(cause):
+    """A constructor whose backend timed out fails the start at once with the actor's error as Ray reports it. Read as
+    the start's own deadline, it sent the reader to ``ray status`` for a pool Ray had placed."""
+
+    class _TimesOut:
+        def __init__(self, **_):
+            if cause is ray.exceptions.GetTimeoutError:
+                ray.get(ray.remote(num_cpus=0)(lambda: time.sleep(60)).remote(), timeout=0)
+            else:
+                raise cause("the backend did not answer within 30 s")
+
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(**ray_init_kwargs(num_cpus=2))
+    try:
+        manager = RolloutManager(
+            1, (_TimesOut, {}), {}, ["http://localhost:8000"], RolloutConfig(episode_timeout=600), 1
+        )
+        with pytest.raises(ray.exceptions.RayTaskError) as raised:
+            # Far inside episode_timeout: the start fails on the actor's error, not on its deadline.
+            await asyncio.wait_for(manager.start(), 60)
+        assert isinstance(raised.value.cause, cause)
+        shown = str(raised.value)
+        assert "ray::EnvironmentActor.build_scorers()" in shown
+        assert f"{type(raised.value.cause).__name__}: {raised.value.cause}" in shown
+        assert not manager._started and manager._actors == []
+    finally:
+        ray.shutdown()
+
+
+async def test_a_pool_ray_cannot_place_fails_its_start_with_the_remedy():
+    """With no CPU in the cluster to place an actor on, the pool stays pending until the start's deadline."""
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(**ray_init_kwargs(num_cpus=0))
+    try:
+        manager = RolloutManager(
+            1, "react_math", {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(episode_timeout=2), 1
+        )
+        with pytest.raises(
+            RuntimeError,
+            match=r"within episode_timeout=2s: Ray could not place them all.*Check `ray status` for pending actors",
+        ):
+            await asyncio.wait_for(manager.start(), 60)
+        assert not manager._started
+        assert manager._actors == [] and manager._actor_pause_clock is None
+    finally:
+        ray.shutdown()
 
 
 def test_rollout_config_defaults():

@@ -19,6 +19,7 @@ import transformers
 from peft import LoraConfig, get_peft_model
 from torch import nn
 from torch.distributed.tensor import DTensor
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import DistributedConfig
 
 import halo.kernels.logprobs as logprob_kernels
@@ -36,6 +37,7 @@ from halo.model_loading.parallel import tp as tp_loading
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from halo.models.introspection.module_tree import embedding_module
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
+from halo.trainers.distillation.uld import require_group_comparison
 from halo.trainers.head_projection import resolve_output_embedding
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from tests.common.composite_rows import composite_model_and_rows
@@ -335,16 +337,25 @@ def test_a_vocab_parallel_tp_head_matches_the_full_logits_path(dp, tmp_path):
         assert not worst, f"rank {rank}: relative gradient errors {worst}"
 
 
+def _widen_head(model: nn.Module, extra_rows: int) -> None:
+    """Give ``model``'s head ``extra_rows`` embedding-padding rows past its tokenizer's ids, with weights large enough
+    to take most of any distribution they reach."""
+    head = model.lm_head
+    vocab, hidden = head.weight.shape
+    wide = nn.Linear(hidden, vocab + extra_rows, bias=False, dtype=head.weight.dtype)
+    with torch.no_grad():
+        wide.weight[:vocab] = head.weight
+        wide.weight[vocab:] = 50 * torch.randn(extra_rows, hidden, generator=torch.Generator().manual_seed(5))
+    model.lm_head = wide.requires_grad_(head.weight.requires_grad)
+    model.config.vocab_size = vocab + extra_rows
+
+
 def test_a_row_without_supervision_and_padded_vocabulary_rows_match():
     """The teacher carries 5 embedding-padding rows past the student's, cut by the compared width."""
     student = _student(TINY_DENSE_FAMILY, peft=True)
     teacher = _teacher(TINY_DENSE_FAMILY)
     vocab = student.config.vocab_size
-    padded = nn.Linear(teacher.lm_head.in_features, vocab + 5, bias=False, dtype=torch.float64)
-    with torch.no_grad():
-        padded.weight[:vocab] = teacher.lm_head.weight
-    teacher.lm_head = padded.requires_grad_(False)
-    teacher.config.vocab_size = vocab + 5
+    _widen_head(teacher, 5)
     trainer = _trainer(student, teacher, distill_alpha=0.5)
     trainer._vocab_width = vocab
     _assert_paths_agree(trainer, _batch(vocab, [[], list(range(2, 16))]))
@@ -374,6 +385,152 @@ def test_backward_holds_no_vocabulary_wide_tensor():
     assert saved, "the hooks saw nothing, so the check would pass vacuously"
     planes = [shape for shape in saved if shape and shape[-1] == vocab]
     assert not planes, f"vocabulary-wide tensors held for backward: {planes}"
+
+
+TEACHER_VOCAB = 700
+# Per row, each side's group sizes over 16 student and at most 14 teacher tokens: row 0 opens on a zero-width student
+# token and its teacher row fills the batch, row 1's teacher row is padded.
+ALIGNED_GROUPS = (
+    ([-1, 1, 2, 1, 1, 3, 1, 2, 1, 2, 1], [2, 1, 1, 2, 1, 1, 2, 1, 2, 1]),
+    ([2, 2, 1, 3, 2, 2, 4], [1, 2, 1, 2, 1, 2, 2]),
+)
+
+
+def _group_ids(sizes: list[int], width: int) -> list[int]:
+    ids = [-1] if sizes[0] == -1 else []
+    for group, size in enumerate(sizes[1:] if sizes[0] == -1 else sizes):
+        ids += [group] * size
+    return ids + [-1] * (width - len(ids))
+
+
+def _aligned_trainer(distill_loss: str, *, peft: bool = True, **loss_overrides):
+    student = _student(TINY_DENSE_FAMILY, peft=peft)
+    teacher = _teacher(TINY_DENSE_FAMILY, {"hidden_size": 64, "intermediate_size": 96, "vocab_size": TEACHER_VOCAB})
+    trainer = _trainer(student, teacher, **loss_overrides)
+    trainer.args.distill_loss = distill_loss
+    trainer._aligned_groups = True
+    trainer._vocab_widths = (student.config.vocab_size, TEACHER_VOCAB)
+    trainer._group_comparison = require_group_comparison(distill_loss)
+    return trainer
+
+
+def _aligned_batch(vocab: int, supervised: list[list[int]]) -> dict[str, torch.Tensor]:
+    batch = _batch(vocab, supervised)
+    teacher_width = max(sum(teacher) for _, teacher in ALIGNED_GROUPS)
+    teacher_groups = torch.tensor([_group_ids(teacher, teacher_width) for _, teacher in ALIGNED_GROUPS])
+    teacher_ids = torch.randint(0, TEACHER_VOCAB, teacher_groups.shape, generator=torch.Generator().manual_seed(4))
+    return {
+        **batch,
+        "teacher_input_ids": teacher_ids,
+        "teacher_attention_mask": (teacher_groups >= 0).long(),
+        "student_group_ids": torch.tensor([_group_ids(student, 16) for student, _ in ALIGNED_GROUPS]),
+        "teacher_group_ids": teacher_groups,
+    }
+
+
+ALIGNED_CASES = [
+    {"distill_loss": "uld"},
+    {"distill_loss": "uld", "distill_alpha": 0.5},
+]
+
+
+@pytest.mark.parametrize("case", ALIGNED_CASES, ids=lambda case: "-".join(f"{k}={v}" for k, v in case.items()))
+def test_an_aligned_group_loss_matches_the_full_logits_path_with_lora_on_the_head(case):
+    trainer = _aligned_trainer(**case)
+    grads = _assert_paths_agree(trainer, _aligned_batch(trainer.model.config.vocab_size, RAGGED))
+    # Row 0 compares 8 groups holding 12 of its 13 supervised tokens, row 1 3 groups holding 8 of its 9: one pooled
+    # share over the micro-batch, not a mean of the rows' shares.
+    torch.testing.assert_close(trainer.stored["aligned_token_frac"], torch.tensor((12 + 8) / (13 + 9)))
+    head_delta = [name for name in grads if "lm_head.lora_B" in name]
+    assert head_delta and all(grads[name].abs().sum() > 0 for name in head_delta)
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["full_logits", "chunked"])
+def test_head_rows_past_the_tokenizer_s_ids_move_no_aligned_group_loss_or_gradient(chunked):
+    """Embedding padding gives each head more rows than its tokenizer has ids, and each side's logits are cut to its
+    tokenizer's width, so padding rows of large weights on both heads leave the loss and every gradient as they are."""
+    reference = _aligned_trainer("uld", peft=False, distill_alpha=0.5)
+    padded = _aligned_trainer("uld", peft=False, distill_alpha=0.5)
+    vocab = reference.model.config.vocab_size
+    _widen_head(padded.model, 7)
+    _widen_head(padded.teacher_model, 9)
+    batch = _aligned_batch(vocab, RAGGED)
+    loss, grads, _ = _step(reference, batch, chunked=chunked)
+    padded_loss, padded_grads, _ = _step(padded, batch, chunked=chunked)
+    torch.testing.assert_close(padded_loss, loss, rtol=FP32_RTOL, atol=1e-9)
+    assert grads.keys() == padded_grads.keys()
+    for name, grad in grads.items():
+        error = (padded_grads[name][: grad.size(0)] - grad).norm() / grad.norm().clamp_min(1e-12)
+        assert error < 10 * FP32_RTOL, f"{name}: relative gradient error {error:.3g}"
+    assert not padded_grads["lm_head.weight"][vocab:].any(), "a padding row took a gradient"
+
+
+def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
+    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer.model.eval()
+    batch = _aligned_batch(trainer.model.config.vocab_size, RAGGED)
+
+    def evaluate(*, chunked: bool, real_rows: int):
+        trainer.args.use_chunked_distillation_loss = chunked
+        trainer.eval_split_rows = lambda rows: real_rows
+        with torch.no_grad():
+            return trainer.compute_loss(trainer.model, dict(batch))
+
+    full_loss = evaluate(chunked=False, real_rows=1)
+    # The padding row's tokens leave the share too: row 0's 12 of 13.
+    torch.testing.assert_close(trainer.stored["aligned_token_frac"], torch.tensor(12 / 13))
+    torch.testing.assert_close(evaluate(chunked=True, real_rows=1), full_loss, rtol=FP32_RTOL, atol=1e-9)
+    assert (evaluate(chunked=True, real_rows=2) - full_loss).abs() > 1e-6, "the padding row must move the loss"
+
+
+def test_an_aligned_group_micro_batch_without_supervision_still_reaches_every_trainable_parameter():
+    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    loss, grads, _ = _step(trainer, _aligned_batch(trainer.model.config.vocab_size, [[], []]), chunked=True)
+    assert loss == 0
+    assert all(grad is not None for grad in grads.values()), [name for name, grad in grads.items() if grad is None]
+
+
+def test_an_aligned_group_backward_holds_no_vocabulary_wide_tensor():
+    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer.args.use_chunked_distillation_loss = True
+    saved = []
+
+    def record(tensor):
+        saved.append(tuple(tensor.shape))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+        trainer.compute_loss(trainer.model, _aligned_batch(trainer.model.config.vocab_size, RAGGED))
+    assert saved, "the hooks saw nothing, so the check would pass vacuously"
+    planes = [shape for shape in saved if shape and shape[-1] in trainer._vocab_widths]
+    assert not planes, f"vocabulary-wide tensors held for backward: {planes}"
+
+
+class _SortShapes(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.shapes = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket is torch.ops.aten.sort:
+            self.shapes.append(tuple(args[0].shape))
+        return func(*args, **(kwargs or {}))
+
+
+def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(monkeypatch):
+    """A sort chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, five fp32
+    planes, so its rows are a fifth of what one plane of the budget would allow."""
+    budget = 20 * 1024
+    monkeypatch.setattr(logprob_kernels, "LOGIT_CHUNK_ELEMENTS", budget)
+    trainer = _aligned_trainer("uld", distill_alpha=0.5)
+    trainer.args.use_chunked_distillation_loss = True
+    with _SortShapes() as sorts:
+        loss = trainer.compute_loss(trainer.model, _aligned_batch(trainer.model.config.vocab_size, RAGGED))
+        loss.backward()
+    rows = {shape[0] for shape in sorts.shapes}
+    assert max(rows) > 1, f"the sorts ran one row at a time, so the bound is vacuous: {sorts.shapes}"
+    oversized = [shape for shape in sorts.shapes if math.prod(shape) * 5 > budget]
+    assert not oversized, f"sort chunks past the budget's share: {oversized}"
 
 
 def _trainer_with_a_trainable_norm():
@@ -435,9 +592,9 @@ def test_a_composite_that_builds_its_image_inputs_itself_is_refused():
     torch.manual_seed(0)
     omni = tiny_family_model(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"])
     with pytest.raises(ValueError, match="takes no pixel_values"):
-        reject_backbone_without_image_inputs(omni)
+        reject_backbone_without_image_inputs(omni, flag="use_chunked_distillation_loss")
     torch.manual_seed(0)
-    reject_backbone_without_image_inputs(composite_model_and_rows("qwen3_5")[0])
+    reject_backbone_without_image_inputs(composite_model_and_rows("qwen3_5")[0], flag="use_chunked_distillation_loss")
 
 
 def test_a_batch_holding_no_image_is_refused_on_both_paths(monkeypatch):
@@ -483,12 +640,14 @@ def _memory_host(
     precision: str = "bf16",
     student_rows: int = 2**17,
     teacher_rows: int = 2**17,
+    aligned_groups: bool = False,
 ):
     """A trainer's state the full-logits check reads: in bf16, 2 rows × 1024 tokens × 2**17 vocab × 3 planes × 2 B is
     1.5 GiB."""
     return types.SimpleNamespace(
         model=_with_head_rows(student_rows),
         teacher_model=_with_head_rows(teacher_rows),
+        _aligned_groups=aligned_groups,
         args=types.SimpleNamespace(
             use_chunked_distillation_loss=chunked,
             max_length=max_length,
@@ -525,14 +684,21 @@ def test_a_full_logits_plane_within_half_the_free_memory_stays_quiet(free_memory
 
 
 @pytest.mark.parametrize(
-    ("precision", "bytes_per_logit"), [("bf16", 6), ("fp16", 6), ("fp32", 12)], ids=["bf16", "fp16", "fp32"]
+    ("precision", "aligned_groups", "bytes_per_logit"),
+    [("bf16", False, 6), ("fp16", False, 6), ("fp32", False, 12), ("bf16", True, 10)],
+    ids=["bf16", "fp16", "fp32", "bf16-aligned-groups"],
 )
-def test_a_full_logits_plane_past_half_the_free_memory_warns(free_memory, caplog, precision, bytes_per_logit):
-    """The three planes are in the run's precision, so an fp32 run weighs twice a bf16 one."""
+def test_a_full_logits_plane_past_half_the_free_memory_warns(
+    free_memory, caplog, precision, aligned_groups, bytes_per_logit
+):
+    """The planes are in the run's precision, so an fp32 run weighs twice a bf16 one; uld adds both sides' gathered
+    group rows and their gradient to the three."""
     plane_gib = 1.5 * bytes_per_logit / 6
     free_memory(int(plane_gib / 0.75 * _GIB))
     with caplog.at_level(logging.WARNING, logger=full_logits_memory.__name__):
-        DistributedTeacherDistillationTrainer._warn_if_full_logits_large(_memory_host(precision=precision))
+        DistributedTeacherDistillationTrainer._warn_if_full_logits_large(
+            _memory_host(precision=precision, aligned_groups=aligned_groups)
+        )
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1 and "75%" in messages[0], messages
     assert f"× {bytes_per_logit} B = {plane_gib:.1f} GiB" in messages[0], messages
@@ -597,6 +763,13 @@ def test_dora_on_the_head_is_refused():
     model = tiny_family_model(TINY_DENSE_FAMILY, overrides=TINY)
     model = get_peft_model(model, LoraConfig(r=4, use_dora=True, target_modules=["lm_head"]))
     with pytest.raises(ValueError, match="carry a variant"):
+        resolve_output_embedding(model, IDENTITY_HEAD_TRANSFORM)
+
+
+def test_replaced_plain_output_head_forward_is_refused():
+    model = tiny_family_model(TINY_DENSE_FAMILY, overrides=TINY)
+    model.get_output_embeddings().forward = lambda hidden: hidden
+    with pytest.raises(ValueError, match="unmodified plain Linear lm_head"):
         resolve_output_embedding(model, IDENTITY_HEAD_TRANSFORM)
 
 

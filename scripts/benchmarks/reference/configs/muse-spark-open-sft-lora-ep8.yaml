@@ -1,0 +1,46 @@
+# Muse Spark Open LoRA SFT (r32 on the text tower's attention and its output gate), EP=8 on 8 GPUs (one dispatch
+# group on the node), the bf16 experts frozen.
+# Derived from examples/sft/muse_spark/muse-spark-open-ep8-lora.yaml.
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B
+model_revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220
+moe_balancing: none
+expert_parallel_size: 8
+fp32_router: true
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true
+assistant_message_template: "<|start|>assistant"
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)'
+learning_rate: 1.0e-04
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+max_length: ${REF_SEQ}
+train_on_completions_only: true
+remove_unused_columns: false
+
+# --- Protocol: the same in every reference config (agent-docs/optimization/reference-benchmarks.md) ---
+dataset: ${REF_DATA}
+per_device_train_batch_size: ${REF_BATCH}
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: ${REF_STEPS}
+train_sampling_strategy: sequential
+average_tokens_across_devices: true
+optim: adamw_torch_fused
+lr_scheduler_type: constant
+warmup_steps: 0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+save_strategy: "no"
+eval_strategy: "no"
+output_dir: ${REF_OUTPUT_DIR}
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+enable_efficiency_metrics: true
