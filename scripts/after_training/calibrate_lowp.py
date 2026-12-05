@@ -25,7 +25,7 @@ from halo.config_validation import ValidatedConfig, require_int
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import SFTScriptArguments
-from halo.entrypoints.lowp_calibration import reject_unsupported_calibration, run_lowp_calibration
+from halo.entrypoints.lowp_calibration import reject_unsupported_calibration, run_lowp_calibration, scored_labels
 from halo.entrypoints.script import parse_script_args, with_distributed_teardown
 from scripts.training.sft import build_trainer
 
@@ -38,7 +38,7 @@ class CalibrationArguments(ValidatedConfig):
         default=512,
         metadata={
             "help": "Rows of the train split, after tokenization and packing, the pass runs: a multiple of the "
-            "data-parallel rank count."
+            "data-parallel rank count times per_device_eval_batch_size."
         },
     )
     calibration_seed: int = field(default=0, metadata={"help": "Seed of the draw that picks the calibration rows."})
@@ -72,6 +72,7 @@ def main():
         seed=calibration.calibration_seed,
         output_dir=sft_config.output_dir,
         model_source=context.model_source,
+        labels=scored_labels(args),
         baseline_dir=calibration.calibration_baseline,
     )
     trainer.cleanup_ep()

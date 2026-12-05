@@ -293,8 +293,7 @@ def _prepare_vlm_data(
 
 def build_trainer(args, sft_config, model_config, dist_args):
     """COLLECTIVE: ``(trainer, context, is_vlm)`` of an SFT run from its parsed arguments: the refusals, the policy
-    load, the data preparation and the trainer, which wraps the model for its parallelism mode as it is built.
-    ``main`` trains it, and ``scripts/after_training/calibrate_lowp.py`` runs its evaluation loop only."""
+    load, the data preparation and the trainer, which wraps the model for its parallelism mode as it is built."""
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
     if token_run:

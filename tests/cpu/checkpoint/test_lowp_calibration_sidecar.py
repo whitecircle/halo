@@ -5,6 +5,7 @@ import json
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from halo.checkpoint.tools.lowp_calibration import (
@@ -38,9 +39,24 @@ def _sites() -> list[CalibrationSite]:
     ]
 
 
+def test_the_file_and_key_names_are_the_ones_the_export_reads():
+    """Part 2's export and the engines read these names, so a rename here is a format change."""
+    assert (CALIBRATION_MANIFEST_FILE, CALIBRATION_STATISTICS_FILE) == (
+        "lowp_calibration.json",
+        "lowp_calibration.safetensors",
+    )
+    assert (INPUT_AMAX_SUFFIX, INPUT_TOKENS_SUFFIX, INPUT_GLOBAL_SCALE_SUFFIX) == (
+        ".input_amax",
+        ".input_tokens",
+        ".input_global_scale",
+    )
+
+
 def test_a_pass_round_trips_with_its_scales(tmp_path):
     write_calibration(str(tmp_path), MANIFEST, _sites())
     manifest, tensors = read_calibration(str(tmp_path))
+    generation = manifest.pop("generation")
+    assert len(generation) == 32 and int(generation, 16) >= 0
     assert manifest == {
         "version": CALIBRATION_VERSION,
         **MANIFEST,
@@ -92,16 +108,30 @@ def test_another_version_is_refused(tmp_path):
         read_calibration(str(tmp_path))
 
 
+def test_statistics_beside_another_passs_manifest_are_refused(tmp_path):
+    """A pass that stopped between its two files leaves new statistics beside the old manifest, which names the same
+    sites; the generation they share tells them apart."""
+    write_calibration(str(tmp_path), MANIFEST, _sites())
+    old_manifest = (tmp_path / CALIBRATION_MANIFEST_FILE).read_text()
+    write_calibration(str(tmp_path), {**MANIFEST, "eval_loss": 2.5}, _sites())
+    read_calibration(str(tmp_path))
+    (tmp_path / CALIBRATION_MANIFEST_FILE).write_text(old_manifest)
+    with pytest.raises(ValueError, match="another calibration pass"):
+        read_calibration(str(tmp_path))
+
+
 @pytest.mark.parametrize("change", ("drop", "add"))
 def test_statistics_that_do_not_match_the_manifest_are_refused(tmp_path, change):
     write_calibration(str(tmp_path), MANIFEST, _sites())
     path = tmp_path / CALIBRATION_STATISTICS_FILE
     tensors = load_file(path)
+    with safe_open(path, framework="pt") as f:
+        metadata = f.metadata()
     if change == "drop":
         del tensors[f"model.layers.0.mlp.gate_proj{INPUT_GLOBAL_SCALE_SUFFIX}"]
     else:
         tensors[f"model.layers.9.mlp.gate_proj{INPUT_AMAX_SUFFIX}"] = torch.ones(1)
-    save_file(tensors, path)
+    save_file(tensors, path, metadata=metadata)
     with pytest.raises(ValueError, match="does not hold the sites its manifest names"):
         read_calibration(str(tmp_path))
 

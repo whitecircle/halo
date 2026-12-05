@@ -448,6 +448,14 @@ def test_the_dequantized_block_scaled_checkpoint_holds_the_qat_forwards_weights(
         assert torch.equal(served[name], fake_quant(source[name], fmt)), name
 
 
+def test_a_dequantized_export_over_an_earlier_export_drops_its_manifest(tmp_path):
+    """The earlier export's manifest would describe block-scaled tensors the twin no longer stores."""
+    _write(tmp_path / "src", _weights())
+    quantize_checkpoint(str(tmp_path / "src"), str(tmp_path / "twin"), "nvfp4")
+    assert os.path.exists(tmp_path / "twin" / "quantization_config.json")
+    _dequantized(tmp_path, "nvfp4")
+
+
 def test_a_source_dtype_that_cannot_hold_the_dequantized_weights_is_refused(tmp_path):
     """Half precision runs out of exponent under 2^-14, where a block-scaled value keeps its bits."""
     tiny = {name: (tensor.float() * 1e-6).to(torch.float16) for name, tensor in _weights(blocks=1).items()}

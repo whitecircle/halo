@@ -714,7 +714,11 @@ def quantize_checkpoint(
     }
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
-        # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config.
+        # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an
+        # earlier export left in output_dir would describe blocks it no longer stores; the copy restores a source's own.
+        stale_manifest = os.path.join(output_dir, "quantization_config.json")
+        if os.path.exists(stale_manifest):
+            os.remove(stale_manifest)
         copy_checkpoint_aux_files(input_dir, output_dir)
         logger.info(
             f"--dequantized: wrote the {len(tally.quantized)} weights below as the {export_format} {fmt} export "

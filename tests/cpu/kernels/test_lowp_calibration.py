@@ -8,9 +8,6 @@ from halo.kernels.lowp import quantization
 from halo.kernels.lowp.calibration import InputStatistics, stored_input_global_scale
 from halo.kernels.lowp.quantization import E2M1_MAX, E4M3_MAX, FORMAT_BLOCK_SIZE, nvfp4_global_scale
 
-# Numerically identical to the compiled path, without a compile.
-quantization._compile_failed = True
-
 
 def _offs(lengths: list[int]) -> torch.Tensor:
     return torch.tensor(lengths, dtype=torch.int32).cumsum(0).to(torch.int32)
@@ -107,6 +104,12 @@ def test_a_site_nothing_reached_is_refused():
 def test_a_non_finite_input_is_refused(bad):
     with pytest.raises(ValueError, match="non-finite input"):
         stored_input_global_scale("site", torch.tensor([1.0, bad]), torch.ones(2, dtype=torch.int64))
+
+
+def test_an_abs_max_too_small_for_a_stored_scale_is_refused():
+    """Its reciprocal overflows fp32, so no finite scale stands for it."""
+    with pytest.raises(ValueError, match="overflows fp32"):
+        stored_input_global_scale("site", torch.tensor([1e-37, 4.0]), torch.ones(2, dtype=torch.int64))
 
 
 def _static_round_trip(x: torch.Tensor, stored_scale: torch.Tensor) -> torch.Tensor:

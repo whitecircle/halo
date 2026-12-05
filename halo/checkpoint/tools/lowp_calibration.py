@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from dataclasses import dataclass
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file
 
-from halo.checkpoint.atomic import save_safetensors_file
+from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.format import SAFETENSORS_METADATA
 from halo.kernels.lowp.calibration import stored_input_global_scale
 
@@ -21,6 +23,8 @@ CALIBRATION_VERSION = 1
 INPUT_AMAX_SUFFIX = ".input_amax"
 INPUT_TOKENS_SUFFIX = ".input_tokens"
 INPUT_GLOBAL_SCALE_SUFFIX = ".input_global_scale"
+# The statistics file's metadata key naming the pass that wrote it, matched against the manifest's ``generation``.
+_GENERATION_METADATA_KEY = "lowp_calibration_generation"
 DENSE_SITE = "dense"
 EXPERTS_SITE = "experts"
 
@@ -52,21 +56,30 @@ def calibration_tensors(sites: list[CalibrationSite]) -> dict[str, torch.Tensor]
     return tensors
 
 
-def write_calibration(output_dir: str, manifest: dict, sites: list[CalibrationSite] | None) -> None:
-    """``manifest`` and, for a pass that observed, the statistics of ``sites``; a scoring-only pass writes the manifest
-    alone, with no ``sites`` entry. Every scale is derived before either file exists, so a refused site leaves no
-    directory an export could read."""
-    record = {"version": CALIBRATION_VERSION, **manifest}
-    tensors = None
+def write_calibration(
+    output_dir: str,
+    manifest: dict,
+    sites: list[CalibrationSite] | None,
+    tensors: dict[str, torch.Tensor] | None = None,
+) -> None:
+    """``manifest`` and, for a pass that observed, the statistics of ``sites`` (``tensors`` if derived already); a
+    scoring-only pass writes the manifest alone, with no ``sites`` entry. Every scale is derived before either file
+    exists, so a refused site leaves no directory an export could read. Each file is published whole, and both carry
+    one ``generation``, so a reader refuses statistics beside the manifest of another pass."""
+    generation = uuid.uuid4().hex
+    record = {"version": CALIBRATION_VERSION, "generation": generation, **manifest}
     if sites is not None:
-        tensors = calibration_tensors(sites)
+        if tensors is None:
+            tensors = calibration_tensors(sites)
         record["sites"] = {site.name: site.describe() for site in sites}
     os.makedirs(output_dir, exist_ok=True)
     if tensors is not None:
         save_safetensors_file(
-            tensors, os.path.join(output_dir, CALIBRATION_STATISTICS_FILE), metadata=SAFETENSORS_METADATA
+            tensors,
+            os.path.join(output_dir, CALIBRATION_STATISTICS_FILE),
+            metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation},
         )
-    with open(os.path.join(output_dir, CALIBRATION_MANIFEST_FILE), "w") as f:
+    with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)
 
 
@@ -96,6 +109,14 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
         raise ValueError(
             f"{calibration_dir} records a scoring-only pass (lowp_precision {manifest.get('lowp_precision')!r}): it "
             f"holds a loss and no input statistics. Calibrate under lowp_precision: fp4."
+        )
+    with safe_open(path, framework="pt") as f:
+        generation = (f.metadata() or {}).get(_GENERATION_METADATA_KEY)
+    if generation != manifest["generation"]:
+        raise ValueError(
+            f"{path} was written by another calibration pass than {CALIBRATION_MANIFEST_FILE} beside it (generation "
+            f"{generation!r} against {manifest['generation']!r}): a pass stopped between its two files. Rerun "
+            f"calibrate_lowp.py into this directory."
         )
     tensors = load_file(path)
     suffixes = (INPUT_AMAX_SUFFIX, INPUT_TOKENS_SUFFIX, INPUT_GLOBAL_SCALE_SUFFIX)

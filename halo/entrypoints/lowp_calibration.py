@@ -17,10 +17,12 @@ from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
     CalibrationSite,
+    calibration_tensors,
     read_calibration_manifest,
     write_calibration,
 )
 from halo.config_validation import reject_non_default_args
+from halo.data.sources.loading import is_presharded_dataset_load_across_ranks
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.lowp.calibration import InputStatistics
 from halo.kernels.lowp.linear import LowPrecisionLinear
@@ -38,18 +40,32 @@ CALIBRATED_PRECISION = "fp4"
 # The split the rows are drawn from: an evaluation split stays held out for whoever scores the export.
 CALIBRATION_SPLIT = "train"
 _SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
+_LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only")
 
 
 def reject_unsupported_calibration(args, training_config, model_config, dist_args) -> None:
-    """Refuse, before any load, what the pass has not been run under. TP, CP and expert TP hand one token's input to
-    several ranks, which the cross-rank sums would count once each. A pipeline stage holds part of the model. Adapters
-    and a from-scratch draw are not the weights an export quantizes. Padded positions run through every quantized GEMM
-    like tokens, so their count and inputs would follow how rows fall into batches."""
-    if not (training_config.padding_free or training_config.per_device_eval_batch_size == 1):
+    """COLLECTIVE: refuse, before any load, what the pass has not been run under. TP, CP and expert TP hand one token's
+    input to several ranks, which the cross-rank sums would count once each. A pipeline stage holds part of the model.
+    Adapters and a from-scratch draw are not the weights an export quantizes. Padded positions run through every
+    quantized GEMM like tokens, so their count and inputs would follow how rows fall into batches. Generated tokens
+    would be observed beside the rows. A pre-sharded dataset gives each rank other rows than the manifest records."""
+    if not training_config.padding_free:
+        if training_config.per_device_eval_batch_size != 1:
+            raise ValueError(
+                f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
+                f"each batch to its longest row, and the padded positions reach every observed input: the statistics "
+                f"would depend on which rows share a batch. Set per_device_eval_batch_size: 1 or padding_free: true."
+            )
+        if training_config.pad_to_multiple_of is not None:
+            raise ValueError(
+                f"pad_to_multiple_of={training_config.pad_to_multiple_of} without padding_free pads every row to that "
+                f"multiple, and the padded positions reach every observed input (routed to experts on a MoE). Remove "
+                f"pad_to_multiple_of or set padding_free: true."
+            )
+    if args.generate_eval_examples:
         raise ValueError(
-            f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads each "
-            f"batch to its longest row, and the padded positions reach every observed input: the statistics would "
-            f"depend on which rows share a batch. Set per_device_eval_batch_size: 1 or padding_free: true."
+            "generate_eval_examples generates text inside the evaluation the pass observes, so every prompt and "
+            "decoded token would land in the input statistics. Set generate_eval_examples: false."
         )
     if dist_args.lowp_precision not in (CALIBRATED_PRECISION, "bf16"):
         raise ValueError(
@@ -70,14 +86,27 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     )
     reject_non_default_args("A low-precision calibration pass (merge the adapter first)", model_config, "use_peft")
     reject_non_default_args("A low-precision calibration pass (rows come from dataset)", args, "token_sources")
+    # With TP, CP, expert TP and PP refused, every rank is a data-parallel rank.
+    if is_presharded_dataset_load_across_ranks(args.dataset, get_global_world_size()):
+        raise ValueError(
+            f"{args.dataset} is saved in shards, one per data-parallel rank, so each rank would draw its calibration "
+            f"rows from its own shard and the manifest would record rank 0's only. Calibrate on one rank, or on a "
+            f"dataset saved without num_shards."
+        )
+
+
+def expert_projection_attrs(layer: EPMoELayerBase) -> list[str]:
+    """The ``weight_attr`` of each grouped projection ``layer`` computes: its 3-D expert weights, in the order its
+    family declares them, which every rank lists alike, whatever tokens it receives. A bias is 2-D."""
+    adapters = {name for name, _ in layer.expert_lora_named_params()}
+    return [name for name, param in layer.expert_named_params() if param.ndim == 3 and name not in adapters]
 
 
 class _ExpertLayerObserver:
     """One EP layer's ``set_expert_input_observer`` target: statistics per projection, over the rank's local experts."""
 
     def __init__(self, layer: EPMoELayerBase):
-        attrs = ("gate_up_proj", "down_proj") if layer._stores_fused_glu else ("gate_proj", "up_proj", "down_proj")
-        self.statistics = {attr: InputStatistics(layer.experts_per_rank) for attr in attrs}
+        self.statistics = {attr: InputStatistics(layer.experts_per_rank) for attr in expert_projection_attrs(layer)}
 
     def __call__(self, weight_attr: str, x: torch.Tensor, offs: torch.Tensor) -> None:
         self.statistics[weight_attr].observe(x, offs)
@@ -108,12 +137,13 @@ class ObservedInputs:
 
     def reduce(self) -> list[CalibrationSite]:
         """COLLECTIVE: every site over the whole world, the abs-max by MAX and the token count by SUM in one all-reduce
-        each. Both are exact, so the result does not depend on which rank held a token."""
+        each. Both are exact, so the result does not depend on which rank held a token. A NaN abs-max enters as inf: a
+        MAX over NaN keeps or drops it by rank order, and inf reaches the non-finite refusal from any rank."""
         device = collective_device()
         local = self._local_sites(device)
         if not local:
             return []
-        amax = torch.cat([site[2] for site in local])
+        amax = torch.cat([site[2] for site in local]).nan_to_num(nan=float("inf"), posinf=float("inf"))
         tokens = torch.cat([site[3] for site in local])
         if is_multi_rank_run():
             dist.all_reduce(amax, op=dist.ReduceOp.MAX)
@@ -199,27 +229,47 @@ def _reject_unequal_eval_batches(trainer, dataset, rows: int) -> None:
         )
 
 
-def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str) -> str | None:
-    """Why the pass ``baseline_dir`` records does not compare with one over the rows of ``fingerprint``, if so."""
-    if baseline["rows"]["fingerprint"] == fingerprint:
-        return None
-    return (
-        f"{baseline_dir} scored other rows than this pass (rows {baseline['rows']['count']}, seed "
-        f"{baseline['rows']['seed']}, fingerprint {baseline['rows']['fingerprint'][:12]} against "
-        f"{fingerprint[:12]}), so the two losses do not compare. Rerun the baseline with this pass's dataset, "
-        f"max_length, calibration_rows and calibration_seed."
-    )
+def scored_labels(script_args) -> dict[str, bool]:
+    """The SFT script arguments that pick which tokens of a row the loss scores; the token ids alone do not show
+    them."""
+    return {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
+
+
+def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool]) -> str | None:
+    """Why the pass ``baseline_dir`` records does not compare with one scoring ``labels`` over the rows of
+    ``fingerprint``, if so."""
+    if baseline["rows"]["fingerprint"] != fingerprint:
+        return (
+            f"{baseline_dir} scored other rows than this pass (rows {baseline['rows']['count']}, seed "
+            f"{baseline['rows']['seed']}, fingerprint {baseline['rows']['fingerprint'][:12]} against "
+            f"{fingerprint[:12]}), so the two losses do not compare. Rerun the baseline with this pass's dataset, "
+            f"max_length, calibration_rows and calibration_seed."
+        )
+    if baseline["rows"]["labels"] != labels:
+        return (
+            f"{baseline_dir} scored other tokens of the same rows ({baseline['rows']['labels']} against {labels}), so "
+            f"the two losses do not compare. Rerun the baseline with this pass's label settings."
+        )
+    return None
 
 
 def run_lowp_calibration(
-    trainer, *, rows: int, seed: int, output_dir: str, model_source: str, baseline_dir: str | None = None
+    trainer,
+    *,
+    rows: int,
+    seed: int,
+    output_dir: str,
+    model_source: str,
+    labels: dict[str, bool],
+    baseline_dir: str | None = None,
 ) -> dict:
     """COLLECTIVE: score ``rows`` rows of ``trainer``'s train split through its evaluation loop, under the forward its
     ``lowp`` declares, and write the calibration directory from rank 0; returns the manifest. Under ``fp4`` every
     quantized module's input is observed as the simulated forward receives it, ahead of its fake-quant, and the
     statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass only scores,
-    the reference a ``baseline_dir`` of a later pass names. The trainer wrapped the model when it was built, so the
-    forward is the training one for the layout, with no setup of its own."""
+    the reference a ``baseline_dir`` of a later pass names, which must agree on the rows and on ``labels``
+    (:func:`scored_labels`). The trainer wrapped the model when it was built, so the forward is the training one for
+    the layout, with no setup of its own."""
     lowp: LowpSpec = trainer.parallelism_config.lowp
     observes = lowp.enabled
     if observes and lowp.precision != CALIBRATED_PRECISION:
@@ -227,12 +277,13 @@ def run_lowp_calibration(
             f"lowp_precision={lowp.precision!r} takes no static input scale; the calibration pass observes under "
             f"lowp_precision: {CALIBRATED_PRECISION} only."
         )
-    data_parallel_size = trainer.parallelism_config.data_parallel_size
-    if rows % data_parallel_size:
-        # The evaluation loader would fill the short ranks with repeated rows, which the observers would count twice.
+    whole_step = trainer.parallelism_config.data_parallel_size * trainer.args.per_device_eval_batch_size
+    if rows % whole_step:
+        # The evaluation loader fills a rank's short last batch with repeated rows, which the observers count twice.
         raise ValueError(
-            f"calibration_rows={rows} does not divide across the {data_parallel_size} data-parallel ranks. Use a "
-            f"multiple of {data_parallel_size}."
+            f"calibration_rows={rows} does not fill whole evaluation batches on each of the "
+            f"{trainer.parallelism_config.data_parallel_size} data-parallel ranks at per_device_eval_batch_size="
+            f"{trainer.args.per_device_eval_batch_size}. Use a multiple of {whole_step}."
         )
     dataset = select_calibration_rows(trainer.train_dataset, rows, seed)
     _reject_unequal_eval_batches(trainer, dataset, rows)
@@ -243,10 +294,10 @@ def run_lowp_calibration(
         mismatch = None
         if is_global_main_process():
             baseline = read_calibration_manifest(baseline_dir)
-            mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint)
+            mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
         reject_across_ranks(mismatch, "the calibration baseline", ValueError)
 
-    sites = None
+    sites = tensors = None
     if observes:
         with observed_inputs(trainer.model) as observed:
             metrics = trainer.evaluate(eval_dataset=dataset)
@@ -255,6 +306,13 @@ def run_lowp_calibration(
             raise RuntimeError(
                 "lowp_precision is on, but the loaded model holds no module computing in low precision to observe."
             )
+        # Every rank holds the reduced sites, so every rank derives the scales and a refused site raises on all.
+        refusal = None
+        try:
+            tensors = calibration_tensors(sites)
+        except ValueError as error:
+            refusal = str(error)
+        reject_across_ranks(refusal, "the calibrated input scales", ValueError)
     else:
         metrics = trainer.evaluate(eval_dataset=dataset)
     eval_loss = float(metrics["eval_loss"])
@@ -271,6 +329,7 @@ def run_lowp_calibration(
             "seed": seed,
             "tokens": tokens,
             "max_length": getattr(trainer.args, "max_length", None),
+            "labels": labels,
             "fingerprint": fingerprint,
         },
         "layout": {
@@ -290,7 +349,7 @@ def run_lowp_calibration(
             "eval_loss": baseline["eval_loss"],
             "loss_increase": eval_loss - baseline["eval_loss"],
         }
-    write_calibration(output_dir, manifest, sites)
+    write_calibration(output_dir, manifest, sites, tensors)
     logger.info(
         f"Calibration pass over {rows} rows ({tokens} tokens) under lowp_precision={lowp.precision}: "
         f"eval_loss {eval_loss:.6f}"

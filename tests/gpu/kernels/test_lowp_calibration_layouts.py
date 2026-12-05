@@ -67,6 +67,10 @@ if NPROC != 2:
     PARSER.error("the EP2 and DP2 layouts take exactly two ranks")
 
 
+def _site_shapes(sites: dict) -> dict:
+    return {name: (site["kind"], site["groups"]) for name, site in sites.items()}
+
+
 def _launch(scratch: Path, name: str, *, model: Path, dataset: Path, precision: str, layout: tuple[int, int], **extra):
     """One pass of the tool into ``scratch/name``; returns ``(launch, output directory)``."""
     nproc, ep_size = layout
@@ -138,7 +142,10 @@ def run(ctx):
         "sites_are_the_family_kind": kinds == ({EXPERTS_SITE} if ARGS.family == "qwen3_moe" else {DENSE_SITE}),
         "every_layout_scored_the_same_rows": len({m["rows"]["fingerprint"] for m in manifests.values()}) == 1
         and row_tokens > 0,
-        "every_layout_names_the_same_sites": all(manifests[name]["sites"] == sites for name in others),
+        # Names, kinds and group counts: ``unreached`` is a raw statistic one routing flip can change.
+        "every_layout_names_the_same_sites": all(
+            _site_shapes(manifests[name]["sites"]) == _site_shapes(sites) for name in others
+        ),
         "every_layout_writes_the_same_keys": all(set(tensors[name]) == set(reference) for name in others),
         "every_scale_is_a_finite_power_of_two": all(
             bool((torch.isfinite(scale) & (scale > 0) & (torch.log2(scale) == torch.log2(scale).round())).all())
