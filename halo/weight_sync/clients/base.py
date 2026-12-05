@@ -796,10 +796,26 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self._update_session_confirmed = True
 
     def _end_update_session(self) -> None:
-        """Close the session once the update landed; raises, as the update is then not complete."""
-        self.request(
-            "POST", self.SESSION_CLOSE_ENDPOINT, retry=False, timeout=SESSION_CLOSE_TIMEOUT_S, **self.SESSION_REQUEST
-        )
+        """Close the session once the update landed; raises, as the update is then not complete.
+
+        A 4xx from the close is the engine reporting that the update itself failed (SGLang answers 400 from
+        ``end_weight_update`` when the session did not land). Without this, the caller waits out the group
+        teardown with the engine left paused and every later rollout queues forever: fail loud instead, and
+        mark the engine unusable so no later sync is attempted against a half-written model.
+        """
+        try:
+            self.request(
+                "POST", self.SESSION_CLOSE_ENDPOINT, retry=False, timeout=SESSION_CLOSE_TIMEOUT_S, **self.SESSION_REQUEST
+            )
+        except requests.exceptions.HTTPError as e:
+            self._update_session_open = False
+            self._update_session_confirmed = False
+            self._mark_unusable()
+            raise RuntimeError(
+                f"{self.BACKEND_NAME} server {self.base_url} refused to close the weight-update session "
+                f"({e}): the update did not land server-side. The server is left PAUSED on a half-written "
+                f"model; RESTART it before reusing it."
+            ) from e
         self._update_session_open = False
         self._update_session_confirmed = False
 
