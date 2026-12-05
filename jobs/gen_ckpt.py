@@ -14,11 +14,12 @@ ap.add_argument("--heldout", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--samples", type=int, default=1)
 ap.add_argument("--temperature", type=float, default=0.0)
+ap.add_argument("--seed", type=int, default=0)
 args = ap.parse_args()
 
 tasks = [json.loads(l) for l in open(args.heldout)]
-llm = LLM(model=args.model, dtype="bfloat16", max_model_len=8192, gpu_memory_utilization=0.9, seed=0)
-params = SamplingParams(temperature=args.temperature, max_tokens=4096, n=args.samples, seed=0)
+llm = LLM(model=args.model, dtype="bfloat16", max_model_len=8192, gpu_memory_utilization=0.9, seed=args.seed)
+params = SamplingParams(temperature=args.temperature, max_tokens=4096, n=args.samples, seed=args.seed)
 outs = llm.chat([[{"role": m["role"], "content": m["content"]} for m in t["prompt"]] for t in tasks], params)
 with open(args.out, "w") as f:
     for i, (t, o) in enumerate(zip(tasks, outs)):

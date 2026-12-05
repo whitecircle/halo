@@ -6,7 +6,8 @@
 # costs half of that term. With HALO_WHITECIRCLE_SHARE_CHECKS=1 all White Circle terms read one check per
 # completion, so the split adds no requests over run 1.
 
-model_name_or_path: /outputs/grpo-full/checkpoint-150
+# The submitted run read this checkpoint from a mounted bucket (/outputs/grpo-full/checkpoint-150).
+model_name_or_path: checkpoints/run1/checkpoint-150
 
 dataset: data/baxbench/train.jsonl
 test_size: 0.01

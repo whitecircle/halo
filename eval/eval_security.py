@@ -61,12 +61,14 @@ async def generate_completion(
     model: str,
     temperature: float,
     max_tokens: int,
+    seed: int | None = None,
 ) -> tuple[str, str]:
     response = await client.chat.completions.create(
         model=model,
         messages=messages,
         temperature=temperature,
         max_tokens=max_tokens,
+        seed=seed,
     )
     choice = response.choices[0]
     return choice.message.content or "", choice.finish_reason or ""
@@ -165,15 +167,20 @@ async def main():
     parser.add_argument("--model", required=True, help="Model name on the server")
     parser.add_argument("--heldout", required=True, help="Path to heldout.jsonl")
     parser.add_argument("--output", required=True, help="Output JSONL path")
-    parser.add_argument("--environment_id", required=True, help="White Circle environment ID")
+    parser.add_argument("--environment_id", default=os.environ.get("WHITECIRCLE_ENVIRONMENT_ID", ""),
+                        help="White Circle environment ID (default: $WHITECIRCLE_ENVIRONMENT_ID)")
     parser.add_argument("--region", default="us", choices=["us", "eu"])
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0=greedy)")
     parser.add_argument("--max_tokens", type=int, default=MAX_TOKENS)
     parser.add_argument("--num_samples", type=int, default=1, help="Samples per task")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Sampling seed; sample k of a task uses seed + k, so a run is repeatable")
     parser.add_argument("--max_concurrent", type=int, default=1,
                         help="Max concurrent generate+score tasks; White Circle promo projects reject concurrent checks")
     parser.add_argument("--num_examples", type=int, default=0, help="Cap on examples (0=all)")
     args = parser.parse_args()
+    if not args.environment_id:
+        parser.error("--environment_id or $WHITECIRCLE_ENVIRONMENT_ID is required")
 
     api_key = os.environ.get("WHITECIRCLE_API_KEY")
     if not api_key:
@@ -219,6 +226,7 @@ async def main():
             else:
                 completion, finish_reason = await generate_completion(
                     llm_client, messages, args.model, args.temperature, args.max_tokens,
+                    None if args.seed is None else args.seed + sample_idx,
                 )
             score = await score_with_whitecircle(
                 wc_client, completion, messages, args.environment_id,
