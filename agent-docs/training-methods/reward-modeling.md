@@ -10,6 +10,8 @@ The pairwise `prompt` / `chosen` / `rejected` format DPO and SMPO use, plus impl
 
 TRL's `RewardTrainer` chat-templates and tokenizes the raw columns itself, concatenating `prompt + chosen` / `prompt + rejected` with no hub-shape normalization: a `prompt` column whose completions repeat those turns renders the prompt twice, silently. DPO and SMPO strip that prefix, and so does the reward VLM path.
 
+Prompt messages may carry keys the replies lack, such as `thinking` or `tool_calls`: the trainer retypes a reply column to hold them before TRL writes the prompt into it ([Dataset maps](../data/dataset-formats.md#dataset-maps)).
+
 An optional `margin` column widens the target gap per row.
 
 ## Configuration
