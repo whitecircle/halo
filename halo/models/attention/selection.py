@@ -256,6 +256,47 @@ def declares_flash_attention(model_config) -> bool:
     return all(getattr(cls, "_supports_flash_attn", True) for cls in classes)
 
 
+def _attn_support_flag(attn_implementation: str) -> str | None:
+    """The class flag transformers' build check reads for the label: a flash kernel's, flex's, or SDPA's for any label
+    naming it (``sdpa_flex_sliding`` too). ``None`` for a label it reads no flag for, eager among them."""
+    if is_flash_attn_implementation(attn_implementation):
+        return "_supports_flash_attn"
+    if "flex_attention" in attn_implementation:
+        return "_supports_flex_attn"
+    if "sdpa" in attn_implementation:
+        return "_supports_sdpa"
+    return None
+
+
+def _towers_refusing_attn_implementation(model_config, attn_implementation: str) -> tuple[str, ...]:
+    """The sub-configs beside the text one whose model class refuses ``attn_implementation`` at its build. An unmapped
+    class (remote code) is taken to accept it."""
+    if (flag := _attn_support_flag(attn_implementation)) is None:
+        return ()
+    refusing = [
+        name
+        for name in getattr(model_config, "sub_configs", None) or ()
+        if (sub := getattr(model_config, name, None)) is not None
+        and not getattr(mapped_model_class(sub, AutoModel), flag, True)
+    ]
+    text = text_config(model_config) if refusing else None
+    return tuple(name for name in refusing if getattr(model_config, name) is not text)
+
+
+def resolve_build_attn_implementation(model_config, attn_implementation: str | dict | None) -> str | dict | None:
+    """The ``attn_implementation`` a build hands transformers, which sets a string label on every sub-model. Where a
+    tower's class refuses it (Gemma 4's audio tower takes eager alone), the per-sub-config form leaves that tower
+    unpinned, so transformers builds it on its class's default: SDPA where it takes it, else eager. The text sub-model
+    always takes the label, so a decoder refusing it still fails the build."""
+    if not isinstance(attn_implementation, str) or model_config is None:
+        return attn_implementation
+    towers = _towers_refusing_attn_implementation(model_config, attn_implementation)
+    if not towers:
+        return attn_implementation
+    present = [name for name in model_config.sub_configs if getattr(model_config, name, None) is not None]
+    return {"": attn_implementation, **{name: None if name in towers else attn_implementation for name in present}}
+
+
 def remote_code_flash_loses_window(model_config) -> bool:
     """A remote file decides for itself whether its flash call passes a layer's window, and the flash mask is ``None``,
     so a flash kernel may run those layers as full attention. SDPA reads the window off its mask."""
@@ -494,4 +535,10 @@ def resolve_attn_implementation(
     selected = select_supported_attn_implementation(model_config, attn_implementation, sinks_policy, dtype=dtype)
     _reject_unbuildable_attention(model_config, selected)
     _reject_dropped_attention_dropout(model_config, selected)
+    if (towers := _towers_refusing_attn_implementation(model_config, selected)) and is_global_main_process():
+        logger.info(
+            f"The {', '.join(towers)} tower of {type(model_config).__name__} takes no attn_implementation="
+            f"'{selected}'; it builds on its class's default (eager where SDPA is refused), the rest of the model on "
+            f"the run's attention."
+        )
     return selected

@@ -802,6 +802,16 @@ TINY_GEMMA4_VISION_CONFIG = {
     "num_key_value_heads": 2,
     "head_dim": 16,
 }
+# The audio tower E2B and E4B carry, whose class takes eager attention alone.
+TINY_GEMMA4_AUDIO_CONFIG = {
+    "hidden_size": 32,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "subsampling_conv_channels": [8, 8],
+    "conv_kernel_size": 3,
+    "attention_chunk_size": 4,
+    "attention_context_left": 3,
+}
 TINY_QWEN35_VISION_CONFIG = {
     "depth": 1,
     "hidden_size": 16,
