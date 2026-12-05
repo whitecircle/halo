@@ -27,13 +27,16 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
 
     def build(path: str, block: nn.Module, layer_cls: type[EPMoELayerBase]) -> nn.Module:
         # recurse=True: only Gemma4 registers the expert tensors on the mapped class. Elsewhere they hang off a child
-        # module, so a shallow scan would pass the quantized checkpoints this rejects.
-        non_float = [n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point()]
+        # module, so a shallow scan would pass the quantized checkpoints this rejects. An fp8 tensor is a float to
+        # is_floating_point() and holds unscaled values all the same (an FP8 release from_pretrained left as is).
+        non_float = [
+            n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point() or p.element_size() == 1
+        ]
         if non_float:
             raise ValueError(
                 f"Expert Parallelism requires a de-quantized (BF16) checkpoint, but MoE layer "
-                f"'{path}' has non-float expert tensor(s) {non_float} — this is a natively "
-                f"quantized model (e.g. MXFP4 gpt-oss). Load a BF16-dequantized checkpoint "
+                f"'{path}' has non-float or fp8 expert tensor(s) {non_float} — this is a natively "
+                f"quantized model (e.g. MXFP4 gpt-oss, an FP8 release). Load a BF16-dequantized checkpoint "
                 f"(e.g. 'unsloth/gpt-oss-20b-BF16' or a local BF16 export) instead."
             )
         # Detect once, off the first matched block; a set ``num_experts`` means already finalized.

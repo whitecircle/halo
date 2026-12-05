@@ -14,7 +14,7 @@ recipe and GPU-validated coverage, except where a row says otherwise.
 | [GPT-OSS](cookbooks/halo-gpt-oss-cookbook.md) | `unsloth/gpt-oss-20b-BF16` | MoE | attention sinks; FA2 refused for on-policy RL |
 | [GLM-4 MoE Lite](cookbooks/halo-glm-4.7-flash-cookbook.md) | `zai-org/GLM-4.7-Flash` | MoE | compressed (MLA) attention |
 | [Gemma 4 MoE](cookbooks/halo-gemma4-moe-cookbook.md) | `google/gemma-4-26B-A4B-it` | MoE | no flash kernel (SDPA, FlexAttention on sliding layers); no router balancing |
-| [Mistral 4 MoE](cookbooks/halo-mistral4-moe-cookbook.md) | `mistralai/Mistral-Small-4-119B-2603` | MoE | convert the fp8 release to bf16 first |
+| [Mistral 4 MoE](cookbooks/halo-mistral4-moe-cookbook.md) | `mistralai/Mistral-Small-4-119B-2603` | MoE | EP reads the fp8 release; convert it to bf16 for a run without EP |
 | [Ministral 3](../agent-docs/models/ministral3.md) ↗ | `mistralai/Ministral-3-8B-Instruct-2512-BF16` | dense | composite VLM loaded whole; LoRA targets the language model by regex; the recipes run unpacked |
 | [Muse Glimmer](../agent-docs/models/muse-glimmer.md) ↗ | `meta-models/Muse-Glimmer-30B` | dense | composite VLM loaded whole; TP and CP stop at 2; each SFT, preference, reward, classification and offline GRPO recipe ran once for 20 steps, those past SFT on 4 GPUs; the reward run's loss collapsed after one update, not explained; environmental GRPO is not validated |
 | [Laguna 2.1](cookbooks/halo-laguna-2.1-cookbook.md) | `poolside/Laguna-S-2.1` | MoE | SDPA through `trust_remote_code: true`, and a flash pin is refused |

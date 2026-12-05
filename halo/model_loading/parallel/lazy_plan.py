@@ -12,11 +12,19 @@ from enum import Enum, auto
 import torch
 import torch.nn as nn
 
-from halo.checkpoint.reading import has_whole_model_weight_file, read_checkpoint_config, resolve_checkpoint_weights
+from halo.checkpoint.reading import (
+    FP8_HEADER_DTYPE,
+    has_whole_model_weight_file,
+    iter_checkpoint_shards,
+    read_checkpoint_config,
+    resolve_checkpoint_weights,
+)
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
+from halo.kernels.lowp.static_fp8 import STATIC_FP8_ACTIVATION_SCALE_PATTERN, static_fp8_scale_fits
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
-from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.conversion import FanIn, static_fp8_fanout
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
@@ -65,6 +73,40 @@ def is_native_mxfp4(config: dict) -> bool:
     return spec is not None and spec.lazy_decodes_mxfp4 and quantization.get("quant_method") == "mxfp4"
 
 
+def is_native_static_fp8(config: dict) -> bool:
+    """Whether a ``config.json`` describes a static-FP8 release, ``quant_method: fp8`` in e4m3 with no block grid, of a
+    family whose spec sets ``lazy_decodes_static_fp8`` (``mistralai/Mistral-Small-4-*``)."""
+    spec = find_moe_family_spec(config.get("model_type"))
+    quantization = config.get("quantization_config") or {}
+    return (
+        spec is not None
+        and spec.lazy_decodes_static_fp8
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") is None
+        and quantization.get("fmt", "e4m3") == "e4m3"
+    )
+
+
+def static_fp8_release_faults(model_path: str) -> list[str]:
+    """What keeps a static-FP8 release from the lazy decode, read off its shard headers: an fp8 tensor with no
+    ``<name>_scale_inv`` in its shard, or with a scale of another layout than one per matrix or one per expert."""
+    faults = []
+    for shard, reader in iter_checkpoint_shards(model_path):
+        names = set(reader.keys())
+        for name in sorted(names):
+            header = reader.get_slice(name)
+            if header.get_dtype() != FP8_HEADER_DTYPE:
+                continue
+            scale = f"{name}{SCALE_SUFFIX}"
+            if scale not in names:
+                faults.append(f"{name} has no {scale} in {shard}")
+            elif not static_fp8_scale_fits(tuple(header.get_shape()), tuple(reader.get_slice(scale).get_shape())):
+                faults.append(
+                    f"{name} {header.get_shape()} has a scale of shape {reader.get_slice(scale).get_shape()}"
+                )
+    return faults
+
+
 class ExpertKeyLayout(Enum):
     FUSED = auto()  # 3D tensors with the expert dim: sliced directly
     PER_EXPERT = auto()  # one key per expert: this rank's read and fused
@@ -83,8 +125,9 @@ class ExpertKeyLayout(Enum):
 def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False) -> str | None:
     """Why the lazy loaders cannot materialize this checkpoint, ``None`` when they can or neither config nor index
     reads. Checkpoint-native quantization counts, as its scale tensors map to nothing live and the experts would load
-    as garbage unseen, except gpt-oss's MXFP4, which the loaders decode, and a family's release layout that
-    ``frozen_quantized_experts`` gives its slots."""
+    as garbage unseen, except gpt-oss's MXFP4 and Mistral 4's static FP8, which the loaders decode, and a family's
+    release layout that ``frozen_quantized_experts`` gives its slots. A static-FP8 release whose headers miss a scale
+    or carry one of another layout, or whose experts are stored per expert, counts as quantized."""
     try:
         config = read_checkpoint_config(model_path, missing_ok=True) or {}
     except (OSError, ValueError):
@@ -93,12 +136,25 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     if spec is not None and not spec.supports_lazy_loading:
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
-    if config.get("quantization_config") and not is_native_mxfp4(config) and not frozen:
+    static_fp8 = is_native_static_fp8(config)
+    if config.get("quantization_config") and not is_native_mxfp4(config) and not static_fp8 and not frozen:
         return LAZY_QUANTIZED
     try:
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
     except (FileNotFoundError, KeyError, OSError, ValueError):
-        return None
+        return LAZY_QUANTIZED if static_fp8 else None
+    if static_fp8:
+        faults = (
+            static_fp8_release_faults(model_path)
+            if ExpertKeyLayout.detect(weight_map) == ExpertKeyLayout.FUSED
+            else ["its experts are stored per expert, which the expert fuser would read undecoded"]
+        )
+        if faults:
+            logger.warning(
+                f"{model_path} declares static FP8, but the lazy loaders cannot decode it ({len(faults)} fault(s), "
+                f"first: {faults[0]}). It takes from_pretrained."
+            )
+            return LAZY_QUANTIZED
     return LAZY_NESTED_EXPERT_KEYS if nested_expert_keys(weight_map) else None
 
 
@@ -275,13 +331,18 @@ def lazy_load_prologue(
     dtype = resolve_load_dtype(dtype, config)
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    native_mxfp4 = is_native_mxfp4(read_checkpoint_config(model_path, missing_ok=True) or {})
-    if native_mxfp4:
-        # The experts load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 quantizer
-        # whatever its kernels allow, and the model's config, which every save writes, no longer claims MXFP4.
+    release_config = read_checkpoint_config(model_path, missing_ok=True) or {}
+    native_mxfp4 = is_native_mxfp4(release_config)
+    native_static_fp8 = is_native_static_fp8(release_config)
+    if native_mxfp4 or native_static_fp8:
+        # The weights load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 or FP8 quantizer
+        # whatever its kernels allow, and the model's config, which every save writes, no longer claims either.
         if getattr(config, "quantization_config", None) is not None:
             del config.quantization_config
-        logger.info(f"[Rank {rank}] Native MXFP4 checkpoint: decoding its experts to bf16 while loading")
+        decoded = (
+            "MXFP4 checkpoint: decoding its experts" if native_mxfp4 else "static-FP8 checkpoint: decoding its weights"
+        )
+        logger.info(f"[Rank {rank}] Native {decoded} to bf16 while loading")
 
     checkpoint = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint")
     weight_map, shard_files = checkpoint.weight_map, list(checkpoint.shard_files)
@@ -302,12 +363,17 @@ def lazy_load_prologue(
 
     model_keys = set(model.state_dict().keys())
     disk_to_model, conversion_fanout = family_key_mapping(model, list(weight_map.keys()), native_mxfp4=native_mxfp4)
+    ignore_unexpected = list(getattr(model, "_keys_to_ignore_on_load_unexpected", None) or ())
+    if native_static_fp8:
+        # Each fp8 key reads its ``_scale_inv`` with it. The activation scales describe the fp8 forward alone.
+        conversion_fanout = static_fp8_fanout(list(weight_map), disk_to_model, conversion_fanout)
+        ignore_unexpected.append(STATIC_FP8_ACTIVATION_SCALE_PATTERN)
     plans = WeightPlanner(ep_config).build(
         weight_map,
         disk_to_model,
         model_keys,
         fanout=conversion_fanout,
-        ignore_unexpected=getattr(model, "_keys_to_ignore_on_load_unexpected", None) or (),
+        ignore_unexpected=ignore_unexpected,
     )
     return LazyLoadPlan(
         model=model,
