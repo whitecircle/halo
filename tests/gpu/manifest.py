@@ -2426,6 +2426,19 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=1500,
     ),
+    "trainers/other/test_uld_distillation_parallel.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
+        args_matrix=(
+            "--mode ep2",
+            "--mode ep2 --chunked",
+            *_rows(("--mode tp2", "--mode tp2 --chunked"), markers=("gpu", "full", "2gpu", "tp", "moe", "qwen3")),
+            *_rows(
+                ("--mode single", "--mode single --chunked"), nproc=1, markers=("gpu", "full", "1gpu", "moe", "qwen3")
+            ),
+        ),
+        timeout=900,
+    ),
     "trainers/other/test_embedding.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     # One row per method under scripts/training, which tests/cpu/config/test_entry_script_recipes.py holds them to. The
     # padded-batch methods without an engine also run with the recipe's attention unset, where Blackwell's default is

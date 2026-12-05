@@ -15,7 +15,7 @@ record:
 | SFT (incl. VLM) | `prompt` | `List[Dict]` |
 | DPO / SMPO | `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]` (`prompt` may be `str`) |
 | Reward | `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]` (`prompt` may be `str`) |
-| KTO | `prompt`, `completion`, `label` | `List[Dict]`, `List[Dict]`/`str`, `bool` |
+| KTO | `prompt`, `completion`, `label`, or text `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]`, `List[Dict]`/`str`, `bool`; a pair's `chosen`/`rejected` `List[Dict]` or `str` |
 | Offline GRPO | `prompt`, `completions`, `rewards` | `List[Dict]`, `List[List[Dict]]`, `List[float]` |
 | Classification | `prompt` or `text_field`, `label` | `List[Dict]`/`str`, a label or a list of labels (strings or ints) |
 | Online GRPO | `prompt`, `answer` | `str`/`List[Dict]`, `str` |

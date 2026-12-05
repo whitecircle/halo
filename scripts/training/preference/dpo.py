@@ -55,7 +55,7 @@ def main():
     ds = alias_images_column(ds, args.images_field, str(args.dataset))
 
     # Vision routing keys on the dataset: natively-multimodal models train on text preference data through the text
-    # pipeline, and only an image-carrying dataset takes TRL's vision path, rows untouched. Before the model load,
+    # pipeline, and only an image-carrying dataset takes TRL's vision path, its rows untemplated. Before the model load,
     # which needs the checkpoint's processor.
     is_vlm_data = resolve_preference_vlm_run(
         args, model_config, ds, text_only_model=args.text_only_model, method="DPO", trl_renders_rows=True

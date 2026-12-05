@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """KTO's vision dispatch is column-keyed upstream, so embedded image parts are refused in ``kto.py``. With no image
 column TRL takes the text path, where the template expands parts into placeholder tokens with no pixels, and KTO
-renders nothing of its own for ``reject_image_content`` to catch."""
+renders nothing of its own, so the script reads every row of a text run with ``reject_image_content``."""
 
 import sys
 import types
@@ -119,31 +119,29 @@ def _run_kto(
 
 
 def test_embedded_image_parts_without_an_image_column_raise(tmp_path):
-    """The refusal has to name both ways out, since the shape is not fixable from the message alone otherwise."""
-    with pytest.raises(ValueError, match="embed image content parts") as raised:
+    """The refusal names the column and the image column that routes the run to the vision path."""
+    with pytest.raises(ValueError, match="KTO column 'prompt' carries an image content part") as raised:
         _run_kto(tmp_path, _dataset(prompt=_IMAGE_PROMPT))
-    message = str(raised.value)
-    assert "'images' column" in message
-    assert "drop the image parts" in message
+    assert "'images'/'image' column" in str(raised.value)
 
 
 def test_unfilled_image_placeholders_without_an_image_column_raise(tmp_path):
     """A part carrying no payload renders to the same placeholder tokens and its Arrow schema declares no image, so
     only the row probe sees it."""
-    with pytest.raises(ValueError, match="embed image content parts"):
+    with pytest.raises(ValueError, match="KTO column 'prompt' carries an image content part"):
         _run_kto(tmp_path, _dataset(prompt=_PLACEHOLDER_PROMPT))
 
 
 def test_embedded_image_parts_in_the_configured_completion_column_raise(tmp_path):
     dataset = _dataset(completion=_IMAGE_PROMPT, completion_column="response")
-    with pytest.raises(ValueError, match="embed image content parts"):
+    with pytest.raises(ValueError, match="KTO column 'response' carries an image content part"):
         _run_kto(tmp_path, dataset, yaml_body="completion_field: response\n")
 
 
 def test_embedded_image_parts_are_refused_on_a_text_checkpoint_too(tmp_path):
     """A text checkpoint renders the same placeholder tokens, and TRL's own vision guards never fire without an
     image column."""
-    with pytest.raises(ValueError, match="embed image content parts"):
+    with pytest.raises(ValueError, match="KTO column 'prompt' carries an image content part"):
         _run_kto(tmp_path, _dataset(prompt=_IMAGE_PROMPT), vlm_checkpoint=False)
 
 

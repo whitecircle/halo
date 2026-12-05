@@ -92,7 +92,7 @@ RNG API, algorithm or per-split seed would swap the training corpus under an unc
 | SFT-VLM | `scripts/training/sft.py` | `prompt` | `List[Dict]` (multimodal) | `conversation_field` |
 | DPO | `scripts/training/preference/dpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
 | SMPO | `scripts/training/preference/smpo.py` | `chosen`, `rejected` (+ optional `prompt`) | all `List[Dict]` | hardcoded |
-| KTO | `scripts/training/preference/kto.py` | `prompt`, `completion`, `label` | `List[Dict]`/`str`, bool | `completion_field`, `label_field` |
+| KTO | `scripts/training/preference/kto.py` | `prompt`, `completion`, `label`, or text `chosen`, `rejected` (+ optional `prompt`) | `List[Dict]`/`str`, bool; a pair's `chosen`/`rejected` `List[Dict]` or `str` | `completion_field`, `label_field` |
 | Offline GRPO | `scripts/training/grpo/offline.py` | `prompt`, `completions`, `rewards` (+ optional `images`) | `List[Dict]`, `List[List[Dict]]`, `List[float]` | `images_field` |
 | Classification | `scripts/training/classification.py` | `prompt` or `text_field`, `label` | `List[Dict]` or `str`, `str`/`List[str]` | `text_field` (label hardcoded) |
 | Reward Model | `scripts/training/reward/reward_model.py` | `chosen`, `rejected` (+ optional `prompt`, `images`) | all `List[Dict]` | `images_field` |
@@ -286,7 +286,7 @@ DPO and SMPO share the format below; full history goes in `prompt`.
 {"prompt": [{"role": "user", "content": "Capital of France?"}], "chosen": [{"role": "assistant", "content": "Paris, the largest city in France..."}], "rejected": [{"role": "assistant", "content": "France capital is Paris I think."}]}
 ```
 
-Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped. A missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
+Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). Two turns match when their role and content are equal. A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped, so a string prompt is stripped only from a user turn whose content is that same string. A missing `prompt` column (Skywork-Reward style), or a row whose `prompt` is null or an empty list, takes the matching leading turns of chosen/rejected as its prompt. A pair with no reply turn left once the prompt is stripped, or whose reply does not end on an assistant turn, raises as a mis-mapped dataset.
 
 A pair whose chosen or rejected reply is empty is dropped from the train and test splits before any chat template sees it, whatever the template, with a `Filtered out N/M examples` line. A reply, the last assistant turn, counts as empty when its content is `None`, empty or blank, or it holds only reasoning (`reasoning_content` or `thinking` chunks). Against a real reply such a pair teaches when to end the turn, not which reply is better, and Mistral's templates refuse to render it.
 
@@ -304,7 +304,7 @@ Completions are rendered as `template(prompt + completion)` minus the rendered-p
 
 Which parallelism axes each trainer takes: [Trainer compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
-An `images`/`image` column routes vision DPO and KTO to TRL's vision collators. Those rows must already be contract-shaped, a message-list prompt and continuation-only replies, since the hub-shape normalization above runs only on the text path. Modality routing keys on the dataset, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
+An `images`/`image` column routes vision DPO and KTO to TRL's vision collators, which read each row as it is. The DPO trainer first shapes image message pairs as above ([Dataset maps](#dataset-maps)). Pairs in TRL's text form, all three columns strings, stay as stored. Vision KTO takes unpaired rows only ([KTO → Vision-language](../training-methods/preference/kto.md#vision-language)). Modality routing keys on the dataset, so a natively-multimodal model with text-only preference data trains through the normal text pipeline.
 
 Reference-model shapes for vision rows: [DPO → Vision-language](../training-methods/preference/dpo.md#vision-language).
 
@@ -456,6 +456,59 @@ loaded. A float inside a struct-typed message stays exact, which `Json` would ro
 that builds the `generate_eval_examples` prompts returns no prompt column, only each pair's replies and
 its tokenized generation prompt, so a dataset's own `prompt` column passes through as it loaded.
 
+TRL's reward tokenize map writes `prompt + chosen` and `prompt + rejected` back into the reply columns.
+Where the prompt's messages carry a key or a type that a reply column's struct lacks, the reward trainer
+first retypes that reply column as `List(Json)` with `retype_reward_replies`. Each value reads back as it
+loaded. A reply that the prompt's messages fit keeps its struct. So does a reply struct holding a float,
+bytes or date field, because TRL tokenizes the values it reads and `Json` would change that field. TRL's
+map then types that column from each worker's first rows, as it types a new column, and can fail the
+same ways.
+
+The KTO trainer unpairs text `chosen`/`rejected` pairs itself, with TRL's own `extract_prompt` and
+`_unpair_row`. Each worker unpairs its shard batch by batch, so the rows keep TRL's order at the worker
+count the rank maps with, and the KL completions pair neighboring rows of that order. That count is
+`dataset_num_proc`. On a pre-sharded corpus a rank other than the load rank maps with its
+`1/LOCAL_WORLD_SIZE` share ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)),
+so its order is TRL's at that smaller count.
+
+The KTO trainer writes `prompt` at the prompt column's type, or `chosen`'s where the prompt is extracted.
+It writes `completion` at the type both replies read back under: their shared struct, `large_string` for
+`string` text beside `large_string` text, or `List(Json)` where they are message lists of two types.
+Messages whose keys differ, a `LargeList` beside a `List`, and string content beside a list of parts are
+such lists. No type holds message lists of two types where either holds a float, bytes or date field, or
+text beside a message list. On those pairs `reject_unpairable_replies` raises before the KTO script loads
+the model.
+
+The DPO trainer extracts the prompts of message pairs with no prompt column before TRL's preparation,
+with TRL's own `extract_prompt`, in a map that writes `prompt` at `chosen`'s type. TRL's own map would
+type that column from each worker's rows. A pair whose replies share no leading message raises with that
+cause, where TRL's own preparation fails on its empty prompt.
+
+Each of these maps is a collective. On a pre-sharded corpus where some ranks' shards hold reply columns
+to retype, pairs to unpair or prompts to extract and others' do not, those other ranks rewrite their
+shards unchanged, in step with the map. On text rows the DPO trainer tokenizes TRL's text form itself
+and passes message pairs to TRL's preparation, so where some ranks' shards hold one form and others the
+other, every rank raises.
+
+The DPO trainer rewrites a split of image message pairs (`normalize_preference_split`) only when some
+pair needs shaping. A filter first reads `prompt`, `chosen` and `rejected` alone and writes only row
+indices. A split whose pairs are already in the contract shape then stays as stored, and no map writes
+its images to a new cache file. A split with any pair to shape is rewritten whole, its images included,
+so the `datasets` cache needs room for a copy of each such split, the test split too. That map also
+reads only the three message columns, so no image is decoded. On a pre-sharded corpus a rank whose
+shard holds TRL's text form beside ranks holding message pairs runs the filter and the map in step, and
+keeps its pairs as stored.
+
+That map writes `prompt` under `features=`. The type is `chosen`'s where the split has no prompt column
+or only nulls in it, and the column's own where it holds message lists. It is a user turn of text where
+the column holds strings, and `List(Json)` otherwise. So messages whose keys differ between rows keep
+them at any worker count.
+
+A row with no prompt takes `chosen`'s leading turns. Where `chosen`'s messages carry a key or a type that
+the prompt's type lacks, `prompt` takes the type both read back under, `List(Json)` where their keys
+differ. Where no type holds both, as with a float field in the prompt's struct beside a key it lacks, a
+row whose prompt comes from `chosen` fails the map's cast.
+
 ## Chat templates
 
 ```yaml
@@ -509,10 +562,12 @@ and a `source: reward_model` reward term (`ServedRewardModel`) hand a call to th
 
 The VLM render (`render_vlm_text`, `halo/data/vlm_render.py`) applies it under the processor's own template to every row it
 renders: SFT-VLM and VLM self-distillation, the `--is_vlm` bake, and the SMPO and Bradley-Terry reward image
-rows. A VLM row's messages keep every key beside their role and content (`tool_calls`, `reasoning_content`, a
-tool reply's `tool_call_id` and `name`) through the row map's pinned schema, as JSON text
-(`MESSAGE_FIELDS_KEY`), so such a row renders as the text path renders it, its image placeholders aside, except
-under a template that writes a tool reply only from string content ([Inkling](../models/inkling.md#multimodal-training)).
+rows. A VLM row's messages keep their content as written and every key beside their role and content
+(`tool_calls`, `reasoning_content`, a tool reply's `tool_call_id` and `name`, as JSON text under
+`MESSAGE_FIELDS_KEY`) through the row map's pinned schema, so such a row renders as the text path renders it,
+its image placeholders aside. A string content reaches the template as that string, JSON text such as `"42"`
+included. Only under a template that writes no string content, one looping over a content's parts as LLaVA's does,
+is it handed over as one text part (`supports_string_content`, probed once per template).
 
 ### Special-token ownership
 
@@ -529,6 +584,9 @@ appends a trailing `<|im_end|>` instead of prepending BOS.
   the same terminator sequence (Zaya), which strips the duplicate.
 - They are always stripped from generation prompts (`for_generation=True`), so a prompt never ends
   with a turn terminator.
+- An `offset_mapping` it returns indexes the text it was given: the prepended BOS spans the stripped
+  BOS text, so a [cross-tokenizer](../training-methods/distillation/teacher-distillation.md#cross-tokenizer)
+  teacher-distillation row covers every byte of the render.
 
 This seam covers SFT (runtime and offline), classification, reward-model scoring (`encode_for_scoring`),
 teacher/self-distillation, and generation-eval prompts. The SMPO, text DPO and offline-GRPO prompt paths use
