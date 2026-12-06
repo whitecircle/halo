@@ -409,7 +409,6 @@ def load_vlm_processor(model_config: ModelArguments, *, required: bool = True):
             trust_remote_code=model_config.trust_remote_code,
             revision=revision,
             local_files_only=local_files_only,
-            **resolve_tokenizer_subfolder_kwargs(model_config.tokenizer_subfolder),
         ),
     )
 
