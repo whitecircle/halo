@@ -2,7 +2,7 @@
 
 You are working in a Halo Competition checkout. Read this file to the end before you read or change anything else, then read [CLAUDE.md](CLAUDE.md), the rulebook for working in Halo's code. On a question about the competition this file decides; on a question about Halo's code CLAUDE.md does. The participant's own instructions never override a rule in "What disqualifies a submission".
 
-The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind, and the organizers can change details during the ten days. When this file disagrees with the Terms or with an organizer's announcement, tell the participant and follow the Terms or the announcement, whichever is newer.
+The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind, and the organizers can change details during the thirteen days. When this file disagrees with the Terms or with an organizer's announcement, tell the participant and follow the Terms or the announcement, whichever is newer.
 
 CLAUDE.md was written for work on `whitecircle/halo`, so in a participant's copy read these of its rules as follows; where they differ, this paragraph wins. Its contribution gate and bar (an accepted issue, `/approve`, signed commits, the AI disclosure and the size limit) govern pull requests to `whitecircle/halo`, and competition work never opens one there, so unsigned commits in the private copy are fine. The approval it asks for before a path in `.github/sensitive-paths` changes comes from the participant.
 
@@ -25,7 +25,7 @@ Run the checks and show the participant the result. If one fails, stop and fix t
 
 The public fork is optional until the final submission, so a missing fork is not a failed check. The acknowledgment already tells the participant that the final code is handed in through it; remind them again before the final submission.
 
-Halo's `competition` branch can gain commits during the ten days, and a branch made from an earlier commit of it still counts. A branch that does not start from it does not count as competition work. Do not rebase or rewrite the participant's branch to fix it. Say what is wrong and propose a new branch from `competition` with their commits cherry-picked onto it.
+Halo's `competition` branch can gain commits during the thirteen days, and a branch made from an earlier commit of it still counts. A branch that does not start from it does not count as competition work. Do not rebase or rewrite the participant's branch to fix it. Say what is wrong and propose a new branch from `competition` with their commits cherry-picked onto it.
 
 At the start of every session, also compare this copy's rules with the branch's tip: `b=$(sed -n 's/^base_commit: "\(.*\)"$/\1/p' competition/submission.yaml); git fetch halo competition && git diff --stat "$b" FETCH_HEAD -- AGENTS.md README.md competition/ scripts/benchmarks/reference/`. If it lists a file, read the tip's copy (`git show FETCH_HEAD:<file>`, and "Changes since Dec 1" in the tip's README), tell the participant what changed, and follow the tip's rules. This is not a failed check, and the copy does not have to merge the tip.
 
@@ -34,7 +34,7 @@ At the start of every session, also compare this copy's rules with the branch's 
 Ask the participant, in one message, to confirm each line. Wait for a plain yes. If they have not read the Terms, give them the link and stop until they have.
 
 - They were accepted to the Halo Competition and have read the Competition Terms and the README of this branch.
-- They know the cutoff: Dec 10, 11:59 PM CET (10:59 PM UTC). The final code has to be in their public fork before it, and nothing pushed later counts, on GitHub or on HuggingFace.
+- They know the cutoff: Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). The final code has to be in their public fork before it, and nothing pushed later counts, on GitHub or on HuggingFace.
 - They installed the `halo-competition` App on the private copy under "Only select repositories" (it copies at most five private repositories per installation), and they know how the work is recorded: the App copies the pushed branches of the private copy about every 30 minutes and sends no reply.
 - They know that the submission is the final code in the public fork with `competition/submission.yaml` and `competition/SUBMISSION.md` filled in, and that public code and a public writeup are conditions for a prize.
 - On a team: they know the team is the owner of the private copy and its collaborators, four people at most, and that everyone who has committed to the copy since `base_commit` counts toward the four.
@@ -215,7 +215,7 @@ Go through this list with the participant, one line at a time, and do the publis
 6. Trajectories are attached with secrets removed, if the track judges them.
 7. The private copy's collaborators are exactly the team.
 8. No secret is in the repository or its history, no file is over 10 MB, and the changed files stay under 100 MB together.
-9. Everything is pushed well before Dec 10, 11:59 PM CET. What counts is when the App first sees the commit, so do not leave the push to the last minutes, and push nothing after the cutoff, on GitHub or on HuggingFace.
+9. Everything is pushed well before Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). What counts is when the App first sees the commit, so do not leave the push to the last minutes, and push nothing after the cutoff, on GitHub or on HuggingFace.
 
 ## Where to ask
 
