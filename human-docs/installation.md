@@ -73,6 +73,8 @@ the local name. They default to `halo:blackwell`. On Hopper, pass
 
 A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
 moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
+If you mix them across the move to transformers 5.26.0, `import halo` fails in both directions: a checkout
+on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
 
 To build from source (no token or registry login):
 

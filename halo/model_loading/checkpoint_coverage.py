@@ -11,14 +11,16 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 import torch.nn as nn
-from transformers import PreTrainedModel
+from transformers import Mxfp4Config, PretrainedConfig, PreTrainedModel
 from transformers.utils import CONFIG_NAME
+from transformers.utils.quantization_config import QuantizationMethod
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
 from halo.env import env_flag, env_pinned
+from halo.model_loading.finalization import get_quant_method
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.attention.selection import resolve_build_attn_implementation
-from halo.models.introspection.config_access import drop_toolkit_stamps
+from halo.models.introspection.config_access import config_sources, drop_toolkit_stamps
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,8 @@ ALLOW_MISSING_CHECKPOINT_KEYS_ENV = "HALO_ALLOW_MISSING_CHECKPOINT_KEYS"
 # accelerate's switch under an FSDP launch for materializing weights on each node's local rank 0 only; transformers
 # reads it inside ``from_pretrained``.
 _FSDP_CPU_RAM_EFFICIENT_LOADING = "FSDP_CPU_RAM_EFFICIENT_LOADING"
+# The ``from_pretrained`` arguments that pick which ``config.json`` the load reads.
+_CONFIG_FILE_KWARGS = ("revision", "subfolder")
 
 
 def unexpected_missing_keys(
@@ -119,6 +123,20 @@ def reject_adapter_directory(model_name_or_path: str) -> None:
     )
 
 
+def _declares_mxfp4(model_name_or_path: str, kwargs: dict) -> bool:
+    """Whether the ``quantization_config`` the load reads names MXFP4: a passed ``config``'s, else the checkpoint's
+    ``config.json``'s, at its root or on its text config, where ``from_pretrained`` looks for one."""
+    config = kwargs.get("config")
+    if config is not None:
+        declared = [getattr(part, "quantization_config", None) for part in config_sources(config)]
+    else:
+        stored, _ = PretrainedConfig.get_config_dict(
+            model_name_or_path, **{key: kwargs[key] for key in _CONFIG_FILE_KWARGS if key in kwargs}
+        )
+        declared = [stored.get("quantization_config"), (stored.get("text_config") or {}).get("quantization_config")]
+    return any(get_quant_method(claim) == QuantizationMethod.MXFP4 for claim in declared)
+
+
 def from_pretrained_verified(
     model_class, model_name_or_path: str | None, *, excuse_task_head: bool = True, source: str | None = None, **kwargs
 ) -> PreTrainedModel:
@@ -127,9 +145,14 @@ def from_pretrained_verified(
     passed ``config`` carries this run's stamps and is kept; one read from the checkpoint takes
     :func:`drop_toolkit_stamps`. ``model_name_or_path`` ``None`` loads the ``state_dict`` keyword in place of a
     checkpoint (a keyed random init), which ``source`` names in the coverage report. An ``attn_implementation`` a
-    passed ``config``'s tower refuses is narrowed per sub-model (:func:`resolve_build_attn_implementation`)."""
+    passed ``config``'s tower refuses is narrowed per sub-model (:func:`resolve_build_attn_implementation`). A
+    checkpoint declaring MXFP4 loads dequantized to bf16 unless the call names a ``quantization_config``: wherever
+    ``kernels`` imports beside a GPU, transformers keeps the experts in MXFP4, which no Halo trainer, EP layer or save
+    takes."""
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
+        if kwargs.get("quantization_config") is None and _declares_mxfp4(model_name_or_path, kwargs):
+            kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
     if "attn_implementation" in kwargs:
         kwargs["attn_implementation"] = resolve_build_attn_implementation(
             kwargs.get("config"), kwargs["attn_implementation"]

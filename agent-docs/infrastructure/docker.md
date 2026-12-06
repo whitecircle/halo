@@ -12,8 +12,11 @@ everything but the host-runnable gates ([Contributing → Ground rules](../contr
 Release images are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
 (anonymous pulls, no AWS account; [Registry](#registry)), or build credential-free from source
 ([Building](#building)) under these local names. A published image holds its release's dependencies, so it runs
-the checkout of its own release tag, and a checkout of `main` needs an image built from it. The images are
-x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does not provide.
+the checkout of its own release tag, and a checkout of `main` needs an image built from it.
+Across the move to transformers 5.26.0 the two fail at `import halo` when mixed: a checkout on that pin fails on
+the 1.3.0 images, which shipped transformers 5.24.1, and a checkout from before the pin fails on an image built on
+it. The images are x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does
+not provide.
 Build the Inkling 2 image locally for this checkout; its new pin is not yet published.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
@@ -110,6 +113,7 @@ docker run -d --rm --name <job> \
 | Base NGC `nvcr.io/nvidia/pytorch:26.03-py3` (Ubuntu 24.04, Python 3.12, CUDA 13.2) | Yes | Yes |
 | PyTorch 2.11.0+cu130 (reinstalled from the cu130 index over the base's build) | Yes | Yes |
 | Transformers 5.26.0 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.22.0 · sentence-transformers 6.3.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
+| huggingface-hub 2.5.0 · tokenizers 0.23.3 · datasets 5.2.0 · `kernels` 0.19.1 (`uv.lock`) | Yes | Yes |
 | Flash Attention 2 | Built from tag `v2.8.3.post1`, split-K kernels stubbed | Inherited from `BASE_IMAGE`, which is the pin; the build asserts it imports |
 | Flash Attention 3 (SM90) | Yes | No |
 | Flash Attention 4 (`flash-attn-4[cu13]==4.0.0b37`, `flash_attn.cute`) | No | Yes |
@@ -201,7 +205,7 @@ DeepEP or the base image.
 |----------|-------|--------|
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `1` | Latched by the driver at `cuInit` (DeepEP import), so it must be set from PID 1. The setting EP is validated with ([DeepEP](deepep.md#environment-variables)); it does not make racy single-domain multi-group EP safe, which `ParallelismConfig` rejects. |
 | `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` | `0` | The NGC base defaults fp32 matmuls to TF32, whose 10-bit mantissa collapses adjacent RoPE positions past 2048 in remote code that computes RoPE with a matmul. |
-| `USE_HUB_KERNELS` | `NO` | With `kernels` installed, transformers swaps in Hub kernel builds on a stock `from_pretrained`. Halo's loads pass `use_kernels=False`; the variable keeps your own load in the image on the in-library path as well. Set `YES` to opt in. |
+| `USE_HUB_KERNELS` | `NO` | With `kernels` installed, a stock `from_pretrained` kernelizes the model by default, swapping layer forwards for kernel-hub builds it fetches from the Hub at the load. `NO` turns that off for every load, an explicit `use_kernels=True` included. Halo's own loads pass `use_kernels=False` either way. Set `YES` to let your own stock loads in the image kernelize, which fetches the builds from the Hub. |
 | `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` | Persist the FA4 CuTe DSL kernel cache. FA4 compiles each kernel on its first use: the first call of one forward kernel at 4,096 tokens and 16 heads took 2.4 s on one B300, and 2.9 ms from a filled cache ([GPU Training Theory → The first call is slow](../reference/gpu-training-theory.md#the-first-call-is-slow)). |
 | `CUTE_DSL_ENABLE_TVM_FFI` | `1` | TVM-FFI direct-invocation ABI for CuTe DSL kernels. Liger's CuTe DSL RoPE returns wrong results under it, so Halo pins Liger's RoPE to Triton ([Liger → Kernel implementation](../optimization/liger-kernels.md#kernel-implementation)). |
 | `EP_SUPPRESS_NCCL_CHECK` | `1` | Silences DeepEP's duplicate-NCCL-runtime check, which flags the NGC base's HPC-X NCCL transport plugin beside the pip `libnccl.so.2`. |
