@@ -12,6 +12,7 @@ the image. Adapters come from ``runs/adapters/`` in this package.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import modal
@@ -33,9 +34,7 @@ image = (
         "safetensors",
         "huggingface_hub",
     )
-    .run_commands(
-        "git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights"
-    )
+    .run_commands("git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights")
     .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
     .add_local_dir(str(SRC), remote_path="/pkg/src")
     .add_local_dir(str(SHARED), remote_path="/pkg/adapters/shared")
@@ -52,10 +51,9 @@ def residual_extract(
     gate_rank: int = 16,
     min_kept: float = 0.70,
 ) -> dict:
-    import sys
-
+    # Remote image only: halo_pers is mounted under /pkg/src.
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.wsp.residual import export_residual_lora
+    from halo_pers.wsp.residual import export_residual_lora  # noqa: PLC0415
 
     work = Path("/tmp/residual_u1")
     payload = export_residual_lora(
@@ -88,8 +86,10 @@ def main() -> None:
     if not SHARED.is_dir() or not USER.is_dir():
         raise SystemExit(f"missing adapters under {SHARED} or {USER}")
     result = residual_extract.remote()
-    print(json.dumps(result, indent=2))
+    report = json.dumps(result, indent=2)
     out = LOCAL_ROOT / "runs" / "wse" / "residual_u1_modal"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "energy_report.json").write_text(json.dumps(result, indent=2))
-    print(f"wrote {out / 'energy_report.json'}")
+    report_path = out / "energy_report.json"
+    report_path.write_text(report)
+    sys.stdout.write(report + "\n")
+    sys.stdout.write(f"wrote {report_path}\n")
