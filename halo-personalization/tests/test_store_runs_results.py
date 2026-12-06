@@ -54,6 +54,9 @@ def test_runs_and_results(tmp_path: Path | None = None):
 
 
 def test_energy_gate():
+    # Per-matrix spectrum alone is not a gate input (Modal saw reason=missing).
+    assert energy_gate({"model.layers.0.mlp.up_proj.weight": {"kept": 0.1}}).get("reason") == "missing"
+
     gate = energy_gate(
         {"kept_weighted_at": {"8": 0.85, "16": 0.87}, "verdict": "likely"},
         rank=16,

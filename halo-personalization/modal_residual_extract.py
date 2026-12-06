@@ -67,8 +67,7 @@ def residual_extract(
         gate_rank=gate_rank,
     )
     energy_path = Path(payload["adapter_out"]) / "energy.json"
-    if energy_path.is_file():
-        payload["energy"] = json.loads(energy_path.read_text())
+    spectrum = json.loads(energy_path.read_text()) if energy_path.is_file() else None
     return {
         "adapter_out": payload.get("adapter_out"),
         "verdict": payload.get("verdict"),
@@ -77,6 +76,7 @@ def residual_extract(
         "delta_norm": payload.get("delta_norm"),
         "gate": payload.get("gate"),
         "energy": payload.get("energy"),
+        "spectrum_keys": len(spectrum) if isinstance(spectrum, dict) else 0,
         "rank": payload.get("rank"),
     }
 

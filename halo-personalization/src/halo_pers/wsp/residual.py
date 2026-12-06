@@ -55,14 +55,14 @@ def export_residual_lora(
     result = export_delta_lora(
         base_dir=shared_m, donor_dir=user_m, out_dir=out, rank=rank, wsp_root=wsp_root
     )
-    energy_path = out / "energy.json"
-    energy = json.loads(energy_path.read_text()) if energy_path.is_file() else {
+    # Upstream energy.json is per-matrix spectra; the gate reads the export summary.
+    summary = {
         "kept_weighted_at": result.get("kept_weighted_at") or {},
         "kept_weighted": result.get("kept_weighted"),
         "delta_norm": result.get("delta_norm"),
         "verdict": result.get("verdict"),
     }
-    gate = energy_gate(energy, rank=gate_rank, min_kept=min_kept_at)
+    gate = energy_gate(summary, rank=gate_rank, min_kept=min_kept_at)
     payload = {
         **result,
         "kind": "residual",
@@ -72,6 +72,7 @@ def export_residual_lora(
         "merged_shared": str(shared_m),
         "merged_user": str(user_m),
         "adapter_out": str(out),
+        "energy": summary,
         "gate": gate,
     }
     (work / "residual_meta.json").write_text(json.dumps(payload, indent=2))
