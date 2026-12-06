@@ -94,9 +94,12 @@ def apply_training_sidecars(model, source_dir: str) -> list[str]:
             if ships_weights
             else "since the export takes its trained balancing biases from it"
         )
+        # torch's own text runs to several lines and advises a weights_only=False load, which is not the remedy here.
+        first_sentence = str(error).partition("\n")[0].partition(". ")[0]
+        cause = f"{type(error).__name__}: {first_sentence}" if first_sentence else type(error).__name__
         raise RuntimeError(
-            f"{ROUTER_BALANCING_BIASES_FILE} in {source_dir} does not load ({error}), so the file is damaged or its "
-            f"save was interrupted. Restore it from the run's checkpoint, {remedy}."
+            f"{ROUTER_BALANCING_BIASES_FILE} in {source_dir} does not load ({cause}), so the file is damaged, its "
+            f"save was interrupted, or no Halo run wrote it. Restore it from the run's checkpoint, {remedy}."
         ) from error
     if ships_weights:
         # The weights already hold each native slot's trained bias; the sidecar is the resume copy, keyed by the

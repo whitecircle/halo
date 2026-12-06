@@ -208,15 +208,16 @@ async def save_results(
             result_queue.task_done()
 
 
-async def join_worker_queue(queue: asyncio.Queue, worker: asyncio.Task) -> None:
-    """Wait for ``queue`` to drain, surfacing ``worker``'s exception if it dies first: ``Queue.join`` would wait
-    forever on items nobody will take."""
+async def join_worker_queue(queue: asyncio.Queue, *workers: asyncio.Task) -> None:
+    """Wait for ``queue`` to drain, surfacing the exception of any of ``workers`` that dies first: ``Queue.join`` would
+    wait forever on items nobody will take, or feed a stage whose results nobody saves."""
     join = asyncio.create_task(queue.join())
-    done, _ = await asyncio.wait({join, worker}, return_when=asyncio.FIRST_COMPLETED)
-    # Worker first: one dying as the queue drained lands in `done` beside the join, and the join would drop its error.
-    if worker in done:
-        join.cancel()
-        await worker
+    done, _ = await asyncio.wait({join, *workers}, return_when=asyncio.FIRST_COMPLETED)
+    # Workers first: one dying as the queue drained lands in `done` beside the join, and the join would drop its error.
+    for worker in workers:
+        if worker in done:
+            join.cancel()
+            await worker
 
 
 async def run_rejection_sampling(args) -> None:
@@ -276,7 +277,8 @@ async def run_rejection_sampling(args) -> None:
             if saving_task.done():
                 await saving_task
 
-        await join_worker_queue(scoring_queue, scoring_task)
+        # The saver too: a failed append while the reward model works through a backlog stops the scoring.
+        await join_worker_queue(scoring_queue, scoring_task, saving_task)
         await join_worker_queue(result_queue, saving_task)
     finally:
         # So a worker that died mid-run does not leave its sibling pending when the exception unwinds.

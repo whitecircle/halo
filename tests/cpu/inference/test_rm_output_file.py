@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -42,12 +43,14 @@ class _Endpoint(RecordingChatClient):
         return await super()._create(**kwargs)
 
 
-def _scorer(calls: list, *, lose: Path | None = None, at_call: int = 0):
-    """A stand-in for ``score_conversations`` with distinct scores, so rejection sampling keeps every row. Its
-    ``at_call``-th call deletes the directory ``lose``, so every later append fails as on a full disk."""
+def _scorer(calls: list, *, lose: Path | None = None, at_call: int = 0, seconds: float = 0.0):
+    """A stand-in for ``score_conversations`` with distinct scores, so rejection sampling keeps every row, taking
+    ``seconds`` a call. Its ``at_call``-th call deletes the directory ``lose``, so every later append fails as on a full
+    disk."""
 
     def score(tokenizer, model, device, conversations, *args):
         calls.append(len(conversations))
+        time.sleep(seconds)
         if len(calls) == at_call:
             shutil.rmtree(lose)
         return np.arange(len(conversations), dtype=float)
@@ -103,6 +106,21 @@ def test_a_failed_append_stops_the_run(monkeypatch, tmp_path, script):
 
     assert str(output) in str(excinfo.value)
     assert len(calls) < len(prompt_ids), f"scored {len(calls)} of {len(prompt_ids)} prompts after the failed append"
+
+
+def test_a_failed_append_stops_the_reward_model_backlog_too(monkeypatch, tmp_path):
+    """With every hypothesis generated before the reward model catches up, the backlog would be scored only to be
+    discarded: the run stops at the failed append, past at most the call already running."""
+    prompt_ids = [f"p{i}" for i in range(8)]
+    calls: list = []
+    scorer = _scorer(calls, lose=tmp_path / "out", at_call=2, seconds=0.5)
+    output = _stub_run(monkeypatch, tmp_path, "rejection_sample", prompt_ids, scorer)
+
+    with pytest.raises(RuntimeError, match="not row-local") as excinfo:
+        asyncio.run(rejection_sample_script.main())
+
+    assert str(output) in str(excinfo.value)
+    assert len(calls) <= 3, f"scored {len(calls)} of {len(prompt_ids)} prompts though the second append failed"
 
 
 @pytest.mark.parametrize("left_behind", list(_LEFT_BEHIND))
