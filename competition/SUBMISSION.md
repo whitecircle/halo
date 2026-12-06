@@ -20,6 +20,8 @@ no longer costs a 21st of the reward. Halo's White Circle scorer (`halo/rewards/
 opt-in features: process-wide pacing, retries for rate-limited verdicts, and one check per completion shared
 across all terms. Together they made training possible on a project that takes about one request at a time, and
 let the reward split cost no extra API calls.
+The largest gains are on hard-coded credentials (−76%), secrets in logs (−46%), path traversal (−76%) and, among the new
+policies, over-permissive network configuration (−79%).
 
 ## Result
 
@@ -42,7 +44,8 @@ per task at temperature 1.0 on the 80 held-out tasks, max 4,096 new tokens. Pair
 bash competition/train.sh
 ```
 
-The command needs 2 GPUs (one trains, one serves vLLM rollouts); we measured on H200, and it takes about 335 minutes.
+Both this command and the eval command below were smoke-tested on the public `halo:hopper-1.3.0` image from a clean
+checkout of the submitted commit. The command needs 2 GPUs (one trains, one serves vLLM rollouts); we measured on H200, and it takes about 335 minutes.
 Before stage 1, create the policies in your White Circle environment with
 `halo run create-whitecircle-policies --environment-id <id> --policies policies-extended.json` and put the printed
 ids into both configs. Between the stages, restart the vLLM server on `checkpoints/run1/checkpoint-150`. Score a
