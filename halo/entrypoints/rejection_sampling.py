@@ -201,16 +201,9 @@ async def save_results(
     while True:
         result = await result_queue.get()
         try:
+            # Uncaught: a failed append raises and stops the run.
             append_jsonl_record(output_path, result)
             stats["written"] += 1
-        except Exception as e:
-            # Not row-local: ENOSPC or a read-only mount fail every following result, so catching this would drop the
-            # run's output while reporting success.
-            raise RuntimeError(
-                f"Failed to append a result to {output_path} after {stats['written']} written "
-                f"row(s): {e}. A write error is not row-local, so the run stops here instead of "
-                f"discarding every remaining result and exiting 0."
-            ) from e
         finally:
             result_queue.task_done()
 
@@ -279,6 +272,9 @@ async def run_rejection_sampling(args) -> None:
         ]
         for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks)):
             await coro
+            # The saver only dies on a failed append, which every later row would repeat: stop generating.
+            if saving_task.done():
+                await saving_task
 
         await join_worker_queue(scoring_queue, scoring_task)
         await join_worker_queue(result_queue, saving_task)
