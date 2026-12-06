@@ -249,6 +249,26 @@ def test_store_loader_skips_bad_records_and_retries_none_results(tmp_path):
     assert loaded.results[1] == OpenAIResponse(answer="done", reasoning=None, finish_reason="stop", tool_calls=None)
 
 
+@pytest.mark.parametrize(
+    "torn",
+    [b'{"index": 1, "result": {"ans', '{"index": 1, "result": {"answer": "é'.encode()[:-1]],
+    ids=["ascii", "inside-a-utf8-character"],
+)
+def test_a_torn_last_line_is_cut_so_the_next_append_replays(tmp_path, torn):
+    """A killed write leaves its line without a newline. Kept, the next append joins it and that row is lost as well;
+    cut inside a character (non-ASCII is stored as itself), it fails the decode of the whole store."""
+    store = tmp_path / "requests.jsonl"
+    complete = json.dumps({"index": 0, "result": {"answer": "a", "finish_reason": "stop"}}) + "\n"
+    store.write_bytes(complete.encode() + torn)
+
+    first = load_resume_records(str(store), result_count=3)
+    append_resume_records(str(store), [(2, _stored_rows()[0])])
+    second = load_resume_records(str(store), result_count=3)
+
+    assert first.processed_indices == {0}
+    assert second.processed_indices == {0, 2} and second.skipped_records == 0
+
+
 def test_load_of_a_missing_store_returns_empty_slots():
     loaded = load_resume_records("/nonexistent/path/requests.jsonl", result_count=3)
     assert loaded.results == [None, None, None]

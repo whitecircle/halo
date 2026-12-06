@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import math
 
 import torch
 from transformers import PreTrainedModel
@@ -9,6 +10,7 @@ from transformers.trainer_utils import sort_checkpoints
 
 from halo.checkpoint.parallel.context import CheckpointContext
 from halo.checkpoint.parallel.save import saves_adapters_only
+from halo.distributed.expert_parallel.moe_layer.expert_lora import expert_lora_checkpoint_shapes, expert_lora_layers
 from halo.hardware import free_disk_bytes
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, config_only_parameter_bytes
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -35,22 +37,37 @@ def estimate_model_bytes(model: torch.nn.Module, dtype: torch.dtype) -> int:
     return sum(p.numel() for p in model.parameters()) * torch.empty((), dtype=dtype).element_size()
 
 
+def _adapter_bytes(model: torch.nn.Module, itemsize: int) -> int:
+    """Bytes of the adapters as a save writes them: the native expert adapters at the shape their gather writes, every
+    EP rank's experts, since each rank holds its own experts' slice; every other trainable parameter whole (an FSDP2
+    DTensor's ``numel`` is the global one)."""
+    expert_adapters = {
+        id(adapter) for _, layer in expert_lora_layers(model) for _, adapter in layer.expert_lora_named_params()
+    }
+    gathered = sum(math.prod(shape) for shape in expert_lora_checkpoint_shapes(model).values())
+    others = sum(p.numel() for p in model.parameters() if p.requires_grad and id(p) not in expert_adapters)
+    return (gathered + others) * itemsize
+
+
 def estimate_checkpoint_bytes(
     ctx: CheckpointContext, dtype: torch.dtype, *, save_optimizer: bool, writes_optimizer_shards: bool
 ) -> int:
-    """Bytes one training checkpoint puts on this rank's output filesystem: the weights (the adapters alone where a
-    PEFT save writes only those), plus two moments per trainable parameter when the optimizer is saved. Per-rank
-    optimizer shards divide over the nodes of a node-local filesystem. An upper bound for a sharded EP save there,
-    which also splits the weights."""
+    """Bytes one training checkpoint puts on this rank's output filesystem: the weights (the adapters alone where the
+    save writes only those; a ``merge_expert_lora_on_save`` checkpoint's merged model plus the unmerged adapters it
+    resumes from), plus two moments per trainable parameter when the optimizer is saved. Per-rank optimizer shards
+    divide over the nodes of a node-local filesystem. An upper bound for a sharded EP save there, which also splits
+    the weights."""
     itemsize = torch.empty((), dtype=dtype).element_size()
-    params = list(ctx.model.parameters())
     if saves_adapters_only(ctx):
-        weights = trainable = sum(p.numel() for p in params if p.requires_grad) * itemsize
+        weights = trainable = _adapter_bytes(ctx.model, itemsize)
     else:
         weights = estimate_model_bytes(ctx.model, dtype)
+        params = list(ctx.model.parameters())
         live_total = sum(local_numel(p) for p in params)
         live_trainable = sum(local_numel(p) for p in params if p.requires_grad)
         trainable = weights * live_trainable // max(live_total, 1)
+        if ctx.merges_expert_lora:
+            weights += _adapter_bytes(ctx.model, itemsize)
     optimizer = _OPTIMIZER_STATE_ELEMENTS * trainable if save_optimizer else 0
     if writes_optimizer_shards and not is_output_shared_filesystem():
         optimizer //= get_num_nodes()

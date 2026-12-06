@@ -8,7 +8,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 from datasets import Dataset
+from safetensors.torch import load_file, save_file
 
 from halo.checkpoint.tools import adapter_merge, model_merge, sink_reset
 from halo.checkpoint.tools.adapter_merge import DEFAULT_NUM_LABELS
@@ -17,47 +19,73 @@ from halo.data import deduplication
 from tests.common.repo import load_script_module
 
 
-def _source_without_tokenizer(tmp_path: Path) -> Path:
-    source = tmp_path / "source"
+def _merge_inputs(tmp_path: Path, *, config: bool = True, tokenizer: bool = False) -> list[str]:
+    """Two one-tensor models, each with a ``config.json`` unless ``config`` is off and a tokenizer file under
+    ``tokenizer``."""
+    models = []
+    for name, value in (("a", 0.0), ("b", 2.0)):
+        model = tmp_path / name
+        model.mkdir()
+        save_file({"w": torch.full((4,), value)}, str(model / "model.safetensors"))
+        if config:
+            (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        if tokenizer:
+            (model / "tokenizer_config.json").write_text("{}")
+        models.append(str(model))
+    return models
+
+
+def _tokenizer_only(tmp_path: Path) -> Path:
+    source = tmp_path / "tokenizer_only"
     source.mkdir()
-    (source / "config.json").write_text(json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}))
+    (source / "tokenizer_config.json").write_text("{}")
     return source
 
 
-def test_a_merge_whose_source_ships_no_tokenizer_raises_and_names_the_flag(tmp_path):
+@pytest.mark.parametrize("source", ["tokenizer_source", "first_model"])
+def test_a_merge_whose_config_source_holds_no_config_is_refused_before_any_output(source, tmp_path):
+    """The merged config is copied from the source after the weights are written, so a late refusal would leave a
+    directory of weights no loader can read."""
     out = tmp_path / "out"
-    out.mkdir()
+    if source == "tokenizer_source":
+        models, kwargs = _merge_inputs(tmp_path), {"tokenizer_source": str(_tokenizer_only(tmp_path))}
+    else:
+        models, kwargs = _merge_inputs(tmp_path, config=False, tokenizer=True), {}
 
-    with pytest.raises(RuntimeError) as excinfo:
-        model_merge._copy_aux_files(
-            str(_source_without_tokenizer(tmp_path)),
-            str(out),
-            "bfloat16",
-            verbose=False,
-            allow_missing_tokenizer=False,
-            trust_remote_code=True,
-        )
+    with pytest.raises(ValueError, match="holds no config.json") as excinfo:
+        model_merge.merge_models(models, str(out), method="linear", verbose=False, **kwargs)
+
+    assert "--tokenizer_source" in str(excinfo.value), "the refusal must name the knob that fixes it"
+    assert not out.exists(), "a refused merge left an output directory behind"
+
+
+def test_a_merge_whose_source_ships_no_tokenizer_is_refused_before_any_output_and_names_the_flag(tmp_path):
+    out = tmp_path / "out"
+
+    with pytest.raises(ValueError, match="ships no tokenizer files") as excinfo:
+        model_merge.merge_models(_merge_inputs(tmp_path), str(out), method="linear", verbose=False)
 
     message = str(excinfo.value)
     assert "--tokenizer_source" in message, "the refusal must name the knob that fixes it"
     assert "--allow_missing_tokenizer" in message, "the refusal must name its opt-out"
+    assert not out.exists(), "a refused merge left an output directory behind"
 
 
 def test_the_opt_out_accepts_a_tokenizer_less_artifact(tmp_path):
     """A legitimate tokenizer-less export must not become a dead end."""
     out = tmp_path / "out"
-    out.mkdir()
 
-    model_merge._copy_aux_files(
-        str(_source_without_tokenizer(tmp_path)),
+    model_merge.merge_models(
+        _merge_inputs(tmp_path),
         str(out),
-        "bfloat16",
-        verbose=False,
+        method="linear",
+        dtype="float32",
         allow_missing_tokenizer=True,
-        trust_remote_code=True,
+        verbose=False,
     )
 
-    assert (out / "config.json").is_file()
+    assert torch.equal(load_file(str(out / "model.safetensors"))["w"], torch.ones(4))
+    assert json.loads((out / "config.json").read_text())["dtype"] == "float32"
 
 
 def test_merge_models_refuses_a_hub_tokenizer_source(tmp_path):
