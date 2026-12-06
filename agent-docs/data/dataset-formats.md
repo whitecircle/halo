@@ -534,6 +534,16 @@ model turn; E2B and E4B keep their stock template
 ([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
 
+A reply rendered for training has to start with the generation prompt the template writes before one, or every trained
+reply follows a prefix the served model never answers after. The row setups of SFT (text, tree and VLM rows), teacher
+and self-distillation, DPO, SMPO and KTO pairs, offline GRPO and both bakes probe the template that renders their rows
+with one user turn and one reply under the template's defaults, and warn once per template on rank 0, naming both
+texts (`warn_if_reply_misses_generation_prompt`, `halo/data/chat_render.py`). The Gemma 4 26B-A4B and 31B hub
+template parts there with thinking off, its default. The hub templates of GLM-4.7 and Nemotron 3.5 part with thinking
+on, their default, where a reply carrying no reasoning renders the thinking-off form, and Ring's under either value.
+It warns rather than refuses: the probe renders under the template's defaults, and a run that trains the form of
+another switch value is right when it is served under that value.
+
 The template lands on the tokenizer and, for a VLM run, on its processor as well
 (`adopt_tokenizer_chat_template`): a processor renders and saves with a `chat_template` of its own,
 so the processor is what decides both the VLM rows and the exported `chat_template.jinja`. The same

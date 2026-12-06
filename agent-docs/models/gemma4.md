@@ -124,8 +124,10 @@ SFT and preference runs pass no `enable_thinking`, so the template's default dec
 carrying reasoning renders it with thinking off, a form no generation prompt opens. Rows carrying reasoning train under
 `gemma4-reasoning-effort.jinja`, which thinks by default and renders text only.
 
-`tests/cpu/data/test_gemma4_chat_template.py` holds both shipped templates to their generation prompts on every row
-shape, and `gemma4-chat.jinja` to the hub render apart from the channel.
+A run rendering training rows through a template whose reply does not start with its generation prompt warns once
+([Dataset Formats → Chat templates](../data/dataset-formats.md#chat-templates)), and the 26B-A4B and 31B hub template
+is one. `tests/cpu/data/test_gemma4_chat_template.py` holds both shipped templates to their generation prompts on every
+row shape, and `gemma4-chat.jinja` to the hub render apart from the channel.
 
 ## Tool-call rows
 

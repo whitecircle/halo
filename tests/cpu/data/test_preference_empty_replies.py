@@ -114,7 +114,13 @@ def _prepare(tokenizer, rows, tmp_path, monkeypatch, *, is_vlm_data=False, split
     if splits is None:
         splits = DatasetDict(train=Dataset.from_list(rows), test=Dataset.from_list(rows))
     data_setup.prepare_script_preference_data(
-        args, training_config, splits, tokenizer, is_vlm_data=is_vlm_data, generation_max_prompt_length=None
+        args,
+        training_config,
+        splits,
+        tokenizer,
+        processing_class=tokenizer,
+        is_vlm_data=is_vlm_data,
+        generation_max_prompt_length=None,
     )
     return prepared
 

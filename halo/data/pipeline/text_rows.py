@@ -12,6 +12,7 @@ from halo.data.chat_render import (
     render_conversation,
     tokenize_rendered,
     tokenize_training_conversation,
+    warn_if_reply_misses_generation_prompt,
 )
 from halo.data.conversation import (
     TEMPLATE_COLUMN_KNOBS,
@@ -152,6 +153,8 @@ def build_chat_row_processor(
     ``eos_token_ids`` are the model's terminators, which decide whether a training row's last turn is closed. A
     ``teacher_tokenizer`` adds the teacher's tokens of each training row and their alignment
     (:func:`tokenize_aligned_training_row`), the row dropped when either side is over ``max_length``."""
+    if not add_generation_prompt:
+        warn_if_reply_misses_generation_prompt(tokenizer)
     none_example = build_rejection_row(tokenizer, truncation=True, padding=False, max_length=max_length)
     if teacher_tokenizer is not None:
         none_example.update({name: np.zeros(1, dtype=np.int32) for name in ALIGNED_ROW_COLUMNS})
