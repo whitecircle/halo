@@ -17,6 +17,13 @@ from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from tests.common.models import TINY_QWEN3_CONFIG
 
 
+@pytest.fixture(autouse=True)
+def transformers_default_kernel_switch(monkeypatch):
+    """Each test runs on transformers' default switch: the training image bakes ``USE_HUB_KERNELS=NO``, which keeps
+    every load unkernelized whatever the toolkit passes."""
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+
+
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory) -> str:
     directory = tmp_path_factory.mktemp("tiny_qwen3")

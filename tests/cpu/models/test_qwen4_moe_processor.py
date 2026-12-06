@@ -52,7 +52,7 @@ def test_without_the_registration_the_release_needs_its_remote_code(release):
 def test_halos_render_expands_an_image_to_its_grid(release):
     processor = AutoProcessor.from_pretrained(release)
     history, images = extract_conversation_images(image_conversation(side=64))
-    encoded = run_vlm_processor(processor, [render_vlm_text(processor, history)], [images])
+    encoded = run_vlm_processor(processor, [render_vlm_text(processor, history)], [[image.pixels for image in images]])
     # The release's minimum of 65,536 pixels scales a 64 x 64 image to 256 x 256: 16 x 16 patches, merged 2 x 2.
     assert encoded["image_grid_thw"].tolist() == [[1, 16, 16]]
     assert int((encoded["input_ids"] == processor.image_token_id).sum()) == 64
