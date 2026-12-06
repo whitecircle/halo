@@ -60,6 +60,11 @@ RUN python3 /tmp/verify_prefill_logprob_cursor.py && rm /tmp/verify_prefill_logp
 COPY docker/sglang/patches/verify_glm47_unconstrained.py /tmp/verify_glm47_unconstrained.py
 RUN python3 /tmp/verify_glm47_unconstrained.py && rm /tmp/verify_glm47_unconstrained.py
 
+# SGLang sets NCCL_CUMEM_ENABLE=0 process-wide unless it is set, the trainer's NCCL keeps cuMem on, and the weight-sync
+# group needs both ends alike: a server started without docker-compose.sglang.yml, which passes the same default, would
+# fail the first update's buffer import. After the last RUN, so no build step sees it.
+ENV NCCL_CUMEM_ENABLE=1
+
 # Per-build labels, set last: an ARG in scope reaches every later RUN as environment, so a new date or
 # commit above the build steps would re-key their cache. make build-sglang passes all three, and
 # the base's revision label (its engine's commit) is replaced.

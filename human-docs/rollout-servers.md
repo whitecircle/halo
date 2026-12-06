@@ -109,8 +109,9 @@ The variables mirror vLLM's (`SGLANG_MODEL`, `SGLANG_PORT`, `SGLANG_CUDA_DEVICES
   `SGLANG_TOOL_PARSER=qwen25` for Qwen3, `hermes` for Ling
   ([Tool parsers on SGLang](../agent-docs/infrastructure/rollout-servers.md#tool-parsers-on-sglang) ↗).
 
-The compose file also sets `NCCL_CUMEM_ENABLE=1`; a container you start by hand
-needs it too
+The image and the compose file set `NCCL_CUMEM_ENABLE=1`, which weight sync needs on
+the server; a container started with `0`, or from an SGLang image published before
+Halo 1.3.1, needs it set to `1`
 ([Rollout Servers → SGLang](../agent-docs/infrastructure/rollout-servers.md#sglang) ↗).
 
 Weight sync needs this repo's SGLang image, and the trainer refuses any other.
@@ -222,6 +223,8 @@ layout with no error. The trainer refuses a server that reports one of them.
 | `Could not bind the weight-transfer group port` | Another process holds the port, two servers share one, or an outbound connection took it. Give each server its own `group_port`, reserve it or pick one outside `32768–60999`, and remove stale containers. |
 | `/health` is 200 but nothing generates | A trainer died mid-sync and left the engine paused. Resume it, or restart the container if the push had started. |
 | A server restarted during the run | Between syncs the trainer reconnects, warns and pushes the current weights. A server that fails mid-push stays paused and logs `RESTART the … server`: restart the container. |
+| Two `400`s in the SGLang log as the trainer connects | The trainer clearing a group and session an earlier trainer may have left. A fresh server holds neither, so both calls answer `400`, and the trainer logs `holds no weight-update group or update session`. Nothing to fix. |
+| The first sync stops with `… was still running 5s after …` | The server's half of the weight-sync group failed or never joined. The server's reply follows, or with no reply a list of causes; a server running without `NCCL_CUMEM_ENABLE=1` is one. Restart a server the message says is left paused, or that stays paused. |
 | A run looks stuck after its server stopped | A slow failure, not a hang. A killed server raised 253–258 s after the fault on both engines, naming the server, at `rollout_connection_timeout: 180`. A frozen SGLang server (`docker pause`) took about 20 minutes at two trainer ranks. |
 
 Group formation and first-collective hangs are in

@@ -7,6 +7,7 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, NoReturn
@@ -22,7 +23,7 @@ from halo.env import env_positive_float
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
 from halo.weight_sync.staging import ChunkStager, StagedChunk
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, PEER_ABSENCE_CAUSES
 from halo.weight_sync.transport.rendezvous import RendezvousListener, open_group_rendezvous
 from halo.weight_sync.update_stream import UpdateStream
 
@@ -187,6 +188,8 @@ class WeightSyncClientBase(UpdateStream, ABC):
     ADAPTER_SYNC_REFUSAL: str | None
     # Text in an engine's failure of a chunk -> the launch fact that causes it, appended to the raised error.
     CHUNK_FAILURE_REMEDIES: Mapping[str, str] = {}
+    # Text in an engine's failure of a chunk saying it wrote part of the chunk, ``None`` where it never does.
+    PARTIAL_LOAD_REPLY: str | None = None
     # The adapted module names the engine validates and serves, each a dotted suffix of the module's path.
     ADAPTER_SERVABLE_MODULES: tuple[str, ...] = ()
     # Whether the engine loads an adapter only from a directory it reads (rollout_adapter_dir).
@@ -350,6 +353,12 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def send_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
         """Stage ``chunk``, unless a client sharing the stager already did, and queue it."""
         self.send_staged(self._stager.stage(chunk))
+
+    def send_chunk_on_sync_device(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
+        """:meth:`send_chunk` from a thread of its own, whose current device starts at 0."""
+        if self.sync_device is not None and self.sync_device.type == "cuda":
+            torch.cuda.set_device(self.sync_device)
+        self.send_chunk(chunk)
 
     def share_stager(self, stager: ChunkStager) -> None:
         """Stage through ``stager``, which several clients of one pool share and whose owner releases."""
@@ -734,13 +743,21 @@ class WeightSyncClientBase(UpdateStream, ABC):
         self.abandon_update_session()
         self._lift_pause(CLEANUP_TIMEOUT_S, context=context)
 
-    def end_engine_update(self, *, flushed: bool) -> None:
-        """End the session once its update landed. ``flushed`` says the final chunk carried the engine's cache flush;
-        raises if the close failed, as the update is then not complete."""
+    def end_engine_update(self, *, flushed: bool, chunks_landed: int) -> None:
+        """End the session once its update landed. ``flushed`` says the final chunk carried the engine's cache flush,
+        ``chunks_landed`` counts the update's chunks the engine took, which a group counts for its members; raises if
+        the close failed, as the update is then not complete."""
         try:
             if not flushed and self.CACHE_FLUSH_ENDPOINT is not None:
                 self.request("POST", self.CACHE_FLUSH_ENDPOINT, retry=True, timeout=POST_TIMEOUT_S)
             self._end_update_session()
+        except BaseException:
+            # Marked before the abandon below, whose own mark would name a mid-stream state.
+            if chunks_landed:
+                self.mark_unusable_after(
+                    chunks_landed, "every chunk of the update, which the failed close never finished loading"
+                )
+            raise
         finally:
             self.abandon_update_session()
 
@@ -834,31 +851,80 @@ class WeightSyncClientBase(UpdateStream, ABC):
             logger.warning(f"Failed to resume paused {self.BACKEND_NAME} server {context}: {e}")
 
     def _broadcast_chunk(self, chunk: list[tuple[str, torch.Tensor]], final: bool) -> None:
-        """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last."""
+        """Declare and broadcast one chunk, returning once the engine has it; ``final`` marks the last. The send runs
+        on its own thread: NCCL can hold it in the host with no deadline of its own (an SGLang group creates its
+        communicator inside the first broadcast), and the engine's refusal of the chunk must still be read."""
         self.prepare_chunk_send(chunk)
         declared = self.declare_chunk(chunk, final)
+        sent = AsyncCall(partial(self.send_chunk_on_sync_device, chunk), name="the chunk's broadcast")
         try:
-            self.send_chunk(chunk)
-            declared.wait(timeout=CHUNK_SYNC_TIMEOUT_S)
+            self._wait_for_chunk(declared, sent)
         except Exception as e:
             self._fail_chunk(e, declared)
 
-    def _raise_if_server_failed(self, error: Exception, server_call: AsyncCall, hint: str = "") -> None:
-        """Raise ``error`` naming the server's own failure, which sits on an unjoined thread, when it recorded one."""
+    def _wait_for_chunk(self, declared: AsyncCall, sent: AsyncCall) -> None:
+        """Wait for the chunk's declare and its send together. A send still running the grace after a failure or the
+        deadline is aborted, and the raise says what the engine answered."""
+        try:
+            wait_for_calls([declared, sent], timeout=CHUNK_SYNC_TIMEOUT_S)
+            return
+        except Exception as e:
+            failure = e
+        if sent.is_alive():
+            # A send only behind the engine's answer ends within the grace and leaves the failure to the drain.
+            wait_announced(sent, self.base_url, "its chunk's broadcast to return", SERVER_ERROR_GRACE_S)
+        if not sent.is_alive():
+            # The send's own failure leads; the chunk's failure path names the engine's beside it.
+            raise sent.error or failure
+        self.abort_transport()
+        held = (
+            f"The trainer's broadcast of the chunk to {self.base_url} "
+            f"was still running {SERVER_ERROR_GRACE_S:g}s after"
+        )
+        if isinstance(declared.error, requests.exceptions.HTTPError):
+            # The engine's reply names the failure, and the chunk's failure path quotes it.
+            raise RuntimeError(
+                f"{held} the engine refused the chunk, so the trainer aborted its half of the group."
+            ) from failure
+        if declared.error is not None and not isinstance(declared.error, requests.exceptions.Timeout):
+            # A dropped connection ends the wait at once: the deadline never passed, and the call's error follows.
+            raise RuntimeError(
+                f"{held} the engine's {declared.name} call failed, so the trainer aborted its half of the group."
+            ) from failure
+        if declared.ended and declared.error is None:
+            raise RuntimeError(
+                f"{held} the {CHUNK_SYNC_TIMEOUT_S:g}s chunk deadline, though the engine took the chunk, so the trainer "
+                f"aborted its half of the group. {PEER_ABSENCE_CAUSES}"
+            ) from failure
+        raise RuntimeError(
+            f"{held} the {CHUNK_SYNC_TIMEOUT_S:g}s chunk deadline, with no answer from the engine, so the trainer "
+            f"aborted its half of the group. {PEER_ABSENCE_CAUSES} An engine that never answers may be held in the "
+            f"same NCCL call, where it takes no resume either: restart the server if it stays paused."
+        ) from failure
+
+    def _raise_if_server_failed(self, error: Exception, server_call: AsyncCall) -> None:
+        """Raise ``error`` naming the server's own failure, which sits on an unjoined thread, when it recorded one. A
+        failure the engine reports as a partial load counts the chunk as landed: even a first chunk then leaves the
+        engine holding neither policy, so it stays paused and the sync is not replayed."""
         wait_announced(server_call, self.base_url, f"its {server_call.name} call to report", SERVER_ERROR_GRACE_S)
         server_error = server_call.error
+        if (
+            server_error is not None
+            and self.PARTIAL_LOAD_REPLY is not None
+            and self.PARTIAL_LOAD_REPLY in str(server_error)
+        ):
+            self._chunks_sent += 1
         remedy = self.chunk_failure_remedy([e for e in (server_error, error) if e is not None])
         if server_error is not None and server_error is not error:
             raise RuntimeError(
                 f"{self.BACKEND_NAME} weight sync to {self.base_url} failed "
                 f"({type(error).__name__}: {error}); the server's {server_call.name} call failed with: "
-                f"{type(server_error).__name__}: {server_error}.{hint}{remedy}"
+                f"{type(server_error).__name__}: {server_error}.{remedy}"
             ) from server_error
         if remedy:
             # The declare call's own error is the one being raised, so it would reach the caller without the remedy.
             raise RuntimeError(
-                f"{self.BACKEND_NAME} weight sync to {self.base_url} failed "
-                f"({type(error).__name__}: {error}).{hint}{remedy}"
+                f"{self.BACKEND_NAME} weight sync to {self.base_url} failed ({type(error).__name__}: {error}).{remedy}"
             ) from error
 
     @classmethod
@@ -873,17 +939,20 @@ class WeightSyncClientBase(UpdateStream, ABC):
             "",
         )
 
-    def mark_unusable_after(self, chunks_sent: int) -> None:
-        """:meth:`_mark_unusable` for a group's sync, whose chunk count this client never saw."""
+    def mark_unusable_after(self, chunks_sent: int, state: str | None = None) -> None:
+        """:meth:`_mark_unusable` after ``chunks_sent`` chunks, which a group counts for its members."""
         self._chunks_sent = chunks_sent
-        self._mark_unusable()
+        self._mark_unusable(state)
 
-    def _mark_unusable(self) -> None:
+    def _mark_unusable(self, state: str | None = None) -> None:
         """Refuse every later sync and leave the engine paused: it holds neither policy, and the trainer keeps no
-        copy of what landed to repair it. Idempotent."""
+        copy of what landed to repair it. ``state`` names what it holds where the chunk count does not. Idempotent."""
         if self._unusable_reason is not None:
             return
-        state = self.INTERRUPTED_UPDATE_STATE if self._chunks_sent else "no model, as the update's open unloaded it"
+        if state is None:
+            state = (
+                self.INTERRUPTED_UPDATE_STATE if self._chunks_sent else "no model, as the update's open unloaded it"
+            )
         self._unusable_reason = (
             f"{self.BACKEND_NAME} server {self.base_url} was left mid-update by an interrupted weight "
             f"sync, after {self._chunks_sent} chunk(s) had already been broadcast: it holds "
@@ -917,6 +986,6 @@ class WeightSyncClientBase(UpdateStream, ABC):
         try:
             self._transmit_chunk(tail, final=True)
             self.release_send_buffers()
-            self.end_engine_update(flushed=bool(tail))
+            self.end_engine_update(flushed=bool(tail), chunks_landed=self._chunks_sent)
         finally:
             self.abandon_update_session()

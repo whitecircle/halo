@@ -143,19 +143,34 @@ The paused window is charged to neither the episode nor the request: every rank 
 its in-flight episodes' `episode_timeout` and, through the Ray actors' clock, to their requests'
 `request_timeout`. `async/requests_expired_in_sync` counts the ones that overran anyway.
 
-A chunk cannot be replayed. A server that fails before any chunk went out (an engine restarted between
-syncs) is recovered by a reconnect and re-flush. One that fails **after** its first chunk, the close of the update
-included, holds neither the old policy nor the new, and vLLM's layerwise reload materializes any layer straddling the
-boundary from *uninitialized* storage. The abort therefore leaves that engine **paused**, refuses every later
-sync on that client and logs `RESTART the … server`: restart the container. A resume that fails after a good push is
-retried three times, then raises naming the server, since every rollout would otherwise queue until its request
-timeout.
+A chunk cannot be replayed. A server that fails before any chunk landed (an engine restarted between syncs) is
+recovered by a reconnect and re-flush. One that fails **after** a chunk landed holds neither the old policy nor the
+new: a failed close of the update leaves every chunk loaded and none finished, SGLang's `partially updated` answer
+means its loader wrote part of the chunk (the first one included), and vLLM's layerwise reload materializes any layer
+straddling the boundary from *uninitialized* storage. The abort therefore leaves that engine **paused**, refuses every
+later sync on that client, and the raise names the server's reply and says `left PAUSED`: restart the container. A
+vLLM server whose first chunk failed is left the same way, without a reconnect: its open unloaded the model and the
+failed chunk ended the session, so the close that would restore the model is refused, and the raise says it holds `no
+model`. A resume that fails after a good push is retried three times, then raises naming the server, since every
+rollout would otherwise queue until its request timeout.
 
 Forming one group is bounded by `HALO_WEIGHT_SYNC_FORMATION_TIMEOUT_SECONDS` (120 s): the engine's join and the
 trainer's rendezvous. It does not reach the SGLang process group, whose watchdog uses the chunk deadline below.
 Each chunk runs under one 600 s deadline on both engines (`HALO_NCCL_SYNC_TIMEOUT_SECONDS`): the
 update request that declares it and the drain of its sends. A failed chunk drains the stream under a
-30 s deadline, and on expiry the group is aborted instead of parking the trainer.
+30 s deadline, and on expiry the group is aborted instead of parking the trainer. The send runs on a thread of its
+own, waited on together with the declare: NCCL can hold it in the host with no deadline of its own (an SGLang group
+creates its communicator inside its first broadcast, and waits there for the engine's half), and the engine's refusal
+of the chunk is read all the same. A send still running 5 s after the engine refused the chunk or its call failed, or
+after the deadline, is aborted with the trainer's half of the group, and the raise says the broadcast `was still
+running`, beside the engine's reply or the call's error. With no answer from the engine it lists the causes ([NCCL transport](#nccl-transport-sglang)) and says
+to restart a server that stays paused, as an engine held in the same NCCL call takes no resume either. Until rank 0
+reaches the push's verdict, the other ranks wait in their next collective. With the defaults, an engine that never
+answers a first chunk holds them up to about 23 minutes on SGLang (the chunk deadline, the abort and drain, then the
+reconnect's bounded close and layout read) and 21 on vLLM (the deadline and the close, after which it is not
+reconnected); one that answers the reconnect while the replay waits out a second deadline holds them up to about 27
+on SGLang. All of these sit under the 30-minute `DIST_NCCL_TIMEOUT_MINUTES`: keep the watchdog above them when raising
+`HALO_NCCL_SYNC_TIMEOUT_SECONDS`.
 
 Closing an SGLang group is bounded the same way. A server that does not answer `/health` is aborted outright. A
 destroy still blocked after 30 s, as under a wedged engine that never enters its half, is aborted too, so the failure
@@ -165,6 +180,14 @@ released. SGLang's `/health` generates through the scheduler, so the client asks
 scheduler for longer than the 20 s the server allows a step. The client waits for a server on `/v1/models`, which a
 pause does not hold and which answers ahead of the warm-up generate. It then waits through `/health`'s 503s until that
 generate ends, as its first forward can outlast the 60 s generation probe on a cold kernel cache.
+
+An SGLang join first destroys the group and closes the update session a dead trainer may have left. A server holding
+neither answers both with a `400` (`The group to be destroyed does not exist.`, `no weight-update session is open`),
+which the client logs as nothing to clear; any other answer stops the join with the server's reply, as the server would
+refuse the join under that name or the next update's `/begin_weight_update`: restart it. A teardown the server refuses
+(SGLang's group destroy, vLLM's `/shutdown_weight_transfer_engine`) is logged with its reply and raises nothing, as
+teardown runs on a path that is already failing or ending. SGLang drops the group's name before its destroy runs, so
+the next join's clean-up reads it as nothing to clear, and a join the server then refuses fails with its reply.
 
 vLLM unloads the model when an update session opens, and a failed chunk ends the session with it, so the client reads
 `instance_id` off `/server_info` before each open. A restart between syncs then reconnects and re-sends instead of
@@ -238,8 +261,9 @@ one server and has no such field. Both engines take the join's `rank_offset` and
 - **A failure after the first declare is global.** A server that refuses its declare after peers accepted theirs
   leaves them parked in a receive no trainer-side call frees, so the group aborts the trainer's half, marks **every**
   server unusable and leaves it paused, and raises `RESTART the … servers:` with the failed one first. The pause stays
-  until all are restarted; chunk 0 is not replayed. A resume that fails after a good push is retried three times, per
-  server.
+  until all are restarted; chunk 0 is not replayed. A close that fails on one server leaves every server paused too,
+  as the group cannot sync that one alone, and the raise names its reply and every server to restart. A resume that
+  fails after a good push is retried three times, per server.
 - **Not covered.** An engine-side bounded receive, a dedicated SGLang membership route and the engines' reporting of
   host and NCCL environment need image changes, so SGLang `single_group` rests on the membership probe
   (`trainers/grpo/test_sglang_membership_probe.py`). No gain over `per_server` is measured. The GPU rows of
@@ -1032,7 +1056,9 @@ fabric across nodes. The one engine-side requirement is **cuMem parity**: SGLang
 `NCCL_CUMEM_ENABLE=0` process-wide unless it is set, while the trainer's NCCL has cuMem on, and the
 mismatch fails the first cross-container buffer import (`ncclP2pImportShareableBuffer ... invalid
 argument`, then `The full weights of the ModelRunner are partially updated`).
-`docker-compose.sglang.yml` sets `NCCL_CUMEM_ENABLE=1`; keep it on a hand-run server.
+The SGLang image sets `NCCL_CUMEM_ENABLE=1` and `docker-compose.sglang.yml` passes the same default, so a server
+started from the image either way matches the trainer. A launch that sets `0`, or a server from an SGLang image
+published before Halo 1.3.1, does not: set it there.
 
 Both base compose files pass `NCCL_SOCKET_IFNAME=^docker,veth` (the vLLM file to its training service
 too): on a host running other containers NCCL otherwise enumerates their bridge and veth interfaces,
@@ -1252,6 +1278,7 @@ mismatch, SGLang cuMem) are rows of [Troubleshooting](../reference/troubleshooti
 | Every completion hangs after a trainer died mid-sync, with vLLM's `/health` still 200 and SGLang's hanging too | SIGKILL (`docker rm -f`) skipped the client's `atexit` resume, so the engine stays paused. The next trainer refuses it at startup (`is PAUSED`, or `paused or wedged` after a 60 s probe on SGLang, which has no pause route) → POST `/resume` (vLLM) or `/continue_generation` (SGLang), or restart it if that sync had already streamed part of the model. vLLM's update session unloads the model when it opens, and `/resume` then takes the engine down: restart it |
 | A server dies mid-run and the trainer goes on for minutes | Rollouts and the sync run out their timeouts first: a killed engine (`docker kill`, one server) raises 253–258 s after the fault on either engine at `rollout_connection_timeout: 180`, naming the server, and a frozen one (`docker pause`, SGLang at 2 ranks) after about 20 minutes → let it raise or stop the run, then restart the server |
 | Group formation times out, "1/2 clients joined" | A bridge network hides the rendezvous port → `network_mode: host` on both containers |
+| `POST /destroy_weights_update_group` and `POST /end_weight_update` answer `400` as a trainer connects (SGLang) | The join's clean-up asking for a group and session an earlier trainer may have left; the trainer logs `holds no weight-update group or update session` → nothing to do ([Streaming and quiesce](#streaming-and-quiesce)) |
 | First sync takes minutes, `/health` unanswered | One-time NCCL group init per server; the engine pauses mid-update → wait |
 | 400 on every rollout (vLLM) | A reasoning cap without a reasoning parser → set `VLLM_REASONING_PARSER`; otherwise rollouts return zero tokens and the run trains on all-masked batches |
 | `… hold '<marker>' … and the server parsed no call` at the second round | Wrong tool parser, or vLLM `--tool-call-parser` without `--enable-auto-tool-choice` ([parsers](#running-it)) |

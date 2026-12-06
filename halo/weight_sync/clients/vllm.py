@@ -344,11 +344,22 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._require_communicator()
 
     def destroy_remote_group(self) -> None:
+        """Never masks the caller's failure: a server that does not answer is logged by the wait, and a refusal is
+        logged with its reply."""
         try:
             with announced_wait(self.base_url, "its weight-transfer engine to shut down", CLEANUP_TIMEOUT_S):
-                self.request("POST", "/shutdown_weight_transfer_engine", retry=False, timeout=CLEANUP_TIMEOUT_S)
+                reply = self.request(
+                    "POST", "/shutdown_weight_transfer_engine", retry=False, timeout=CLEANUP_TIMEOUT_S, check=False
+                )
         except Exception as e:
             logger.debug(f"Could not shut down the weight-transfer engine of {self.base_url}: {e}")
+            return
+        if not reply.ok:
+            logger.warning(
+                f"vLLM server {self.base_url} failed to shut down its weight-transfer engine: HTTP "
+                f"{reply.status_code}, {reply.text[:300]}. Restart the server if a later join or update to it is "
+                f"refused."
+            )
 
     def abort_transport(self) -> None:
         if self._transport is not None:

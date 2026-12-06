@@ -83,7 +83,7 @@ an NCCL broadcast, and a rank cannot broadcast to itself.
 Without `EFA=1` the targets force the no-fabric recipe both compose bases default to; `EFA=1` passes `/dev/infiniband` and the fabric
 variables instead, matching a server started with its EFA overlay
 ([Rollout Servers → Servers on other nodes](../infrastructure/rollout-servers.md#servers-on-other-nodes-efa)).
-The SGLang server needs only cuMem parity on top, the compose default
+The SGLang server needs only cuMem parity on top, the image's and the compose default
 ([NCCL transport](../infrastructure/rollout-servers.md#nccl-transport-sglang)).
 
 Each server tier runs one pass per served model: the tests broadcast the trainer's own weights into
