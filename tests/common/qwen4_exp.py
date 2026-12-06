@@ -20,6 +20,7 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.external_tables import ExternalTable, named_external_tables
 from halo.models.families.qwen4_exp.forwards import patch_qwen4_exp_document_forwards
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.families.qwen4_exp.sparse_attention import QSASelection
 from halo.models.segment_markers import document_ids, segment_marker_kwargs, segment_markers_for
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
@@ -27,12 +28,6 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_SHARD_SIZE, tiny_fa
 
 EOS_TOKEN_ID = TINY_QWEN4_EXP_CONFIG["eos_token_id"]
 QSA_LAYER_IDX = TINY_QWEN4_EXP_CONFIG["layer_types"].index("full_attention")
-# The classes whose forwards the document patch replaces.
-_DOCUMENT_FORWARD_CLASSES = (
-    qwen4_exp_modeling.Qwen4ExpTextModel,
-    qwen4_exp_modeling.Qwen4ExpTextDecoderLayer,
-    qwen4_exp_modeling.Qwen4ExpTextAttention,
-)
 TINY_QWEN4_EXP_FAMILY = TINY_MOE_FAMILIES["qwen4_exp_text"]
 # Where the tiny text model's one PLE layer holds its table.
 NGRAM_TABLE_PATH = "model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -90,9 +85,12 @@ def selection_keys(selection: QSASelection, batch: int, length: int) -> torch.Te
 
 @contextlib.contextmanager
 def transformers_forwards():
-    """transformers' own forwards in place of the toolkit's document forwards, for a stock reference."""
-    patch_qwen4_exp_document_forwards()
-    installed = {cls: cls.forward for cls in _DOCUMENT_FORWARD_CLASSES}
+    """transformers' own forwards in place of the toolkit's document forwards on every class set, for a stock
+    reference."""
+    installed = {}
+    for classes in FLASH_NEXT_CLASS_SETS:
+        patch_qwen4_exp_document_forwards(classes)
+        installed |= {cls: cls.forward for cls in (classes.model, classes.layer, classes.attention)}
     for cls, forward in installed.items():
         # A checkpointing layer's replacement sits inside transformers' checkpoint wrapper.
         replacement = forward.__wrapped__ if issubclass(cls, GradientCheckpointingLayer) else forward

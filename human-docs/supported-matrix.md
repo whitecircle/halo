@@ -46,7 +46,7 @@ which no FlashAttention build runs on), except:
 | Gemma 4 | SDPA, with FlexAttention on sliding-window layers; no flash path |
 | PaliGemma / PaliGemma 2 | SDPA / `flex_attention`; a pinned flash label falls back with a warning |
 | GLM-5 Next, Step-3.7 Flash, Inkling | SDPA, chosen automatically |
-| Qwen3.8-Flash-Next | SDPA, with Halo's block-sparse kernel on the sparse layers where it can run; `full_determinism` or `HALO_QSA_KERNEL=off` takes the tiled path |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | SDPA, with Halo's block-sparse kernel on the sparse layers where it can run; `full_determinism` or `HALO_QSA_KERNEL=off` takes the tiled path |
 | DeepSeek-V4 | eager only |
 | Inkling 2 | `inkling2_relative_flex` on CUDA, chosen automatically; eager on CPU or when you pin `attn_implementation: eager` |
 | Laguna with `trust_remote_code: true` | SDPA, and a flash pin is refused |
@@ -116,7 +116,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Ling 2.0 | Yes | Yes | Yes | Ling-mini-2.0. vLLM: `ep1`, `ep2`. Both: replay at `ep2` |
 | Laguna | Yes | No (SGLang's loader asserts full coverage per call) | vLLM | Laguna-XS-2.1 on vLLM: `ep1`, `ep2`, replay at `ep2` |
 | Step-3.7 Flash | Yes | No (SGLang's loader asserts full coverage per call) | vLLM | vLLM: Step-3.7-Flash on a TP=2 server, a weight push at `ep2` and an expert-LoRA row at `ep4`; a full fine-tune at `ep4` does not fit four GPUs |
-| Mistral4, Zaya, DeepSeek-V4, Ling 3.0 and Ring's linear checkpoints | No | No | No | |
+| Mistral4, Zaya, DeepSeek-V4, Qwen4-35B-A3B, Ling 3.0 and Ring's linear checkpoints | No | No | No | |
 | GLM-5 Next | Yes | Yes | Not run | Not run: the weight-push test has rows for a tiny GLM-5 Next checkpoint on both engines, and none has run against a live server |
 | Qwen3.8-Flash-Next | Yes | Yes, from this repo's image only | Not run | On 1.3.0rc2, tiny composite checkpoints on both engines at two ranks: an exact weight push. No GRPO run on the release checkpoint |
 | Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Inkling-2-Small on this image, 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 rounds each; 5 steps per run carried gradients ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
@@ -231,6 +231,7 @@ advanced parallelism. What each family is for:
 | Qwen3.5 / Qwen3.6 MoE | Yes | Yes | No | Yes | Yes | TP up to 2; the MoE-VL checkpoints train with EP; PP takes the text tower, with `moe_balancing: none` |
 | Qwen3-Next | Yes | Yes | No | No | No | tiny models only |
 | Qwen3.8-Flash-Next | Yes | Yes | No | No | Yes | experimental, text rows: EP8 ran the LoRA and full fine-tuning recipes on the whole text tower (14 steps each), PP ran the whole text tower for 13 steps with checkpointing on, the rest runs on tiny models; full fine-tuning or LoRA; PP takes the text tower, full fine-tuning with `moe_balancing: none`; the 95 GiB n-gram table stays in host memory; `expert_parallel_size: 1` loads about 235 GiB on every GPU ([details](../agent-docs/models/qwen4_exp.md) ↗) |
+| Qwen4-35B-A3B | Yes | Yes | No | No | No | experimental, text rows; set `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`; not run on a GPU; the 38 GiB n-gram table stays in host memory; no rollout engine serves it ([details](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗) |
 | GPT-OSS | Yes | Yes | Yes | Yes | Yes | trainable attention sinks |
 | GLM-4 MoE Lite | Yes | Yes | Yes | Yes | Yes | PP on tiny models only |
 | Laguna S / XS 2.1 | Yes | Yes | No | No | Yes | ETP and PP on tiny models only; on SDPA, so use `packing`, not `padding_free` |

@@ -11,6 +11,7 @@ import requests
 import torch
 
 from halo.env import parse_flag
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
@@ -130,6 +131,11 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             MUSE_SPARK.model_types,
             f"{ENGINE_RELEASE} registers no Muse Spark class, and its transformers maps no muse_spark model_type; "
             "train it with offline GRPO, which needs no server (agent-docs/models/muse-spark.md#serving)",
+        ),
+        # Qwen4 shares Flash-Next's family spec and sync, which its spellings must not borrow.
+        **dict.fromkeys(
+            QWEN4_MOE_CLASSES.model_types,
+            f"{ENGINE_RELEASE} registers no qwen4_moe model class to load a Qwen4 update into",
         ),
     }
     # The Laguna loader registers the bias under an internal name and skips the exported hub key.

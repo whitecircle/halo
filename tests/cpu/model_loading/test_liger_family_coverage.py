@@ -52,6 +52,7 @@ RESOLVED_THROUGH_TEXT_CONFIG = {
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
     "qwen4_exp": "qwen4_exp_text",
+    "qwen4_moe": "qwen4_moe_text",
     "nemotron_h_omni": "nemotron_h",
 }
 
@@ -587,6 +588,7 @@ def test_the_fused_head_forwards_the_router_flag_where_the_head_adds_no_aux_loss
         "deepseek_v4",
         "laguna",
         "qwen4_exp_text",
+        "qwen4_moe_text",
     }
 
     # The backbone would otherwise resolve the omitted flag from the config.

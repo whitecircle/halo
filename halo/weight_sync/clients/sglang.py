@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 
 from halo.checkpoint.reading import find_checkpoint_config
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import MUSE_SPARK, QWEN4_EXP, STEP3P7
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
@@ -99,6 +100,11 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             MUSE_SPARK.model_types,
             f"{ENGINE_RELEASE} registers no Muse Spark model class; train it with offline GRPO, which needs no server "
             "(agent-docs/models/muse-spark.md#serving)",
+        ),
+        # Qwen4 shares Flash-Next's family spec and sync, which its spellings must not borrow.
+        **dict.fromkeys(
+            QWEN4_MOE_CLASSES.model_types,
+            f"{ENGINE_RELEASE} registers no qwen4_moe model class to load a Qwen4 update into",
         ),
     }
     REQUIRED_PATCHES = {

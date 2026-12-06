@@ -2,6 +2,7 @@
 """Qwen3.8-Flash-Next's document forwards (``patch_qwen4_exp_document_forwards``) through the whole tiny model, as a
 run loads it: the family patches on its config, the n-gram table attached in host memory."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 
 import halo.models.families.qwen4_exp.forwards as qwen4_exp_forwards
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from halo.models.gradient_checkpointing import install_recompute_scopes
 from halo.models.moe.expert_lora_spec import expert_target_projections
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
@@ -242,38 +244,13 @@ def _renamed_recurrent_mask(config, input_embeds, attention_mask, past_key_value
 
 
 @pytest.mark.parametrize(
-    ("module", "attribute", "replacement", "message"),
+    ("field", "replacement", "message"),
     [
-        (
-            qwen4_exp_forwards.qwen4_exp_modeling,
-            "Qwen4ExpTextDecoderLayer",
-            _RenamedDecoderLayer,
-            "re-derive it on this release's code",
-        ),
-        (
-            qwen4_exp_forwards.qwen4_exp_modeling,
-            "Qwen4ExpTextModel",
-            _UnmaskedLinearModel,
-            r"does not read the \['linear_attention'\] entries",
-        ),
-        (
-            qwen4_exp_forwards.qwen4_exp_modeling,
-            "Qwen4ExpTextPLELayer",
-            _RenamedConvPLELayer,
-            "_RenamedConvPLELayer._short_conv takes",
-        ),
-        (
-            qwen4_exp_forwards.qwen4_exp_modeling,
-            "Qwen4ExpTextGatedResidual",
-            _StreamsGatedResidual,
-            "_StreamsGatedResidual.forward takes",
-        ),
-        (
-            qwen4_exp_forwards,
-            "create_recurrent_attention_mask",
-            _renamed_recurrent_mask,
-            "_renamed_recurrent_mask takes",
-        ),
+        ("layer", _RenamedDecoderLayer, "re-derive it on this release's code"),
+        ("model", _UnmaskedLinearModel, r"does not read the \['linear_attention'\] entries"),
+        ("ple", _RenamedConvPLELayer, "_RenamedConvPLELayer._short_conv takes"),
+        ("gated_residual", _StreamsGatedResidual, "_StreamsGatedResidual.forward takes"),
+        (None, _renamed_recurrent_mask, "_renamed_recurrent_mask takes"),
     ],
     ids=[
         "renamed-argument",
@@ -283,11 +260,15 @@ def _renamed_recurrent_mask(config, input_embeds, attention_mask, past_key_value
         "renamed-mask-builder",
     ],
 )
-def test_an_upstream_change_fails_the_document_patch(monkeypatch, module, attribute, replacement, message):
+def test_an_upstream_change_fails_the_document_patch(monkeypatch, field, replacement, message):
+    """A changed class reaches the patch through its class set; the mask builder (``field`` None) through the module's
+    import."""
+    classes = QWEN4_EXP_CLASSES if field is None else replace(QWEN4_EXP_CLASSES, **{field: replacement})
     with transformers_forwards():
-        monkeypatch.setattr(module, attribute, replacement)
+        if field is None:
+            monkeypatch.setattr(qwen4_exp_forwards, "create_recurrent_attention_mask", replacement)
         with pytest.raises(RuntimeError, match=message):
-            qwen4_exp_forwards.patch_qwen4_exp_document_forwards()
+            qwen4_exp_forwards.patch_qwen4_exp_document_forwards(classes)
 
 
 if __name__ == "__main__":

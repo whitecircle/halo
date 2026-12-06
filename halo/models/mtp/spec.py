@@ -197,6 +197,8 @@ MTP_REFUSALS: dict[str, str] = {
             "minimax_m3_vl_text",
             "olmo_hybrid",
             "param2moe",
+            "qwen4",
+            "qwen4_text",
             "sarvam_mla",
             "sarvam_moe",
         ),

@@ -370,7 +370,7 @@ def test_fsdp2_matches_a_plain_run(model):
 
 @gpu_test_main(exact_world_size=1, prefix="gated_residual_kernels", partial_state=False)
 def run(ctx) -> dict:
-    patch_qwen4_exp_gated_residual()
+    patch_qwen4_exp_gated_residual(qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_block_matches_fp64_no_worse_than_upstream(dtype))

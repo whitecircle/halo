@@ -24,6 +24,7 @@ from halo.kernels.block_sparse_attention import (
 from halo.kernels.fp32_matmul import to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.selection import flash_attention_deterministic
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.row_documents import RowDocument, row_documents
 from halo.runtime.ranks import is_global_main_process
@@ -369,7 +370,7 @@ def qsa_layouts(model: nn.Module) -> set[tuple[torch.device, int, int, int, int]
             module.indexer.compress_ratio,
         )
         for module in model.modules()
-        if isinstance(module, qwen4_exp_modeling.Qwen4ExpTextAttention)
+        if isinstance(module, tuple(classes.attention for classes in FLASH_NEXT_CLASS_SETS))
     }
 
 

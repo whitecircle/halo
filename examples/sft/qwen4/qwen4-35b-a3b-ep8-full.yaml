@@ -1,0 +1,73 @@
+# Qwen4-35B-A3B (qwen4_moe, on transformers' own Qwen4 classes): EP=8 full fine-tuning SFT on
+# UltraChat 200K, one 8-GPU node. The text tower holds 35.0B parameters. The n-gram table (160,003,584 x 128, 38 GiB
+# in bf16) stays in host memory outside the module state and trains frozen: one page-cache copy per node, so keep that
+# much host RAM free beside the ranks' own. See agent-docs/models/qwen4_exp.md#qwen4-35b-a3b.
+# Launch: torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen4-35B-A3B
+text_only_model: true                 # Qwen4MoeForCausalLM; the multimodal class is refused for training
+tokenizer_subfolder: tokenizer-compat # the root tokenizer is remote code; this one is transformers' own
+# The class declares no flash support; the sparse (QSA) layers run the toolkit's block-sparse kernel on SDPA where it
+# can (HALO_QSA_KERNEL=auto), the tiled kernel elsewhere.
+attn_implementation: sdpa
+# Trainer-side bias balancing: the router has no exportable bias slot, so exported checkpoints serve without the
+# trained bias (near-tie top-k flips vs training). aux_loss, the balancing that exports, needs output_router_logits,
+# which the fused loss below refuses on this head.
+moe_balancing: bias_update_transient
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 8               # 256 routed experts -> 32/rank; one dispatch group on 8 GPUs
+fp32_router: true                     # cheap; stabilizes routing
+fp32_grad_reduce: true                # fp32 grad reduction for the replicated non-expert parameters
+# Experts stay bf16 (AdamWBF16, 6 B/param): fp32 masters plus moments would cost 16 B/param.
+
+# --- Attention & sequence ---
+# Packed rows keep their documents apart in every mixer: QSA and the PLE n-gram history and conv read seq_idx, the
+# GatedDeltaNet kernels cu_seq_lens; the packing collator emits both for this family.
+packing: true
+max_length: 8192                      # a starting point; raise after measuring free memory on the node
+liger_kernel_config:
+  fused_linear_cross_entropy: true    # no [tokens x 248k] logits; refuses output_router_logits on this head
+
+# --- Training ---
+per_device_train_batch_size: 1        # batch>1 flattens into one wider row; scale with GA
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8        # 1 x 8 x 8 GPUs = a 64-sequence effective batch
+num_train_epochs: 1.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 32
+
+# --- Checkpointing & evaluation ---
+save_steps: 1000                      # each save carries the 38 GiB table, hard-linked from the previous save
+eval_strategy: steps
+eval_steps: 300
+save_total_limit: 1
+save_only_model: true
+output_dir: checkpoints/qwen4-35b-a3b-ep8-full
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- PEFT ---
+use_peft: false
+
+# --- Tokens & chat template ---
+# The tokenizer ships <|im_end|> as eos and <|endoftext|> as pad. eos_token stays unset: the run would record it on
+# the model config, whose eos_token_id (<|endoftext|>) the PLE n-gram history resets at, and every export would carry
+# the change. The tokenizer's own template renders a "Reasoning effort is set to high." system turn and a think block
+# before every reply, empty on ultrachat's, as the release's encoder does; the export carries it.
+assistant_message_template: "<|im_start|>assistant\n"

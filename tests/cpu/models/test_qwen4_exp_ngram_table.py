@@ -8,6 +8,7 @@ import copy
 import logging
 import os
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,7 @@ from halo.model_loading.parallel.lazy_plan import WeightPlanner
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from halo.models.gradient_checkpointing import install_recompute_scopes
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
@@ -379,9 +381,8 @@ def test_an_upstream_signature_change_fails_the_patch(monkeypatch):
         def forward(self, input_ids, cache_params):
             """The forward of a release that renamed its cache argument."""
 
-    monkeypatch.setattr(qwen4_exp_forwards.qwen4_exp_modeling, "Qwen4ExpTextNGramEmbedding", _Renamed)
     with pytest.raises(RuntimeError, match="re-derive it"):
-        qwen4_exp_forwards.patch_qwen4_exp_ngram_embedding()
+        qwen4_exp_forwards.patch_qwen4_exp_ngram_embedding(replace(QWEN4_EXP_CLASSES, ngram_embedding=_Renamed))
 
 
 def test_the_lazy_ep_load_attaches_the_table_and_matches_from_pretrained(checkpoint, monkeypatch, caplog):

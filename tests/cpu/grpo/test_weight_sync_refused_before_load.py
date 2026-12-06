@@ -11,11 +11,13 @@ from unittest import mock
 
 import pytest
 
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, NEMOTRON_H, QWEN4_EXP
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config, reject_unsyncable_model
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from scripts.docs.markdown import github_slug, heading_text
 from tests.common.doc_links import require_doc_links
+from tests.common.qwen4_moe import qwen4_moe_tiny_config
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
@@ -73,11 +75,20 @@ def test_an_engine_fact_is_settled_off_the_config_too(backend):
             reject_unsyncable_config(_config(model_type), backend)
 
 
-@pytest.mark.parametrize("model_type", QWEN4_EXP.model_types)
+@pytest.mark.parametrize("model_type", sorted(set(QWEN4_EXP.model_types) - set(QWEN4_MOE_CLASSES.model_types)))
 @pytest.mark.parametrize("backend", rollout_backends())
 def test_flash_next_passes_the_construction_gate_on_both_engines(model_type, backend):
     """SGLang's padded copy of the hyper-connection mix-up weight is refused by the server preflight, not here."""
     reject_unsyncable_config(_config(model_type), backend)
+
+
+@pytest.mark.parametrize("script", [_ONLINE, _ENVIRONMENTAL], ids=["online", "environmental"])
+@pytest.mark.parametrize("text_only", [False, True], ids=["composite", "text"])
+def test_the_scripts_refuse_qwen4_before_any_data_or_load(tmp_path, script, text_only):
+    """Qwen4 shares Flash-Next's spec and classes, whose sync both engines take; no engine registers qwen4_moe."""
+    config = qwen4_moe_tiny_config()
+    with pytest.raises(ValueError, match="registers no qwen4_moe model class"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, config.text_config if text_only else config)
 
 
 @pytest.mark.parametrize("backend", rollout_backends())

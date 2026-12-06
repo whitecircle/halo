@@ -196,15 +196,15 @@ def qwen4_exp_stream_forward(
     ple_input_ids: torch.LongTensor | None = None,
     **kwargs,
 ) -> BaseModelOutputWithPast:
-    """``Qwen4ExpTextModel.forward`` (transformers ~5.26) under the toolkit's document forward, minus the embedding
-    widen; ``ple_input_ids`` feed the per-layer embeddings. Uncached rows only."""
+    """``Qwen4ExpTextModel.forward`` (transformers ~5.26; ``Qwen4MoeTextModel`` is its renamed copy) under the toolkit's
+    document forward, minus the embedding widen; ``ple_input_ids`` feed the per-layer embeddings. Uncached rows only."""
     config = self.config
     if cache is not None or use_cache:
         raise RuntimeError(
             f"{type(self).__name__} runs as a non-first pipeline stage on uncached training rows only; it was "
             f"called with a cache (cache={type(cache).__name__}, use_cache={use_cache})."
         )
-    if not document_forwards_installed():
+    if not document_forwards_installed(type(self)):
         raise RuntimeError(
             f"{type(self).__name__} is a non-first pipeline stage, whose layers read the 2-D padding mask of the "
             f"toolkit's document forwards, but those are not installed: load the model through a Halo loader, which "

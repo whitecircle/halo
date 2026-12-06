@@ -1,5 +1,6 @@
-"""The upstream Qwen3.8-Flash-Next (``qwen4_exp``) forwards the toolkit replaces at load. Each installer checks the
-upstream signatures it replaces, so a transformers release that changed one fails at load."""
+"""The upstream Qwen3.8-Flash-Next forwards the toolkit replaces at load, on each class set transformers builds the
+family from (``qwen4_exp``, ``qwen4_moe``). Each installer checks the upstream signatures it replaces, so a
+transformers release that changed one fails at load."""
 
 from __future__ import annotations
 
@@ -26,6 +27,12 @@ from halo.models.families.qwen4_exp.gated_residual import (
     warm_gated_residual,
 )
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
+from halo.models.families.qwen4_exp.releases import (
+    FlashNextClasses,
+    named_flash_next_classes,
+    reject_quantized_flash_next,
+    require_flash_next_classes,
+)
 from halo.models.families.qwen4_exp.sparse_attention import qsa_attention_forward, warm_qsa_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, set_config_field_run_scoped
@@ -44,10 +51,13 @@ _MASK_KINDS = ("indexed_attention", "linear_attention")
 
 
 def apply_qwen4_exp_patches(model_config) -> None:
-    """Stamps ``model_config`` (run-scoped) so its n-gram tables build in host memory."""
-    patch_qwen4_exp_ngram_embedding()
-    patch_qwen4_exp_document_forwards()
-    patch_qwen4_exp_gated_residual()
+    """Patch the class set ``model_config`` builds and stamp it (run-scoped) so its n-gram tables build in host memory;
+    a quantized config is refused first."""
+    reject_quantized_flash_next(model_config)
+    classes = require_flash_next_classes(model_config)
+    patch_qwen4_exp_ngram_embedding(classes)
+    patch_qwen4_exp_document_forwards(classes)
+    patch_qwen4_exp_gated_residual(classes.gated_residual)
     register_kernel_warmup(warm_qsa_kernels)
     register_kernel_warmup(warm_gated_residual)
     set_config_field_run_scoped(model_config, EXTERNAL_TABLES_STAMP, True)
@@ -72,10 +82,10 @@ def _host_table_forward(module: nn.Module, input_ids: torch.Tensor, cache, seq_i
     return module.ngram_embedding(ids).flatten(-2)
 
 
-def patch_qwen4_exp_ngram_embedding() -> None:
+def patch_qwen4_exp_ngram_embedding(classes: FlashNextClasses) -> None:
     """A :class:`HostNGramTable` in place of the ``nn.Embedding`` under the external-tables stamp, and a
     ``save_pretrained`` refusing a model holding the table. An unstamped build keeps the stock module and forward."""
-    embedding_cls = qwen4_exp_modeling.Qwen4ExpTextNGramEmbedding
+    embedding_cls = classes.ngram_embedding
     if getattr(embedding_cls.forward, _HOST_TABLE_ATTR, False):
         return
     patch = "patch_qwen4_exp_ngram_embedding"
@@ -84,7 +94,7 @@ def patch_qwen4_exp_ngram_embedding() -> None:
     )
     verify_upstream_parameters(embedding_cls.forward, ("self", "input_ids", "cache", "kwargs"), patch)
     verify_upstream_parameters(embedding_cls._shift_right_ignore_eos, ("self", "token_ids", "shift", "kwargs"), patch)
-    pretrained_cls = qwen4_exp_modeling.Qwen4ExpPreTrainedModel
+    pretrained_cls = classes.pretrained
     original_init, original_forward = embedding_cls.__init__, embedding_cls.forward
     original_save = pretrained_cls.save_pretrained
 
@@ -131,23 +141,25 @@ def patch_qwen4_exp_ngram_embedding() -> None:
         _NGRAM_TABLE_KEY_PATTERN,
     ]
     if is_global_main_process():
-        logger.info("Patched Qwen4ExpTextNGramEmbedding to hold its n-gram table in host memory")
+        logger.info("Patched %s to hold its n-gram table in host memory", embedding_cls.__name__)
 
 
-def document_forwards_installed() -> bool:
-    return getattr(qwen4_exp_modeling.Qwen4ExpTextModel.forward, _DOCUMENT_FORWARDS_ATTR, False)
+def document_forwards_installed(model_cls: type[nn.Module]) -> bool:
+    """Whether the Flash-Next text model class ``model_cls`` runs the toolkit's document forward."""
+    return getattr(model_cls.forward, _DOCUMENT_FORWARDS_ATTR, False)
 
 
 def verify_qwen4_exp_patched(model: nn.Module) -> None:
     """Raise when ``model`` holds Qwen3.8-Flash-Next modules the family patches did not shape. The patches change the
     classes and stamp the config before the model builds, so a build that skipped either (a model made from an
     unpatched config, or before the patches) keeps the stock n-gram table as a parameter and the stock forwards."""
-    if not any(isinstance(module, qwen4_exp_modeling.Qwen4ExpTextModel) for module in model.modules()):
+    class_sets = {classes for _, classes in named_flash_next_classes(model)}
+    if not class_sets:
         return
     stock_tables = [
         name
         for name, module in model.named_modules()
-        if isinstance(module, qwen4_exp_modeling.Qwen4ExpTextNGramEmbedding)
+        if isinstance(module, tuple(classes.ngram_embedding for classes in class_sets))
         and not isinstance(module.ngram_embedding, HostNGramTable)
     ]
     problems = []
@@ -157,7 +169,7 @@ def verify_qwen4_exp_patched(model: nn.Module) -> None:
             f"save would carry in full and the optimizer would train, where the config's {EXTERNAL_TABLES_STAMP} "
             f"stamp builds a host table"
         )
-    if not document_forwards_installed():
+    if not all(document_forwards_installed(classes.model) for classes in class_sets):
         problems.append(
             "the model, decoder-layer and attention forwards are transformers' own, whose QSA scores every query in "
             "a Python loop, builds a [B, 1, T, T] mask and lets packed documents leak through the per-layer embedding"
@@ -221,13 +233,11 @@ def _document_decoder_forward(
     return inject_block(hyper_input, hidden_states, injection_weights)
 
 
-def patch_qwen4_exp_document_forwards() -> None:
+def patch_qwen4_exp_document_forwards(classes: FlashNextClasses) -> None:
     """Run every uncached forward per ``seq_idx`` document with memory linear in the row length, handing layers the 2-D
     padding mask in place of upstream's ``[B, 1, T, T]`` masks. A cache, a ``use_cache`` request or a caller-built 4-D
     or per-layer-type mask keeps upstream's forwards."""
-    model_cls = qwen4_exp_modeling.Qwen4ExpTextModel
-    layer_cls = qwen4_exp_modeling.Qwen4ExpTextDecoderLayer
-    attention_cls = qwen4_exp_modeling.Qwen4ExpTextAttention
+    model_cls, layer_cls, attention_cls = classes.model, classes.layer, classes.attention
     if getattr(model_cls.forward, _DOCUMENT_FORWARDS_ATTR, False):
         return
     patch = "patch_qwen4_exp_document_forwards"
@@ -262,14 +272,12 @@ def patch_qwen4_exp_document_forwards() -> None:
         patch,
     )
     verify_upstream_parameters(
-        qwen4_exp_modeling.Qwen4ExpTextPLELayer.forward,
+        classes.ple.forward,
         ("self", "hidden_states", "input_ids", "cache", "conv_mask", "kwargs"),
         patch,
     )
-    verify_upstream_parameters(
-        qwen4_exp_modeling.Qwen4ExpTextPLELayer._short_conv, ("self", "hidden_states", "cache", "kwargs"), patch
-    )
-    verify_upstream_parameters(qwen4_exp_modeling.Qwen4ExpTextGatedResidual.forward, ("self", "hyper_input"), patch)
+    verify_upstream_parameters(classes.ple._short_conv, ("self", "hidden_states", "cache", "kwargs"), patch)
+    verify_upstream_parameters(classes.gated_residual.forward, ("self", "hyper_input"), patch)
     verify_upstream_parameters(
         create_recurrent_attention_mask,
         ("config", "inputs_embeds", "attention_mask", "cache", "past_key_values", "kwargs"),
@@ -281,7 +289,7 @@ def patch_qwen4_exp_document_forwards() -> None:
         patch,
     )
     verify_upstream_parameters(
-        qwen4_exp_modeling.Qwen4ExpTextQSAIndexer.forward,
+        classes.indexer.forward,
         ("self", "hidden_states", "position_embeddings", "attention_mask", "cache", "kwargs"),
         patch,
     )
@@ -363,4 +371,6 @@ def patch_qwen4_exp_document_forwards() -> None:
     patch_layer_forward(layer_cls, layer_forward)
     patch_layer_forward(attention_cls, attention_forward)
     if is_global_main_process():
-        logger.info("Patched the Qwen4ExpText model, decoder layer and attention forwards for per-document rows")
+        logger.info(
+            "Patched the %s model, decoder layer and attention forwards for per-document rows", model_cls.__name__
+        )
