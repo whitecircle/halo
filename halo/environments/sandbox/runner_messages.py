@@ -48,8 +48,8 @@ class ListFiles:
 
 @dataclass(frozen=True)
 class Reset:
-    """Return the working directory to ``prepared`` before the operation, writing again each of ``inputs`` that a
-    run changed."""
+    """Return the working directory to ``prepared`` before the operation, with ``inputs`` (named by normalized path)
+    the ``write_file`` inputs :meth:`~halo.environments.sandbox.workspace.Workspace.reset_to` may write again."""
 
     prepared: list[PreparedEntry]
     inputs: list[SourceFile]
