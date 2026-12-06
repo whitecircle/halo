@@ -17,7 +17,7 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md) | `qwen3_5_moe` | Yes | Yes | No | Yes ³ | Yes ⁴ | `examples/sft/qwen3_5/*-a*b-*` |
 | [Qwen3-Next](qwen3-next.md) | `qwen3_next` | Yes ¹¹ | Yes ¹¹ | No | No | No | `examples/sft/qwen3_next/*` |
 | [Qwen3.8-Flash-Next](qwen4_exp.md) | `qwen4_exp` | Yes ¹² | Yes ¹² | No | No | Yes ¹⁰ ¹³ ¹⁴ | `examples/sft/qwen4_exp/*` |
-| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²² | No | No | No ²² | `examples/sft/qwen4/*` |
+| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | No ²⁴ | `examples/sft/qwen4/*` |
 | [GPT-OSS](gpt-oss.md) | `gpt_oss` | Yes | Yes | Yes | Yes | Yes | `examples/sft/gptoss/*` |
 | [GLM-4 MoE Lite](glm4.md) | `glm4_moe_lite` | Yes | Yes | Yes | Yes ⁵ | Yes ¹³ | `examples/sft/glm4/*` |
 | [Laguna S / XS 2.1](laguna.md) | `laguna` | Yes | Yes ⁶ | No | No | Yes ¹³ | `examples/sft/laguna/*` |
@@ -41,9 +41,9 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 
 The combined modes follow the columns: EP+CP runs where EP and CP both do, EP+TP where EP and TP do, EP+ETP where ETP does; their topology rules are in [Supported combinations](../parallelism/README.md#supported-combinations). Why a family drops an axis is on its page; trainer support is in [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compatibility).
 
-LoRA adapters train under FSDP/DP and on every axis a row runs except TP, EP+TP, PP and hybrid CP, which reject them; expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H and Qwen3-Next; Muse Spark takes no expert TP.
+LoRA adapters train under FSDP/DP and on every axis a row runs except TP, EP+TP, PP and hybrid CP, which reject them; expert adapters are also refused at `expert_tp_size > 1` ([PEFT](../optimization/peft.md)). GPU rows train every MoE family's adapters under EP (`ep1` and `ep2`) and, where CP runs, EP+CP. Pure-ETP LoRA is verified on every EP family except Command A+, Inkling, Inkling 2, Mistral4, Nemotron-H, Qwen3-Next and Qwen4-35B-A3B; Muse Spark takes no expert TP.
 
-LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8) and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
+LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8) and Inkling-2-Small (over its frozen quantized experts). It also ran for 14 steps at a time on the Qwen3.8-Flash-Next release, for 30 steps at EP8 and 10 on one GPU on Qwen4-35B-A3B, and for one step on Step-3.7 Flash's experts. The other families' LoRA ran on tiny models.
 
 ¹ The tied 0.6B, 1.7B and 4B checkpoints are refused by the tie gate; 8B and up split.
 
@@ -87,7 +87,11 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)). The NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only; its recipe trains at `expert_parallel_size: 4` as a four-GPU job, which ran once for 10 steps on four B300s ([NVFP4 release](muse-spark.md#nvfp4-release)).
 
-²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. The EP and ETP cells are Flash-Next's verdicts on the same code, and no GPU run covers Qwen4 on these classes yet. Pipeline parallelism refuses the backbone until a pipeline row validates it ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
+²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. On one 8× B300 node the EP8 full fine-tuning and LoRA recipes each trained the release for 30 steps and resumed, and stock transformers 5.26.0 loads an untrained full-depth export. EP passes GPU tests on tiny models, at the release's 256 experts and top-8 too ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
+
+²³ Accepted, not claimed: the EP+ETP layer matches the reference model on a tiny model, and on Qwen4's tiny model the reentrant SFT row passes under pure ETP, but under EP+ETP the ETP partners of one DP replica picked different experts for some tokens ([Expert Tensor Parallelism → Limitations](../parallelism/expert-tensor-parallelism.md#limitations)).
+
+²⁴ Pipeline parallelism refuses Qwen4's backbone, `Qwen4MoeTextModel`, which no PP family spec claims.
 
 ## MoE knobs
 

@@ -111,7 +111,7 @@ The mode holds an **export contract**: `bias_update` is accepted only where the 
 | GLM-4, Laguna, GLM-5 Next, Inkling, Inkling 2, DeepSeek-V4, Step-3.7, Nemotron-H, Muse Spark | `gate.e_score_correction_bias` (Laguna's hub spelling: `experts.e_score_correction_bias`) |
 | Bailing / Ling | The hub gate's persistent `expert_bias`, adopted whole, with no side-buffer fallback |
 | LFM-2 | The block's `expert_bias`, materialized with `use_expert_bias` flipped on for the export |
-| Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE | None — `bias_update_transient` only |
+| Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Qwen4, Mistral4, Cohere2 MoE | None — `bias_update_transient` only |
 | Gemma 4 | None, and no balancing route at all ([below](#gemma-4-has-no-balancing-path)) |
 
 The contract is checked on the enabled tree, not the class declaration: a renamed upstream slot, or one already FSDP-sharded as a DTensor, falls back to the side-buffer and `bias_update` then raises. Bailing has no fallback at all (`_supports_transient_balancing_bias = False`). A family on a weight-sync client's `DROPPED_BALANCING_BIAS_MODEL_TYPES` (Laguna on vLLM) warns, naming that client's `ENGINE_RELEASE`, that the engine's loader skips the exported key, so a copy served there never routes on the trained bias.
