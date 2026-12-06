@@ -15,7 +15,13 @@ from accelerate import PartialState
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
 from torch import nn
-from transformers import TrainerCallback
+from transformers import (
+    Idefics2Config,
+    Idefics2ForConditionalGeneration,
+    Idefics3Config,
+    Idefics3ForConditionalGeneration,
+    TrainerCallback,
+)
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -482,15 +488,17 @@ def test_a_backbone_that_does_not_return_the_handed_features_is_refused(tmp_path
 
 
 def test_input_ids_by_position_still_take_the_policys_features(tmp_path):
-    """LLaVA-NeXT's and Granite 4 Vision's roots pass input_ids to the backbone by position and the pixels by keyword;
-    the reference still reads the policy's features and scores as a second encode would."""
+    """LLaVA-NeXT's and Granite 4 Vision's roots pass every argument before pixel_values by position and the pixels by
+    keyword; the reference still reads the policy's features and scores as a second encode would."""
     trainer, features, (ids, mask, _, vision_inputs) = _recorded_policy_pass(tmp_path)
     backbone = hidden_state_backbone(trainer.model)
+    before_pixels = list(inspect.signature(backbone.forward).parameters).index("pixel_values")
+    positional = [ids, mask, *[None] * (before_pixels - 2)]
     with torch.no_grad(), trainer._reference_policy():
-        expected = backbone(ids, attention_mask=mask, **vision_inputs).last_hidden_state
+        expected = backbone(*positional, **vision_inputs).last_hidden_state
     encodes = _counted_encodes(trainer)
     with torch.no_grad(), trainer._reference_policy(), features.replaying():
-        replayed = backbone(ids, attention_mask=mask, **vision_inputs).last_hidden_state
+        replayed = backbone(*positional, **vision_inputs).last_hidden_state
     assert encodes == [], "the reference encoded the images again"
     assert torch.equal(replayed, expected)
 
@@ -555,6 +563,56 @@ def test_q_and_v_targets_reach_a_pixtral_or_siglip_tower_by_suffix(caplog, famil
     assert "an adapter sits on" in caplog.text and "vision_tower" in caplog.text, caplog.text
     language_only = LoraConfig(r=2, lora_alpha=4, target_modules=r".*language_model.*\.(q_proj|v_proj)")
     assert build_reference_image_features(get_peft_model(tiny_family_model(family), language_only)) is not None, tower
+
+
+def _tiny_idefics(version: int) -> nn.Module:
+    torch.manual_seed(0)
+    text = {"vocab_size": 128, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2}
+    text |= {"num_attention_heads": 4, "num_key_value_heads": 2}
+    vision = {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 4}
+    vision |= {"image_size": 28, "patch_size": 14}
+    if version == 2:
+        perceiver = {"hidden_size": 32, "resampler_n_latents": 4, "resampler_depth": 1, "resampler_n_heads": 2}
+        perceiver |= {"resampler_head_dim": 8, "num_key_value_heads": 1}
+        config = Idefics2Config(
+            vision_config=vision, text_config={"model_type": "mistral", **text}, perceiver_config=perceiver
+        )
+        return Idefics2ForConditionalGeneration(config)
+    config = Idefics3Config(vision_config=vision, text_config={"model_type": "llama", **text}, scale_factor=2)
+    return Idefics3ForConditionalGeneration(config)
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_saved_connector_keeps_the_second_encode(caplog, version):
+    """Idefics2's and Idefics3's projector is their connector, which no tower or projector name spells. Saved beside
+    adapters kept on the language model, it changes with the adapters off, so the reference encodes again; the same
+    adapters and a saved head install."""
+    language_only = r".*text_model.*\.(q_proj|v_proj)"
+    saved = LoraConfig(r=2, lora_alpha=4, target_modules=language_only, modules_to_save=["connector"])
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        assert build_reference_image_features(get_peft_model(_tiny_idefics(version), saved)) is None
+    assert "an adapter sits on base_model.model.model.connector," in caplog.text, caplog.text
+    head = LoraConfig(r=2, lora_alpha=4, target_modules=language_only, modules_to_save=["lm_head"])
+    assert build_reference_image_features(get_peft_model(_tiny_idefics(version), head)) is not None
+
+
+def test_a_backbone_naming_no_language_model_installs_nothing(caplog):
+    """Where get_decoder() answers the multimodal model itself, nothing tells the image path from the text path, so
+    the reference encodes again."""
+    adapted = get_peft_model(_tiny_idefics(3), LoraConfig(r=2, lora_alpha=4, target_modules=r".*text_model.*\.q_proj"))
+    backbone = hidden_state_backbone(adapted)
+    backbone.get_decoder = lambda: backbone
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        assert build_reference_image_features(adapted) is None
+    assert "names no language model apart from itself" in caplog.text, caplog.text
+
+
+def test_mlp_targets_reach_idefics2s_connector(caplog):
+    """Idefics2's connector projects through gate_proj, up_proj and down_proj, so MLP targets adapt it too."""
+    mlp = LoraConfig(r=2, lora_alpha=4, target_modules=["gate_proj", "up_proj", "down_proj"])
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        assert build_reference_image_features(get_peft_model(_tiny_idefics(2), mlp)) is None
+    assert "an adapter sits on base_model.model.model.connector.modality_projection" in caplog.text, caplog.text
 
 
 def test_a_backbone_that_takes_no_features_installs_nothing(tmp_path, caplog):

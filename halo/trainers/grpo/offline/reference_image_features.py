@@ -1,6 +1,6 @@
 """The image features a reference scored with the adapters off takes from the policy pass over the same batch, so its
-forward skips the image encoder. They match only where no adapter or saved module sits on a tower or projector and no
-dropout runs there in the policy pass."""
+forward skips the image encoder. They match only where every adapter and saved module sits in the language model or the
+head and no dropout runs in the image path, the multimodal model outside its language model, in the policy pass."""
 
 import inspect
 import logging
@@ -13,7 +13,7 @@ from peft.utils.other import AuxiliaryTrainingWrapper
 from torch import nn
 from transformers.utils import ModelOutput
 
-from halo.models.introspection.module_tree import hidden_state_backbone, media_module_names
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -38,15 +38,24 @@ def _uses_dropout(module: nn.Module) -> bool:
     return any(isinstance(rate := getattr(module, name, None), float) and rate > 0 for name in _DROPOUT_RATE_ATTRS)
 
 
-def _find_adapted_media_module(model: nn.Module, media: list[str]) -> str | None:
-    """The first adapter layer or saved-module wrapper inside a tower or projector, which disabling the adapters
-    changes."""
-    for name, module in model.named_modules():
-        if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper)) and any(
-            name == tower or name.startswith(f"{tower}.") for tower in media
-        ):
-            return name
-    return None
+def _within(name: str, prefix: str) -> bool:
+    return not prefix or name == prefix or name.startswith(f"{prefix}.")
+
+
+def _named_image_path(model: nn.Module, multimodal_model: nn.Module) -> list[tuple[str, nn.Module]] | None:
+    """The modules of ``multimodal_model`` outside its language model, by their full names in ``model``: every module
+    ``get_image_features`` can run, whatever the family names its towers, projectors and connectors. ``None`` where the
+    multimodal model names no language model apart from itself."""
+    names = {id(module): name for name, module in model.named_modules()}
+    language_model = names.get(id(multimodal_model.get_decoder()))
+    root = names[id(multimodal_model)]
+    if language_model is None or language_model == root:
+        return None
+    return [
+        (name, module)
+        for name, module in model.named_modules()
+        if _within(name, root) and not _within(name, language_model)
+    ]
 
 
 def _log_second_encode(reason: str) -> None:
@@ -61,8 +70,8 @@ class ReferenceImageFeatures:
     new tensor on every forward. A family whose forward returns no ``image_outputs`` keeps the second encode from its
     first image forward on."""
 
-    def __init__(self, multimodal_model: nn.Module, media: list[nn.Module]):
-        self._media = media
+    def __init__(self, multimodal_model: nn.Module, image_path: list[nn.Module]):
+        self._image_path = image_path
         self._pixel_position = list(inspect.signature(multimodal_model.forward).parameters).index("pixel_values")
         self._kept: list[tuple[torch.Size, ModelOutput]] = []
         self._handed: ModelOutput | None = None
@@ -74,10 +83,10 @@ class ReferenceImageFeatures:
 
     @contextmanager
     def recording(self) -> Iterator[None]:
-        """Keeps nothing while dropout runs in a tower or projector, as the reference's encode would then differ."""
+        """Keeps nothing while dropout runs in the image path, as the reference's encode would then differ."""
         self._kept = []
         self._recording = self._returns_features and not any(
-            module.training and _uses_dropout(module) for tower in self._media for module in tower.modules()
+            module.training and _uses_dropout(module) for module in self._image_path
         )
         try:
             yield
@@ -149,15 +158,21 @@ def build_reference_image_features(model: nn.Module) -> ReferenceImageFeatures |
     reference encodes the images again and returns ``None``. ``model`` is the unwrapped policy, adapters included. Reads
     the module tree and signatures only, so every rank reaches the same verdict."""
     multimodal_model = hidden_state_backbone(model)
-    media = media_module_names(model)
-    adapted = _find_adapted_media_module(model, media)
     if multimodal_model is None or "mm_encoder_outputs" not in inspect.signature(multimodal_model.forward).parameters:
-        reason = f"{type(multimodal_model).__name__} takes no mm_encoder_outputs"
+        _log_second_encode(f"{type(multimodal_model).__name__} takes no mm_encoder_outputs")
+        return None
+    image_path = _named_image_path(model, multimodal_model)
+    adapted = next(
+        (name for name, module in image_path or [] if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper))),
+        None,
+    )
+    if image_path is None:
+        reason = f"{type(multimodal_model).__name__} names no language model apart from itself"
     elif adapted is not None:
-        reason = f"an adapter sits on {adapted}, which the reference turns off"
+        reason = f"an adapter sits on {adapted}, outside the language model, and the reference turns it off"
     else:
         if is_global_main_process():
             logger.info("The reference takes the policy's image features and skips the image encoder.")
-        return ReferenceImageFeatures(multimodal_model, [model.get_submodule(name) for name in media])
+        return ReferenceImageFeatures(multimodal_model, [module for _, module in image_path])
     _log_second_encode(reason)
     return None
