@@ -175,6 +175,12 @@ custom trainers, add an `assert_rank_uniform` call (`halo.runtime.consensus`) at
 pass `tuple(t.shape)` to compare a shape, and `strict=True` to raise instead of warn. Halo itself
 calls it nowhere.
 
+Identical inputs do not make identical activations on Qwen3.5/3.6 MoE: its GatedDeltaNet layers run
+whole on every TP rank, on fla kernels each rank tunes for itself, so a router near a tie can send a
+token to other experts on one TP partner. Each partner keeps its own route, and the next sharded
+attention sums heads computed from the two versions of that token. The exposure is the same as
+ETP's ([Expert Tensor Parallelism → Limitations](expert-tensor-parallelism.md#limitations)).
+
 ## Local-shard linears
 
 Every TP linear of either mechanism computes `F.linear` on its local shards (`weight.to_local()`)

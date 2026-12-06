@@ -190,7 +190,7 @@ The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-Each shipped example also ran 16 rounds against the server image built at `b03c413` (`halo:vllm-0.34.0rc1.dev1133`) on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 from the 1.3.0 Blackwell image with this branch's tree. The containers ran offline on a local copy of WebInstruct-verified's parquet.
+Each shipped example also ran 16 rounds against `halo:vllm-0.34.0rc1.dev1133` on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 on the 1.3.0 Blackwell image. The containers ran offline on a local copy of WebInstruct-verified's parquet.
 
 The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
 

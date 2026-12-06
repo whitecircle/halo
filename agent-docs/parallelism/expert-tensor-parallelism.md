@@ -230,6 +230,16 @@ The rank layout, the DP-rank-sharded dataloader and the ETP-leader rollout broad
 identical. **Nothing asserts this at runtime**: a custom data path that bypasses those would sum
 unrelated tokens with no error.
 
+Identical batches do not make identical routing. Each partner routes its own copy of the MoE input,
+and fla's Triton autotuners pick a kernel config per rank by timing the first call of each key; two
+configs can round a Gated DeltaNet or Kimi Delta Attention output apart, and a router near a tie then
+picks another expert on one partner. That token gets one partner's share of one expert and the other's
+share of another, a third or more of its MoE output away from any route the router can take. Partners
+read every key already in the Triton cache alike ([`TRITON_CACHE_DIR`](../reference/configuration-reference.md#environment-variables)),
+so the keys a run tunes cold are exposed: a fresh or read-only cache, and each new sequence-length
+bucket. This applies to pure ETP, EP+ETP and ETP in PP stages on Qwen3.5/3.6 MoE, Qwen3-Next,
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and GLM-5 Next; nothing detects it at runtime.
+
 ## Troubleshooting
 
 - "Node-local EP group size (N) cannot exceed the NVLink domain (M)": `ep_size * expert_tp_size`

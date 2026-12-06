@@ -60,8 +60,8 @@ A save is safe to interrupt: `save_total_limit` never deletes a checkpoint
 before its successor is complete. LoRA runs restore the adapters onto the base,
 and MoE router-balancing state is restored automatically. Checkpoints from Halo
 1.1.0 and later resume on this release; merge a sharded EP save first. A PP
-checkpoint saved at a `pipeline_parallel_size` of 3 or more by an earlier release
-can hold a layer split the default no longer computes: resume it with the
+checkpoint that Halo 1.3.0 or earlier saved at a `pipeline_parallel_size` of 3
+or more can hold a layer split other than the default's: resume it with the
 `pipeline_split` the error prints.
 `load_best_model_at_end` is refused on a full fine-tune under CP, on an MoE with
 EP layers, and under TP with several replicas

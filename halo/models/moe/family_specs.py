@@ -342,8 +342,7 @@ INKLING2_PRE_524_ATTENTION_NAMES = {
     "gate_proj": "o_proj.gate_proj",
 }
 # A whole decoder-layer attention path (PEFT's ``base_model.model.`` prefix optional), under the composite's
-# ``language_model`` or the text class's ``model``: the vision tower's ``self_attn.{q,k,v}_proj`` stay plain linears
-# on 5.24.
+# ``language_model`` or the text class's ``model``: the vision tower's ``self_attn.{q,k,v}_proj`` stay plain linears.
 _INKLING2_DECODER_ATTENTION = re.compile(
     r"(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?layers\.\d+\.self_attn\.(\w+)"
 )
