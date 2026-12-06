@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  Dec 1–10 · $400k in prizes ($250k in cash) · $5M in compute and API credits
+  Dec 1–13 · $400k in prizes ($250k in cash) · $5M in compute and API credits
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@ The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are t
 | When | What |
 |---|---|
 | Dec 1 | The competition opens |
-| Dec 10, 11:59 PM CET (10:59 PM UTC) | Cutoff. Your final code must be in your public fork before this time |
-| Dec 11–17 | We rerun and judge every submission |
-| Dec 18 | Winners are announced |
+| Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC) | Cutoff. Your final code must be in your public fork before this time |
+| Dec 14–20 | We rerun and judge every submission |
+| Dec 21 | Winners are announced |
 
-You do not have to be around for all ten days. What counts is that your final code is in your public fork, and runs, before the cutoff.
+You do not have to be around for all thirteen days. What counts is that your final code is in your public fork, and runs, before the cutoff.
 
 ## Changes since Dec 1
 
@@ -65,6 +65,8 @@ The branch can gain commits while the competition runs. Each line names a change
 - Dec 6, 05:19: a note on the Dec 2, 07:57 fix for Hopper GPUs. At 11:22 that day the PyTorch kernel began to run with autocast off, since under bf16 autocast it returned `dq` and `dk` in the wrong precision. If you merged the branch's tip between 07:57 and 11:22 on Dec 2 and train Qwen3.5, Qwen3.6, Qwen3-Next, Qwen3.8-Flash-Next or Ring-mini-linear-2.0 on H100 or H200, merge the tip again and move `base_commit` to it. This commit also corrects four earlier lines: two carried a time a few minutes off their commit, the Dec 5, 05:03 line said no 99 KiB card had run the new tiles when the reporter's run was already posted, and the Dec 5, 23:06 line gave a whole-run time as the sliding layers' speedup.
 - Dec 6, 05:36: two follow-ups to the Dec 6, 02:58 fixes, from the same pull request. `rejection_sample.py` now stops at a failed output write also when the reward model is slower than generation; before, it scored every queued hypothesis first. The error for a `router_balancing_biases.pt` that does not load gives the cause in one line. No kit file changed, so a result you measured stays valid and you do not have to merge.
 - Dec 6, 19:28: three changes. One kit file changed: the kit's CPU pin no longer stops a run when a thread exits before it is pinned (`scripts/benchmarks/reference/preparation.py`). The kit now differs from the branch's earlier tips, so if you merge the tip, move `base_commit` to it and measure again, as after every merge. You do not have to merge. Gemma 4 26B-A4B and 31B: the shipped SFT, DPO, SMPO, self-distillation and offline GRPO recipes now pin `jinja-templates/gemma4/gemma4-chat.jinja`, which opens every non-thinking model turn with the closed thought channel the served model answers after ([#433](https://github.com/whitecircle/halo/issues/433), [Gemma 4](agent-docs/models/gemma4.md#training-chat-template)). With those recipes your training text changes by four tokens per model turn, a dataset you preprocessed under the stock template has to be preprocessed again, and a run resumed from an older checkpoint trains on the new text from that step. To keep the stock template, remove the `chat_template` and `force_chat_template` lines from your copy of the recipe. The reference benchmarks' Gemma 4 rows stay on the stock template, so their losses do not move; the rows that render their data at launch log one warning that names the template. Environment GRPO: a program that nests directories past the path-length limit no longer breaks the session's later turns, a reset writes back an input passed as `./data.txt` or one under a directory the program made unreadable, the Qwen3.8 effort template renders `reasoning_effort: high`, where it raised, and a Qwen3.8-27B code-contests recipe is new ([Sandbox](agent-docs/training-methods/async-grpo/environments/sandbox.md)).
+- Dec 6, 20:02: the cutoff is Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). We rerun and judge every submission Dec 14–20 and announce the winners on Dec 21. This file, AGENTS.md, the setup script's closing message and the manifest's comment say the same.
+- Dec 6, 22:11: the lines dated Dec 6, 04:02 to 19:28 above arrived with this push, after the 20:02 line. Read them if you last looked at this list before now.
 
 ## Set up
 
@@ -267,7 +269,7 @@ Before the cutoff:
 2. For a post-training track, make your HuggingFace model and datasets public, with cards that say they are for the White Circle Halo Competition. Post about the project on X with a link to your writeup, and put the post's address in `finetune.post`.
 3. If you skipped the fork at setup, run the setup script again. Then push the branch with your final code and the filled manifest to your public fork (`git push public <branch>`).
 
-Push well before 11:59 PM CET on Dec 10, and push nothing after it, to GitHub or to HuggingFace. The date written in a commit does not count.
+Push well before 11:59 PM PT on Dec 13 (7:59 AM UTC on Dec 14), and push nothing after it, to GitHub or to HuggingFace. The date written in a commit does not count.
 
 Nothing checks the manifest for you while the competition runs. Read it once more before the cutoff: a misspelled track ID or a field of the wrong type is found only when we judge.
 
