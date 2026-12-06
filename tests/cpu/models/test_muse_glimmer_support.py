@@ -435,7 +435,7 @@ def test_an_image_row_renders_expands_and_masks_its_placeholders():
     history, images = extract_conversation_images(row)
     text = render_vlm_training_text(processor, tokenizer, history, frozenset({tokenizer.eos_token_id}))
     assert text.count("<|patch|>") == 1
-    batch = run_vlm_processor(processor, [text], [images])
+    batch = run_vlm_processor(processor, [text], [[image.pixels for image in images]])
     ids = batch["input_ids"][0].tolist()
     merged = int(batch["image_grid_thw"].prod()) // 4
     start, end = ids.index(processor.image_start_token_id), ids.index(processor.image_end_token_id)

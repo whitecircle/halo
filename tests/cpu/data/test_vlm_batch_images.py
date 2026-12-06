@@ -96,7 +96,7 @@ def _row(digit: int, *, images: int = 1) -> dict:
             {"role": "assistant", "content": [{"type": "text", "text": f"The digit is {digit} ."}]},
         ]
     )
-    return {"history": history, "images": row_images}
+    return {"history": history, "images": [image.pixels for image in row_images]}
 
 
 def _sft_collator(processor: Gemma3Processor) -> VLMDataCollator:
