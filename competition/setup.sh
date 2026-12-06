@@ -393,7 +393,7 @@ Ready. Your private copy is in $PWD, on the branch "$(git symbolic-ref --short -
   Work on "work", or on any branch that starts from "$BRANCH".
   Push often (git push -u origin work). The app copies your pushed branches about every 30 minutes,
   and its record shows when it first saw your work. It sends no reply.
-  Before Dec 10, 11:59 PM CET, push your final code to your public fork (git push public work),
+  Before Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC), push your final code to your public fork (git push public work),
   with competition/submission.yaml filled in and competition/SUBMISSION.md written.
 DONE
 if [ "$fork" = later ]; then

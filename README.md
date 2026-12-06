@@ -4,7 +4,7 @@
 </p>
 
 <p align="center">
-  Dec 1–10 · $400k in prizes ($250k in cash) · $5M in compute and API credits
+  Dec 1–13 · $400k in prizes ($250k in cash) · $5M in compute and API credits
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@ The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are t
 | When | What |
 |---|---|
 | Dec 1 | The competition opens |
-| Dec 10, 11:59 PM CET (10:59 PM UTC) | Cutoff. Your final code must be in your public fork before this time |
-| Dec 11–17 | We rerun and judge every submission |
-| Dec 18 | Winners are announced |
+| Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC) | Cutoff. Your final code must be in your public fork before this time |
+| Dec 14–20 | We rerun and judge every submission |
+| Dec 21 | Winners are announced |
 
-You do not have to be around for all ten days. What counts is that your final code is in your public fork, and runs, before the cutoff.
+You do not have to be around for all thirteen days. What counts is that your final code is in your public fork, and runs, before the cutoff.
 
 ## Changes since Dec 1
 
@@ -61,6 +61,7 @@ The branch can gain commits while the competition runs. Each line names a change
 - Dec 5, 05:03: two more fixes are in ahead of their pull requests on `main`. Neither changes a file the reference benchmarks hash, so a result you measured stays valid and you do not have to merge. A Gemma 4 with an audio tower (E2B, E4B) loads: the tower takes eager attention alone, so it now builds on eager while the rest of the model keeps the run's attention ([#411](https://github.com/whitecircle/halo/issues/411)). We checked this on a tiny model; the real E2B and E4B weights have not run here. On a GPU with 99 KiB of shared memory per block (compute capability 12.x, such as an RTX PRO 6000), Gemma 4's sliding layers take FlexAttention tiles sized for it, where the first step failed in the kernel launch ([#412](https://github.com/whitecircle/halo/issues/412)). B200 and B300 keep the tiles they had. No run on a 99 KiB card stands behind the new tiles yet, so a note in the issue on what you see helps.
 - Dec 5, 22:57: a preview at 1 repeat per side now ends with a `[preview] raw gain` line, the geometric mean of the per-point ratios, where it printed no overall number. It is still never a result: one launch a side has no noise margin, `compare.py report` prints no result block, and the judged minimum stays 3 repeats (2 for the four rows listed below). No kit file changed, so a result you measured stays valid and you do not have to merge. Also: the reporter of [#411](https://github.com/whitecircle/halo/issues/411) and [#412](https://github.com/whitecircle/halo/issues/412) ran both fixes from the Dec 5 line above on real hardware. Gemma 4 E2B with its audio tower loads and trains on an H200, and on an RTX PRO 6000 the sliding layers train on the new tiles about 3.5 times faster than with `HALO_FLEX_SLIDING=0`, at the same loss.
 - Dec 6, 02:58: seven more fixes are in ahead of their pull request on `main` ([#434](https://github.com/whitecircle/halo/pull/434)). None changes a file the reference benchmarks hash, so a result you measured stays valid and you do not have to merge. `score.py` and `rejection_sample.py` stop at a failed output write, where `score.py` went on and exited 0, and both resume over an output file with a torn last line or no content ([#424](https://github.com/whitecircle/halo/issues/424), [#425](https://github.com/whitecircle/halo/issues/425)). A veto judge's quote of a whole `key: value` argument line counts as evidence, and a completion with no visible answer reaches the judge as the no-answer note ([#422](https://github.com/whitecircle/halo/issues/422), [#427](https://github.com/whitecircle/halo/issues/427)). `merge_models.py` refuses a `--tokenizer_source` with no `config.json` before it writes anything ([#426](https://github.com/whitecircle/halo/issues/426)). The disk check before a checkpoint bills an expert-LoRA save under expert parallelism at the size of the gathered file ([#423](https://github.com/whitecircle/halo/issues/423)). `convert_to_bf16.py` on a full checkpoint warns when a `bias_update_transient` bias is left out of the export ([#428](https://github.com/whitecircle/halo/issues/428)).
+- Dec 6, 20:02: the cutoff is Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). We rerun and judge every submission Dec 14–20 and announce the winners on Dec 21. This file, AGENTS.md, the setup script's closing message and the manifest's comment say the same.
 
 ## Set up
 
@@ -256,7 +257,7 @@ Before the cutoff:
 2. For a post-training track, make your HuggingFace model and datasets public, with cards that say they are for the White Circle Halo Competition. Post about the project on X with a link to your writeup, and put the post's address in `finetune.post`.
 3. If you skipped the fork at setup, run the setup script again. Then push the branch with your final code and the filled manifest to your public fork (`git push public <branch>`).
 
-Push well before 11:59 PM CET on Dec 10, and push nothing after it, to GitHub or to HuggingFace. The date written in a commit does not count.
+Push well before 11:59 PM PT on Dec 13 (7:59 AM UTC on Dec 14), and push nothing after it, to GitHub or to HuggingFace. The date written in a commit does not count.
 
 Nothing checks the manifest for you while the competition runs. Read it once more before the cutoff: a misspelled track ID or a field of the wrong type is found only when we judge.
 
