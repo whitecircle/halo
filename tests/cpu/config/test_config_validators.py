@@ -314,7 +314,7 @@ def test_distill_jsd_beta_with_a_loss_reading_it_builds(loss, beta):
 
 @pytest.mark.parametrize("beta", [0.0, 1.0])
 def test_uld_hybrid_refuses_a_jsd_beta_at_either_endpoint(beta):
-    """At 0 or 1 the matched term is a KL over a subset of entries, below zero off the teacher."""
+    """At 0 or 1 the matched term is a KL over a subset of entries, lowest away from the teacher and below zero there."""
     with pytest.raises(ValueError, match=r"uld_hybrid takes distill_jsd_beta strictly between 0 and 1"):
         TeacherDistillationConfig(**_CPU_OK, distill_loss="uld_hybrid", distill_jsd_beta=beta)
 

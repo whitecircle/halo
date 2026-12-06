@@ -371,9 +371,9 @@ class TeacherDistillationConfig(
         if self.distill_loss == "uld_hybrid" and self.distill_jsd_beta in (0.0, 1.0):
             raise ValueError(
                 f"distill_loss: uld_hybrid takes distill_jsd_beta strictly between 0 and 1, got {self.distill_jsd_beta}. "
-                f"At 0 or 1 its matched term is a KL over the matched entries alone, not renormalized, so it is not "
-                f"zero at the teacher and can go below zero: the student gains by moving its matched mass off the "
-                f"teacher's. Set a β inside (0, 1), such as the default 0.5."
+                f"At 0 or 1 its matched term is a KL over the matched entries alone, not renormalized: it is zero at "
+                f"the teacher but not lowest there, and goes below zero as the student moves mass onto the matched "
+                f"entries (at 0) or off them (at 1). Set a β inside (0, 1), such as the default 0.5."
             )
         require_finite(owner, ge=0, le=1, **present(distill_uld_matched_weight=self.distill_uld_matched_weight))
         if self.distill_loss != "uld_hybrid":
