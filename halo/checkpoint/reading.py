@@ -32,7 +32,14 @@ from halo.checkpoint.format import (
     index_declares_ep_shards,
 )
 
-SAFETENSORS_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
+# The float dtypes a value reads from directly, by safetensors header name.
+SAFETENSORS_FLOAT_TORCH_DTYPES: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+}
+SAFETENSORS_FLOAT_DTYPES = frozenset(SAFETENSORS_FLOAT_TORCH_DTYPES)
 FP8_HEADER_DTYPE = "F8_E4M3"
 # Sizes feed warn-only preflights, so an unknown spelling falls back to bf16-sized rather than aborting a conversion.
 _SAFETENSORS_DTYPE_BYTES = {

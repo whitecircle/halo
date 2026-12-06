@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from halo.kernels.fp32_matmul import to_autocast_dtype
 from halo.kernels.lowp.quantization import fake_quant
 from halo.kernels.lowp.spec import QuantFormat
 
@@ -29,7 +30,10 @@ def _fake_quant_contraction_axis(t: torch.Tensor, quant_format: QuantFormat) -> 
 def lowp_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, quant_format: QuantFormat
 ) -> torch.Tensor:
-    """Fake-quantized every call, as a dense FSDP2 weight's ``_version`` does not track the sharded update."""
+    """Fake-quantized every call, as a dense FSDP2 weight's ``_version`` does not track the sharded update. Under
+    autocast the weight is quantized from its autocast-dtype copy, the copy FSDP2's ``param_dtype`` and the expert GEMMs
+    quantize, so ``quantize_to_lowp`` reproduces every path from one compute dtype."""
+    (weight,) = to_autocast_dtype(weight)
     return F.linear(
         _fake_quant_contraction_axis(x, quant_format), _fake_quant_contraction_axis(weight, quant_format), bias
     )

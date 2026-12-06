@@ -1,6 +1,6 @@
 """Quantize a bf16/fp32 checkpoint to a block-scaled low-precision checkpoint (mxfp8 / mxfp4 / nvfp4), scoped to
-exactly the weights the QAT forward quantized, with its ``block_scaled`` manifest or, for a serving engine, in the
-compressed-tensors layout."""
+exactly the weights the QAT forward quantized and from the compute-dtype copy it quantized, with its ``block_scaled``
+manifest or, for a serving engine, in the compressed-tensors layout."""
 
 from __future__ import annotations
 
@@ -9,18 +9,28 @@ import logging
 import math
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from operator import itemgetter
 from typing import get_args
 
 import torch
+from huggingface_hub.errors import StrictDataclassError
 
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.config_export import write_config_json
-from halo.checkpoint.format import SAFETENSORS_METADATA, SAFETENSORS_WEIGHTS_FILE
+from halo.checkpoint.format import (
+    MERGED_ADAPTER_CONFIG_DIR,
+    RESUME_ADAPTER_DIR,
+    SAFETENSORS_METADATA,
+    SAFETENSORS_WEIGHTS_FILE,
+    TRAINING_ARGS_FILE,
+)
+from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
+    SAFETENSORS_FLOAT_TORCH_DTYPES,
     checkpoint_shard_files,
     detect_model_types,
     iter_checkpoint_shard_entries,
@@ -36,7 +46,11 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
     compressed_tensors_targets,
     reject_ambiguous_targets,
 )
-from halo.checkpoint.tools.offline_export import copy_checkpoint_aux_files, reject_in_place_conversion
+from halo.checkpoint.tools.offline_export import (
+    copy_checkpoint_aux_files,
+    reject_in_place_conversion,
+    reject_quantized_source,
+)
 from halo.checkpoint.writing import remove_stale_checkpoint_files, write_merged_index
 from halo.kernels.lowp.linear import DENSE_CONTRACTION_AXIS
 from halo.kernels.lowp.quantization import (
@@ -46,10 +60,27 @@ from halo.kernels.lowp.quantization import (
     dequantize,
     nvfp4_global_scale,
 )
-from halo.kernels.lowp.spec import LOWP_RECIPES, MLP_PROJECTIONS, LowpSpec, kept_block_indices
-from halo.models.introspection.module_tree import decoder_layer_index, decoder_layer_stack_prefix
-from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS
-from halo.models.moe.family_specs import experts_container_attrs, find_moe_family_spec, per_expert_layouts
+from halo.kernels.lowp.spec import (
+    LOWP_RECIPES,
+    MLP_PROJECTIONS,
+    LowpSpec,
+    is_dense_mlp_projection,
+    kept_block_indices,
+)
+from halo.model_loading.checkpoint_keys import build_key_plan
+from halo.model_loading.dtype import resolve_training_dtype
+from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
+from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
+from halo.models.introspection.config_access import text_config
+from halo.models.introspection.module_tree import decoder_layer_index, decoder_layer_stack_prefix, text_backbone_prefix
+from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS, ExpertLayoutKind
+from halo.models.moe.family_specs import (
+    MoEFamilySpec,
+    experts_container_attrs,
+    find_moe_family_spec_for_config,
+    per_expert_layouts,
+    shared_expert_attrs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,15 +99,75 @@ DEFAULT_EXCLUDE = (
     r"|vision_tower|vision_model|visual|multi_modal_projector)"
 )
 # Round-trip dequant relerr --verify accepts: the format's own error (mxfp8 ~0.02-0.05, nvfp4 ~0.08-0.15) with
-# headroom. Above it the cause is structural, usually the contraction axis.
+# headroom. A wrong contraction axis stays inside it, as a block-scaled round trip is accurate on any axis.
 _VERIFY_RELERR_TOL = {"mxfp8": 0.08, "nvfp4": 0.25, "mxfp4": 0.35}
 # Per-expert un-fused hub layout (``...experts.3.gate_proj.weight``), told from a dense MLP projection by this segment.
 _PER_EXPERT_SEGMENT = re.compile(rf"\b({'|'.join(experts_container_attrs())})\.\d+\.")
-# A per-expert spelling outside an expert segment (LFM-2's dense ``feed_forward.w1``) trains in bf16 and stays so.
-_DENSE_PROJECTION = re.compile(rf"\.({'|'.join(MLP_PROJECTIONS)})\.weight$")
 # (gate, up, down) spellings whose gate and up an engine loads as one merged layer: the dense MLP's and each per-expert
 # layout's.
 _MERGED_PAIRS = tuple(dict.fromkeys((MLP_PROJECTIONS, *per_expert_layouts())))
+_QUANTIZED_SOURCE_REMEDY = (
+    "Export from the bf16 or fp32 checkpoint the training run saved, never from a quantized release or an earlier "
+    "export."
+)
+
+
+@dataclass(frozen=True)
+class _ModelView:
+    """The model a checkpoint trained as, built from its config without weights: the live names each stored key loads
+    into, the block count the training conversion's keep window is measured against, its text tower's ``model_type``
+    (empty where a remote-code class declares none) and that type's MoE family spec."""
+
+    live_names: Mapping[str, tuple[str, ...]]
+    block_count: int
+    model_type: str
+    family: MoEFamilySpec | None
+
+
+def _resolve_model_view(input_dir: str, *, trust_remote_code: bool) -> _ModelView:
+    """``input_dir``'s :class:`_ModelView`, planned as ``from_pretrained`` renames its keys onto the class its config
+    builds on the meta device. Raises where the config does not build, since the export then cannot know which module
+    a stored weight trained as."""
+    stored_config = read_checkpoint_config(input_dir, missing_ok=True)
+    if stored_config is None:
+        raise ValueError(
+            f"{input_dir} has no config.json. The export builds the model from it, without weights, to read which "
+            f"module each stored weight trains as; export a complete checkpoint directory."
+        )
+    try:
+        config = resolve_build_config(input_dir, revision=None, trust_remote_code=trust_remote_code)
+        shell = instantiate_on_meta(
+            input_dir, resolve_auto_model_class(config), config, trust_remote_code=trust_remote_code, config_only=True
+        )
+    except (ValueError, TypeError, OSError, StrictDataclassError, MetaShellBuildError) as e:
+        remedy = (
+            "Pass --trust_remote_code for a remote-code family you trust."
+            if "auto_map" in stored_config and not trust_remote_code
+            else "Export the config.json the training run saved beside its weights."
+        )
+        raise ValueError(
+            f"{e} The export builds {input_dir}'s model from its config.json without weights, to read which module "
+            f"each stored weight trains as and how many blocks the keep window counts. {remedy}"
+        ) from e
+    namespace = CheckpointNamespace.of(shell)
+    keys = [name for _shard, _reader, name in iter_checkpoint_shard_entries(input_dir)]
+    plan = build_key_plan(keys, shell.state_dict(), namespace.conversions, namespace.base_model_prefix)
+    live_names = {key: (target,) for key, target in plan.renamed_by_key.items()}
+    for group in plan.groups:
+        live_names.update((key, group.targets) for key, _pattern in group.parts)
+    prefix = text_backbone_prefix(shell)
+    blocks = {idx for name, _ in shell.named_modules() if (idx := decoder_layer_index(name, prefix)) is not None}
+    model_type = getattr(text_config(config), "model_type", None) or getattr(config, "model_type", None) or ""
+    return _ModelView(
+        live_names, max(blocks) + 1 if blocks else 0, model_type, find_moe_family_spec_for_config(config)
+    )
+
+
+def _is_dense_projection(live_name: str) -> bool:
+    """Whether ``live_name`` is the weight of a module ``apply_lowp_compute`` retypes under ``lowp_apply_dense_mlp``,
+    by the same rule on the same live name."""
+    module, _, param = live_name.rpartition(".")
+    return param == "weight" and is_dense_mlp_projection(module, shared_expert_attrs())
 
 
 def _is_expert_weight(name: str, ndim: int) -> bool:
@@ -93,13 +184,14 @@ def _should_quantize(
     include: re.Pattern,
     exclude: re.Pattern,
     *,
+    live_names: tuple[str, ...],
     kept_blocks: frozenset[int] = frozenset(),
     apply_dense_mlp: bool = LowpSpec.apply_dense_mlp,
     apply_moe_experts: bool = LowpSpec.apply_moe_experts,
 ) -> bool:
-    """Whether the tensor matches --include and not --exclude, is a ``*.weight`` matrix or a fused 3-D expert, and
-    falls in the run's low-precision scope. The scope arguments default to training's, so the export reproduces the QAT
-    forward."""
+    """Whether the stored tensor ``name`` matches --include and not --exclude, is a ``*.weight`` matrix or a fused 3-D
+    expert, and falls in the run's low-precision scope: an expert weight by its hub spelling, a dense projection, 2-D
+    only, by the ``live_names`` the model loads it into. The scope arguments default to training's."""
     if include.search(name) is None or exclude.search(name) is not None or tensor.dim() < 2:
         return False
     if not (name.endswith(".weight") or (tensor.dim() == 3 and name.endswith(HF_FUSED_EXPERT_KEYS))):
@@ -108,7 +200,7 @@ def _should_quantize(
         return False
     if _is_expert_weight(name, tensor.dim()):
         return apply_moe_experts
-    return apply_dense_mlp and _DENSE_PROJECTION.search(name) is not None
+    return apply_dense_mlp and tensor.dim() == 2 and any(_is_dense_projection(live) for live in live_names)
 
 
 def _reject_unexportable_experts(
@@ -118,26 +210,23 @@ def _reject_unexportable_experts(
     *,
     kept_blocks: frozenset[int],
     apply_moe_experts: bool,
-    moe_family: bool,
+    view: _ModelView,
 ) -> None:
-    """Refuse an expert bank the scope would ship in bf16 while claiming QAT parity: a 3-D bank under a name not
-    declared as fused (Step-3.7's ``moe.gate_proj``), or a MoE checkpoint whose experts match the roster nowhere
-    (Inkling's ``w13_weight``). Headers only, ahead of the output directory."""
+    """Refuse an expert bank the scope would ship in bf16 while claiming QAT parity: a 3-D bank outside the kept blocks
+    under a name not declared as fused (Step-3.7's ``moe.gate_proj``), or a MoE checkpoint whose experts match the
+    roster nowhere (Inkling's ``w13_weight``), in any block; and experts of a model type no family spec claims, which
+    no EP layer quantized in training. Headers only, ahead of the output directory."""
     if not apply_moe_experts:
         return
     expert_matches = 0
     for _shard, reader, name in iter_checkpoint_shard_entries(input_dir):
-        if (
-            include.search(name) is None
-            or exclude.search(name) is not None
-            or decoder_layer_index(name) in kept_blocks
-        ):
+        if include.search(name) is None or exclude.search(name) is not None:
             continue
         header = reader.get_slice(name)
         ndim = len(header.get_shape())
         if header.get_dtype() not in SAFETENSORS_FLOAT_DTYPES:
             continue
-        if ndim == 3 and not name.endswith(HF_FUSED_EXPERT_KEYS):
+        if ndim == 3 and not name.endswith(HF_FUSED_EXPERT_KEYS) and decoder_layer_index(name) not in kept_blocks:
             raise ValueError(
                 f"{name!r} is a 3-D floating expert tensor in the low-precision scope, but its name is not a "
                 f"fused expert key ({', '.join(HF_FUSED_EXPERT_KEYS)}), so "
@@ -146,7 +235,13 @@ def _reject_unexportable_experts(
                 f"HF_FUSED_EXPERT_KEYS, or pass --exclude to leave this bank out."
             )
         expert_matches += _is_expert_weight(name, ndim)
-    if moe_family and expert_matches == 0:
+    if view.family is None and view.model_type and expert_matches:
+        raise ValueError(
+            f"{input_dir} stores experts, and its model_type {view.model_type!r} is under no Halo MoE family spec, so "
+            f"no EP layer quantized them in training: lowp_apply_moe_experts is refused on such a model and its "
+            f"experts trained in bf16. Export with --no-lowp_apply_moe_experts."
+        )
+    if view.family is not None and expert_matches == 0:
         raise ValueError(
             f"{input_dir} is a MoE checkpoint (model_type {detect_model_types(input_dir)}), but no expert "
             f"weight is in the low-precision scope: its expert spelling is none the family specs "
@@ -156,36 +251,39 @@ def _reject_unexportable_experts(
         )
 
 
-def _fused_expert_axis(input_dir: str) -> int | None:
-    """The contraction axis of this family's fused 3-D experts, or ``None``; the caller then raises if a fused expert
-    shows up, since a guessed axis corrupts every dequantized expert. Read off the text tower's type alone, which
-    :func:`detect_model_types` lists first: a composite spelling also wraps dense towers (``mistral3`` over
-    ``ministral3``)."""
-    model_types = detect_model_types(input_dir)
-    spec = find_moe_family_spec(model_types[0]) if model_types else None
-    return spec.fused_contraction_axis if spec is not None else None
-
-
-def _backbone_block_count(input_dir: str, include: re.Pattern, exclude: re.Pattern) -> int:
-    """Depth of the backbone the export quantizes, off the checkpoint's key names, since a composite config nests the
-    layer count and a pruned export contradicts it. Raises when selected keys number blocks under several roots:
-    interleaved stacks share one index space, and there is no live module to resolve a text-backbone prefix from."""
-    indices: set[int] = set()
+def _resolve_kept_blocks(
+    input_dir: str, include: re.Pattern, exclude: re.Pattern, block_count: int, keep_first: int, keep_last: int
+) -> frozenset[int]:
+    """The blocks ``lowp_keep_*`` hold in bf16, over the ``block_count`` the training conversion measures the window
+    against. Raises when the selected keys number blocks under several roots, or past that count (a stored MTP head
+    training never ran): the window would hold back another block than training kept."""
+    if not (keep_first or keep_last):
+        return frozenset()
     roots: set[str] = set()
+    past: list[str] = []
     for _shard, _reader, name in iter_checkpoint_shard_entries(input_dir):
         if include.search(name) is None or exclude.search(name) is not None:
             continue
         idx = decoder_layer_index(name)
-        if idx is not None:
-            indices.add(idx)
-            roots.add(decoder_layer_stack_prefix(name))
+        if idx is None:
+            continue
+        roots.add(decoder_layer_stack_prefix(name))
+        if idx >= block_count:
+            past.append(name)
     if len(roots) > 1:
         raise ValueError(
             f"--lowp_keep_first_blocks / --lowp_keep_last_blocks need one block numbering, but the "
             f"selected weights span {len(roots)}: {sorted(roots)}. Narrow --include/--exclude to the "
             f"text backbone, or export without a keep window."
         )
-    return (max(indices) + 1) if indices else 0
+    if past:
+        raise ValueError(
+            f"--lowp_keep_first_blocks / --lowp_keep_last_blocks count the {block_count} blocks the model's config "
+            f"builds, as training did, but {len(past)} selected weight(s) sit at or past block {block_count} (first "
+            f"few: {past[:4]}), a stored head the training forward never ran. Pass --exclude to leave them out, or "
+            f"export without a keep window."
+        )
+    return frozenset(kept_block_indices(block_count, keep_first, keep_last))
 
 
 def _stored_global_scale(name: str, weight: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
@@ -258,7 +356,9 @@ def _round_trip_relerr(name: str, tensor: torch.Tensor, quantized: BlockScaledTe
 
 @dataclass(frozen=True)
 class _ExportPlan:
-    """What one export block-scales: the name filters, the kept blocks and the axis each weight contracts on."""
+    """What one export block-scales: the name filters, the kept blocks, the live names each stored key loads into, the
+    family whose fused experts set their contraction axis, and the dtype the QAT forward quantized from (``None`` until
+    :func:`_require_compute_dtype` settles it)."""
 
     fmt: str
     include: re.Pattern
@@ -266,11 +366,17 @@ class _ExportPlan:
     kept_blocks: frozenset[int]
     apply_dense_mlp: bool
     apply_moe_experts: bool
-    fused_expert_axis: int | None
+    family: MoEFamilySpec | None
     input_dir: str
+    live_names: Mapping[str, tuple[str, ...]]
+    compute_dtype: torch.dtype | None
     export_format: ExportFormat = BLOCK_SCALED
     # nvfp4 under compressed-tensors: each merged-layer partition's shared global scale (``_merged_global_scales``).
     merged_global_scales: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    @property
+    def fused_expert_axis(self) -> int | None:
+        return self.family.fused_contraction_axis if self.family is not None else None
 
 
 @dataclass
@@ -295,10 +401,116 @@ def _plan_selects(name: str, tensor: torch.Tensor, plan: _ExportPlan) -> bool:
         tensor,
         plan.include,
         plan.exclude,
+        live_names=plan.live_names[name],
         kept_blocks=plan.kept_blocks,
         apply_dense_mlp=plan.apply_dense_mlp,
         apply_moe_experts=plan.apply_moe_experts,
     )
+
+
+def _recorded_compute_dtype(input_dir: str, *, trust_remote_code: bool) -> torch.dtype | None:
+    """The compute dtype the run's own arguments record, or ``None``: the ``training_args.bin`` the base Trainer save
+    writes beside the weights, read only under ``trust_remote_code``, as loading a pickle runs code it names. Halo's own
+    savers, which take every save with EP layers, FSDP2, TP, CP, PP or an MTP head, write none. Raises when the file
+    does not unpickle."""
+    path = os.path.join(input_dir, TRAINING_ARGS_FILE)
+    if not (trust_remote_code and os.path.isfile(path)):
+        return None
+    try:
+        args = torch.load(path, weights_only=False)
+    # Whatever the rebuild raises (a class that no longer imports, a member or an argument it no longer takes, a damaged
+    # file), the flag is the remedy.
+    except Exception as unread:
+        raise ValueError(
+            f"{path} records the run's precision flags but does not unpickle ({type(unread).__name__}: {unread}): its "
+            f"arguments class changed since the run, or the file is damaged. Pass the run's precision flag instead: "
+            f"--bf16 or --no-bf16."
+        ) from unread
+    return resolve_training_dtype(args)
+
+
+def _require_compute_dtype(plan: _ExportPlan) -> torch.dtype:
+    """The dtype the QAT forward quantized from: the run's, as its flags or its ``training_args.bin`` give it, else
+    bf16, which raises for a selected weight stored in fp32. Such a master is quantized from its bf16 copy under
+    ``bf16: true`` (``fp32_experts``, ``fp32_non_ep_params``) and as it is under ``bf16: false``. Headers only."""
+    if plan.compute_dtype is not None:
+        return plan.compute_dtype
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        header = reader.get_slice(name)
+        if header.get_dtype() == "F32" and _plan_selects(name, torch.empty(header.get_shape(), device="meta"), plan):
+            raise ValueError(
+                f"{name!r} is stored in float32, and a run quantizes an fp32 master from its bf16 copy under bf16: "
+                f"true and as it is under bf16: false, while {plan.input_dir} records neither: it holds no "
+                f"{TRAINING_ARGS_FILE} this export reads (only the base Trainer save writes one, which Halo's own savers "
+                f"replace under EP layers, FSDP2, TP, CP, PP or an MTP head, and it is read only under "
+                f"--trust_remote_code). Pass the run's precision flag: --bf16 or --no-bf16."
+            )
+    return torch.bfloat16
+
+
+def _reject_unexportable_tensors(plan: _ExportPlan) -> None:
+    """Refuse a selected tensor the export cannot quantize as the QAT forward did: one stored as integer codes, one
+    narrower than the compute dtype the forward quantized (a bf16 save of a run that computed in fp32), and a stored
+    key the load splits into several modules, which the forward quantized one by one. Headers only, ahead of the
+    output directory."""
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        header = reader.get_slice(name)
+        meta = torch.empty(header.get_shape(), device="meta")
+        if not _plan_selects(name, meta, plan):
+            continue
+        dtype = header.get_dtype()
+        if dtype not in SAFETENSORS_FLOAT_DTYPES:
+            raise ValueError(
+                f"{name!r} is in the low-precision scope but stored as {dtype}, which holds codes of another format, "
+                f"not values to quantize. {_QUANTIZED_SOURCE_REMEDY}"
+            )
+        stored = SAFETENSORS_FLOAT_TORCH_DTYPES[dtype]
+        if torch.promote_types(stored, plan.compute_dtype) != stored:
+            raise ValueError(
+                f"{name!r} is stored in {stored}, which does not hold the {plan.compute_dtype} copy the QAT forward "
+                f"quantized: the save rounded away bits that copy kept (save_model writes bf16), so no export "
+                f"reproduces the forward. Export the checkpoint-N the run wrote at its master dtype, or pass the run's "
+                f"own precision flags (--bf16 or --no-bf16)."
+            )
+        live = plan.live_names[name]
+        if not _is_expert_weight(name, meta.dim()) and len(live) > 1:
+            raise ValueError(
+                f"{name!r} loads into {list(live)}, which the QAT forward quantized one by one, while the export would "
+                f"block-scale the stored tensor whole, under one nvfp4 global scale. Pass --exclude to keep it in "
+                f"high precision."
+            )
+
+
+def _reject_inconsistent_fused_axes(plan: _ExportPlan) -> None:
+    """Refuse a family whose declared ``fused_contraction_axis`` is not the one its fused GLU banks contract on. Read on
+    that axis, a layer's ``gate_up_proj`` must take the width its ``down_proj`` returns and return twice the width
+    ``down_proj`` takes, which a swapped axis breaks even for a square ``down_proj``; --verify cannot see the axis, as
+    a block-scaled round trip is accurate on any axis. Headers only."""
+    axis = plan.fused_expert_axis
+    if axis is None:
+        return
+    banks: dict[str, dict[str, tuple[int, ...]]] = {}
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        owner, _, projection = name.rpartition(".")
+        shape = tuple(reader.get_slice(name).get_shape())
+        selected = len(shape) == 3 and _plan_selects(name, torch.empty(shape, device="meta"), plan)
+        if projection in ("gate_up_proj", "down_proj") and selected:
+            banks.setdefault(owner, {})[projection] = shape
+    returned_axis = 3 - axis % 3
+    for owner, pair in banks.items():
+        if len(pair) != 2:
+            continue
+        gate_up, down = pair["gate_up_proj"], pair["down_proj"]
+        if down[returned_axis] == gate_up[axis] and gate_up[returned_axis] == 2 * down[axis]:
+            continue
+        raise ValueError(
+            f"{owner}: on the family's fused_contraction_axis {axis}, gate_up_proj {list(gate_up)} takes "
+            f"{gate_up[axis]} and returns {gate_up[returned_axis]}, and down_proj {list(down)} takes {down[axis]} and "
+            f"returns {down[returned_axis]}, but a GLU expert's down_proj returns the width gate_up_proj takes and "
+            f"takes half the width it returns. The axis is not the one these banks contract on, and block-scaling "
+            f"another axis corrupts every dequantized expert while --verify still passes. Correct the family's "
+            f"MoEFamilySpec.fused_contraction_axis."
+        )
 
 
 def _reject_empty_export(plan: _ExportPlan) -> None:
@@ -356,12 +568,39 @@ def _reject_partial_fused_layers(quantized: list[str], modules: list[str]) -> No
         )
 
 
+def _fused_bank_refusal(name: str, ndim: int, family: MoEFamilySpec | None) -> str:
+    """Why a compressed-tensors export cannot write the fused bank ``name``, with the way out ``family`` has."""
+    reason = (
+        f"{name!r} is a fused {ndim}-D expert bank, which no compressed-tensors loader reads quantized: vLLM's "
+        f"compressed-tensors MoE method loads one ``<experts>.<i>.<proj>`` Linear per expert."
+    )
+    if family is not None and family.expert_layout.per_expert_keys is not None:
+        return (
+            f"{reason} Un-fuse the checkpoint with scripts/after_training/unfuse_moe_experts.py first, or export "
+            f"with --export_format {BLOCK_SCALED}."
+        )
+    release = (
+        " vLLM serves this family quantized only from its release's own MXFP4 layout (``<proj>_blocks`` / "
+        "``<proj>_scales``), which this export does not write."
+        if family is not None and family.lazy_decodes_mxfp4
+        else ""
+    )
+    return (
+        f"{reason} This family's hub checkpoint stores its experts fused, so there is no per-expert spelling to "
+        f"un-fuse to (unfuse_moe_experts.py refuses it) and no compressed-tensors export of its experts loads."
+        f"{release} Serve the bf16 checkpoint, or export with --export_format {BLOCK_SCALED} for Halo's own reader, "
+        f"which no engine loads."
+    )
+
+
 def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
     """``(modules this export quantizes, every module holding a 2-D-or-wider ``*.weight``)`` for a compressed-tensors
     export, refusing what its engines cannot load quantized: a fused 3-D expert bank, where they read one Linear per
-    expert, and a selected weight left in high precision or a fused layer selected in part, where they take one scheme
-    per fused layer. Headers only, ahead of the output directory."""
+    expert, a gateless expert, whose missing gate their MoE method cannot give one scheme, and a selected weight left
+    in high precision or a fused layer selected in part, where they take one scheme per fused layer. Headers only,
+    ahead of the output directory."""
     block = FORMAT_BLOCK_SIZE[plan.fmt]
+    gateless = plan.family is not None and plan.family.expert_layout.kind is ExpertLayoutKind.SEPARATE_MLP
     quantized: list[str] = []
     modules: list[str] = []
     for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
@@ -371,10 +610,15 @@ def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
         if not _plan_selects(name, header, plan):
             continue
         if header.dim() != 2:
+            raise ValueError(_fused_bank_refusal(name, header.dim(), plan.family))
+        if gateless and _is_expert_weight(name, header.dim()):
             raise ValueError(
-                f"{name!r} is a fused {header.dim()}-D expert bank, which no compressed-tensors loader reads quantized: "
-                f"vLLM loads one ``<experts>.<i>.<proj>`` Linear per expert. Un-fuse the checkpoint with "
-                f"scripts/after_training/unfuse_moe_experts.py first, or export with --export_format {BLOCK_SCALED}."
+                f"{name!r} is an expert of a gateless MoE (up and down projections, no gate). vLLM's compressed-tensors "
+                f"MoE method reads one scheme off expert 0's gate, up and down projections, looks the gate up under "
+                f"the name None and raises 'All MoE projections need to have same quantization scheme', so this export "
+                f"would not load. Export with --export_format {BLOCK_SCALED} for Halo's own reader, or serve the bf16 "
+                f"checkpoint; --no-lowp_apply_moe_experts loads, and reproduces the run only if it left its experts "
+                f"in bf16."
             )
         if header.shape[DENSE_CONTRACTION_AXIS] % block != 0:
             raise ValueError(
@@ -400,13 +644,15 @@ def _merged_layer_key(name: str) -> str | None:
     return None
 
 
-def _on_export_device(t: torch.Tensor) -> torch.Tensor:
-    """fp32 on the device the export quantizes on, so the pre-pass computes a global scale the way the write does."""
-    return t.cuda().float() if torch.cuda.is_available() else t.float()
+def _on_export_device(t: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    """The ``compute_dtype`` copy the QAT forward quantized, widened to fp32 on the device the export quantizes on, so
+    the pre-pass computes a global scale the way the write does."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    return t.to(device).to(compute_dtype).float()
 
 
-def _quantize(t: torch.Tensor, fmt: str, axis: int) -> BlockScaledTensor:
-    return QUANTIZERS[fmt](_on_export_device(t), axis=axis)
+def _quantize(t: torch.Tensor, fmt: str, axis: int, compute_dtype: torch.dtype) -> BlockScaledTensor:
+    return QUANTIZERS[fmt](_on_export_device(t, compute_dtype), axis=axis)
 
 
 def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
@@ -428,7 +674,7 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
         header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
         if not _plan_selects(name, header, plan) or header.dim() != 2 or header.shape[DENSE_CONTRACTION_AXIS] % block:
             continue
-        amaxes.setdefault(key, {})[name] = _on_export_device(reader.get_tensor(name)).abs().amax()
+        amaxes.setdefault(key, {})[name] = _on_export_device(reader.get_tensor(name), plan.compute_dtype).abs().amax()
     shared: dict[str, torch.Tensor] = {}
     layer_amax: dict[str, float] = {}
     stepped_down: set[str] = set()
@@ -444,7 +690,7 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
     for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
         if name not in stepped_down:
             continue
-        own = _quantize(reader.get_tensor(name), plan.fmt, DENSE_CONTRACTION_AXIS)
+        own = _quantize(reader.get_tensor(name), plan.fmt, DENSE_CONTRACTION_AXIS, plan.compute_dtype)
         served, n_rounded = _share_global_scale(own, shared[name])
         if not n_rounded:
             continue
@@ -503,7 +749,7 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
             out_tensors[name] = t  # contraction axis not block-divisible; leave high precision
             tally.skipped.append(name)
             continue
-        q = _quantize(t, plan.fmt, axis)
+        q = _quantize(t, plan.fmt, axis, plan.compute_dtype)
         if name in plan.merged_global_scales:
             shared = plan.merged_global_scales[name]
             tally.rescaled += not torch.equal(q.global_scale.cpu(), shared)
@@ -512,7 +758,7 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
         tally.quantized.append(name)
         tally.weight_axes[name] = axis
         if verify:
-            rel = _round_trip_relerr(name, t, q)
+            rel = _round_trip_relerr(name, t.to(plan.compute_dtype), q)
             if rel > tally.max_relerr:
                 tally.max_relerr, tally.worst_relerr_name = rel, name
     return out_tensors
@@ -540,6 +786,22 @@ def _log_export(tally: _ExportTally, fmt: str, *, verify: bool) -> None:
         )
 
 
+def _is_merged_adapter_checkpoint(input_dir: str) -> bool:
+    """Whether ``input_dir`` is a LoRA adapter merged into its base, by the adapter config or resume adapter a merge
+    keeps beside the weights."""
+    return any(
+        os.path.isdir(os.path.join(input_dir, entry)) for entry in (MERGED_ADAPTER_CONFIG_DIR, RESUME_ADAPTER_DIR)
+    )
+
+
+def _lowp_precision(fmt: str) -> str:
+    """The ``lowp_precision`` whose QAT forward quantizes to ``fmt``."""
+    for precision, recipe in LOWP_RECIPES.items():
+        if recipe.quant_format == fmt:
+            return precision
+    raise ValueError(f"unknown format {fmt!r} (expected one of {sorted(QUANTIZERS)})")
+
+
 def _write_manifest(
     input_dir: str,
     output_dir: str,
@@ -550,6 +812,10 @@ def _write_manifest(
     scope: dict,
     export_format: ExportFormat,
     targets: list[str] | None = None,
+    *,
+    lowp_precision: str,
+    compute_dtype: torch.dtype,
+    merged_adapter: bool,
 ) -> None:
     """Copy every non-weight file and write a ``quantization_config.json`` describing the block-scaled scheme. Under
     compressed-tensors, ``config.json`` carries the config its loaders read over ``targets`` instead, and the manifest
@@ -558,7 +824,19 @@ def _write_manifest(
     if compressed_tensors and not targets:
         raise RuntimeError("a compressed-tensors export needs the targets naming its quantized modules")
     copy_checkpoint_aux_files(input_dir, output_dir)
-    lowp_precision = next(precision for precision, recipe in LOWP_RECIPES.items() if recipe.quant_format == fmt)
+    compute = str(compute_dtype).removeprefix("torch.")
+    note = (
+        f"Trained with mixed-precision QAT (lowp_precision: {lowp_precision}, i.e. {fmt}); each quantized weight is "
+        f"the {fmt} quantization of the master's {compute} copy, the one the QAT forward quantized. Dequantize via "
+        "halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale is the reciprocal of the stored "
+        "weight_global_scale."
+    )
+    if merged_adapter:
+        note += (
+            " The source merged a LoRA adapter into its base: training computed Q(W)x + BAx with the adapter in bf16, "
+            "and these weights are Q(W + BA), so part of a small adapter delta is rounded away. Quantizing the base and "
+            "serving the adapter beside it reproduces training."
+        )
     manifest = {
         "quant_method": BLOCK_SCALED,
         "format": fmt,
@@ -578,13 +856,10 @@ def _write_manifest(
         "global_scale_key_suffix": ".weight_global_scale" if fmt == "nvfp4" else None,
         # Not derivable from the weights; a re-export or a comparison against the run needs these ``lowp_*`` values.
         "scope": scope,
+        "compute_dtype": compute,
+        "merged_adapter": merged_adapter,
         "quantized_weights": names,
-        "note": (
-            f"Trained with mixed-precision QAT (lowp_precision: {lowp_precision}, "
-            f"i.e. {fmt}); quantizing the bf16/fp32 master to this format reproduces the QAT "
-            "forward exactly. Dequantize via halo.kernels.lowp.quantization.dequantize, whose nvfp4 "
-            "global scale is the reciprocal of the stored weight_global_scale."
-        ),
+        "note": note,
     }
     with open(os.path.join(output_dir, "quantization_config.json"), "w") as f:
         json.dump(manifest, f, indent=2)
@@ -611,38 +886,80 @@ def quantize_checkpoint(
     apply_moe_experts: bool = LowpSpec.apply_moe_experts,
     keep_first_blocks: int = LowpSpec.keep_first_blocks,
     keep_last_blocks: int = LowpSpec.keep_last_blocks,
+    compute_dtype: torch.dtype | None = None,
+    trust_remote_code: bool = False,
     verify: bool = False,
     export_format: ExportFormat = DEFAULT_EXPORT_FORMAT,
 ) -> None:
+    """Write ``input_dir`` to ``output_dir`` with every weight the run's lowp scope quantized block-scaled to ``fmt``,
+    from the ``compute_dtype`` copy the QAT forward quantized, and the rest copied unchanged. ``compute_dtype`` ``None``
+    reads the run's from its ``training_args.bin``, else takes bf16 for a selection stored no wider. Raises before
+    ``output_dir`` exists on a quantized source, a scope training refuses, a config that does not build, an fp32
+    selection whose compute dtype nothing gives, and any weight the export cannot quantize as the forward did."""
     if export_format not in get_args(ExportFormat):
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
+    if compute_dtype is None:
+        compute_dtype = _recorded_compute_dtype(input_dir, trust_remote_code=trust_remote_code)
+    if compute_dtype == torch.float16:
+        raise ValueError(
+            "compute_dtype float16: low-precision training refuses fp16 (dtype=float16), so no QAT forward quantized "
+            "an fp16 copy. Pass the run's own precision flag: --bf16 or --no-bf16."
+        )
+    # The run's scope, refused where training refuses it: a negative keep window would keep nothing.
+    lowp_precision = _lowp_precision(fmt)
+    LowpSpec(
+        precision=lowp_precision,
+        apply_dense_mlp=apply_dense_mlp,
+        apply_moe_experts=apply_moe_experts,
+        keep_first_blocks=keep_first_blocks,
+        keep_last_blocks=keep_last_blocks,
+    ).validate()
     inc, exc = re.compile(include), re.compile(exclude)
     reject_in_place_conversion(input_dir, output_dir)
-
-    # Fused 3-D experts contract on the axis their family declares.
-    fused_expert_axis = _fused_expert_axis(input_dir)
     # Index-driven: a co-located adapter_model.safetensors is never quantized into the rebuilt index, and a per-rank
     # input is rejected before the output exists, which the lazy walks below would do only after.
     checkpoint_shard_files(input_dir)
-    n_blocks = _backbone_block_count(input_dir, inc, exc) if (keep_first_blocks or keep_last_blocks) else 0
-    kept_blocks = frozenset(kept_block_indices(n_blocks, keep_first_blocks, keep_last_blocks))
+    reject_quantized_source(input_dir, remedy=_QUANTIZED_SOURCE_REMEDY)
+    view = _resolve_model_view(input_dir, trust_remote_code=trust_remote_code)
+    family = view.family
+    kept_blocks = _resolve_kept_blocks(input_dir, inc, exc, view.block_count, keep_first_blocks, keep_last_blocks)
+    plan = _ExportPlan(
+        fmt,
+        inc,
+        exc,
+        kept_blocks,
+        apply_dense_mlp,
+        apply_moe_experts,
+        family,
+        input_dir,
+        view.live_names,
+        compute_dtype,
+        export_format,
+    )
+    plan = replace(plan, compute_dtype=_require_compute_dtype(plan))
+    _reject_unexportable_tensors(plan)
     _reject_unexportable_experts(
         input_dir,
         inc,
         exc,
         kept_blocks=kept_blocks,
         apply_moe_experts=apply_moe_experts,
-        moe_family=fused_expert_axis is not None,
+        view=view,
     )
-    plan = _ExportPlan(
-        fmt, inc, exc, kept_blocks, apply_dense_mlp, apply_moe_experts, fused_expert_axis, input_dir, export_format
-    )
+    _reject_inconsistent_fused_axes(plan)
     _reject_empty_export(plan)
     targets = None
     if export_format == COMPRESSED_TENSORS:
         engine_modules, weight_modules = _engine_loadable_modules(plan)
         targets = compressed_tensors_targets(engine_modules)
         reject_ambiguous_targets(targets, engine_modules, weight_modules)
+    merged_adapter = _is_merged_adapter_checkpoint(input_dir)
+    if merged_adapter:
+        logger.warning(
+            f"{input_dir} merged a LoRA adapter into its base. Training computed the base in {fmt} and the adapter in "
+            f"bf16 beside it, and this export quantizes the merged weight, which rounds away part of a small adapter "
+            f"delta. To reproduce training, quantize the base the run loaded and serve the adapter beside it."
+        )
     # After the header-only refusals, since it reads the merged partitions' data.
     plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
     tally = _ExportTally()
@@ -659,10 +976,12 @@ def quantize_checkpoint(
     # Refused before the index and the config are written, so the rejected export cannot be loaded.
     if verify and tally.max_relerr > _VERIFY_RELERR_TOL[fmt]:
         raise ValueError(
-            f"--verify: {tally.worst_relerr_name!r} round-trips with relerr {tally.max_relerr:.4f}, past the "
-            f"{fmt} tolerance {_VERIFY_RELERR_TOL[fmt]}. Beyond the format's own error the cause is structural, "
-            f"usually a wrong fused_contraction_axis on the family's spec; {output_dir} was stopped before its index "
-            f"and config."
+            f"--verify: {tally.worst_relerr_name!r} round-trips with relerr {tally.max_relerr:.4f}, past the {fmt} "
+            f"tolerance {_VERIFY_RELERR_TOL[fmt]}, the format's own error with headroom: its blocks pair outliers with "
+            f"elements that round to zero. A run that trained in {fmt} quantized the same values, so a QAT export "
+            f"still matches its forward; a checkpoint that never trained in {fmt} would serve another function. "
+            f"{output_dir} was stopped before its index and config. Pass --exclude to keep the weight in high "
+            f"precision, or drop --verify for a run that trained in {fmt}."
         )
 
     # Anything but a single model.safetensors needs an index so the renamed keys stay discoverable; keyed on the
@@ -681,6 +1000,17 @@ def quantize_checkpoint(
     }
     block = FORMAT_BLOCK_SIZE[fmt]
     _write_manifest(
-        input_dir, output_dir, fmt, block, tally.quantized, tally.weight_axes, scope, export_format, targets
+        input_dir,
+        output_dir,
+        fmt,
+        block,
+        tally.quantized,
+        tally.weight_axes,
+        scope,
+        export_format,
+        targets,
+        lowp_precision=lowp_precision,
+        compute_dtype=plan.compute_dtype,
+        merged_adapter=merged_adapter,
     )
     _log_export(tally, fmt, verify=verify)

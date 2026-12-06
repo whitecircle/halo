@@ -47,6 +47,8 @@ TRAINER_STATE_FILE = "trainer_state.json"
 # Where the base save's trainer_state.json waits until every other file of the checkpoint is on disk.
 UNCOMMITTED_TRAINER_STATE_FILE = f".{TRAINER_STATE_FILE}{WITHHELD_FILE_SUFFIX}"
 SCHEDULER_STATE_FILE = "scheduler.pt"
+# The run's arguments, pickled beside the weights by the base Trainer save alone.
+TRAINING_ARGS_FILE = "training_args.bin"
 # HF Trainer's replicated optimizer state, which the sharded modes deliberately replace.
 OPTIMIZER_STATE_FILES = ("optimizer.pt", "optimizer.bin")
 # Written after every rank's optimizer shard, so its presence vouches for a complete shard set.

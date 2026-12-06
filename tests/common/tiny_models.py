@@ -114,6 +114,8 @@ from transformers import (
     ZayaConfig,
     ZayaForCausalLM,
 )
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import PrefixChange
 from transformers.models.mistral4 import Mistral4Config, Mistral4ForCausalLM
 from transformers.models.muse_spark.modeling_muse_spark import MuseSparkResidualGate
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
@@ -1019,6 +1021,20 @@ def build_tiny_family_checkpoint(
     restore_model_type(model.config, target_dir)
     if tokenizer is not None:
         tokenizer.save_pretrained(target_dir)
+
+
+def save_tiny_hub_checkpoint(family: TinyFamily, directory: str) -> None:
+    """``family``'s seeded bf16 tiny model saved in its hub checkpoint's namespace, the one an EP-gathered save writes.
+    transformers drops every ``PrefixChange`` when it saves a config-built model, so a sub-model's own is kept;
+    DeepSeek-V4's root keys keep the ``model.`` prefix."""
+    torch.manual_seed(0)
+    model = tiny_family_model(family).to(torch.bfloat16)
+    model._weight_conversions = [
+        conversion
+        for conversion in get_model_conversion_mapping(model, add_legacy=False)
+        if not (isinstance(conversion, PrefixChange) and not conversion.scope_prefix)
+    ]
+    model.save_pretrained(directory)
 
 
 def shared_tiny_family_checkpoint(

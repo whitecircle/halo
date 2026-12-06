@@ -298,7 +298,8 @@ def test_quantizing_streams_the_head_with_the_trunk(tmp_path, corpus):
     checkpoint = _trained("nemotron_h", tmp_path, corpus)
     trained = _head_of(saved_tensors(checkpoint), "nemotron_h")
     out = tmp_path / "out"
-    quantize_checkpoint(str(checkpoint), str(out), "mxfp8", apply_moe_experts=True)
+    # The run's own precision flag, as its bf16: false checkpoint records none.
+    quantize_checkpoint(str(checkpoint), str(out), "mxfp8", apply_moe_experts=True, compute_dtype=torch.float32)
     written = saved_tensors(out)
     assert "mtp.layers.1.mixer.experts.0.down_proj.weight_packed" in written
     assert "backbone.layers.1.mixer.experts.0.down_proj.weight_packed" in written
