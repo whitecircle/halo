@@ -171,6 +171,20 @@ def _head_tuner(model: nn.Module, head: nn.Module) -> BaseTunerLayer | None:
     )
 
 
+def _reject_unreproduced_linear(module: nn.Module, where: str) -> None:
+    """Refuse a head module whose forward is neither ``nn.Linear``'s own nor the TP plan's local one, which the
+    projection does not reproduce; ``where`` places it in the error."""
+    if isinstance(module, nn.Linear) and (
+        getattr(module.forward, "__func__", None) is nn.Linear.forward or runs_local_forward(module)
+    ):
+        return
+    raise ValueError(
+        f"Chunked head projection cannot reproduce the {type(module).__name__} output embedding{where}. Use an "
+        "unmodified plain Linear lm_head, or set use_chunked_dpo_logprobs, use_chunked_grpo_logprobs, or "
+        "use_chunked_distillation_loss to false."
+    )
+
+
 def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> OutputEmbedding:
     """Refuse an output head whose forward :class:`HeadProjector` cannot reproduce, including PEFT variants.
     Reads module types and forward identity only, so every rank reaches the same verdict."""
@@ -181,15 +195,7 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
     if isinstance(head, ModulesToSaveWrapper):
         # Keep the wrapper: its weight follows the adapter state at projection time.
         for candidate in (head.original_module, *head.modules_to_save.values()):
-            if not isinstance(candidate, nn.Linear) or (
-                getattr(candidate.forward, "__func__", None) is not nn.Linear.forward
-                and not runs_local_forward(candidate)
-            ):
-                raise ValueError(
-                    f"Chunked head projection cannot reproduce the {type(candidate).__name__} output embedding "
-                    "inside ModulesToSaveWrapper. Use an unmodified plain Linear lm_head, or set "
-                    "use_chunked_dpo_logprobs, use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
-                )
+            _reject_unreproduced_linear(candidate, " inside ModulesToSaveWrapper")
     tuner = _head_tuner(base, head)
     if tuner is not None and type(tuner) is not LoraLinear:
         raise ValueError(
@@ -198,15 +204,8 @@ def resolve_output_embedding(model: nn.Module, transform: HeadTransform) -> Outp
             f"lora_target_modules."
         )
     linear = head if tuner is None else tuner.get_base_layer()
-    if not isinstance(linear, ModulesToSaveWrapper) and (
-        not isinstance(linear, nn.Linear)
-        or (getattr(linear.forward, "__func__", None) is not nn.Linear.forward and not runs_local_forward(linear))
-    ):
-        raise ValueError(
-            f"Chunked head projection cannot reproduce the {type(linear).__name__} output embedding. "
-            "Use an unmodified plain Linear lm_head, or set use_chunked_dpo_logprobs, "
-            "use_chunked_grpo_logprobs, or use_chunked_distillation_loss to false."
-        )
+    if not isinstance(linear, ModulesToSaveWrapper):
+        _reject_unreproduced_linear(linear, "")
     if tuner is None:
         return OutputEmbedding(linear, None, transform)
     variants = [adapter for adapter in _active_adapters(tuner) if adapter in tuner.lora_variant]

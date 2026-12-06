@@ -129,7 +129,7 @@ def _stored_bf16_share_passes(headers: Iterable, model_path: str) -> bool:
     return False
 
 
-def verify_model_conversion(model_path):
+def is_model_stored_in_bf16(model_path) -> bool:
     """Whether stored parameters are primarily bfloat16, from the safetensors headers, since ``from_pretrained`` casts
     to ``config.dtype`` and a reload could never fail this check."""
     logger.info(f"Verifying BF16 conversion for model at {model_path}...")
@@ -137,7 +137,7 @@ def verify_model_conversion(model_path):
     return _stored_bf16_share_passes(headers, model_path)
 
 
-def verify_adapter_conversion(adapter_path):
+def is_adapter_stored_in_bf16(adapter_path) -> bool:
     """Whether an adapter's weights file is primarily bfloat16; no tensors at all raises, since it loads as a no-op."""
     logger.info(f"Verifying BF16 conversion for adapter at {adapter_path}...")
     with safe_open(adapter_path, framework="pt") as reader:
@@ -316,9 +316,9 @@ def convert_to_bf16(
     # A --peft save writes no model weights; any model*.safetensors in --output_dir is an earlier save's.
     if verify:
         verified = (
-            verify_adapter_conversion(os.path.join(output_path, ADAPTER_SAFETENSORS_FILE))
+            is_adapter_stored_in_bf16(os.path.join(output_path, ADAPTER_SAFETENSORS_FILE))
             if is_peft
-            else verify_model_conversion(output_path)
+            else is_model_stored_in_bf16(output_path)
         )
         if not verified:
             raise RuntimeError(

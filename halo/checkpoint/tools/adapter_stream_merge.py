@@ -91,6 +91,9 @@ _DELTA_BYTES_PER_ELEMENT = 4
 # Stored dtypes (safetensors names) whose values are the weight itself, so a delta adds to them.
 _FOLDABLE_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 _LAYER_COPIES_IN_FLIGHT = 3
+_FUSED_GATE_UP_KINDS = frozenset(
+    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
+)
 
 # A key's fold: the merged tensor from the base's.
 Fold = Callable[[torch.Tensor], torch.Tensor]
@@ -150,11 +153,6 @@ class _ExpertLayer:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
         return (base.float() + delta).to(base.dtype)
-
-
-_FUSED_GATE_UP_KINDS = frozenset(
-    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
-)
 
 
 def _required_attrs(kind: ExpertLayoutKind, present: set[str]) -> set[str]:

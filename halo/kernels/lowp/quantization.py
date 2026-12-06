@@ -53,6 +53,12 @@ _ELEMENT_MAX: dict[QuantFormat, float] = {"mxfp8": E4M3_MAX, "mxfp4": E2M1_MAX, 
 # the eager checkpoint quantizer, so its weights take the fused kernel instead.
 _COMPILABLE = tuple(fmt for fmt, pow2 in _POW2_SCALE.items() if pow2)
 
+_compiled_round_trip = None
+_compile_failed = False
+# Every live WeightVersionCache, whose cached weights an optimizer step advances once the hook is registered.
+_version_caches: weakref.WeakSet[WeightVersionCache] = weakref.WeakSet()
+_steps_advance_cached_weight_versions = False
+
 
 @dataclass(frozen=True)
 class _FusedFakeQuant:
@@ -119,13 +125,6 @@ def _fused_along(
     out = _fused_round_trip(fused, moved, fmt, out_dtype)
     del moved  # Peak: the moved copy and the kernel output, then the output and the restored layout.
     return out.movedim(-1, axis).contiguous()
-
-
-_compiled_round_trip = None
-_compile_failed = False
-# Every live WeightVersionCache, whose cached weights an optimizer step advances once the hook is registered.
-_version_caches: weakref.WeakSet[WeightVersionCache] = weakref.WeakSet()
-_steps_advance_cached_weight_versions = False
 
 
 @dataclass(frozen=True)

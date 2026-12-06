@@ -146,12 +146,13 @@ def from_pretrained_verified(
     :func:`drop_toolkit_stamps`. ``model_name_or_path`` ``None`` loads the ``state_dict`` keyword in place of a
     checkpoint (a keyed random init), which ``source`` names in the coverage report. An ``attn_implementation`` a
     passed ``config``'s tower refuses is narrowed per sub-model (:func:`resolve_build_attn_implementation`). A
-    checkpoint declaring MXFP4 loads dequantized to bf16 unless the call names a ``quantization_config``: wherever
-    ``kernels`` imports beside a GPU, transformers keeps the experts in MXFP4, which no Halo trainer, EP layer or save
-    takes. :func:`reject_undecodable_quantization` then judges the checkpoint's claim under the loading attributes
+    checkpoint declaring MXFP4 loads dequantized to bf16 unless the call names a ``quantization_config``.
+    :func:`reject_undecodable_quantization` then judges the checkpoint's claim under the loading attributes
     transformers receives, that dequantize included."""
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
+        # Wherever ``kernels`` imports beside a GPU, transformers keeps the experts in MXFP4, which no Halo trainer, EP
+        # layer or save takes.
         if kwargs.get("quantization_config") is None and _declares_mxfp4(model_name_or_path, kwargs):
             kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
         reject_undecodable_quantization(

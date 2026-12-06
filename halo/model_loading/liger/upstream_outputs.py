@@ -28,7 +28,7 @@ class _LigerRopeDeltasMoeCausalLMOutput(LigerMoeCausalLMOutputWithPast):
     rope_deltas: torch.LongTensor | None = None
 
 
-# Each name, by the generic output its family's head now returns.
+# Each name, by the generic output its family's head returns.
 _FOLDED_OUTPUT_CLASSES = {
     "LigerQwen2VLCausalLMOutputWithPast": _LigerRopeDeltasCausalLMOutput,
     "LigerQwen2_5_VLCausalLMOutputWithPast": _LigerRopeDeltasCausalLMOutput,

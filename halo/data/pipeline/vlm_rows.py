@@ -95,12 +95,14 @@ def build_vlm_history(
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
 ) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
-    """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
-    non-JSON string raises as a malformed column."""
+    """The history and images :func:`extract_conversation_images` makes of the conversation, its placeholders filled
+    from ``images`` (:func:`normalize_vlm_conversation`). An empty conversation passes through; ``None`` or a non-JSON
+    string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
     if conversation is None or isinstance(conversation, str):
         raise ValueError(
-            f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
+            f"The conversation column holds {conversation!r}, which is no message list and no JSON text of one. Store "
+            f"each row's conversation as a list of role/content messages, or as the JSON text of such a list."
         )
 
     return extract_conversation_images(
@@ -175,8 +177,9 @@ def _filter_vlm_over_length(
     measured_history: _MeasuredHistory | None,
     eos_token_ids: frozenset[int],
 ):
-    """Drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the collator being the
-    exact backstop. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
+    """COLLECTIVE: drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the
+    collator being the exact backstop. Raises on every rank where any rank's rows were all dropped, since a presharded
+    corpus counts per rank."""
 
     def fits(row) -> bool:
         # The collator's own render, template variables and the closed last turn included, so the filter measures the

@@ -340,8 +340,7 @@ def _reject_indexless_ep_shards(checkpoint_dir: str) -> None:
 
 
 def reject_partial_checkpoint(checkpoint_dir: str) -> None:
-    """Refuse a directory that reads as whole but is not, which ``from_pretrained`` would random-initialize around.
-    Every tool that opens a checkpoint directory calls this first."""
+    """Refuse a directory that reads as whole but is not, which ``from_pretrained`` would random-initialize around."""
     if is_ep_sharded_checkpoint(checkpoint_dir):
         raise ValueError(ep_sharded_checkpoint_reason(checkpoint_dir))
     _reject_indexless_ep_shards(checkpoint_dir)

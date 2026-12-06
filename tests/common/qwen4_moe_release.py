@@ -17,8 +17,10 @@ from pathlib import Path
 
 import torch
 import transformers
+import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_moe_modeling
 from safetensors import safe_open
 from safetensors.torch import save_file
+from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig
 
 RECORD_PATH = Path(__file__).with_suffix(".json")
 RELEASE_REPO = "Qwen/Qwen4-35B-A3B"
@@ -469,10 +471,6 @@ def _pick_rows(moe, model, ratio: int) -> tuple[int, dict]:
 
 
 def _record(release: Path) -> dict:
-    # Absent from the pinned transformers by design: the record is written where a release defines qwen4_moe.
-    import transformers.models.qwen4_moe.modeling_qwen4_moe as moe  # noqa: PLC0415
-    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig  # noqa: PLC0415
-
     torch.set_num_threads(8)
     released = json.loads((release / "config.json").read_text())
     release_keys = _safetensors_index(release)
@@ -481,14 +479,17 @@ def _record(release: Path) -> dict:
     config._attn_implementation = "sdpa"
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
-        record = {"config": _tiny_config_dict(released), "tensors": _layout(moe, config, work, released_mtp)}
+        record = {
+            "config": _tiny_config_dict(released),
+            "tensors": _layout(qwen4_moe_modeling, config, work, released_mtp),
+        }
         checkpoint = write_release_checkpoint(work / "release", record)
         tensors = release_tensors(record)
         patterns = sorted({f"{key_pattern(k)} {dtype}" for k, (dtype, _) in _safetensors_index(checkpoint).items()})
         release_patterns = sorted({f"{key_pattern(k)} {dtype}" for k, (dtype, _) in release_keys.items()})
         if patterns != release_patterns:
             raise SystemExit(f"layout differs from the release: {sorted(set(patterns) ^ set(release_patterns))}")
-        composite, composite_info = moe.Qwen4MoeForConditionalGeneration.from_pretrained(
+        composite, composite_info = qwen4_moe_modeling.Qwen4MoeForConditionalGeneration.from_pretrained(
             checkpoint, dtype=torch.float32, output_loading_info=True, attn_implementation="sdpa"
         )
         model32, text_info = transformers.AutoModelForCausalLM.from_pretrained(
@@ -501,8 +502,8 @@ def _record(release: Path) -> dict:
             if any(info[k] for k in ("missing_keys", "unexpected_keys", "mismatched_keys")):
                 raise SystemExit(f"stock does not load the tiny release cleanly: {info}")
         ratio = config.text_config.indexer_compress_ratio
-        row_seed, rows = _pick_rows(moe, model32, ratio)
-        outputs = {name: _run_row(moe, model32, model16, row, ratio) for name, row in rows.items()}
+        row_seed, rows = _pick_rows(qwen4_moe_modeling, model32, ratio)
+        outputs = {name: _run_row(qwen4_moe_modeling, model32, model16, row, ratio) for name, row in rows.items()}
     parsed = Qwen4MoeConfig.from_pretrained(release).to_dict()
     return {
         "_about": (

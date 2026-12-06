@@ -25,6 +25,9 @@ from transformers.integrations.mxfp4 import Mxfp4Dequantize, convert_moe_packed_
 
 from halo.model_loading.checkpoint_keys import CheckpointKeyPlan, ConversionGroup, is_expert_bank_merge
 
+# The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
+MXFP4_PROJECTIONS = ("gate_up_proj", "down_proj")
+
 
 @dataclass(frozen=True)
 class Deinterleave:
@@ -176,10 +179,6 @@ def dequantizes_loop_experts(entry) -> bool:
     return isinstance(entry, WeightConverter) and any(
         isinstance(op, Inkling2LoopDequantizeExperts) for op in entry.operations
     )
-
-
-# The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
-MXFP4_PROJECTIONS = ("gate_up_proj", "down_proj")
 
 
 @dataclass(frozen=True)
