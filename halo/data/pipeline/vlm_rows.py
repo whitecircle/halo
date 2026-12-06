@@ -7,6 +7,7 @@ from typing import Any
 import datasets
 from datasets.features import Json
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -226,6 +227,7 @@ def prepare_vlm_dataset(
         )
     # The processor's own template renders these rows, which may not be the one its tokenizer was probed on.
     reject_unrendered_reasoning_effort(processor, args.reasoning_effort_field)
+    warn_if_reply_misses_generation_prompt(processor)
     # Here, not per script: every consumer would otherwise train text-only on a mistyped column in silence.
     if args.images_field:
         reject_missing_render_column(ds, str(args.dataset), "images_field", args.images_field)

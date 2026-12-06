@@ -46,7 +46,7 @@ Each family's page says where its file renders otherwise than its hub template.
 | [Qwen3.8-27B](../../models/qwen3_5.md#rl-chat-template) | `qwen3/qwen3.8-reasoning-effort.jinja` | native: `low`, `medium`; `high` as `xhigh` | closes the block, states no level |
 | [GLM-4.7-Flash](../../models/glm4.md#rl-chat-template) | `glm/glm4.7-reasoning-effort.jinja` | below | closes the block |
 | [GLM-5.3-Flash](../../models/glm5-next.md#rl-chat-template) | `glm/glm5.3-reasoning-effort.jinja` | below, in place of the hub's level turn | refused: always reasons |
-| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<\|think\|>`, as the hub |
+| [Gemma 4](../../models/gemma4.md#rl-chat-template) | `gemma4/gemma4-reasoning-effort.jinja` | below | drops `<\|think\|>` and closes the channel, past turns too |
 | [Laguna](../../models/laguna.md#rl-chat-template) | `laguna/laguna-reasoning-effort.jinja` | below | closes the block |
 | [Step-3.7 Flash](../../models/step3p7.md#rl-chat-template) | `step3p7/step3.7-reasoning-effort.jinja` | native: `Reasoning: <level>` | refused: always reasons |
 | [LFM-2 MoE](../../models/lfm2.md#rl-chat-template) | `lfm2/lfm2-reasoning-effort.jinja` | below | refused: never reasons |

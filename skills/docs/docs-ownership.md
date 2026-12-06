@@ -228,6 +228,7 @@ changes.
 | `jinja-templates/glm/glm4.7-reasoning-effort.jinja` | `agent-docs/models/glm4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/glm/glm5.3-reasoning-effort.jinja` | `agent-docs/models/glm5-next.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/gemma4/gemma4-chat.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/data/dataset-formats.md` |
 | `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` | `agent-docs/models/step3p7.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/laguna/laguna-reasoning-effort.jinja` | `agent-docs/models/laguna.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` | `agent-docs/models/lfm2.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |

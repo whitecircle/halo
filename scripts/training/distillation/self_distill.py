@@ -17,6 +17,7 @@ from halo.config_validation import reject_non_default_args
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
     SelfDistillVLMDataCollator,
@@ -139,6 +140,7 @@ def _build_text_dataset_and_collator(
     ds, args, tokenizer, max_length, model_config, generation_config, num_proc, hint_template
 ):
     """Text path: the splits encoded once at prep, the confidence column kept for the collator's weights."""
+    warn_if_reply_misses_generation_prompt(tokenizer)
     train_dataset = ds["train"]
     eval_dataset = ds.get("test")
     collator = SelfDistillTextCollator(
