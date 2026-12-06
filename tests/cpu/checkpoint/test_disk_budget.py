@@ -2,26 +2,38 @@
 """A training run refuses, before its first step, an output volume that cannot hold its rotation peak of checkpoints:
 rotation deletes the oldest only after the new save, so ``save_total_limit`` + 1 coexist."""
 
+import copy
 import logging
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
+from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from trl import SFTConfig
 
 import halo.checkpoint.parallel.disk_budget as disk_budget
+from halo.checkpoint.format import ADAPTER_SAFETENSORS_FILE, RESUME_ADAPTER_DIR
+from halo.checkpoint.parallel.adapters import save_expert_lora_adapters, save_peft_adapters, save_resume_adapter
 from halo.checkpoint.parallel.disk_budget import (
     estimate_checkpoint_bytes,
     estimate_model_bytes,
     verify_checkpoint_disk_space,
 )
+from halo.distributed.expert_parallel import config as ep_config_module
+from halo.distributed.expert_parallel.moe_layer.expert_lora import EXPERT_LORA_RANK_MULTIPLE, expert_lora_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
+from halo.model_loading.parallel.peft_setup import apply_expert_lora_trainability
+from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.checkpoint_io import save_context
-from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import word_level_tokenizer
+from tests.common.ep_stubs import no_ep_dispatcher
+from tests.common.parallelism import make_parallelism_config, single_process_ep_config, stubbed_rank_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model, word_level_tokenizer
 
 ITEMSIZE = 4  # fp32: the CPU runs here are not bf16
 WORDS = ("solve", "the", "problem")
@@ -92,6 +104,94 @@ def test_optimizer_shards_divide_over_the_nodes_of_a_node_local_filesystem(monke
     assert (sharded, whole) == (weights + 2 * weights // 4, 3 * weights)
     monkeypatch.setattr(disk_budget, "is_output_shared_filesystem", lambda: True)
     assert estimate_checkpoint_bytes(ctx, torch.float32, save_optimizer=True, writes_optimizer_shards=True) == whole
+
+
+_EXPERT_LORA = ExpertLoraSpec(r=EXPERT_LORA_RANK_MULTIPLE, alpha=2 * EXPERT_LORA_RANK_MULTIPLE)
+
+
+def _adapter_run(model, peft_targets=()):
+    """``model`` as an adapter run trains it: the base frozen, the expert adapters and any PEFT ones on
+    ``peft_targets`` trainable."""
+    for param in model.parameters():
+        param.requires_grad_(False)
+    if peft_targets:
+        model = get_peft_model(model, LoraConfig(r=EXPERT_LORA_RANK_MULTIPLE, target_modules=list(peft_targets)))
+    apply_expert_lora_trainability(model)
+    return model
+
+
+def _expert_lora_ranks(base, peft_targets=()):
+    """``base`` with native expert adapters on one process, holding every expert, then as each rank of an EP group
+    over stubbed process groups, holding its experts' slice: ``(whole, ep_size, [rank models])``."""
+    whole = _adapter_run(
+        apply_ep_layers(copy.deepcopy(base), single_process_ep_config(expert_lora=_EXPERT_LORA)), peft_targets
+    )
+    num_experts = expert_lora_layers(whole)[0][1].ep_config.num_experts
+    ep_size = 4 if num_experts % 4 == 0 else 2
+    ranks = []
+    for rank in range(ep_size):
+        config = stubbed_rank_ep_config(ep_size, ep_size, rank, num_experts, expert_lora=_EXPERT_LORA)
+        with no_ep_dispatcher(), patch.object(ep_config_module, "supports_grouped_mm", return_value=False):
+            ranks.append(_adapter_run(apply_ep_layers(copy.deepcopy(base), config), peft_targets))
+    return whole, ep_size, ranks
+
+
+def _ep_run(ep_size: int, **fields):
+    return make_parallelism_config(
+        world_size=ep_size, gpus_per_node=ep_size, ep_size=ep_size, expert_lora=_EXPERT_LORA, **fields
+    )
+
+
+def _written_bytes(adapter_dir: Path) -> int:
+    """The saved adapter file's elements at fp32, the estimates' dtype here."""
+    return ITEMSIZE * sum(t.numel() for t in load_file(str(adapter_dir / ADAPTER_SAFETENSORS_FILE)).values())
+
+
+@pytest.mark.parametrize("family", sorted(TINY_MOE_FAMILIES))
+def test_an_expert_lora_save_is_billed_on_every_ep_rank_for_the_file_its_gather_writes(family, tmp_path, monkeypatch):
+    """Each rank holds its experts' adapters, while the save gathers every rank's into one file and a shared
+    filesystem keeps one copy of each expert's moments."""
+    monkeypatch.setattr(disk_budget, "is_output_shared_filesystem", lambda: True)
+    torch.manual_seed(0)
+    whole, ep_size, ranks = _expert_lora_ranks(tiny_family_model(TINY_MOE_FAMILIES[family]))
+    save_expert_lora_adapters(save_context(whole, _ep_run(1), has_ep_layers=True, has_expert_lora=True), str(tmp_path))
+    written = _written_bytes(tmp_path)
+
+    for rank, model in enumerate(ranks):
+        ctx = save_context(model, _ep_run(ep_size), has_ep_layers=True, has_expert_lora=True)
+        weights = estimate_checkpoint_bytes(ctx, torch.float32, save_optimizer=False, writes_optimizer_shards=True)
+        full = estimate_checkpoint_bytes(ctx, torch.float32, save_optimizer=True, writes_optimizer_shards=True)
+        assert (weights, full) == (written, 3 * written), f"rank {rank} of ep{ep_size}"
+
+
+def test_a_mixed_adapter_save_is_billed_for_the_attention_adapters_beside_every_ranks_experts(tmp_path, monkeypatch):
+    monkeypatch.setattr(disk_budget, "is_output_shared_filesystem", lambda: True)
+    torch.manual_seed(0)
+    whole, ep_size, ranks = _expert_lora_ranks(tiny_family_model(TINY_MOE_FAMILIES["qwen3_moe"]), ("q_proj",))
+    save_peft_adapters(save_context(whole, _ep_run(1), has_ep_layers=True, has_expert_lora=True), str(tmp_path))
+    written = _written_bytes(tmp_path)
+
+    for rank, model in enumerate(ranks):
+        ctx = save_context(model, _ep_run(ep_size), has_ep_layers=True, has_expert_lora=True)
+        full = estimate_checkpoint_bytes(ctx, torch.float32, save_optimizer=True, writes_optimizer_shards=True)
+        assert full == 3 * written, f"rank {rank} of ep{ep_size}"
+
+
+@pytest.mark.parametrize("family", ["qwen3_moe", "glm4_moe_lite", "gpt_oss"])
+def test_a_merge_on_save_checkpoint_is_billed_for_the_adapters_it_resumes_from(family, tmp_path):
+    """Its merged weights serve, and the unmerged adapters beside them are what a resume reads."""
+    torch.manual_seed(0)
+    whole, ep_size, ranks = _expert_lora_ranks(tiny_family_model(TINY_MOE_FAMILIES[family]))
+    merged = {"merge_expert_lora_on_save": True}
+    save_resume_adapter(
+        save_context(whole, _ep_run(1, **merged), has_ep_layers=True, has_expert_lora=True), str(tmp_path)
+    )
+    written = _written_bytes(tmp_path / RESUME_ADAPTER_DIR)
+
+    for rank, model in enumerate(ranks):
+        ctx = save_context(model, _ep_run(ep_size, **merged), has_ep_layers=True, has_expert_lora=True)
+        weights = estimate_checkpoint_bytes(ctx, torch.float32, save_optimizer=False, writes_optimizer_shards=True)
+        assert weights == estimate_model_bytes(model, torch.float32) + written, f"rank {rank} of ep{ep_size}"
 
 
 def _verify(model, tmp_path, monkeypatch, *, free, limit, is_save_rank=True, optimizer=True):

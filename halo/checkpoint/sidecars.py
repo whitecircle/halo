@@ -2,6 +2,7 @@
 
 import json
 import os
+import pickle
 import shutil
 
 import torch
@@ -9,7 +10,7 @@ import torch
 from halo.checkpoint.format import EXPORT_SIDECAR_FILES, ROUTER_BALANCING_BIASES_FILE, TRAINING_PROVENANCE_FILE
 from halo.checkpoint.reading import checkpoint_shard_files, iter_checkpoint_tensors
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, stamped_sinks_policy
-from halo.models.moe.balancing import apply_balancing_bias_sidecar, is_balancing_state_key
+from halo.models.moe.balancing import apply_balancing_bias_sidecar, is_balancing_state_key, transient_sidecar_routers
 
 PROVENANCE_GPT_OSS_SINKS = "gpt_oss_attention_sinks"
 
@@ -69,25 +70,40 @@ def _balancing_tensors_at_trained_precision(model, source_dir: str) -> dict[str,
 def apply_training_sidecars(model, source_dir: str) -> list[str]:
     """Re-apply what ``source_dir``'s sidecars record; returns the actions taken. Every tool assembling an export
     follows this order: provenance, then balancing state at trained precision (a bf16 round trip loses the ~1e-3 sign
-    steps), filled from ``router_balancing_biases.pt`` where the source ships no weights."""
+    steps), filled from ``router_balancing_biases.pt`` where the source ships no weights. Either way a router the
+    sidecar names with no slot in ``model`` is reported, as the export serves without its transient bias."""
     actions = apply_training_provenance(model, source_dir)
 
     restored = _balancing_tensors_at_trained_precision(model, source_dir)
     if restored:
         model.load_state_dict(restored, strict=False, assign=True)
 
-    # A source shipping weights already holds the trained bias in its native slot; its sidecar is the
-    # resume copy, keyed by the trainer's module tree, and travels with the artifact instead.
     sidecar_path = os.path.join(source_dir, ROUTER_BALANCING_BIASES_FILE)
+    if not os.path.isfile(sidecar_path):
+        return actions
     try:
         checkpoint_shard_files(source_dir)
         ships_weights = True
     except (FileNotFoundError, NotADirectoryError):
         ships_weights = False
-    if ships_weights or not os.path.isfile(sidecar_path):
-        return actions
-    sidecar = torch.load(sidecar_path, map_location="cpu", weights_only=True)
-    applied, skipped = apply_balancing_bias_sidecar(model, sidecar)
+    try:
+        sidecar = torch.load(sidecar_path, map_location="cpu", weights_only=True)
+    except (RuntimeError, EOFError, pickle.UnpicklingError) as error:
+        remedy = (
+            "or delete it: the weights hold every native slot's bias, and only the report of transient biases is lost"
+            if ships_weights
+            else "since the export takes its trained balancing biases from it"
+        )
+        raise RuntimeError(
+            f"{ROUTER_BALANCING_BIASES_FILE} in {source_dir} does not load ({error}), so the file is damaged or its "
+            f"save was interrupted. Restore it from the run's checkpoint, {remedy}."
+        ) from error
+    if ships_weights:
+        # The weights already hold each native slot's trained bias; the sidecar is the resume copy, keyed by the
+        # trainer's module tree, which travels with the artifact and is read only for the routers no slot carries.
+        applied, skipped = [], transient_sidecar_routers(model, sidecar)
+    else:
+        applied, skipped = apply_balancing_bias_sidecar(model, sidecar)
     if applied:
         actions.append(f"Applied trained router balancing biases into {len(applied)} native slots.")
     if skipped:

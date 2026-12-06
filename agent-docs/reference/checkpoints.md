@@ -788,7 +788,9 @@ more save when no limit is set, since nothing is then deleted). The `checkpoint-
 `output_dir` (a resume) hold part of that peak, so only the rest is billed, and never less than the next save. At trainer construction each filesystem's save rank
 (`verify_checkpoint_disk_space`, `halo/checkpoint/parallel/disk_budget.py`) estimates one checkpoint (the model at
 the run dtype, sized from a config-only meta shell so sharded layouts need no gather; the adapters alone where a PEFT
-or native expert-LoRA save writes only those; plus two moments per trainable parameter unless `save_only_model`) and
+or native expert-LoRA save writes only those, the expert adapters at the full expert count their gather writes; under
+`merge_expert_lora_on_save` the merged model plus the unmerged adapters it resumes from; plus two moments per
+trainable parameter unless `save_only_model`) and
 compares the peak with the free space of `output_dir`'s nearest existing parent. Below 1.1x it warns, below 1.0x it
 raises on every rank. Per-rank optimizer shards divide over the nodes of a node-local filesystem; a sharded EP
 save there is counted whole, an upper bound. `save_strategy: "no"` skips the check, and a model the shell cannot
@@ -875,7 +877,8 @@ Checkpoint-specific; the rest of Halo's symptoms are in [Troubleshooting](troubl
   (`router_balancing_biases.pt`, the only copy for families with no native slot) and the GptOss sink policy
   (`training_provenance.json`) are not in the weights. Export through `merge_peft_adapters.py` or
   `convert_to_bf16.py`, which re-apply them via `apply_training_sidecars`, or near-tied top-k picks flip
-  against training with no error.
+  against training with no error. A `bias_update_transient` bias has no slot to land in, and both tools name its
+  routers in a warning ([The balancing sidecar](../training-methods/callbacks.md#the-balancing-sidecar)).
 
 ## Related pages
 
