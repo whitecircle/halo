@@ -206,7 +206,9 @@ trains and reloads but that the merge tools or the pinned server refuse. It rewr
 
 - **The `model_type` restore** (`restore_model_type`): puts the live `model_type` back when a vendor
   config class (Bailing/Ling) leaves it undeclared; without it every model-type-keyed reader (the shard
-  merge, the hub renames) sees no family.
+  merge, the hub renames) sees no family. Every Halo writer runs it; transformers' own `save_pretrained` of such a
+  model does not, and a run from that save finds no family spec until the release's `model_type` is written into its
+  `config.json` by hand, as the low-precision expert refusal says.
 - **The source checkpoint's own schema** for a family an engine reads only in the source's spellings, not transformers'
   serialization (`exports_source_config_schema`, Step-3.7 Flash and Nemotron-H):
   `export_source_config_schema` writes the run's changed values back under the source's spellings and

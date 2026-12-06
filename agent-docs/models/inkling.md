@@ -18,6 +18,8 @@ That includes ETP, whose split-shard path and token-space partial-sum reduce are
 
     The shared FFN is scaled by its resulting share (`gammas`), an extra argument `EPSharedExpertsMoELayerBase`'s shared-expert call cannot pass, so the EP layer runs the shared leg itself.
 
+    The 2 shared experts are one batched FFN over raw 3-D weights, not `nn.Linear` projections, so [low precision](../optimization/low-precision-moe-kernels.md) never reaches them: under `lowp_precision` they train in bf16, and the load logs a warning naming them. The routed experts and the two dense layers take the format.
+
 - **Selection vs gating split.** Selection runs on `sigmoid(routed_logits) + e_score_correction_bias` (a learned routing bias the family ships); `moe_balancing: bias_update` adds its balancing bias on top for selection only, while the returned weights stay derived from the unbiased logits.
 
     The causal-LM loss never reads `router_logits`, so there is no aux-loss path and `moe_balancing: auto` resolves to `bias_update`.

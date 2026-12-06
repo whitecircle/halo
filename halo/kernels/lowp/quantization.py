@@ -234,9 +234,11 @@ def _mxfp4_core(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]
 def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
     """The per-tensor fp32 global scale nvfp4 gives a tensor whose max ``|x|`` is ``amax``. It lifts that amax to
     ``E4M3_MAX``, as a single absolute scale zeroes any block whose amax is below ``E2M1_MAX x`` half e4m3's smallest
-    subnormal (5.86e-3), where the residual-scaled ``down_proj`` init sits. Rounded up to a power of two, it keeps e4m3
-    rounding invariant, so an EP rank's shard and the gathered tensor dequantize identically, for one bit of the second
-    level's ~4.6 decades. The export plans merged layers' shared scales with it, so it cannot drift from the quantizer."""
+    subnormal (5.86e-3), where the residual-scaled ``down_proj`` init sits. Rounded up to a power of two, for one bit
+    of the second level's ~4.6 decades, it keeps e4m3 rounding invariant while a block scale stays normal under the
+    larger global scale, so a shard and the gathered tensor dequantize a block identically when its amax is at least
+    2^-14.8 to 2^-13.8 of the tensor's. The export plans merged layers' shared scales with it, so it cannot drift from
+    the quantizer."""
     return torch.exp2(torch.ceil(torch.log2(amax.clamp(min=_AMAX_FLOOR) / _NVFP4_GLOBAL_SCALE_DIVISOR)))
 
 

@@ -47,6 +47,12 @@ from halo.trainers.construction.accelerator import accelerate_manages_ddp
 from tests.common.distributed import apply_hf_tensor_parallelism, fake_process_group_mesh
 from tests.common.models import TINY_MIXTRAL_CONFIG, TINY_QWEN3_MOE_CONFIG
 from tests.common.parallelism import make_parallelism_config
+from tests.common.quantized_checkpoints import (
+    FINEGRAINED_FP8_CONFIG,
+    finegrained_fp8,
+    requantize_checkpoint,
+    write_tiny_qwen3,
+)
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _SOURCE = ModelSource("org/x", None, "org/x")
@@ -678,7 +684,7 @@ def test_a_from_scratch_build_over_frozen_quantized_experts_is_refused():
 
 
 def test_scratch_and_lowp_pass_where_each_is_supported():
-    """Anti-vacuity: both are production shapes."""
+    """Anti-vacuity: both are production shapes. Low precision on a MoE's experts runs inside its EP layers."""
     load_rules.reject_unsupported_load(
         _pc(), _MOE_CONFIG, torch.bfloat16, quantization_config=None, init_from_scratch=True, wraps_experts=True
     )
@@ -688,7 +694,7 @@ def test_scratch_and_lowp_pass_where_each_is_supported():
         torch.bfloat16,
         quantization_config=None,
         init_from_scratch=False,
-        wraps_experts=False,
+        wraps_experts=True,
     )
 
 
@@ -760,6 +766,28 @@ def test_reset_sinks_defaults_agree_across_loaders():
     # live-sink reference.
     frozen = inspect.signature(load_frozen_auxiliary_model).parameters["reset_sinks"].default
     assert entry is True and direct is True and frozen is True
+
+
+def test_pipeline_parallelism_names_a_quantized_checkpoint_as_the_cause(tmp_path):
+    """A fine-grained FP8 checkpoint whose config.json asks for dequantization passes the policy load's guard, and only
+    a whole-model load decodes it; the refusal blamed a missing safetensors file instead."""
+    source = str(tmp_path / "bf16")
+    write_tiny_qwen3(source)
+    path = requantize_checkpoint(
+        source, str(tmp_path / "fp8"), {**FINEGRAINED_FP8_CONFIG, "dequantize": True}, finegrained_fp8
+    )
+    pc = SimpleNamespace(pp_size=2, pp_rank=0, ep_config=lambda: None)
+    with pytest.raises(
+        ValueError, match="declares a quantization_config the stage loader does not decode.*drop pipeline parallelism"
+    ):
+        pp_loading.load_pp_stage_model(
+            ModelSource(path, None, path),
+            pc,
+            AutoModelForCausalLM,
+            {"config": AutoConfig.from_pretrained(path), "dtype": torch.bfloat16},
+            preserve_checkpoint_precision=False,
+            wraps_experts=False,
+        )
 
 
 if __name__ == "__main__":
