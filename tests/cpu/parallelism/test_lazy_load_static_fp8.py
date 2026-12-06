@@ -25,7 +25,7 @@ from halo.checkpoint.tools.fp8_dequant import run_dequant_conversion, static_fp8
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.lowp.static_fp8 import dequantize_static_fp8
-from halo.model_loading.lazy_safetensors.conversion import StaticFp8Decode
+from halo.model_loading.lazy_safetensors.conversion import StaticFp8Decode, static_fp8_fanout
 from halo.model_loading.parallel.ep import load_ep_model_lazy
 from halo.model_loading.parallel.lazy_plan import LAZY_QUANTIZED, lazy_load_blocker
 from tests.common.models import TINY_MISTRAL4_CONFIG
@@ -71,6 +71,43 @@ def test_decode_scales_in_fp32_and_rounds_once():
 def test_decode_refuses_a_tensor_that_is_not_fp8():
     with pytest.raises(ValueError, match="expected float8_e4m3fn values"):
         StaticFp8Decode(("w_scale_inv",)).combine(torch.ones(4, 4, dtype=torch.bfloat16), [torch.ones(())])
+
+
+@pytest.mark.parametrize("scale_shape", [(), (1, 1, 1), (6,), (6, 1), (6, 1, 1), (1, 6, 1)])
+def test_a_bank_decodes_one_expert_at_a_time_to_the_whole_bank_product(scale_shape):
+    """Every scale layout the converter takes, against the product over the whole bank in fp32."""
+    g = torch.Generator().manual_seed(2)
+    values = torch.randn(6, 40, 32, generator=g).to(torch.float8_e4m3fn)
+    scale = torch.rand(scale_shape, generator=g) * 0.01 + 1e-3
+    whole = (values.float() * scale.squeeze().float().reshape(-1, 1, 1)).to(torch.bfloat16)
+    assert _same_bits(dequantize_static_fp8(values, scale, "bank"), whole)
+
+
+# ---------------------------------------------------------------------------------------------------------- fanout
+
+
+class _Op:
+    """A one-tensor conversion op, no fan-in."""
+
+    def __call__(self, tensor):
+        return tensor
+
+
+def test_the_decode_leads_every_target_a_key_already_fans_out_to():
+    ops = (_Op(), _Op())
+    planned = static_fp8_fanout(
+        ["w", "w_scale_inv", "plain"], {}, {"w": (("model.a", (ops[0],)), ("model.b", (ops[1],)))}
+    )
+    assert [target for target, _ in planned["w"]] == ["model.a", "model.b"]
+    for (_, pipeline), op in zip(planned["w"], ops, strict=True):
+        assert isinstance(pipeline[0], StaticFp8Decode) and pipeline[0].siblings == ("w_scale_inv",)
+        assert pipeline[1:] == (op,)
+    assert "plain" not in planned
+
+
+def test_a_key_that_already_leads_a_fan_in_is_refused():
+    with pytest.raises(ValueError, match="already leads a multi-source conversion"):
+        static_fp8_fanout(["w", "w_scale_inv"], {}, {"w": (("model.w", (StaticFp8Decode(("other",)),)),)})
 
 
 # ------------------------------------------------------------------------------------------------------ checkpoints
@@ -223,12 +260,69 @@ def _misshape_one_scale(state: dict) -> None:
             None,
         ),
         ("other_format", {"quantization_config": {**STATIC_FP8_QUANTIZATION_CONFIG, "fmt": "e5m2"}}, None),
+        (
+            "other_method",
+            {"quantization_config": {**STATIC_FP8_QUANTIZATION_CONFIG, "quant_method": "fbgemm_fp8"}},
+            None,
+        ),
         ("missing_scale", None, _drop_one_scale),
         ("misshapen_scale", None, _misshape_one_scale),
     ],
 )
 def test_a_release_the_decode_does_not_fit_is_refused_at_the_gate(release, tmp_path, name, config, edit):
     assert lazy_load_blocker(_variant(release, tmp_path, name, config=config, edit=edit)) == LAZY_QUANTIZED
+
+
+def _bank_scales_as(shape_of):
+    """Every ``down_proj`` bank's scale reshaped by ``shape_of(experts)``; a one-element shape keeps the first expert's
+    scale for the whole bank."""
+
+    def edit(state: dict) -> None:
+        for key in [k for k in state if k.endswith("experts.down_proj_scale_inv")]:
+            scale = state[key].reshape(-1)
+            shape = shape_of(scale.numel())
+            state[key] = (scale[:1] if torch.Size(shape).numel() == 1 else scale).reshape(shape).clone()
+
+    return edit
+
+
+_BANK_SCALE_LAYOUTS = {
+    "scalar": lambda e: (),
+    "one_per_bank": lambda e: (1, 1, 1),
+    "experts_on_dim1": lambda e: (1, e, 1),
+    "vector": lambda e: (e,),
+    "column": lambda e: (e, 1),
+    "release": lambda e: (e, 1, 1),
+}
+
+
+@pytest.mark.parametrize("layout", ["scalar", "one_per_bank", "experts_on_dim1"])
+def test_a_bank_scale_an_expert_sharded_read_cannot_slice_is_refused_at_the_gate(release, tmp_path, layout):
+    """The converter takes it, but an expert-sharded read slices the scale on dim 0 with the bank."""
+    path = _variant(release, tmp_path, layout, edit=_bank_scales_as(_BANK_SCALE_LAYOUTS[layout]))
+    assert lazy_load_blocker(path) == LAZY_QUANTIZED
+
+
+@pytest.mark.parametrize("layout", ["vector", "column", "release"])
+def test_a_bank_scale_with_the_experts_on_dim_0_loads_at_ep2_as_converted(release, tmp_path, layout):
+    path = _variant(release, tmp_path, layout, edit=_bank_scales_as(_BANK_SCALE_LAYOUTS[layout]))
+    assert lazy_load_blocker(path) is None
+    converted = tmp_path / f"{layout}_bf16"
+    run_dequant_conversion(path, str(converted), tool="convert_mistral4_bf16", rules=static_fp8_rules)
+    assert not _mismatches(_lazy(path, 2, rank=1).state_dict(), _lazy(str(converted), 2, rank=1).state_dict())
+
+
+@pytest.mark.parametrize("main_process", [True, False])
+def test_the_refusal_is_logged_from_the_global_main_process_alone(
+    release, tmp_path, caplog, monkeypatch, main_process
+):
+    path = _variant(release, tmp_path, "missing", edit=_drop_one_scale)
+    monkeypatch.setattr(lazy_plan, "is_global_main_process", lambda: main_process)
+    with caplog.at_level("WARNING", logger=lazy_plan.logger.name):
+        assert lazy_load_blocker(path) == LAZY_QUANTIZED
+    logged = [r.getMessage() for r in caplog.records if "declares static FP8" in r.getMessage()]
+    assert len(logged) == (1 if main_process else 0)
+    assert all("The run refuses its fp8 weights" in message for message in logged)
 
 
 def test_another_family_with_static_fp8_is_refused_at_the_gate(release, tmp_path):

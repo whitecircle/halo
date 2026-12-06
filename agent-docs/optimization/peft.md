@@ -706,7 +706,10 @@ The tool resolves everything it rewrites against the base before the first write
 - a tensor the base stores packed (a non-float stored dtype, such as NVFP4 nibbles or MXFP8 bytes): a delta folded
   into the stored values gives no weight ([Frozen expert banks](low-precision-moe-kernels.md#frozen-expert-banks)). An
   adapter over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
-  gpt-oss's MXFP4 release or Muse Spark's NVFP4 release is;
+  gpt-oss's MXFP4 release or Muse Spark's NVFP4 release is. A static-FP8 release the lazy loaders decode (Mistral Small
+  4 as published, `lazy_decodes_static_fp8`) is no packed base here: the merge decodes it as
+  `convert_mistral4_bf16.py` does before folding, and writes what a merge over that converted copy writes, bf16 with no
+  `_scale_inv` or activation scale and no `quantization_config`;
 - a balancing sidecar naming a module the base lacks, at another expert count, or in a config-gated slot the base
   does not build (LFM-2 under `use_expert_bias: false`).
 

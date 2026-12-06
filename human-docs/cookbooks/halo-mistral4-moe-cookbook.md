@@ -24,7 +24,7 @@ Run these in the [training container](README.md#start-the-training-container).
 ### Download the checkpoint
 
 ```bash
-hf download mistralai/Mistral-Small-4-119B-2603 --exclude 'consolidated*' 'images/*' \
+hf download mistralai/Mistral-Small-4-119B-2603 --exclude 'consolidated*' --exclude 'images/*' \
   --local-dir /data/models/mistral-small-4-119b
 ```
 
@@ -61,6 +61,9 @@ Add one of these to the full fine-tune command:
 - Pure ETP8, to shard every expert instead of placing whole experts: `--expert_parallel_size=1 --expert_tensor_parallel_size=8`
 - EP2 + ETP4, experimental: `--expert_parallel_size=2 --expert_tensor_parallel_size=4`
 
+Each of these loads the FP8 release as it loads the converted copy, bit for bit, on a tiny model at EP2 + CP2,
+EP2 + TP2, pure ETP2 and EP2 + ETP2 (`tests/gpu/parallelism/ep/test_static_fp8_layouts.py`).
+
 ### LoRA
 
 ```bash
@@ -70,6 +73,10 @@ HALO_EP_SHARED_OVERLAP=1 halo launch sft examples/sft/mistral4/mistral-small-4-1
   --lora_target_modules=q_a_proj,q_b_proj,kv_a_proj_with_mqa,kv_b_proj,o_proj \
   --output_dir=/data/checkpoints/mistral-small-4-lora
 ```
+
+The adapter's base is the FP8 release. `merge_peft_adapters.py --streaming` merges it: the merge decodes the
+release as the converter does, then folds the adapter in, and writes a BF16 checkpoint equal to a merge over the
+converted copy.
 
 ### GRPO
 

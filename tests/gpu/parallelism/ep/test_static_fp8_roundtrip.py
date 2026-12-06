@@ -3,7 +3,7 @@
 life of a run: lazy load decoded to bf16, train with a checkpoint, resume from it, gathered save, then a stock
 ``from_pretrained``. A sharded EP save is left out: the composite's hub-namespace renames refuse it whatever the source
 (``reject_unmergeable_ep_sharded_save``). Then the same release with one expert scale dropped, which
-the lazy gate refuses: its ``from_pretrained`` route must not hand the EP patcher fp8 expert tensors as bf16 ones.
+the lazy gate refuses and the run must refuse too: its ``from_pretrained`` route must not train on fp8 expert values.
 
 No save may carry the release's ``quantization_config``: the resume would refuse its own checkpoint, and a stock load
 would build an FP8 quantizer for a bf16 file. Each save's ``config.json`` is checked, and the stock reload's loss must
@@ -214,11 +214,9 @@ def run(ctx) -> dict:
     except Exception as e:  # noqa: BLE001 - the verdict is which refusal fired
         outcome = f"{type(e).__name__}: {str(e)[:300]}"
     log(f"broken release under EP2: {outcome}")
-    # Refused somewhere on the from_pretrained route (transformers' FP8 loader or the EP patcher), or loaded with no
-    # fp8 tensor left: either way no expert trains on unscaled fp8 values.
-    checks["broken_release_never_trains_on_fp8_values"] = not outcome.startswith("loaded") or outcome.startswith(
-        "loaded with 0 "
-    )
+    # Refused on the from_pretrained route (the load's fp8 check or the EP patcher). A load that ends with no fp8 tensor
+    # is no pass: transformers' own dequantize leaves exactly that with every expert bank unscaled.
+    checks["broken_release_is_refused"] = not outcome.startswith("loaded")
     checks = {name: world_all(ok, ctx.device) for name, ok in checks.items()}
     return {"checks": checks, "metrics": metrics}
 

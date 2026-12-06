@@ -30,9 +30,9 @@ def test_the_rule_field_list_is_spelled_once():
     )
 
 
-def test_only_the_release_rules_and_the_entry_point_are_public():
+def test_only_the_release_rules_and_the_entry_points_are_public():
     """Each internal assumes the stage before it ran, so an outside caller skips the preflight or the in-place
-    refusal."""
+    refusal. ``DequantizedStream`` is an entry point: its ``open`` runs the preflight's header validation first."""
     public = sorted(
         name
         for name, obj in vars(fp8_dequant).items()
@@ -40,6 +40,7 @@ def test_only_the_release_rules_and_the_entry_point_are_public():
     )
     assert public == [
         "DequantRules",
+        "DequantizedStream",
         "block_fp8_rules",
         "dequantize_block_fp8",
         "run_dequant_conversion",

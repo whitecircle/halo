@@ -1213,6 +1213,18 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_static_fp8_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "mistral4"), timeout=1200
     ),
+    # The release against its bf16 conversion under the cookbook's other layouts.
+    "parallelism/ep/test_static_fp8_layouts.py": TestSpec(
+        nproc=4,
+        markers=("gpu", "full", "4gpu", "ep", "moe", "mistral4"),
+        timeout=1200,
+        args_matrix=(
+            Row("--layout ep2_cp2", nproc=2, markers=("gpu", "full", "2gpu", "ep", "cp", "moe", "mistral4")),
+            Row("--layout ep2_tp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "tp", "moe", "mistral4")),
+            Row("--layout etp2", nproc=2, markers=("gpu", "full", "2gpu", "etp", "moe", "mistral4")),
+            Row("--layout ep2_etp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "etp", "moe", "mistral4")),
+        ),
+    ),
     # The same life under the layouts with a load and save path of their own.
     "parallelism/ep/test_native_mxfp4_layouts.py": TestSpec(
         nproc=4,

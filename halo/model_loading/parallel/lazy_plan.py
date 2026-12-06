@@ -21,7 +21,11 @@ from halo.checkpoint.reading import (
 )
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
-from halo.kernels.lowp.static_fp8 import STATIC_FP8_ACTIVATION_SCALE_PATTERN, static_fp8_scale_fits
+from halo.kernels.lowp.static_fp8 import (
+    STATIC_FP8_ACTIVATION_SCALE_PATTERN,
+    is_static_fp8_quantization,
+    static_fp8_scale_fits,
+)
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.lazy_safetensors.conversion import FanIn, static_fp8_fanout
@@ -42,7 +46,7 @@ from halo.models.moe.family_specs import (
 )
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.filesystem import fs_aware_main_first
-from halo.runtime.ranks import get_global_rank
+from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -70,19 +74,15 @@ LAZY_NESTED_EXPERT_KEYS = "lazy_incompatible_expert_layout"
 def is_native_static_fp8(spec: MoEFamilySpec | None, quantization_config) -> bool:
     """Whether ``quantization_config`` describes a static-FP8 release, ``quant_method: fp8`` in e4m3 with no block grid,
     of a family whose spec sets ``lazy_decodes_static_fp8`` (``mistralai/Mistral-Small-4-*``)."""
-    quantization = quantization_config or {}
-    return (
-        spec is not None
-        and spec.lazy_decodes_static_fp8
-        and quantization.get("quant_method") == "fp8"
-        and quantization.get("weight_block_size") is None
-        and quantization.get("fmt", "e4m3") == "e4m3"
-    )
+    return spec is not None and spec.lazy_decodes_static_fp8 and is_static_fp8_quantization(quantization_config)
 
 
 def static_fp8_release_faults(model_path: str) -> list[str]:
     """What keeps a static-FP8 release from the lazy decode, read off its shard headers: an fp8 tensor with no
-    ``<name>_scale_inv`` in its shard, or with a scale of another layout than one per matrix or one per expert."""
+    ``<name>_scale_inv`` in its shard, a scale of another layout than one per matrix or one per expert, or a bank's
+    scale whose dim 0 is not the expert count. A bank's scale is read through the bank's plan, so an expert-sharded read
+    slices it on dim 0 too: ``[E]``, ``[E, 1]`` and ``[E, 1, 1]`` slice, while one scalar for the whole bank (0-d or
+    ``[1, 1, 1]``) and ``[1, E, 1]`` do not. The converter takes all of them."""
     faults = []
     for shard, reader in iter_checkpoint_shards(model_path):
         names = set(reader.keys())
@@ -93,9 +93,14 @@ def static_fp8_release_faults(model_path: str) -> list[str]:
             scale = f"{name}{SCALE_SUFFIX}"
             if scale not in names:
                 faults.append(f"{name} has no {scale} in {shard}")
-            elif not static_fp8_scale_fits(tuple(header.get_shape()), tuple(reader.get_slice(scale).get_shape())):
+                continue
+            shape, scale_shape = tuple(header.get_shape()), tuple(reader.get_slice(scale).get_shape())
+            if not static_fp8_scale_fits(shape, scale_shape):
+                faults.append(f"{name} {list(shape)} has a scale of shape {list(scale_shape)}")
+            elif len(shape) == 3 and (not scale_shape or scale_shape[0] != shape[0]):
                 faults.append(
-                    f"{name} {header.get_shape()} has a scale of shape {reader.get_slice(scale).get_shape()}"
+                    f"{name} {list(shape)} has a scale of shape {list(scale_shape)}, whose dim 0 is not the bank's "
+                    f"{shape[0]} experts, so an expert-sharded read cannot take this rank's entries"
                 )
     return faults
 
@@ -120,7 +125,8 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     reads. Checkpoint-native quantization counts, as its scale tensors map to nothing live and the experts would load
     as garbage unseen, except gpt-oss's MXFP4 and Mistral 4's static FP8, which the loaders decode, and a family's
     release layout that ``frozen_quantized_experts`` gives its slots. A static-FP8 release whose headers miss a scale
-    or carry one of another layout, or whose experts are stored per expert, counts as quantized."""
+    or carry one the expert-sharded read cannot slice (:func:`static_fp8_release_faults`), or whose experts are stored
+    per expert, counts as quantized, logged once from the global main process."""
     try:
         config = read_checkpoint_config(model_path, missing_ok=True) or {}
     except (OSError, ValueError):
@@ -144,10 +150,12 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
             else ["its experts are stored per expert, which the expert fuser would read undecoded"]
         )
         if faults:
-            logger.warning(
-                f"{model_path} declares static FP8, but the lazy loaders cannot decode it ({len(faults)} fault(s), "
-                f"first: {faults[0]}). It takes from_pretrained."
-            )
+            if is_global_main_process():
+                logger.warning(
+                    f"{model_path} declares static FP8, but the lazy loaders cannot decode it ({len(faults)} fault(s), "
+                    f"first: {faults[0]}). The run refuses its fp8 weights: convert it with "
+                    f"scripts/before_training/convert_mistral4_bf16.py and load the bf16 copy."
+                )
             return LAZY_QUANTIZED
     return LAZY_NESTED_EXPERT_KEYS if nested_expert_keys(weight_map) else None
 

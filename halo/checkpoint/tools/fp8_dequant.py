@@ -4,7 +4,7 @@ block-wise grid and Mistral 3/4's static per-matrix scales."""
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,8 +47,9 @@ class DequantRules:
     passthrough_nbytes: Callable[[Any], int] = header_nbytes
 
 
-def _preflight_dequant_shards(source: str, output_dir: str, *, tool: str, rules: DequantRules) -> int:
-    """Validate every shard's headers before any write, so a fault fails here, not hours in; returns output bytes."""
+def _dequantized_output_bytes(source: str, rules: DequantRules) -> int:
+    """Validate every shard's headers before any write, so a fault fails here, not hours in; returns the bytes the
+    dequantized tensors take."""
     scale_suffix = rules.scale_suffix
     output_bytes = 0
     for shard, reader in iter_checkpoint_shards(source):
@@ -67,39 +68,82 @@ def _preflight_dequant_shards(source: str, output_dir: str, *, tool: str, rules:
                 raise ValueError(f"FP8 tensor {name} has no co-located {name}{scale_suffix}")
             rules.validate_scale(name, tuple(header.get_shape()), tuple(scale.get_shape()))
             output_bytes += header_numel(header) * torch.bfloat16.itemsize
+    return output_bytes
+
+
+def _preflight_dequant_shards(source: str, output_dir: str, *, tool: str, rules: DequantRules) -> int:
+    output_bytes = _dequantized_output_bytes(source, rules)
     preflight_resource_warning(tool, output_dir, disk_bytes=output_bytes, ram_bytes=None)
     return output_bytes
+
+
+def _iter_dequantized_tensors(input_shards: list[str], rules: DequantRules) -> Iterator[tuple[str, torch.Tensor]]:
+    """``(name, tensor)`` for every weight of ``input_shards`` through ``rules.convert``, sidecars dropped, shard by shard
+    in sorted key order, so reruns write identical files."""
+    for index, shard_path in enumerate(input_shards, start=1):
+        logger.info("Dequantizing input shard %d/%d: %s", index, len(input_shards), os.path.basename(shard_path))
+        with safe_open(shard_path, framework="pt", device="cpu") as shard:
+            keys = set(shard.keys())
+            for name in sorted(keys):
+                if rules.is_sidecar(name):
+                    continue
+                tensor = shard.get_tensor(name)
+                scale_name = f"{name}{rules.scale_suffix}"
+                scale = shard.get_tensor(scale_name) if scale_name in keys else None
+                if scale is None and tensor.dtype == torch.float8_e4m3fn:
+                    raise ValueError(f"FP8 tensor {name} has no co-located {scale_name}")
+                yield name, rules.convert(name, tensor, scale)
 
 
 def _stream_dequantized_checkpoint(
     input_shards: list[str], output_dir: str, *, rules: DequantRules, max_shard_size: str
 ) -> int:
-    """Stream every weight through ``rules.convert`` into a new HF checkpoint; sorted keys keep reruns identical."""
+    """Stream every weight through ``rules.convert`` into a new HF checkpoint."""
     os.makedirs(output_dir, exist_ok=False)
     with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:
-        for index, shard_path in enumerate(input_shards, start=1):
-            logger.info("Converting input shard %d/%d: %s", index, len(input_shards), os.path.basename(shard_path))
-            with safe_open(shard_path, framework="pt", device="cpu") as shard:
-                keys = set(shard.keys())
-                for name in sorted(keys):
-                    if rules.is_sidecar(name):
-                        continue
-                    tensor = shard.get_tensor(name)
-                    scale_name = f"{name}{rules.scale_suffix}"
-                    scale = shard.get_tensor(scale_name) if scale_name in keys else None
-                    if scale is None and tensor.dtype == torch.float8_e4m3fn:
-                        raise ValueError(f"FP8 tensor {name} has no co-located {scale_name}")
-                    writer.add(name, rules.convert(name, tensor, scale))
+        for name, tensor in _iter_dequantized_tensors(input_shards, rules):
+            writer.add(name, tensor)
         return writer.close_as_hf_checkpoint()
 
 
-def _copy_dequantized_assets(source: str, output_dir: str) -> None:
-    """Carry the non-weight files across and drop the ``quantization_config`` the bf16 weights no longer answer to."""
-    copy_checkpoint_aux_files(source, output_dir)
+def _drop_quantization_config(output_dir: str) -> None:
+    """Drop the ``quantization_config`` a dequantized checkpoint's bf16 weights no longer answer to."""
     config = read_checkpoint_config(output_dir)
     config.pop("quantization_config", None)
     config["dtype"] = "bfloat16"
     write_config_json(output_dir, config)
+
+
+def _copy_dequantized_assets(source: str, output_dir: str) -> None:
+    """Carry the non-weight files across, then :func:`_drop_quantization_config`."""
+    copy_checkpoint_aux_files(source, output_dir)
+    _drop_quantization_config(output_dir)
+
+
+@dataclass(frozen=True)
+class DequantizedStream:
+    """An fp8 release read as its bf16 conversion, for a tool that writes the tensors itself (the streaming LoRA merge
+    folds an adapter into them). :meth:`open` validates every shard's headers first, as the converter's preflight does,
+    so nothing is written from a release with a missing or misfit scale."""
+
+    source: str
+    rules: DequantRules
+    output_bytes: int
+
+    @classmethod
+    def open(cls, source: str, rules: DequantRules) -> "DequantizedStream":
+        return cls(source, rules, _dequantized_output_bytes(source, rules))
+
+    def is_sidecar(self, name: str) -> bool:
+        return self.rules.is_sidecar(name)
+
+    def tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """The converter's stream: the same tensors, keys and order it writes."""
+        return _iter_dequantized_tensors(checkpoint_shard_files(self.source), self.rules)
+
+    def finish_config(self, output_dir: str) -> None:
+        """The written ``config.json`` as the converter leaves it: no ``quantization_config``, dtype bfloat16."""
+        _drop_quantization_config(output_dir)
 
 
 def run_dequant_conversion(
