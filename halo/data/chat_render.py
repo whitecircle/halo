@@ -2,6 +2,7 @@
 
 import json
 import logging
+import unicodedata
 import weakref
 from dataclasses import dataclass
 from typing import Any
@@ -274,14 +275,27 @@ def render_generation_prompt(
     return text
 
 
+def _shift_offsets_past_bos(encoded: Any, bos_length: int) -> None:
+    """In place: the prepended BOS takes the ``bos_length`` characters of rendered BOS text the tokenizer did not read,
+    every later span moves past them."""
+    offsets = encoded["offset_mapping"]
+    encoded["offset_mapping"] = [(0, bos_length)] + [
+        (start + bos_length, end + bos_length) for start, end in offsets[1:]
+    ]
+
+
 def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generation: bool = False, **tokenizer_kwargs):
     """Tokenize so each special appears once: a post-processor prepending BOS gets the text with its rendered BOS
     stripped, any other keeps the text verbatim and adds specials only when it appends a suffix (Zaya's EOS).
     ``for_generation`` strips the appended suffix so a prompt never ends on a terminator; a training row drops it only
-    as a duplicate of a render terminator that survived truncation."""
+    as a duplicate of a render terminator that survived truncation. An ``offset_mapping`` indexes ``text`` itself, the
+    stripped BOS text spanned by the prepended BOS."""
     specials = probe_tokenizer_specials(tokenizer)
     if specials.adds_leading_bos:
-        encoded = tokenizer(_strip_leading_bos(text, tokenizer), add_special_tokens=True, **tokenizer_kwargs)
+        read_text = _strip_leading_bos(text, tokenizer)
+        encoded = tokenizer(read_text, add_special_tokens=True, **tokenizer_kwargs)
+        if "offset_mapping" in encoded and len(read_text) < len(text):
+            _shift_offsets_past_bos(encoded, len(text) - len(read_text))
     else:
         add_special_tokens = bool(specials.trailing_special_ids)
         encoded = tokenizer(text, add_special_tokens=add_special_tokens, **tokenizer_kwargs)
@@ -379,17 +393,19 @@ def close_final_assistant_turn(
     eos_token_ids: frozenset[int],
     *,
     with_tools: bool,
-) -> None:
+) -> int | None:
     """Append the closing token :func:`resolve_final_turn_closer` names, in place, to a training row
-    :func:`has_open_final_assistant_turn` finds open; ``with_tools`` is whether the row declares tools."""
+    :func:`has_open_final_assistant_turn` finds open, and return it; ``None`` for a row left as it was. ``with_tools``
+    is whether the row declares tools."""
     input_ids = encoded["input_ids"]
     if not has_open_final_assistant_turn(input_ids, conversation, tokenizer, eos_token_ids):
-        return
+        return None
     closer = resolve_final_turn_closer(tokenizer, conversation[-1], eos_token_ids, with_tools=with_tools)
     width = len(input_ids)
     for name, column in encoded.items():
         if isinstance(column, list) and len(column) == width:
             column.append(closer if name == "input_ids" else column[-1])
+    return closer
 
 
 def tokenize_training_conversation(
@@ -397,13 +413,25 @@ def tokenize_training_conversation(
     conversation: list[dict[str, Any]],
     row: dict[str, Any],
     eos_token_ids: frozenset[int],
+    *,
+    return_offsets_mapping: bool = False,
+    unicode_form: str | None = None,
     **render_kwargs,
-):
+) -> tuple[Any, str]:
     """``conversation`` rendered by :func:`render_conversation` under ``render_kwargs`` and tokenized as an untruncated
-    training row, the last assistant turn closed where the template leaves it open (:func:`close_final_assistant_turn`).
-    ``eos_token_ids`` are the model's terminators."""
-    rendered = render_conversation(tokenizer, conversation, row, **render_kwargs)
-    encoded = tokenize_rendered(tokenizer, rendered, truncation=False, padding=False)
+    training row, the last assistant turn closed where the template leaves it open (:func:`close_final_assistant_turn`),
+    and the text its ids spell: the render, normalized to ``unicode_form`` when given, then the closer's decoded text,
+    which its ``offset_mapping`` span covers. ``eos_token_ids`` are the model's terminators."""
+    text = render_conversation(tokenizer, conversation, row, **render_kwargs)
+    if unicode_form is not None:
+        text = unicodedata.normalize(unicode_form, text)
+    offsets = {"return_offsets_mapping": True} if return_offsets_mapping else {}
+    encoded = tokenize_rendered(tokenizer, text, truncation=False, padding=False, **offsets)
     with_tools = resolve_row_tools(row, render_kwargs.get("tools_field")) is not None
-    close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
-    return encoded
+    closer = close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
+    if closer is not None:
+        closer_text = tokenizer.decode([closer])
+        if return_offsets_mapping:
+            encoded["offset_mapping"][-1] = (len(text), len(text) + len(closer_text))
+        text += closer_text
+    return encoded, text

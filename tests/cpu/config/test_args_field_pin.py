@@ -83,6 +83,7 @@ _EXPECTED = {
         "generation_max_prompt_length": "512",
         "images_field": "None",
         "num_eval_examples": "50",
+        "use_chunked_dpo_logprobs": "False",
     },
     "EmbeddingScriptArguments": {},
     "EnvironmentalGRPOScriptArguments": {
@@ -100,7 +101,11 @@ _EXPECTED = {
         "label_field": "'label'",
     },
     "OfflineGRPOScriptArguments": {
+        "freeze_vision_tower": "False",
         "generate_eval_examples": "True",
+        "images_field": "None",
+        "max_pixels": "None",
+        "min_pixels": "None",
         "num_eval_examples": "50",
     },
     "OnlineGRPOScriptArguments": {

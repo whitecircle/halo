@@ -50,11 +50,15 @@ def validate_partition(model: nn.Module, partition: list[tuple[int, int]]) -> No
         spec.reject_severed_boundaries(model, partition)
 
 
-def _spread(total: int, parts: int) -> list[int]:
+def _spread(total: int, parts: int, *, stage_zero_last: bool = False) -> list[int]:
     """``total`` in ``parts`` near-equal counts, the remainder middle-out: stage 0 carries the
-    embedding and the last stage the head, so the ends stay light."""
+    embedding and the last stage the head, so the ends stay light. ``stage_zero_last`` moves stage 0 to the end of
+    the remainder order, for a spread over the front stages, whose last part is a middle stage of the pipeline."""
+    order = sorted(range(parts), key=lambda i: (-min(i, parts - 1 - i), i))
+    if stage_zero_last:
+        order = [i for i in order if i != 0] + [0]
     sizes = [total // parts] * parts
-    for i in sorted(range(parts), key=lambda i: (-min(i, parts - 1 - i), i))[: total % parts]:
+    for i in order[: total % parts]:
         sizes[i] += 1
     return sizes
 
@@ -77,7 +81,7 @@ def _balanced_sizes(num_layers: int, pp_size: int, head_layer_equivalents: float
     last = round(target - head_units - tail_units)
     # At least one unit per front stage; a last stage carrying the tail may hold zero whole units.
     last = max(0 if tail else 1, min(units_total - (pp_size - 1), last))
-    front = _spread(units_total - last, pp_size - 1)
+    front = _spread(units_total - last, pp_size - 1, stage_zero_last=True)
     return [units * period for units in front] + [last * period + tail]
 
 

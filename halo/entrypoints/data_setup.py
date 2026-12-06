@@ -268,8 +268,9 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
 
 
 def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
-    """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
-    redirected method's, which reads the inputs below this forward."""
+    """On a training forward, where the step would otherwise hang to the collective timeout. A call by position is a
+    redirect handing its inputs to a method below this forward, which this hook cannot read; a keyword call is
+    checked."""
     if args or not model.training or kwargs.get("pixel_values") is not None:
         return
     reason = _why_a_batch_holding_no_image_cannot_pair(model)
@@ -640,16 +641,23 @@ def verify_token_sources_fit_model(
         )
 
 
-def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
+def prepare_chat_text_split(
+    ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str, teacher_tokenizer=None
+):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache."""
+    and generation configs name. ``desc`` keys the map's cache. A ``teacher_tokenizer`` adds its tokens of each row and
+    their alignment to the student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`)."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     ds = coordinated_map_and_filter(
         ds,
         build_chat_row_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
+            tokenizer=tokenizer,
+            max_length=training_config.max_length,
+            eos_token_ids=eos_token_ids,
+            teacher_tokenizer=teacher_tokenizer,
+            **render_kwargs,
         ),
         # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
         remove_columns=sorted(set(ds["train"].column_names)),

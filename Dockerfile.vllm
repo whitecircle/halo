@@ -1,29 +1,28 @@
 # vLLM (CUDA 13) server image for RL rollouts and NCCL weight sync, in two tags from this file:
 #   make build-vllm           halo:vllm-0.32.0         VLLM_ENGINE=release, upstream vllm/vllm-openai:v0.32.0
-#   make build-vllm-inkling2  halo:vllm-0.1.dev25249   VLLM_ENGINE=inkling2, vLLM's Inkling 2 build
+#   make build-vllm-inkling2  halo:vllm-0.34.0rc1.dev1133   VLLM_ENGINE=inkling2, pinned vLLM main
 # Every family but Inkling 2 is served from the release tag, and Inkling 2 only from its own. Over the base, each
 # tag adds the phased weight-sync protocol the trainer drives, the parser plugins, R3 routed-experts capture
 # (`--enable-return-routed-experts`, needs `--moe-backend triton`), the NCCL wheel at uv.lock's exact pin so both
 # ends load one runtime, and the shared EFA userspace. Serving flags and supported families:
 # agent-docs/infrastructure/rollout-servers.md
 # transformers and tokenizers stay at the base image's own (release: transformers==5.19.0, inkling2:
-# transformers==5.22.2), inside the range vLLM declares, which the build asserts.
+# transformers==5.23.0), inside the range vLLM declares, which the build asserts.
 
 # Which tag this build is: release or inkling2.
 ARG VLLM_ENGINE=release
 ARG VLLM_VERSION=0.32.0
-# vLLM's Inkling 2 build: vLLM main with the Inkling 2 model (vllm-project/vllm#67325). The engine reports
-# VLLM_INKLING2_BUILD, which the build asserts, and VLLM_INKLING2_VERSION tags the image. The base is upstream's
-# inkling-2-small tag at the digest below, since that tag moves.
-ARG VLLM_INKLING2_VERSION=0.1.dev25249
-ARG VLLM_INKLING2_BUILD=0.1.dev25249+gb974b306f
-ARG VLLM_INKLING2_BASE=vllm/vllm-openai@sha256:a710ed3b5eba4e205fa1904cae57444446ead088bac575423f9b4a392a9a80a5
+# vLLM main at 647a76866b4559a74e27d1c6b55fbffe85c07ce4. The base is pinned by immutable upstream image digest;
+# the build asserts VLLM_INKLING2_BUILD, and VLLM_INKLING2_VERSION tags the image.
+ARG VLLM_INKLING2_VERSION=0.34.0rc1.dev1133
+ARG VLLM_INKLING2_BUILD=0.34.0rc1.dev1133+g647a76866
+ARG VLLM_INKLING2_BASE=vllm/vllm-openai@sha256:7a46a81f0539b4a1b407fe2c29abbe0b130eeee4e4597f4ed357863af9e36086
 
 FROM vllm/vllm-openai:v${VLLM_VERSION} AS engine-release
 LABEL org.opencontainers.image.description="vLLM 0.32.0 (cu13) with NCCL weight transfer + routed-experts capture + tool calling"
 
 FROM ${VLLM_INKLING2_BASE} AS engine-inkling2
-LABEL org.opencontainers.image.description="vLLM 0.1.dev25249 (cu13, Inkling 2 build) with NCCL weight transfer + adapter serving + routed-experts capture + tool calling"
+LABEL org.opencontainers.image.description="vLLM 0.34.0rc1.dev1133 (cu13, Inkling 2 build) with NCCL weight transfer + adapter serving + routed-experts capture + tool calling"
 
 FROM engine-${VLLM_ENGINE} AS patched-source
 
@@ -53,9 +52,8 @@ ENV VLLM_USE_V2_MODEL_RUNNER=1
 
 FROM patched-source AS server-inkling2
 
-# Inkling 2's own edits (docker/vllm/patches/patch_vllm_inkling2.py): its tensor-parallel all-reduce, its
-# config.json as the release ships it, and LoRA on its NVFP4/MXFP8 experts. The image keeps the GPU check of the
-# expert LoRA: docker run --gpus 1 --entrypoint python3 halo:vllm-0.1.dev25249 /opt/halo/verify_inkling2_expert_lora.py
+# Inkling 2's source edits keep its release config.json and add LoRA on the SM100-family NVFP4/MXFP8 experts.
+# The image keeps the GPU check: docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py
 COPY docker/vllm/patches/patch_vllm_inkling2.py docker/vllm/verify_inkling2_expert_lora.py /opt/halo/
 RUN cd /opt/halo && python3 patch_vllm_inkling2.py
 # rollout_adapter_sync loads each adapter version at runtime (/v1/load_lora_adapter).
@@ -76,8 +74,10 @@ RUN NCCL_V=$(python3 /tmp/nccl_pin.py /tmp/uv.lock) \
     && python3 /tmp/nccl_pin.py /tmp/uv.lock --verify
 
 # Pin pynccl to that wheel: dlopen would otherwise resolve the base image's older system copy.
-ENV VLLM_NCCL_SO_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2
-RUN test -f "$VLLM_NCCL_SO_PATH"
+ENV VLLM_NCCL_SO_PATH=/opt/halo-nccl/libnccl.so.2
+RUN mkdir -p "$(dirname "$VLLM_NCCL_SO_PATH")" \
+    && ln -s "$(python3 -c "from importlib.metadata import distribution; print(distribution('nvidia-nccl-cu13').locate_file('nvidia/nccl/lib/libnccl.so.2'))")" "$VLLM_NCCL_SO_PATH" \
+    && test -f "$VLLM_NCCL_SO_PATH"
 
 # The EFA userspace every Halo image shares (docker/efa/install_efa_userspace.sh owns the pins and
 # the reason the builds must match), so the weight-sync group can ride EFA between this container
@@ -116,6 +116,10 @@ ENV VLLM_ENFORCE_STRICT_TOOL_CALLING=0
 
 # Again after the EFA userspace install, which rewrites the loader path.
 RUN python3 /tmp/nccl_pin.py /tmp/uv.lock --verify && rm /tmp/uv.lock /tmp/nccl_pin.py
+
+# Upstream vllm/vllm-openai ships python3 with no python symlink, breaking callers that invoke
+# `python` directly (such as Modal's Image.pip_install, which runs `python -m pip install`).
+RUN command -v python >/dev/null 2>&1 || ln -s "$(command -v python3)" /usr/local/bin/python
 
 # Verify configuration compatibility for each supported model family: every family the weight sync
 # admits owes a fixture. Fixtures: docker/vllm/parity/generate.py.

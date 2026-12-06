@@ -104,8 +104,10 @@ interleaved (virtual-stage) schedule changes this, and none is wired.
 
 The default stage partition is **head-weighted**: the last stage carries the `lm_head` matmul and the
 cross-entropy, about 3 decoder layers' worth of compute for Qwen3-8B. Its layer budget shrinks by that
-cost, snapped to the `layer_types` period, and the earlier stages take the difference. Any
-partition is gradient-exact, and only throughput changes. The chosen partition is logged at startup.
+cost, snapped to the `layer_types` period, and the earlier stages take the difference. A remainder
+those stages cannot share evenly goes to the middle stages before stage 0, which holds the embedding
+and, under 1F1B, the most microbatches in flight: Qwen3-8B's 36 layers split `[9, 10, 10, 7]` at `pp4`.
+Any partition is gradient-exact, and only throughput changes. The chosen partition is logged at startup.
 
 ## Model support
 
@@ -543,7 +545,9 @@ the `DIST_SHARED_FILESYSTEM` umbrella):
 Because the parts carry the unsplit model's names, the **weights are topology-independent**: a
 complete directory resumes onto a different `pp_size`. The **optimizer** shards are stage-local:
 their restore is gated on the topology fingerprint and `pp_stage_partition` (both in
-`optimizer_meta.pt`), and any drift raises. PP+EP loads its expert weights only at construction, so
+`optimizer_meta.pt`), and any drift raises. A checkpoint saved at `pp_size` 3 or more by an earlier release can
+hold a split the default no longer computes; the error prints the saved split as a `pipeline_split` value and its
+command-line form, and the run resumes with it. PP+EP loads its expert weights only at construction, so
 resume through the training scripts, which repoint the load at the checkpoint
 ([Resume by parallelism mode](../reference/checkpoints.md#resume-by-parallelism-mode)).
 

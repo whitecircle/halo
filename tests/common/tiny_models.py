@@ -9,8 +9,8 @@ from pathlib import Path
 
 import torch
 from huggingface_hub import snapshot_download
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
+from tokenizers import Tokenizer, decoders
+from tokenizers.models import BPE, WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import (
     AutoConfig,
@@ -306,6 +306,14 @@ def word_level_tokenizer(words: Sequence[str] = ()) -> PreTrainedTokenizerFast:
     backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
     backend.pre_tokenizer = Whitespace()
     return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>", pad_token="<eos>")
+
+
+def byte_fallback_tokenizer(*decoder_steps) -> PreTrainedTokenizerFast:
+    """An offline byte-fallback BPE named ``org/byte-fallback`` whose decoder runs ``decoder_steps`` after the byte
+    fallback, as Gemma's runs none and Llama 2's a ``Strip``."""
+    backend = Tokenizer(BPE(vocab={"a": 0, "b": 1, "<unk>": 2}, merges=[], byte_fallback=True, unk_token="<unk>"))
+    backend.decoder = decoders.Sequence([decoders.ByteFallback(), *decoder_steps])
+    return PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="org/byte-fallback")
 
 
 def build_wide_head_gemma4_reward_checkpoint(path: str, words: Sequence[str], *, seed: int = 0) -> None:

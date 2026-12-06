@@ -306,12 +306,22 @@ them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
 starts the server and the trainer as two jobs
 ([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
 
+## Checkpoints on the Volume
+
+List and download them with:
+
+```bash
+modal volume ls halo-runs /checkpoints
+modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
+```
+
 ## Serving with vLLM
 
 To serve a trained model or a LoRA adapter, for example to score it, use the
-vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`
-(`vllm-0.1.dev25249-1.3.0` for Inkling 2). On Image Builder `2025.06`, a Modal
-function on either image fails in Modal's own startup with
+vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0`.
+Inkling 2 is served from its own vLLM image ([Installation](installation.md)).
+On Image Builder `2025.06`, a Modal function on either image fails in Modal's
+own startup with
 `No module named 'grpclib'`, before your code runs. Python runs only the first
 `sitecustomize` module on its path. The image's `PYTHONPATH` puts Halo's first,
 which loads the vLLM patches, so Modal's own, which puts Modal's dependencies
@@ -348,15 +358,6 @@ connections, so poll `http://localhost:8000/health` until it answers 200
 before you send the first request. For clients outside Modal, expose the port
 as a web endpoint. Modal's
 [vLLM example](https://modal.com/docs/examples/vllm_inference) shows how.
-
-## Checkpoints on the Volume
-
-List and download them with:
-
-```bash
-modal volume ls halo-runs /checkpoints
-modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
-```
 
 ## Volume and image settings
 

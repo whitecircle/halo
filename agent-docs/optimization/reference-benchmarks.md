@@ -668,15 +668,20 @@ It does not enforce the following, so a rerun on a clean machine sets each one u
   checkout, so a rerun mounts both read-only. A checkout that holds bytecode caches starts its launches sooner than
   the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
   without them and 17.8 s with them, 5 runs each.
-- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, so a
-  rerun checks with its own git that this prints nothing:
+- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, and a
+  file the head adds can run before that code, so a rerun checks with its own git that this prints nothing. Halo
+  tracks no bytecode and no shared library, so it shows every one a head commits, anywhere:
 
   ```bash
-  git diff --stat <base> <head> -- scripts/benchmarks/reference scripts/{,benchmarks/}__init__.py tests/__init__.py \
-      tests/common
+  git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common ':(glob)*.py' ':(glob)**/*.pyc' \
+      ':(glob)**/__pycache__/**' ':(glob)**/*.so' ':(glob)*/__init__.*' ':(glob)scripts/benchmarks.*' \
+      ':(glob)scripts/benchmarks/__init__.*' ':(glob)scripts/benchmarks/reference.*' ':(exclude)halo/__init__.py'
   ```
 
-  Those paths hold every file of the checkout the driver runs: it imports nothing of Halo.
+  The driver imports nothing of Halo, but its import path holds the top of the checkout ahead of the interpreter's
+  own directories, so a module or package added there under the name of one the driver imports, such as
+  `tarfile.py`, runs in the driver, and a `sitecustomize.py` there runs at its start when `PYTHONPATH` names the
+  checkout, as the image's does. The kit's own record covers neither.
 - Five repeats. At 3 repeats per side a noisy point widens its own margin
   ([How a point is judged](#how-a-point-is-judged)), so a rerun passes `--repeats 5` where the gain is under 5% or a
   point's launches scatter.

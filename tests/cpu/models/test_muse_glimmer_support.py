@@ -467,7 +467,7 @@ def release_tokenizer():
 
 def _trained_text(tokenizer, eos, conversation, marker: str = MARKER, tools=None) -> str:
     """The tokens the padded collator's labels train, its span bounds read off the template as the collator reads them."""
-    encoded = tokenize_training_conversation(
+    encoded, _ = tokenize_training_conversation(
         tokenizer, conversation, {"tools": tools} if tools else {}, eos, conversation_field="messages"
     )
     ids = torch.tensor([encoded["input_ids"]])
