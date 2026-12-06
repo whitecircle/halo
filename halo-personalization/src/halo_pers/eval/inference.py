@@ -1,8 +1,10 @@
 """PEFT adapter inference for Halo calendar cases."""
+
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import torch
 from peft import PeftModel
@@ -31,10 +33,9 @@ class AdapterRunner:
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
         if self.adapter_path is not None:
-            has_weights = (
-                (self.adapter_path / "adapter_model.safetensors").is_file()
-                or (self.adapter_path / "adapter_model.bin").is_file()
-            )
+            has_weights = (self.adapter_path / "adapter_model.safetensors").is_file() or (
+                self.adapter_path / "adapter_model.bin"
+            ).is_file()
             if not has_weights:
                 raise FileNotFoundError(f"No adapter weights under {self.adapter_path}")
 
@@ -66,12 +67,8 @@ class AdapterRunner:
             return_tensors="pt",
         ).to(self.model.device)
         with torch.inference_mode():
-            tokens = self.model.generate(
-                **batch, max_new_tokens=self.max_new_tokens, do_sample=False
-            )
-        return self.tokenizer.decode(
-            tokens[0, batch["input_ids"].shape[1] :], skip_special_tokens=True
-        ).strip()
+            tokens = self.model.generate(**batch, max_new_tokens=self.max_new_tokens, do_sample=False)
+        return self.tokenizer.decode(tokens[0, batch["input_ids"].shape[1] :], skip_special_tokens=True).strip()
 
     def predict_cases(self, cases: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         for case in cases:

@@ -1,4 +1,5 @@
 """Continue LoRA SFT from an existing adapter checkpoint (shared-then-branch)."""
+
 from __future__ import annotations
 
 import argparse
@@ -91,7 +92,6 @@ def main() -> None:
     )
     trainer.train()
     trainer.save_model(str(args.output / f"checkpoint-{args.max_steps}"))
-    print(f"BRANCH_DONE output={args.output / f'checkpoint-{args.max_steps}'}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Halo LoRA catalog labels (A=u1, B=u2, C=shared)."""
+
 from __future__ import annotations
 
 ADAPTERS = ("A", "B", "C")

@@ -1,16 +1,16 @@
 """CLI: PEFT Halo LoRA → WSP-Lang delta_to_lora; log energy/verdict in the store."""
+
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src"))
 
-from halo_pers.store.db import RunStore
-from halo_pers.wsp.delta_to_lora import delta_to_lora_from_peft
+from halo_pers.store.db import RunStore  # noqa: E402
+from halo_pers.wsp.delta_to_lora import delta_to_lora_from_peft  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,16 +55,17 @@ def main(argv: list[str] | None = None) -> int:
                 "verdict": 1.0 if result.get("verdict") == "likely" else 0.0,
             },
         )
-        store.finish_run(run.id, meta_update={"result": {
-            "verdict": result.get("verdict"),
-            "kept_weighted": result.get("kept_weighted"),
-            "kept_weighted_at": result.get("kept_weighted_at"),
-            "adapter_out": result.get("adapter_out"),
-        }})
-        print(json.dumps({"run_id": run.id, **{k: result.get(k) for k in (
-            "verdict", "kept_weighted", "kept_weighted_at", "delta_norm",
-            "matrices", "rank", "adapter_out",
-        )}}, indent=2))
+        store.finish_run(
+            run.id,
+            meta_update={
+                "result": {
+                    "verdict": result.get("verdict"),
+                    "kept_weighted": result.get("kept_weighted"),
+                    "kept_weighted_at": result.get("kept_weighted_at"),
+                    "adapter_out": result.get("adapter_out"),
+                }
+            },
+        )
         return 0
     except Exception as e:
         store.finish_run(run.id, status="failed", meta_update={"error": str(e)[:500]})

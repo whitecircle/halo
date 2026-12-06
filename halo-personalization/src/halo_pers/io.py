@@ -1,9 +1,11 @@
 """Small JSONL helpers shared across the package."""
+
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 def read_jsonl(path: Path | str) -> list[dict[str, Any]]:

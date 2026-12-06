@@ -1,4 +1,5 @@
 """Score generated choices or run deterministic inference for one checkpoint."""
+
 import argparse
 import json
 import re
@@ -21,19 +22,25 @@ def grade(rows, predictions):
         match = re.fullmatch(r"\s*([ABC])\.?\s*", by_id[row["id"]], re.IGNORECASE)
         answer = match[1].upper() if match else None
         for group in ("overall", row["slice"], row["user"]):
-            totals[group].update(n=1, preferred=int(answer == row["expected"]),
-                                 feasible=int(answer in row["feasible"]), invalid=int(answer is None))
+            totals[group].update(
+                n=1,
+                preferred=int(answer == row["expected"]),
+                feasible=int(answer in row["feasible"]),
+                invalid=int(answer is None),
+            )
     return totals
 
 
 def predict(args, rows):
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import torch  # noqa: PLC0415
+    from peft import PeftModel  # noqa: PLC0415
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(
-        args.model, torch_dtype=torch.bfloat16, device_map={"": 0},
+        args.model,
+        torch_dtype=torch.bfloat16,
+        device_map={"": 0},
     )
     for index, (name, path) in enumerate(args.adapter):
         if index == 0:
@@ -51,11 +58,14 @@ def predict(args, rows):
                 profile = f"The user prefers workouts {USERS[row['user']]} if that time is free."
                 messages = [{"role": "user", "content": profile + "\n" + messages[0]["content"]}]
             batch = tokenizer.apply_chat_template(
-                messages, add_generation_prompt=True, enable_thinking=False,
-                return_dict=True, return_tensors="pt",
+                messages,
+                add_generation_prompt=True,
+                enable_thinking=False,
+                return_dict=True,
+                return_tensors="pt",
             ).to(model.device)
             tokens = model.generate(**batch, max_new_tokens=8, do_sample=False)
-            answer = tokenizer.decode(tokens[0, batch["input_ids"].shape[1]:], skip_special_tokens=True)
+            answer = tokenizer.decode(tokens[0, batch["input_ids"].shape[1] :], skip_special_tokens=True)
             yield {"id": row["id"], "answer": answer.strip()}
 
 
@@ -68,14 +78,14 @@ def main():
     parser.add_argument("--profile-card", action="store_true")
     args = parser.parse_args()
     names = [name for name, _ in args.adapter]
-    if names and (not args.model or len(set(names)) != len(names) or
-                  (set(names) != {"shared"} and set(names) != set(USERS))):
+    if names and (
+        not args.model or len(set(names)) != len(names) or (set(names) != {"shared"} and set(names) != set(USERS))
+    ):
         parser.error("Specify a model and either a shared adapter or one adapter per user.")
     rows = read_rows(args.cases)
     if args.model:
         write_rows(args.predictions, predict(args, rows))
-    result = grade(rows, read_rows(args.predictions))
-    print(json.dumps(result, indent=2))
+    grade(rows, read_rows(args.predictions))
 
 
 if __name__ == "__main__":

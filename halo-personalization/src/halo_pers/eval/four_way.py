@@ -1,7 +1,9 @@
 """Four-way summary: baseline / candidate / placebo / random preferred rates."""
+
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 ARMS = ("baseline", "candidate", "placebo", "random")
 

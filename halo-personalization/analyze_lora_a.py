@@ -1,4 +1,5 @@
 """Cosine alignment of LoRA A (down-projection) matrices across adapters."""
+
 from __future__ import annotations
 
 import argparse
@@ -64,9 +65,7 @@ def main() -> None:
     global_pairs = []
     for i, left in enumerate(names):
         for right in names[i + 1 :]:
-            global_pairs.append(
-                {"pair": [left, right], "global_cosine": cosine(flat[left], flat[right])}
-            )
+            global_pairs.append({"pair": [left, right], "global_cosine": cosine(flat[left], flat[right])})
 
     result = {
         "adapters": {name: str(path) for name, path in args.adapter},
@@ -76,8 +75,6 @@ def main() -> None:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2))
-    print(json.dumps({"module_mean_pairs": result["module_mean_pairs"], "global_pairs": global_pairs}, indent=2))
-    print(f"A_ALIGN_DONE {args.out}")
 
 
 if __name__ == "__main__":

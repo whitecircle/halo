@@ -1,4 +1,5 @@
 """Offline: runs/results round-trip and holdout-from-store."""
+
 from __future__ import annotations
 
 import sys
@@ -7,9 +8,9 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(_SRC))
 
-from halo_pers.eval.lora_scores import holdout_from_run, record_adapter_predictions
-from halo_pers.store.db import RunStore
-from halo_pers.wsp.residual import energy_gate
+from halo_pers.eval.lora_scores import holdout_from_run, record_adapter_predictions  # noqa: E402
+from halo_pers.store.db import RunStore  # noqa: E402
+from halo_pers.wsp.residual import energy_gate  # noqa: E402
 
 
 def test_runs_and_results(tmp_path: Path | None = None):
@@ -50,7 +51,6 @@ def test_runs_and_results(tmp_path: Path | None = None):
     assert finished.status == "completed"
     assert len(store.results(run.id, kind="holdout_case")) == 1
     store.close()
-    print("OK store runs/results")
 
 
 def test_energy_gate():
@@ -66,7 +66,6 @@ def test_energy_gate():
     assert gate["kept"] == 0.87
     fail = energy_gate({"kept_weighted_at": {"16": 0.2}}, rank=16, min_kept=0.7)
     assert fail["ok"] is False
-    print("OK energy gate")
 
 
 if __name__ == "__main__":

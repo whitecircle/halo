@@ -1,8 +1,8 @@
 """CLI: residual extract (+ optional four-way on --cases)."""
+
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -58,10 +58,20 @@ def main(argv: list[str] | None = None) -> int:
             run.id,
             subject="residual",
             kind="residual_export",
-            payload={k: residual[k] for k in (
-                "adapter_out", "merged_shared", "verdict", "kept_weighted",
-                "kept_weighted_at", "delta_norm", "rank", "gate",
-            ) if k in residual},
+            payload={
+                k: residual[k]
+                for k in (
+                    "adapter_out",
+                    "merged_shared",
+                    "verdict",
+                    "kept_weighted",
+                    "kept_weighted_at",
+                    "delta_norm",
+                    "rank",
+                    "gate",
+                )
+                if k in residual
+            },
             metrics={
                 "kept_weighted": residual.get("kept_weighted"),
                 "gate_ok": 1.0 if gate.get("ok") else 0.0,
@@ -75,9 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             merged = Path(residual["merged_shared"])
             random_dir = args.work_dir / f"random_r{args.rank}_s{args.random_seed}"
             if not random_dir.exists():
-                write_matched_random_lora(
-                    template_adapter=residual_dir, out_dir=random_dir, seed=args.random_seed
-                )
+                write_matched_random_lora(template_adapter=residual_dir, out_dir=random_dir, seed=args.random_seed)
             specs = {
                 "baseline": (args.base, None),
                 "placebo": (args.base, args.shared_adapter),
@@ -93,7 +101,10 @@ def main(argv: list[str] | None = None) -> int:
                     runner.close()
                 for row in graded[arm]:
                     store.add_result(
-                        run.id, case_id=row["id"], subject=arm, kind="four_way_prediction",
+                        run.id,
+                        case_id=row["id"],
+                        subject=arm,
+                        kind="four_way_prediction",
                         payload=row,
                         metrics={"preferred": row["preferred"], "lora_score": row["lora_score"]},
                     )
@@ -102,7 +113,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             store.finish_run(run.id, meta_update={"residual": out["residual"]})
 
-        print(json.dumps(out, indent=2))
         return 0
     except Exception as e:
         store.finish_run(run.id, status="failed", meta_update={"error": str(e)[:500]})

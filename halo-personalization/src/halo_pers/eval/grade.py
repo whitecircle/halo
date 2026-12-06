@@ -1,9 +1,9 @@
 """Calendar-choice grading (same rules as root evaluate.py)."""
+
 from __future__ import annotations
 
 import re
 from typing import Any
-
 
 _ANSWER_RE = re.compile(r"\s*([ABC])\.?\s*", re.IGNORECASE)
 

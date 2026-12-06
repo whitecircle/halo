@@ -8,7 +8,7 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(_SRC))
 
-from halo_pers.tree.update import EDITOR, GD, LeafContext, update_leaf
+from halo_pers.tree.update import EDITOR, GD, LeafContext, update_leaf  # noqa: E402
 
 
 def _ctx(method: str = "residual") -> LeafContext:
@@ -43,7 +43,6 @@ def test_residual_gate():
         },
     )
     assert refused.accepted is False
-    print("OK residual gate")
 
 
 def test_later_methods_refused():
@@ -54,7 +53,6 @@ def test_later_methods_refused():
             assert "residual" in str(exc)
         else:
             raise AssertionError(method)
-    print("OK later methods")
 
 
 if __name__ == "__main__":

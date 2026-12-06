@@ -1,11 +1,12 @@
 """SQLite experiment store: runs + results."""
+
 from __future__ import annotations
 
 import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ def default_store_path() -> Path:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _dumps(obj: Any) -> str:
@@ -125,9 +126,7 @@ class RunStore:
                 (kind, limit),
             ).fetchall()
         else:
-            rows = self._conn.execute(
-                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+            rows = self._conn.execute("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [
             Run(
                 id=r["id"],
@@ -206,7 +205,5 @@ class RunStore:
             for r in rows
         ]
 
-    def result_payloads(
-        self, run_id: str, *, subject: str, kind: str
-    ) -> list[dict[str, Any]]:
+    def result_payloads(self, run_id: str, *, subject: str, kind: str) -> list[dict[str, Any]]:
         return [r.payload for r in self.results(run_id, subject=subject, kind=kind)]

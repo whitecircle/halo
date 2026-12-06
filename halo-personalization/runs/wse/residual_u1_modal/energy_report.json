@@ -1,0 +1,39 @@
+{
+  "adapter_out": "/tmp/residual_u1/residual_r8",
+  "verdict": "unlikely",
+  "kept_weighted": 0.08806276870555103,
+  "kept_weighted_at": {
+    "1": 0.0361,
+    "4": 0.0692,
+    "16": 0.1155,
+    "64": 0.2489,
+    "256": 0.5926,
+    "512": 0.8359,
+    "1024": 1.0
+  },
+  "delta_norm": 0.4647,
+  "gate": {
+    "ok": false,
+    "rank": 16,
+    "min_kept": 0.7,
+    "kept": 0.1155,
+    "reason": "kept 0.1155 < 0.7"
+  },
+  "energy": {
+    "kept_weighted_at": {
+      "1": 0.0361,
+      "4": 0.0692,
+      "16": 0.1155,
+      "64": 0.2489,
+      "256": 0.5926,
+      "512": 0.8359,
+      "1024": 1.0
+    },
+    "kept_weighted": 0.08806276870555103,
+    "delta_norm": 0.4647,
+    "verdict": "unlikely"
+  },
+  "rank": 8,
+  "spectrum_keys": 196,
+  "gate_note": "Modal run wrote reason=missing; recomputed from kept_weighted_at after residual.py fix"
+}

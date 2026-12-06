@@ -1,4 +1,5 @@
 """Residual personalization: Δ = merge(user) − merge(shared) → LoRA + energy gate."""
+
 from __future__ import annotations
 
 import json
@@ -48,13 +49,9 @@ def export_residual_lora(
             base_model=base_model, adapter_path=shared_adapter, out_dir=shared_m, torch_dtype=torch_dtype
         )
     if not user_m.exists():
-        merge_peft_to_dir(
-            base_model=base_model, adapter_path=user_adapter, out_dir=user_m, torch_dtype=torch_dtype
-        )
+        merge_peft_to_dir(base_model=base_model, adapter_path=user_adapter, out_dir=user_m, torch_dtype=torch_dtype)
 
-    result = export_delta_lora(
-        base_dir=shared_m, donor_dir=user_m, out_dir=out, rank=rank, wsp_root=wsp_root
-    )
+    result = export_delta_lora(base_dir=shared_m, donor_dir=user_m, out_dir=out, rank=rank, wsp_root=wsp_root)
     # Upstream energy.json is per-matrix spectra; the gate reads the export summary.
     summary = {
         "kept_weighted_at": result.get("kept_weighted_at") or {},
@@ -80,8 +77,8 @@ def export_residual_lora(
 
 
 def _lora_state(adapter_dir: Path) -> dict:
-    import torch
-    from safetensors.torch import load_file
+    import torch  # noqa: PLC0415
+    from safetensors.torch import load_file  # noqa: PLC0415
 
     st = adapter_dir / "adapter_model.safetensors"
     if st.is_file():
@@ -93,18 +90,16 @@ def _lora_state(adapter_dir: Path) -> dict:
 
 
 def frobenius_norm_lora(adapter_dir: Path | str) -> float:
-    import torch
+    import torch  # noqa: PLC0415
 
     state = _lora_state(Path(adapter_dir))
     return math.sqrt(sum(float(torch.linalg.vector_norm(t.float()).item() ** 2) for t in state.values()))
 
 
-def write_matched_random_lora(
-    *, template_adapter: Path | str, out_dir: Path | str, seed: int = 0
-) -> Path:
+def write_matched_random_lora(*, template_adapter: Path | str, out_dir: Path | str, seed: int = 0) -> Path:
     """Same PEFT shape as template; Gaussian noise scaled to template ||Δ||_F."""
-    import torch
-    from safetensors.torch import save_file
+    import torch  # noqa: PLC0415
+    from safetensors.torch import save_file  # noqa: PLC0415
 
     src, out = Path(template_adapter), Path(out_dir)
     if out.exists():

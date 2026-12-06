@@ -1,7 +1,9 @@
 """LoRA eval scores: build holdout rows from per-LoRA prediction results."""
+
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from halo_pers.adapters import ADAPTERS
 from halo_pers.store.db import RunStore
@@ -110,10 +112,7 @@ def holdout_from_run(
     *,
     adapters: Sequence[str] = ADAPTERS,
 ) -> list[dict[str, Any]]:
-    predictions = {
-        a: store.result_payloads(run_id, subject=a, kind="adapter_prediction")
-        for a in adapters
-    }
+    predictions = {a: store.result_payloads(run_id, subject=a, kind="adapter_prediction") for a in adapters}
     holdout = build_holdout(cases, predictions, adapters=adapters)
     for row in holdout:
         store.add_result(
@@ -156,10 +155,7 @@ def score_loras_into_store(
 
         holdout = holdout_from_run(store, run.id, cases, adapters=tuple(adapters))
         summary = summarize_lora_prefs(
-            {
-                a: store.result_payloads(run.id, subject=a, kind="adapter_prediction")
-                for a in adapters
-            }
+            {a: store.result_payloads(run.id, subject=a, kind="adapter_prediction") for a in adapters}
         )
         store.finish_run(run.id, meta_update={"summary": summary, "n_holdout": len(holdout)})
         return run.id, holdout

@@ -9,12 +9,13 @@
 # ]
 # ///
 """CLI: score LoRAs A/B/C into the experiment store; freeze holdout result rows."""
+
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
+
 
 def _ensure_pkg() -> None:
     candidates: list[Path] = [Path("/bucket/hp/src")]
@@ -27,18 +28,16 @@ def _ensure_pkg() -> None:
             if str(c) not in sys.path:
                 sys.path.insert(0, str(c))
             return
-    raise ModuleNotFoundError(
-        "halo_pers not found; expected /bucket/hp/src or src/ next to package"
-    )
+    raise ModuleNotFoundError("halo_pers not found; expected /bucket/hp/src or src/ next to package")
 
 
 _ensure_pkg()
 
-from halo_pers.eval.inference import AdapterRunner
-from halo_pers.eval.lora_scores import score_loras_into_store
-from halo_pers.io import read_jsonl
-from halo_pers.adapters import ADAPTERS
-from halo_pers.store.db import RunStore, default_store_path
+from halo_pers.adapters import ADAPTERS  # noqa: E402
+from halo_pers.eval.inference import AdapterRunner  # noqa: E402
+from halo_pers.eval.lora_scores import score_loras_into_store  # noqa: E402
+from halo_pers.io import read_jsonl  # noqa: E402
+from halo_pers.store.db import RunStore, default_store_path  # noqa: E402
 
 
 def _parse_adapter(spec: str) -> tuple[str, Path]:
@@ -89,19 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             model_name=args.model,
             runner_factory=runner_factory,
         )
-        run = store.get_run(run_id)
-        print(
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "n_holdout": len(holdout),
-                    "store": str(args.store),
-                    "status": run.status,
-                    "summary": run.meta.get("summary"),
-                },
-                indent=2,
-            )
-        )
+        store.get_run(run_id)
         return 0
     finally:
         store.close()
