@@ -177,20 +177,29 @@ def test_a_sidecar_router_the_loaded_export_lacks_is_passed_over(tmp_path):
     assert apply_training_sidecars(_Model(), str(source)) == []
 
 
+@pytest.mark.parametrize("kept", [0, 1, 0.5], ids=["empty", "one-byte", "half"])
 @pytest.mark.parametrize("ships_weights", [True, False], ids=["full-checkpoint", "adapter-directory"])
-def test_a_sidecar_that_does_not_load_names_the_file_and_what_to_do(tmp_path, ships_weights):
+def test_a_sidecar_that_does_not_load_names_the_file_and_what_to_do(tmp_path, ships_weights, kept):
     """A sidecar cut short raises with the file's name and the remedy that fits the source: a full checkpoint can go
-    without it, an adapter directory cannot."""
+    without it, an adapter directory cannot. Where the cut falls decides what torch raises: an empty file EOFError, a
+    byte the unpickler, half the zip reader."""
     source = _checkpoint(tmp_path, bias=TRAINED_BIAS)
     if not ships_weights:
         os.remove(source / "model.safetensors")
     path = source / ROUTER_BALANCING_BIASES_FILE
     torch.save({"model.layers.0.mlp": TRAINED_BIAS}, path)
-    path.write_bytes(path.read_bytes()[: path.stat().st_size // 2])
+    data = path.read_bytes()
+    path.write_bytes(data[: int(len(data) * kept) if isinstance(kept, float) else kept])
 
     remedy = "or delete it" if ships_weights else "the export takes its trained balancing biases from it"
-    with pytest.raises(RuntimeError, match=rf"{ROUTER_BALANCING_BIASES_FILE} in .* does not load .*{remedy}"):
+    with pytest.raises(
+        RuntimeError, match=rf"{ROUTER_BALANCING_BIASES_FILE} in .* does not load .*{remedy}"
+    ) as raised:
         apply_training_sidecars(_Model(), str(source))
+
+    message = str(raised.value)
+    assert "\n" not in message and "weights_only" not in message, "torch's own advice is not the remedy"
+    assert type(raised.value.__cause__).__name__ in message
 
 
 def test_the_provenance_action_is_reported_alongside(tmp_path, monkeypatch):
