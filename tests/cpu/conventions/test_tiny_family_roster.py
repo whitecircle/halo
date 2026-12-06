@@ -11,6 +11,7 @@ from transformers import AutoConfig
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
+from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES
 from halo.models.moe.family_specs import find_moe_family_spec, find_moe_family_spec_for_config
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
@@ -74,13 +75,22 @@ def _rows(suite: str, parse) -> list:
 
 
 def test_every_ep_family_has_one_tiny_model():
+    """Two tiny models share an EP layer only where each builds MoE block classes of its own: a release whose classes
+    transformers generates as a renamed copy of another family's (Qwen4 of Flash-Next's), whose sweeps then run its own
+    config, save schema and engine refusals."""
     registry = ep_layer_class_by_model_type()
     unregistered = sorted(name for name in TINY_MOE_FAMILIES if name not in registry)
     assert not unregistered, f"tiny families no EP layer class claims: {unregistered}"
     covered = [registry[name] for name in TINY_MOE_FAMILIES]
     missing = sorted(cls.__name__ for cls in set(registry.values()) - set(covered))
     assert not missing, f"EP families with no tiny model in TINY_MOE_FAMILIES: {missing}"
-    assert len(set(covered)) == len(covered), "two tiny models stand for one EP family"
+    for layer in {cls for cls in covered if covered.count(cls) > 1}:
+        blocks = {
+            name: frozenset(type(block).__name__ for _, block in ep_claimed_blocks(tiny_family_model(family)))
+            for name, family in TINY_MOE_FAMILIES.items()
+            if registry[name] is layer
+        }
+        assert len(set(blocks.values())) == len(blocks), f"two tiny models stand for one EP family: {blocks}"
 
 
 def test_the_etp_skips_are_the_families_whose_spec_refuses_expert_tp():
@@ -277,12 +287,11 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
     }
-    registry = ep_layer_class_by_model_type()
     for backend in rollout_backends():
         refused = resolve_weight_sync_client(backend).UNSERVABLE_MODEL_TYPES
         served = {row.family for row, _ in rows if row.backend == backend}
         for family in syncable_moe_families():
-            assert (family in served) == (registry[family].FAMILY.model_types[0] not in refused), (family, backend)
+            assert (family in served) == (family not in refused), (family, backend)
     for row, markers in rows:
         assert f"{row.backend}_server" in markers, f"{row} would run with no {row.backend} server gate"
 

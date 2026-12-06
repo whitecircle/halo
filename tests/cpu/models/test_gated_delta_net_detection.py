@@ -82,7 +82,16 @@ def test_every_roster_family_keeps_its_verdict(family):
 def test_the_roster_spans_both_verdicts():
     """A sweep where nothing is detected, or everything is, would pass the per-family pin vacuously."""
     detected = {family for family in ROSTER if segment_markers_for(_roster_config(family)).cu_seq_lens}
-    assert detected == {"qwen3_5", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next", "qwen4_exp", "qwen4_exp_text"}
+    assert detected == {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_next",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    }
 
 
 def test_every_qwen3_next_fixture_builds_qwen3_next():

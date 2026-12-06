@@ -87,7 +87,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)). The NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only; its recipe trains at `expert_parallel_size: 4` as a four-GPU job, which ran once for 10 steps on four B300s ([NVFP4 release](muse-spark.md#nvfp4-release)).
 
-²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. Pipeline parallelism refuses the backbone until a pipeline row validates it ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
+²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. The EP and ETP cells are Flash-Next's verdicts on the same code, and no GPU run covers Qwen4 on these classes yet. Pipeline parallelism refuses the backbone until a pipeline row validates it ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
 
 ## MoE knobs
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python
-"""Qwen3.8-Flash-Next's release cut to ``--layers`` decoder layers under EP on 8 GPUs: what tiny models can't show.
+"""Qwen3.8-Flash-Next's release, or Qwen4-35B-A3B's (``--release qwen4``, its tokenizer read from the subfolder its
+recipes name), cut to ``--layers`` decoder layers under EP on 8 GPUs: what tiny models can't show. ``--mode logits``
+writes each row of ``--rows`` as next-token log-probs and argmaxes, for a comparison against stock transformers'
+forward of the same rows outside this test.
 
 Packing runs in fp32: bf16 rounding flips top-10-of-512 routing near-ties, and the flips compound past any logits bar.
 Routing flips also reach every position of the export's CPU load at full depth, so only the mean NLL holds there. Rank
@@ -27,8 +30,10 @@ from halo.env import env_str
 from halo.model_loading.parallel.lazy_plan import is_lazy_loadable
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP, named_external_tables
+from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES, require_flash_next_classes
 from halo.models.families.qwen4_exp.sparse_attention import qsa_attention_forward, select_qsa_keys
 from halo.models.introspection.config_access import text_config
+from halo.models.upstream.qwen4_processor import RELEASE_TOKENIZER_SUBFOLDER
 from tests.common.checkpoint_io import loading_problems
 from tests.common.datasets import repository_text_rows
 from tests.common.distributed import shared_output_dir
@@ -37,10 +42,11 @@ from tests.common.harness import gpu_test_main
 from tests.common.memory import cleanup_memory, host_peak_rss_gib, reset_host_peak_rss
 from tests.common.models import QWEN3_8_FLASH_NEXT
 from tests.common.qwen4_exp import packed_markers, packed_positions, selection_keys
+from tests.common.qwen4_moe_release import RELEASE_REPO as QWEN4_RELEASE
 from tests.common.rank_log import log
 from tests.common.resume_export import run_release_resume, save_gathered_ep
 
-MODEL = env_str("HALO_TEST_QWEN4_EXP_MODEL", QWEN3_8_FLASH_NEXT)
+RELEASES = {"flash_next": QWEN3_8_FLASH_NEXT, "qwen4": QWEN4_RELEASE}
 SEED = 0
 # Peak host RSS of one rank's lazy EP load of the cut model: its experts' slices, not the release's 340 GB.
 LOAD_RSS_GIB = 40.0
@@ -66,12 +72,14 @@ EXPORT_TEXT_ROWS = 4
 EXPORT_TEXT_LENGTH = 2048
 EXPORT_NLL_ABS_MAX = 2e-2
 LOGPROB_DIFF_QUANTILES = {"p50": 0.5, "p90": 0.9, "p99": 0.99}
-# Per exported depth, where the floor is measured. A mean NLL hides a corrupted layer whose errors cancel (one layer's
-# expert bank reversed on the cut: gap +0.002, p50 0.17). On the cut the CPU forward in bf16 vs fp32 parts by p50 0.010
-# / p90 0.034, and reversing any one layer's experts moves them to p50 >= 0.14 / p90 >= 0.47. Routing flips widen the
-# floor past the cut (p50 0.066 / p90 0.52 at full depth), so other depths get the mean bar, with byte identity at
-# --steps 0.
-EXPORT_LOGPROB_DIFF_MAX = {4: {"p50": 0.05, "p90": 0.15}}
+# Per release (its composite model_type) and exported depth, where the floor is measured: Flash-Next's cut alone. A
+# mean NLL hides a corrupted layer whose errors cancel (one layer's expert bank reversed on the cut: gap +0.002, p50
+# 0.17). On the cut the CPU forward in bf16 vs fp32 parts by p50 0.010 / p90 0.034, and reversing any one layer's experts
+# moves them to p50 >= 0.14 / p90 >= 0.47. Routing flips widen the floor past the cut (p50 0.066 / p90 0.52 at full
+# depth), so other depths and releases get the mean bar, with byte identity at --steps 0.
+EXPORT_LOGPROB_DIFF_MAX = {"qwen4_exp": {4: {"p50": 0.05, "p90": 0.15}}}
+# Positions ``--mode logits`` runs through the head at once, so no [tokens x vocab] fp32 block is whole.
+LOGITS_HEAD_CHUNK = 1024
 
 
 def _release_directory() -> str | None:
@@ -90,8 +98,14 @@ def _depth_overrides(source: str, layers: int) -> dict | None:
     return {"num_hidden_layers": layers, "layer_types": config.layer_types[:layers]}
 
 
+def _release_classes(source: str):
+    return require_flash_next_classes(AutoConfig.from_pretrained(source))
+
+
 def _load(source: str, parallelism_config: ParallelismConfig, layers: int, dtype: torch.dtype = torch.bfloat16):
-    """COLLECTIVE. ``source`` cut to ``layers`` as the training scripts load it: its text class, on SDPA."""
+    """COLLECTIVE. ``source`` cut to ``layers`` as the training scripts load it: its text class, on SDPA, and Qwen4's
+    tokenizer from the subfolder its recipes name."""
+    qwen4 = _release_classes(source) is QWEN4_MOE_CLASSES
     return load_distributed_model(
         source,
         parallelism_config,
@@ -100,6 +114,7 @@ def _load(source: str, parallelism_config: ParallelismConfig, layers: int, dtype
         attn_implementation="sdpa",
         model_config_overrides=_depth_overrides(source, layers),
         text_only_model=True,
+        **({"tokenizer_subfolder": RELEASE_TOKENIZER_SUBFOLDER} if qwen4 else {}),
     )
 
 
@@ -311,7 +326,8 @@ def _artifact_checks(
     checks["stock_reload_loads_every_weight"] = not problems
     checks["stock_reload_scores_real_text_at_the_trained_nll"] = abs(gap) <= EXPORT_NLL_ABS_MAX
     depth = text_config(reloaded.config).num_hidden_layers
-    if (bars := EXPORT_LOGPROB_DIFF_MAX.get(depth)) is not None:
+    release = _release_classes(source).model_types[0]
+    if (bars := EXPORT_LOGPROB_DIFF_MAX.get(release, {}).get(depth)) is not None:
         checks["stock_reload_scores_each_token_at_the_trained_logprob"] = all(
             quantiles[name] <= bar for name, bar in bars.items()
         )
@@ -356,25 +372,70 @@ def run_resume(ctx, source: str, args) -> dict:
     return run_release_resume(ctx, lambda parallelism_config: _load(source, parallelism_config, args.layers))
 
 
-MODES = {"layers": run_layers, "export": run_export, "resume": run_resume}
+@torch.no_grad()
+def _row_logprobs(model, row: dict, device) -> dict[str, torch.Tensor]:
+    """Next-token log-probs and each position's argmax, in fp32, the head run a chunk of positions at a time."""
+    kwargs = {key: value.to(device) if isinstance(value, torch.Tensor) else value for key, value in row.items()}
+    hidden = model.model(**kwargs, use_cache=False).last_hidden_state
+    targets = kwargs["input_ids"][:, 1:]
+    logprobs, argmax = [], []
+    for start in range(0, hidden.shape[1], LOGITS_HEAD_CHUNK):
+        logits = model.lm_head(hidden[:, start : start + LOGITS_HEAD_CHUNK]).float()
+        argmax.append(logits.argmax(-1))
+        chunk_targets = targets[:, start : start + LOGITS_HEAD_CHUNK]
+        scored = logits[:, : chunk_targets.shape[1]].log_softmax(-1)
+        logprobs.append(scored.gather(-1, chunk_targets[..., None]).squeeze(-1))
+    return {"next_token_logprob": torch.cat(logprobs, dim=1).cpu(), "argmax": torch.cat(argmax, dim=1).cpu()}
+
+
+def run_logits(ctx, source: str, args) -> dict:
+    """Each row of ``--rows`` (a ``torch.save`` of ``{name: forward kwargs}``) through the EP load at ``--dtype``; rank 0
+    writes the log-probs under ``--export-dir``."""
+    if args.rows is None or args.export_dir is None:
+        raise ValueError("--mode logits reads --rows and writes under --export-dir")
+    torch.cuda.reset_peak_memory_stats(ctx.device)
+    # EP takes bf16 alone (DeepEP's buffer holds 2-byte tokens), so an fp32 forward runs at --ep-size 1.
+    pc = ParallelismConfig(ep_size=args.ep_size or ctx.world_size)
+    model, _ = _load(source, pc, args.layers, dtype=getattr(torch, args.dtype))
+    model.eval()
+    scored = {name: _row_logprobs(model, row, ctx.device) for name, row in torch.load(args.rows).items()}
+    metrics = {"peak_gpu_memory_gib": torch.cuda.max_memory_allocated(ctx.device) / 2**30}
+    for name, result in scored.items():
+        metrics[f"{name}_mean_nll"] = -result["next_token_logprob"].float().mean().item()
+        log(f"  {name}: {result['next_token_logprob'].numel()} tokens, mean NLL {metrics[f'{name}_mean_nll']:.6f}")
+    if ctx.rank == 0:
+        os.makedirs(args.export_dir, exist_ok=True)
+        torch.save(scored, os.path.join(args.export_dir, f"logits-{args.dtype}-{args.layers}.pt"))
+    finite = all(bool(torch.isfinite(result["next_token_logprob"]).all()) for result in scored.values())
+    return {"checks": ctx.broadcast_checks({"every_row_scored_finite": finite}), "metrics": metrics}
+
+
+MODES = {"layers": run_layers, "export": run_export, "resume": run_resume, "logits": run_logits}
 
 
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--release", choices=sorted(RELEASES), default="flash_next")
     parser.add_argument("--mode", choices=sorted(MODES), required=True)
     parser.add_argument("--layers", type=int, default=4, help="decoder layers kept from the release (>= 2: PLE)")
     parser.add_argument("--seq", type=int, default=4096, help="packed row width of --mode layers")
     parser.add_argument("--steps", type=int, default=1, help="SGD steps before --mode export saves")
-    parser.add_argument("--export-dir", default=None, help="where --mode export writes and keeps its save")
+    parser.add_argument("--export-dir", default=None, help="where --mode export and --mode logits write and keep")
+    parser.add_argument("--rows", default=None, help="--mode logits: a torch.save of {name: forward kwargs}")
+    parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16", help="--mode logits")
+    parser.add_argument("--ep-size", type=int, default=None, help="--mode logits: EP size; unset, the world size")
     return parser.parse_args()
+
+
+ARGS = _arguments()
+MODEL = env_str("HALO_TEST_QWEN4_EXP_MODEL", RELEASES[ARGS.release])
 
 
 @gpu_test_main(exact_world_size=8, prefix="qwen4_exp_real_checkpoint")
 def run(ctx) -> dict:
-    args = _arguments()
     source = _release_directory()
-    log(f"=== {MODEL} at {source}, first {args.layers} layers, --mode {args.mode}")
-    return MODES[args.mode](ctx, source, args)
+    log(f"=== {MODEL} at {source}, first {ARGS.layers} layers, --mode {ARGS.mode}")
+    return MODES[ARGS.mode](ctx, source, ARGS)
 
 
 if __name__ == "__main__":

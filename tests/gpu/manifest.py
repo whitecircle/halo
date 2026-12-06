@@ -78,10 +78,14 @@ _TINY_MOE_FAMILY_MARKERS = {
     "qwen3_moe": "qwen3",
     "qwen3_next": "qwen3",
     "qwen4_exp_text": "qwen3",
+    "qwen4_moe_text": "qwen3",
     "step3p7": "step3p7",
     "zaya": "zaya",
 }
 _TINY_MOE_FAMILIES = tuple(_TINY_MOE_FAMILY_MARKERS)
+# The families on Qwen3.8-Flash-Next's classes: its own and Qwen4's, transformers' renamed copy, whose rows run beside
+# each other.
+_FLASH_NEXT_FAMILIES = ("qwen4_exp_text", "qwen4_moe_text")
 # Families whose spec refuses expert TP (``expert_tp_refusal``), which the per-family ETP rows skip; the roster test holds
 # this to the specs.
 _ETP_REFUSED_FAMILIES = ("muse_spark",)
@@ -396,7 +400,7 @@ MANIFEST: dict[str, TestSpec] = {
                     ("zaya", "zaya", ""),
                     ("zaya", "zaya", " --attn flash_attention_2"),
                     ("zaya", "zaya", " --attn sdpa"),
-                    ("qwen4_exp_text", "qwen3", " --attn sdpa"),
+                    *((family, "qwen3", " --attn sdpa") for family in _FLASH_NEXT_FAMILIES),
                     ("nemotron_h", "nemotron", " --attn sdpa"),
                     ("nemotron_h", "nemotron", " --attn flash_attention_2"),
                     ("nemotron_h", "nemotron", " --attn flash_attention_4"),
@@ -455,10 +459,13 @@ MANIFEST: dict[str, TestSpec] = {
                     ("qwen3_5_moe", "qwen3"),
                 )
             ),
-            Row(
-                "--family qwen4_exp_text --attn sdpa --ep 2",
-                nproc=2,
-                markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
+            *(
+                Row(
+                    f"--family {family} --attn sdpa --ep 2",
+                    nproc=2,
+                    markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
+                )
+                for family in _FLASH_NEXT_FAMILIES
             ),
             *(Row(f"--family {family}", markers=("gpu", "full", "1gpu")) for family in ("llama", "mistral", "qwen2")),
             Row("--family laguna_remote", markers=("gpu", "full", "1gpu", "moe", "laguna")),
@@ -574,8 +581,19 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_masked_matmul_attention.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "glm5"), timeout=900
     ),
-    "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
-    "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
+    # --shapes qwen4: Qwen4-35B-A3B's released widths, on rows up to 8,192 tokens.
+    "kernels/test_block_sparse_attention.py": TestSpec(
+        nproc=1,
+        markers=("gpu", "core", "1gpu"),
+        args_matrix=("", Row("--shapes qwen4", markers=("gpu", "full", "1gpu", "qwen3"))),
+        timeout=900,
+    ),
+    "kernels/test_gated_residual_kernels.py": TestSpec(
+        nproc=1,
+        markers=("gpu", "core", "1gpu", "qwen3"),
+        args_matrix=("", Row("--shapes qwen4", markers=("gpu", "full", "1gpu", "qwen3"))),
+        timeout=900,
+    ),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
@@ -666,7 +684,11 @@ MANIFEST: dict[str, TestSpec] = {
     "models/test_qwen4_exp_real_checkpoint.py": TestSpec(
         nproc=8,
         markers=("gpu", "full", "8gpu", "ep", "moe", "qwen3"),
-        args_matrix=("--mode layers", "--mode export", "--mode resume"),
+        args_matrix=tuple(
+            f"{release}--mode {mode}"
+            for release in ("", "--release qwen4 ")
+            for mode in ("layers", "export", "resume")
+        ),
         timeout=5400,
     ),
     # The cut's weights, or 241 GB per export at --layers 88 (Super), where rank 0's CPU reload outlasts the NCCL watchdog.
@@ -940,7 +962,10 @@ MANIFEST: dict[str, TestSpec] = {
                     ("dense", "hsdp", 4, ("gpu", "full", "4gpu", "hsdp", "qwen3")),
                     ("dense", "tp2dp2", 4, ("gpu", "full", "4gpu", "tp", "qwen3")),
                     ("qwen3_moe", "ep1_zero3", 2, ("gpu", "full", "2gpu", "ep", "moe", "qwen3")),
-                    ("qwen4_exp_text", "ep1_zero3", 2, ("gpu", "full", "2gpu", "ep", "moe", "qwen3")),
+                    *(
+                        (family, "ep1_zero3", 2, ("gpu", "full", "2gpu", "ep", "moe", "qwen3"))
+                        for family in _FLASH_NEXT_FAMILIES
+                    ),
                     ("qwen3_moe", "ep1_unsharded", 2, ("gpu", "full", "2gpu", "ep", "moe", "qwen3")),
                     ("qwen3_moe", "ep2dp2", 4, ("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
                     ("qwen3_moe", "ep2x2dom", 4, ("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
@@ -1085,8 +1110,13 @@ MANIFEST: dict[str, TestSpec] = {
                     "inkling2_text",
                     "inkling2_loop_text",
                     "nemotron_h",
-                    "qwen4_exp_text",
+                    *_FLASH_NEXT_FAMILIES,
                 )
+            ),
+            # Qwen4's released routing, 256 experts and 8 a token, at the tiny widths.
+            Row(
+                "--family qwen4_moe_text --num-experts 256 --top-k 8",
+                markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
             ),
             # No latent, the shape of Nemotron-H's Lightning release, on the wire and through the expert split.
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
@@ -1482,13 +1512,24 @@ MANIFEST: dict[str, TestSpec] = {
                 nproc=4,
                 markers=("gpu", "full", "4gpu", "ep", "moe", "muse"),
             ),
-            # The PLE layer recomputes from the first pass's n-gram rows, which ZeRO-3's reshard and an adapter run reach.
+            # The PLE layer recomputes from the first pass's n-gram rows, which ZeRO-3's reshard and an adapter run reach,
+            # and the experts' expert-TP split, alone and beside EP.
             *(
                 Row(
-                    f"--family qwen4_exp_text --layout ep1 {flags}",
+                    f"--family {family} --layout ep1 {flags}",
                     markers=("gpu", "full", "2gpu", "ep", "moe", "lora", "qwen3"),
                 )
+                for family in _FLASH_NEXT_FAMILIES
                 for flags in ("--adapter full --reshard-after-forward", "--adapter lora")
+            ),
+            *(
+                Row(
+                    f"--family {family} --layout {layout} --adapter full",
+                    nproc=nproc,
+                    markers=("gpu", "full", f"{nproc}gpu", *axes, "moe", "qwen3"),
+                )
+                for family in _FLASH_NEXT_FAMILIES
+                for layout, nproc, axes in (("etp", 2, ("etp",)), ("ep_etp", 4, ("ep", "etp")))
             ),
             *(
                 Row(
@@ -2649,7 +2690,7 @@ MANIFEST: dict[str, TestSpec] = {
                 "muse_spark",
                 "nemotron_h",
                 "qwen3_next",
-                "qwen4_exp_text",
+                *_FLASH_NEXT_FAMILIES,
                 "step3p7",
             )
         )

@@ -14,6 +14,9 @@ truth; where a recipe disagrees with this page, this page wins.
 | Accelerate | 1.11.0 |
 | PEFT | 0.22.0 |
 | sentence-transformers | 6.3.0 |
+| huggingface-hub | 2.5.0 |
+| datasets | 5.2.0 |
+| kernels | 0.19.1; the image sets `USE_HUB_KERNELS=NO`, so a stock `from_pretrained` does not kernelize the model ([Docker](../agent-docs/infrastructure/docker.md#baked-in-environment-variables) ↗) |
 | Liger Kernel | 0.8.4 |
 | Flash Attention 4 | 4.0.0b37 (beta), Blackwell image only |
 | flash-linear-attention | 0.6.0 |

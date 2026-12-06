@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """Flash-Next's gated-residual kernels against an fp64 copy of upstream's module and upstream's own forward, forward and
 backward, then the tiny model with the kernels on and off through packed and padded rows, LoRA and both checkpointing
-modes, and the kernels' compile count."""
+modes, and the kernels' compile count. ``--shapes qwen4`` runs the block and the compile count at Qwen4-35B-A3B's
+released streams, hidden width and low rank instead."""
 
+import argparse
 import contextlib
 import copy
 import os
@@ -47,6 +49,10 @@ CONTROL_MARGIN = 10.0
 SHAPES = ((4, 256), (4, 300), (2, 1100), (3, 70))
 # Batch and tokens, down to one row.
 ROW_SHAPES = ((1, 1), (2, 19), (1, 130))
+# Qwen4-35B-A3B's released streams and hidden width, its low rank, and one row of a recipe's length besides.
+QWEN4_SHAPE = (4, 2048)
+QWEN4_LOWRANK = 256
+QWEN4_ROW_SHAPES = (*ROW_SHAPES, (1, 8192))
 MODEL_FP32_GRAD_TOL = 1e-4
 # The parameters that reach the loss only through the delta rule's decay. fla's fp32 gradient of the decay carries the
 # rounding of two dot products whose difference is near zero on this model's decays (down to -21), so these move by
@@ -78,8 +84,10 @@ def knob(value: str):
             os.environ[KNOB] = previous
 
 
-def _residual(streams: int, hidden: int, dtype: torch.dtype, *, trained: bool = True) -> torch.nn.Module:
-    config = tiny_qwen4_exp_text_config(hc_count=streams, hidden_size=hidden, hc_lowrank=LOWRANK)
+def _residual(
+    streams: int, hidden: int, dtype: torch.dtype, *, trained: bool = True, lowrank: int = LOWRANK
+) -> torch.nn.Module:
+    config = tiny_qwen4_exp_text_config(hc_count=streams, hidden_size=hidden, hc_lowrank=lowrank)
     torch.manual_seed(streams * hidden)
     module = qwen4_exp_modeling.Qwen4ExpTextGatedResidual(config).cuda()
     with torch.no_grad():
@@ -124,8 +132,8 @@ def _worst(candidate, reference) -> float:
     )
 
 
-def _compare(streams, hidden, rows, dtype, trained=True):
-    module = _residual(streams, hidden, dtype, trained=trained)
+def _compare(streams, hidden, rows, dtype, trained=True, lowrank=LOWRANK):
+    module = _residual(streams, hidden, dtype, trained=trained, lowrank=lowrank)
     x, block = _inputs(streams, hidden, rows, dtype)
     reference = _vjp(copy.deepcopy(module).double(), x.double(), block.double(), "0")
     stock = _vjp(module, x, block, "0")
@@ -133,10 +141,10 @@ def _compare(streams, hidden, rows, dtype, trained=True):
     return _worst(fused, reference), _worst(stock, reference), (module, x, block, reference)
 
 
-def test_block_matches_fp64_no_worse_than_upstream(dtype):
-    for streams, hidden in SHAPES:
-        for rows in ROW_SHAPES:
-            fused, stock, _ = _compare(streams, hidden, rows, dtype)
+def test_block_matches_fp64_no_worse_than_upstream(dtype, shapes=SHAPES, lowrank=LOWRANK, row_shapes=ROW_SHAPES):
+    for streams, hidden in shapes:
+        for rows in row_shapes:
+            fused, stock, _ = _compare(streams, hidden, rows, dtype, lowrank=lowrank)
             bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
             assert fused <= bound, f"S={streams} H={hidden} rows={rows} {dtype}: {fused:.2e} > {bound:.2e}"
 
@@ -210,9 +218,10 @@ def _clear_kernel_caches() -> None:
 ROW_COUNTS = ((1, 1), (1, 37), (1, 512), (3, 513), (1, 2049), (1, 4096), (2, 4100))
 
 
-def test_no_compile_after_the_warm_up_for_any_row_count():
+def test_no_compile_after_the_warm_up_for_any_row_count(shape=(4, 300), lowrank=LOWRANK):
+    streams, hidden = shape
     for dtype in (torch.bfloat16, torch.float32):
-        module = _residual(4, 300, dtype)
+        module = _residual(streams, hidden, dtype, lowrank=lowrank)
         _clear_kernel_caches()
         assert _compiled_binaries() == 0
         with knob("1"):
@@ -220,7 +229,7 @@ def test_no_compile_after_the_warm_up_for_any_row_count():
         warm = _compiled_binaries()
         assert warm > 0, f"{dtype}: the warm-up compiled nothing"
         for rows in ROW_COUNTS:
-            _vjp(module, *_inputs(4, 300, rows, dtype), "1")
+            _vjp(module, *_inputs(streams, hidden, rows, dtype), "1")
         assert _compiled_binaries() == warm, f"{dtype}: {_compiled_binaries() - warm} binaries compiled after warm-up"
     for fn in _KERNEL_FUNCTIONS:
         sizes = [p for p, name in zip(fn.params, fn.arg_names, strict=True) if name in ("hidden", "width")]
@@ -368,10 +377,30 @@ def test_fsdp2_matches_a_plain_run(model):
         assert worst < MODEL_FP32_GRAD_TOL, f"reshard={reshard}: {worst:.2e}"
 
 
+PARSER = argparse.ArgumentParser()
+PARSER.add_argument("--shapes", choices=("tiny", "qwen4"), default="tiny")
+ARGS = PARSER.parse_args()
+
+
 @gpu_test_main(exact_world_size=1, prefix="gated_residual_kernels", partial_state=False)
 def run(ctx) -> dict:
     patch_qwen4_exp_gated_residual(qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
     checks: dict[str, bool] = {}
+    if ARGS.shapes == "qwen4":
+        for dtype in FLOORS:
+            record_check(
+                checks,
+                f"qwen4_matches_fp64[{dtype}]",
+                lambda: test_block_matches_fp64_no_worse_than_upstream(
+                    dtype, (QWEN4_SHAPE,), QWEN4_LOWRANK, QWEN4_ROW_SHAPES
+                ),
+            )
+        record_check(
+            checks,
+            "qwen4_no_compile_after_warm_up",
+            lambda: test_no_compile_after_the_warm_up_for_any_row_count(QWEN4_SHAPE, QWEN4_LOWRANK),
+        )
+        return {"checks": checks}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_block_matches_fp64_no_worse_than_upstream(dtype))
     record_check(checks, "trained_and_frozen", test_the_kernel_path_runs_for_trained_and_frozen_weights)

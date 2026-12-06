@@ -152,12 +152,13 @@ FAMILIES = {
     "qwen3_5_moe_text": _FamilyRow(TINY_MOE_FAMILIES["qwen3_5_moe_text"], _GATED_DELTA_NET_256, packed_default=FA2),
     "qwen3_moe": _FamilyRow(TINY_MOE_FAMILIES["qwen3_moe"]),
     "qwen3_next": _FamilyRow(TINY_MOE_FAMILIES["qwen3_next"], _GATED_DELTA_NET_256, packed_default=FA2),
-    # Its class declares no flash kernel: SDPA under the tiled QSA.
-    "qwen4_exp_text": _FamilyRow(
-        TINY_MOE_FAMILIES["qwen4_exp_text"],
-        packed_default="sdpa",
-        fp32_isolated_rel_max=QWEN4_EXP_FP32_ISOLATED_REL_MAX,
-    ),
+    # Its class declares no flash kernel: SDPA under the tiled QSA; Qwen4's spelling of the same classes alike.
+    **{
+        family: _FamilyRow(
+            TINY_MOE_FAMILIES[family], packed_default="sdpa", fp32_isolated_rel_max=QWEN4_EXP_FP32_ISOLATED_REL_MAX
+        )
+        for family in ("qwen4_exp_text", "qwen4_moe_text")
+    },
     "step3p7": _FamilyRow(
         TINY_MOE_FAMILIES["step3p7"], SHORT_WINDOW, packed_default=SDPA_FLEX_SLIDING, documents=FLEX_DOCUMENTS
     ),

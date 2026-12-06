@@ -2,7 +2,7 @@
 # one GPU, which holds the whole 35.0B-parameter text tower in bf16. The n-gram table (160,003,584 x 128, 38 GiB in
 # bf16) stays in host memory outside the module state. The routed experts stay frozen, so the adapter merges with
 # `halo run merge-peft-adapters` (in memory: the streaming merge refuses a text_only_model adapter over the composite
-# base). See agent-docs/models/qwen4_exp.md#qwen4-35b-a3b.
+# base), which has not run at this size. See agent-docs/models/qwen4_exp.md#qwen4-35b-a3b.
 # Launch: CUDA_VISIBLE_DEVICES=0 python scripts/training/sft.py <this config>
 
 # --- Model ---
@@ -62,7 +62,8 @@ save_steps: 1000
 eval_strategy: steps
 eval_steps: 300
 save_total_limit: 1
-save_only_model: true
+save_only_model: true                 # adapters only, so a resume restarts the optimizer; false adds the optimizer
+                                      #   and RNG state an exact resume reads (no resume has run on this recipe)
 output_dir: checkpoints/qwen4-35b-a3b-1gpu-lora
 
 # --- Logging ---

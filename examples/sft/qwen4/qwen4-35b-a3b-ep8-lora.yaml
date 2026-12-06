@@ -71,11 +71,12 @@ lr_scheduler_type: cosine
 warmup_steps: 32
 
 # --- Checkpointing & evaluation ---
-save_steps: 1000                      # each merged save carries the 38 GiB table, hard-linked from the previous save
+save_steps: 1000                      # the first merged save writes the 38 GiB table; each later save hard-links it
 eval_strategy: steps
 eval_steps: 300
 save_total_limit: 1
-save_only_model: true
+save_only_model: true                 # merged weights and the resume adapter, so a resume restarts the optimizer;
+                                      #   false adds the adapters' optimizer state and RNG an exact resume reads
 output_dir: checkpoints/qwen4-35b-a3b-ep8-lora
 
 # --- Logging ---

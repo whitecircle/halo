@@ -91,8 +91,17 @@ def syncable_ep_classes() -> set[type]:
 
 
 def syncable_moe_families() -> tuple[str, ...]:
+    """The MoE roster some engine updates online: its EP class syncable and its own ``model_type`` unrefused by a
+    client, which a release sharing another family's EP class (Qwen4 on Flash-Next's) can be."""
     registry, syncable = ep_layer_class_by_model_type(), syncable_ep_classes()
-    return tuple(sorted(name for name in TINY_MOE_FAMILIES if registry[name] in syncable))
+    clients = [resolve_weight_sync_client(backend) for backend in rollout_backends()]
+    return tuple(
+        sorted(
+            name
+            for name in TINY_MOE_FAMILIES
+            if registry[name] in syncable and any(name not in client.UNSERVABLE_MODEL_TYPES for client in clients)
+        )
+    )
 
 
 def row_families() -> tuple[str, ...]:

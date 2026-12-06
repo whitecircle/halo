@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 """Flash-Next's block-sparse QSA kernel against an fp64 gather reference and the tiled path, forward and backward, on
-packed, padded and degenerate rows, through LoRA, under checkpointing, and for its compile count."""
+packed, padded and degenerate rows, through LoRA, under checkpointing, and for its compile count. ``--shapes qwen4``
+runs Qwen4-35B-A3B's released attention and indexer instead, on rows past its 2,048-key budget."""
 
+import argparse
 import contextlib
 import copy
 import functools
@@ -33,6 +35,7 @@ from tests.common.qwen4_exp import QSA_LAYER_IDX, load_tiny_cuda_model, training
 from tests.common.qwen4_exp_qsa import (
     ROWS,
     SHORT_DOCUMENT_ROWS,
+    Rows,
     attention_operands,
     build_inputs,
     error_ratio,
@@ -52,6 +55,21 @@ ALL_ROWS = {**ROWS, "short-documents": SHORT_DOCUMENT_ROWS}
 # Triton specializes an integer argument on divisibility by 16, so 512 and 4096 are in beside the odd lengths.
 PACK_LENGTHS = (1, 37, 512, 513, 2049, 4096, 4100)
 NATIVE_LAYOUT = LAYOUTS["group-2"]
+# Qwen4-35B-A3B's released heads, K/V heads, head width and indexer, on rows past its budget.
+QWEN4_LAYOUT = (16, 2, 256)
+QWEN4_REGIME = {
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_n_heads": 4,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+}
+QWEN4_ROWS = {
+    "one-document-4096": Rows(((4096,),)),
+    "packed-8192": Rows(((1500, 2600, 4092),)),
+    "right-padded-4096": Rows(((4096,), (4096,)), padding=(1000, 0)),
+    "left-padded-4096": Rows(((4096,), (4096,)), padding=(-1000, 0)),
+}
 # A whole bf16 model on the kernel against the same model on the tiled path: loss, and the attention projections' gradients.
 MODEL_LOSS_TOLERANCE = 2e-2
 MODEL_GRAD_TOLERANCE = 1e-1
@@ -129,8 +147,8 @@ def _compare_to_tiled(layout, rows, dtype, regime=None):
     return config, selection, operands, upstream, got
 
 
-def test_matches_fp64_no_worse_than_the_tiled_path(layout, dtype):
-    config, selection, operands, upstream = _case(layout, ROWS["packed"], dtype, REGIMES["sparse"])
+def test_matches_fp64_no_worse_than_the_tiled_path(layout, dtype, rows=ROWS["packed"], regime=REGIMES["sparse"]):
+    config, selection, operands, upstream = _case(layout, rows, dtype, regime)
     scale = config.head_dim**-0.5
     truth = _gradients(
         _reference(selection.blocks, selection.spans, selection.compress_ratio, scale),
@@ -431,8 +449,10 @@ def _step_lengths(config, dtype) -> None:
     _launch(1, 513, config, dtype, index_dtype=torch.int32)
 
 
-def test_no_compile_after_the_warm_up_for_any_pack_length(dtype=torch.bfloat16):
-    config = layout_config(*NATIVE_LAYOUT, **REGIMES["sparse"])
+def test_no_compile_after_the_warm_up_for_any_pack_length(
+    dtype=torch.bfloat16, layout=NATIVE_LAYOUT, regime=REGIMES["sparse"]
+):
+    config = layout_config(*layout, **regime)
     heads, kv_heads, dim = config.num_attention_heads, config.num_key_value_heads, config.head_dim
     _clear_kernel_caches()
     assert _compiled_binaries() == 0
@@ -505,8 +525,44 @@ def test_forward_and_dq_repeat_bitwise_and_dk_dv_agree_within_tolerance(dtype=to
         assert error_ratio(a, b) <= 1e-2
 
 
+def test_qwen4_rows_fill_the_budget(rows):
+    """Premise of the Qwen4 rows: some query selects the whole budget, so the kernel runs its full selection."""
+    config, selection, _, _ = _case(QWEN4_LAYOUT, rows, torch.bfloat16, QWEN4_REGIME)
+    assert (selection.blocks >= 0).sum(-1).max() == config.indexer_budget // config.indexer_compress_ratio
+
+
+def _qwen4_checks() -> dict[str, bool]:
+    checks: dict[str, bool] = {}
+    for rows_name, rows in QWEN4_ROWS.items():
+        record_check(checks, f"qwen4_fills_the_budget[{rows_name}]", lambda: test_qwen4_rows_fill_the_budget(rows))
+        for dtype in DTYPE_TOLERANCE:
+            record_check(
+                checks,
+                f"qwen4_matches_fp64[{rows_name}-{dtype}]",
+                lambda: test_matches_fp64_no_worse_than_the_tiled_path(QWEN4_LAYOUT, dtype, rows, QWEN4_REGIME),
+            )
+            record_check(
+                checks,
+                f"qwen4_matches_tiled[{rows_name}-{dtype}]",
+                lambda: _compare_to_tiled(QWEN4_LAYOUT, rows, dtype, QWEN4_REGIME),
+            )
+    record_check(
+        checks,
+        "qwen4_no_compile_after_warm_up",
+        lambda: test_no_compile_after_the_warm_up_for_any_pack_length(torch.bfloat16, QWEN4_LAYOUT, QWEN4_REGIME),
+    )
+    return checks
+
+
+PARSER = argparse.ArgumentParser()
+PARSER.add_argument("--shapes", choices=("tiny", "qwen4"), default="tiny")
+ARGS = PARSER.parse_args()
+
+
 @gpu_test_main(exact_world_size=1, prefix="block_sparse_attention", partial_state=False)
 def run(ctx) -> dict:
+    if ARGS.shapes == "qwen4":
+        return {"checks": _qwen4_checks()}
     checks: dict[str, bool] = {}
     for dtype in DTYPE_TOLERANCE:
         for name, layout in LAYOUTS.items():
