@@ -11,7 +11,6 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -36,8 +35,8 @@ _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
-# Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
-# kernel recompiles on.
+# Tuned on Gemma 4's head_dim-256 sliding layers on SM100 (compute capability 10.x). A length-dependent choice would be
+# a guard the compiled kernel recompiles on.
 _SM100_SLIDING_KERNEL_OPTIONS = {
     "BLOCK_M": 128,
     "BLOCK_N": 64,
@@ -47,6 +46,21 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "BLOCK_N2": 32,
     "num_warps": 8,
     "num_stages": 2,
+}
+# The 99 KiB of shared memory per block of compute capability 8.6, 8.9 and 12.x, which neither SM100's tiles nor
+# FlexAttention's defaults fit at head_dim 256; these do: torch's own SM120 forward tiles and a 32-wide backward.
+_COMPACT_SHARED_MEMORY_BYTES = 99 * 1024
+_COMPACT_SLIDING_KERNEL_OPTIONS = {
+    "BLOCK_M": 32,
+    "BLOCK_N": 64,
+    "fwd_num_warps": 4,
+    "fwd_num_stages": 2,
+    "BLOCK_M1": 32,
+    "BLOCK_N1": 32,
+    "BLOCK_M2": 32,
+    "BLOCK_N2": 32,
+    "bwd_num_warps": 8,
+    "bwd_num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
 
@@ -177,6 +191,29 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
+def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
+    """The tiles of a 16-bit head_dim-256 call on this process's GPU, ``None`` for FlexAttention's defaults, which fit
+    above 99 KiB of shared memory per block (SM80, SM90). Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
+    if (
+        query.dtype not in (torch.bfloat16, torch.float16)
+        or query.shape[-1] != _TUNED_HEAD_DIM
+        or not torch.cuda.is_available()
+    ):
+        return None
+    if torch.cuda.get_device_capability()[0] == 10:
+        return _SM100_SLIDING_KERNEL_OPTIONS
+    shared_memory = torch.cuda.get_device_properties().shared_memory_per_block_optin
+    if shared_memory > _COMPACT_SHARED_MEMORY_BYTES:
+        return None
+    if shared_memory < _COMPACT_SHARED_MEMORY_BYTES:
+        raise RuntimeError(
+            f"{SDPA_FLEX_SLIDING}: this GPU allows {shared_memory} B of shared memory per block, under the "
+            f"{_COMPACT_SHARED_MEMORY_BYTES} B its smallest FlexAttention tiles at head_dim {_TUNED_HEAD_DIM} are "
+            "sized for. Set HALO_FLEX_SLIDING=0 to run these layers on plain SDPA."
+        )
+    return _COMPACT_SLIDING_KERNEL_OPTIONS
+
+
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -192,10 +229,7 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
-    tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
-    )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    kernel_options = _resolve_sliding_kernel_options(query)
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         out = torch.cat(
