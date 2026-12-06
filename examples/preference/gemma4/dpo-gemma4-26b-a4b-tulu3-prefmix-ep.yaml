@@ -9,6 +9,10 @@ attn_implementation: sdpa             # only viable backend (global_head_dim=512
 # Gemma4 has no aux-loss term and no EP bias-update support — no active load-balancing path exists.
 moe_balancing: none
 
+# --- Chat template ---
+chat_template: jinja-templates/gemma4/gemma4-chat.jinja  # 26B-A4B and 31B: the hub template plus the closed thought channel its generation prompt writes, in every trained turn (E2B and E4B keep their stock template)
+force_chat_template: true      # over the stock template the checkpoint ships
+
 # --- Parallelism ---
 expert_parallel_size: 8
 

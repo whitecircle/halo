@@ -528,7 +528,10 @@ Bundled templates live under `jinja-templates/<family>/`: stripped training temp
 (`*-instruct.jinja` single-turn, `*-multiturn.jinja`/`*-chat.jinja` multi-turn) plus verbatim
 upstream `*-native.jinja` templates (system messages, tools, thinking) for Qwen3, Qwen3.5/3.6,
 GLM and Ling. GPT-OSS has `gpt-oss-harmony.jinja`, upstream's with [two deviations](../models/gpt-oss.md#chat-template),
-and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Pin a native
+and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Gemma 4 26B-A4B and
+31B have `gemma4-chat.jinja`, their hub template with the closed thought channel its generation prompt writes in every
+model turn; E2B and E4B keep their stock template
+([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
 
 The template lands on the tokenizer and, for a VLM run, on its processor as well
