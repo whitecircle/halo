@@ -1,5 +1,5 @@
-"""Device-aware kernel dispatch: transformers 5.24's fallback captures the CUDA-only package, so without the shim
-every CPU forward of a conv/linear-attention family raises ``Expected x.is_cuda()``."""
+"""Kernel dispatch repair: transformers' fallback refuses a packed CPU call of the causal conv and fla's scans, and
+turns a failing kernel import into a silent capture of the torch body."""
 
 import os
 import subprocess
@@ -91,6 +91,7 @@ import sys
 
 import fla
 import halo
+import torch
 from transformers.integrations import hub_kernels
 
 SUBMODULE = "fla.ops.gated_delta_rule"
@@ -102,10 +103,13 @@ def probe(query, key, value, **kwargs):
     return value, None
 
 
+# A kernels-decorated function is a module, whose class's forward holds the function in its closure.
 def closure_functions(fn, seen):
     if callable(fn) and id(fn) not in seen:
         seen.add(id(fn))
         yield fn
+        if isinstance(fn, torch.nn.Module):
+            yield from closure_functions(type(fn).forward, seen)
         for cell in getattr(fn, "__closure__", None) or ():
             yield from closure_functions(getattr(cell, "cell_contents", None), seen)
 
@@ -180,9 +184,8 @@ def test_importing_src_installs_the_shim_before_anything_binds_the_factory():
 
 
 def test_importing_halo_redecorates_what_a_module_imported_earlier_bound():
-    """A module imported ahead of ``halo`` holds upstream's capture. The premise check is the negative control.
-    Fresh interpreter: this process installed the shim long ago."""
-    pytest.importorskip("causal_conv1d")
+    """A module imported ahead of ``halo`` holds upstream's capture, which refuses a packed CPU call. The premise check
+    is the negative control. Fresh interpreter: this process installed the shim long ago."""
     script = """
 import torch
 import torch.nn.functional as F
@@ -190,20 +193,24 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5.modeling_qwen3_5 import causal_conv1d_fn
 
 x, weight = torch.randn(1, 4, 6), torch.randn(4, 3)
-reference = F.silu(F.conv1d(x, weight.unsqueeze(1), padding=2, groups=4)[..., :6])
+seq_idx = torch.tensor([[0, 0, 0, 1, 1, 1]], dtype=torch.int32)
+reference = torch.cat(
+    [F.silu(F.conv1d(x[..., a:b], weight.unsqueeze(1), padding=2, groups=4)[..., : b - a]) for a, b in ((0, 3), (3, 6))],
+    dim=-1,
+)
 
 
 def cpu_error(fn):
     try:
-        out = fn(x, weight, None, activation="silu")
-    except RuntimeError as exc:
+        out = fn(x, weight, None, activation="silu", seq_idx=seq_idx)
+    except (RuntimeError, ValueError) as exc:
         return str(exc)
-    return None if torch.allclose(out, reference) else "a CPU result off the torch conv"
+    return None if torch.allclose(out, reference) else "a CPU result off the per-document torch conv"
 
 
 findings = []
 if cpu_error(modeling_qwen3_5.causal_conv1d_fn) is None:
-    findings.append("premise: the capture bound ahead of halo ran on CPU, so a missed re-decoration would pass unseen")
+    findings.append("premise: the capture bound ahead of halo ran a packed CPU row, so a missed re-decoration would pass")
 
 # After the modeling module, as a test module whose third-party imports sort above its first-party ones.
 import halo

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""transformers 5.24 renamed ``past_key_values`` and ``cache_params`` to ``cache`` and keeps the old names on its
-forwards. The toolkit's replacement forwards take them the same way, so a legacy cache is neither dropped nor let past
-a refusal."""
+"""Since transformers 5.24 the forwards call ``past_key_values`` and ``cache_params`` ``cache`` and still take the old
+names. The toolkit's replacement forwards take them the same way, so a legacy cache is neither dropped nor let past a
+refusal."""
 
 from __future__ import annotations
 

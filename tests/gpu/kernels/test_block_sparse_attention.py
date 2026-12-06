@@ -162,12 +162,18 @@ def test_left_padded_queries_read_zeros_and_carry_no_gradient(dtype):
     assert (tiled_dq[0, :, :80] == 0).all()
 
 
-def test_right_padded_queries_match_the_tiled_path(dtype):
-    """A right-padded query still sees its document, so it reads a non-zero output, as the tiled path gives it."""
-    _, selection, operands, upstream, (output, _) = _compare_to_tiled(
+def test_right_padded_queries_read_zeros_and_carry_no_gradient(dtype):
+    """A right-padded query sees no key, as transformers' indexer selects none for it."""
+    config, selection, operands, upstream, (output, (dq, _, _)) = _compare_to_tiled(
         NATIVE_LAYOUT, ROWS["right-padded"], dtype, REGIMES["sparse"]
     )
-    assert output[0, :, 250:].abs().max() > 0
+    assert (selection.spans[0, 220:, 1] == 0).all()
+    assert output[0, :, :220].abs().max() > 0
+    assert (output[0, :, 220:] == 0).all()
+    assert (dq[0, :, 220:] == 0).all()
+    tiled_output, (tiled_dq, _, _) = _gradients(_tiled(selection, config.head_dim**-0.5), operands, upstream)
+    assert (tiled_output[0, :, 220:] == 0).all()
+    assert (tiled_dq[0, :, 220:] == 0).all()
 
 
 def _handmade_selection(visible: list[int], block_topk: int, ratio: int):
@@ -519,7 +525,11 @@ def run(ctx) -> dict:
         record_check(
             checks, f"left_padding[{dtype}]", lambda: test_left_padded_queries_read_zeros_and_carry_no_gradient(dtype)
         )
-        record_check(checks, f"right_padding[{dtype}]", lambda: test_right_padded_queries_match_the_tiled_path(dtype))
+        record_check(
+            checks,
+            f"right_padding[{dtype}]",
+            lambda: test_right_padded_queries_read_zeros_and_carry_no_gradient(dtype),
+        )
         record_check(
             checks,
             f"empty_selections[{dtype}]",

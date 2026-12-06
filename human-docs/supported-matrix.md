@@ -9,11 +9,11 @@ truth; where a recipe disagrees with this page, this page wins.
 | --- | --- |
 | Python | 3.12, installed with uv into the system interpreter |
 | PyTorch | 2.11.0, `cu130` wheel (CUDA 13.2 toolkit) |
-| Transformers | 5.24.1 |
+| Transformers | 5.26.0 |
 | TRL | 1.14.2 |
 | Accelerate | 1.11.0 |
 | PEFT | 0.22.0 |
-| sentence-transformers | 6.1.0 |
+| sentence-transformers | 6.3.0 |
 | Liger Kernel | 0.8.4 |
 | Flash Attention 4 | 4.0.0b37 (beta), Blackwell image only |
 | flash-linear-attention | 0.6.0 |

@@ -8,7 +8,6 @@ import torch.nn.functional as F
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from torch import nn
 
-from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
 from halo.models.segment_markers import document_boundaries, document_starts
 
 
@@ -38,27 +37,12 @@ def reject_unmarked_documents(position_ids: torch.Tensor | None, seq_idx: torch.
         )
 
 
-def shift_within_documents(
-    token_ids: torch.Tensor, shift: int, eos_token_id: int, starts: torch.Tensor
-) -> torch.Tensor:
-    """transformers' ``_shift_right_ignore_eos`` with a document start as a second reset."""
-    if shift == 0:
-        return token_ids
-    positions = torch.arange(token_ids.shape[1], device=token_ids.device)
-    eos_positions = torch.where(token_ids == eos_token_id, positions, -1)
-    previous_eos = F.pad(eos_positions.cummax(dim=1).values[:, :-1], (1, 0), value=-1)
-    segment_start = torch.maximum(previous_eos + 1, starts)
-    sources = (positions - shift).clamp_min(0).expand_as(token_ids)
-    shifted = token_ids.gather(dim=1, index=sources)
-    return torch.where(positions - segment_start >= shift, shifted, token_ids.new_full((), eos_token_id))
-
-
-def document_ngram_ids(embedding: nn.Module, input_ids: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
-    """The ``[batch, length, ngram_heads]`` hashed table rows, the history reset at document ``starts``."""
-    input_ids = input_ids.long()
+def document_ngram_ids(embedding: nn.Module, token_ids: torch.Tensor, seq_idx: torch.Tensor | None) -> torch.Tensor:
+    """The ``[batch, length, ngram_heads]`` hashed table rows of ``token_ids``, the history reset at every eos and at
+    every ``seq_idx`` document start, which may mark only the last tokens."""
+    token_ids = token_ids.long()
     shifted = [
-        shift_within_documents(input_ids, shift, embedding.eos_token_id, starts)
-        for shift in range(embedding.ngram_size)
+        embedding._shift_right_ignore_eos(token_ids, shift, seq_idx=seq_idx) for shift in range(embedding.ngram_size)
     ]
     multipliers = embedding.layer_multipliers
     blocks = []
@@ -70,14 +54,6 @@ def document_ngram_ids(embedding: nn.Module, input_ids: torch.Tensor, starts: to
         ngram_ids = torch.remainder(mixed.unsqueeze(-1), embedding.ngram_heads_vocab_sizes[heads].view(1, 1, -1))
         blocks.append(ngram_ids + embedding.ngram_heads_offsets[heads].view(1, 1, -1))
     return torch.cat(blocks, dim=-1)
-
-
-def ngram_rows(embedding: nn.Module, ngram_ids: torch.Tensor) -> torch.Tensor:
-    table = embedding.ngram_embedding
-    if isinstance(table, HostNGramTable):
-        return table(ngram_ids).flatten(-2)
-    device = table.weight.device if table.weight.device.type != "meta" else None
-    return table(ngram_ids.to(device)).to(ngram_ids.device).flatten(-2)
 
 
 def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
@@ -118,10 +94,11 @@ def document_ple_forward(
     seq_idx: torch.Tensor | None,
     conv_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``Qwen4ExpTextPLELayer.forward`` for an uncached row, the n-gram history and conv kept inside each document."""
+    """``Qwen4ExpTextPLELayer.forward`` for an uncached row, its conv kept inside each document: on CUDA transformers'
+    own conv raises on a packed row, as causal-conv1d takes no dilation."""
     batch, length = input_ids.shape
     starts = document_starts(seq_idx, batch, length, input_ids.device)
-    embeddings = ngram_rows(ple.ple_embedding, document_ngram_ids(ple.ple_embedding, input_ids, starts))
+    embeddings = ple.ple_embedding(input_ids, None, seq_idx=seq_idx)
     streams = (ple.hc_count, ple.hidden_size)
     key_normed = ple.norm_key(ple.key_proj(embeddings)).unflatten(-1, streams)
     value = ple.value_proj(embeddings)

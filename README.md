@@ -98,7 +98,7 @@ Only the highlights are here. Each release's full notes, with its breaking chang
   - **RL:** rollouts without reasoning, MaxRL advantages, score centering, FP8-weight rollouts and White Circle
     policies as a reward.
   - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
-    DeepGEMM backend for low-precision MoE experts, pre-training on datatrove token folders and Transformers 5.24.1.
+    DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders; it shipped on Transformers 5.24.1.
 - **2026-11-24 — Halo Competition.** Dec 1–10, with $400k in prizes ($250k in cash) and $5M in compute and API credits
   ([Halo Competition](#halo-competition)).
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes

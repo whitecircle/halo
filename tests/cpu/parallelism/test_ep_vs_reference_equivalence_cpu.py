@@ -380,7 +380,7 @@ _BIAS_PERTURBATION = 1.5
 
 _UNCOMPARABLE = {
     "EPBailingMoELayer": (
-        "remote-code modeling — transformers 5.24 ships no bailing_moe module, and a stand-in "
+        "remote-code modeling — transformers 5.26 ships no bailing_moe module, and a stand-in "
         "reference would only certify this file's own assumptions"
     ),
     "EPLagunaMoELayer": (

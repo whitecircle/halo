@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Tiled QSA against transformers' ``Qwen4ExpTextAttention``, whose indexer selects each query's key blocks in a Python
-loop over a dense ``[B, 1, T, T]`` mask."""
+"""Tiled QSA against transformers' ``Qwen4ExpTextAttention``, whose indexer scores every query against every block of
+its row and attends under a dense ``[B, 1, T, T]`` selection mask."""
 
 import functools
 
@@ -9,7 +9,7 @@ import torch
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 from torch.utils.checkpoint import checkpoint
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
-from transformers.masking_utils import create_causal_mask
+from transformers.masking_utils import create_compression_mask
 
 from halo.models.families.qwen4_exp import sparse_attention
 from halo.models.families.qwen4_exp.sparse_attention import (
@@ -20,7 +20,7 @@ from halo.models.families.qwen4_exp.sparse_attention import (
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.qwen4_exp import QSA_LAYER_IDX, LargestTensor, selection_keys, tiny_qwen4_exp_text_config
-from tests.common.qwen4_exp_qsa import ROWS, Inputs, Rows, build_inputs
+from tests.common.qwen4_exp_qsa import ROWS, Rows, build_inputs, transformers_attention, transformers_keys
 
 SEED = 1234
 TOLERANCE = 1e-6
@@ -45,13 +45,6 @@ def attention(config):
     return module
 
 
-def _transformers_keys(attention, inputs: Inputs) -> torch.Tensor:
-    """``[batch, length, length]``: the keys transformers' indexer and mask let each query attend."""
-    with torch.no_grad():
-        selected = attention.indexer(inputs.hidden, inputs.position_embeddings, inputs.dense_mask, None)
-    return (selected & inputs.dense_mask)[:, 0]
-
-
 def _assert_same_keys(expected: torch.Tensor, actual: torch.Tensor) -> None:
     differing = (expected != actual).any(dim=-1).nonzero().tolist()
     assert not differing, f"{len(differing)} queries attend other keys than transformers', first {differing[:5]}"
@@ -64,13 +57,14 @@ def test_selection_matches_transformers_per_query(attention, config, rows):
     selection = select_qsa_keys(
         attention.indexer, inputs.hidden, inputs.position_embeddings, inputs.seq_idx, inputs.padding_mask
     )
-    assert (selection.blocks >= 0).sum(-1).max() == attention.indexer.block_topk, "no query crossed the budget"
-    _assert_same_keys(_transformers_keys(attention, inputs), selection_keys(selection, batch, length))
+    block_topk = attention.indexer.token_budget // attention.indexer.compress_ratio
+    assert (selection.blocks >= 0).sum(-1).max() == block_topk, "no query crossed the budget"
+    _assert_same_keys(transformers_keys(attention, inputs), selection_keys(selection, batch, length))
 
 
 def test_tie_rows_resolve_in_transformers_order(attention, config, monkeypatch):
     """Blocks of zero hidden states score exactly 0 for every query, and a zero query scores every block 0, so most
-    rows tie at their k-th block. transformers' ``topk`` order on its one-query row decides them."""
+    rows tie at their k-th block. transformers' ``topk`` order over the row of a document alone decides them."""
     rows = Rows(((96, 160),))
     torch.manual_seed(SEED + 2)
     hidden = torch.zeros(1, 256, config.hidden_size)
@@ -80,14 +74,14 @@ def test_tie_rows_resolve_in_transformers_order(attention, config, monkeypatch):
     rescored = []
     rescore = sparse_attention._rescore_like_transformers
 
-    def counting_rescore(*args):
-        rescored.append(args[2])
-        return rescore(*args)
+    def counting_rescore(scores, *args):
+        rescored.append(scores.shape[0])
+        return rescore(scores, *args)
 
     monkeypatch.setattr(sparse_attention, "_rescore_like_transformers", counting_rescore)
     selection = select_qsa_keys(attention.indexer, inputs.hidden, inputs.position_embeddings, inputs.seq_idx)
-    assert len(rescored) > 100, f"only {len(rescored)} tied rows: the inputs no longer produce ties"
-    _assert_same_keys(_transformers_keys(attention, inputs), selection_keys(selection, 1, 256))
+    assert sum(rescored) > 100, f"only {sum(rescored)} tied rows: the inputs no longer produce ties"
+    _assert_same_keys(transformers_keys(attention, inputs), selection_keys(selection, 1, 256))
 
 
 def _max_difference(expected, actual) -> float:
@@ -108,7 +102,7 @@ def test_attention_core_matches_sdpa_under_the_dense_mask(attention, config, row
     selection = select_qsa_keys(
         attention.indexer, inputs.hidden, inputs.position_embeddings, inputs.seq_idx, inputs.padding_mask
     )
-    mask = _transformers_keys(attention, inputs).unsqueeze(1)
+    mask = transformers_keys(attention, inputs).unsqueeze(1)
     torch.manual_seed(SEED + 3)
     shapes = [
         (batch, config.num_attention_heads, length, config.head_dim),
@@ -138,7 +132,7 @@ def test_attention_forward_matches_transformers(attention, config, rows):
     upstream = torch.randn_like(inputs.hidden)
 
     dense_hidden = inputs.hidden.clone().requires_grad_()
-    dense, _ = attention(dense_hidden, inputs.position_embeddings, inputs.dense_mask)
+    dense = transformers_attention(attention, inputs, dense_hidden)
     dense_grads = torch.autograd.grad(dense, [dense_hidden, *parameters], upstream, allow_unused=True)
     tiled_hidden = inputs.hidden.clone().requires_grad_()
     tiled, _ = qsa_attention_forward(
@@ -181,16 +175,9 @@ def test_no_tensor_grows_with_the_square_of_the_row(attention, config):
         output.sum().backward()
     assert tiled.numel < ALLOCATION_ROW * ALLOCATION_ROW, f"tiled QSA allocated {tiled.shape}"
 
-    # The detector sees transformers' own [B, 1, T, T] masks.
+    # The detector sees transformers' own [B, 1, T, T] selection mask.
     with torch.no_grad(), LargestTensor() as dense:
-        mask = create_causal_mask(
-            config=config,
-            inputs_embeds=inputs.hidden,
-            attention_mask=None,
-            cache=None,
-            position_ids=None,
-            allow_is_causal_skip=False,
-        )
+        mask = create_compression_mask(config, inputs.hidden, None)
         attention(inputs.hidden, inputs.position_embeddings, mask)
     assert dense.numel >= ALLOCATION_ROW * ALLOCATION_ROW
 
@@ -242,7 +229,8 @@ def test_a_no_grad_pass_through_a_checkpoint_keeps_no_selection(attention, confi
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ("dense-mask", "2-D mask"),
+        ("compression-mask", r"\[batch, sequence\] mask, got an attention_mask of shape \(1, 301\)"),
+        ("selection-mask", r"\[batch, sequence\] mask, got an attention_mask of shape \(1, 1, 300, 300\)"),
         ("cache", "a call with cache"),
         ("interleaved-padding", "contiguous"),
         ("seq-idx-shape", "integer"),
@@ -253,8 +241,10 @@ def test_refusals(attention, config, change, message):
     inputs = build_inputs(config, ROWS["one-document"])
     kwargs = {"attention_mask": None, "seq_idx": inputs.seq_idx}
     module = attention
-    if change == "dense-mask":
-        kwargs["attention_mask"] = inputs.dense_mask
+    if change == "compression-mask":
+        ((_, _, kwargs["attention_mask"]),) = inputs.references
+    elif change == "selection-mask":
+        kwargs["attention_mask"] = transformers_keys(attention, inputs).unsqueeze(1)
     elif change == "cache":
         kwargs["cache"] = object()
     elif change == "interleaved-padding":

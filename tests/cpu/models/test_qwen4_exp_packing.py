@@ -8,6 +8,7 @@ import pytest
 import torch
 import yaml
 from peft import LoraConfig, get_peft_model
+from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 
 import halo.models.families.qwen4_exp.forwards as qwen4_exp_forwards
 from halo.models.gradient_checkpointing import install_recompute_scopes
@@ -85,6 +86,7 @@ def test_each_packed_document_computes_its_logits_alone(model):
     for document in _document_slices():
         alone = _logits(model, ids[:, document])
         assert (packed[:, document] - alone).abs().max() <= TOLERANCE, document
+    # Given the markers, transformers' forwards cross documents only where a QSA tie resolves over the packed row.
     with transformers_forwards():
         leaked = _logits(model, ids, **markers)
     assert (leaked - packed).abs().max() > LEAK_FLOOR, "transformers' forwards no longer leak across this row"
@@ -144,6 +146,21 @@ def test_a_cached_call_keeps_transformers_forwards(model):
     patched = generate_step()
     with transformers_forwards():
         stock = generate_step()
+    assert torch.equal(patched, stock)
+
+
+def test_a_caller_built_mask_mapping_keeps_transformers_forwards(model):
+    """transformers' compression mask, one entry longer than the row, reaches its own layers, not the document ones."""
+    ids = _ids(64, batch=2)
+    padding = _padded(64, 16, "right")
+    rows = model.get_input_embeddings()(ids)
+    mapping = {
+        "indexed_attention": create_compression_mask(model.config, rows, padding),
+        "linear_attention": create_recurrent_attention_mask(model.config, rows, padding),
+    }
+    patched = _logits(model, ids, attention_mask=mapping)
+    with transformers_forwards():
+        stock = _logits(model, ids, attention_mask=mapping)
     assert torch.equal(patched, stock)
 
 

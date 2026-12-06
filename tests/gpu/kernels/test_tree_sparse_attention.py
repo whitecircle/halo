@@ -10,6 +10,7 @@ import copy
 import functools
 
 import torch
+from transformers.masking_utils import create_compression_mask
 
 from halo.data.tree_layout import DEPTH_COLUMN, POSITION_COLUMN
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -129,9 +130,8 @@ def _selection_matches_alone(row, table) -> bool:
         same = selecting = queries = 0
         for rows in example_rows(table):
             rows = rows.cuda()
-            solo = attention.indexer(
-                hidden[:, rows], q_resid[:, rows], torch.ones(1, len(rows), dtype=torch.bool, device="cuda"), None
-            )[0].long()
+            counts = create_compression_mask(attention.config, hidden[:, rows], None)
+            solo = attention.indexer(hidden[:, rows], q_resid[:, rows], counts, None)[0].long()
             solo = torch.where(solo >= 0, rows[solo.clamp_min(0)], solo)
             mine, theirs = (torch.where(k >= 0, k, big).sort(-1).values for k in (tree[rows], solo))
             same += int((mine == theirs).all(-1).sum())

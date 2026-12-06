@@ -251,7 +251,7 @@ def tp_materialized_model(sharding_model):
 
 @pytest.fixture(scope="module")
 def planless_model():
-    """Qwen3-VL's plan names only the vocabulary ends: the wrapper's head entry and, from transformers 5.24, the text
+    """Qwen3-VL's plan names only the vocabulary ends: the wrapper's head entry and, since transformers 5.24, the text
     backbone's ``embed_tokens``. ``tp_plan="auto"`` shards no decoder layer and transformers only warns."""
     config = Qwen3VLConfig(
         text_config={

@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from transformers.integrations import hub_kernels
 
 from halo.models.row_documents import RowDocument, row_documents
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -80,6 +81,32 @@ def test_the_guard_refuses_a_signature_that_moved(expected):
 
     with pytest.raises(RuntimeError, match="patch_forward.*re-derive"):
         verify_upstream_parameters(forward, expected, "patch_forward")
+
+
+def test_the_guard_reads_the_function_behind_a_kernels_module():
+    """A decorated function becomes a module whose own signature is ``(*args, **kwargs)``."""
+
+    def conv(hidden_states, weight, bias=None):
+        return hidden_states
+
+    module = hub_kernels.use_kernel_forward_from_hub("halo_guard_probe")(conv)
+    verify_upstream_parameters(module, ("hidden_states", "weight", "bias"), "patch_conv")
+    with pytest.raises(RuntimeError, match=r"conv takes \('hidden_states', 'weight', 'bias'\).*patch_conv"):
+        verify_upstream_parameters(module, ("hidden_states", "weight"), "patch_conv")
+
+
+def test_the_guard_reads_the_init_use_kernelized_func_replaced():
+    """kernels replaces the class's ``__init__`` with one taking ``(self, *args, **kwargs)``."""
+    conv = hub_kernels.use_kernel_forward_from_hub("halo_guard_probe")(lambda hidden_states: hidden_states)
+
+    @hub_kernels.use_kernelized_func(conv)
+    class Mixer(torch.nn.Module):
+        def __init__(self, config, layer_idx):
+            super().__init__()
+
+    verify_upstream_parameters(Mixer.__init__, ("self", "config", "layer_idx"), "patch_mixer")
+    with pytest.raises(RuntimeError, match=r"Mixer.__init__ takes \('self', 'config', 'layer_idx'\).*patch_mixer"):
+        verify_upstream_parameters(Mixer.__init__, ("self", "config"), "patch_mixer")
 
 
 if __name__ == "__main__":

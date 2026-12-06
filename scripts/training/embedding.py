@@ -238,7 +238,9 @@ def _load_sentence_transformer(
 ) -> SentenceTransformer:
     """The pipeline sentence-transformers loads itself, with the parallel loader's post-load steps and settings."""
     parallelism_config = context.parallelism_config
-    model_kwargs: dict = {"dtype": resolve_training_dtype(embedding_config)}
+    # Unkernelized, as every toolkit load is (``from_pretrained_verified``): sentence-transformers calls
+    # ``from_pretrained`` itself, whose default swaps layer forwards for kernel-hub builds.
+    model_kwargs: dict = {"dtype": resolve_training_dtype(embedding_config), "use_kernels": False}
 
     # The parallel loader's two seams, as sentence-transformers loads the backbone itself: the source fetched once per
     # scope and agreed across ranks, then a node-batched load joined over the store. The whole repo: pooling and dense

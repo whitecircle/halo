@@ -67,7 +67,7 @@ Against stock transformers, on the model Halo's loader built at EP8 with LoRA B 
 
 ## NVFP4 release
 
-`unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (revision `fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, public, 127 shards, 496.4 GiB) is a ModelOpt NVFP4 export of the same weights. Its `config.json` declares `quant_method: modelopt`, which transformers 5.24.1 skips with a warning, and no transformers conversion dequantizes the family's experts. So Halo loads it only through [frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks): adapters on the text tower's attention over the packed experts.
+`unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (revision `fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, public, 127 shards, 496.4 GiB) is a ModelOpt NVFP4 export of the same weights. Its `config.json` declares `quant_method: modelopt`, which transformers 5.26.0 skips with a warning, and no transformers conversion dequantizes the family's experts. So Halo loads it only through [frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks): adapters on the text tower's attention over the packed experts.
 
 **Layout**, read from the safetensors headers. Only the routed experts of layers 1 to 60 are packed. Layers 0 and 61 keep bf16 banks, and every other tensor keeps the bf16 release's name, dtype and shape.
 

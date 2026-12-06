@@ -73,15 +73,14 @@ def packed_markers(config, position_ids: torch.Tensor, *, cu_seq_lens: bool = Tr
 
 
 def selection_keys(selection: QSASelection, batch: int, length: int) -> torch.Tensor:
-    """``[batch, length, length]`` on the CPU: the keys ``selection`` lets each query attend, to compare with
-    transformers' dense mask."""
+    """``[batch, length, length]`` on the CPU: the keys ``selection`` lets each query attend, a padding query's tail
+    empty, to compare with transformers' selection mask."""
     keys = torch.zeros(batch, length, length, dtype=torch.bool)
     blocks = selection.blocks.cpu().long()
     ratio = selection.compress_ratio
     for doc in selection.documents:
-        span = doc.key_stop - doc.key_start
         for query in range(doc.start, doc.stop):
-            visible = min(max(query - doc.key_start + 1, 0), span)
+            visible = query - doc.key_start + 1 if doc.key_start <= query < doc.key_stop else 0
             keys[doc.row, query, doc.key_start + visible // ratio * ratio : doc.key_start + visible] = True
             chosen = blocks[doc.row, query]
             chosen = chosen[chosen >= 0]

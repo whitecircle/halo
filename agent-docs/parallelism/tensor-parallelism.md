@@ -148,12 +148,14 @@ gradient is already summed over the TP group. The rope half of their `kv_a_proj_
 output bypasses `kv_b_proj`, so a forward hook (`register_mla_rope_grad_reduction`) sums its
 gradient over the TP group.
 
-Halo does not use transformers' own `ReplicatedWithGradAllReduce`. Its forward wrapper registers a
+Halo does not use transformers' own `ReplicatedWithGradAllReduce`. Its forward pre-hook registers a
 post-accumulate-grad hook that re-reduces whatever sits in `.grad` on every backward, so under gradient
 accumulation each earlier micro-batch's contribution is multiplied by `tp_size` again per micro-step.
 On the HF-native `tp_plan="auto"` path `retarget_hf_replicated_grad_hooks` removes
-that wrapper before the first forward and registers the norms for the same step-time SUM; it raises if
-the plan asks for that reduction and no wrapper is found. Guarded by `tests/gpu/parallelism/tp/test_tp_attention_norm_grad.py`.
+that pre-hook before the first forward and registers the norms for the same step-time SUM; it raises if
+the plan asks for that reduction and no pre-hook is found, or if a forward already registered it.
+Guarded by `tests/gpu/parallelism/tp/test_tp_attention_norm_grad.py` (attention-only TP) and
+`tests/cpu/parallelism/test_tp_hf_norm_grad_accumulation.py` (the HF-native plan).
 
 MoE layers are never in this plan. In EP+TP the experts belong to EP; in pure-TP MoE they stay
 replicated.

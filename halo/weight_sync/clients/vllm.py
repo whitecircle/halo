@@ -102,7 +102,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "answer with this refusal"
     )
     # The adapted names the engine's packed LoRA layers take. Inkling 2's attention projections are the linears of its
-    # projection modules (transformers 5.24), and the engine packs q/k/v/r into qkvr itself.
+    # projection modules since transformers 5.24, and the engine packs q/k/v/r into qkvr itself.
     ADAPTER_SERVABLE_MODULES = (
         "q_proj",
         "k_proj",

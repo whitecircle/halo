@@ -122,8 +122,9 @@ def reject_adapter_directory(model_name_or_path: str) -> None:
 def from_pretrained_verified(
     model_class, model_name_or_path: str | None, *, excuse_task_head: bool = True, source: str | None = None, **kwargs
 ) -> PreTrainedModel:
-    """``from_pretrained`` with its missing-key report gated, inside :func:`full_weights_on_every_rank`. A passed
-    ``config`` carries this run's stamps and is kept; one read from the checkpoint takes
+    """``from_pretrained`` with its missing-key report gated, inside :func:`full_weights_on_every_rank`, and never
+    kernelized: transformers' default ``use_kernels`` swaps layer forwards for kernel-hub builds fetched at the load. A
+    passed ``config`` carries this run's stamps and is kept; one read from the checkpoint takes
     :func:`drop_toolkit_stamps`. ``model_name_or_path`` ``None`` loads the ``state_dict`` keyword in place of a
     checkpoint (a keyed random init), which ``source`` names in the coverage report. An ``attn_implementation`` a
     passed ``config``'s tower refuses is narrowed per sub-model (:func:`resolve_build_attn_implementation`)."""
@@ -134,7 +135,9 @@ def from_pretrained_verified(
             kwargs.get("config"), kwargs["attn_implementation"]
         )
     with full_weights_on_every_rank():
-        model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
+        model, loading_info = model_class.from_pretrained(
+            model_name_or_path, output_loading_info=True, use_kernels=False, **kwargs
+        )
     if kwargs.get("config") is None:
         drop_toolkit_stamps(model.config)
     reject_untieable_list_ties(model)

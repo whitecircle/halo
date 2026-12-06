@@ -17,7 +17,6 @@ from halo.models.external_tables import EXTERNAL_TABLES_STAMP, reject_state_dict
 from halo.models.families.qwen4_exp.documents import (
     document_ngram_ids,
     document_ple_forward,
-    ngram_rows,
     reject_unmarked_documents,
 )
 from halo.models.families.qwen4_exp.gated_residual import (
@@ -31,7 +30,6 @@ from halo.models.families.qwen4_exp.sparse_attention import qsa_attention_forwar
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import get_config_field, set_config_field_run_scoped
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.segment_markers import document_starts
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -55,7 +53,7 @@ def apply_qwen4_exp_patches(model_config) -> None:
     set_config_field_run_scoped(model_config, EXTERNAL_TABLES_STAMP, True)
 
 
-def _host_table_forward(module: nn.Module, input_ids: torch.Tensor, cache) -> torch.Tensor:
+def _host_table_forward(module: nn.Module, input_ids: torch.Tensor, cache, seq_idx) -> torch.Tensor:
     """Upstream's forward over a host table: the same history, cache update and ids, the rows from its own lookup."""
     input_ids = input_ids.long()
     resumed = cache is not None and cache.has_previous_state(module.layer_idx, state_idx=2)
@@ -70,9 +68,8 @@ def _host_table_forward(module: nn.Module, input_ids: torch.Tensor, cache) -> to
             cached = F.pad(cached, (module.context_len - input_ids.shape[1], 0), value=module.eos_token_id)
         cache.update_conv_state(cached, module.layer_idx, state_idx=2, conv_kernel_size=module.context_len)
     history = torch.cat([previous, input_ids], dim=-1)
-    one_document = document_starts(None, *history.shape, history.device)
-    ids = document_ngram_ids(module, history, one_document)[:, -input_ids.shape[1] :]
-    return ngram_rows(module, ids)
+    ids = document_ngram_ids(module, history, seq_idx)[:, -input_ids.shape[1] :]
+    return module.ngram_embedding(ids).flatten(-2)
 
 
 def patch_qwen4_exp_ngram_embedding() -> None:
@@ -85,8 +82,8 @@ def patch_qwen4_exp_ngram_embedding() -> None:
     verify_upstream_parameters(
         embedding_cls.__init__, ("self", "config", "embedding_dim", "layer_idx", "ple_layer_index"), patch
     )
-    verify_upstream_parameters(embedding_cls.forward, ("self", "input_ids", "cache"), patch)
-    verify_upstream_parameters(embedding_cls._shift_right_ignore_eos, ("self", "token_ids", "shift"), patch)
+    verify_upstream_parameters(embedding_cls.forward, ("self", "input_ids", "cache", "kwargs"), patch)
+    verify_upstream_parameters(embedding_cls._shift_right_ignore_eos, ("self", "token_ids", "shift", "kwargs"), patch)
     pretrained_cls = qwen4_exp_modeling.Qwen4ExpPreTrainedModel
     original_init, original_forward = embedding_cls.__init__, embedding_cls.forward
     original_save = pretrained_cls.save_pretrained
@@ -115,10 +112,10 @@ def patch_qwen4_exp_ngram_embedding() -> None:
 
     @takes_legacy_cache_names
     @functools.wraps(original_forward)
-    def forward(self, input_ids, cache):
+    def forward(self, input_ids, cache, **kwargs):
         if not isinstance(self.ngram_embedding, HostNGramTable):
-            return original_forward(self, input_ids, cache)
-        return _host_table_forward(self, input_ids, cache)
+            return original_forward(self, input_ids, cache, **kwargs)
+        return _host_table_forward(self, input_ids, cache, kwargs.get("seq_idx"))
 
     @functools.wraps(original_save)
     def save_pretrained(self, *args, **kwargs):
@@ -199,9 +196,10 @@ def document_padding_mask(config, rows: torch.Tensor, attention_mask, position_i
     return create_recurrent_attention_mask(config, rows, attention_mask)
 
 
-def _is_document_call(attention_mask, cache) -> bool:
-    """No cache, and the 2-D padding mask (or none) where upstream's own forward hands every layer a 4-D mask."""
-    return cache is None and (attention_mask is None or attention_mask.ndim == 2)
+def _is_document_call(hidden_states: torch.Tensor, attention_mask, cache) -> bool:
+    """No cache, and the ``[batch, sequence]`` padding mask (or none) where upstream's own forward hands a layer its
+    compression mask, cumulative valid-token counts one entry longer than the row."""
+    return cache is None and (attention_mask is None or attention_mask.shape == hidden_states.shape[:2])
 
 
 def _document_decoder_forward(
@@ -265,11 +263,11 @@ def patch_qwen4_exp_document_forwards() -> None:
     )
     verify_upstream_parameters(
         qwen4_exp_modeling.Qwen4ExpTextPLELayer.forward,
-        ("self", "hidden_states", "input_ids", "cache", "conv_mask"),
+        ("self", "hidden_states", "input_ids", "cache", "conv_mask", "kwargs"),
         patch,
     )
     verify_upstream_parameters(
-        qwen4_exp_modeling.Qwen4ExpTextPLELayer._short_conv, ("self", "hidden_states", "cache"), patch
+        qwen4_exp_modeling.Qwen4ExpTextPLELayer._short_conv, ("self", "hidden_states", "cache", "kwargs"), patch
     )
     verify_upstream_parameters(qwen4_exp_modeling.Qwen4ExpTextGatedResidual.forward, ("self", "hyper_input"), patch)
     verify_upstream_parameters(
@@ -284,9 +282,10 @@ def patch_qwen4_exp_document_forwards() -> None:
     )
     verify_upstream_parameters(
         qwen4_exp_modeling.Qwen4ExpTextQSAIndexer.forward,
-        ("self", "hidden_states", "position_embeddings", "attention_mask", "cache"),
+        ("self", "hidden_states", "position_embeddings", "attention_mask", "cache", "kwargs"),
         patch,
     )
+    verify_upstream_parameters(qwen4_exp_modeling.select_topk_indices, ("scores", "budget", "deterministic"), patch)
     original_model, original_layer, original_attention = model_cls.forward, layer_cls.forward, attention_cls.forward
 
     @takes_legacy_cache_names
@@ -335,7 +334,9 @@ def patch_qwen4_exp_document_forwards() -> None:
         **kwargs,
     ):
         # A layer without PLE keeps upstream's body unless the kernels take its injections.
-        if (self.ple is None and not uses_gated_residual_kernels()) or not _is_document_call(attention_mask, cache):
+        if (self.ple is None and not uses_gated_residual_kernels()) or not _is_document_call(
+            hidden_states, attention_mask, cache
+        ):
             return original_layer(
                 self,
                 hidden_states,
@@ -352,8 +353,8 @@ def patch_qwen4_exp_document_forwards() -> None:
 
     @takes_legacy_cache_names
     @functools.wraps(original_attention)
-    def attention_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
-        if not _is_document_call(attention_mask, cache):
+    def attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+        if not _is_document_call(hidden_states, attention_mask, cache):
             return original_attention(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
         return qsa_attention_forward(self, hidden_states, position_embeddings, attention_mask, **kwargs)
 

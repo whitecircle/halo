@@ -322,7 +322,7 @@ INKLING2_LOOP = replace(
     adapter_sync_backends=(),
     supports_routing_replay=False,
 )
-# Inkling 2's attention linears, each inside a projection module of its own (transformers 5.24), so LoRA targets the
+# Inkling 2's attention linears, each in a projection module of its own since transformers 5.24, so LoRA targets the
 # ``linear`` under it: a recipe's attention targets and what vLLM serves.
 INKLING2_ATTENTION_LINEARS = (
     "q_proj.linear",
@@ -364,8 +364,8 @@ def inkling2_pre_524_adapter_reason(model_type: str | None, module_paths: Iterab
     renames = ", ".join(f"{name} to {path}" for name, path in INKLING2_PRE_524_ATTENTION_NAMES.items())
     return (
         f"it was saved on Halo 1.3.0rc2, which shipped transformers 5.23 and kept Inkling 2's attention projections as "
-        f"plain linears (e.g. {old[0]}). transformers 5.24 moved each inside a projection module ({renames}), so "
-        f"its keys name no linear on this release. Load, merge or export it on the 1.3.0rc2 image "
+        f"plain linears (e.g. {old[0]}). Since transformers 5.24 each is inside a projection module ({renames}), "
+        f"so its keys name no linear on this release. Load, merge or export it on the 1.3.0rc2 image "
         f"(public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 or public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2), "
         f"or train it again here with the attention targets {', '.join(INKLING2_ATTENTION_LINEARS)}"
     )

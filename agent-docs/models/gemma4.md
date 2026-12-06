@@ -53,7 +53,7 @@ ETP only shards the expert FFN weights (gate/up/down), leaving attention untouch
 
 ## Export
 
-An exported `config.json` states the full-attention layers' geometry as transformers 5.24's
+An exported `config.json` states the full-attention layers' geometry as transformers 5.26's
 `per_layer_config` rather than the hub's flat `global_head_dim` / `num_global_key_value_heads`; both
 pinned engines read it ([Exported `config.json`](../reference/checkpoints.md#exported-configjson)).
 

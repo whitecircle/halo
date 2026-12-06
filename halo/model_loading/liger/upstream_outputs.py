@@ -39,7 +39,7 @@ _FOLDED_OUTPUT_CLASSES = {
     "LigerGlm4vMoeCausalLMOutputWithPast": _LigerRopeDeltasMoeCausalLMOutput,
 }
 _IMAGE = ("image_hidden_states",)
-# The keywords each fused forward passes to its output class, beyond what transformers 5.24's class carries. A
+# The keywords each fused forward passes to its output class, beyond what transformers 5.26's class carries. A
 # ``None``-default field takes each; the multimodal ones' values are the forward's own and nothing in the toolkit reads
 # them off the output.
 _LEGACY_FIELDS: dict[str, tuple[str, ...]] = {

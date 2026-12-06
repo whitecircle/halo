@@ -17,7 +17,7 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM
-from transformers.masking_utils import create_causal_mask
+from transformers.masking_utils import build_selection_mask, create_compression_mask
 
 from halo.checkpoint.format import SAFETENSORS_INDEX_FILE
 from halo.checkpoint.reading import resolve_checkpoint_weights
@@ -134,22 +134,16 @@ def _qsa_checks(model, device) -> tuple[dict[str, bool], dict[str, float]]:
     hidden = torch.randn(1, QSA_DOCUMENT, config.hidden_size, device=device, generator=generator, dtype=torch.bfloat16)
     positions = torch.arange(QSA_DOCUMENT, device=device)[None]
     position_embeddings = model.model.rotary_emb(hidden, positions.expand(3, -1, -1))
-    mask = create_causal_mask(
-        config=config,
-        inputs_embeds=hidden,
-        attention_mask=None,
-        cache=None,
-        position_ids=positions,
-        allow_is_causal_skip=False,
-    )
-    stock_keys = (attention.indexer(hidden, position_embeddings, mask, None) & mask)[:, 0].cpu()
+    mask = create_compression_mask(config, hidden, None)
+    stock_keys = build_selection_mask(attention.indexer(hidden, position_embeddings, mask), QSA_DOCUMENT)[0].cpu()
     selection = select_qsa_keys(attention.indexer, hidden, position_embeddings)
     differing = (stock_keys != selection_keys(selection, 1, QSA_DOCUMENT)).sum(-1).flatten()
     tie_rows = int((differing > 0).sum())
     stock_output, _ = attention(hidden, position_embeddings, mask)
     tiled_output, _ = qsa_attention_forward(attention, hidden, position_embeddings)
     output_rel = _relative(tiled_output, stock_output)
-    sparse_queries = int(((selection.blocks >= 0).sum(-1) == attention.indexer.block_topk).sum())
+    block_topk = attention.indexer.token_budget // attention.indexer.compress_ratio
+    sparse_queries = int(((selection.blocks >= 0).sum(-1) == block_topk).sum())
     log(
         f"  QSA layer {index}: {sparse_queries} queries at the full budget, {tie_rows} select differently "
         f"(at most {int(differing.max())} keys); output {output_rel:.3e} of its scale"

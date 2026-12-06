@@ -585,6 +585,9 @@ transformers logger, which non-logging ranks silence, so a truncated or wrong-ar
 train from random weights with no output. Every toolkit load path (the per-mode loaders, the lazy EP
 loader, the reference/teacher loads) routes its absent set through `verify_checkpoint_coverage`
 (`halo/model_loading/checkpoint_coverage.py`) and **raises**; a new loader calls `from_pretrained_verified`.
+It loads with `use_kernels=False`, as do the lazy loaders' meta shell and the embedding script's
+sentence-transformers load: transformers' default kernelizes the loaded model, swapping layer forwards for kernel-hub
+builds fetched at the load, and its kernelize step refuses a meta device.
 
 Legitimate absences are read off the model: a task head outside `base_model_prefix` (`score`,
 `classifier`, an untied `lm_head` — what makes reward / classification training on a base checkpoint

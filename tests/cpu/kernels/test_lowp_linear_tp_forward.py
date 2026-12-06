@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+from transformers import PretrainedConfig
 
 from halo.distributed.mesh import MeshDim
 from halo.distributed.tensor_parallel import local_linears
@@ -39,8 +40,13 @@ class _MLP(nn.Module):
 
 
 class _Model(nn.Module):
+    """What transformers' TP reads off a ``PreTrainedModel``: its plan, its config and the mesh manager
+    ``from_pretrained`` stamps, which only the per-head unit styles use."""
+
     tp_plan = TP_PLAN
     _tp_plan = TP_PLAN
+    config = PretrainedConfig()
+    _mesh_manager = None
 
     def __init__(self, intermediate: int = WIDTH, hidden: int = WIDTH):
         super().__init__()

@@ -189,7 +189,7 @@ def test_a_padded_batch_matches_eager():
 
 
 def test_an_uncached_forward_builds_no_dense_relative_distance():
-    """transformers 5.24 builds two int64 ``[q_len, kv_len]`` distance matrices per forward, of which the kernel reads
+    """transformers 5.26 builds two int64 ``[q_len, kv_len]`` distance matrices per forward, of which the kernel reads
     the shape alone: every layer gets a zero-stride view."""
     bias_cls = inkling2_modeling.Inkling2RelativePositionBias
     patched, seen = bias_cls.forward, []

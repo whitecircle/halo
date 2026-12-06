@@ -350,7 +350,7 @@ def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
         raise ValueError(
             f"Inkling-2-Mini expert entry {group.converter.source_patterns} carries {[_op_kind(op) for op in ops]} "
             "after its dequantize; the lazy loaders follow it with one Interleave or nothing. The entry is "
-            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers (5.24.1), or "
+            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers, or "
             "teach _loop_expert_targets the new op."
         )
     weight, scale, amax, denominator = group.converter.source_patterns

@@ -235,7 +235,7 @@ def _no_tail_warning(caplog) -> None:
 @pytest.mark.parametrize("name", _ROUTES)
 def test_a_bf16_conversion_keeps_the_trained_head_and_its_fp32_bias(name, tmp_path, corpus, caplog):
     """The trunk's pinned tensors keep their width through the class's pins, so the head's must, or a converted head
-    flips near-ties its fit never saw. transformers 5.24 pins the router weight beside the bias."""
+    flips near-ties its fit never saw. transformers 5.26 pins the router weight beside the bias."""
     checkpoint = _trained(name, tmp_path, corpus)
     trained = _head_of(saved_tensors(checkpoint), name)
     with caplog.at_level(logging.WARNING, logger=offline_export.__name__):
