@@ -2,7 +2,7 @@
 
 Thinking Machines' `Inkling2ForConditionalGeneration` (`thinkingmachines/Inkling-2-Small`, NVFP4 experts; `-MXFP8`, MXFP8 experts) is a multimodal MoE. Its text tower routes each of its 48 layers to 384 experts with top-8 selection and no shared expert, at hidden 4608.
 
-The hub ships no bf16 release. Its `config.json` declares `quant_method: modelopt`, which transformers 5.26 cannot load, so the release trains only through [frozen quantized experts](#frozen-quantized-experts): LoRA over the shipped NVFP4/MXFP8 experts under EP ≥ 2. Without the option `reject_unsupported_model` refuses it off `config.json`, before the process groups.
+The hub ships no bf16 release. Its `config.json` declares `quant_method: modelopt`, which transformers 5.26 cannot load, so the release trains only through [frozen quantized experts](#frozen-quantized-experts): LoRA over the shipped NVFP4/MXFP8 experts under EP ≥ 2. Without the option `reject_unsupported_model` refuses it off `config.json`, before the process groups, and a reference, teacher, reward-model or tool load of the release, the all-MXFP8 sibling included, is refused before it reads a weight ([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)).
 
 `transformers.models.inkling2` exists since transformers 5.23.0; the image's pin is in [Docker → Image matrix](../infrastructure/docker.md#image-matrix). The composite config's `model_type` is `inkling2`, the text config's `inkling2_text`. Inkling-2-Mini, the family's looped model, has [its own section](#inkling-2-mini).
 

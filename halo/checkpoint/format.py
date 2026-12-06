@@ -57,6 +57,8 @@ ROUTER_BALANCING_BIASES_FILE = "router_balancing_biases.pt"
 # Per-layer, per-expert routed token slots over the run, beside each checkpoint (MoELoadMetricsBase).
 MOE_EXPERT_TOKEN_COUNTS_FILE = "moe_expert_token_counts.json"
 REFERENCE_LOGPS_FILE = "reference_logps.pt"
+# NVIDIA ModelOpt's manifest, where an older export keeps the scheme its config.json does not declare.
+HF_QUANT_CONFIG_FILE = "hf_quant_config.json"
 # An output_dir entry the run keeps beside its checkpoints and never exports, like the Trainer's Hub push.
 RUN_INTERNAL_PREFIX = "_"
 # The gradient-checkpointing plan record a run keeps in its output_dir root, beside the final model.

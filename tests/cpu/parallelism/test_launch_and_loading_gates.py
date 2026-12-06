@@ -424,6 +424,15 @@ def test_an_ep_group_on_a_dense_model_is_refused_before_the_process_groups(axes)
     _load_refused_before_the_process_groups(Qwen3Config(), _pc(**axes), "dense model")
 
 
+def test_a_quantization_no_load_decodes_is_refused_before_the_process_groups():
+    """The lazy EP loader hands a fine-grained FP8 release to the whole-model load, which every rank reads first."""
+    config = Qwen3MoeConfig(**TINY_QWEN3_MOE_CONFIG)
+    config.quantization_config = {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]}
+    _load_refused_before_the_process_groups(
+        config, _pc(ep_size=2), 'fine-grained FP8 unless its quantization_config sets "dequantize": true'
+    )
+
+
 def _ling3_config(module: str) -> BailingHybridConfig:
     """Transformers' config class, or the same fields under a remote-code module's name."""
     cls = type(BailingHybridConfig.__name__, (BailingHybridConfig,), {"__module__": module})

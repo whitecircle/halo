@@ -15,6 +15,13 @@ from halo.models.introspection.config_access import config_model_types
 
 # Why no Qwen4 run trains through the multimodal class; set to None once a GPU run trains its image rows.
 COMPOSITE_TRAINING_REFUSAL: str | None = "no GPU run has trained Qwen4's image rows"
+# Why neither class set takes a quantized checkpoint, as both refusals of one (the load guard's and the family
+# patches') give it.
+FLASH_NEXT_QUANTIZED_REFUSAL = (
+    "The Qwen3.8-Flash-Next classes, Qwen4's included, train from no quantized checkpoint: the host n-gram table "
+    "attaches the stored table parts without their scales, whatever the load decodes, so a quantization_config "
+    'setting "dequantize": true does not help. Train from the BF16 release (Qwen4: Qwen/Qwen4-35B-A3B).'
+)
 
 
 @dataclass(frozen=True)
@@ -88,11 +95,7 @@ def reject_quantized_flash_next(config) -> None:
     read: the host n-gram table attaches the stored codes without their scales."""
     if getattr(config, "quantization_config", None) is None or find_flash_next_classes(config) is None:
         return
-    raise ValueError(
-        f"{type(config).__name__} carries a quantization_config, which the Qwen3.8-Flash-Next classes do not train "
-        f"from: the host n-gram table would attach the checkpoint's quantized shards without their scales. Train "
-        f"from the BF16 release (Qwen4: Qwen/Qwen4-35B-A3B)."
-    )
+    raise ValueError(f"{type(config).__name__} carries a quantization_config. {FLASH_NEXT_QUANTIZED_REFUSAL}")
 
 
 def reject_qwen4_composite_training(model: nn.Module) -> None:

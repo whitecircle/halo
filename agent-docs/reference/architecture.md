@@ -59,6 +59,7 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/checkpoint/atomic.py` | exclusive staging with ordinary umask permissions (safetensors files included), atomic Torch-file publication, directory fsync — no rank coordination |
 | `halo/checkpoint/format.py` | every on-disk checkpoint name two modules share, and the builders that spell them — no model |
 | `halo/checkpoint/reading.py` | raw checkpoint reads: the layout cascade, the JSON configs, the streaming reader, the partial-checkpoint refusals, the tools' shard walks and header sizing — no model |
+| `halo/model_loading/quantization_routes.py` | the quantization a checkpoint declares or stores, read off its configs and safetensors headers before any weight, and the decode routes a load may take: the refusal every `from_pretrained_verified` load and `merge_models` runs |
 | `halo/model_loading/checkpoint_keys.py` | where each checkpoint key lands on the live names, planned once on transformers' rename rules from key names alone (no shard read, no collective), and the conversion mapping it plans with, so a lazy build and a resume read the same keys |
 | `halo/checkpoint/hub_layout.py` | the transformers load conversions a save reverts to write the hub's tensor names, and `ModuleLayoutView`, which reads a saved layout under the live names |
 | `halo/checkpoint/writing.py` | save-dtype casts, the stale-file sweep, the merged index, the streaming shard writer, the tied-embedding reconcile |

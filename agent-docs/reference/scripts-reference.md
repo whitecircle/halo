@@ -236,8 +236,12 @@ Every tool here refuses an input it cannot express, rather than writing a plausi
     so those keep their own diagnosis.
 
 - **`merge_models.py` inputs.** Asymmetric key sets (past a Hub base's keys the shipped model never
-  reads), a key stored at different shapes, a `--tokenizer_source` that is not a local directory or holds no `config.json` and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused before any output exists
+  reads), a key stored at different shapes, a quantized input or base, a `--tokenizer_source` that is not a local directory or holds no `config.json` and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused before any output exists
   ([Model Merging](model-merging.md#memory-and-output)).
+
+- **Quantized inputs.** A tool that builds a model (`convert_to_bf16.py`, `merge_peft_adapters.py`, `patch_vocab.py`,
+  the reward scorers, `deduplicate_dataset.py`) loads through `from_pretrained_verified`, which refuses a quantized
+  checkpoint no route decodes before reading a weight ([Checkpoints → Quantized checkpoints](checkpoints.md#quantized-checkpoints)).
 
 ## Preparation scripts
 

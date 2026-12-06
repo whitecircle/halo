@@ -100,7 +100,9 @@ def test_the_frozen_loader_refuses_the_release(release):
         load_frozen_auxiliary_model(str(release), dtype=torch.float32, trust_remote_code=False, download_tag=None)
 
 
-def test_the_quantized_release_is_refused_before_any_weight_is_read(release, tmp_path, monkeypatch):
+@pytest.mark.parametrize("dequantize", [False, True], ids=["as_released", "dequantize_true"])
+def test_the_quantized_release_is_refused_before_any_weight_is_read(release, tmp_path, monkeypatch, dequantize):
+    """The fp8 load guard's remedy, "dequantize": true in config.json, reaches the same refusal."""
     quantized = tmp_path / "fp8"
     shutil.copytree(release, quantized)
     config = json.loads((quantized / "config.json").read_text())
@@ -108,6 +110,7 @@ def test_the_quantized_release_is_refused_before_any_weight_is_read(release, tmp
         "quant_method": "fp8",
         "weight_block_size": [128, 128],
         "activation_scheme": "dynamic",
+        **({"dequantize": True} if dequantize else {}),
     }
     (quantized / "config.json").write_text(json.dumps(config))
 

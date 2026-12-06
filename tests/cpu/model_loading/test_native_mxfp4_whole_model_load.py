@@ -72,6 +72,27 @@ def test_a_whole_model_load_dequantizes_on_a_cuda_host(mxfp4_checkpoint, dequant
     assert not differ, differ
 
 
+def test_the_guard_judges_the_load_under_the_dequantize_the_mxfp4_default_passes(mxfp4_checkpoint, cuda_host):
+    """The quantization guard runs after the MXFP4 default, on the loading attributes transformers receives: it admits
+    gpt-oss's MXFP4 on a whole-model load only under a dequantize, which on this host the default alone asks for. Run
+    before it, the guard would refuse every plain load; a caller's own MXFP4 config without one, under which
+    transformers keeps the experts as MXFP4 modules, is refused before any weight is read."""
+
+    def no_weights(*args, **kwargs):
+        raise AssertionError("from_pretrained ran before the refusal")
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(GptOssForCausalLM, "from_pretrained", no_weights)
+        with pytest.raises(
+            ValueError, match=r"passes transformers no MXFP4 dequantize.*Mxfp4Config\(dequantize=True\)"
+        ):
+            from_pretrained_verified(
+                GptOssForCausalLM, mxfp4_checkpoint, dtype=torch.bfloat16, quantization_config=Mxfp4Config()
+            )
+    model = from_pretrained_verified(GptOssForCausalLM, mxfp4_checkpoint, dtype=torch.bfloat16)
+    assert getattr(model, "hf_quantizer", None) is None
+
+
 def test_a_bf16_checkpoint_loads_unquantized_on_a_cuda_host(bf16_checkpoint, cuda_host):
     """Only a checkpoint declaring MXFP4 gets the dequantize: one passed for a bf16 checkpoint quantizes it on load."""
     model = from_pretrained_verified(GptOssForCausalLM, bf16_checkpoint, dtype=torch.bfloat16)

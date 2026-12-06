@@ -40,6 +40,9 @@ _AMAX_FLOOR = torch.finfo(torch.float32).tiny
 # Tensor amax NVFP4's global scale normalizes to, so the largest block's e4m3 scale reaches E4M3_MAX.
 _NVFP4_GLOBAL_SCALE_DIVISOR = E4M3_MAX * E2M1_MAX
 
+# The oldest compute capability whose Triton backend lowers the fp8 type, which a kernel loading or rounding through
+# e4m3 needs.
+TRITON_FP8_MIN_CAPABILITY = (8, 9)
 # Elements per shared scale; the checkpoint exporter sizes its contraction axis from this.
 FORMAT_BLOCK_SIZE: dict[QuantFormat, int] = {"mxfp8": 32, "mxfp4": 32, "nvfp4": 16}
 # e8m0 power-of-two block scales (MX) or e4m3 ones (NVFP4).
@@ -63,12 +66,12 @@ class _FusedFakeQuant:
 
 
 # One entry per format (test_lowp_spec.py holds the tables together). The mxfp8 and nvfp4 kernels round through
-# Triton's fp8 type, which Triton lowers only on SM 8.9 and newer. The mxfp4 kernel stores through bf16, which PTX
-# converts to from SM 8.0. Older GPUs keep the eager path.
+# Triton's fp8 type. The mxfp4 kernel stores through bf16, which PTX converts to from SM 8.0. Older GPUs keep the
+# eager path.
 _FUSED_FAKE_QUANT: dict[QuantFormat, _FusedFakeQuant] = {
-    "mxfp8": _FusedFakeQuant(mxfp8_fake_quant_kernel, min_capability=(8, 9)),
+    "mxfp8": _FusedFakeQuant(mxfp8_fake_quant_kernel, min_capability=TRITON_FP8_MIN_CAPABILITY),
     "mxfp4": _FusedFakeQuant(mxfp4_fake_quant_kernel, min_capability=(8, 0)),
-    "nvfp4": _FusedFakeQuant(nvfp4_fake_quant_kernel, min_capability=(8, 9), scale_max=E4M3_MAX),
+    "nvfp4": _FusedFakeQuant(nvfp4_fake_quant_kernel, min_capability=TRITON_FP8_MIN_CAPABILITY, scale_max=E4M3_MAX),
 }
 
 
@@ -81,7 +84,7 @@ def _fused_entry(t: torch.Tensor, fmt: QuantFormat, axis: int) -> _FusedFakeQuan
         and t.is_cuda
         and not t.is_complex()  # Triton has no complex type
         and t.shape[axis] % FORMAT_BLOCK_SIZE[fmt] == 0
-        and _device_capability(t.device.index) >= fused.min_capability
+        and device_capability(t.device.index) >= fused.min_capability
     ):
         return fused
     return None
@@ -146,8 +149,9 @@ def _device_constant(values: tuple[float, ...], device: torch.device, dtype: tor
 
 
 @functools.cache
-def _device_capability(device_index: int) -> tuple[int, int]:
-    """Cached, as ``fake_quant`` asks on every call."""
+def device_capability(device_index: int | None) -> tuple[int, int]:
+    """The compute capability of CUDA device ``device_index`` (the current one for ``None``), cached, as
+    ``fake_quant`` asks on every call."""
     return torch.cuda.get_device_capability(device_index)
 
 

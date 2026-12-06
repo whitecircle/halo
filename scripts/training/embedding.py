@@ -43,6 +43,7 @@ from halo.model_loading.model_preparation import apply_family_patches, apply_run
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config, resolve_model_source
 from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.model_loading.parallel.whole_model import warm_attention_kernels
+from halo.model_loading.quantization_routes import reject_undecodable_quantization
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.introspection.config_access import drop_toolkit_stamps
@@ -252,6 +253,13 @@ def _load_sentence_transformer(
     # the build and only backend-independent patches apply (Zaya's checkpointing refusal).
     backbone_config = resolve_build_config(
         context.model_source, revision=revision, trust_remote_code=model_config.trust_remote_code
+    )
+    # sentence-transformers loads through transformers, past the refusal every from_pretrained_verified load runs.
+    reject_undecodable_quantization(
+        context.model_source,
+        config=backbone_config,
+        revision=revision,
+        trust_remote_code=model_config.trust_remote_code,
     )
     sinks_policy = SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks)
     reject_trainable_sinks_without_sinks(backbone_config, sinks_policy)

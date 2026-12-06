@@ -125,9 +125,11 @@ requires every configured master to be restored. See
 [eager EP memory/read cost](../parallelism/expert-parallelism.md#model-loading).
 
 A quantized base keeps packed bnb `Params4bit` storage, including floating `bnb_4bit_quant_storage`;
-it is never a parameter master. FP8 weights are refused on every training loader that casts (all but the
-dense TP loader below): dequantize once to
-BF16 with the family's `scripts/before_training/convert_*_bf16.py` converter. Inkling 2 has no converter.
+it is never a parameter master. Any other quantized checkpoint is decoded to bf16 or refused before a weight is read:
+gpt-oss's MXFP4 and Inkling-2-Mini's ModelOpt experts decode, fine-grained FP8 decodes once its
+`quantization_config` sets `"dequantize": true` and its block grid tiles every fp8 tensor, and every other scheme is
+refused with its remedy
+([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)).
 Under `frozen_quantized_experts` the lazy EP loader keeps a release's NVFP4/MXFP8 experts packed as frozen buffers,
 which no cast reaches ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). Three loads skip the
 cast: the conversion tools, which keep the original pins; the deduplication embeddings tool, which

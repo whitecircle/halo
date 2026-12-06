@@ -20,13 +20,10 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
 )
 from halo.env import is_accelerate_launch
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
-from halo.model_loading.parallel.frozen_experts import (
-    reject_frozen_expert_lora,
-    reject_frozen_experts_family,
-    reject_packed_release_without_frozen_experts,
-)
+from halo.model_loading.parallel.frozen_experts import reject_frozen_expert_lora, reject_frozen_experts_family
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.tp import uses_attention_only_tp
+from halo.model_loading.quantization_routes import reject_undecodable_quantization
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks, uses_gpt_oss_sinks
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.introspection.config_access import text_config
@@ -111,7 +108,7 @@ def reject_unsupported_model(
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
-        reject_packed_release_without_frozen_experts(model_config)
+        reject_undecodable_quantization(None, config=model_config)
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:

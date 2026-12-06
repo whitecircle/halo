@@ -1,6 +1,6 @@
-"""Checkpoint-coverage gate: refuse a load that leaves live weights randomly initialized. ``from_pretrained`` reports
-re-initialized keys only through the transformers logger, which ``configure_training_run`` silences off the logging
-rank."""
+"""Checkpoint-coverage gate: refuse a load that leaves live weights randomly initialized, or reads a quantized
+checkpoint no route decodes. ``from_pretrained`` reports re-initialized keys only through the transformers logger,
+which ``configure_training_run`` silences off the logging rank."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from transformers.utils.quantization_config import QuantizationMethod
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
 from halo.env import env_flag, env_pinned
-from halo.model_loading.finalization import get_quant_method
+from halo.model_loading.quantization_routes import get_quant_method, reject_undecodable_quantization
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.attention.selection import resolve_build_attn_implementation
 from halo.models.introspection.config_access import config_sources, drop_toolkit_stamps
@@ -148,11 +148,19 @@ def from_pretrained_verified(
     passed ``config``'s tower refuses is narrowed per sub-model (:func:`resolve_build_attn_implementation`). A
     checkpoint declaring MXFP4 loads dequantized to bf16 unless the call names a ``quantization_config``: wherever
     ``kernels`` imports beside a GPU, transformers keeps the experts in MXFP4, which no Halo trainer, EP layer or save
-    takes."""
+    takes. :func:`reject_undecodable_quantization` then judges the checkpoint's claim under the loading attributes
+    transformers receives, that dequantize included."""
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
         if kwargs.get("quantization_config") is None and _declares_mxfp4(model_name_or_path, kwargs):
             kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
+        reject_undecodable_quantization(
+            model_name_or_path,
+            config=kwargs.get("config"),
+            quantization_config=kwargs.get("quantization_config"),
+            revision=kwargs.get("revision"),
+            trust_remote_code=kwargs.get("trust_remote_code", False),
+        )
     if "attn_implementation" in kwargs:
         kwargs["attn_implementation"] = resolve_build_attn_implementation(
             kwargs.get("config"), kwargs["attn_implementation"]

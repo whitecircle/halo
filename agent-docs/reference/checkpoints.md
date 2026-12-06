@@ -603,6 +603,46 @@ A local directory holding `adapter_config.json` is refused before the load (`rej
 model's `config.json` beside it or without: transformers applies the adapter to the weights beside it, else to the
 base it names, and returns only the adapter load's report, so the gate would pass a base tensor the directory lacks.
 
+### Quantized checkpoints
+
+`from_pretrained_verified` refuses, before any weight is read, a quantized checkpoint no route decodes
+(`reject_undecodable_quantization`, `halo/model_loading/quantization_routes.py`). Every whole-model load runs it: the
+single-GPU, FSDP2, CP, eager-EP and TP loaders, the trainer-path load, a frozen reference or teacher, the reward
+scorer, the dedup embeddings and the checkpoint tools that build a model; the embedding script runs it too before
+sentence-transformers loads the backbone itself. The claim is read from the passed config, else the checkpoint's
+`config.json`, else its safetensors headers: float codes narrower than 16 bits (`F8_*`, `F6_*`, `F4`) under no
+`quantization_config`, or packed `U8`/`I8` tensors beside an `hf_quant_config.json` (an older ModelOpt export's
+manifest). A Hub repo this host has not cached is judged on the passed config alone. `merge_models.py` refuses a
+quantized input or base on the same claim before it reads a tensor.
+
+| Scheme | Route |
+|---|---|
+| `bitsandbytes` | loads packed (`Params4bit`), as QLoRA does |
+| `mxfp4` on gpt-oss (`lazy_decodes_mxfp4`) | the lazy loaders decode the experts to bf16; a whole-model load does under `dequantize: true`, which `from_pretrained_verified` passes when the call names no `quantization_config` |
+| `modelopt` where a transformers conversion dequantizes the experts (Inkling-2-Mini) | loads as bf16 |
+| `fp8` (fine-grained) under `dequantize: true`, the caller's (the DeepSeek-V4 converter) or else its `config.json`'s | loads as bf16 once the block grid tiles every fp8 tensor; a dimension neither one block nor a block multiple is refused, as transformers' dequantizer would scale its blocks off by the tail |
+
+Everything else is refused with its cause. `modelopt` anywhere else: transformers has no ModelOpt quantizer, skips the
+scheme and casts every code by value into the bf16 parameters, dropping the scales; for a family with
+[frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks) the refusal names
+`frozen_quantized_experts`. `fp8` without `dequantize: true`: transformers keeps `FP8Linear` modules on an SM 8.9+ GPU,
+whose float8 weights a cast reads by value, and dequantizes elsewhere. Every other method is refused too, Halo's own
+`quantize_to_lowp` exports (`block_scaled`, `compressed-tensors`) included: they are serving artifacts, and training
+starts from the BF16 checkpoint they were written from. A Qwen3.8-Flash-Next or Qwen4 config with any
+`quantization_config` (`Qwen/Qwen4-35B-A3B-FP8`) takes no route, `dequantize: true` included: the host n-gram table
+attaches the stored table parts without their scales, so it trains from the BF16 release, and the family patches refuse
+it with the same text. An MXFP4 whole-model load whose caller passes its own `quantization_config` without
+`dequantize: true` is refused, as transformers keeps the experts as MXFP4 modules wherever `kernels` imports. A
+fine-grained FP8 release is dequantized once with a streaming
+converter: `convert_glm5_bf16.py --model_id <checkpoint>` reads any block-wise release, `convert_mistral4_bf16.py`
+per-matrix scales and `convert_deepseek_v4_bf16.py` DeepSeek-V4. A ModelOpt release has no converter here: load its BF16
+sibling. Inkling 2 ships none, so it trains only under `frozen_quantized_experts`.
+
+The lazy EP and PP loaders stream no checkpoint that declares a `quantization_config` but gpt-oss's MXFP4 and a
+frozen-bank release (`lazy_load_blocker`): the EP loader hands any other to the whole-model load, which refuses it, and a
+PP stage refuses it itself. Float codes under no `quantization_config` stream until the first one, which the lazy reader
+refuses before casting it.
+
 ## Resuming training
 
 Set `resume_from_checkpoint: true` (or a `checkpoint-N` path) and re-run the same command, leaving
