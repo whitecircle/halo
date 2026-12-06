@@ -37,7 +37,7 @@ from halo.model_loading.parallel import tp as tp_loading
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM
 from halo.models.introspection.module_tree import embedding_module
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
-from halo.trainers.distillation.uld import require_group_comparison
+from halo.trainers.distillation.uld import build_group_comparison, hybrid_uld_comparison
 from halo.trainers.head_projection import resolve_output_embedding
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from tests.common.composite_rows import composite_model_and_rows
@@ -412,10 +412,11 @@ def _aligned_trainer(distill_loss: str, *, peft: bool = True, jsd_beta: float = 
     trainer.args.distill_loss = distill_loss
     trainer._aligned_groups = True
     trainer._vocab_widths = (student.config.vocab_size, TEACHER_VOCAB)
-    trainer._group_comparison = require_group_comparison(
-        distill_loss, jsd_beta=jsd_beta, vocabulary_map=VOCABULARY_MAP
+    trainer._group_comparison = (
+        hybrid_uld_comparison(VOCABULARY_MAP, jsd_beta=jsd_beta, matched_weight=None, teacher_width=TEACHER_VOCAB)
+        if distill_loss == "uld_hybrid"
+        else build_group_comparison(trainer.args, None, None, "cpu")
     )
-    trainer._matched_weight = len(VOCABULARY_MAP[1]) / TEACHER_VOCAB
     return trainer
 
 
@@ -437,7 +438,7 @@ ALIGNED_CASES = [
     {"distill_loss": "uld"},
     {"distill_loss": "uld", "distill_alpha": 0.5},
     {"distill_loss": "uld_hybrid"},
-    {"distill_loss": "uld_hybrid", "jsd_beta": 0.0, "distill_alpha": 0.5},
+    {"distill_loss": "uld_hybrid", "jsd_beta": 0.3, "distill_alpha": 0.5},
 ]
 
 
@@ -472,8 +473,9 @@ def test_head_rows_past_the_tokenizer_s_ids_move_no_aligned_group_loss_or_gradie
     assert not padded_grads["lm_head.weight"][vocab:].any(), "a padding row took a gradient"
 
 
-def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
-    trainer = _aligned_trainer("uld_hybrid", distill_alpha=0.5)
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_an_aligned_group_evaluation_step_matches_the_full_logits_path(distill_loss):
+    trainer = _aligned_trainer(distill_loss, distill_alpha=0.5)
     trainer.model.eval()
     batch = _aligned_batch(trainer.model.config.vocab_size, RAGGED)
 
@@ -490,8 +492,9 @@ def test_an_aligned_group_evaluation_step_matches_the_full_logits_path():
     assert (evaluate(chunked=True, real_rows=2) - full_loss).abs() > 1e-6, "the padding row must move the loss"
 
 
-def test_an_aligned_group_micro_batch_without_supervision_still_reaches_every_trainable_parameter():
-    trainer = _aligned_trainer("uld_hybrid", distill_alpha=0.5)
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_an_aligned_group_micro_batch_without_supervision_still_reaches_every_trainable_parameter(distill_loss):
+    trainer = _aligned_trainer(distill_loss, distill_alpha=0.5)
     loss, grads, _ = _step(trainer, _aligned_batch(trainer.model.config.vocab_size, [[], []]), chunked=True)
     assert loss == 0
     assert all(grad is not None for grad in grads.values()), [name for name, grad in grads.items() if grad is None]
@@ -525,10 +528,11 @@ class _SortShapes(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
-def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(distill_loss, monkeypatch):
-    """A sort chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, five fp32
-    planes, so its rows are a fifth of what one plane of the budget would allow."""
+@pytest.mark.parametrize(("distill_loss", "planes"), [("uld", 5), ("uld_hybrid", 7)])
+def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(distill_loss, planes, monkeypatch):
+    """A ``uld`` chunk holds its log-probs, their exp and the sort's values and int64 indices on each side, five fp32
+    planes; ``uld_hybrid``'s matched JSD and zeroed copies bring it to seven. Its rows are that share of what one plane
+    of the budget would allow."""
     budget = 20 * 1024
     monkeypatch.setattr(logprob_kernels, "LOGIT_CHUNK_ELEMENTS", budget)
     trainer = _aligned_trainer(distill_loss, distill_alpha=0.5)
@@ -538,8 +542,9 @@ def test_an_aligned_group_sort_chunk_fits_the_chunk_budget_with_its_planes(disti
         loss.backward()
     rows = {shape[0] for shape in sorts.shapes}
     assert max(rows) > 1, f"the sorts ran one row at a time, so the bound is vacuous: {sorts.shapes}"
-    oversized = [shape for shape in sorts.shapes if math.prod(shape) * 5 > budget]
+    oversized = [shape for shape in sorts.shapes if math.prod(shape) * planes > budget]
     assert not oversized, f"sort chunks past the budget's share: {oversized}"
+    assert max(rows) == budget // max(trainer._vocab_widths) // planes, f"chunks sized for other planes: {rows}"
 
 
 def _trainer_with_a_trainable_norm():

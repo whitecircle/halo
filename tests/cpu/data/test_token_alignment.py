@@ -259,6 +259,19 @@ def test_an_added_token_the_decoder_rewrites_is_left_out_of_the_vocabulary_map()
     assert pairs[qwen.convert_tokens_to_ids("<zqxj>")] == gemma.convert_tokens_to_ids("<zqxj>")
 
 
+def test_bytes_two_entries_of_one_vocabulary_spell_are_left_out_of_the_vocabulary_map():
+    """The student's piece ``▁a`` and its added token `` a`` both spell `` a``, so neither names one entry to pair
+    with the teacher's ``▁a``; ``a``, spelled once on each side, pairs."""
+
+    def tokenizer(vocab: dict[str, int]) -> PreTrainedTokenizerFast:
+        return PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE(vocab=vocab, merges=[])))
+
+    student = tokenizer({"a": 0, "▁a": 1})
+    student.add_tokens([AddedToken(" a", normalized=False)])
+    teacher = tokenizer({"▁a": 0, "a": 1})
+    assert build_vocabulary_map(student, teacher) == ([0], [1])
+
+
 def test_vocabularies_that_spell_no_entry_alike_are_refused():
     def one_entry(piece: str) -> PreTrainedTokenizerFast:
         return PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.BPE(vocab={piece: 0}, merges=[])))

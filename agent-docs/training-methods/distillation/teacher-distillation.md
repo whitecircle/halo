@@ -32,7 +32,7 @@ lora_alpha: 16
 output_dir: checkpoints/distill-qwen3.5-9b-from-qwen3.6-35b-a3b
 ```
 
-`distill_alpha` weighs the distillation term and `1 − distill_alpha` the CLM term. `1.0` drops CLM; below it both terms share one chunked pass over the student logits, so the backward builds one gradient plane for both. `distill_temperature` reaches only the losses that declare it ([Loss types](#loss-types)). `distill_jsd_beta` sets the β of `jensen_shannon` ([Generalized JSD](#generalized-jsd)), and `distill_topk` scores the loss on the teacher's top-k tokens plus a tail bin ([Top-k](#top-k)). Each is refused off its default beside a loss that does not read it.
+`distill_alpha` weighs the distillation term and `1 − distill_alpha` the CLM term. `1.0` drops CLM; below it both terms share one chunked pass over the student logits, so the backward builds one gradient plane for both. `distill_temperature` reaches only the losses that declare it ([Loss types](#loss-types)). `distill_jsd_beta` sets the β of `jensen_shannon` ([Generalized JSD](#generalized-jsd)) and of `uld_hybrid`'s matched term ([Cross-tokenizer](#cross-tokenizer)), and `distill_topk` scores the loss on the teacher's top-k tokens plus a tail bin ([Top-k](#top-k)). Each is refused off its default beside a loss that does not read it.
 
 `apply_hard_labels` scales the distillation term per token by `(1 − student_prob[label]) · teacher_prob[label]`, a detached weight that carries no gradient of its own; `slim`, which weights by its own gold-token rule, refuses it. `teacher_model_revision` pins the teacher repo, since the student's `model_revision` names a commit elsewhere. Over-length conversations are dropped, not truncated. Types and defaults: [TeacherDistillationConfig](../../reference/configuration-reference.md#teacherdistillationconfig) and [TeacherDistillScriptArguments](../../reference/configuration-reference.md#teacherdistillscriptarguments).
 
@@ -66,7 +66,7 @@ Both KL directions are per-token divergences at the dataset's prefixes. Sequence
 
 `JSD_β = β·KL(q ‖ M) + (1 − β)·KL(p ‖ M)` with `M = β·q + (1 − β)·p`, `q` the teacher and `p` the student ([GKD](https://arxiv.org/abs/2306.13649), Eq. 1; TRL's `beta` convention). `β = 0` is exactly `kl_divergence` and `β = 1` exactly `reverse_kl`. `distill_jsd_beta` must lie in `[0, 1]`; the SDPG arms take the same loss at `sdpg_jsd_beta`.
 
-The loss shrinks toward the endpoints, to about `β·KL(q ‖ p)` near 0 and `(1 − β)·KL(p ‖ q)` near 1, then jumps to the full KL at exactly 0 and 1. A β close to an endpoint trains with a proportionally weak pull. For forward or reverse KL, set `kl_divergence` or `reverse_kl` (or β exactly `0` or `1`), never a β near it.
+The loss shrinks toward the endpoints, to about `β·KL(q ‖ p)` near 0 and `(1 − β)·KL(p ‖ q)` near 1, then jumps to the full KL at exactly 0 and 1. A β close to an endpoint trains with a proportionally weak pull. For forward or reverse KL, set `kl_divergence` or `reverse_kl` (or β exactly `0` or `1` under `jensen_shannon`), never a β near it. `uld_hybrid` takes β strictly between 0 and 1 ([Cross-tokenizer](#cross-tokenizer)).
 
 ### Top-k
 
@@ -84,9 +84,9 @@ A tokenizer that normalizes Unicode reads bytes the raw text lacks (Qwen's NFC c
 
 Per group, each side's distribution merges by the chain rule: the softened log-probs at the group's last token plus the log-probs of its earlier tokens, so a one-token group keeps its plain distribution. A group is compared when every student token in it is supervised and neither side holds the row's first token, which no logit predicts. `distillation_loss` is one mean over the micro-batch's compared groups, and `sft_loss` stays the mean over its supervised tokens.
 
-`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. `uld_hybrid` pairs the vocabulary entries the two tokenizers spell with the same bytes (special tokens and bytes two entries spell left out) and adds the generalized JSD at `distill_jsd_beta` over those entries to the sorted L1 over the rest. The JSD term floors each merged probability at 1e-8 as GOLD does. `distill_uld_matched_weight` weighs it and the L1 term takes the rest; `null` uses the matched entries' share of the teacher's vocabulary. Neither loss is scaled by `distill_temperature²`, as in GOLD.
+`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. `uld_hybrid` pairs the vocabulary entries the two tokenizers spell with the same bytes (left out: special tokens, `<0xXX>` byte pieces, added tokens the decoder rewrites and bytes two entries spell) and adds the generalized JSD at `distill_jsd_beta` over those entries to the sorted L1 over the rest. The JSD term floors each merged probability at 1e-8 as GOLD does. The config refuses β 0 and 1 here: the matched entries' probabilities are not renormalized, so at an endpoint the term is a KL over part of the vocabulary, not zero at the teacher and able to go below zero, and the student lowers it by moving its matched mass off the teacher's. `distill_uld_matched_weight` weighs it and the L1 term takes the rest; `null` uses the matched entries' share of the teacher's vocabulary. Neither loss is scaled by `distill_temperature²`, as in GOLD.
 
-The script refuses, before the teacher's weights load: an image run (the processor renders those rows), `tokenizer_backend: gigatoken` (it returns no offsets), and a tokenizer that is not a fast ByteLevel BPE or a byte-fallback BPE whose decoder keeps the leading space (Llama 2 and Mistral v0.1 strip it). The config refuses `apply_hard_labels`, whose gate is per student token. `use_chunked_distillation_loss` applies: the teacher's backbone runs on its own ids and each side is projected at its own group rows, every chunk of the merge and the sort under a checkpoint.
+The script refuses, before the teacher's weights load: an image run (the processor renders those rows), `tokenizer_backend: gigatoken` (it returns no offsets), a `uld_hybrid` pair whose vocabularies spell no entry alike, and a tokenizer that is not a fast ByteLevel BPE or a byte-fallback BPE whose decoder keeps the leading space (Llama 2 and Mistral v0.1 strip it). The config refuses `apply_hard_labels`, whose gate is per student token. `use_chunked_distillation_loss` applies: the teacher's backbone runs on its own ids and each side is projected at its own group rows, every chunk of the merge and the sort under a checkpoint.
 
 ### Chunked loss
 
@@ -151,7 +151,7 @@ torchrun --nproc_per_node=2 scripts/training/distillation/teacher_distill.py <co
     --max_steps=5 --save_strategy=no --report_to=none
 ```
 
-Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`, the GOLD values in `test_uld_distillation.py`), `tests/cpu/data/test_token_alignment.py`, `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD), `test_uld_distillation_parallel.py` (`uld` under EP2 and TP2 against one GPU) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
+Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`, the GOLD values in `test_uld_distillation.py`), `tests/cpu/data/test_token_alignment.py`, `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD), `test_uld_distillation_parallel.py` (`uld` and `uld_hybrid` under EP2 and TP2 against one GPU) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
 
 ## What to watch
 

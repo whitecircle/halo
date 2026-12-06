@@ -27,6 +27,8 @@ TEMPERATURE_FREE_DISTILL_LOSSES = frozenset({"mse", "cosine_similarity"})
 # Reverse KL and JSD also weight by the student's, whose likely tokens may fall into the tail bin; slim weighs each
 # token by its gold label, which a bin no longer indexes; MSE and cosine compare raw logits, which can't be binned.
 TOPK_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
+# The teacher-distillation losses that read distill_jsd_beta.
+JSD_BETA_DISTILL_LOSSES = frozenset({"jensen_shannon", "uld_hybrid"})
 # The teacher-distillation losses that compare a teacher of another tokenizer on byte-aligned token groups, the keys
 # of the trainer-side table (``uld.GROUP_COMPARISONS``) a test pins them to.
 AlignedGroupDistillLoss = Literal["uld", "uld_hybrid"]
@@ -312,8 +314,9 @@ class TeacherDistillationConfig(
     distill_jsd_beta: float = field(
         default=0.5,
         metadata={
-            "help": "Generalized-JSD β in [0, 1] for distill_loss: jensen_shannon and uld_hybrid. 0 = forward KL, "
-            "1 = reverse KL, 0.5 = symmetric JSD. Refused off its default under any other distill_loss."
+            "help": "Generalized-JSD β in [0, 1] for distill_loss: jensen_shannon, strictly between 0 and 1 for "
+            "uld_hybrid. 0 = forward KL, 1 = reverse KL, 0.5 = symmetric JSD. Refused off its default under any other "
+            "distill_loss."
         },
     )
     distill_uld_matched_weight: float | None = field(
@@ -363,8 +366,15 @@ class TeacherDistillationConfig(
                 f"Distillation under distill_loss={self.distill_loss}", self, "distill_temperature"
             )
         require_finite(owner, ge=0, le=1, distill_alpha=self.distill_alpha, distill_jsd_beta=self.distill_jsd_beta)
-        if self.distill_loss not in ("jensen_shannon", "uld_hybrid"):
+        if self.distill_loss not in JSD_BETA_DISTILL_LOSSES:
             reject_non_default_args(f"Distillation under distill_loss={self.distill_loss}", self, "distill_jsd_beta")
+        if self.distill_loss == "uld_hybrid" and self.distill_jsd_beta in (0.0, 1.0):
+            raise ValueError(
+                f"distill_loss: uld_hybrid takes distill_jsd_beta strictly between 0 and 1, got {self.distill_jsd_beta}. "
+                f"At 0 or 1 its matched term is a KL over the matched entries alone, not renormalized, so it is not "
+                f"zero at the teacher and can go below zero: the student gains by moving its matched mass off the "
+                f"teacher's. Set a β inside (0, 1), such as the default 0.5."
+            )
         require_finite(owner, ge=0, le=1, **present(distill_uld_matched_weight=self.distill_uld_matched_weight))
         if self.distill_loss != "uld_hybrid":
             reject_non_default_args(

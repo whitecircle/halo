@@ -62,7 +62,7 @@ from halo.trainers.distillation.teacher_distillation import (
     DistributedTeacherDistillationTrainer,
     reject_token_loss_across_tokenizers,
 )
-from halo.trainers.distillation.uld import resolve_aligned_vocab_widths
+from halo.trainers.distillation.uld import build_group_comparison, resolve_aligned_vocab_widths
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,7 @@ def main():
     # Before any teacher weight loads (the trainer checks again).
     if aligned_groups:
         resolve_aligned_vocab_widths(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
+        build_group_comparison(training_config, tokenizer, teacher_tokenizer, "cpu")
     else:
         reject_token_loss_across_tokenizers(training_config.distill_loss, tokenizer, teacher_tokenizer)
         vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)

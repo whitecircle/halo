@@ -12,15 +12,21 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from halo.data.token_alignment import reject_tokenizer_without_byte_offsets, resolve_unicode_form
+from halo.data.token_alignment import (
+    build_vocabulary_map,
+    reject_tokenizer_without_byte_offsets,
+    resolve_unicode_form,
+)
 from halo.kernels.logprobs import checkpointed_chunks, logit_chunk_rows
 from halo.trainers.distillation.divergences import generalized_jsd_terms, has_same_token_ids, softened_log_probs
 
 # GOLD scores the matched entries as log(p.clamp_min(1e-8)) of the merged probabilities.
 _MATCHED_LOGPROB_FLOOR = math.log(1e-8)
 # fp32-plane equivalents a compared chunk holds per side: its log-probs, their exp, and the sort's values and int64
-# indices, where a token divergence's chunk holds about one.
+# indices, where a token divergence's chunk holds about one. The hybrid's matched JSD and its zeroed copies add about
+# 30%.
 _SORTED_CHUNK_PLANES = 5
+_HYBRID_CHUNK_PLANES = 7
 
 
 @dataclass(frozen=True)
@@ -147,22 +153,69 @@ def hybrid_uld_terms(
     return torch.stack([matched, unmatched], dim=-1)
 
 
+@dataclass(frozen=True)
+class GroupComparison:
+    """An aligned-group loss bound to its run: ``terms`` gives ``[rows, len(weights)]`` columns of the two sides' merged
+    log-probs, the loss sums them by ``weights``, ``metric_names`` names each column where there are several, and a
+    compared chunk holds ``planes`` fp32 planes per side."""
+
+    terms: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    weights: tuple[float, ...]
+    metric_names: tuple[str, ...]
+    planes: int
+
+    def combine(self, terms: torch.Tensor) -> torch.Tensor:
+        """``[rows]``: the ``[rows, C]`` ``terms`` summed by ``weights``."""
+        columns = terms.unbind(-1)
+        combined = self.weights[0] * columns[0]
+        for weight, column in zip(self.weights[1:], columns[1:], strict=True):
+            combined = combined + weight * column
+        return combined
+
+
+def hybrid_uld_comparison(
+    vocabulary_map: tuple[torch.Tensor, torch.Tensor],
+    *,
+    jsd_beta: float,
+    matched_weight: float | None,
+    teacher_width: int,
+) -> GroupComparison:
+    """:func:`hybrid_uld_terms` over ``vocabulary_map``, its matched term weighed by ``matched_weight`` or, where it is
+    ``None``, by the matched entries' share of the teacher's ``teacher_width`` entries."""
+    weight = vocabulary_map[1].numel() / teacher_width if matched_weight is None else matched_weight
+    return GroupComparison(
+        terms=functools.partial(hybrid_uld_terms, vocabulary_map=vocabulary_map, jsd_beta=jsd_beta),
+        weights=(weight, 1 - weight),
+        metric_names=("uld_matched_loss", "uld_unmatched_loss"),
+        planes=_HYBRID_CHUNK_PLANES,
+    )
+
+
+def _bind_uld(tokenizer, teacher_tokenizer, args, device) -> GroupComparison:
+    return GroupComparison(terms=uld_terms, weights=(1.0,), metric_names=(), planes=_SORTED_CHUNK_PLANES)
+
+
+def _bind_hybrid_uld(tokenizer, teacher_tokenizer, args, device) -> GroupComparison:
+    student_ids, teacher_ids = build_vocabulary_map(tokenizer, teacher_tokenizer)
+    return hybrid_uld_comparison(
+        (torch.tensor(student_ids, device=device), torch.tensor(teacher_ids, device=device)),
+        jsd_beta=args.distill_jsd_beta,
+        matched_weight=args.distill_uld_matched_weight,
+        teacher_width=len(teacher_tokenizer),
+    )
+
+
 # Pinned by a test, with ``divergences.DIVERGENCES``, to TeacherDistillationConfig.distill_loss.
-GROUP_COMPARISONS: dict[str, Callable[..., torch.Tensor]] = {"uld": uld_terms, "uld_hybrid": hybrid_uld_terms}
+GROUP_COMPARISONS: dict[str, Callable[..., GroupComparison]] = {"uld": _bind_uld, "uld_hybrid": _bind_hybrid_uld}
 
 
-def require_group_comparison(
-    name: str, *, jsd_beta: float, vocabulary_map: tuple[torch.Tensor, torch.Tensor] | None
-) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """The ``name`` comparison, :func:`hybrid_uld_terms` with its ``jsd_beta`` and ``vocabulary_map`` bound."""
-    if name not in GROUP_COMPARISONS:
-        raise ValueError(f"Unsupported group comparison {name!r}. Available: {sorted(GROUP_COMPARISONS)}")
-    comparison = GROUP_COMPARISONS[name]
-    if comparison is hybrid_uld_terms:
-        if vocabulary_map is None:
-            raise ValueError("distill_loss: uld_hybrid compares the matched vocabulary entries and needs their map.")
-        return functools.partial(hybrid_uld_terms, vocabulary_map=vocabulary_map, jsd_beta=jsd_beta)
-    return comparison
+def build_group_comparison(args, tokenizer, teacher_tokenizer, device: torch.device | str) -> GroupComparison:
+    """``args.distill_loss`` bound to the two tokenizers, its tensors on ``device``. Raises where ``uld_hybrid``'s
+    vocabularies spell no entry alike (:func:`~halo.data.token_alignment.build_vocabulary_map`). Reads tokenizers and
+    config only, so a script calls it before any weight loads."""
+    if args.distill_loss not in GROUP_COMPARISONS:
+        raise ValueError(f"Unsupported group comparison {args.distill_loss!r}. Available: {sorted(GROUP_COMPARISONS)}")
+    return GROUP_COMPARISONS[args.distill_loss](tokenizer, teacher_tokenizer, args, device)
 
 
 def _earlier_token_logprobs(
@@ -220,9 +273,9 @@ def aligned_group_terms(
     return torch.cat(list(chunks))
 
 
-def resolve_aligned_chunk_rows(vocab_widths: tuple[int, int]) -> int:
-    """Rows per :func:`aligned_group_terms` chunk, sized for the sort's planes at the wider vocabulary."""
-    return max(1, logit_chunk_rows(max(vocab_widths)) // _SORTED_CHUNK_PLANES)
+def resolve_aligned_chunk_rows(vocab_widths: tuple[int, int], comparison: GroupComparison) -> int:
+    """Rows per :func:`aligned_group_terms` chunk, sized for ``comparison``'s planes at the wider vocabulary."""
+    return max(1, logit_chunk_rows(max(vocab_widths)) // comparison.planes)
 
 
 def resolve_aligned_vocab_widths(config, teacher_config, tokenizer, teacher_tokenizer) -> tuple[int, int]:

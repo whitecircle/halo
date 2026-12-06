@@ -15,10 +15,10 @@ from unittest import mock
 import pytest
 import torch
 from peft import LoraConfig
-from tokenizers import decoders, normalizers
+from tokenizers import Tokenizer, decoders, models, normalizers
 from torch import nn
 from torch.nn.functional import cross_entropy, log_softmax, softmax
-from transformers import Trainer
+from transformers import PreTrainedTokenizerFast, Trainer
 
 import halo.kernels.logprobs as logprob_kernels
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
@@ -527,6 +527,28 @@ def test_an_aligned_group_run_refuses_a_student_whose_decoder_strips_the_leading
         run(tokenizer=byte_fallback_tokenizer())
 
 
+def test_a_hybrid_run_refuses_vocabularies_sharing_no_entry_before_the_teacher_loads(tmp_path):
+    """The student spells ``a``, ``b`` and ``<unk>``; the teacher ``c`` and ``d``, its ``<unk>`` a special token. ``uld``
+    compares the same pair through sorted probabilities alone and reaches the teacher load."""
+    backend = Tokenizer(
+        models.BPE(vocab={"c": 0, "d": 1, "<unk>": 2}, merges=[], byte_fallback=True, unk_token="<unk>")
+    )
+    backend.decoder = decoders.ByteFallback()
+    teacher = PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="org/teacher", unk_token="<unk>")
+    run = functools.partial(
+        _run_teacher_script,
+        tmp_path,
+        TOKENS,
+        tokenizer=byte_fallback_tokenizer(),
+        teacher_tokenizer=teacher,
+        rows=_REAL_ROWS,
+    )
+    with pytest.raises(ValueError, match="spell no entry with the same bytes, so distill_loss: uld_hybrid"):
+        run("distill_loss: uld_hybrid\n")
+    with pytest.raises(_TeacherWeightsLoaded):
+        run("distill_loss: uld\n")
+
+
 @pytest.mark.parametrize(
     ("extra_yaml", "stubs", "match"),
     [
@@ -605,7 +627,8 @@ def test_an_aligned_group_trainer_keeps_the_teacher_columns_and_compares_each_to
     trainer = _aligned_construct("uld", glm)
     assert trainer.args.remove_unused_columns is False, "the trainer would strip the teacher's columns"
     assert trainer._vocab_widths == (len(qwen), len(glm))
-    assert trainer._group_comparison is uld_terms
+    comparison = trainer._group_comparison
+    assert comparison.terms is uld_terms and comparison.weights == (1.0,) and comparison.metric_names == ()
 
 
 @pytest.mark.parametrize("matched_weight", [None, 0.7])
@@ -613,11 +636,12 @@ def test_a_hybrid_trainer_binds_its_vocabulary_map_beta_and_matched_weight(match
     qwen, glm = _qwen_and_glm()
     trainer = _aligned_construct("uld_hybrid", glm, distill_jsd_beta=0.3, distill_uld_matched_weight=matched_weight)
     comparison = trainer._group_comparison
-    student_ids, teacher_ids = comparison.keywords["vocabulary_map"]
+    student_ids, teacher_ids = comparison.terms.keywords["vocabulary_map"]
     assert (student_ids.tolist(), teacher_ids.tolist()) == build_vocabulary_map(qwen, glm)
-    assert comparison.func is hybrid_uld_terms and comparison.keywords["jsd_beta"] == 0.3
+    assert comparison.terms.func is hybrid_uld_terms and comparison.terms.keywords["jsd_beta"] == 0.3
     expected = len(teacher_ids) / len(glm) if matched_weight is None else matched_weight
-    assert trainer._matched_weight == expected
+    assert comparison.weights == (expected, 1 - expected)
+    assert comparison.metric_names == ("uld_matched_loss", "uld_unmatched_loss")
 
 
 def test_a_directly_built_trainer_refuses_a_loss_that_cannot_compare_its_teacher():

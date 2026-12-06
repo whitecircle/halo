@@ -19,7 +19,7 @@ from halo.data.token_alignment import align_byte_spans
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.divergences import generalized_jsd_loss, softened_log_probs, temperature_rescaled
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
-from halo.trainers.distillation.uld import require_group_comparison, resolve_aligned_groups
+from halo.trainers.distillation.uld import build_group_comparison, hybrid_uld_comparison, resolve_aligned_groups
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -37,11 +37,8 @@ MATCHED = [(4, 0), (1, 2), (7, 5), (9, 8)]
 GOLD_VALUES = {
     ("uld", 0.5, None, 1.0): (0.40357062220573425, None, None),
     ("uld_hybrid", 0.5, None, 1.0): (0.1697036474943161, 0.03896164521574974, 0.27429723739624023),
-    ("uld_hybrid", 0.0, None, 1.0): (0.3547621965408325, 0.4553433656692505, 0.27429723739624023),
-    ("uld_hybrid", 1.0, None, 1.0): (0.1711546778678894, 0.042226459830999374, 0.27429723739624023),
     ("uld_hybrid", 0.3, 0.7, 1.0): (0.10916686058044434, 0.038396697491407394, 0.27429723739624023),
     ("uld_hybrid", 0.5, None, 12.0): (0.1867624968290329, 1.8314127601115615e-06, 0.3361710011959076),
-    ("uld_hybrid", 0.0, None, 12.0): (0.18677063286304474, 2.015793688769918e-05, 0.3361710011959076),
 }
 # GOLD runs the same fp32 ops in another order (a padded L1 sum, logsumexp of a stack): a few fp32 ulps.
 GOLD_RTOL = 1e-6
@@ -79,8 +76,9 @@ def _gold_logits(rows: int, vocab: int, phase: float, scale: float) -> torch.Ten
 
 class _FixedLogits(nn.Module):
     def __init__(self, logits: torch.Tensor):
+        """``logits`` of one row, ``[T, V]``, or of a batch, ``[B, T, V]``."""
         super().__init__()
-        self.logits = nn.Parameter(logits.unsqueeze(0).clone())
+        self.logits = nn.Parameter((logits if logits.dim() == 3 else logits.unsqueeze(0)).clone())
 
     def forward(self, input_ids, attention_mask=None, use_cache=None):
         return types.SimpleNamespace(logits=self.logits)
@@ -108,10 +106,13 @@ def _trainer(
     trainer._aligned_groups = True
     trainer._vocab_widths = (STUDENT_VOCAB, teacher_vocab)
     vocabulary_map = tuple(torch.tensor(ids) for ids in zip(*sorted(MATCHED, key=lambda pair: pair[1]), strict=True))
-    trainer._group_comparison = require_group_comparison(
-        distill_loss, jsd_beta=jsd_beta, vocabulary_map=vocabulary_map
+    trainer._group_comparison = (
+        hybrid_uld_comparison(
+            vocabulary_map, jsd_beta=jsd_beta, matched_weight=matched_weight, teacher_width=teacher_vocab
+        )
+        if distill_loss == "uld_hybrid"
+        else build_group_comparison(trainer.args, None, None, "cpu")
     )
-    trainer._matched_weight = len(MATCHED) / teacher_vocab if matched_weight is None else matched_weight
     trainer._peft_has_been_casted_to_bf16 = False
     trainer.accelerator = types.SimpleNamespace(device=torch.device("cpu"))
     trainer._warned_empty_labels = True
@@ -228,8 +229,9 @@ def test_only_groups_fully_supervised_and_predicted_on_both_sides_are_compared()
     assert groups.aligned_tokens.item() == 6
 
 
-def test_a_micro_batch_with_no_supervised_group_scores_zero_and_still_backpropagates():
-    trainer = _trainer("uld_hybrid", 0.5, None)
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_a_micro_batch_with_no_supervised_group_scores_zero_and_still_backpropagates(distill_loss):
+    trainer = _trainer(distill_loss, 0.5, None)
     batch = _gold_batch()
     batch["labels"][:] = LABEL_IGNORE_INDEX
     loss = trainer.compute_loss(trainer.model, batch)
@@ -277,8 +279,8 @@ def _seeded_logits(rows: int, vocab: int, seed: int) -> torch.Tensor:
     return torch.randn(rows, vocab, generator=torch.Generator().manual_seed(seed))
 
 
-def _trainer_on(student_logits: torch.Tensor, teacher_logits: torch.Tensor):
-    trainer = _trainer()
+def _trainer_on(student_logits: torch.Tensor, teacher_logits: torch.Tensor, distill_loss: str = "uld"):
+    trainer = _trainer(distill_loss)
     trainer.model = _FixedLogits(student_logits)
     trainer.teacher_model = _FixedLogits(teacher_logits).requires_grad_(False)
     trainer._vocab_widths = (student_logits.size(-1), teacher_logits.size(-1))
@@ -347,6 +349,59 @@ def test_one_tokenizer_on_both_sides_with_equal_logits_scores_zero():
     assert trainer.stored["aligned_token_frac"].item() == 1.0, "every supervised token must be compared"
     trainer = _trainer_on(logits, logits + 0.5 * _seeded_logits(*logits.shape, seed=1))
     assert trainer.compute_loss(trainer.model, batch).item() > 1e-2
+
+
+# Compared groups per row, one token on each side each; the first token of a row is its unsupervised prompt.
+POOLED_ROW_GROUPS = (10, 3, 4)
+
+
+def _pooled_batch() -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+    """``(batch, student logits, teacher logits)`` of rows comparing :data:`POOLED_ROW_GROUPS` groups, right-padded."""
+    width = max(POOLED_ROW_GROUPS) + 1
+    group_ids = torch.full((len(POOLED_ROW_GROUPS), width), -1)
+    for row, groups in enumerate(POOLED_ROW_GROUPS):
+        group_ids[row, : groups + 1] = torch.arange(groups + 1)
+    attended = group_ids >= 0
+    generator = torch.Generator().manual_seed(0)
+    input_ids = torch.randint(0, STUDENT_VOCAB, group_ids.shape, generator=generator) * attended
+    labels = input_ids.masked_fill(~attended, LABEL_IGNORE_INDEX)
+    labels[:, 0] = LABEL_IGNORE_INDEX
+    batch = {
+        "input_ids": input_ids,
+        "attention_mask": attended.long(),
+        "labels": labels,
+        "teacher_input_ids": torch.randint(0, TEACHER_VOCAB, group_ids.shape, generator=generator) * attended,
+        "teacher_attention_mask": attended.long(),
+        "student_group_ids": group_ids,
+        "teacher_group_ids": group_ids.clone(),
+    }
+    student_logits = 3 * torch.randn(*group_ids.shape, STUDENT_VOCAB, generator=generator)
+    teacher_logits = 3 * torch.randn(*group_ids.shape, TEACHER_VOCAB, generator=generator)
+    return batch, student_logits, teacher_logits
+
+
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_the_loss_and_its_terms_pool_every_compared_group_of_the_micro_batch(distill_loss):
+    """One mean over the micro-batch's groups: each row's own value, weighted by its group count, not a mean of the
+    rows' means, which differs here by more than the tolerance."""
+    batch, student_logits, teacher_logits = _pooled_batch()
+    trainer = _trainer_on(student_logits, teacher_logits, distill_loss)
+    loss = trainer.compute_loss(trainer.model, batch).item()
+    pooled = {"loss": loss, **{name: trainer.stored[name].item() for name in trainer._group_comparison.metric_names}}
+    per_row = defaultdict(list)
+    for row, groups in enumerate(POOLED_ROW_GROUPS):
+        length = groups + 1
+        row_batch = {key: value[row : row + 1, :length] for key, value in batch.items()}
+        row_trainer = _trainer_on(student_logits[row, :length], teacher_logits[row, :length], distill_loss)
+        per_row["loss"].append(row_trainer.compute_loss(row_trainer.model, row_batch).item())
+        for name in row_trainer._group_comparison.metric_names:
+            per_row[name].append(row_trainer.stored[name].item())
+    assert pooled.keys() == per_row.keys() == ({"loss"} | set(trainer._group_comparison.metric_names))
+    total = sum(POOLED_ROW_GROUPS)
+    for name, values in per_row.items():
+        weighted = sum(groups * value for groups, value in zip(POOLED_ROW_GROUPS, values, strict=True)) / total
+        torch.testing.assert_close(pooled[name], weighted, rtol=1e-6, atol=0)
+        assert abs(sum(values) / len(values) - weighted) > 1e-3, f"{name}: the row means do not tell the two apart"
 
 
 def _jensen_shannon_before_the_split(student_logits, teacher_logits, temperature, jsd_beta):

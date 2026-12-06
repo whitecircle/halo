@@ -1,21 +1,23 @@
 #!/usr/bin/env python
-"""``distill_loss: uld`` with a tiny MoE student under EP2 or TP2 against the same student unsplit: one training step's
-loss and every student gradient, each expert bank gathered whole.
+"""``distill_loss: uld`` or ``uld_hybrid`` (``--loss``) with a tiny MoE student under EP2 or TP2 against the same
+student unsplit: one training step's loss and every student gradient, each expert bank gathered whole.
 
 The teacher is a tiny dense model of another tokenizer, and the rows take the aligned chat-row map and
 ``TeacherTokensCollator``, as the script builds them. Every rank steps on the one batch, so the parallel step's loss and
 gradients are the unsplit model's up to bf16 noise. ``--chunked`` runs the parallel step through
 ``use_chunked_distillation_loss`` while the reference projects full logits. ``--mode single`` is the same comparison on
-one GPU with nothing split.
+one GPU with nothing split. ``uld_hybrid`` holds its vocabulary map on the student's device and indexes the vocabulary
+dimension with it on both paths.
 """
 
 import argparse
+from typing import get_args
 
 import torch
 from datasets import Dataset
 from transformers import AutoTokenizer
 
-from halo.configs.distillation import TeacherDistillationConfig
+from halo.configs.distillation import AlignedGroupDistillLoss, TeacherDistillationConfig
 from halo.data.collators.padded import DataCollatorForCausalLMWithPadding
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.pipeline.text_rows import build_chat_row_processor
@@ -46,12 +48,13 @@ SEED = 42
 MAX_LENGTH = 512
 # Far above any norm here: the clip runs the EP sweep and the TP sync and scales by exactly 1.
 NO_CLIP = 1e9
-# The loss is the uld term alone, so every gradient compared comes from the aligned-group comparison.
+# The loss is the distillation term alone, so every gradient compared comes from the aligned-group comparison.
 ALPHA = 1.0
 MODES = {"single": (1, {}), "ep2": (2, {"ep_size": 2}), "tp2": (2, {"tp_size": 2})}
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", choices=sorted(MODES), required=True)
+parser.add_argument("--loss", choices=get_args(AlignedGroupDistillLoss), required=True)
 parser.add_argument("--chunked", action="store_true", help="use_chunked_distillation_loss on the parallel step")
 ARGS = parser.parse_args()
 WORLD_SIZE, LAYOUT = MODES[ARGS.mode]
@@ -89,14 +92,15 @@ def _student_grads(model) -> dict[str, torch.Tensor | None]:
 
 
 @gpu_test_main(
-    exact_world_size=WORLD_SIZE, prefix=f"uld_distill_parallel_{ARGS.mode}{'_chunked' if ARGS.chunked else ''}"
+    exact_world_size=WORLD_SIZE,
+    prefix=f"{ARGS.loss}_distill_parallel_{ARGS.mode}{'_chunked' if ARGS.chunked else ''}",
 )
 def run(ctx):
     torch.cuda.set_device(ctx.device)
     pc = ParallelismConfig(**LAYOUT)
     if pc.ep_size > 1:
         pin_deterministic_ep_dispatch()
-    log(f"uld {ARGS.mode}{' chunked' if ARGS.chunked else ''}: {pc.mode_string}")
+    log(f"{ARGS.loss} {ARGS.mode}{' chunked' if ARGS.chunked else ''}: {pc.mode_string}")
     tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B)
     teacher_tokenizer = AutoTokenizer.from_pretrained(GLM4_FLASH)
     student_checkpoint = shared_tiny_family_checkpoint(
@@ -128,7 +132,7 @@ def run(ctx):
             max_length=MAX_LENGTH,
             dataset_num_proc=1,
             dataloader_num_workers=0,
-            distill_loss="uld",
+            distill_loss=ARGS.loss,
             distill_alpha=ALPHA,
             use_chunked_distillation_loss=ARGS.chunked,
         ),

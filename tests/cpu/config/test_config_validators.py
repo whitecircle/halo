@@ -9,7 +9,12 @@ from typing import get_args, get_type_hints
 import pytest
 
 from halo.configs.classification import ClassificationConfig
-from halo.configs.distillation import TOPK_DISTILL_LOSSES, TeacherDistillationConfig, TeacherDistillScriptArguments
+from halo.configs.distillation import (
+    JSD_BETA_DISTILL_LOSSES,
+    TOPK_DISTILL_LOSSES,
+    TeacherDistillationConfig,
+    TeacherDistillScriptArguments,
+)
 from halo.configs.embedding import EmbeddingConfig
 from halo.configs.grpo_offline import OfflineGRPOScriptArguments
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
@@ -285,18 +290,33 @@ def test_distill_jsd_beta_that_is_not_a_number_raises(beta):
         TeacherDistillationConfig(**_CPU_OK, distill_loss="jensen_shannon", distill_jsd_beta=beta)
 
 
-@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name not in ("jensen_shannon", "uld_hybrid")])
+@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name not in JSD_BETA_DISTILL_LOSSES])
 def test_distill_jsd_beta_with_another_loss_raises(loss):
     """Only jensen_shannon and uld_hybrid read β, so a set β beside any other loss would be silently ignored."""
     with pytest.raises(ValueError, match=rf"distill_loss={loss} {_REFUSED}.*distill_jsd_beta"):
         TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, distill_jsd_beta=0.3)
 
 
-@pytest.mark.parametrize("loss", ["jensen_shannon", "uld_hybrid"])
-@pytest.mark.parametrize("beta", [0.0, 0.3, 1.0])
+@pytest.mark.parametrize(
+    ("loss", "beta"),
+    [
+        ("jensen_shannon", 0.0),
+        ("jensen_shannon", 0.3),
+        ("jensen_shannon", 1.0),
+        ("uld_hybrid", 0.3),
+        ("uld_hybrid", 0.9),
+    ],
+)
 def test_distill_jsd_beta_with_a_loss_reading_it_builds(loss, beta):
     cfg = TeacherDistillationConfig(**_CPU_OK, distill_loss=loss, distill_jsd_beta=beta)
     assert cfg.distill_jsd_beta == beta
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+def test_uld_hybrid_refuses_a_jsd_beta_at_either_endpoint(beta):
+    """At 0 or 1 the matched term is a KL over a subset of entries, below zero off the teacher."""
+    with pytest.raises(ValueError, match=r"uld_hybrid takes distill_jsd_beta strictly between 0 and 1"):
+        TeacherDistillationConfig(**_CPU_OK, distill_loss="uld_hybrid", distill_jsd_beta=beta)
 
 
 @pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name != "uld_hybrid"])
