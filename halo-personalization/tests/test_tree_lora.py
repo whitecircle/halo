@@ -1,4 +1,5 @@
 """Residual leaf write. Their tree module is imported only where torch is installed."""
+
 from __future__ import annotations
 
 import sys

@@ -1,8 +1,7 @@
-"""TreeLoRA gradient tree and branch search from LAMDA-effML/TreeLoRA.
-
-utils/kd_lora_tree.py at 1c7260c42b34e1961283797c742f08b9c3842501.
-print_rank_0 is defined in this file so it does not import their DeepSpeed utils.
-"""
+# ruff: noqa
+# fmt: off
+# Vendored from LAMDA-effML/TreeLoRA utils/kd_lora_tree.py @ 1c7260c.
+# print_rank_0 is inlined so this file does not import their DeepSpeed utils.
 
 import copy
 
