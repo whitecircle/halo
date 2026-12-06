@@ -14,7 +14,9 @@ wandb/
 !.claude/skills
 .agents/*
 !.agents/skills
-.cursor/
+# Cloud Agent environment is config as code. Other .cursor files stay local.
+.cursor/*
+!.cursor/environment.json
 # Local editor and OS state.
 .vscode/
 .DS_Store
