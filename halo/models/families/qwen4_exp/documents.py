@@ -87,6 +87,13 @@ def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: to
     return F.silu(out.to(hidden_states.dtype))
 
 
+def ple_gate_logits(key_normed: torch.Tensor, query_normed: torch.Tensor, hidden_size: int) -> torch.Tensor:
+    """Each hyper-connection stream's key-query logit, ``[..., hc_count, 1]``, whose signed square root gates the PLE
+    value. That root's slope, 0.5/sqrt|logit|, is unbounded at zero: a logit within bf16 rounding of zero weighs its
+    pair's gradient by a factor bf16 cannot resolve."""
+    return (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(hidden_size)
+
+
 def document_ple_forward(
     ple: nn.Module,
     hidden_states: torch.Tensor,
@@ -103,7 +110,7 @@ def document_ple_forward(
     key_normed = ple.norm_key(ple.key_proj(embeddings)).unflatten(-1, streams)
     value = ple.value_proj(embeddings)
     query_normed = ple.norm_query(hidden_states).unflatten(-1, streams)
-    gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(ple.hidden_size)
+    gate = ple_gate_logits(key_normed, query_normed, ple.hidden_size)
     gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
     gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
     gated_value_normed = ple.norm_conv(gated_value.flatten(-2))
