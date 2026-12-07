@@ -276,8 +276,9 @@ def load_reference(checkpoint: str, dtype: torch.dtype):
 
 def with_policy_adapters(reference, policy, peft_config):
     """COLLECTIVE (the policy's DTensors gathered): ``reference`` under ``peft_config`` with the policy's adapter
-    weights."""
-    reference = get_peft_model(reference, copy.deepcopy(peft_config))
+    weights, at the reference's own dtype as the trainer keeps the policy's at its compute dtype. PEFT's default fp32
+    upcast would run the bf16 reference's LoRA path in fp32 and flip near-tied picks the policy's bf16 path made."""
+    reference = get_peft_model(reference, copy.deepcopy(peft_config), autocast_adapter_dtype=False)
     reference_params = dict(reference.named_parameters())
     with torch.no_grad():
         for name, param in policy.named_parameters():
@@ -519,6 +520,10 @@ def run(ctx):
         logging_nan_inf_filter=False,
         average_tokens_across_devices=False,
     )
+    if peft_config is not None:
+        # TRL draws the adapters from the global RNG before HF's Trainer seeds it, which each process otherwise starts
+        # at its own random state; the entry scripts seed it before the load.
+        ctx.broadcast_seed(SEED)
     trainer = RowsTrainer(
         model=model,
         args=config,
