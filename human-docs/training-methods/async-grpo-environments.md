@@ -104,10 +104,13 @@ learning_rate: 1.0e-06
 ```
 
 `examples/grpo/environmental/environmental-grpo-template.yaml` is the annotated starting point. GPT-OSS,
-Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer ship recipes under
+Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer ship recipes under
 `examples/grpo/environmental/<family>/{vllm,sglang}/`; the MoE recipes on SGLang are `ep1` only, and
-Qwen3.8-Flash-Next and Inkling 2 have vLLM recipes only. Muse Glimmer's are not validated: on exam QA every
-reward was 0. Inkling 2 trains LoRA that its own vLLM tag loads as an adapter, with
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 have vLLM recipes only. Qwen4's is experimental and has
+not trained: at its 4,096-token cap every reward was 0, because the exam grader scores only a bare final
+answer as right and Qwen4 writes out its working
+([Qwen4 → Environment GRPO on vLLM](../../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). Muse
+Glimmer's are not validated: on exam QA every reward was 0. Inkling 2 trains LoRA that its own vLLM tag loads as an adapter, with
 no weight push, so it starts with `make build-vllm-inkling2`, `make up-vllm-inkling2` and `make train-inkling2`
 instead of the commands under Run ([Inkling 2 → Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗).
 

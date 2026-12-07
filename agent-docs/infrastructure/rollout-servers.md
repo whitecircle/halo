@@ -1271,7 +1271,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
 | Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, measured on `halo:vllm-0.1.dev25249` at TP=2 | refused |
-| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe's GatedDeltaNet targets, four steps with none | refused |
+| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe's GatedDeltaNet targets on one trainer rank, four steps at each of its 768- and 4,096-token caps and a resume, none with a gradient | refused |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated

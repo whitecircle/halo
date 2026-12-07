@@ -1,10 +1,12 @@
 # Experimental. Environmental GRPO — Qwen4-35B-A3B (qwen4_moe) on WebInstruct-verified (exam QA, closed-book), LoRA on
 # the text tower's attention and GatedDeltaNet, one trainer GPU, against one vLLM server of the composite release on
 # another GPU of the same host. The push sends each tower tensor under the composite's name, LoRA merged into it.
-# What ran (2 B300): this script on WebInstruct-verified with these settings for 4 steps, at rollout_max_tokens 768 and
-# without a save. The preflight took the server and the first push's parity probe read 0.003 nats, but 14 of 16 episodes
-# stopped at the 768-token cap, as the compat template thinks at high effort, and the two that finished scored 0, so no
-# step had a gradient. The 4,096-token cap, the 200-step horizon, the saves and a resume have not run.
+# What ran (2 B300): this script with these settings for 4 steps at rollout_max_tokens 768 (14 of 16 episodes stopped at
+# the cap, as the compat template thinks at high effort), then for 4 steps at this 4,096 (4 of 16 stopped), saving at
+# steps 2 and 4, and a resume from step 2. The preflight took the server and each first push's parity probe read 0.003
+# nats, but every reward and gradient norm was 0 in all ten steps: the exam grader takes an exact match or an answer
+# whose every number equals the gold, and Qwen4 writes out its working, so its mostly right answers scored 0. No step
+# has trained, and the 200-step horizon has not run.
 # See agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm.
 # Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads
 # too, from halo:vllm-0.32.0 built from this tree (make build-vllm), on one GPU (the trainer refuses more ranks):

@@ -100,7 +100,7 @@ flags.
 | `quantize-to-lowp` | write block-scaled mxfp8 / mxfp4 / nvfp4 weights under Halo's manifest, which serving engines do not load, or with `--export_format compressed-tensors` in the layout vLLM loads, for dense models and MoE checkpoints that store one tensor per gated expert |
 | `unfuse-moe-experts` | rewrite fused expert weights to the family's per-expert layout, for a serving loader that reads only that layout |
 | `reset-sinks` | disable the attention sinks in a GPT-OSS checkpoint |
-| `reattach-vision-tower` | restore the vision tower, the base's untrained MTP head (or keep the one the export trained) and processor files to a `text_only_model` export; SGLang needs it for a Qwen3.8-Flash-Next export |
+| `reattach-vision-tower` | restore the vision tower, the base's untrained MTP head (or keep the one the export trained) and processor files to a `text_only_model` export; SGLang needs it for a Qwen3.8-Flash-Next export, and vLLM for a Qwen4-35B-A3B export |
 
 The tools write to a new directory (only `reset-sinks` takes `--in_place`) and
 reject a sharded EP save until `merge-ep-shards` has run. Only `merge-ep-shards`
@@ -112,9 +112,12 @@ and `merge-pp-stages` carry the optimizer shards. Flags and input guards:
 A gathered checkpoint loads with `from_pretrained`. vLLM and SGLang serve it
 only where the pinned engine reads that family's layout:
 
-- **No serving path:** Mistral4, Ring, Muse Spark and Qwen4-35B-A3B on either
-  engine (neither registers their architecture), and Zaya on SGLang, whose loader
-  reads a layout the export does not carry.
+- **No serving path:** Mistral4, Ring and Muse Spark on either engine (neither
+  registers their architecture), and on SGLang Qwen4-35B-A3B (no class) and Zaya,
+  whose loader reads a layout the export does not carry.
+- **This repo's vLLM image only:** Qwen4-35B-A3B. The image serves the composite
+  release, so run `reattach-vision-tower` on a text export first
+  ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
 - **Adapters only:** an Inkling 2 run over the packed release saves adapters and
   has no gathered export. `export-engine-adapter` writes a saved adapter
   (attention, or attention and experts) as the directory vLLM's Inkling 2 image
