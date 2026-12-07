@@ -50,6 +50,14 @@ _RANGE_MAX_LENGTH = 100_000_000
 # ``pow(b, e, m)`` does ~bits(e) modmuls in one C call; cap bits(e)·bits(m) (RSA-scale is far below).
 _MODPOW_MAX_COST = 1_000_000_000
 
+# The run's cancellation check, called at every cancellation point the compiled program carries.
+_CANCELLATION_CHECK_NAME = "_sandbox_check_cancelled"
+
+
+class _RunCancelled(BaseException):
+    """Raised at a timed-out program's next cancellation point; not an ``Exception``, so no runner renders it as the
+    program's error."""
+
 
 def _guarded_pow(base, exp, mod=None):
     """Bounds the unpreemptible big-int paths: plain pow's result size, modpow's bits(exp)·bits(mod) work."""
@@ -150,8 +158,37 @@ class _GuardedOpTransformer(ast.NodeTransformer):
         return ast.copy_location(ast.Assign(targets=[node.target], value=value), node)
 
 
+def _cancellation_check() -> ast.Call:
+    return ast.Call(func=ast.Name(id=_CANCELLATION_CHECK_NAME, ctx=ast.Load()), args=[], keywords=[])
+
+
+class _CancellationPointTransformer(ast.NodeTransformer):
+    """A thread cannot be stopped from outside, so the program checks for cancellation itself: first in every loop
+    body and function, on every lambda call and before every comprehension item. Each repetition then passes a check
+    outside any ``try`` it holds, so after a timeout the program unwinds instead of running on."""
+
+    def _check_first(self, node: ast.While | ast.For | ast.AsyncFor | ast.FunctionDef | ast.AsyncFunctionDef):
+        self.generic_visit(node)
+        node.body.insert(0, ast.Expr(_cancellation_check()))
+        return node
+
+    visit_While = visit_For = visit_AsyncFor = visit_FunctionDef = visit_AsyncFunctionDef = _check_first
+
+    def visit_Lambda(self, node: ast.Lambda):
+        self.generic_visit(node)
+        node.body = ast.BoolOp(op=ast.And(), values=[_cancellation_check(), node.body])
+        return node
+
+    def visit_comprehension(self, node: ast.comprehension):
+        self.generic_visit(node)
+        node.ifs.insert(0, _cancellation_check())
+        return node
+
+
 def _compile_sandboxed(code: str, mode: str):
-    tree = _GuardedOpTransformer().visit(ast.parse(code, mode=mode))
+    tree = ast.parse(code, mode=mode)
+    for transformer in (_GuardedOpTransformer(), _CancellationPointTransformer()):
+        tree = transformer.visit(tree)
     return compile(ast.fix_missing_locations(tree), "<sandbox>", mode)
 
 
@@ -203,20 +240,45 @@ SAFE_PYTHON_BUILTINS = {
 }
 
 
-def _run_with_timeout(fn: Callable[[], str], timeout: float) -> str:
-    """``fn()`` on a daemon thread joined with ``timeout``, so a runaway loop cannot block shutdown. ``fn`` renders its
-    own exceptions; one escaping the thread reads as the produced-no-result error."""
+def _run_with_timeout(fn: Callable[[Callable[[], bool]], str], timeout: float) -> str:
+    """``fn(check_cancelled)`` on a daemon thread joined with ``timeout``. Past it the run is cancelled, and the
+    program stops at its next cancellation point; the daemon flag covers one C call still in flight at shutdown.
+    ``fn`` renders its own exceptions; one escaping the thread reads as the produced-no-result error."""
+    cancelled = threading.Event()
+
+    def check_cancelled() -> bool:
+        if cancelled.is_set():
+            raise _RunCancelled
+        return True
+
     result: dict[str, str] = {}
 
     def _worker() -> None:
-        result["value"] = fn()
+        try:
+            result["value"] = fn(check_cancelled)
+        except _RunCancelled:
+            return
 
     thread = threading.Thread(target=_worker, daemon=True)
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
+        cancelled.set()
         return repl_timeout_message(timeout)
     return result.get("value", "Error: execution produced no result")
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """The names ``node`` binds without an ``ast.Name``: a parameter, a definition, a match capture, an ``as`` target."""
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return [node.name]
+    if isinstance(node, ast.MatchAs | ast.MatchStar | ast.ExceptHandler) and node.name:
+        return [node.name]
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return [node.rest]
+    return []
 
 
 def _validate_sandbox_ast(code: str) -> None:
@@ -241,11 +303,15 @@ def _validate_sandbox_ast(code: str) -> None:
             and node.slice.value.startswith("__")
         ):
             raise ValueError(f"subscripting with dunder key '{node.slice.value}' is not allowed in the sandbox")
-        # ``_sandbox_*`` blocks user code from shadowing an injected operator guard.
+        # ``_sandbox_*`` blocks user code from shadowing an injected operator guard or the cancellation check, which a
+        # parameter or a match capture would rebind as well as an assignment.
         if isinstance(node, ast.Name) and (
             node.id.startswith(("__", "_sandbox_")) or node.id in _FORBIDDEN_SANDBOX_NAMES
         ):
             raise ValueError(f"use of '{node.id}' is not allowed in the sandbox")
+        for name in _bound_names(node):
+            if name.startswith("_sandbox_"):
+                raise ValueError(f"use of '{name}' is not allowed in the sandbox")
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and _FORMAT_DUNDER_RE.search(node.value):
             raise ValueError("format string with dunder field access is not allowed in the sandbox")
 
@@ -260,7 +326,7 @@ def _printed_output(printed: list[str]) -> str:
     return "".join(printed).rstrip("\n") or REPL_NO_OUTPUT_MESSAGE
 
 
-def _run_python_sandboxed_inner(code: str) -> str:
+def _run_python_sandboxed_inner(code: str, check_cancelled: Callable[[], bool]) -> str:
     """Every exception renders as ``Error: ...``, an observation the model can act on; ``BaseException`` propagates."""
     printed: list[str] = []
 
@@ -269,7 +335,12 @@ def _run_python_sandboxed_inner(code: str) -> str:
 
     # One namespace, as a module runs: under separate globals and locals (class-body scoping) a function sees neither
     # the names beside it nor itself. A bare ``print(...)`` takes the eval path, so the capture must be in scope there.
-    namespace = {"__builtins__": SAFE_PYTHON_BUILTINS, "print": capture_print, **_OPERATOR_GUARDS}
+    namespace = {
+        "__builtins__": SAFE_PYTHON_BUILTINS,
+        "print": capture_print,
+        **_OPERATOR_GUARDS,
+        _CANCELLATION_CHECK_NAME: check_cancelled,
+    }
     injected = set(namespace)
 
     # Captured print output takes precedence over the expression value, so ``print(x)`` returns x.
@@ -301,9 +372,14 @@ def calculate_sandboxed(expression: str, timeout: float = SANDBOX_DEFAULT_TIMEOU
     except ValueError as e:
         return _error_observation(e)
 
-    def _evaluate() -> str:
+    def _evaluate(check_cancelled: Callable[[], bool]) -> str:
         # Per call: on a shared table a walrus binding (``pi := 3``) would carry into every later call in the process.
-        namespace = {"__builtins__": {}, **_OPERATOR_GUARDS, **SAFE_MATH_BUILTINS}
+        namespace = {
+            "__builtins__": {},
+            **_OPERATOR_GUARDS,
+            **SAFE_MATH_BUILTINS,
+            _CANCELLATION_CHECK_NAME: check_cancelled,
+        }
         try:
             return str(eval(_compile_sandboxed(expr, "eval"), namespace))
         except Exception as e:
@@ -319,4 +395,4 @@ def run_python_sandboxed(code: str, timeout: float = SANDBOX_DEFAULT_TIMEOUT) ->
     except ValueError as e:
         return _error_observation(e)
 
-    return _run_with_timeout(lambda: _run_python_sandboxed_inner(code), timeout)
+    return _run_with_timeout(lambda check_cancelled: _run_python_sandboxed_inner(code, check_cancelled), timeout)

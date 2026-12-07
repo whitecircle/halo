@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import math
+import threading
 import time
 
 import pytest
@@ -137,6 +138,56 @@ def test_sandbox_times_out_on_infinite_loop():
     result = run_python_sandboxed("while True:\n    pass", timeout=0.5)
     assert "Error" in result
     assert "timeout" in result.lower()
+
+
+@pytest.mark.parametrize(
+    ("run", "code"),
+    [
+        pytest.param(run_python_sandboxed, "while True:\n    pass", id="spin"),
+        pytest.param(run_python_sandboxed, "x = []\nwhile True:\n    x.append(0)", id="allocate"),
+        pytest.param(
+            run_python_sandboxed, "for i in range(10**8):\n    for j in range(10**8):\n        pass", id="for"
+        ),
+        pytest.param(
+            run_python_sandboxed,
+            "while True:\n    try:\n        while True:\n            pass\n    except:\n        pass",
+            id="bare-except",
+        ),
+        pytest.param(
+            run_python_sandboxed,
+            "while True:\n    try:\n        while True:\n            pass\n    finally:\n        continue",
+            id="finally-continue",
+        ),
+        pytest.param(run_python_sandboxed, "def f(n):\n    return n and f(n - 1) + f(n - 1)\nf(100)", id="recursion"),
+        pytest.param(
+            run_python_sandboxed,
+            "def f():\n    try:\n        f()\n    except:\n        f()\nf()",
+            id="recursion-in-except",
+        ),
+        pytest.param(run_python_sandboxed, "f = lambda n: n and f(n - 1) + f(n - 1)\nf(100)", id="lambda"),
+        pytest.param(run_python_sandboxed, "def g():\n    while True:\n        yield 1\nsum(g())", id="generator"),
+        pytest.param(run_python_sandboxed, "sum(1 for a in range(10**8) for b in range(10**8))", id="genexp"),
+        pytest.param(
+            calculate_sandboxed,
+            "sum(1 for a in [0] * 10**4 for b in [0] * 10**4 for c in [0] * 10**4)",
+            id="calc-genexp",
+        ),
+        pytest.param(
+            calculate_sandboxed,
+            "(lambda f: f(f, 100))(lambda f, n: n and f(f, n - 1) + f(f, n - 1))",
+            id="calc-lambda",
+        ),
+    ],
+)
+def test_timed_out_program_stops(run, code):
+    """A timed-out program left running takes the GIL from the caller for the rest of the process, and an allocating
+    one grows its memory: it must stop at its next iteration or call, whatever its ``try`` blocks catch."""
+    before = set(threading.enumerate())
+    assert run(code, timeout=0.2) == "Error: execution exceeded 0.2s timeout"
+    started = set(threading.enumerate()) - before
+    for thread in started:
+        thread.join(timeout=5.0)
+    assert not [thread for thread in started if thread.is_alive()]
 
 
 def test_sandbox_no_output_no_vars_success_message():
@@ -327,10 +378,27 @@ def test_realistic_model_code_unaffected_by_new_bounds():
     assert run_python_sandboxed("print(pow(2, 10, 1000))") == "24"
 
 
-def test_guard_names_not_shadowable():
-    """User code must not shadow an injected operator guard before the transform routes through it."""
-    assert "not allowed" in run_python_sandboxed("_sandbox_mul = 1\nx = 3 * 3")
+@pytest.mark.parametrize(
+    "code",
+    [
+        "_sandbox_mul = 1\nx = 3 * 3",
+        "def f(_sandbox_check_cancelled=int):\n    while True:\n        pass\nf()",
+        "f = lambda *_sandbox_mul: 0",
+        "match int:\n    case _sandbox_check_cancelled:\n        pass",
+        "match {}:\n    case {**_sandbox_pow}:\n        pass",
+        "def _sandbox_check_cancelled():\n    return True",
+    ],
+    ids=["assignment", "parameter", "lambda-star-parameter", "match-capture", "match-rest", "definition"],
+)
+def test_guard_names_not_shadowable(code):
+    """User code must not shadow an injected operator guard, or the cancellation check, which rebound to ``int`` lets
+    a timed-out program run on: every binding form is refused before the program runs."""
+    assert run_python_sandboxed(code).startswith("Error: use of '_sandbox_")
+
+
+def test_calculate_guard_names_not_shadowable():
     assert "not allowed" in calculate_sandboxed("_sandbox_lshift")
+    assert "not allowed" in calculate_sandboxed("(lambda _sandbox_check_cancelled: 0)(int)")
 
 
 def test_legitimate_shift_and_mul_still_work():
