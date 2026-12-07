@@ -131,4 +131,3 @@ if __name__ == "__main__":
     test_summarize_four_way_ok()
     test_four_way_verdict_requires_placebo_and_random()
     test_residual_gate_fields_and_energy_gate()
-
