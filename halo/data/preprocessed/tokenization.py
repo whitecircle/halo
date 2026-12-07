@@ -333,7 +333,9 @@ def tokenize_vlm_row(
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
         text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        result = run_vlm_processor(
+            processor, [text], [[image.pixels for image in images]], padding=False, truncation=False
+        )
         # Text-only rows may drop such extras, being derivable from input_ids alone.
         unsupported = set(result) - set(VLM_OUTPUT_FEATURES)
         if unsupported and images:

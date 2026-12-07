@@ -451,7 +451,7 @@ class ParallelismConfig:
                 ep_buffer_backend=self.ep_buffer_backend,
                 moe_backend=self.moe_backend,
                 mok_token_capacity=self.mok_token_capacity,
-                mok_budget_field=self.ep_row_length_field,
+                ep_row_length_field=self.ep_row_length_field,
             )
         return self._ep_config
 

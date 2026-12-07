@@ -93,7 +93,6 @@ class OnPolicyGRPOInitMixin:
     SYNCS_TO_EXTERNAL_GENERATOR = True
     REFERENCE_ALTERNATIVES = ON_POLICY_GRPO_REFERENCE_ALTERNATIVES
     GENERATION_SHAPED_ROWS = True
-    ROW_LENGTH_FIELD = "max_prompt_length plus max_completion_length"
     # What the weight push stores on the rollout servers; the trainer's own weights stay bf16.
     _rollout_weight_precision: RolloutWeightPrecision = "bf16"
     # Set by a trainer that serves its policy as an adapter beside the launch base, which pushes no base.

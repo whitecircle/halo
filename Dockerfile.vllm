@@ -117,6 +117,10 @@ ENV VLLM_ENFORCE_STRICT_TOOL_CALLING=0
 # Again after the EFA userspace install, which rewrites the loader path.
 RUN python3 /tmp/nccl_pin.py /tmp/uv.lock --verify && rm /tmp/uv.lock /tmp/nccl_pin.py
 
+# Upstream vllm/vllm-openai ships python3 with no python symlink, breaking callers that invoke
+# `python` directly (such as Modal's Image.pip_install, which runs `python -m pip install`).
+RUN command -v python >/dev/null 2>&1 || ln -s "$(command -v python3)" /usr/local/bin/python
+
 # Verify configuration compatibility for each supported model family: every family the weight sync
 # admits owes a fixture. Fixtures: docker/vllm/parity/generate.py.
 COPY docker/vllm/parity /tmp/parity
