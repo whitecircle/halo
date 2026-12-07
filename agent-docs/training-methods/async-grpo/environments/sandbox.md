@@ -6,7 +6,7 @@
 - the `swe` environment's `run_code`, `run_bash_command` and file tools;
 - checker verification in `scripts/environments/preparation/prepare_code_dataset.py`.
 
-`calculate`, and a standalone `python` / `python_repl` tool with no `sandbox=` executor while `HALO_SANDBOX_REPL` is off, run instead in the in-process restricted REPL (`inprocess.py`): restricted builtins, no imports, no OS isolation.
+`calculate`, and a standalone `python` / `python_repl` tool with no `sandbox=` executor while `HALO_SANDBOX_REPL` is off, run instead in the in-process restricted REPL (`inprocess.py`): restricted builtins, no imports, no OS isolation. A call past its timeout returns the timeout error, and its program stops at its next loop iteration or function call, whatever its `try` blocks catch. A C call in flight runs to its end first, holding the GIL, so the reply waits for it too. Size guards bound big-int arithmetic, sequence repetition and `range`; a builtin draining a list the same call grows (`x = [1]; any(map(x.append, x))`) has no bound and runs until memory runs out. `HALO_SANDBOX_REPL=1` runs the `python` tool in a subprocess its timeout kills.
 
 ## Choosing a backend
 
