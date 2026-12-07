@@ -1,0 +1,102 @@
+"""Halo-native u2 GD on Modal: Halo ECR image + ``halo launch sft`` (single GPU).
+
+Uses ``public.ecr.aws/whitecircle/halo:hopper-1.3.0`` on H100 (documented Modal
+pairing). Remaps personalization data/adapters off ``/bucket`` onto ``/pkg``.
+
+  modal run modal_halo_native_u2_gd.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import modal
+
+APP_NAME = "halo-native-u2-gd"
+LOCAL_ROOT = Path(__file__).resolve().parent
+SHARED = LOCAL_ROOT / "runs" / "adapters" / "cw-stb-shared-256"
+U2_DATA = LOCAL_ROOT / "data" / "train_u2.jsonl"
+CONFIG = LOCAL_ROOT / "configs" / "cw-stb-u2-halo-modal.yaml"
+LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "halo_native_u2_gd"
+
+# Pinned release; ~45GB first pull, then cached on Modal.
+HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+
+volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
+
+image = (
+    modal.Image.from_registry(HALO_IMAGE)
+    .entrypoint([])
+    .run_commands(
+        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'"
+    )
+    .env(
+        {
+            "HALO_IN_CONTAINER": "1",
+            "PYTHONPATH": "/workspace",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+            "TMPDIR": "/mnt/halo/tmp",
+            "HALO_DATA_ROOT": "/mnt/halo",
+        }
+    )
+    .add_local_file(str(CONFIG), remote_path="/pkg/configs/cw-stb-u2-halo-modal.yaml")
+    .add_local_file(str(U2_DATA), remote_path="/pkg/data/train_u2.jsonl")
+    .add_local_dir(str(SHARED), remote_path="/pkg/adapters/shared")
+)
+
+app = modal.App(APP_NAME, image=image)
+
+
+@app.function(
+    gpu="H100",
+    timeout=3 * 3600,
+    memory=65536,
+    volumes={"/mnt/halo": volume},
+)
+def train_u2_gd() -> dict:
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    for subdir in ("hf", "hf/datasets", "tmp", "outputs"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+
+    cfg = "/pkg/configs/cw-stb-u2-halo-modal.yaml"
+    # Single-GPU LoRA: halo launch without -n uses python for PEFT recipes.
+    cmd = ["halo", "launch", "sft", cfg]
+    sys.stdout.write("RUNNING " + " ".join(cmd) + "\n")
+    sys.stdout.flush()
+    proc = subprocess.run(cmd, cwd="/workspace", capture_output=False)
+    volume.commit()
+
+    out = Path("/mnt/halo/outputs/cw-stb-u2-halo")
+    adapters = list(out.rglob("adapter_config.json")) if out.exists() else []
+    return {
+        "returncode": proc.returncode,
+        "cmd": cmd,
+        "config": cfg,
+        "output_dir": str(out),
+        "adapter_configs": [str(p) for p in adapters],
+        "halo_image": HALO_IMAGE,
+        "gpu": "H100",
+        "env_HF_HOME": os.environ.get("HF_HOME"),
+    }
+
+
+@app.local_entrypoint()
+def main() -> None:
+    for path in (SHARED, U2_DATA, CONFIG):
+        if not path.exists():
+            raise SystemExit(f"missing {path}")
+    result = train_u2_gd.remote()
+    LOCAL_REPORT.mkdir(parents=True, exist_ok=True)
+    report = LOCAL_REPORT / "launch_result.json"
+    report.write_text(json.dumps(result, indent=2) + "\n")
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    sys.stdout.write(f"wrote {report}\n")
+    if result.get("returncode") != 0:
+        raise SystemExit(result["returncode"])
