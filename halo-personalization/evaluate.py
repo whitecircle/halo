@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -95,7 +96,7 @@ def main():
             "feasible": counts["feasible"] / n,
             "invalid": counts["invalid"] / n,
         }
-    print(json.dumps(report, indent=2))
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

@@ -35,9 +35,7 @@ volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, vers
 image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
-    .run_commands(
-        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'"
-    )
+    .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
     .env(
         {
             "HALO_IN_CONTAINER": "1",

@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import random
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -114,9 +115,7 @@ def make_rows(split, before, after, rng):
         plans = ["before work", "after work", "no available slot"]
         rng.shuffle(plans)
         for user, preference in USERS.items():
-            yield _build_row(
-                split, index, user, preference, early, late, available, plans, rng, tag_user=True
-            )
+            yield _build_row(split, index, user, preference, early, late, available, plans, rng, tag_user=True)
 
 
 def _emit_mix(mix, before, after, rng, *, tag_user: bool, user: str, preference: str, id_prefix: str):
@@ -265,7 +264,7 @@ def main():
     def mix_counts(rows):
         return dict(Counter(row["slice"] for row in rows))
 
-    print(
+    sys.stdout.write(
         json.dumps(
             {
                 "shared_n": len(shared),
@@ -282,6 +281,7 @@ def main():
             },
             indent=2,
         )
+        + "\n"
     )
 
 
