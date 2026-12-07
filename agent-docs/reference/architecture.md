@@ -188,7 +188,8 @@ the mesh groups (DP, TP) through the mesh accessors (`dp_group`, `tp_group`) and
 groups (dispatch, expert-TP, expert-replica) off `EPConfig`. The bucketed
 gradient all-reduce and the grad-presence agreement that every post-backward sweep shares (deferred EP
 cross-replica, TP replicated, QLoRA) live in a leaf (`halo/distributed/grad_reduce.py`) that
-imports torch, `halo.env` and `halo.runtime`, and no parallelism implementation.
+imports torch, `halo.env` and `halo.runtime`, and no parallelism implementation. The autograd collectives of
+TP and expert TP (`SumAcrossGroup`, `SumGradAcrossGroup`, `AgreeAcrossGroup`) live there too.
 
 ## A training step
 

@@ -1,8 +1,5 @@
 # Performance
 
-The throughput to expect, the levers that move it, and the ones that do not
-help at MoE shapes.
-
 ## Rough numbers
 
 Wall-clock throughput on 8× B300 with the Blackwell image, at batch 1, 4,096
@@ -24,9 +21,8 @@ No shape of the twelve benchmarked against 1.1.0 ran slower. Peak memory matched
 1.1.0 within 0.1 GiB or dropped, except FSDP2 (+0.36 GiB) and EP1 (+1.54 GiB), which
 hold two decoder layers per shard group.
 
-A bigger batch goes much higher: on 1.1.0 or earlier, GPT-OSS 20B reached about 28,700 at `ep1` (batch 4, no
-checkpointing) and Qwen3.5-35B-A3B about 16,400 at `ep2` (batch 4, checkpointing
-on). On real conversations at `ep8`, the packed Qwen3.5-35B-A3B recipe reaches
+At batch 4, GPT-OSS 20B reached about 28,700 at `ep1` without checkpointing and Qwen3.5-35B-A3B about 16,400
+at `ep2` with checkpointing on, both on 1.1.0 or earlier. On real conversations at `ep8`, the packed Qwen3.5-35B-A3B recipe reaches
 17,225 at 33,000 tokens per row. Pipeline parallelism across two machines reaches
 17,608 on Qwen3-8B (`pp2`) and 15,715 on GPT-OSS 20B (`pp2 × ep8`), without
 checkpointing, which on a fast link is 4.0% and 15.9% below `dp16` and `ep8` with DP.
@@ -105,6 +101,11 @@ opt-in DeepGEMM adapter (`lowp_backend: native`, Blackwell image only) has no me
 
 ![Roofline of one B300: a memory line at 6.65 TB/s meets the 1,388 TFLOP/s sustained GEMM peak at about 210 FLOP/byte; a bf16 GEMM at K = N = 2880 (GPT-OSS's expert width), timed on the device, reaches 45% of the memory line at M = 128 and 88% of the roof at M = 8,192](../agent-docs/assets/diagrams/roofline.png)
 
+Each expert gets about `k / E` of the step's tokens, with `k` experts per token
+out of `E`: 1/8 on GPT-OSS 20B (4 of 32) and 1/32 on Qwen3.6-35B-A3B (8 of
+256). `M` is the number of rows in one expert's GEMM, and a bigger `M` helps
+here.
+
 An expert GEMM with few tokens sits in the memory-bound region. At 128 token
 rows against GPT-OSS's 16.6 MB expert weight, the GEMM takes about 6 µs on a
 B300, as long as it takes for 24 rows or for 232. By a fit over four weight
@@ -112,11 +113,6 @@ sizes, two thirds of that time does not scale with the weight's bytes. Called
 from PyTorch, the same GEMM costs the CPU about 9 µs to launch, longer than the
 kernel runs
 ([Why a small M is slow](../agent-docs/reference/gpu-training-theory.md#why-a-small-m-is-slow) ↗).
-
-Each expert gets about `k / E` of the step's tokens, with `k` experts per token
-out of `E`: 1/8 on GPT-OSS 20B (4 of 32) and 1/32 on Qwen3.6-35B-A3B (8 of
-256). `M` is the number of rows in one expert's GEMM, and a bigger `M` helps
-here.
 
 ## Compared with other frameworks
 

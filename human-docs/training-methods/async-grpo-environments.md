@@ -4,7 +4,7 @@ This is the multi-turn arm of GRPO. The model works inside an environment (calli
 searching, editing a workspace) until the episode ends. The environment grades the whole trajectory, and
 GRPO trains on the group of episodes that shared a prompt.
 
-Pick it when the reward comes from what the model *did*. Single-turn verifiable rewards are cheaper on
+Pick it when the reward comes from what the model did. Single-turn verifiable rewards are cheaper on
 [Online GRPO (RLVR)](online-grpo.md), and pre-scored data belongs on [Offline GRPO](offline-grpo.md).
 
 Rollouts run on a separate vLLM or SGLang container, driven by Ray actors that hold the

@@ -33,7 +33,7 @@ moves from forward KL (`distill_jsd_beta: 0`) to reverse KL (`1`).
 
 ## Self-distillation
 
-No second model and no generation. The same weights run twice per step: once on the prompt, and once on
+Self-distillation needs no second model and generates nothing. The same weights run twice per step: once on the prompt, and once on
 the prompt plus a hint that reveals the gold answer. The hinted forward is the teacher, and the student
 is pulled toward it on top of an ordinary SFT loss. Use it when nothing stronger than your own model is
 available but the dataset has answers.

@@ -136,7 +136,7 @@ buffer leg is collective too, so the FSDP2, TP and CP gathers share one preamble
 rank.
 
 A training checkpoint (`checkpoint-N`, `CheckpointContext.training_checkpoint`) writes every tensor at
-its live dtype; the `save_model` export casts to bf16 except three keep-sets: normalization params, the
+its live dtype; the `save_model` export casts to bf16 except three keep-sets: normalization parameters, the
 live router-balancing tensors, and the family's fp32 pins. fp32 masters (`fp32_router`, `fp32_experts`,
 `fp32_non_ep_params`) and fp32 adapters therefore take 4 bytes per element in a checkpoint
 (`fp32_experts` doubles an MoE checkpoint's expert bytes), and every checkpoint start restores them at FP32
@@ -244,11 +244,12 @@ from a config the load reads from the checkpoint itself, and the default embeddi
 sentence-transformers loads. A new writer that serializes a training run's config needs `config_export_ready` too;
 `finalize_exported_config` does not apply it.
 
-Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training (independent
-FSDP2 shards, FLCE training `lm_head` directly, a `modules_to_save` copy of one half in a merged save, whose dropped
-original leaves the other half its own key; one copy both halves share is written once and stays tied), so when the
-saved `lm_head` and `embed_tokens` differ (matched by key suffix), the config is written `tie_word_embeddings: false`
-on every level that declares it (`untie_word_embeddings`) and the trained `lm_head` is honored on reload.
+Gathered saves also reconcile `tie_word_embeddings`. Tied embeddings can diverge in distributed training: FSDP2
+shards them independently, FLCE trains `lm_head` directly, and a merged save keeps a `modules_to_save` copy of one
+half, whose dropped original leaves the other half its own key (one copy both halves share is written once and stays
+tied). When the saved `lm_head` and `embed_tokens` differ (matched by key suffix), the config is written
+`tie_word_embeddings: false` on every level that declares it (`untie_word_embeddings`), and the trained `lm_head` is
+honored on reload.
 
 ## Hub model card
 
@@ -323,11 +324,10 @@ no rewrite (its EP-gathered save lands in the hub's per-layer-stacked `moe.*` na
 | vLLM 0.32.0 `inkling` | Inkling | the export writes the hub's fused `w13_weight` under `model.llm.*`; unverified end to end |
 
 SGLang 0.5.22 reads each family's hub layout through its own per-family loader, so the same un-fuse rule
-applies, Cohere2 MoE and DeepSeek-V4 included (their loaders drop the fused pair without an
-error; a DeepSeek-V4 export is unverified there even after the rewrite), except that its LFM-2 loader also
-takes the fused pair; it registers no class for
-Mistral4, Ring's architecture, Muse Spark or Qwen4-35B-A3B, and its Zaya loader reads a per-expert layout the gathered export does
-not carry.
+applies there, Cohere2 MoE and DeepSeek-V4 included. Their loaders drop the fused pair without an error, and a
+DeepSeek-V4 export is unverified there even after the rewrite. SGLang's LFM-2 loader also takes the fused pair. SGLang
+registers no class for Mistral4, Ring's architecture, Muse Spark or Qwen4-35B-A3B, and its Zaya loader reads a
+per-expert layout the gathered export does not carry.
 
 Under `frozen_quantized_experts` a run writes no full-model export: its frozen EP layers refuse every gather,
 merged save and weight sync, so the run saves adapters ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
@@ -343,7 +343,8 @@ reads the checkpoint through its `*ForCausalLM` sibling, which strips `model.lan
 Every writer (the gathered and EP saves, the base-Trainer save, the weight sync, the tools'
 `save_full_checkpoint`) reverts the load's conversions minus that strip (`save_pretrained_layout`), so the
 export stores `model.*` under its `*_text` config; `reattach_vision_tower.py` restores the multimodal
-layout ([Qwen3.5/3.6](../models/qwen3_5.md)). A family whose composite keeps its text tower elsewhere declares where
+layout ([Qwen3.5/3.6](../models/qwen3_5.md)). A tower its engine serves only inside the
+composite, as vLLM serves Qwen4's, is pushed under the composite's names ([Construction gates](../infrastructure/rollout-servers.md#construction-gates)). A family whose composite keeps its text tower elsewhere declares where
 (`text_only_layout`, [Adding a model](../models/adding-a-model.md#text-only-load-of-a-composite)).
 
 ### LoRA adapters on vLLM
@@ -388,11 +389,11 @@ serves; without one, that file holds the base's own template.
 
 ### Expert parallelism (EP, EP+TP, EP+CP)
 
-`save_ep_gathered_checkpoint()` (`halo/checkpoint/parallel/ep.py`) owns all three, over three param
+`save_ep_gathered_checkpoint()` (`halo/checkpoint/parallel/ep.py`) owns all three, over three parameter
 classes: EP expert weights, gathered by each layer's `gather_layer_state_dict()` into the full runtime
 tensors and written in the family's `ExpertLayout` through `to_hub_expert_tensors`
-(`halo/models/moe/expert_layout.py`); DTensor params (EP+TP attention, embeddings, `lm_head`, FSDP2-sharded
-params such as the router under ep1 sharding), resolved via `full_tensor()`; and the hand-sliced GptOss
+(`halo/models/moe/expert_layout.py`); DTensor parameters (EP+TP attention, embeddings, `lm_head`, FSDP2-sharded
+parameters such as the router under ep1 sharding), resolved via `full_tensor()`; and the hand-sliced GptOss
 `sinks`, all-gathered by `gather_hand_sliced_params`. Under EP+CP the iteration runs on the unwrapped model
 with an explicit CP-prefix strip; experts are replicated per CP rank, so any rank holds the complete set.
 
@@ -410,7 +411,7 @@ unconverted when its rename target misses the live names while the key itself is
 transformers' own loader makes, so a canonical checkpoint (an EP resume of a toolkit save) loads untouched.
 
 **Sharded (`save_sharded_ep: true`)** writes each rank's expert shard keyed by global rank, with global
-rank 0 adding non-expert params and the index. `merge_ep_shards.py` needs the shards co-located and
+rank 0 adding non-expert parameters and the index. `merge_ep_shards.py` needs the shards co-located and
 complete, so `reject_unmergeable_ep_sharded_save()` **fails fast at trainer construction** (and again at
 the save) on:
 
@@ -465,10 +466,10 @@ changes both.
 ### Tensor parallelism (TP)
 
 HF-native TP (`tp_plan="auto"`, dense) and selective TP (`apply_tp_to_attention_only()`, the MoE attention-only
-path incl. EP+TP) both place their sharded params as DTensors, so `save_tp_checkpoint()` reconstructs either
+path including EP+TP) both place their sharded parameters as DTensors, so `save_tp_checkpoint()` reconstructs either
 with one `full_tensor()` walk, plus the plain-tensor all-gather of GptOss `sinks`. One writer per
 filesystem scope (`is_fs_save_rank`, never `tp_rank == 0`) avoids write races between the TP groups a node
-holds. There is no per-rank TP save. A tied embedding/head pair is one vocab-sharded DTensor under
+holds. There is no per-rank TP save. A tied embedding/head pair is one vocabulary-sharded DTensor under
 HF-native TP ([Load paths](../parallelism/tensor-parallelism.md#load-paths)), so the checkpoint carries a
 single `embed_tokens.weight` and `tie_word_embeddings: true`, as a single-GPU save does.
 
@@ -485,7 +486,7 @@ write.
 ## PEFT (LoRA) saving
 
 `save_peft_adapters` (`halo/checkpoint/parallel/adapters.py`) is the ladder's first rung except under
-accelerate-managed FSDP (the base Trainer's save owns the flat-param layout) and
+accelerate-managed FSDP (the base Trainer's save owns the flat-parameter layout) and
 `merge_expert_lora_on_save` (which takes the mode's saver for a merged base). Only adapter weights are
 saved: `adapter_config.json`, `adapter_model.safetensors` (`adapter_model.bin` on a safetensors write
 failure), `tokenizer.*`.
@@ -513,10 +514,9 @@ stock PEFT does not know, so an external load raises instead of loading the atte
 
 A run whose `added_special_tokens` outgrew the checkpoint's embedding (`configure_run_tokenizer` grows it, and an
 untied head, to the tokenizer's length and marks the model) saves the grown embedding and head with its adapters on
-every branch: every selection, a save's and the resume's alike, passes `save_embedding_layers=True` once
-`vocabulary_grown` holds, since PEFT's `"auto"` tells a grown vocabulary only by reading the base config again,
-which it skips offline or without the Hub and which a composite config (its `vocab_size` on the text config alone)
-defeats. The resume's selection matches, so it restores the added rows. When an adapter file lacks the frozen embedding and
+every branch. Every selection, a save's and the resume's alike, passes `save_embedding_layers=True` once
+`vocabulary_grown` holds, because PEFT's `"auto"` tells a grown vocabulary only by reading the base config again. It skips
+that read offline or without the Hub, and a composite config (its `vocab_size` on the text config alone) defeats it. The resume's selection matches, so it restores the added rows. When an adapter file lacks the frozen embedding and
 head tensors, the resume keeps this run's added rows with a warning: the saving run kept its own at the same
 mean-resize init, so they differ only by the random draw. It still refuses any other tensor the file lacks. A tied pair is written under one name in the gathered file and under both in the others, each name its own
 copy (`write_adapter_file`: safetensors refuses two keys over one storage); the resume takes a tied tensor's value
@@ -527,7 +527,7 @@ construction (`reject_unsaved_grown_vocabulary`): accelerate-managed FSDP (the b
 check), and LoRA on one layer of an untied embedding pair (PEFT then saves only adapted layers' base weights).
 
 Every save reshards the FSDP2 modules first (`save_model`): mid-training they can still hold the transient
-unsharded params a forward registered, which the optimizer never stepped, so every writer would read
+unsharded parameters a forward registered, which the optimizer never stepped, so every writer would read
 tensors one step stale, and the PEFT path's DTensor probe would mis-route to the rank-0 `save_pretrained`
 branch. Resume reads the adapter file present on **every** rank (safetensors or `.bin`), since two ranks
 reading different files would order the per-key DTensor loads differently.
@@ -769,16 +769,16 @@ to rank 0, and restores them with `set_optimizer_state_dict`, gated on the `opti
 `nvlink_domain_size`, `use_hsdp` (saved as `hsdp`), `use_grouped_gemm`, `fsdp_shard_ep1_experts`,
 `expert_replica_size`, and the optimizer class**. Before the shard save, and before the FSDP2 weight load,
 every FSDP2 module is resharded (`reshard_fsdp2_modules`): an eval-only forward (HF evaluates right before
-the end-of-training save under `eval_strategy: steps`) leaves transient unsharded params that the torch APIs
+the end-of-training save under `eval_strategy: steps`) leaves transient unsharded parameters that the torch APIs
 cannot map to FQNs, and the save would hold no optimizer state.
 
 **Multi-group EP deduplicates the replicated half.** The EP groups are DP replicas, so the FSDP-ignored
-params (the whole EP module) and their moments are identical across an `expert_replica_group` (gradients
+parameters (the whole EP module) and their moments are identical across an `expert_replica_group` (gradients
 averaged over it, `AdamWBF16` rounding keyed by step and parameter name). Only the group's **lowest rank**
 keeps them in its shard; its peers read them back from it — at Qwen3.5-397B-A17B on 512 GPUs at `ep64`, 8
 copies become one (~14 TB → ~1.8 TB of EP optimizer state). A peer reads the writer's shard when it tracks
-replicated params and holds state for none of them, an empty shard included (expert-only LoRA leaves a peer
-nothing else; a never-stepped optimizer is saved zero-initialized, not empty); a run with every EP-layer param
+replicated parameters and holds state for none of them, an empty shard included (expert-only LoRA leaves a peer
+nothing else; a never-stepped optimizer is saved zero-initialized, not empty); a run with every EP-layer parameter
 frozen reads none. A stateless optimizer (plain SGD) writes no state on any rank, so its peers read the writer's
 shard too, and a resume where a peer's node lacks it raises (`allow_optimizer_warm_restart: true` loses nothing
 there). The dedup needs a shared output filesystem; on a per-node one every rank writes its own copy and the save
@@ -795,19 +795,18 @@ help.
 
 Every restore verdict is rank-uniform, so all ranks restore, warm-restart or raise together:
 
-- **Fingerprint mismatch** → warm restart, with a warning naming each differing key (`saved='<absent>'` for
+- **Fingerprint mismatch** gives a warm restart, with a warning naming each differing key (`saved='<absent>'` for
   a key the meta lacks). A meta without `expert_replica_size` holds every rank's own expert moments in its
   shards, so they restore under any replica size.
-- **Shards absent on every rank** → warm restart, unless the directory still proves state was written
-  (other ranks' shards, or a fingerprint-matched meta — a non-shared filesystem whose restart permuted the
-  rank→node placement), which raises. **Shards on a subset** under a matching fingerprint raise (torn).
+- **Shards absent on every rank** give a warm restart, unless the directory still proves state was written
+  (other ranks' shards, or a fingerprint-matched meta on a non-shared filesystem whose restart permuted the
+  ranks' node placement), which raises. **Shards on a subset** under a matching fingerprint raise (torn).
 - **Unrestorable saved state** raises: shards whose `optimizer_meta.pt` is missing or unreadable (an
   interrupted save: the meta is written after every rank's shard), or a replicated `optimizer.pt` with no
   shards beside it (a non-sharded run's state; a sharded save writes none).
 - **A meta with no fingerprint at all** is refused outright in every mode, with no warm-restart fallback:
   nothing records the sharding that produced those layouts.
-- **FQN drift** — a trainable param the shard neither holds state for nor lists in its `param_groups` —
-  raises. A param it tracked without state (never received a gradient: GptOss sinks under a sink-dropping
+- **FQN drift** raises: a trainable parameter the shard neither holds state for nor lists in its `param_groups`. A parameter it tracked without state (never received a gradient: GptOss sinks under a sink-dropping
   kernel) passes. A replica follower whose writer's shard holds state, but none under the replicated FQNs,
   raises too.
 - **A restore that passes every gate and still fails** on some rank (an unreadable shard, a replica
@@ -831,14 +830,17 @@ optimizer whose `state_dict` refuses the live sharding (FlashAdamW on unevenly-s
 **Disk check.** Rotation runs after the new save, so `save_total_limit` + 1 checkpoints coexist at the peak (one
 more save when no limit is set, since nothing is then deleted). The `checkpoint-N` directories already in
 `output_dir` (a resume) hold part of that peak, so only the rest is billed, and never less than the next save. At trainer construction each filesystem's save rank
-(`verify_checkpoint_disk_space`, `halo/checkpoint/parallel/disk_budget.py`) estimates one checkpoint (the model at
-the run dtype, sized from a config-only meta shell so sharded layouts need no gather; the adapters alone where a PEFT
-or native expert-LoRA save writes only those, the expert adapters at the full expert count their gather writes; under
-`merge_expert_lora_on_save` the merged model plus the unmerged adapters it resumes from; plus two moments per
-trainable parameter unless `save_only_model`) and
-compares the peak with the free space of `output_dir`'s nearest existing parent. Below 1.1x it warns, below 1.0x it
-raises on every rank. Per-rank optimizer shards divide over the nodes of a node-local filesystem; a sharded EP
-save there is counted whole, an upper bound. `save_strategy: "no"` skips the check, and a model the shell cannot
+(`verify_checkpoint_disk_space`, `halo/checkpoint/parallel/disk_budget.py`) estimates one checkpoint and compares the
+peak with the free space of `output_dir`'s nearest existing parent. The estimate counts:
+
+- the model at the run dtype, sized from a config-only meta shell so sharded layouts need no gather;
+- the adapters alone where a PEFT or native expert-LoRA save writes only those, the expert adapters at the full
+  expert count their gather writes;
+- under `merge_expert_lora_on_save`, the merged model plus the unmerged adapters it resumes from;
+- two moments per trainable parameter unless `save_only_model`.
+
+Below 1.1x the check warns, below 1.0x it raises on every rank. Per-rank optimizer shards divide over the nodes of a
+node-local filesystem; a sharded EP save there is counted whole, an upper bound. `save_strategy: "no"` skips the check, and a model the shell cannot
 build warns that it went unsized.
 
 #### Interrupted saves

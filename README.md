@@ -98,7 +98,8 @@ Only the highlights are here. Each release's full notes, with its breaking chang
   - **RL:** rollouts without reasoning, MaxRL advantages, score centering, FP8-weight rollouts and White Circle
     policies as a reward.
   - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
-    DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders; it shipped on Transformers 5.24.1.
+    DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders.
+    The release shipped on Transformers 5.24.1.
 - **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits
   ([Halo Competition](#halo-competition)).
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes
@@ -277,8 +278,6 @@ The full reference is also perfectly readable if you're human and want the detai
 
 ## Repository layout
 
-A map of the repository:
-
 | Path | What's inside |
 |---|---|
 | **`halo/`** | Trainers, parallelism, optimizers, kernels, collators, and callbacks |
@@ -323,16 +322,18 @@ Megatron Bridge is a 0.7.0 release-candidate commit with Megatron Core 0.20.0. H
 - Megatron's peaks are nvidia-smi samples; the others are torch allocated peaks. Do not compare them directly.
 - Each Halo row is the median of 3 runs of a chosen setup; the others are single runs of their best layouts.
 
-Rates per parallelism layout, the 16k and 4k tables, and the other conditions: [Throughput Benchmarks](agent-docs/optimization/throughput-benchmarks.md#full-parameter-sft-framework-comparison);
-the TRL side: [Halo vs stock TRL](agent-docs/optimization/halo-vs-stock-trl.md).
+[Throughput Benchmarks](agent-docs/optimization/throughput-benchmarks.md#full-parameter-sft-framework-comparison) has the rates
+per parallelism layout, the 16k and 4k tables and the other conditions, and
+[Halo vs stock TRL](agent-docs/optimization/halo-vs-stock-trl.md) has the TRL side.
 
 ### GRPO against Miles
 
-GRPO on Qwen3.5-35B-A3B (GSM8K, 32 prompts × 8 samples, one 8× B300 node training and one serving SGLang
-rollouts, same prompts on both sides): on-policy, Halo takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176, 22% less,
-with a 14.0 s step against 18.6 s and 63 against 109 GiB on the trainer node. With rollouts overlapped it takes 0.102
-against 0.111, 8% less. Layouts and conditions:
-[GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles).
+On-policy GRPO on Qwen3.5-35B-A3B takes Halo 0.137 s per 1k response tokens against Miles v0.1.3's 0.176, 22% less.
+Halo's step takes 14.0 s against 18.6 s, and its trainer node peaks at 63 against 109 GiB. With rollouts overlapped
+Halo takes 0.102 against 0.111, 8% less. Both sides ran GSM8K at 32 prompts × 8 samples on the same prompts, with one 8× B300 node
+training and one serving SGLang rollouts.
+[GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles) has the layouts and the
+other conditions.
 
 ### Halo 1.2.0 against 1.1.0
 
@@ -363,7 +364,7 @@ No later release has rerun these rows.
 
 ## Parallelism
 
-Each axis has its own flag. EP combines with one of CP, TP, or ETP, and PP with EP or ETP; any other pairing is rejected at config time:
+Each axis has its own flag:
 
 ```bash
 --expert_parallel_size=N          # MoE experts across GPUs (DeepEP)
@@ -372,6 +373,8 @@ Each axis has its own flag. EP combines with one of CP, TP, or ETP, and PP with 
 --expert_tensor_parallel_size=N   # expert-MLP sharding (MoE, experimental)
 --pipeline_parallel_size=N        # decoder layers in stages across nodes (registered families)
 ```
+
+EP combines with one of CP, TP, or ETP, and PP with EP or ETP; any other pairing is rejected at config time.
 
 | Mode | Best for                                  |
 |---|-------------------------------------------|
@@ -390,7 +393,7 @@ links, against layouts that send attention or experts across machines, and for m
 EP8 on one machine. On one machine it gained only with EP, where gpt-oss-20b at PP2 + EP4 ran 9.2% above
 EP8 (8k rows, GC off, one run each). PP does not support LoRA yet.
 
-Pass them directly to `torchrun`, or after the config with `halo launch`:
+Pass the flags directly to `torchrun`, or after the config with `halo launch`:
 
 ```bash
 halo launch sft config.yaml -n 8 --expert_parallel_size=8
@@ -404,7 +407,7 @@ for the per-model matrix, and [Clusters & Multi-Node](human-docs/clusters.md) fo
 
 ## Optimizations
 
-Built in. Most apply by default where supported; QAT, the Muon and FlashAdamW optimizers, LoRA and QLoRA, and the packing modes are set per run in the config:
+Halo has these built in. Most apply by default where supported; QAT, the Muon and FlashAdamW optimizers, LoRA and QLoRA, and the packing modes are set per run in the config:
 
 - **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 on Ampere and Ada, Liger fused
   CE/SwiGLU/RMSNorm (Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Gemma 4, Nemotron-H, Inkling 2 and Muse Spark take torch's fused RMSNorm instead),
@@ -419,8 +422,8 @@ Built in. Most apply by default where supported; QAT, the Muon and FlashAdamW op
   FlexAttention, and each frozen NVFP4 or MXFP8 expert bank dequantizes in one Triton kernel
   ([Inkling 2](agent-docs/models/inkling2.md#measured)).
 
-- **Parallel steps.** TP linears on their local shards, one Ulysses all-to-all per exchange, a sync-free
-  MoE routing sort, and two decoder layers per FSDP2 shard group under ZeRO-2.
+- **Parallel steps.** TP linears run on their local shards, CP sends one Ulysses all-to-all per exchange, the
+  MoE routing sort is sync-free, and under ZeRO-2 each FSDP2 shard group holds two decoder layers.
 
 - **Precision and optimizers.** `AdamWBF16` with stochastic rounding keeps weights and optimizer
   state in 6 bytes/parameter instead of 12 with FP32 master weights and moments, plus the 2-byte bf16

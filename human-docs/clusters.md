@@ -166,9 +166,10 @@ it the cross-node gradient sync runs over TCP with no error
 
 ## RunPod
 
-No automation, but a manual runbook: pods in one datacenter on the same
-InfiniBand fabric, `DIST_SHARED_FILESYSTEM=0`, and gathered (not sharded)
-checkpoint saves. [RunPod](../agent-docs/infrastructure/runpod.md) ↗.
+Halo ships no RunPod automation, only a manual runbook
+([RunPod](../agent-docs/infrastructure/runpod.md) ↗): pods in one datacenter on
+the same InfiniBand fabric, `DIST_SHARED_FILESYSTEM=0`, and gathered (not
+sharded) checkpoint saves.
 
 ## Nomad
 
@@ -185,7 +186,7 @@ nomad job run  -var 'scratch_host_path=/path/to/large/volume' launcher-configs/n
 
 Nomad has no gang scheduling, so a two-node job can half-place: rank 0 holds 8
 GPUs while rank 1 waits. The spec bounds that with a rendezvous timeout but
-cannot prevent it. [Nomad](../agent-docs/infrastructure/nomad.md) ↗.
+cannot prevent it ([Nomad](../agent-docs/infrastructure/nomad.md) ↗).
 
 ## Hugging Face Jobs
 

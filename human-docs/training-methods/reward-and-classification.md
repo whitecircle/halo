@@ -32,8 +32,8 @@ mean score gap. Watch `min_reward` / `max_reward` for a distribution drifting fa
 
 ## Classification
 
-Single-label and multi-label sequence classification, for safety filters, topic routing or detectors.
-Text only.
+Classification trains a single-label or multi-label sequence classifier, for safety filters, topic
+routing or detectors, on text only.
 
 **Data.** A `prompt` conversation or a raw text column named by `text_field`, plus `label`: one value per
 row (string or integer) for single-label, a list for multi-label. The label set comes from the training

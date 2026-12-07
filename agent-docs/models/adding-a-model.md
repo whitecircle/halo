@@ -221,7 +221,7 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
     The expert activation has no such declaration: `_resolve_activation` reads `act_fn` off the expert container, then `hidden_act` off the block, then off its config, and raises when none names one.
 
-    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted, no routing knob is read, and no grad-sync hook registers: FSDP-ignored experts sync in the trainer's post-backward sweep.
+    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted, no routing knob is read, and no grad-sync hook registers: FSDP-ignored experts sync in the trainer's post-backward sweep. Such a family also names the router's attribute on the module holding both in `_SIBLING_ROUTER_ATTR` (Gemma4: `router`), so expert-TP partners route on one copy of its input ([Expert Tensor Parallelism → Forward path](../parallelism/expert-tensor-parallelism.md#forward-path)).
 
 - `_fused_glu_mul`: the single seam for the GLU combine. `_resolve_activation` latches it from the resolved activation.
 

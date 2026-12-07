@@ -8,7 +8,7 @@ stay reproducible. To generate as the model learns, use [Online GRPO (RLVR)](onl
 
 ## Data
 
-Three columns, and **a group is one row**: put every completion of a prompt in the same row. Two rows
+The dataset has three columns, and **a group is one row**: put every completion of a prompt in the same row. Two rows
 that share a prompt are two groups, normalized separately (a singleton normalizes to advantage 0 and
 trains nothing).
 
@@ -18,10 +18,12 @@ trains nothing).
 
 `completions` holds one message list per completion (usually 4–16) and `rewards` one float per
 completion, in the same order. On a multimodal checkpoint the prompt can also hold images, which every
-completion of the group shares. No dataset yet?
+completion of the group shares.
+
+If you have no dataset yet,
 `halo run inference/reward-model/rejection-sample --output_format offline_grpo` generates candidates
-against a served model, scores them with a reward model, and writes this shape. Rows with completions
-but no rewards: `halo run score-offline-grpo <yaml> --input rows.jsonl --output scored.jsonl --answer_field answer`
+against a served model, scores them with a reward model, and writes this shape. For rows with completions
+but no rewards, `halo run score-offline-grpo <yaml> --input rows.jsonl --output scored.jsonl --answer_field answer`
 scores them with the YAML's `rewards` list ([GRPO Rewards](rewards.md)). `--answer_field` names the
 ground-truth column; without it an `accuracy` term is refused before anything is sent, and a judge
 grades with no reference. The command does not resume, so a rerun scores every row again

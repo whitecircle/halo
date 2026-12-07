@@ -415,7 +415,7 @@ These rows run with GC off at `max_length` 8192, 524k tokens (64 rows) per step 
 every batch to `max_length`. Each stage rebuilds the segment markers a model's conv / linear-attention layers
 read (`segment_markers_for`: `seq_idx` for GatedDeltaNet, LFM-2 ShortConv and Nemotron-H's Mamba, `cu_seq_lens` for
 the delta rule) from its microbatch's `position_ids`, as the packing collator builds them for a flattened row.
-Qwen3.5 / 3.6, Qwen3.8-Flash-Next and Nemotron-H thus keep each document of a packed row apart, and GatedDeltaNet
+Qwen3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Nemotron-H thus keep each document of a packed row apart, and GatedDeltaNet
 needs its segment-aware kernels for it, as off PP.
 
 Packing is refused, whatever `allow_cross_document_linear_attention` says, where the layers read no

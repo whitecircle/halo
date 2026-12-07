@@ -519,18 +519,24 @@ tokens, whatever the cause ([Engine reference](../training-methods/async-grpo/ob
 
 **Build gates** (`docker/vllm/verify_image.py`, `docker/vllm/patches/verify_topp_split_guard.py` on
 `halo:vllm-0.32.0` and `docker/vllm/verify_topp_budget_cut.py` on the Inkling 2 tag,
-`docker/vllm/plugins/verify_gptoss_plugins.py`) assert the engine build each tag pins (`vllm.__version__`), that
-Model Runner V2 is the runner the engine starts (the switch on `halo:vllm-0.32.0`; no V1 runner on the Inkling 2
-tag), the patches, the transformers/tokenizers pins,
-the `ncclUniqueId` pickle shim, the weight-transfer wire (init and update request fields, the packed
-chunk boundary, the routes), that `/pause` accepts `mode=keep` and resets the prefix cache under it,
-that split top-p keeps a budget-cut row whole while masking an ordinary row as upstream does,
-that the gpt-oss parser plugins drive Model Runner V2's budget, that `EngineArgs` carries
-`weight_transfer_config` / `enable_return_routed_experts` and `KernelConfig.moe_backend`, and the
-per-family [config-schema parity](#config-schema-parity). On `halo:vllm-0.32.0` a `qwen4_moe` composite
+`docker/vllm/plugins/verify_gptoss_plugins.py`) assert:
+
+- the engine build each tag pins (`vllm.__version__`);
+- that Model Runner V2 is the runner the engine starts (the switch on `halo:vllm-0.32.0`; no V1 runner on the
+  Inkling 2 tag);
+- the patches, the transformers/tokenizers pins and the `ncclUniqueId` pickle shim;
+- the weight-transfer wire (init and update request fields, the packed chunk boundary, the routes);
+- that `/pause` accepts `mode=keep` and resets the prefix cache under it;
+- that split top-p keeps a budget-cut row whole while masking an ordinary row as upstream does;
+- that the gpt-oss parser plugins drive Model Runner V2's budget;
+- that `EngineArgs` carries `weight_transfer_config` / `enable_return_routed_experts` and
+  `KernelConfig.moe_backend`;
+- the per-family [config-schema parity](#config-schema-parity).
+
+On `halo:vllm-0.32.0` a `qwen4_moe` composite
 `config.json` must parse through vLLM's own `ModelConfig` to Flash-Next's config, a per-layer attention geometry and
 Flash-Next's model class, which the registry also serves under the released name; the parity gate holds no Qwen4
-fixture, as it runs on the Inkling 2 tag too. A green build is what proves the server can be synced.
+fixture, as it runs on the Inkling 2 tag too. A green build proves that the server can be synced.
 
 ### Partly loaded layers
 
@@ -1270,7 +1276,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Gemma 4 26B-A4B | `ep1`, EP=2, `ep1` attention LoRA | `ep1`, EP=2, `ep1` attention LoRA |
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
-| Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, measured on `halo:vllm-0.1.dev25249` at TP=2 | refused |
+| Inkling-2-Small | on the 1.3.0 training image: attention and expert LoRA at EP=2 through adapter sync, 16 rounds each against `halo:vllm-0.34.0rc1.dev1133` at TP=2 ([Inkling 2](../models/inkling2.md#measured)) | refused |
 | Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe, GatedDeltaNet targets included, on one trainer rank for 24 steps, 15 with a gradient; under the exam class's own prompt at one question a step, four steps at each of a 768- and a 4,096-token cap and a resume, none with a gradient | refused |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +

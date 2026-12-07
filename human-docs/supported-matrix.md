@@ -1,7 +1,7 @@
 # Supported matrix
 
-What runs, what does not, and what has been validated. The code is the source of
-truth; where a recipe disagrees with this page, this page wins.
+The code is the source of truth; where a recipe disagrees with this page, this
+page wins.
 
 ## Runtime
 

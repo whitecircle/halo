@@ -46,9 +46,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 \
 
 ### Async GRPO with environments for multi-turn tool use
 
-Recipes live at `examples/grpo/environmental/<family>/<backend>/` (`gemma4`, `gptoss`, `qwen3_5`,
-each with `vllm/` and an ep1-only `sglang/`; `inkling2`, `qwen4_exp` and `qwen4` with `vllm/` only); in a
-filename `-lora-`/`-full-` is the adapter and `-ep1`/`-ep2`/`-ep4`/`-ep8` the expert distribution.
+Recipes live at `examples/grpo/environmental/<family>/<backend>/`; which families ship which backend, and what a
+filename's `-lora-`/`-full-` and `-ep<N>` say, is in
+[Shipped recipes](../../agent-docs/training-methods/async-grpo/setup.md#shipped-recipes).
 Start from
 `qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml` (template:
 `environmental-grpo-template.yaml`), `qwen3_5/vllm/qwen3.6-35b-a3b-code-contests-lora-ep1.yaml` for
