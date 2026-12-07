@@ -85,7 +85,17 @@ def main():
     rows = read_rows(args.cases)
     if args.model:
         write_rows(args.predictions, predict(args, rows))
-    grade(rows, read_rows(args.predictions))
+    totals = grade(rows, read_rows(args.predictions))
+    report = {}
+    for group, counts in sorted(totals.items()):
+        n = counts["n"]
+        report[group] = {
+            "n": n,
+            "preferred": counts["preferred"] / n,
+            "feasible": counts["feasible"] / n,
+            "invalid": counts["invalid"] / n,
+        }
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
