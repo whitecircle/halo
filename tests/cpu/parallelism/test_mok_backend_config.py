@@ -696,5 +696,19 @@ def test_a_later_layer_judges_the_larger_of_the_agreed_count_and_its_own(agreed,
         experts(torch.zeros(tokens, 8), torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2), ())
 
 
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
+    """It calls MoK's kernels past ``__call__``, so it hands them the recipe itself."""
+    launched = []
+
+    def apply(x, router_weights, top_experts, capacity, group, num_experts, recipe, *banks):
+        launched.append(recipe)
+        return x
+
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    _experts(1).warm((torch.zeros(4, 8, 16),), 2, mxfp8)
+    assert launched == [mxfp8]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
