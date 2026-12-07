@@ -144,6 +144,14 @@ Docker or Podman daemon it can reach.
 Every request, option, and report is a strictly typed frozen `msgspec.Struct`
 or `StrEnum`.
 
+A relative host path in a request starts from the client's directory,
+`HaloClient(cwd=...)`, which is the process's working directory unless you pass
+one; the CLI always uses the current directory. That holds for the config file,
+`ExplicitEnvFile` (`--env-file`), `LocalRepo` (`--repo`), `ExplicitAwsMount`
+(`--aws`), `ExplicitScratch` (`--scratch`) and the host side of a `BindMount`
+(`--mount`). A relative `--mount` host path is a directory there, never a
+Docker named volume.
+
 ```python
 from pathlib import Path
 import whitehalo as wh

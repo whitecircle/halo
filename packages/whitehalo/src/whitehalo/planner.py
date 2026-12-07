@@ -101,7 +101,7 @@ def _resolve_repo_root(options: ContainerOptions, cwd: Path) -> Path | None:
     if isinstance(options.repo, ImageWorkspace):
         return None
     if isinstance(options.repo, LocalRepo):
-        resolved = options.repo.path.expanduser().resolve()
+        resolved = (cwd / options.repo.path.expanduser()).resolve()
         if not is_halo_repo(resolved):
             raise InvalidRequestError(
                 f"LocalRepo path is not a Halo checkout: {resolved}",
@@ -116,7 +116,7 @@ def _resolve_env_file(options: ContainerOptions, cwd: Path) -> Path | None:
     if isinstance(options.env_file, NoEnvFile):
         return None
     if isinstance(options.env_file, ExplicitEnvFile):
-        resolved = options.env_file.path.expanduser().resolve()
+        resolved = (cwd / options.env_file.path.expanduser()).resolve()
         if not resolved.is_file():
             raise InvalidConfigError(f"Environment file not found: {resolved}")
         return resolved
@@ -125,17 +125,23 @@ def _resolve_env_file(options: ContainerOptions, cwd: Path) -> Path | None:
     return candidate.resolve() if candidate.is_file() else None
 
 
-def _resolve_aws_dir(options: ContainerOptions) -> Path | None:
+def _resolve_aws_dir(options: ContainerOptions, cwd: Path) -> Path | None:
     if isinstance(options.aws, NoAwsMount):
         return None
     if isinstance(options.aws, ExplicitAwsMount):
-        resolved = options.aws.path.expanduser().resolve()
+        resolved = (cwd / options.aws.path.expanduser()).resolve()
         if not resolved.is_dir():
             raise InvalidConfigError(f"AWS directory not found or not a directory: {resolved}")
         return resolved
     assert isinstance(options.aws, AutoAwsMount)
     default = Path.home() / ".aws"
     return default.resolve() if default.is_dir() else None
+
+
+def _resolve_host_mount(mount: BindMount, cwd: Path) -> BindMount:
+    """Join a relative host path to ``cwd``: passed bare, ``docker run -v`` would make it a named volume."""
+    host = mount.host_path.expanduser()
+    return msgspec.structs.replace(mount, host_path=host if host.is_absolute() else (cwd / host).resolve())
 
 
 def _resolve_docker_runtime(
@@ -351,6 +357,7 @@ def _build_container_run_argv(
 def _common_container_env_mounts_devices(
     options: ContainerOptions,
     *,
+    cwd: Path,
     repo_root: Path | None,
     scratch: ScratchVolume | None,
     extra_mounts: tuple[BindMount, ...],
@@ -408,12 +415,12 @@ def _common_container_env_mounts_devices(
     if options.rdma is RdmaMode.EFA:
         env_entries.append(EnvEntry(name="FI_PROVIDER", value="efa"))
 
-    aws_dir = _resolve_aws_dir(options)
+    aws_dir = _resolve_aws_dir(options, cwd)
     if aws_dir is not None:
         mounts.append(BindMount(host_path=aws_dir, container_path=_CONTAINER_AWS_DIR, read_only=True))
 
     mounts.extend(extra_mounts)
-    mounts.extend(options.mounts)
+    mounts.extend(_resolve_host_mount(mount, cwd) for mount in options.mounts)
 
     if rollout_backend is not None:
         env_entries.extend(_ROLLOUT_BACKEND_ENV[rollout_backend])
@@ -531,6 +538,7 @@ def plan_launch(
     engine = _engine_for_mode(mode)
     mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
+        cwd=cwd,
         repo_root=repo_root,
         scratch=scratch,
         extra_mounts=tuple(extra_mounts),
@@ -631,6 +639,7 @@ def plan_run(
     engine = _engine_for_mode(mode)
     mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
+        cwd=cwd,
         repo_root=repo_root,
         scratch=scratch,
         extra_mounts=(),
@@ -714,6 +723,7 @@ def plan_shell(
     engine = _engine_for_mode(mode)
     mounts, env_entries, redacted_names, devices, warnings = _common_container_env_mounts_devices(
         request.container,
+        cwd=cwd,
         repo_root=repo_root,
         scratch=scratch,
         extra_mounts=(),
