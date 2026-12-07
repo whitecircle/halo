@@ -1,8 +1,8 @@
 """Halo-native u2 GD on Modal: Halo ECR image + seeded SFT (no Trainer resume).
 
-Uses ``public.ecr.aws/whitecircle/halo:hopper-1.3.0`` on H100. Shared LoRA
-weights seed the fresh PEFT wrap via ``restore_adapters``; optimizer and
-schedule start from zero for a full 320-step u2 leaf.
+Single-leaf debug launcher. Prefer ``modal_clean_shared_pipeline.py`` for the
+full shared→u1/u2 clean-split train. Uses ``halo:hopper-1.3.0`` on H100; shared
+LoRA seeds a fresh PEFT wrap via ``restore_adapters``.
 
   modal run modal_halo_native_u2_gd.py
 """
@@ -16,6 +16,8 @@ from pathlib import Path
 
 import modal
 
+from modal_support import HALO_ECR_IMAGE, halo_ecr_image, native_runs_volume
+
 APP_NAME = "halo-native-u2-gd"
 LOCAL_ROOT = Path(__file__).resolve().parent
 SHARED = LOCAL_ROOT / "runs" / "adapters" / "cw-stb-shared-256"
@@ -24,35 +26,22 @@ CONFIG = LOCAL_ROOT / "configs" / "cw-stb-u2-halo-modal.yaml"
 SEED_LAUNCHER = LOCAL_ROOT / "halo_sft_seed_adapter.py"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "halo_native_u2_gd"
 
-HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+HALO_IMAGE = HALO_ECR_IMAGE
 SHARED_SRC = "/pkg/adapters/shared"
 SEED_SCRIPT = "/pkg/halo_sft_seed_adapter.py"
 CFG_REMOTE = "/pkg/configs/cw-stb-u2-halo-modal.yaml"
 
-volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
+volume = native_runs_volume()
 
-image = (
-    modal.Image.from_registry(HALO_IMAGE)
-    .entrypoint([])
-    .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
-    .env(
-        {
-            "HALO_IN_CONTAINER": "1",
-            "PYTHONPATH": "/workspace",
-            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "HF_HOME": "/mnt/halo/hf",
-            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
-            "TMPDIR": "/mnt/halo/tmp",
-            "HALO_DATA_ROOT": "/mnt/halo",
-            "HALO_SEED_ADAPTER": SHARED_SRC,
-            "HALO_SFT_SCRIPT": "/workspace/scripts/training/sft.py",
-        }
-    )
-    .add_local_file(str(CONFIG), remote_path=CFG_REMOTE)
-    .add_local_file(str(U2_DATA), remote_path="/pkg/data/train_u2.jsonl")
-    .add_local_file(str(SEED_LAUNCHER), remote_path=SEED_SCRIPT)
-    .add_local_dir(str(SHARED), remote_path=SHARED_SRC)
+image = halo_ecr_image(
+    pythonpath="/workspace",
+    extra_env={"HALO_SEED_ADAPTER": SHARED_SRC},
+    local_dirs=((SHARED, SHARED_SRC),),
+    local_files=(
+        (CONFIG, CFG_REMOTE),
+        (U2_DATA, "/pkg/data/train_u2.jsonl"),
+        (SEED_LAUNCHER, SEED_SCRIPT),
+    ),
 )
 
 app = modal.App(APP_NAME, image=image)

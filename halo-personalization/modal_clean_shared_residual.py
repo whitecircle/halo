@@ -14,28 +14,16 @@ from pathlib import Path
 
 import modal
 
+from modal_support import debian_wsp_image, native_runs_volume
+
 APP_NAME = "halo-clean-shared-residual"
 LOCAL_ROOT = Path(__file__).resolve().parent
 SRC = LOCAL_ROOT / "src"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
-volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
+volume = native_runs_volume()
 
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git")
-    .pip_install(
-        "torch",
-        "transformers>=4.51.0",
-        "peft",
-        "accelerate",
-        "safetensors",
-        "huggingface_hub",
-    )
-    .run_commands("git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights")
-    .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
-    .add_local_dir(str(SRC), remote_path="/pkg/src")
-)
+image = debian_wsp_image(src=SRC)
 
 app = modal.App(APP_NAME, image=image)
 
@@ -48,7 +36,7 @@ def residual_both(
     min_kept: float = 0.70,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.wsp.residual import export_residual_lora  # noqa: PLC0415
+    from halo_pers.wsp.residual import export_residual_lora, residual_gate_fields  # noqa: PLC0415
 
     shared = Path("/mnt/halo/export/cw-stb-shared-clean")
     if not (shared / "adapter_config.json").is_file():
@@ -69,16 +57,7 @@ def residual_both(
             min_kept_at=min_kept,
             gate_rank=gate_rank,
         )
-        out["users"][user] = {
-            "verdict": payload.get("verdict"),
-            "kept_weighted": payload.get("kept_weighted"),
-            "kept_weighted_at": payload.get("kept_weighted_at"),
-            "delta_norm": payload.get("delta_norm"),
-            "gate": payload.get("gate"),
-            "energy": payload.get("energy"),
-            "adapter_out": payload.get("adapter_out"),
-            "rank": payload.get("rank"),
-        }
+        out["users"][user] = residual_gate_fields(payload)
     return out
 
 

@@ -4,6 +4,9 @@ Uses existing ``cw-stb-{shared,u1,u2}`` adapters (GD = continue-from-shared SFT)
 For each user: personalization rates on ``test.jsonl`` + residual SVD energy of
 Δ = merge(user) − merge(shared), and preferred rate of the residual candidate.
 
+Prefer the clean-shared path (``modal_clean_shared_*.py``) for new runs; this job
+keeps the combined GD + residual-of-GD four-way on local ``runs/adapters`` exports.
+
   modal run modal_gd_baseline.py
 """
 
@@ -15,6 +18,8 @@ from pathlib import Path
 
 import modal
 
+from modal_support import debian_wsp_image
+
 APP_NAME = "halo-gd-baseline"
 LOCAL_ROOT = Path(__file__).resolve().parent
 SHARED = LOCAL_ROOT / "runs" / "adapters" / "cw-stb-shared-256"
@@ -24,45 +29,18 @@ CASES = LOCAL_ROOT / "data" / "test.jsonl"
 SRC = LOCAL_ROOT / "src"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "gd_baseline_modal"
 
-USERS = {
-    "u1": U1,
-    "u2": U2,
-}
-
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git")
-    .pip_install(
-        "torch",
-        "transformers>=4.51.0",
-        "peft",
-        "accelerate",
-        "safetensors",
-        "huggingface_hub",
-        "datasets",
-        "trl",
-    )
-    .run_commands("git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights")
-    .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
-    .add_local_dir(str(SRC), remote_path="/pkg/src")
-    .add_local_dir(str(SHARED), remote_path="/pkg/adapters/shared")
-    .add_local_dir(str(U1), remote_path="/pkg/adapters/u1")
-    .add_local_dir(str(U2), remote_path="/pkg/adapters/u2")
-    .add_local_file(str(CASES), remote_path="/pkg/data/test.jsonl")
+image = debian_wsp_image(
+    src=SRC,
+    extra_pip=("datasets", "trl"),
+    local_dirs=(
+        (SHARED, "/pkg/adapters/shared"),
+        (U1, "/pkg/adapters/u1"),
+        (U2, "/pkg/adapters/u2"),
+    ),
+    local_files=((CASES, "/pkg/data/test.jsonl"),),
 )
 
 app = modal.App(APP_NAME, image=image)
-
-
-def _summarize(rows: list[dict]) -> dict:
-    n = len(rows) or 1
-    return {
-        "n": len(rows),
-        "preferred": sum(int(r["preferred"]) for r in rows) / n,
-        "feasible": sum(int(r["feasible"]) for r in rows) / n,
-        "mean_lora_score": sum(float(r["lora_score"]) for r in rows) / n,
-        "invalid": sum(int(r.get("invalid", 0)) for r in rows) / n,
-    }
 
 
 @app.function(gpu="A10G", timeout=90 * 60, memory=32768)
@@ -73,10 +51,13 @@ def gd_baseline(
     min_kept: float = 0.70,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.eval.four_way import summarize_four_way  # noqa: PLC0415
-    from halo_pers.eval.inference import AdapterRunner  # noqa: PLC0415
+    from halo_pers.eval.four_way import grade_arms, run_leaf_four_way, summarize_arm, summarize_four_way  # noqa: PLC0415
     from halo_pers.io import read_jsonl  # noqa: PLC0415
-    from halo_pers.wsp.residual import export_residual_lora, write_matched_random_lora  # noqa: PLC0415
+    from halo_pers.wsp.residual import (  # noqa: PLC0415
+        export_residual_lora,
+        residual_gate_fields,
+        write_matched_random_lora,
+    )
 
     all_cases = read_jsonl("/pkg/data/test.jsonl")
     remote_users = {"u1": "/pkg/adapters/u1", "u2": "/pkg/adapters/u2"}
@@ -84,22 +65,14 @@ def gd_baseline(
 
     for user, adapter in remote_users.items():
         cases = [c for c in all_cases if c.get("user") == user]
-        graded: dict[str, list] = {}
+        gd = run_leaf_four_way(
+            base_model=base_model,
+            shared_adapter="/pkg/adapters/shared",
+            leaf_adapter=adapter,
+            cases=cases,
+            random_dir=Path(f"/tmp/gd_random_{user}"),
+        )
 
-        # baseline / placebo / GD candidate on the base + PEFT
-        arms = {
-            "baseline": (base_model, None),
-            "placebo": (base_model, "/pkg/adapters/shared"),
-            "candidate": (base_model, adapter),
-        }
-        for arm, (model, ad) in arms.items():
-            runner = AdapterRunner(model_name=model, adapter_path=ad)
-            try:
-                graded[arm] = list(runner.predict_cases(cases))
-            finally:
-                runner.close()
-
-        # Residual extract of this GD leaf vs shared (apples-to-apples energy).
         residual = export_residual_lora(
             base_model=base_model,
             shared_adapter="/pkg/adapters/shared",
@@ -110,57 +83,35 @@ def gd_baseline(
             min_kept_at=min_kept,
             gate_rank=gate_rank,
         )
-        gate = residual.get("gate") or {}
-        energy = {
-            "verdict": residual.get("verdict"),
-            "kept_weighted": residual.get("kept_weighted"),
-            "kept_weighted_at": residual.get("kept_weighted_at"),
-            "delta_norm": residual.get("delta_norm"),
-            "gate": gate,
-        }
-
-        # Residual candidate + matched random on merged shared (four-way complete).
+        energy = residual_gate_fields(residual)
         residual_dir = Path(residual["adapter_out"])
         merged = Path(residual["merged_shared"])
         random_dir = Path(f"/tmp/random_{user}_r{rank}")
         if not random_dir.exists():
             write_matched_random_lora(template_adapter=residual_dir, out_dir=random_dir, seed=0)
 
-        residual_graded: dict[str, list] = {}
-        for arm, (model, ad) in {
-            "baseline": (base_model, None),
-            "placebo": (base_model, "/pkg/adapters/shared"),
-            "candidate": (str(merged), str(residual_dir)),
-            "random": (str(merged), str(random_dir)),
-        }.items():
-            runner = AdapterRunner(model_name=model, adapter_path=ad)
-            try:
-                residual_graded[arm] = list(runner.predict_cases(cases))
-            finally:
-                runner.close()
-
-        # GD four-way: random matched to the GD adapter shape on base.
-        gd_random = Path(f"/tmp/gd_random_{user}")
-        if not gd_random.exists():
-            write_matched_random_lora(template_adapter=adapter, out_dir=gd_random, seed=0)
-        runner = AdapterRunner(model_name=base_model, adapter_path=str(gd_random))
-        try:
-            graded["random"] = list(runner.predict_cases(cases))
-        finally:
-            runner.close()
+        residual_graded = grade_arms(
+            cases=cases,
+            arms={
+                "baseline": (base_model, None),
+                "placebo": (base_model, "/pkg/adapters/shared"),
+                "candidate": (str(merged), str(residual_dir)),
+                "random": (str(merged), str(random_dir)),
+            },
+        )
 
         out["users"][user] = {
             "gd": {
                 "adapter": adapter,
-                "arms": {k: _summarize(v) for k, v in graded.items()},
-                "four_way": summarize_four_way(graded),
+                **gd,
             },
             "residual_of_gd_leaf": {
                 "energy": energy,
-                "arms": {k: _summarize(v) for k, v in residual_graded.items()},
+                "arms": {k: summarize_arm(k, v) for k, v in residual_graded.items()},
                 "four_way": summarize_four_way(residual_graded),
             },
         }
+        gate = energy.get("gate") or {}
         out["residual_reference"][user] = {
             "kept_at_16": (energy.get("kept_weighted_at") or {}).get("16"),
             "gate_ok": bool(gate.get("ok")),

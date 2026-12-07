@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 ARMS = ("baseline", "candidate", "placebo", "random")
@@ -38,3 +39,54 @@ def summarize_four_way(
         raise KeyError(f"four_way missing arms: {missing}")
     summaries = {a: summarize_arm(a, graded_by_arm[a]) for a in ARMS}
     return {"summaries": summaries, "verdict": four_way_verdict(summaries)}
+
+
+def grade_arms(
+    *,
+    cases: Sequence[Mapping[str, Any]],
+    arms: Mapping[str, tuple[str, str | None]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Run ``AdapterRunner`` for each arm: name → (model_name, adapter_path|None)."""
+    from halo_pers.eval.inference import AdapterRunner  # noqa: PLC0415
+
+    graded: dict[str, list[dict[str, Any]]] = {}
+    case_list = list(cases)
+    for arm, (model_name, adapter_path) in arms.items():
+        runner = AdapterRunner(model_name=model_name, adapter_path=adapter_path)
+        try:
+            graded[arm] = list(runner.predict_cases(case_list))
+        finally:
+            runner.close()
+    return graded
+
+
+def run_leaf_four_way(
+    *,
+    base_model: str,
+    shared_adapter: Path | str,
+    leaf_adapter: Path | str,
+    cases: Sequence[Mapping[str, Any]],
+    random_dir: Path | str,
+    random_seed: int = 0,
+) -> dict[str, Any]:
+    """Baseline / shared placebo / leaf candidate / matched-random on ``base_model``."""
+    from halo_pers.wsp.residual import write_matched_random_lora  # noqa: PLC0415
+
+    leaf = Path(leaf_adapter)
+    rand = Path(random_dir)
+    if not rand.exists():
+        write_matched_random_lora(template_adapter=leaf, out_dir=rand, seed=random_seed)
+
+    graded = grade_arms(
+        cases=cases,
+        arms={
+            "baseline": (base_model, None),
+            "placebo": (base_model, str(shared_adapter)),
+            "candidate": (base_model, str(leaf)),
+            "random": (base_model, str(rand)),
+        },
+    )
+    return {
+        "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
+        "four_way": summarize_four_way(graded),
+    }
