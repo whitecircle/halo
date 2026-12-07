@@ -196,18 +196,29 @@ def main():
     attn_default = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)
     )
-    # More than one padded row per batch reaches the varlen call.
+    # More than one padded row per batch reaches the varlen call, in both models' forwards.
+    varlen_rows = rows_reach_varlen_kernel(
+        packing=False,
+        padding_free=False,
+        per_device_train_batch_size=training_config.per_device_train_batch_size,
+        per_device_eval_batch_size=evaluation_batch_size(training_config),
+    )
+    dtype = resolve_training_dtype(training_config)
     reject_fa4_varlen_request(
         model_config,
         attn_default,
-        varlen_rows=rows_reach_varlen_kernel(
-            packing=False,
-            padding_free=False,
-            per_device_train_batch_size=training_config.per_device_train_batch_size,
-            per_device_eval_batch_size=evaluation_batch_size(training_config),
-        ),
-        dtype=resolve_training_dtype(training_config),
+        varlen_rows=varlen_rows,
+        dtype=dtype,
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
+    )
+    # The teacher resolves the same request against its own config, under the sinks policy its load takes.
+    reject_fa4_varlen_request(
+        model_config,
+        attn_default,
+        varlen_rows=varlen_rows,
+        dtype=dtype,
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+        checkpoint_config=teacher_config,
     )
     policy = load_policy_model(context, training_config, model_config, args, vlm_run=is_vlm, attn_default=attn_default)
     student_model = policy.model
