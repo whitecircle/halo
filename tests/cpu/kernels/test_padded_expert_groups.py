@@ -147,13 +147,14 @@ def test_a_padded_sort_off_cuda_is_refused():
         sort_routing_by_expert(experts, torch.rand(256, 1), 2, (127, 129), GROUP_ROW_ALIGN)
 
 
-@pytest.mark.parametrize("stray", [-1, 4])
+@pytest.mark.parametrize("stray", [-1, 4, 9])
 def test_a_stray_expert_id_at_ep_size_1_raises_from_the_host_count(stray):
     """The dense sort asserts it on the device; a padded sort sizes itself from this count first."""
     experts = torch.tensor([[0, 3], [stray, 1]])
     with pytest.raises(RuntimeError, match=moe_route_sort.NONLOCAL_EXPERT_ID_MESSAGE):
         moe_route_sort.local_expert_counts(experts, 4)
-    assert moe_route_sort.local_expert_counts(torch.tensor([[0, 3], [3, 1]]), 4) == (1, 1, 0, 2)
+    counts = moe_route_sort.local_expert_counts(torch.tensor([[0, 3], [3, 1]]), 4)
+    assert counts == (1, 1, 0, 2) and all(type(count) is int for count in counts)
 
 
 def test_the_host_count_reads_the_device_once(monkeypatch):
