@@ -56,20 +56,31 @@ def resolve_length_to_context(value: int | None, model: PreTrainedModel, tokeniz
     return context
 
 
+ROW_BUDGET_FIELDS = ("max_prompt_length", "max_completion_length")
+
+
+def _first_bounded(sources, field: str) -> int | None:
+    return next((int(value) for source in sources if is_bounded_length(value := getattr(source, field, None))), None)
+
+
 def bounded_row_length(*sources, one_sided: bool = False) -> int | None:
     """The first bounded ``max_length``, else the prompt plus completion budgets when both exist, else None;
     ``one_sided`` takes a lone bounded half. Several sources because ``trl.GRPOConfig`` declares neither ``max_length``
     nor ``max_prompt_length``, and the scripts carry the latter."""
-
-    def first_bounded(field: str) -> int | None:
-        return next(
-            (int(value) for source in sources if is_bounded_length(value := getattr(source, field, None))), None
-        )
-
-    max_length = first_bounded("max_length")
+    max_length = _first_bounded(sources, "max_length")
     if max_length is not None:
         return max_length
-    prompt, completion = first_bounded("max_prompt_length"), first_bounded("max_completion_length")
+    prompt, completion = (_first_bounded(sources, field) for field in ROW_BUDGET_FIELDS)
     if prompt is None or completion is None:
         return (prompt or completion) if one_sided else None
     return prompt + completion
+
+
+def row_length_field(*sources) -> str:
+    """What :func:`bounded_row_length` reads for these sources, as a message names it: ``max_length`` where it is
+    bounded, or where a source declares it and neither budget is set, else the two budgets."""
+    budgets_unset = all(_first_bounded(sources, field) is None for field in ROW_BUDGET_FIELDS)
+    declared = any(hasattr(source, "max_length") for source in sources)
+    if _first_bounded(sources, "max_length") is not None or (declared and budgets_unset):
+        return "max_length"
+    return " plus ".join(ROW_BUDGET_FIELDS)

@@ -297,7 +297,7 @@ replay and the family's shared expert stay on Halo's path.
   runs them, and the remedy is one group (`expert_parallel_size` at the domain's size, or a job of that many GPUs).
 - **Fixed buffers.** MoK sizes its buffers once and needs the same token count on every rank, so each forward is padded
   to the run's budget rounded up to 512: the trainer's row length (`max_length`, `max_train_row_tokens` for environment
-  GRPO, the prompt plus completion budgets for online GRPO) times the rows of the largest batch among the training
+  GRPO, the prompt plus completion budgets for online and offline GRPO) times the rows of the largest batch among the training
   batch, the evaluation batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`), and the
   reference precompute's under `precompute_ref_log_probs` (`precompute_ref_batch_size`, else the evaluation batch).
   Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch

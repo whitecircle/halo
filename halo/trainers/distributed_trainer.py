@@ -46,7 +46,7 @@ from halo.models.introspection.config_access import (
     set_config_field_run_scoped,
     snapshot_config_fields,
 )
-from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.context_window import bounded_row_length, row_length_field
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -212,8 +212,6 @@ class DistributedTrainerMixin(
     # Rows come from generation, so the config has no ``max_length``: the bound is :meth:`declared_row_length`, and an
     # unbounded one is judged only where the Gin ceiling applies.
     GENERATION_SHAPED_ROWS: ClassVar[bool] = False
-    # The config field ``declared_row_length`` reads, as a refusal names it.
-    ROW_LENGTH_FIELD: ClassVar[str] = "max_length"
     # The loss runs outside the forward with no labels (the GRPO family): no router aux term, no Liger CE.
     POLICY_GRADIENT_LOSS: ClassVar[bool] = False
     SYNCS_TO_EXTERNAL_GENERATOR: ClassVar[bool] = False
@@ -229,6 +227,11 @@ class DistributedTrainerMixin(
         """The longest row one forward carries as the config bounds it, or ``None`` where it does not (the model's
         context window then bounds it); ``sources`` are further objects that carry the bound."""
         return bounded_row_length(training_config, *sources)
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The config field :meth:`declared_row_length` reads, as a refusal names it."""
+        return row_length_field(training_config, *sources)
 
     @classmethod
     def uncounted_row_tokens(cls, training_config, *sources) -> str | None:

@@ -174,8 +174,6 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._configure_score_centering()
         self._configure_loss_forward_weights()
 
-    ROW_LENGTH_FIELD = "max_train_row_tokens"
-
     @classmethod
     def declared_row_length(cls, training_config, *sources) -> int | None:
         """``max_train_row_tokens``: a row over it leaves the batch. The turn and episode budgets bound only what the
@@ -188,6 +186,10 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             ),
             None,
         )
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        return "max_train_row_tokens"
 
     def _configure_rollout_state(self) -> None:
         cfg = self.async_config

@@ -499,7 +499,7 @@ def parallelism_config_from_args(
         lowp=lowp,
         ep_rows_per_device=rows_per_forward,
         ep_declared_max_length=row_length,
-        ep_row_length_field=trainer_cls.ROW_LENGTH_FIELD,
+        ep_row_length_field=trainer_cls.row_length_field(training_config, *row_sources),
     )
     config = ParallelismConfig(**kwargs)
     # An open-ended generation-shaped row has only the context window to be judged by, which every node-local run

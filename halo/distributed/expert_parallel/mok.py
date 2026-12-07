@@ -216,15 +216,18 @@ class MoKExperts:
         capacity = self._ep_config.mok_token_capacity
         carried = self._largest_forward(x, top_experts.shape[1])
         if carried > capacity:
-            field = self._ep_config.mok_budget_field
+            field = self._ep_config.ep_row_length_field
             raise RuntimeError(
                 f"moe_backend='mok' sized its buffers to {capacity} tokens per rank from the run's declared budget "
-                f"({field} x the training batch's rows, or the eval batch's where eval_strategy or eval_on_start "
-                f"schedules an evaluation), but a rank's forward carried {carried}. Raise {field} to the longest row "
-                f"the run feeds, keep an unscheduled evaluation's batch within the training batch's rows, and under "
-                f"packed GRPO lower packed_microbatch_tokens."
+                f"({field} x the rows of the largest batch among training's, a reference precompute's and, where "
+                f"eval_strategy or eval_on_start schedules one, an evaluation's), but a rank's forward carried "
+                f"{carried}. Raise {field} to the longest row the run feeds, keep an unscheduled evaluation's batch "
+                f"within the training batch's rows, and under packed GRPO lower packed_microbatch_tokens."
             )
-        group = self._ep_config.dispatch_ep_group
+        return self._run(x, top_experts, router_weights, banks)
+
+    def _run(self, x, top_experts, router_weights, banks) -> torch.Tensor:
+        capacity, group = self._ep_config.mok_token_capacity, self._ep_config.dispatch_ep_group
         return _MoKFn.apply(x, router_weights, top_experts, capacity, group, self._num_experts, *banks)
 
     def _largest_forward(self, x: torch.Tensor, top_k: int) -> int:
@@ -254,7 +257,8 @@ class MoKExperts:
         with torch.inference_mode(False), torch.enable_grad(), identity_hooks:
             x = torch.zeros(1, self._hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
             experts = torch.arange(top_k, device=device).view(1, top_k) % self._num_experts
-            out = self(x, experts, torch.zeros(1, top_k, device=device), banks)
+            # Past __call__: its count is the group's for the whole forward, and this one token always fits.
+            out = self._run(x, experts, torch.zeros(1, top_k, device=device), banks)
             torch.autograd.grad(out.sum(), x)
 
     def destroy(self) -> None:
