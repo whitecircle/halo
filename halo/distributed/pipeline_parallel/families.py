@@ -18,6 +18,7 @@ from transformers.masking_utils import (
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
 from halo.models.families.qwen4_exp.forwards import document_forwards_installed, document_padding_mask
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import find_attr_name
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
@@ -352,9 +353,9 @@ GLM5_NEXT_PP = PPFamilySpec(
 # The collapse of the four-stream residual, ``hyper_connection_mixer``, is the backbone's only post-layers module
 # (it holds the final norm). Every per-layer input hangs off the layer's own construction-time attributes
 # (``layer_type``, ``ple``) and both mask kinds are one padding mask, so any split offset is exact; the PLE layers
-# re-read the token ids, which reach every stage. Qwen4's backbone is transformers' renamed copy of Flash-Next's.
+# re-read the token ids, which reach every stage.
 QWEN4_EXP_PP = PPFamilySpec(
-    hf_module_names=("Qwen4ExpTextModel", "Qwen4MoeTextModel"),
+    hf_module_names=tuple(classes.model.__name__ for classes in FLASH_NEXT_CLASS_SETS),
     final_norm_attrs=("hyper_connection_mixer",),
     layer_types_rebase_safe=True,
     stream_forward=qwen4_exp_stream_forward,
