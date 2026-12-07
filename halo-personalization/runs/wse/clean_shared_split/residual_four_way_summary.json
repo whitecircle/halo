@@ -1,0 +1,48 @@
+{
+  "u1": {
+    "gate": {
+      "ok": true,
+      "rank": 16,
+      "min_kept": 0.7,
+      "kept": 0.7669,
+      "reason": "pass"
+    },
+    "kept_at_16": 0.7669,
+    "reused_volume_export": false,
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.125,
+      "candidate": 1.0,
+      "random": 0.125
+    },
+    "four_way": {
+      "beats_baseline": true,
+      "beats_placebo": true,
+      "beats_random": true,
+      "ok": true
+    }
+  },
+  "u2": {
+    "gate": {
+      "ok": true,
+      "rank": 16,
+      "min_kept": 0.7,
+      "kept": 0.7814,
+      "reason": "pass"
+    },
+    "kept_at_16": 0.7814,
+    "reused_volume_export": false,
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.0625,
+      "candidate": 1.0,
+      "random": 0.0625
+    },
+    "four_way": {
+      "beats_baseline": true,
+      "beats_placebo": true,
+      "beats_random": true,
+      "ok": true
+    }
+  }
+}
