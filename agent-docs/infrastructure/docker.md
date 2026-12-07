@@ -14,7 +14,7 @@ Release images are published to Amazon ECR Public under `public.ecr.aws/whitecir
 ([Building](#building)) under these local names. A published image holds its release's dependencies, so it runs
 the checkout of its own release tag, and a checkout of `main` needs an image built from it. The images are
 x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does not provide.
-Build the Inkling 2 image locally for this checkout; its new pin is not yet published.
+Inkling 2's server image is published under its moving tag, `vllm-0.34.0rc1.dev1133`.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
 tiers run on 580.159.03), and the NVIDIA Container Toolkit.
@@ -126,9 +126,10 @@ docker run -d --rm --name <job> \
 | uv 0.10.x, AWS CLI v2, bubblewrap (Claude Code via `INSTALL_CLAUDE_CODE=1`, off by default) | Yes | Yes |
 
 `TARGET_GPU` writes the build's CUDA arch list to `/etc/cuda_arch`: `9.0` for Hopper, `10.0+PTX` for
-Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`;
-it is not an image `ENV`, and only the login shell re-exports it (`.bashrc`), so a bare
-`docker run ... python` sees it unset. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
+Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`.
+The image's `ENV` keeps the base's `TORCH_CUDA_ARCH_LIST=7.5 8.0 8.6 9.0 10.0 12.0+PTX`, which a bare
+`docker run ... python` and a `bash -lc` job see: `.bashrc` re-exports `/etc/cuda_arch` only in an
+interactive shell. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
 does not bound the kernels Halo runs). `transformer_engine` is uninstalled.
 
 On Blackwell FA4 is the auto-selected attention and FA2 stays available
@@ -282,7 +283,7 @@ Prebuilt images live on Amazon ECR Public:
 ```bash
 docker pull public.ecr.aws/whitecircle/halo:blackwell     # or :hopper
 docker pull public.ecr.aws/whitecircle/halo:vllm-0.32.0
-make build-vllm-inkling2   # Inkling 2's new pin is not yet published
+docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133   # Inkling 2
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
@@ -323,8 +324,8 @@ docker logs <container_id>                 # view job logs
 docker system prune -a                     # free disk on "no space left"
 ```
 
-The FA3 line is Hopper-only. DeepEP imports only with `--gpus`: a runtime DeepEP import error usually
-means the container ran without `--gpus all`. Containers carry no AWS credentials; mount
+The FA3 line is Hopper-only. `import deep_ep` loads its extension without a GPU as well, so the line proves
+the build, not the device; DeepEP's kernels run only with `--gpus`. Containers carry no AWS credentials; mount
 `-v ~/.aws:/root/.aws` for S3 and re-run `aws sso login` on the host after an `SSOTokenLoadError`
 ([AWS Auth](aws-auth.md)).
 
