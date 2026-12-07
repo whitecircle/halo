@@ -354,7 +354,10 @@ def test_dequantize_true_in_config_json_is_the_remedy_the_fp8_refusal_names(bf16
     config.json: with "dequantize": true written there, an even block grid loads as the block-wise dequantization."""
     source, reference = bf16_checkpoint
     path = requantize_checkpoint(source, str(tmp_path / "fp8"), FINEGRAINED_FP8_CONFIG, finegrained_fp8)
-    with pytest.raises(ValueError, match=r'Or add "dequantize": true to the quantization_config in its config\.json'):
+    with pytest.raises(
+        ValueError,
+        match=r'Or add "dequantize": true to the quantization_config in its config\.json.*casts any other by value',
+    ):
         _load_whole(path)
     config_file = os.path.join(path, "config.json")
     with open(config_file) as handle:

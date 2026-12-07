@@ -218,7 +218,8 @@ def reject_undecodable_quantization(
     whose packed storage the run keeps; MXFP4 on a family whose spec sets ``lazy_decodes_mxfp4``, under ``dequantize``
     on a load by path; ModelOpt where a transformers conversion for the family dequantizes the experts; and fine-grained
     FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid must tile every fp8 tensor
-    of the local files."""
+    of the local files. That FP8 route checks the grid alone, not that transformers' conversion pairs each fp8 tensor
+    with its scale."""
     claim = find_quantization_claim(model_name_or_path, config=config, revision=revision)
     if claim is None:
         return
@@ -236,7 +237,10 @@ def reject_undecodable_quantization(
                 f"float8 weights a cast or an optimizer reads by value, and elsewhere it dequantizes them with a block "
                 f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY} "
                 f'Or add "dequantize": true to the quantization_config in its config.json, and a whole-model load '
-                f"dequantizes it once this check finds its block grid even."
+                f"dequantizes it once this check finds its block grid even. That check reads the grid alone: "
+                f"transformers decodes only an fp8 weight its conversion pairs with a scale and casts any other by "
+                f"value with no error (a fused expert bank, a weight a family conversion renames apart from its scale), "
+                f"so load a MoE release through its converter or its BF16 sibling."
             )
         if model_name_or_path is None:
             return

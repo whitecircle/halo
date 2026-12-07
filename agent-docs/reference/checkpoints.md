@@ -622,7 +622,7 @@ quantized input or base on the same claim before it reads a tensor.
 | `bitsandbytes` | loads packed (`Params4bit`), as QLoRA does |
 | `mxfp4` on gpt-oss (`lazy_decodes_mxfp4`) | the lazy loaders decode the experts to bf16; a whole-model load does under `dequantize: true`, which `from_pretrained_verified` passes when the call names no `quantization_config` |
 | `modelopt` where a transformers conversion dequantizes the experts (Inkling-2-Mini) | loads as bf16 |
-| `fp8` (fine-grained) under `dequantize: true`, the caller's (the DeepSeek-V4 converter) or else its `config.json`'s | loads as bf16 once the block grid tiles every fp8 tensor; a dimension neither one block nor a block multiple is refused, as transformers' dequantizer would scale its blocks off by the tail |
+| `fp8` (fine-grained) under `dequantize: true`, the caller's (the DeepSeek-V4 converter) or else its `config.json`'s | loads as bf16 once the block grid tiles every fp8 tensor; a dimension neither one block nor a block multiple is refused, as transformers' dequantizer would scale its blocks off by the tail. The check reads the grid alone: transformers decodes only an fp8 `weight` its conversion pairs with a scale and casts any other by value with no error. A fused fp8 expert bank loads so, and so do Step-3.7-Flash-FP8's `down_proj` banks, which its conversion renames apart from their scales (off by a factor of about 2,200 on a tiny model in that layout). Load such a release's BF16 sibling |
 
 Everything else is refused with its cause. `modelopt` anywhere else: transformers has no ModelOpt quantizer, skips the
 scheme and casts every code by value into the bf16 parameters, dropping the scales; for a family with
