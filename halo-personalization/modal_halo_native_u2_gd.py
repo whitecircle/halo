@@ -77,9 +77,26 @@ def _wrap_shared_as_halo_resume(src: Path, dst: Path) -> None:
         if not path.is_file():
             raise FileNotFoundError(f"shared adapter missing {path}")
         shutil.copy2(path, dst / name)
-    (dst / "trainer_state.json").write_text(
-        json.dumps({"global_step": 0, "epoch": 0.0, "log_history": []}, indent=2) + "\n"
-    )
+    # transformers compare_trainer_and_checkpoint_args divides train_batch_size by n_gpu.
+    state = {
+        "epoch": 0.0,
+        "global_step": 0,
+        "max_steps": 320,
+        "logging_steps": 1,
+        "eval_steps": 500,
+        "save_steps": 320,
+        "train_batch_size": 1,
+        "num_train_epochs": 1,
+        "num_input_tokens_seen": 0,
+        "total_flos": 0.0,
+        "log_history": [],
+        "best_metric": None,
+        "best_model_checkpoint": None,
+        "is_local_process_zero": True,
+        "is_world_process_zero": True,
+        "is_hyper_param_search": False,
+    }
+    (dst / "trainer_state.json").write_text(json.dumps(state, indent=2) + "\n")
 
 
 @app.function(
