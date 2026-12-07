@@ -119,6 +119,16 @@ shows it to anyone who can reach the daemon.
 fails the first command that needs the engine with exit code 2. `probe-server`,
 `version`, `schema` and all commands inside a Halo container never read them.
 
+With `--engine auto`, the default, whitehalo takes `DOCKER_HOST` or the active
+Docker context first, then a Docker socket that accepts a connection. Podman
+comes next: `CONTAINER_HOST`, a Podman socket that accepts a connection or
+refuses your user, or the daemonless `podman` CLI on a host with no `docker`
+CLI. A Docker socket file that nothing listens on, such as one a stopped daemon
+left behind, or one your user may not open, is used only when none of these is
+found, so the error names that daemon or the missing permission.
+`--engine docker` follows the same order without the Podman step, and
+`WHITEHALO_ENGINE=docker` or `podman` turns `auto` into that engine.
+
 A dry run that cannot reach the engine still prints a plan, with a warning. A
 real run asks the engine whether it needs `--runtime nvidia`, whether it is
 rootless and which image tag it holds, so its command may differ.
