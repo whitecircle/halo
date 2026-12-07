@@ -1,5 +1,5 @@
-# Halo-native GD leaf: continue shared LoRA on u2 (Modal mounts under /pkg and /mnt/halo).
-# Launch inside Halo image: halo launch sft halo-personalization/configs/cw-stb-u2-halo-modal.yaml
+# Halo-native GD leaf: shared LoRA as weight init only (no Trainer resume).
+# Seed via HALO_SEED_ADAPTER + halo_sft_seed_adapter.py; optimizer starts fresh.
 model_name_or_path: Qwen/Qwen3-0.6B
 dataset:
 - /pkg/data/train_u2.jsonl
@@ -47,6 +47,3 @@ padding_free: false
 save_strategy: steps
 seed: 31
 save_steps: 320
-# PEFT-only shared adapter wrapped at launch with trainer_state.json (Halo completeness gate).
-resume_from_checkpoint: /mnt/halo/inputs/shared-resume
-allow_optimizer_warm_restart: true
