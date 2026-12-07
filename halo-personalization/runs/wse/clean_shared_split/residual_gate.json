@@ -1,0 +1,78 @@
+{
+  "users": {
+    "u1": {
+      "verdict": "likely",
+      "kept_weighted": 0.7544104360238565,
+      "kept_weighted_at": {
+        "1": 0.3289,
+        "4": 0.6363,
+        "16": 0.7669,
+        "64": 0.7995,
+        "256": 0.887,
+        "512": 0.9526,
+        "1024": 1.0
+      },
+      "delta_norm": 2.2612,
+      "gate": {
+        "ok": true,
+        "rank": 16,
+        "min_kept": 0.7,
+        "kept": 0.7669,
+        "reason": "pass"
+      },
+      "energy": {
+        "kept_weighted_at": {
+          "1": 0.3289,
+          "4": 0.6363,
+          "16": 0.7669,
+          "64": 0.7995,
+          "256": 0.887,
+          "512": 0.9526,
+          "1024": 1.0
+        },
+        "kept_weighted": 0.7544104360238565,
+        "delta_norm": 2.2612,
+        "verdict": "likely"
+      },
+      "adapter_out": "/tmp/residual_u1/residual_r8",
+      "rank": 8
+    },
+    "u2": {
+      "verdict": "likely",
+      "kept_weighted": 0.7695585743535833,
+      "kept_weighted_at": {
+        "1": 0.3456,
+        "4": 0.6499,
+        "16": 0.7814,
+        "64": 0.8121,
+        "256": 0.8942,
+        "512": 0.9557,
+        "1024": 1.0
+      },
+      "delta_norm": 2.3365,
+      "gate": {
+        "ok": true,
+        "rank": 16,
+        "min_kept": 0.7,
+        "kept": 0.7814,
+        "reason": "pass"
+      },
+      "energy": {
+        "kept_weighted_at": {
+          "1": 0.3456,
+          "4": 0.6499,
+          "16": 0.7814,
+          "64": 0.8121,
+          "256": 0.8942,
+          "512": 0.9557,
+          "1024": 1.0
+        },
+        "kept_weighted": 0.7695585743535833,
+        "delta_norm": 2.3365,
+        "verdict": "likely"
+      },
+      "adapter_out": "/tmp/residual_u2/residual_r8",
+      "rank": 8
+    }
+  }
+}

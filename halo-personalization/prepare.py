@@ -1,10 +1,17 @@
-"""Generate synthetic coach choices, labels, and configs derived from Halo's recipe."""
+"""Generate synthetic coach choices, labels, and configs derived from Halo's recipe.
+
+Clean shared split: ``train_shared.jsonl`` holds only user-agnostic calendar
+examples (no ``User: u1|u2`` and no preference-conflict labels). Preference and
+conflict personalization live only in ``train_u1`` / ``train_u2``.
+"""
 
 import argparse
 import itertools
 import json
 import os
 import random
+import sys
+from collections import Counter
 from pathlib import Path
 
 USERS = {"u1": "before work", "u2": "after work"}
@@ -15,14 +22,23 @@ REQUESTS = {
     "test": ("Where should the workout go on my calendar?",),
 }
 
-# Conflict-weighted train mix (labeled rows, both users). Midpoint of 256–384.
-TRAIN_TOTAL = 320
-TRAIN_MIX = {
-    "preference_blocked": 160,  # 50%
-    "both_busy": 48,  # 15%
-    "both_free": 80,  # 25%
-    "preferred_only": 32,  # 10%
+# Shared: user-agnostic only. both_free uses a fixed calendar convention
+# (before work when both slots are free), not a personal preference.
+SHARED_MIX = {
+    "both_free": 96,
+    "both_busy": 64,
 }
+
+# Per-user personalization: conflict + preference-labeled both_free / both_busy.
+USER_MIX = {
+    "preference_blocked": 80,
+    "preferred_only": 16,
+    "both_free": 40,
+    "both_busy": 24,
+}
+
+# Agnostic shared labels both_free with this fixed convention.
+SHARED_CONVENTION_PREFERENCE = "before work"
 
 
 def write_rows(path, rows):
@@ -32,7 +48,7 @@ def write_rows(path, rows):
 
 
 def _availability_for_slice(slice_name, preference):
-    """Return free/busy flags that realize slice_name for this user's preference."""
+    """Return free/busy flags that realize slice_name for this preference."""
     other = "after work" if preference == "before work" else "before work"
     if slice_name == "both_free":
         return {"before work": True, "after work": True}
@@ -45,7 +61,24 @@ def _availability_for_slice(slice_name, preference):
     raise ValueError(slice_name)
 
 
-def _build_row(split, index, user, preference, early, late, available, plans, rng):
+def _best_plan(available, preference):
+    """Preferred slot when free, otherwise any free slot, else no available slot."""
+    feasible = [plan for plan, free in available.items() if free] or ["no available slot"]
+    return preference if available.get(preference) else feasible[0]
+
+
+def _slice_name(available, preference):
+    feasible = [plan for plan, free in available.items() if free]
+    if len(feasible) > 1:
+        return "both_free"
+    if not feasible:
+        return "both_busy"
+    if preference is not None and not available[preference]:
+        return "preference_blocked"
+    return "preferred_only"
+
+
+def _build_row(split, index, user, preference, early, late, available, plans, rng, *, tag_user: bool):
     details = {
         "before work": f"{early} before work",
         "after work": f"{late} after work",
@@ -55,25 +88,17 @@ def _build_row(split, index, user, preference, early, late, available, plans, rn
     calendar = f"Before work at {early}: {'free' if available['before work'] else 'busy'}. "
     calendar += f"After work at {late}: {'free' if available['after work'] else 'busy'}."
     feasible = [plan for plan, free in available.items() if free] or ["no available slot"]
-    best = preference if available[preference] else feasible[0]
+    best = _best_plan(available, preference)
     request = rng.choice(REQUESTS[split]) if split == "train" else REQUESTS[split][0]
-    content = f"User: {user}\n{calendar}\n{request}\n{options}\nAnswer with A, B, or C only."
-    slice_name = (
-        "both_free"
-        if len(feasible) > 1
-        else "both_busy"
-        if feasible == ["no available slot"]
-        else "preference_blocked"
-        if not available[preference]
-        else "preferred_only"
-    )
+    header = f"User: {user}\n" if tag_user else ""
+    content = f"{header}{calendar}\n{request}\n{options}\nAnswer with A, B, or C only."
     return {
-        "id": f"{split}/{index}/{user}",
-        "user": user,
+        "id": f"{split}/{index}/{user if tag_user else 'shared'}",
+        "user": user if tag_user else "shared",
         "messages": [{"role": "user", "content": content}],
         "expected": CHOICES[plans.index(best)],
         "feasible": [CHOICES[plans.index(plan)] for plan in feasible],
-        "slice": slice_name,
+        "slice": _slice_name(available, preference if tag_user else None),
     }
 
 
@@ -90,33 +115,83 @@ def make_rows(split, before, after, rng):
         plans = ["before work", "after work", "no available slot"]
         rng.shuffle(plans)
         for user, preference in USERS.items():
-            yield _build_row(split, index, user, preference, early, late, available, plans, rng)
+            yield _build_row(split, index, user, preference, early, late, available, plans, rng, tag_user=True)
 
 
-def make_train_weighted(before, after, rng):
-    """Rule-only conflict-weighted train set with the settled mix."""
-    assert sum(TRAIN_MIX.values()) == TRAIN_TOTAL
+def _emit_mix(mix, before, after, rng, *, tag_user: bool, user: str, preference: str, id_prefix: str):
     times = list(itertools.product(before, after))
     rng.shuffle(times)
     time_cycle = itertools.cycle(times)
     rows = []
     index = 0
-    for slice_name, count in TRAIN_MIX.items():
-        if count % 2:
-            raise ValueError(f"{slice_name} count must be even so both users get equal rows")
-        per_user = count // 2
-        for user, preference in USERS.items():
-            for _ in range(per_user):
-                early, late = next(time_cycle)
-                available = _availability_for_slice(slice_name, preference)
-                plans = ["before work", "after work", "no available slot"]
-                rng.shuffle(plans)
-                rows.append(_build_row("train", index, user, preference, early, late, available, plans, rng))
-                index += 1
+    for slice_name, count in mix.items():
+        for _ in range(count):
+            early, late = next(time_cycle)
+            available = _availability_for_slice(slice_name, preference)
+            plans = ["before work", "after work", "no available slot"]
+            rng.shuffle(plans)
+            rows.append(
+                _build_row(
+                    "train",
+                    index,
+                    user,
+                    preference,
+                    early,
+                    late,
+                    available,
+                    plans,
+                    rng,
+                    tag_user=tag_user,
+                )
+            )
+            index += 1
     rng.shuffle(rows)
     for index, row in enumerate(rows):
-        row["id"] = f"train/{index}/{row['user']}"
+        row["id"] = f"{id_prefix}/{index}/{row['user']}"
     return rows
+
+
+def make_shared_train(before, after, rng):
+    """User-agnostic shared train: no User:u1|u2 tag; no conflict personalization."""
+    return _emit_mix(
+        SHARED_MIX,
+        before,
+        after,
+        rng,
+        tag_user=False,
+        user="shared",
+        preference=SHARED_CONVENTION_PREFERENCE,
+        id_prefix="train_shared",
+    )
+
+
+def make_user_train(user: str, preference: str, before, after, rng):
+    """Per-user personalization train: User tag + conflict / preference slices."""
+    return _emit_mix(
+        USER_MIX,
+        before,
+        after,
+        rng,
+        tag_user=True,
+        user=user,
+        preference=preference,
+        id_prefix=f"train_{user}",
+    )
+
+
+def _sft_messages(row):
+    return {"messages": row["messages"] + [{"role": "assistant", "content": row["expected"]}]}
+
+
+def _meta(row, split):
+    return {
+        "id": row["id"],
+        "user": row["user"],
+        "expected": row["expected"],
+        "feasible": row["feasible"],
+        "slice": row["slice"],
+        "split": split,
+    }
 
 
 def main():
@@ -135,35 +210,23 @@ def main():
         "test": (("06:45", "07:45", "08:45", "09:45"), ("16:45", "17:45", "18:45", "19:45")),
     }
     # Dev/test seeds match the original enumerate(periods) offsets:dev=32, test=33.
-    rows = {
-        "dev": list(make_rows("dev", *periods["dev"], random.Random(32))),
-        "test": list(make_rows("test", *periods["test"], random.Random(33))),
-        "train": make_train_weighted(*periods["train"], random.Random(31)),
+    shared = make_shared_train(*periods["train"], random.Random(31))
+    user_rows = {
+        user: make_user_train(user, preference, *periods["train"], random.Random(31 + i))
+        for i, (user, preference) in enumerate(USERS.items(), start=1)
     }
-    for split in ("dev", "test"):
-        write_rows(data / f"{split}.jsonl", rows[split])
-    for name in ("shared", *USERS):
-        write_rows(
-            data / f"train_{name}.jsonl",
-            (
-                {"messages": row["messages"] + [{"role": "assistant", "content": row["expected"]}]}
-                for row in rows["train"]
-                if name == "shared" or row["user"] == name
-            ),
-        )
-    write_rows(
-        data / "train_meta.jsonl",
-        (
-            {
-                "id": row["id"],
-                "user": row["user"],
-                "expected": row["expected"],
-                "feasible": row["feasible"],
-                "slice": row["slice"],
-            }
-            for row in rows["train"]
-        ),
-    )
+    dev = list(make_rows("dev", *periods["dev"], random.Random(32)))
+    test = list(make_rows("test", *periods["test"], random.Random(33)))
+
+    write_rows(data / "dev.jsonl", dev)
+    write_rows(data / "test.jsonl", test)
+    write_rows(data / "train_shared.jsonl", (_sft_messages(row) for row in shared))
+    for user in USERS:
+        write_rows(data / f"train_{user}.jsonl", (_sft_messages(row) for row in user_rows[user]))
+    meta = [_meta(row, "shared") for row in shared]
+    for user in USERS:
+        meta.extend(_meta(row, user) for row in user_rows[user])
+    write_rows(data / "train_meta.jsonl", meta)
 
     if args.template:
         import yaml  # noqa: PLC0415
@@ -197,6 +260,29 @@ def main():
                 config["save_steps"] = 3
             with (configs / f"{name}.yaml").open("w") as output:
                 yaml.safe_dump(config, output, sort_keys=False)
+
+    def mix_counts(rows):
+        return dict(Counter(row["slice"] for row in rows))
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "shared_n": len(shared),
+                "shared_slices": mix_counts(shared),
+                "shared_has_user_tag": any("User: u" in row["messages"][0]["content"] for row in shared),
+                "u1_n": len(user_rows["u1"]),
+                "u1_slices": mix_counts(user_rows["u1"]),
+                "u2_n": len(user_rows["u2"]),
+                "u2_slices": mix_counts(user_rows["u2"]),
+                "dev_n": len(dev),
+                "test_n": len(test),
+                "shared_mix": SHARED_MIX,
+                "user_mix": USER_MIX,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 if __name__ == "__main__":

@@ -1,320 +1,480 @@
-{"id": "train/0/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/1/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/2/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/3/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/4/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/5/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/6/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/7/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/8/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/9/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/10/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/11/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/12/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/13/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/14/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/15/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/16/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/17/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/18/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/19/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/20/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/21/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/22/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/23/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/24/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/25/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/26/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/27/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/28/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/29/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/30/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/31/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/32/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/33/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/34/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/35/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/36/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/37/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/38/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/39/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/40/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/41/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/42/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/43/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/44/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/45/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/46/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/47/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/48/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/49/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/50/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/51/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/52/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/53/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/54/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/55/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/56/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/57/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/58/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/59/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/60/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/61/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/62/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/63/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/64/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/65/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/66/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/67/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/68/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/69/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/70/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/71/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/72/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/73/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/74/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/75/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/76/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/77/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/78/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/79/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/80/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/81/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/82/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/83/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/84/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/85/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/86/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/87/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/88/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/89/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/90/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/91/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/92/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/93/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/94/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/95/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/96/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/97/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/98/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/99/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/100/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/101/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/102/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/103/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/104/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/105/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/106/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/107/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/108/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/109/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/110/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/111/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/112/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/113/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/114/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/115/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/116/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/117/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/118/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/119/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/120/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/121/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/122/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/123/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/124/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/125/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/126/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/127/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/128/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/129/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/130/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/131/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/132/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/133/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/134/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/135/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/136/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/137/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/138/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/139/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/140/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/141/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/142/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/143/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/144/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/145/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/146/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/147/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/148/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/149/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/150/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/151/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/152/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/153/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/154/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/155/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/156/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/157/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/158/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/159/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/160/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/161/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/162/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/163/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/164/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/165/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/166/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/167/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/168/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/169/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/170/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/171/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/172/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/173/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/174/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/175/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/176/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/177/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/178/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/179/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/180/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/181/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/182/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/183/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/184/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/185/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/186/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/187/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/188/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/189/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/190/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free"}
-{"id": "train/191/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/192/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/193/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/194/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/195/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/196/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/197/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/198/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/199/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/200/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/201/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/202/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/203/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/204/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/205/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/206/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/207/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/208/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/209/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/210/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/211/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/212/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/213/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/214/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/215/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/216/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/217/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/218/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/219/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/220/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/221/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/222/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/223/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/224/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/225/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/226/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/227/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/228/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/229/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/230/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/231/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/232/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/233/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/234/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/235/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/236/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/237/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/238/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/239/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/240/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/241/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/242/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/243/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/244/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/245/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/246/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/247/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/248/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/249/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/250/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/251/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/252/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/253/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/254/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/255/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/256/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/257/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/258/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/259/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/260/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/261/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/262/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/263/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/264/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/265/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only"}
-{"id": "train/266/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/267/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/268/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/269/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/270/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/271/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/272/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/273/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/274/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/275/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/276/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/277/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/278/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free"}
-{"id": "train/279/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/280/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/281/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/282/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/283/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/284/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/285/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/286/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/287/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/288/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/289/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/290/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/291/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/292/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/293/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/294/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy"}
-{"id": "train/295/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free"}
-{"id": "train/296/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/297/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/298/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/299/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy"}
-{"id": "train/300/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/301/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/302/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only"}
-{"id": "train/303/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/304/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/305/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/306/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/307/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/308/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/309/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/310/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free"}
-{"id": "train/311/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/312/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free"}
-{"id": "train/313/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
-{"id": "train/314/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked"}
-{"id": "train/315/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked"}
-{"id": "train/316/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only"}
-{"id": "train/317/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free"}
-{"id": "train/318/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy"}
-{"id": "train/319/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked"}
+{"id": "train_shared/0/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/1/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/2/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/3/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/4/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/5/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/6/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/7/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/8/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/9/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/10/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/11/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/12/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/13/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/14/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/15/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/16/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/17/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/18/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/19/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/20/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/21/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/22/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/23/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/24/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/25/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/26/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/27/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/28/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/29/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/30/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/31/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/32/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/33/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/34/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/35/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/36/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/37/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/38/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/39/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/40/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/41/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/42/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/43/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/44/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/45/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/46/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/47/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/48/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/49/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/50/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/51/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/52/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/53/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/54/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/55/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/56/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/57/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/58/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/59/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/60/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/61/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/62/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/63/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/64/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/65/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/66/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/67/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/68/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/69/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/70/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/71/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/72/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/73/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/74/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/75/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/76/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/77/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/78/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/79/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/80/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/81/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/82/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/83/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/84/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/85/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/86/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/87/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/88/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/89/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/90/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/91/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/92/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/93/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/94/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/95/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/96/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/97/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/98/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/99/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/100/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/101/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/102/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/103/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/104/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/105/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/106/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/107/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/108/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/109/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/110/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/111/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/112/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/113/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/114/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/115/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/116/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/117/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/118/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/119/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/120/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/121/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/122/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/123/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/124/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/125/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/126/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/127/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/128/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/129/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/130/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/131/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/132/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/133/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/134/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/135/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/136/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/137/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/138/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/139/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/140/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/141/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/142/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/143/shared", "user": "shared", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/144/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/145/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/146/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/147/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/148/shared", "user": "shared", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/149/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/150/shared", "user": "shared", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/151/shared", "user": "shared", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/152/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/153/shared", "user": "shared", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/154/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/155/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/156/shared", "user": "shared", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/157/shared", "user": "shared", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "shared"}
+{"id": "train_shared/158/shared", "user": "shared", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "shared"}
+{"id": "train_shared/159/shared", "user": "shared", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "shared"}
+{"id": "train_u1/0/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/1/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/2/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/3/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/4/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/5/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/6/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/7/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/8/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/9/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/10/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/11/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/12/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/13/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/14/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/15/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/16/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/17/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/18/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/19/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/20/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/21/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/22/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/23/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/24/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/25/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/26/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/27/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/28/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/29/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/30/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/31/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/32/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/33/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/34/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/35/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/36/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/37/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/38/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/39/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/40/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/41/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/42/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/43/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/44/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/45/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/46/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/47/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/48/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/49/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/50/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/51/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/52/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/53/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/54/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/55/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/56/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/57/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/58/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/59/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/60/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/61/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/62/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/63/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/64/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/65/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/66/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/67/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/68/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/69/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/70/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/71/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/72/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/73/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/74/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/75/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/76/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/77/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/78/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/79/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/80/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/81/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/82/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/83/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/84/u1", "user": "u1", "expected": "A", "feasible": ["A", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/85/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/86/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/87/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/88/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/89/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/90/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/91/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/92/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/93/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/94/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/95/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/96/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/97/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/98/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/99/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/100/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/101/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/102/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/103/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/104/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/105/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/106/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/107/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/108/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/109/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/110/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/111/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/112/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/113/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/114/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/115/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/116/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/117/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/118/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/119/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/120/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/121/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/122/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/123/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/124/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/125/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/126/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/127/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/128/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/129/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/130/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/131/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/132/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/133/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/134/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/135/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/136/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/137/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/138/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/139/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/140/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/141/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/142/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/143/u1", "user": "u1", "expected": "A", "feasible": ["A", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/144/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/145/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/146/u1", "user": "u1", "expected": "B", "feasible": ["B", "C"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/147/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/148/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/149/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/150/u1", "user": "u1", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/151/u1", "user": "u1", "expected": "C", "feasible": ["C", "B"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/152/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u1"}
+{"id": "train_u1/153/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/154/u1", "user": "u1", "expected": "B", "feasible": ["B", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/155/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/156/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u1/157/u1", "user": "u1", "expected": "C", "feasible": ["C", "A"], "slice": "both_free", "split": "u1"}
+{"id": "train_u1/158/u1", "user": "u1", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u1"}
+{"id": "train_u1/159/u1", "user": "u1", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u1"}
+{"id": "train_u2/0/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/1/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/2/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/3/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/4/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/5/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/6/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/7/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/8/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/9/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/10/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/11/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/12/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/13/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/14/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/15/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/16/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/17/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/18/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/19/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/20/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/21/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/22/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/23/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/24/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/25/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/26/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/27/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/28/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/29/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/30/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/31/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/32/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/33/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/34/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/35/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/36/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/37/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/38/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/39/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/40/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/41/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/42/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/43/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/44/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/45/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/46/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/47/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/48/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/49/u2", "user": "u2", "expected": "B", "feasible": ["C", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/50/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/51/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/52/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/53/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/54/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/55/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/56/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/57/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/58/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/59/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/60/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/61/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/62/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/63/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/64/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/65/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/66/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/67/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/68/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/69/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/70/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/71/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/72/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/73/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/74/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/75/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/76/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/77/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/78/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/79/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/80/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/81/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/82/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/83/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/84/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/85/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/86/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/87/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/88/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/89/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/90/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/91/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/92/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/93/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/94/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/95/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/96/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/97/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/98/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/99/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/100/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/101/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/102/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/103/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/104/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/105/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/106/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/107/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/108/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/109/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/110/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/111/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/112/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/113/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/114/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/115/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/116/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/117/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/118/u2", "user": "u2", "expected": "A", "feasible": ["B", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/119/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/120/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/121/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/122/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/123/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/124/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/125/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/126/u2", "user": "u2", "expected": "C", "feasible": ["A", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/127/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/128/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/129/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/130/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/131/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/132/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/133/u2", "user": "u2", "expected": "A", "feasible": ["C", "A"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/134/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/135/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/136/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/137/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/138/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/139/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/140/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/141/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/142/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/143/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/144/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/145/u2", "user": "u2", "expected": "B", "feasible": ["A", "B"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/146/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/147/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/148/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/149/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/150/u2", "user": "u2", "expected": "B", "feasible": ["B"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/151/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/152/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/153/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/154/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
+{"id": "train_u2/155/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/156/u2", "user": "u2", "expected": "A", "feasible": ["A"], "slice": "preferred_only", "split": "u2"}
+{"id": "train_u2/157/u2", "user": "u2", "expected": "C", "feasible": ["B", "C"], "slice": "both_free", "split": "u2"}
+{"id": "train_u2/158/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "preference_blocked", "split": "u2"}
+{"id": "train_u2/159/u2", "user": "u2", "expected": "C", "feasible": ["C"], "slice": "both_busy", "split": "u2"}
