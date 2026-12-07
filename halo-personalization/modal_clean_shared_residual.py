@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 
 import modal
-
 from modal_support import debian_wsp_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-residual"

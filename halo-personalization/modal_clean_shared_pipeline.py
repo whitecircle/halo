@@ -18,7 +18,6 @@ from pathlib import Path
 
 import modal
 import yaml
-
 from modal_support import HALO_ECR_IMAGE, halo_ecr_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-pipeline"

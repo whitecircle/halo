@@ -36,7 +36,7 @@ def main() -> None:
         lr=args.lr,
         seed=args.seed,
     )
-    print(out)
+    sys.stdout.write(f"{out}\n")
 
 
 if __name__ == "__main__":

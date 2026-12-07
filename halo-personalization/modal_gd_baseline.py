@@ -17,7 +17,6 @@ import sys
 from pathlib import Path
 
 import modal
-
 from modal_support import debian_wsp_image
 
 APP_NAME = "halo-gd-baseline"
@@ -51,7 +50,12 @@ def gd_baseline(
     min_kept: float = 0.70,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.eval.four_way import grade_arms, run_leaf_four_way, summarize_arm, summarize_four_way  # noqa: PLC0415
+    from halo_pers.eval.four_way import (  # noqa: PLC0415
+        grade_arms,
+        run_leaf_four_way,
+        summarize_arm,
+        summarize_four_way,
+    )
     from halo_pers.io import read_jsonl  # noqa: PLC0415
     from halo_pers.wsp.residual import (  # noqa: PLC0415
         export_residual_lora,
