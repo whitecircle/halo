@@ -23,7 +23,7 @@ def is_static_fp8_sidecar(name: str) -> bool:
 
 def is_static_fp8_quantization(quantization: dict | None) -> bool:
     """Whether a ``quantization_config`` declares static FP8 as Mistral's releases do: ``quant_method: fp8`` in e4m3
-    with no block grid. The lazy gate and the streaming LoRA merge add the family's ``lazy_decodes_static_fp8``."""
+    with no block grid."""
     quantization = quantization or {}
     return (
         quantization.get("quant_method") == "fp8"

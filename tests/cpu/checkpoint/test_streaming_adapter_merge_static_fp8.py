@@ -4,10 +4,12 @@ cookbook's LoRA recipe trains over. It decodes the base as the bf16 converter (`
 the fold, so an adapter merged over the release writes what the same adapter merged over the converter's bf16 copy
 writes, bit for bit: the same keys and tensors, no scale or activation-scale sidecar, the same ``config.json`` with no
 ``quantization_config``, and a stock load of it builds no quantizer. A release whose scale is missing is refused before
-any write."""
+any write. Only a static-FP8 base of a family the lazy loaders decode takes the decode: another family's release is read
+as stored, and so is a bf16 base of the family."""
 
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 from transformers import Mistral3ForConditionalGeneration
 
+from halo.checkpoint.tools import adapter_stream_merge
 from halo.checkpoint.tools.adapter_stream_merge import merge_adapter_streaming
 from halo.checkpoint.tools.fp8_dequant import run_dequant_conversion, static_fp8_rules
 from halo.kernels.lowp.static_fp8 import is_static_fp8_sidecar
@@ -119,6 +122,42 @@ def test_a_release_with_a_missing_scale_is_refused_before_any_write(bases, adapt
     with pytest.raises(ValueError, match="has no co-located"):
         merge_adapter_streaming(str(_adapter_over(adapter, broken, tmp_path / "adapter")), str(output))
     assert not output.exists()
+
+
+def test_a_static_fp8_base_of_a_family_the_lazy_loaders_do_not_decode_is_not_decoded(
+    bases, adapter, tmp_path, monkeypatch
+):
+    """Without ``lazy_decodes_static_fp8`` on the family's spec the merge reads the base as stored, so the adapter's
+    fp8 projections are packed tensors it refuses to fold into."""
+    release, _ = bases
+    spec = adapter_stream_merge.find_moe_family_spec("mistral3")
+    monkeypatch.setattr(
+        adapter_stream_merge,
+        "find_moe_family_spec",
+        lambda model_type: replace(spec, lazy_decodes_static_fp8=False) if model_type == "mistral3" else None,
+    )
+    output = tmp_path / "merged"
+    with pytest.raises(ValueError, match="stores packed"):
+        merge_adapter_streaming(str(_adapter_over(adapter, release, tmp_path / "adapter")), str(output))
+    assert not output.exists()
+
+
+def test_a_bf16_base_of_the_family_streams_as_stored(bases, adapter, tmp_path):
+    """A base of the family with no ``quantization_config`` takes no decode, so an F32 tensor it stores stays F32."""
+    _, converted = bases
+    base = tmp_path / "base"
+    shutil.copytree(converted, base)
+    norm = None
+    for weights_file in sorted(base.glob("*.safetensors")):
+        state = load_file(weights_file)
+        norm = norm or next((key for key in sorted(state) if key.endswith("post_attention_layernorm.weight")), None)
+        if norm in state:
+            state[norm] = state[norm].float()
+            save_file(state, weights_file, metadata={"format": "pt"})
+    assert norm is not None
+    output = tmp_path / "merged"
+    merge_adapter_streaming(str(_adapter_over(adapter, base, tmp_path / "adapter")), str(output))
+    assert safetensors_state_dict(output)[norm].dtype == torch.float32
 
 
 if __name__ == "__main__":

@@ -122,9 +122,9 @@ def _copy_dequantized_assets(source: str, output_dir: str) -> None:
 
 @dataclass(frozen=True)
 class DequantizedStream:
-    """An fp8 release read as its bf16 conversion, for a tool that writes the tensors itself (the streaming LoRA merge
-    folds an adapter into them). :meth:`open` validates every shard's headers first, as the converter's preflight does,
-    so nothing is written from a release with a missing or misfit scale."""
+    """An fp8 release read as its bf16 conversion, for a tool that writes the tensors itself. :meth:`open` validates
+    every shard's headers first, as the converter's preflight does, so nothing is written from a release with a missing
+    or misfit scale."""
 
     source: str
     rules: DequantRules
@@ -133,9 +133,6 @@ class DequantizedStream:
     @classmethod
     def open(cls, source: str, rules: DequantRules) -> "DequantizedStream":
         return cls(source, rules, _dequantized_output_bytes(source, rules))
-
-    def is_sidecar(self, name: str) -> bool:
-        return self.rules.is_sidecar(name)
 
     def tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         """The converter's stream: the same tensors, keys and order it writes."""

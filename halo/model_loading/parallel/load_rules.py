@@ -119,7 +119,9 @@ def reject_unsupported_model(
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
-        reject_undecodable_quantization(None, config=model_config)
+        # An EP group outside PP loads through the EP loaders, whose lazy path decodes a static-FP8 release; their
+        # whole-model path refuses it in from_pretrained_verified.
+        reject_undecodable_quantization(None, config=model_config, lazy_ep_load=pc.has_ep_group and not pc.is_pp_mode)
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:

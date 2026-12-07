@@ -21,11 +21,7 @@ from halo.checkpoint.reading import (
 )
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
-from halo.kernels.lowp.static_fp8 import (
-    STATIC_FP8_ACTIVATION_SCALE_PATTERN,
-    is_static_fp8_quantization,
-    static_fp8_scale_fits,
-)
+from halo.kernels.lowp.static_fp8 import STATIC_FP8_ACTIVATION_SCALE_PATTERN, static_fp8_scale_fits
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.lazy_safetensors.conversion import FanIn, static_fp8_fanout
@@ -34,11 +30,10 @@ from halo.model_loading.lazy_safetensors.materialization import WeightAction, We
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
-from halo.model_loading.quantization_routes import is_native_mxfp4
+from halo.model_loading.quantization_routes import is_native_mxfp4, is_native_static_fp8
 from halo.models.moe.config_fields import require_expert_count
 from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS
 from halo.models.moe.family_specs import (
-    MoEFamilySpec,
     experts_container_attrs,
     find_moe_family_spec,
     frozen_expert_sidecar_attrs,
@@ -69,12 +64,6 @@ _NESTED_EXPERT_KEY_PATTERN = re.compile(rf"\.(?:{_CONTAINER_ALT})\.[A-Za-z_]\w*\
 LAZY_FAMILY_UNVERIFIED = "lazy_family_unverified"
 LAZY_QUANTIZED = "quantized_checkpoint"
 LAZY_NESTED_EXPERT_KEYS = "lazy_incompatible_expert_layout"
-
-
-def is_native_static_fp8(spec: MoEFamilySpec | None, quantization_config) -> bool:
-    """Whether ``quantization_config`` describes a static-FP8 release, ``quant_method: fp8`` in e4m3 with no block grid,
-    of a family whose spec sets ``lazy_decodes_static_fp8`` (``mistralai/Mistral-Small-4-*``)."""
-    return spec is not None and spec.lazy_decodes_static_fp8 and is_static_fp8_quantization(quantization_config)
 
 
 def static_fp8_release_faults(model_path: str) -> list[str]:
@@ -126,7 +115,7 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     as garbage unseen, except gpt-oss's MXFP4 and Mistral 4's static FP8, which the loaders decode, and a family's
     release layout that ``frozen_quantized_experts`` gives its slots. A static-FP8 release whose headers miss a scale
     or carry one the expert-sharded read cannot slice (:func:`static_fp8_release_faults`), or whose experts are stored
-    per expert, counts as quantized, logged once from the global main process."""
+    per expert, counts as quantized, logged from the global main process."""
     try:
         config = read_checkpoint_config(model_path, missing_ok=True) or {}
     except (OSError, ValueError):

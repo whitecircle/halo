@@ -7,11 +7,14 @@ reading:
   ep2, and with fp32 experts, and consumes every ``_scale_inv`` and activation-scale key,
 - no FP8 quantizer is built, and the loaded config and its save no longer claim FP8,
 - a block grid, another family, a missing or misshapen scale and per-expert expert keys are refused at the gate, and
-  an fp8 expert tensor is refused at the EP patcher.
+  an fp8 expert tensor is refused at the EP patcher,
+- the config-time check admits the release under an EP group outside PP and refuses it everywhere else.
 Tiny random composites on CPU, EP patching stubbed where the load is under test."""
 
 import json
+import re
 import shutil
+from dataclasses import replace
 
 import pytest
 import torch
@@ -25,10 +28,14 @@ from halo.checkpoint.tools.fp8_dequant import run_dequant_conversion, static_fp8
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.lowp.static_fp8 import dequantize_static_fp8
+from halo.model_loading import quantization_routes
 from halo.model_loading.lazy_safetensors.conversion import StaticFp8Decode, static_fp8_fanout
 from halo.model_loading.parallel.ep import load_ep_model_lazy
 from halo.model_loading.parallel.lazy_plan import LAZY_QUANTIZED, lazy_load_blocker
+from halo.model_loading.parallel.load_rules import reject_unsupported_model
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from tests.common.models import TINY_MISTRAL4_CONFIG
+from tests.common.parallelism import make_parallelism_config
 from tests.common.static_fp8 import STATIC_FP8_QUANTIZATION_CONFIG, quantize_static_fp8, write_static_fp8
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES
 
@@ -81,6 +88,14 @@ def test_a_bank_decodes_one_expert_at_a_time_to_the_whole_bank_product(scale_sha
     scale = torch.rand(scale_shape, generator=g) * 0.01 + 1e-3
     whole = (values.float() * scale.squeeze().float().reshape(-1, 1, 1)).to(torch.bfloat16)
     assert _same_bits(dequantize_static_fp8(values, scale, "bank"), whole)
+
+
+@pytest.mark.parametrize("experts", [5, 7])
+def test_a_bank_scale_of_another_expert_count_is_refused(experts):
+    """A per-expert scale one entry short or long of the bank's experts has no expert to pair each entry with."""
+    values = torch.ones(6, 4, 4).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="Unsupported FP8 scale layout for bank"):
+        dequantize_static_fp8(values, torch.ones(experts), "bank")
 
 
 # ---------------------------------------------------------------------------------------------------------- fanout
@@ -350,6 +365,46 @@ def test_per_expert_expert_keys_are_refused_at_the_gate(release, tmp_path):
     if index.exists():
         index.unlink()
     assert lazy_load_blocker(path) == LAZY_QUANTIZED
+
+
+# ---------------------------------------------------------------------------------------------- config-time route
+
+
+_UNDECODED_FP8 = 'no load decodes fine-grained FP8 unless its quantization_config sets "dequantize": true'
+
+
+def _reject_unsupported_model(release: str, **layout) -> None:
+    pc = make_parallelism_config(**{"world_size": 4, "gpus_per_node": 4, **layout})
+    reject_unsupported_model(
+        pc, AutoConfig.from_pretrained(release), sinks_policy=SinksPolicy.NEUTRALIZED, wraps_experts=pc.has_ep_group
+    )
+
+
+@pytest.mark.parametrize("layout", [{"ep_size": 2}, {"expert_tp_size": 2}], ids=["ep2", "etp2"])
+def test_the_config_time_check_admits_the_release_under_an_ep_group(release, layout):
+    _reject_unsupported_model(release, **layout)
+
+
+@pytest.mark.parametrize(
+    "layout", [{}, {"tp_size": 2}, {"pp_size": 2, "ep_size": 2, "gpus_per_node": 2}], ids=["no_ep", "tp2", "pp2_ep2"]
+)
+def test_the_config_time_check_refuses_the_release_without_the_lazy_ep_loader(release, layout):
+    """No EP group, or PP, whose stage loader does not decode it: the run never reads it through the lazy EP loader."""
+    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)):
+        _reject_unsupported_model(release, **layout)
+
+
+def test_the_config_time_check_refuses_the_release_of_a_family_the_lazy_ep_loader_does_not_decode(
+    release, monkeypatch
+):
+    spec = quantization_routes.find_moe_family_spec_for_config(AutoConfig.from_pretrained(release))
+    monkeypatch.setattr(
+        quantization_routes,
+        "find_moe_family_spec_for_config",
+        lambda config: replace(spec, lazy_decodes_static_fp8=False),
+    )
+    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)):
+        _reject_unsupported_model(release, ep_size=2)
 
 
 def test_the_ep_patcher_refuses_an_fp8_expert_tensor():

@@ -368,7 +368,7 @@ def _base_tensors(base_dir: str, decode: DequantizedStream | None = None) -> dic
     sidecar, and every fp8 weight and float tensor at bf16."""
     stored = {}
     for _shard, reader, key in iter_checkpoint_shard_entries(base_dir):
-        if decode is not None and decode.is_sidecar(key):
+        if decode is not None and decode.rules.is_sidecar(key):
             continue
         view = reader.get_slice(key)
         dtype = view.get_dtype()

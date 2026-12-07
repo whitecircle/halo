@@ -36,7 +36,7 @@ Mistral-format copy too.
 Skip this for the layouts below, which all use expert parallelism.
 
 ```bash
-halo run convert-mistral4-bf16 --model_id mistralai/Mistral-Small-4-119B-2603 \
+halo run convert-mistral4-bf16 --model_id /data/models/mistral-small-4-119b \
   --output_dir /data/models/mistral-small-4-119b-bf16
 ```
 

@@ -23,6 +23,7 @@ from halo.checkpoint.reading import (
     read_checkpoint_config,
     resolve_checkpoint_weights,
 )
+from halo.kernels.lowp.static_fp8 import is_static_fp8_quantization
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.families.qwen4_exp.releases import FLASH_NEXT_QUANTIZED_REFUSAL, find_flash_next_classes
 from halo.models.introspection.config_access import config_model_types
@@ -71,6 +72,17 @@ def is_native_mxfp4(spec: MoEFamilySpec | None, quantization_config) -> bool:
     quantizer dequantizes on a whole-model load."""
     return (
         spec is not None and spec.lazy_decodes_mxfp4 and get_quant_method(quantization_config) == _MXFP4_QUANT_METHOD
+    )
+
+
+def is_native_static_fp8(spec: MoEFamilySpec | None, quantization_config) -> bool:
+    """Whether ``quantization_config`` names static FP8 (``fp8`` in e4m3 with no block grid) on a family whose spec sets
+    ``lazy_decodes_static_fp8`` (Mistral Small 4's ``mistralai/Mistral-Small-4-*`` releases), which the lazy EP loader
+    decodes while reading and no whole-model load decodes."""
+    return (
+        spec is not None
+        and spec.lazy_decodes_static_fp8
+        and is_static_fp8_quantization(_settings(quantization_config))
     )
 
 
@@ -211,15 +223,17 @@ def reject_undecodable_quantization(
     quantization_config=None,
     revision: str | None = None,
     trust_remote_code: bool = False,
+    lazy_ep_load: bool = False,
 ) -> None:
     """Refuse, before any weight is read, a load of a checkpoint whose :func:`find_quantization_claim` no declared route
     decodes; ``quantization_config`` is the ``from_pretrained`` argument the load passes, and ``None`` for the path
     judges ``config`` alone. A Qwen3.8-Flash-Next config (Qwen4's included) takes no route. The routes: bitsandbytes,
     whose packed storage the run keeps; MXFP4 on a family whose spec sets ``lazy_decodes_mxfp4``, under ``dequantize``
-    on a load by path; ModelOpt where a transformers conversion for the family dequantizes the experts; and fine-grained
-    FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid must tile every fp8 tensor
-    of the local files. That FP8 route checks the grid alone, not that transformers' conversion pairs each fp8 tensor
-    with its scale."""
+    on a load by path; ModelOpt where a transformers conversion for the family dequantizes the experts; static FP8 on a
+    family whose spec sets ``lazy_decodes_static_fp8``, under ``lazy_ep_load``, a run whose model the lazy EP loader
+    reads; and fine-grained FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid
+    must tile every fp8 tensor of the local files. That FP8 route checks the grid alone, not that transformers'
+    conversion pairs each fp8 tensor with its scale."""
     claim = find_quantization_claim(model_name_or_path, config=config, revision=revision)
     if claim is None:
         return
@@ -230,6 +244,12 @@ def reject_undecodable_quantization(
     if method == _BITSANDBYTES_QUANT_METHOD:
         return
     if method == _FP8_QUANT_METHOD:
+        if (
+            lazy_ep_load
+            and config is not None
+            and is_native_static_fp8(find_moe_family_spec_for_config(config), claim.settings)
+        ):
+            return
         if not _loads_dequantized(claim, quantization_config):
             raise ValueError(
                 f"{name}: {claim.evidence}, and no load decodes fine-grained FP8 unless its quantization_config sets "
