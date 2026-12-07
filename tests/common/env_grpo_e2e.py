@@ -76,6 +76,9 @@ MAX_STEPS = env_int("HALO_TEST_ENV_GRPO_MAX_STEPS", 2)
 ATTN_IMPL = env_str("HALO_TEST_ENV_GRPO_ATTN_IMPL") or None
 TRUST_REMOTE_CODE = env_flag("HALO_TEST_ENV_GRPO_TRUST_REMOTE_CODE", True)
 LORA_TARGETS = [name for name in env_str("HALO_TEST_ENV_GRPO_LORA_TARGETS", "").split(",") if name] or None
+# A family that trains its text tower alone (Qwen4), served as its composite, and reads its tokenizer from a subfolder.
+TEXT_ONLY = env_flag("HALO_TEST_ENV_GRPO_TEXT_ONLY", False)
+TOKENIZER_SUBFOLDER = env_str("HALO_TEST_ENV_GRPO_TOKENIZER_SUBFOLDER") or None
 # Large, since the sync has to move the served weights measurably within MAX_STEPS.
 LEARNING_RATE = 1e-4
 # Steps a prefetch row runs past its prefetch_depth cold rounds.
@@ -575,7 +578,9 @@ def run_env_grpo_e2e(
         checks["expert_lora_etp_refusal_names_expert_tp"] = "expert_tensor_parallel_size > 1" in refusal
         log(f"  expert-LoRA under expert_tp_size={layout.expert_tp_size} refusal: {refusal or '<NOT RAISED>'}")
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name, trust_remote_code=True, **({"subfolder": TOKENIZER_SUBFOLDER} if TOKENIZER_SUBFOLDER else {})
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     if ctx.rank == 0:
@@ -585,7 +590,9 @@ def run_env_grpo_e2e(
             record_budget_acceptance(server_url, model_name, thinking_budget, checks)
     ctx.barrier()
 
-    ensure_model_downloaded(model_name, ctx.rank)
+    # A release that ships its tokenizer in a subfolder (Qwen4) keeps remote code at the root, which no load here runs.
+    if TOKENIZER_SUBFOLDER is None:
+        ensure_model_downloaded(model_name, ctx.rank)
     output_dir = shared_output_dir(ctx) if resume else ctx.output_dir
     environment, dataset = _environment_and_dataset(environment_type, maxrl=maxrl)
     async_config = _async_config(
@@ -615,6 +622,8 @@ def run_env_grpo_e2e(
         attn_implementation=ATTN_IMPL,
         lora_target_modules=LORA_TARGETS,
         trust_remote_code=TRUST_REMOTE_CODE,
+        text_only_model=TEXT_ONLY,
+        tokenizer_subfolder=TOKENIZER_SUBFOLDER,
     )
 
     trainer_kwargs = {

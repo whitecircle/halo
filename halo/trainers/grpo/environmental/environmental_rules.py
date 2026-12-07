@@ -13,9 +13,11 @@ from halo.environments.rollout_config import (
     SGLANG_BACKEND,
     VLLM_BACKEND,
 )
+from halo.models.introspection.config_access import config_model_types
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.grpo.rollout.weight_push import is_composite_served
 
 logger = logging.getLogger(__name__)
 
@@ -417,4 +419,23 @@ def reject_unsupported_routing_replay(
             "which this config never runs (num_iterations=1, aligned accumulation, IS correction "
             "off, beta=0). Enable the IS correction (or beta/num_iterations>1) or set "
             "routing_replay='none'."
+        )
+
+
+def reject_unvalidated_composite_served_modes(config, async_config, *, thinking_cap: bool) -> None:
+    """Refuses, for a text tower its engine serves only inside its composite (:func:`is_composite_served`), each mode no
+    engine run has trained it under: routing replay, whose rows no run has read back from that server (R3) or replayed
+    through the tower (R2), and a thinking budget, which no run has had that server force to a close."""
+    if not is_composite_served(config, async_config.rollout_backend):
+        return
+    modes = [f"routing_replay: {async_config.routing_replay}"] if async_config.routing_replay != "none" else []
+    if thinking_cap:
+        modes.append("a thinking budget (rollout_max_thinking_tokens, or rollout_max_answer_tokens)")
+    if modes:
+        raise ValueError(
+            f"model_type {sorted(config_model_types(config))} trains a text tower its rollout_backend="
+            f"{async_config.rollout_backend!r} server holds only inside the composite checkpoint, and environment GRPO "
+            f"on it has run with neither routing replay nor a thinking budget, so {' and '.join(modes)} would train "
+            f"through a path no run has checked. Set routing_replay: none, and leave rollout_max_thinking_tokens and "
+            f"rollout_max_answer_tokens unset."
         )

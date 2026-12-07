@@ -22,6 +22,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.peft_adapters import lora_fold_targets
 from halo.runtime.collectives import broadcast_from_rank0
+from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.rollout.weight_push import (
     gather_and_send_weights,
     reject_unsyncable_model,
@@ -264,7 +265,11 @@ def _layout_checks(family: str, mode: str, adapters: str, unwrapped, peft_model)
     admitted = []
     for backend in rollout_backends():
         try:
-            reject_unsyncable_model(unwrapped, backend)
+            reject_unsyncable_model(
+                unwrapped,
+                backend,
+                validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
+            )
             admitted.append(backend)
         except ValueError as refusal:
             log(f"  {backend} refuses the sync: {str(refusal).splitlines()[0][:160]}")

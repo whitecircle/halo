@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from typing import Protocol
 
@@ -37,7 +37,12 @@ from halo.models.moe.balancing import (
     resolve_balancing_slot,
 )
 from halo.models.moe.config_fields import has_routed_experts
-from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
+from halo.models.moe.family_specs import (
+    composite_text_layout,
+    find_moe_family_spec,
+    find_moe_family_spec_for_config,
+    moe_family_spellings,
+)
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -301,16 +306,104 @@ def _reject_unquantizable_rollout(config, backend: str, precision: RolloutWeight
         )
 
 
+def is_composite_served(config, backend: str) -> bool:
+    """Whether ``backend``'s engine serves the text tower of ``config`` (``config`` itself where it has none) only inside
+    its composite checkpoint (the client's ``COMPOSITE_SERVED_TOWERS``)."""
+    tower_type = getattr(text_config(config), "model_type", None) if config is not None else None
+    return tower_type in resolve_weight_sync_client(backend).COMPOSITE_SERVED_TOWERS
+
+
+def resolve_served_spelling(config, backend: str) -> Callable[[str], str] | None:
+    """How ``backend``'s server spells each name a push of ``config``'s model sends: as the composite checkpoint does
+    (the family's ``text_only_layout``, else ``model.language_model.``) for a text tower it serves only inside that
+    composite (:func:`is_composite_served`); ``None`` where the model's own names land, a composite's included."""
+    if not is_composite_served(config, backend) or text_config(config) is not config:
+        return None
+    return composite_text_layout(find_moe_family_spec_for_config(config)).to_composite_key
+
+
+def _reject_unvalidated_tower_push(
+    config, backend: str, client_cls, *, adapter_sync: bool, text_only_model: bool, validated_composite_push: bool
+) -> None:
+    """A text tower pushes under its own names unless its engine serves it only inside its composite, whose names the
+    push then spells (:func:`resolve_served_spelling`). Refuses ``text_only_model`` for any other tower, and a
+    composite-served tower where no run validated its push: under ``rollout_adapter_sync``, whose adapters keep the
+    tower's module names, and from a trainer other than environment GRPO's (``validated_composite_push``)."""
+    tower = text_config(config)
+    layout = composite_text_layout(find_moe_family_spec_for_config(config))
+    composite_served = is_composite_served(config, backend)
+    if text_only_model and not composite_served and tower is config:
+        raise ValueError(
+            f"text_only_model: true loads the text tower of a multimodal checkpoint, and this "
+            f"{getattr(config, 'model_type', None)} checkpoint nests no text config, so there is no tower to take. "
+            f"Environment GRPO reads the field only for a tower {client_cls.ENGINE_RELEASE} serves inside its "
+            f"composite alone (COMPOSITE_SERVED_TOWERS: {sorted(client_cls.COMPOSITE_SERVED_TOWERS)}). Set "
+            f"text_only_model: false."
+        )
+    if text_only_model and not composite_served:
+        raise ValueError(
+            f"text_only_model: true loads the {getattr(tower, 'model_type', None)} text tower of this "
+            f"{getattr(config, 'model_type', None)} checkpoint, and the weight sync takes a text-only policy only where "
+            f"{client_cls.ENGINE_RELEASE} serves its tower inside the composite alone (COMPOSITE_SERVED_TOWERS), whose "
+            f"names the push spells. Any other pushes the tower's own names ({layout.tower}*), which a server of the "
+            f"composite never loads ({layout.composite_tower}*), so every update would land nowhere behind a 200. Set "
+            f"text_only_model: false to train the checkpoint's own class, or train offline: offline GRPO needs no "
+            f"server (agent-docs/training-methods/grpo/offline.md)."
+        )
+    if not composite_served:
+        return
+    served_inside = (
+        f"{client_cls.ENGINE_RELEASE} serves the {getattr(tower, 'model_type', None)} text tower only inside its "
+        f"composite checkpoint, under {layout.composite_tower}*"
+    )
+    if adapter_sync:
+        raise ValueError(
+            f"{served_inside}, and rollout_adapter_sync publishes the adapters under the tower's own module names, "
+            f"which no run has spelled as the composite's. Set rollout_adapter_sync: false: the full push folds the "
+            f"adapters into the weights it spells."
+        )
+    if not validated_composite_push:
+        raise ValueError(
+            f"{served_inside}, and environment GRPO's push is the only one into such a server an engine run has "
+            f"validated, spelled as the composite. Train it with environment GRPO (text_only_model: true over the "
+            f"composite release), or offline: offline GRPO needs no server (agent-docs/training-methods/grpo/offline.md)."
+        )
+
+
 def reject_unsyncable_config(
-    config, backend: str, precision: RolloutWeightPrecision = "bf16", *, adapter_sync: bool = False
+    config,
+    backend: str,
+    precision: RolloutWeightPrecision = "bf16",
+    *,
+    adapter_sync: bool = False,
+    text_only_model: bool = False,
+    validated_composite_push: bool = False,
 ) -> None:
     """What ``config`` alone settles, for a script to raise before the load and the server preflights a refused family
-    would pay for first. ``None`` for a config no rank could read, which the trainer's gate still sees as a model.
-    ``adapter_sync`` pushes no base, so a refused family validated as an adapter on ``backend`` passes."""
+    would pay for first. ``None`` for a config no rank could read, which the trainer's gate still sees as a model,
+    unless ``text_only_model`` needs it read. ``adapter_sync`` pushes no base, so a refused family validated as an
+    adapter on ``backend`` passes; ``text_only_model`` loads the text tower of a composite ``config``, and
+    ``validated_composite_push`` names the caller's trainer as one whose push into a composite-served tower ran."""
     if config is None:
+        if text_only_model:
+            raise ValueError(
+                f"text_only_model: true, and no rank could read the checkpoint's config.json, so nothing settles which "
+                f"text tower the load builds, or whether rollout_backend={backend!r} serves it inside a composite whose "
+                f"names the push must spell: a push under the tower's own names into a composite lands nowhere behind a "
+                f"200. Make the config readable (model_revision, a token for a gated repo, a local path), or set "
+                f"text_only_model: false."
+            )
         return
     client_cls = resolve_weight_sync_client(backend)
     _reject_unservable_model_types(config, backend, client_cls)
+    _reject_unvalidated_tower_push(
+        config,
+        backend,
+        client_cls,
+        adapter_sync=adapter_sync,
+        text_only_model=text_only_model,
+        validated_composite_push=validated_composite_push,
+    )
     registry = f"model_type registry for {config.model_type}"
     _reject_refused_families(
         [(registry, cls) for cls in ep_layer_classes_for_config(config)], client_cls, adapter_sync=adapter_sync
@@ -320,13 +413,28 @@ def reject_unsyncable_config(
 
 
 def _reject_engine_fit(
-    model: torch.nn.Module, backend: str, ep_layers: dict[str, EPMoELayerBase], *, adapter_sync: bool
+    model: torch.nn.Module,
+    backend: str,
+    ep_layers: dict[str, EPMoELayerBase],
+    *,
+    adapter_sync: bool,
+    validated_composite_push: bool,
 ) -> None:
-    """Refuses an unservable family, one with a ``weight_sync_refusal``, a stock tree whose experts or spelling no engine
-    layout covers (:func:`_reject_stock_tree`), and one missing a buffer the push must carry."""
+    """Refuses an unservable family, a composite-served tower no run validated the push of
+    (:func:`_reject_unvalidated_tower_push`), one with a ``weight_sync_refusal``, a stock tree whose experts or spelling no
+    engine layout covers (:func:`_reject_stock_tree`), and one missing a buffer the push must carry."""
     client_cls = resolve_weight_sync_client(backend)
     config = getattr(unwrap_framework_wrappers(model), "config", None)
     _reject_unservable_model_types(config, backend, client_cls)
+    if config is not None:
+        _reject_unvalidated_tower_push(
+            config,
+            backend,
+            client_cls,
+            adapter_sync=adapter_sync,
+            text_only_model=False,
+            validated_composite_push=validated_composite_push,
+        )
     families = _named_families(model, ep_layers)
     _reject_refused_families(families, client_cls, adapter_sync=adapter_sync)
     if not ep_layers:
@@ -389,13 +497,21 @@ def _reject_balancing_state(model: torch.nn.Module) -> None:
 
 
 def reject_unsyncable_model(
-    model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision = "bf16", *, adapter_sync: bool = False
+    model: torch.nn.Module,
+    backend: str,
+    precision: RolloutWeightPrecision = "bf16",
+    *,
+    adapter_sync: bool = False,
+    validated_composite_push: bool = False,
 ) -> None:
     """Refuses at construction; structural, so every rank raises alike. ``adapter_sync`` pushes no base, so a refused
-    family validated as an adapter on ``backend`` passes; :func:`pushes_base` holds it to its launch base."""
+    family validated as an adapter on ``backend`` passes; :func:`pushes_base` holds it to its launch base.
+    ``validated_composite_push`` names the caller's trainer as one whose push into a composite-served tower ran."""
     ep_layers = dict(named_ep_layers(model))
     _reject_model_state(model, ep_layers)
-    _reject_engine_fit(model, backend, ep_layers, adapter_sync=adapter_sync)
+    _reject_engine_fit(
+        model, backend, ep_layers, adapter_sync=adapter_sync, validated_composite_push=validated_composite_push
+    )
     config = getattr(unwrap_framework_wrappers(model), "config", None)
     _reject_unquantizable_rollout(config, backend, precision)
     _reject_balancing_state(model)
@@ -413,10 +529,12 @@ class _HubForwarder:
         peft_prefix: str | None,
         guard: DeferredRankFailure,
         fp8_plan: Fp8RolloutPlan | None = None,
+        spelling: Callable[[str], str] | None = None,
     ):
         self._client = client
         self._guard = guard
         self._fp8_plan = fp8_plan
+        self._spelling = spelling
         self._ep_layers = ep_layers
         self._peft_prefix = peft_prefix
         self._held: dict[str, torch.Tensor] = {}
@@ -473,11 +591,14 @@ class _HubForwarder:
     def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            self._client.update_named_param(self._served_name(hub_name), tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
             # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            self._client.update_named_param(self._served_name(sent_name), sent, owned=sent is not tensor)
+
+    def _served_name(self, hub_name: str) -> str:
+        return hub_name if self._spelling is None else self._spelling(hub_name)
 
 
 def _send_ep_expert_weights(
@@ -576,11 +697,13 @@ def gather_and_send_weights(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    spelling: Callable[[str], str] | None = None,
 ) -> None:
     """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
     update. ``fold_adapters=False`` sends the frozen base alone, for an engine that serves the adapters apart.
-    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded."""
+    ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded. ``spelling`` renames each
+    sent name as the server's checkpoint spells it (:func:`resolve_served_spelling`)."""
     # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
     reshard_fsdp2_modules(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
@@ -589,7 +712,9 @@ def gather_and_send_weights(
     ep_layers = dict(named_ep_layers(model))
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
     forwarder = (
-        guard.run(partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan))
+        guard.run(
+            partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan, spelling)
+        )
         if sender
         else None
     )
@@ -626,9 +751,10 @@ def sync_weights_to_client(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    spelling: Callable[[str], str] | None = None,
 ) -> None:
     """COLLECTIVE. Only the forwarding rank (global main, TP rank 0) sends; its missing ``client`` is refused on every
-    rank at the close's verdict."""
+    rank at the close's verdict. ``spelling`` renames each sent name (:func:`resolve_served_spelling`)."""
     forwarding = is_main and is_tp_main
     sender = client if forwarding else None
     flush = DeferredRankFailure("weight-sync flush to the rollout engine")
@@ -637,7 +763,7 @@ def sync_weights_to_client(
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision, spelling=spelling)
     except BaseException:
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
@@ -650,10 +776,17 @@ def sync_weights_to_client(
 
 
 def sync_trainer_weights(
-    trainer, client: WeightSyncSender | None, *, fold_adapters: bool = True, precision: RolloutWeightPrecision = "bf16"
+    trainer,
+    client: WeightSyncSender | None,
+    *,
+    fold_adapters: bool = True,
+    precision: RolloutWeightPrecision = "bf16",
+    backend: str | None = None,
 ) -> None:
-    """COLLECTIVE. ``client`` is the caller's handle on the main process."""
+    """COLLECTIVE. ``client`` is the caller's handle on the main process. ``backend`` is the engine the push goes to,
+    whose server may hold the model's tower under another name (:func:`resolve_served_spelling`)."""
     model = unwrap_framework_wrappers(trainer.model)
+    spelling = resolve_served_spelling(getattr(model, "config", None), backend) if backend is not None else None
     config = trainer.parallelism_config
     is_main = trainer.accelerator.is_main_process
     is_tp_main = (trainer._get_tp_rank() == 0) if config.is_tp_mode else True
@@ -664,7 +797,9 @@ def sync_trainer_weights(
 
     # Every rank waits for the push to land, and a raise must not skip the barrier the peers block in.
     with barrier_on_exit(f"Weight sync at step {trainer.state.global_step}"):
-        sync_weights_to_client(model, client, is_main, is_tp_main, fold_adapters=fold_adapters, precision=precision)
+        sync_weights_to_client(
+            model, client, is_main, is_tp_main, fold_adapters=fold_adapters, precision=precision, spelling=spelling
+        )
 
     if log_memory:
         log_cuda_memory("weight-sync post")

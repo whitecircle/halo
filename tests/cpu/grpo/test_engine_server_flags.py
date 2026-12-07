@@ -230,6 +230,41 @@ def test_each_script_hands_the_preflight_the_scale_start(script):
     assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
 
 
+def test_the_environmental_script_tells_the_preflight_a_tower_is_served_inside_its_composite():
+    """A script that drops the keyword leaves a sharded server unrefused for that push."""
+    requirements = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
+        for node in ast.walk(ast.parse(_ENV_SCRIPT.read_text()))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
+    ]
+    assert [r.get("composite_served") for r in requirements] == [
+        "is_composite_served(model.config, async_config.rollout_backend)"
+    ]
+
+
+@pytest.mark.parametrize("client_cls", [VLLMWeightSyncClient, SGLangWeightSyncClient], ids=["vllm", "sglang"])
+def test_each_client_reads_the_parallel_sizes_it_names(client_cls):
+    """A renamed fact would read as unread, and the multi-rank refusal would pass every server."""
+    assert len(client_cls.MODEL_RANK_FACTS) == 3
+    assert set(client_cls.MODEL_RANK_FACTS) <= set(client_cls.LAUNCH_FACTS)
+
+
+@_ENGINES_FIXTURE
+@pytest.mark.parametrize("axis", ["tp_size", "pp_size", "dp_size"])
+def test_a_multi_rank_server_is_refused_only_for_a_tower_served_inside_its_composite(engine, axis):
+    """Every push spelled as the composite has gone to a server of one rank: a tensor or pipeline split narrows each
+    rank's names, and data-parallel ranks (expert-parallel ones among them) each hold their own copy or slice."""
+    server, client_cls = engine
+    composite_served = {"is_moe": True, "composite_served": True, "model_types": ("qwen4_moe_text",)}
+    server.tp_size = 1
+    _verify(server, client_cls, **composite_served)
+    setattr(server, axis, 2)
+    refusal = r"more than one rank \(\w+ 2\), and every push of a text tower .*qwen4_moe_text"
+    with pytest.raises(ValueError, match=refusal):
+        _verify(server, client_cls, **composite_served)
+    _verify(server, client_cls, is_moe=True)
+
+
 def test_a_report_that_cannot_be_read_does_not_stop_a_vllm_group_forming(caplog):
     """The route is not one a sync needs, so its failure refuses nothing, as in the preflights."""
     server = FakeVLLMServer()

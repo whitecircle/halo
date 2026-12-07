@@ -502,8 +502,12 @@ top-p guard:
 **Build-time source edits** (`docker/vllm/patches/patch_vllm_source.py`, through
 `docker/engine_source_patch.py`, the patcher the SGLang image shares) turn vLLM's harmony pipeline off
 for gpt-oss, point the server log at stderr and move FlashInfer CUTLASS to the back of the unquantized
-MoE backends. Each edit asserts its pre- and post-image; `python3 /opt/halo/patch_vllm_source.py
---verify` re-checks a running container.
+MoE backends. On `halo:vllm-0.32.0` alone, `docker/vllm/patches/patch_vllm_qwen4.py` serves Qwen4's composite release:
+the config parser reads a `qwen4_moe` `config.json` as the Qwen3.8-Flash-Next composite whose classes Qwen4's rename,
+under Flash-Next's model types and architecture, and the registry takes `Qwen4MoeForConditionalGeneration` on that
+model. Every engine choice keyed on either name is then Flash-Next's, and its build fails once vLLM registers the
+released name itself. Each edit asserts its pre- and post-image; `python3 /opt/halo/patch_vllm_source.py --verify`
+(and `patch_vllm_qwen4.py --verify`) re-checks a running container.
 
 **Model Runner V2** is pinned on `halo:vllm-0.32.0` (`VLLM_USE_V2_MODEL_RUNNER=1`) and is the only runner the
 Inkling 2 build ships: it enforces thinking budgets, is the only
@@ -523,8 +527,10 @@ chunk boundary, the routes), that `/pause` accepts `mode=keep` and resets the pr
 that split top-p keeps a budget-cut row whole while masking an ordinary row as upstream does,
 that the gpt-oss parser plugins drive Model Runner V2's budget, that `EngineArgs` carries
 `weight_transfer_config` / `enable_return_routed_experts` and `KernelConfig.moe_backend`, and the
-per-family [config-schema parity](#config-schema-parity). A green build is what proves the server can
-be synced.
+per-family [config-schema parity](#config-schema-parity). On `halo:vllm-0.32.0` a `qwen4_moe` composite
+`config.json` must parse through vLLM's own `ModelConfig` to Flash-Next's config, a per-layer attention geometry and
+Flash-Next's model class, which the registry also serves under the released name; the parity gate holds no Qwen4
+fixture, as it runs on the Inkling 2 tag too. A green build is what proves the server can be synced.
 
 ### Partly loaded layers
 
@@ -599,6 +605,13 @@ model load and the server preflights:
   Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE carry on both engines, as no engine run has validated
   their sync. `rollout_adapter_sync` lifts it on
   the backends the spec lists in `adapter_sync_backends` ([Adapter sync](#adapter-sync)).
+- **A text tower the push does not reach.** A `text_only_model` load of a composite pushes the tower's own names
+  (`model.layers.*`), which the composite the server loads never maps. It passes only where the engine serves that
+  tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on vLLM), and then the push
+  spells each name as the composite does. Such a tower is admitted from environment GRPO alone, the trainer whose push
+  into one ran (`VALIDATED_COMPOSITE_PUSH`), without `rollout_adapter_sync`, routing replay or a thinking budget
+  ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). A `text_only_model` run whose `config.json` no rank can
+  read is refused too.
 - **A stock module tree no engine layout covers**, in three cases:
   - A family with an EP layer but no live one (`use_grouped_gemm: false` at `ep_size: 1`). The experts ship in the
     layout the EP layer's gather emits, and the engine's loader drops the stock tree's fused tensors under module names
@@ -656,6 +669,7 @@ server that does not answer is logged as unread.
 | `VLLM_ENFORCE_STRICT_TOOL_CALLING` on, with a tool-bearing environment | A grammar the trainer's log-probs never see |
 | No tool parser, with a tool-bearing environment (`/server_info` on SGLang, the `400` a tool-bearing request gets on vLLM) | Calls stay text, and every episode scores alike with no error |
 | `routing_replay: rollout` with no `--enable-return-routed-experts`, or with `--enable-torch-compile` | No rows, or corrupt ones |
+| A server on more than one rank (tensor, pipeline or data parallel), for a tower it serves only inside its composite | Every push spelled as the composite has gone to a server of one rank, so nothing shows the names reach each rank's slice or copy of the model |
 | An SGLang server launched with `--max-queued-requests` or `--disaggregation-mode` | A push pauses by re-queuing every running request, which a full queue aborts with a `503`; a disaggregated prefill server keeps its chunked request through the pause, and the cache flush after the update fails |
 | No reasoning parser, with `reasoning_price`, `reasoning_floor`, `carry_reasoning` or a vLLM reasoning cap | A cap answers `400` on every rollout, the price charges nothing, the floor scores maximal under-use |
 | `train_on_sampled_tokens` and a vLLM server whose logprobs carry no `token_id:` entries | Every turn trains on a re-tokenized render |
@@ -718,7 +732,7 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | Laguna (`laguna`) | ✓ | ✗ | SGLang's `load_weights` asserts every routed-expert tensor of every sparse layer per call; vLLM's loader drops the exported balancing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
 | Step-3.7 (`step3p7`, `step3p5`) | ✓ | ✗ | `Step3p5ForCausalLM.load_weights` asserts full parameter coverage per call |
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
-| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✗ | ✗ | neither registers a `qwen4_moe` class; it shares the Qwen3.8-Flash-Next family spec, whose sync it must not borrow |
+| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✗ | SGLang registers no `qwen4_moe` class. vLLM serves the composite release through the image's source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: environment GRPO pushes the tower spelled as the composite ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
@@ -1219,7 +1233,7 @@ A dash is a shape the code admits with no row on that engine.
 **Weight push** (`test_weight_push_exact.py`). A push of the unchanged checkpoint leaves every served
 log-prob bit-identical: dense Qwen3-0.6B plain and at TP=2;
 gpt-oss-20b, every full fine-tuning checkpoint of the second table below and Step-3.7 at `ep1` and `ep2`, on each engine that takes the
-family; on 1.3.0rc2 the tiny Qwen3.8-Flash-Next composite at two ranks on both engines. The Step-3.7 release passes at EP=2 against a vLLM server at TP=2.
+family; on 1.3.0rc2 the tiny Qwen3.8-Flash-Next composite at two ranks on both engines. The Step-3.7 release passes at EP=2 against a vLLM server at TP=2. On the 1.3.1 candidate, Qwen4's tiny composite, pushed from its text tower, passes on vLLM at `ep1`, `ep2` and `ep2 --reach` ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)).
 
 **Async GRPO, full fine-tuning**: vLLM on Qwen3-30B-A3B at 2 ranks and gpt-oss-20b at 4, SGLang on gpt-oss-20b at 2 and
 4, dense rows on Qwen3-0.6B.
@@ -1257,6 +1271,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
 | Inkling-2-Small | on 1.3.0rc2: attention and expert LoRA at EP=2 through adapter sync, measured on `halo:vllm-0.1.dev25249` at TP=2 | refused |
+| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe's GatedDeltaNet targets, four steps with none | refused |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated

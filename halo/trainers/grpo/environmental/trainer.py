@@ -31,6 +31,7 @@ from halo.trainers.grpo.environmental.environmental_rules import (
     reject_unread_grpo_knobs,
     reject_unresolved_forced_closes,
     reject_unsupported_score_centering,
+    reject_unvalidated_composite_served_modes,
     reject_unverified_carried_reasoning,
     reject_vespo_loss,
     reject_whole_trajectory_render_of_rewritten_view,
@@ -112,6 +113,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         "adds Ray-driven multi-turn async rollouts whose generation lengths vary per turn — the "
         "pipeline freezes its boundary activation shape on the first step"
     )
+    VALIDATED_COMPOSITE_PUSH = True
     # Declared so a trainer built without __init__ still reads a value on the tokenize and arm paths.
     _rollout_backend: str | None = None
     _rollout_routing_replay = False
@@ -159,6 +161,11 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         reject_answerless_datasets(self._rollout_env, self.train_dataset, self.eval_dataset)
         reject_inert_reasoning_terms(self.async_config, self._rollout_env, self._level_reasoning_terms)
         self._configure_rollout_state()
+        reject_unvalidated_composite_served_modes(
+            getattr(unwrap_framework_wrappers(self.model), "config", None),
+            self.async_config,
+            thinking_cap=self._any_episode_capped,
+        )
         self._configure_importance_sampling()
         reject_unread_grpo_knobs(self.args)
         self._init_async_state()

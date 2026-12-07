@@ -1,7 +1,8 @@
 # vLLM (CUDA 13) server image for RL rollouts and NCCL weight sync, in two tags from this file:
 #   make build-vllm           halo:vllm-0.32.0         VLLM_ENGINE=release, upstream vllm/vllm-openai:v0.32.0
 #   make build-vllm-inkling2  halo:vllm-0.34.0rc1.dev1133   VLLM_ENGINE=inkling2, pinned vLLM main
-# Every family but Inkling 2 is served from the release tag, and Inkling 2 only from its own. Over the base, each
+# Every family but Inkling 2 is served from the release tag (Qwen4 through a source edit that reads its release as
+# Qwen3.8-Flash-Next's), and Inkling 2 only from its own. Over the base, each
 # tag adds the phased weight-sync protocol the trainer drives, the parser plugins, R3 routed-experts capture
 # (`--enable-return-routed-experts`, needs `--moe-backend triton`), the NCCL wheel at uv.lock's exact pin so both
 # ends load one runtime, and the shared EFA userspace. Serving flags and supported families:
@@ -49,6 +50,10 @@ COPY docker/vllm/patches/vllm_topp_split_guard_patch.py /opt/vllm_patches/
 # Model Runner V2, pinned: it enforces thinking budgets incrementally and is the only runner R3 capture
 # runs on, and pinned it fails at startup on a feature it lacks instead of falling back to the V1 runner.
 ENV VLLM_USE_V2_MODEL_RUNNER=1
+# Qwen4 (qwen4_moe) served on Flash-Next's implementation, whose classes its release renames; the edit stays for
+# `--verify`.
+COPY docker/vllm/patches/patch_vllm_qwen4.py /opt/halo/
+RUN python3 /opt/halo/patch_vllm_qwen4.py
 
 FROM patched-source AS server-inkling2
 

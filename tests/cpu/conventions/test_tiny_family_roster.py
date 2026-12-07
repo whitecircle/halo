@@ -286,6 +286,7 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
         ("muse_glimmer", "sglang"),
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
+        ("qwen4_moe_text", "vllm"),
     }
     for backend in rollout_backends():
         refused = resolve_weight_sync_client(backend).UNSERVABLE_MODEL_TYPES

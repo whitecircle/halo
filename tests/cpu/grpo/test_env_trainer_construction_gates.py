@@ -71,6 +71,7 @@ _INIT_GATES = (
     "reject_unread_grpo_knobs",
     "reject_unsupported_score_centering",
     "reject_unsupported_score_centering_loss",
+    "reject_unvalidated_composite_served_modes",
 )
 
 
@@ -99,6 +100,21 @@ def test_every_gate_is_still_called_from_the_trainers_init():
     called = set().union(*(_called_names(_method_source(name)) for name in _INIT_PHASES))
     missing = [gate for gate in _INIT_GATES if gate not in called]
     assert not missing, f"DistributedAsyncEnvironmentalGRPOTrainer.__init__ no longer calls: {missing}"
+
+
+def test_the_trainer_hands_the_composite_modes_rule_its_policy_and_its_own_thinking_verdict():
+    """The script's check reads the checkpoint config. A trainer built by hand, or from a config the probe missed, has
+    only this one, so a call handing it no config or a fixed verdict admits replay or a budget unchecked."""
+    (call,) = [
+        node
+        for node in ast.walk(_method_source("__init__"))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "reject_unvalidated_composite_served_modes"
+    ]
+    assert [ast.unparse(arg) for arg in call.args] == [
+        "getattr(unwrap_framework_wrappers(self.model), 'config', None)",
+        "self.async_config",
+    ]
+    assert {k.arg: ast.unparse(k.value) for k in call.keywords} == {"thinking_cap": "self._any_episode_capped"}
 
 
 @pytest.mark.parametrize("gate", ["reject_off_policy_mask_threshold", "reject_vespo_loss"])

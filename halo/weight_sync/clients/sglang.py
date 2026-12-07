@@ -169,6 +169,7 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
     )
     TOOL_PARSER_FLAG = "--tool-call-parser (SGLANG_TOOL_PARSER, the family's name where auto cannot read the template)"
     CHAT_TEMPLATE_FLAG = "--chat-template (SGLANG_CHAT_TEMPLATE)"
+    MODEL_RANK_FACTS = ("tp_size", "pp_size", "dp_size")
     LAUNCH_FACTS = {
         name: (name,)
         for name in (

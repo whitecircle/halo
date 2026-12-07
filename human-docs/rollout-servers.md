@@ -47,14 +47,20 @@ To serve a Ministral 3 Hub release, add `--config-format mistral` through
 trainer refuses a window past position 16,384, so cap it with `--max-model-len 16384`
 ([Dense mistral3 towers](../agent-docs/infrastructure/rollout-servers.md#dense-mistral3-towers) ↗).
 
+To serve Qwen4-35B-A3B, point the server at a local copy of the release and add
+`--tokenizer <release>/tokenizer-compat --limit-mm-per-prompt '{"image":0,"video":0}'`
+through `VLLM_EXTRA_ARGS`, at `VLLM_TP=1`. The root tokenizer carries no chat template,
+and the trainer takes a server on one GPU alone, the only shape a push into it has run
+on ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
+
 ### Tool parsers
 
 A wrong tool parser leaves tool calls as plain text, so no tool runs and every
 episode scores alike. A run on a tool-using environment stops by its second round
 holding an unparsed call. Set the parser per family:
 
-- `qwen3_xml`: Qwen3.5/3.6, Qwen3-Coder and Qwen3.8-Flash-Next, which also
-  takes `VLLM_REASONING_PARSER=qwen3`.
+- `qwen3_xml`: Qwen3.5/3.6, Qwen3-Coder, Qwen3.8-Flash-Next and Qwen4-35B-A3B, which
+  also take `VLLM_REASONING_PARSER=qwen3`.
 - `gpt_oss_text`: GPT-OSS, loaded with `VLLM_TOOL_PARSER_PLUGIN`.
 - `glm47`: GLM-4.7-Flash.
 - `gemma4`, `lfm2`, `poolside_v1`, `step3p5`: Gemma 4, LFM-2, Laguna and

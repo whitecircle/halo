@@ -337,7 +337,12 @@ def test_vllm_example_names_a_reasoning_close_its_tokenizer_writes(subtests):
             parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
             if parsed_field(parsed, "rollout_backend") == "sglang":
                 continue
-            tokenizer = load_cached_tokenizer(parsed_field(parsed, "model_name_or_path"), trust_remote_code=True)
+            subfolder = parsed_field(parsed, "tokenizer_subfolder")
+            tokenizer = load_cached_tokenizer(
+                parsed_field(parsed, "model_name_or_path"),
+                trust_remote_code=True,
+                **({"subfolder": subfolder} if subfolder else {}),
+            )
             resolve_reasoning_end_ids(tokenizer, parsed_field(parsed, "rollout_reasoning_end_token"))
 
 

@@ -23,6 +23,8 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, t
 
 _ONLINE = ("scripts/training/grpo/online.py", "max_completion_length: 64\n")
 _ENVIRONMENTAL = ("scripts/training/grpo/environmental.py", "environment_type: react_math\n")
+_ENVIRONMENTAL_TEXT_ONLY = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}text_only_model: true\n")
+_ENVIRONMENTAL_SGLANG = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}rollout_backend: sglang\n")
 _ROUTES = {"nemotron_h": TINY_MOE_FAMILIES["nemotron_h"], "nemotron_h_omni": TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]}
 _REFUSED = sorted(spec.model_types[0] for spec in MOE_FAMILY_SPECS if spec.weight_sync_refusal is not None)
 
@@ -82,13 +84,57 @@ def test_flash_next_passes_the_construction_gate_on_both_engines(model_type, bac
     reject_unsyncable_config(_config(model_type), backend)
 
 
-@pytest.mark.parametrize("script", [_ONLINE, _ENVIRONMENTAL], ids=["online", "environmental"])
-@pytest.mark.parametrize("text_only", [False, True], ids=["composite", "text"])
-def test_the_scripts_refuse_qwen4_before_any_data_or_load(tmp_path, script, text_only):
-    """Qwen4 shares Flash-Next's spec and classes, whose sync both engines take; no engine registers qwen4_moe."""
+@pytest.mark.parametrize("checkpoint", ["composite", "text"])
+def test_sglang_refuses_qwen4_before_any_data_or_load(tmp_path, checkpoint):
+    """Qwen4 shares Flash-Next's spec and classes; SGLang registers no qwen4_moe."""
     config = qwen4_moe_tiny_config()
     with pytest.raises(ValueError, match="registers no qwen4_moe model class"):
-        _run_with_everything_past_the_gate_failing(tmp_path, script, config.text_config if text_only else config)
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, _ENVIRONMENTAL_SGLANG, config.text_config if checkpoint == "text" else config
+        )
+
+
+@pytest.mark.parametrize("checkpoint", ["composite", "text"])
+def test_online_grpo_refuses_qwen4_before_any_data_or_load(tmp_path, checkpoint):
+    """vLLM serves Qwen4's tower inside its composite, and only environment GRPO's push into it has run."""
+    config = qwen4_moe_tiny_config()
+    with pytest.raises(ValueError, match="environment GRPO's push is the only one"):
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, _ONLINE, config.text_config if checkpoint == "text" else config
+        )
+
+
+@pytest.mark.parametrize("script", [_ENVIRONMENTAL, _ENVIRONMENTAL_TEXT_ONLY], ids=["composite", "text_only"])
+def test_environment_grpo_takes_qwen4_on_vllm_past_the_gate(tmp_path, script):
+    """The composite class itself is refused at the load, which names text_only_model."""
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
+
+
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen3_5_moe"])
+def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tmp_path, family):
+    config = tiny_family_model(TINY_MOE_VLM_FAMILIES[family]).config
+    with pytest.raises(ValueError, match="every update would land nowhere"):
+        _run_with_everything_past_the_gate_failing(tmp_path, _ENVIRONMENTAL_TEXT_ONLY, config)
+
+
+@pytest.mark.parametrize(
+    "knob",
+    ["routing_replay: recompute\n", "routing_replay: rollout\n", "rollout_max_thinking_tokens: 256\n"],
+    ids=["r2", "r3", "thinking_budget"],
+)
+def test_a_mode_no_run_trained_qwen4_under_is_refused_before_the_datasets(tmp_path, knob):
+    path, body = _ENVIRONMENTAL_TEXT_ONLY
+    with pytest.raises(ValueError, match="has run with neither routing replay nor a thinking budget"):
+        _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
+
+
+def test_online_grpo_still_refuses_a_text_only_policy(tmp_path):
+    path, body = _ONLINE
+    with pytest.raises(ValueError, match="text_only_model"):
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, (path, f"{body}text_only_model: true\n"), qwen4_moe_tiny_config()
+        )
 
 
 @pytest.mark.parametrize("backend", rollout_backends())

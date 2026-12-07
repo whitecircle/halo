@@ -97,7 +97,8 @@ class ServerFlags(NamedTuple):
     disaggregation_mode: str | None = None
     # Whether the engine applies a text tower's llama-4 query scale (``llama_4_scaling_beta``), as the trainer does.
     scales_llama_4_queries: bool | None = None
-    # The engine's own launch facts (parallel sizes, batch caps, attention and graph modes), logged and never compared.
+    # The engine's own launch facts (parallel sizes, batch caps, attention and graph modes): logged, read by the refusals
+    # that name one, and never compared across servers.
     extras: Mapping[str, object] = MappingProxyType({})
 
 
@@ -171,6 +172,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
     FAMILY_IMAGES: Mapping[str, EngineImage] = {}
     # ``model_type`` → why the pinned release cannot take an online update of the family (the gate quotes it).
     UNSERVABLE_MODEL_TYPES: Mapping[str, str] = {}
+    # Text towers (their ``model_type``) the engine serves only inside their composite checkpoint, so a push of one
+    # spells its names as the composite does (``resolve_served_spelling``).
+    COMPOSITE_SERVED_TOWERS: frozenset[str] = frozenset()
     # ``model_type`` → the image patch (a name in ``ServerFlags.patches``) an update of the family needs.
     REQUIRED_PATCHES: Mapping[str, str] = {}
     # Patch → what an update does on an image without it and what serves one with it, quoted in the refusal. A patch
@@ -210,6 +214,9 @@ class WeightSyncClientBase(UpdateStream, ABC):
     PROBES_GROUP_MEMBERSHIP = False
     # ``ServerFlags.extras`` name → key path on the reply of ``/server_info`` (vLLM: under ``vllm_config``).
     LAUNCH_FACTS: Mapping[str, tuple[str, ...]]
+    # The ``LAUNCH_FACTS`` names of the parallel sizes across whose ranks one server places the model (tensor, pipeline
+    # and data parallel; expert parallelism spans their ranks).
+    MODEL_RANK_FACTS: tuple[str, ...]
     # How this engine's chunks are staged for its broadcast.
     CHUNK_STAGER: type[ChunkStager]
     # Route that flushes the engine's caches of the old weights where its final chunk carries no flag for it.

@@ -43,6 +43,13 @@ then vLLM with ``--max-model-len 1024 --enforce-eager --gpu-memory-utilization 0
 same checkpoint on an image carrying the hyper-connection mix-up patch (``halo_patches`` on ``/server_info``); it
 registers only the multimodal class, so a text-only export goes through ``reattach_vision_tower.py`` first.
 
+Qwen4 trains its text tower alone (``text_only_model``), so its row writes the gathered text export and rebuilds the
+tiny composite around it with ``reattach_vision_tower.py`` (the Hub supplies the release's ``tokenizer-compat``):
+    torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_weight_push_exact.py --family qwen4_moe_text \\
+        --write-checkpoint $DIR
+then vLLM with the Flash-Next flags above, and ``HALO_TEST_QWEN4_MOE_MODEL=$DIR`` on the trainer, which spells every
+pushed name as the composite does. SGLang registers no ``qwen4_moe``.
+
 A server launched from a local path takes ``--served-model-name`` (or SGLang's ``SGLANG_MODEL``) equal to
 ``HALO_TEST_PUSH_EXACT_MODEL``, the same path for the trainer.
 """

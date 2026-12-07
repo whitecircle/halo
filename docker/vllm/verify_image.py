@@ -15,9 +15,12 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
+import json
 import os
+import pathlib
 import shutil
 import sys
+import tempfile
 import typing
 from importlib.metadata import requires, version
 from unittest.mock import AsyncMock, MagicMock
@@ -31,6 +34,8 @@ import vllm_reasoning_forced_end_patch as forced_end_patch
 import vllm_thinking_budget_completion_patch as completion_patch
 import vllm_weight_transfer_reinit_patch as reinit_patch
 from packaging.requirements import Requirement
+from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+from vllm.config import ModelConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.reasoning import ReasoningConfig
 from vllm.distributed.device_communicators.pynccl_wrapper import ncclUniqueId
@@ -46,8 +51,10 @@ from vllm.entrypoints.serve.dev.server_info.api_router import _get_vllm_env_vars
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.model_loader.reload.meta import SKIP_LOAD_TENSORS, SKIP_TENSORS
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.gemma4 import Gemma4Router
 from vllm.model_executor.models.gpt_oss import OAIAttention
+from vllm.model_executor.models.registry import ModelRegistry
 from vllm.tool_parsers import ToolParser, ToolParserManager
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -64,6 +71,9 @@ RUNNER_SWITCH = "VLLM_USE_V2_MODEL_RUNNER"
 V1_RUNNER_MODULE = "vllm.v1.worker.gpu_model_runner"
 V2_RUNNER_MODULE = "vllm.v1.worker.gpu.model_runner"
 SPLIT_GUARD_PATCH = "vllm_topp_split_guard_patch"
+# Qwen4's release spells its composite so; transformers generates its classes as Flash-Next's renamed.
+QWEN4_RELEASE = {"model_type": "qwen4_moe", "architecture": "Qwen4MoeForConditionalGeneration"}
+FLASH_NEXT_COMPOSITE = "Qwen4ExpForConditionalGeneration"
 
 
 def check_engine_build(engine: str, build: str) -> None:
@@ -253,6 +263,41 @@ def check_image_identity(engine: str) -> None:
     print(f"image identity on /server_info: OK ({listed})")
 
 
+def check_qwen4_release_resolves(engine: str) -> None:
+    """The release tag reads a Qwen4 checkpoint's config.json as the Flash-Next composite its classes rename, through the
+    engine's own config parse, per-layer attention geometry and model registry: the base's transformers maps no
+    ``qwen4_moe``, so without the source edit the server never starts. The parity gate holds no Qwen4 fixture, as it
+    runs on both tags, and the Inkling 2 tag serves Inkling 2 alone and carries no such edit."""
+    if engine != RELEASE:
+        print(f"Qwen4 release: not served on the {engine} tag")
+        return
+    text = Qwen4ExpTextConfig().to_dict() | {"model_type": f"{QWEN4_RELEASE['model_type']}_text"}
+    release = {
+        "model_type": QWEN4_RELEASE["model_type"],
+        "architectures": [QWEN4_RELEASE["architecture"]],
+        "text_config": text,
+        "vision_config": {"model_type": f"{QWEN4_RELEASE['model_type']}_vision"},
+    }
+    with tempfile.TemporaryDirectory() as checkpoint:
+        pathlib.Path(checkpoint, "config.json").write_text(json.dumps(release))
+        model_config = ModelConfig(checkpoint, skip_tokenizer_init=True)
+        model_class, architecture = get_model_architecture(model_config)
+        layers = model_config.model_arch_config
+        geometry = [(layers[i].head_size, layers[i].total_num_kv_heads) for i in range(layers.total_num_hidden_layers)]
+    assert len(geometry) == text["num_hidden_layers"], f"{len(geometry)} layers resolve of {text['num_hidden_layers']}"
+    assert model_config.hf_config.model_type == Qwen4ExpConfig.model_type, (
+        f"a {QWEN4_RELEASE['model_type']} config parses as {model_config.hf_config.model_type}"
+    )
+    assert model_config.hf_text_config.model_type == Qwen4ExpTextConfig.model_type
+    assert architecture == model_class.__name__ == FLASH_NEXT_COMPOSITE, (
+        f"{QWEN4_RELEASE['architecture']} resolves to {architecture} ({model_class.__name__})"
+    )
+    assert ModelRegistry._try_load_model_cls(QWEN4_RELEASE["architecture"]) is model_class, (
+        f"the registry does not serve {QWEN4_RELEASE['architecture']} on the Flash-Next model"
+    )
+    print(f"Qwen4 release: OK ({QWEN4_RELEASE['architecture']} served as {model_class.__module__}.{architecture})")
+
+
 def check_tool_calling_grammar_off() -> None:
     """Under the image's env no parser takes a grammar at tool_choice auto, however a server is launched: the glm47
     parser, whose default strict level would, reads the same flag."""
@@ -364,6 +409,7 @@ ENGINE_CHECKS = (
     check_model_runner_v2,
     check_image_identity,
     check_pause_keep_clears_cache,
+    check_qwen4_release_resolves,
 )
 
 

@@ -237,6 +237,7 @@ _SYNC_EXACTNESS_SWEEP_FAMILIES = (
     "lfm2_moe",
     "qwen3_5_moe_text",
     "qwen4_exp_text",
+    "qwen4_moe_text",
     "step3p7",
 )
 
@@ -257,10 +258,12 @@ _PUSH_EXACT_MOE_FAMILY_MARKERS = {
         "qwen3_6_moe_text",
         "qwen3_moe",
         "qwen4_exp_text",
+        "qwen4_moe_text",
         "step3p7",
     )
 }
-_PUSH_EXACT_VLLM_ONLY = ("laguna", "step3p7")
+# Qwen4 trains its text tower alone, which only vLLM's image takes, into the composite it reads the release as.
+_PUSH_EXACT_VLLM_ONLY = ("laguna", "qwen4_moe_text", "step3p7")
 _PUSH_EXACT_MOE_ROWS = tuple(
     Row(
         f"--family {family} --backend {backend} --ep-size {ep_size}",
@@ -284,6 +287,7 @@ _PUSH_EXACT_REACH_ROWS = tuple(
         ("gemma4_text", "sglang"),
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
+        ("qwen4_moe_text", "vllm"),
     )
 )
 _PUSH_EXACT_DENSE_ROWS = (

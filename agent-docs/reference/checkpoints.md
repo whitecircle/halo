@@ -314,11 +314,11 @@ no rewrite (its EP-gathered save lands in the hub's per-layer-stacked `moe.*` na
 | Serving loader | Families | Fused `gate_up_proj` / `down_proj` |
 |---|---|---|
 | vLLM 0.32.0 `RoutedExperts` | Qwen3.5/3.6, Gemma 4, Cohere2 MoE ([Command A+](../models/cohere2-moe.md#loading-and-serving)), Laguna, Bailing/Ling 2.0 | loaded directly |
-| vLLM 0.32.0 `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next | loaded directly, the n-gram table included ([Qwen3.8-Flash-Next](../models/qwen4_exp.md#checkpoints-and-serving)) |
+| vLLM 0.32.0 `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next, and Qwen4-35B-A3B's composite, which the image's source edit reads as Flash-Next's (a text export after `reattach_vision_tower.py`) | loaded directly, the n-gram table included ([Qwen3.8-Flash-Next](../models/qwen4_exp.md#checkpoints-and-serving), [Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) |
 | vLLM 0.32.0 `step3p5` | Step-3.7 Flash | not needed — the EP-gathered save writes the hub `moe.*` tensors |
 | vLLM 0.32.0 per-expert-only | GLM-4 MoE Lite (raises), LFM-2 (drops it silently), GLM-5 Next (raises on a fused export), DeepSeek-V4 (the release's `w1/w2/w3` names) | un-fuse a fused checkpoint first (the gathered saves of GLM-4 MoE Lite, LFM-2 and GLM-5 Next are per-expert already); DeepSeek-V4 unverified end to end ([DeepSeek-V4](../models/deepseek-v4.md)) |
 | vLLM 0.32.0 `bailing_moe_v3` | Ling 3.0 (`bailing_hybrid`) | per-expert loader; no export served end to end ([Bailing](../models/bailing.md)) |
-| vLLM 0.32.0 — no model class | Mistral4, Ring (its `BailingMoeLinearV2ForCausalLM` matches no registered architecture), Muse Spark, Qwen4-35B-A3B ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)) | not servable at all ([Mistral4](../models/mistral4.md#serving), [Bailing](../models/bailing.md), [Muse Spark](../models/muse-spark.md#serving), [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b)) |
+| vLLM 0.32.0 — no model class | Mistral4, Ring (its `BailingMoeLinearV2ForCausalLM` matches no registered architecture), Muse Spark ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)) | not servable at all ([Mistral4](../models/mistral4.md#serving), [Bailing](../models/bailing.md), [Muse Spark](../models/muse-spark.md#serving)) |
 | vLLM 0.32.0 — no native class | Zaya | resolves through vLLM's generic transformers backend; unvalidated ([Zaya](../models/zaya.md)) |
 | vLLM 0.32.0 `inkling` | Inkling | the export writes the hub's fused `w13_weight` under `model.llm.*`; unverified end to end |
 

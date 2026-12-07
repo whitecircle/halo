@@ -9,9 +9,9 @@ from typing import NoReturn
 
 import requests
 import torch
+from transformers import Qwen4MoeTextConfig
 
 from halo.env import parse_flag
-from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
 from halo.weight_sync.chunking import describe_chunk
 from halo.weight_sync.clients.base import (
@@ -132,12 +132,10 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             f"{ENGINE_RELEASE} registers no Muse Spark class, and its transformers maps no muse_spark model_type; "
             "train it with offline GRPO, which needs no server (agent-docs/models/muse-spark.md#serving)",
         ),
-        # Qwen4 shares Flash-Next's family spec and sync, which its spellings must not borrow.
-        **dict.fromkeys(
-            QWEN4_MOE_CLASSES.model_types,
-            f"{ENGINE_RELEASE} registers no qwen4_moe model class to load a Qwen4 update into",
-        ),
     }
+    # The image's source edit serves Qwen4's composite release, never a text export, on Qwen3.8-Flash-Next's model
+    # (docker/vllm/patches/patch_vllm_qwen4.py).
+    COMPOSITE_SERVED_TOWERS = frozenset({Qwen4MoeTextConfig.model_type})
     # The Laguna loader registers the bias under an internal name and skips the exported hub key.
     DROPPED_BALANCING_BIAS_MODEL_TYPES = frozenset({"laguna"})
     UNENFORCEABLE_THINKING_BUDGET_MODEL_TYPES = {
@@ -150,6 +148,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "a model that is part old weights and part new, with any layer that straddled the last chunk "
         "boundary materialized from UNINITIALIZED storage by the layerwise reload"
     )
+    MODEL_RANK_FACTS = ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
     LAUNCH_FACTS = {
         "tensor_parallel_size": ("parallel_config", "tensor_parallel_size"),
         "data_parallel_size": ("parallel_config", "data_parallel_size"),

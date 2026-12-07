@@ -236,7 +236,9 @@ class FakeVLLMServer(FakeEngineServer):
         self.identity = f"{VLLMWeightSyncClient.IMAGE.build}|vllm_layerwise_reload_patch"
         self.update_open = False
         self.world_size = 1
+        self.tp_size = 8
         self.pp_size = 1
+        self.dp_size = 1
         # The launch id a restart changes; reported only when set, as an engine whose id the client never read.
         self.instance_id: str | None = None
         self.strict_tool_calling = False
@@ -286,8 +288,8 @@ class FakeVLLMServer(FakeEngineServer):
                     "max_model_len": self.max_model_len,
                 },
                 "parallel_config": {
-                    "tensor_parallel_size": 8,
-                    "data_parallel_size": 1,
+                    "tensor_parallel_size": self.tp_size,
+                    "data_parallel_size": self.dp_size,
                     "enable_expert_parallel": True,
                     "pipeline_parallel_size": self.pp_size,
                 },
