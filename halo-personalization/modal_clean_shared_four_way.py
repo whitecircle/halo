@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import modal
+from modal_support import debian_wsp_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-four-way"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -20,39 +21,15 @@ SRC = LOCAL_ROOT / "src"
 CASES = LOCAL_ROOT / "data" / "test.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
-volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
+volume = native_runs_volume()
 
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install("git")
-    .pip_install(
-        "torch",
-        "transformers>=4.51.0",
-        "peft",
-        "accelerate",
-        "safetensors",
-        "huggingface_hub",
-        "datasets",
-        "trl",
-    )
-    .run_commands("git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights")
-    .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
-    .add_local_dir(str(SRC), remote_path="/pkg/src")
-    .add_local_file(str(CASES), remote_path="/pkg/data/test.jsonl")
+image = debian_wsp_image(
+    src=SRC,
+    extra_pip=("datasets", "trl"),
+    local_files=((CASES, "/pkg/data/test.jsonl"),),
 )
 
 app = modal.App(APP_NAME, image=image)
-
-
-def _summarize(rows: list[dict]) -> dict:
-    n = len(rows) or 1
-    return {
-        "n": len(rows),
-        "preferred": sum(int(r["preferred"]) for r in rows) / n,
-        "feasible": sum(int(r["feasible"]) for r in rows) / n,
-        "mean_lora_score": sum(float(r["lora_score"]) for r in rows) / n,
-        "invalid": sum(int(r.get("invalid", 0)) for r in rows) / n,
-    }
 
 
 @app.function(gpu="A10G", timeout=90 * 60, memory=32768, volumes={"/mnt/halo": volume})
@@ -60,11 +37,10 @@ def four_way(
     base_model: str = "Qwen/Qwen3-0.6B",
     rank: int = 8,
 ) -> dict:
+    del rank  # reserved for residual-matched random shape in sibling jobs
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.eval.four_way import summarize_four_way  # noqa: PLC0415
-    from halo_pers.eval.inference import AdapterRunner  # noqa: PLC0415
+    from halo_pers.eval.four_way import run_leaf_four_way  # noqa: PLC0415
     from halo_pers.io import read_jsonl  # noqa: PLC0415
-    from halo_pers.wsp.residual import write_matched_random_lora  # noqa: PLC0415
 
     shared = Path("/mnt/halo/export/cw-stb-shared-clean")
     if not (shared / "adapter_config.json").is_file():
@@ -78,35 +54,18 @@ def four_way(
         if not (adapter / "adapter_config.json").is_file():
             raise FileNotFoundError(f"missing {user} export at {adapter}")
         cases = [c for c in all_cases if c.get("user") == user]
-        graded: dict[str, list] = {}
-
-        arms = {
-            "baseline": (base_model, None),
-            "placebo": (base_model, str(shared)),
-            "candidate": (base_model, str(adapter)),
-        }
-        for arm, (model, ad) in arms.items():
-            runner = AdapterRunner(model_name=model, adapter_path=ad)
-            try:
-                graded[arm] = list(runner.predict_cases(cases))
-            finally:
-                runner.close()
-
-        gd_random = Path(f"/tmp/gd_random_{user}")
-        if not gd_random.exists():
-            write_matched_random_lora(template_adapter=str(adapter), out_dir=gd_random, seed=0)
-        runner = AdapterRunner(model_name=base_model, adapter_path=str(gd_random))
-        try:
-            graded["random"] = list(runner.predict_cases(cases))
-        finally:
-            runner.close()
-
+        result = run_leaf_four_way(
+            base_model=base_model,
+            shared_adapter=shared,
+            leaf_adapter=adapter,
+            cases=cases,
+            random_dir=Path(f"/tmp/gd_random_{user}"),
+        )
         out["users"][user] = {
             "adapter": str(adapter),
             "shared": str(shared),
             "n_cases": len(cases),
-            "arms": {k: _summarize(v) for k, v in graded.items()},
-            "four_way": summarize_four_way(graded),
+            **result,
         }
 
     return out

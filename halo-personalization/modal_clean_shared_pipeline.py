@@ -18,6 +18,7 @@ from pathlib import Path
 
 import modal
 import yaml
+from modal_support import HALO_ECR_IMAGE, halo_ecr_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-pipeline"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -28,33 +29,19 @@ SEED_LAUNCHER = LOCAL_ROOT / "halo_sft_seed_adapter.py"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 LOCAL_ADAPTERS = LOCAL_ROOT / "runs" / "adapters"
 
-HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+HALO_IMAGE = HALO_ECR_IMAGE
 
-volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
+volume = native_runs_volume()
 
-image = (
-    modal.Image.from_registry(HALO_IMAGE)
-    .entrypoint([])
-    .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
-    .env(
-        {
-            "HALO_IN_CONTAINER": "1",
-            "PYTHONPATH": "/pkg:/workspace",
-            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "HF_HOME": "/mnt/halo/hf",
-            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
-            "TMPDIR": "/mnt/halo/tmp",
-            "HALO_DATA_ROOT": "/mnt/halo",
-            "HALO_SFT_SCRIPT": "/workspace/scripts/training/sft.py",
-        }
-    )
-    .add_local_dir(str(DATA), remote_path="/pkg/data")
-    .add_local_file(str(SHARED_CFG), remote_path="/pkg/configs/cw-stb-shared-halo-modal.yaml")
-    .add_local_file(str(LEAF_CFG), remote_path="/pkg/configs/cw-stb-u-leaf-halo-modal.yaml")
-    .add_local_file(str(SEED_LAUNCHER), remote_path="/pkg/halo_sft_seed_adapter.py")
-    .add_local_file(str(LOCAL_ROOT / "evaluate.py"), remote_path="/pkg/evaluate.py")
-    .add_local_file(str(LOCAL_ROOT / "prepare.py"), remote_path="/pkg/prepare.py")
+image = halo_ecr_image(
+    local_dirs=((DATA, "/pkg/data"),),
+    local_files=(
+        (SHARED_CFG, "/pkg/configs/cw-stb-shared-halo-modal.yaml"),
+        (LEAF_CFG, "/pkg/configs/cw-stb-u-leaf-halo-modal.yaml"),
+        (SEED_LAUNCHER, "/pkg/halo_sft_seed_adapter.py"),
+        (LOCAL_ROOT / "evaluate.py", "/pkg/evaluate.py"),
+        (LOCAL_ROOT / "prepare.py", "/pkg/prepare.py"),
+    ),
 )
 
 app = modal.App(APP_NAME, image=image)

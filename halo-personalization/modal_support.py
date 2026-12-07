@@ -1,0 +1,89 @@
+"""Shared Modal image builders for halo-personalization WSP / eval jobs."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+
+import modal
+
+HALO_ECR_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+NATIVE_VOLUME_NAME = "halo-native-runs"
+
+_WSP_PIP = (
+    "torch",
+    "transformers>=4.51.0",
+    "peft",
+    "accelerate",
+    "safetensors",
+    "huggingface_hub",
+)
+_WSP_CLONE = "git clone --depth 1 https://github.com/FiveTechSoft/weights.git /opt/wsp-weights"
+
+_HALO_BASE_ENV = {
+    "HALO_IN_CONTAINER": "1",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "HF_HOME": "/mnt/halo/hf",
+    "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+    "TMPDIR": "/mnt/halo/tmp",
+    "HALO_DATA_ROOT": "/mnt/halo",
+    "HALO_SFT_SCRIPT": "/workspace/scripts/training/sft.py",
+}
+
+
+def _attach_locals(
+    image: modal.Image,
+    *,
+    local_dirs: Iterable[tuple[Path, str]] = (),
+    local_files: Iterable[tuple[Path, str]] = (),
+) -> modal.Image:
+    for local, remote in local_dirs:
+        image = image.add_local_dir(str(local), remote_path=remote)
+    for local, remote in local_files:
+        image = image.add_local_file(str(local), remote_path=remote)
+    return image
+
+
+def debian_wsp_image(
+    *,
+    src: Path,
+    extra_pip: Sequence[str] = (),
+    local_dirs: Iterable[tuple[Path, str]] = (),
+    local_files: Iterable[tuple[Path, str]] = (),
+) -> modal.Image:
+    """Debian slim + torch/PEFT + WSP-Lang clone + ``src`` mounted at ``/pkg/src``."""
+    image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .apt_install("git")
+        .pip_install(*_WSP_PIP, *extra_pip)
+        .run_commands(_WSP_CLONE)
+        .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
+        .add_local_dir(str(src), remote_path="/pkg/src")
+    )
+    return _attach_locals(image, local_dirs=local_dirs, local_files=local_files)
+
+
+def halo_ecr_image(
+    *,
+    image_ref: str = HALO_ECR_IMAGE,
+    pythonpath: str = "/pkg:/workspace",
+    extra_env: Mapping[str, str] | None = None,
+    local_dirs: Iterable[tuple[Path, str]] = (),
+    local_files: Iterable[tuple[Path, str]] = (),
+) -> modal.Image:
+    """Official Halo ECR image with the common Modal volume env defaults."""
+    env = {**_HALO_BASE_ENV, "PYTHONPATH": pythonpath}
+    if extra_env:
+        env.update(extra_env)
+    image = (
+        modal.Image.from_registry(image_ref)
+        .entrypoint([])
+        .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
+        .env(env)
+    )
+    return _attach_locals(image, local_dirs=local_dirs, local_files=local_files)
+
+
+def native_runs_volume() -> modal.Volume:
+    return modal.Volume.from_name(NATIVE_VOLUME_NAME, create_if_missing=True, version=2)

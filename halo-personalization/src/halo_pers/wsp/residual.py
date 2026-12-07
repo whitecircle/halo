@@ -26,6 +26,20 @@ def energy_gate(energy: dict[str, Any], *, rank: int = 16, min_kept: float = 0.7
     }
 
 
+def residual_gate_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Compact residual report used by Modal / CLI entrypoints."""
+    return {
+        "verdict": payload.get("verdict"),
+        "kept_weighted": payload.get("kept_weighted"),
+        "kept_weighted_at": payload.get("kept_weighted_at"),
+        "delta_norm": payload.get("delta_norm"),
+        "gate": payload.get("gate"),
+        "energy": payload.get("energy"),
+        "adapter_out": payload.get("adapter_out"),
+        "rank": payload.get("rank"),
+    }
+
+
 def export_residual_lora(
     *,
     base_model: str,
