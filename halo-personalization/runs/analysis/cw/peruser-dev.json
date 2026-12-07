@@ -1,0 +1,44 @@
+{
+  "overall": {
+    "n": 32,
+    "preferred": 12,
+    "feasible": 28,
+    "invalid": 0
+  },
+  "both_free": {
+    "n": 16,
+    "preferred": 0,
+    "feasible": 16,
+    "invalid": 0
+  },
+  "u1": {
+    "n": 16,
+    "preferred": 5,
+    "feasible": 13,
+    "invalid": 0
+  },
+  "u2": {
+    "n": 16,
+    "preferred": 7,
+    "feasible": 15,
+    "invalid": 0
+  },
+  "preference_blocked": {
+    "n": 7,
+    "preferred": 7,
+    "feasible": 7,
+    "invalid": 0
+  },
+  "preferred_only": {
+    "n": 7,
+    "preferred": 5,
+    "feasible": 5,
+    "invalid": 0
+  },
+  "both_busy": {
+    "n": 2,
+    "preferred": 0,
+    "feasible": 0,
+    "invalid": 0
+  }
+}
