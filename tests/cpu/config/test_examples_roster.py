@@ -27,7 +27,11 @@ from halo.distributed.expert_parallel.families.roster import ep_layer_classes_fo
 from halo.environments.rollout_config import resolve_reasoning_end_ids
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
-from halo.model_loading.tokenizer_setup import load_processing_class, resolve_tokenizer
+from halo.model_loading.tokenizer_setup import (
+    load_processing_class,
+    resolve_tokenizer,
+    resolve_tokenizer_subfolder_kwargs,
+)
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, uses_gpt_oss_sinks
 from halo.models.attention.selection import (
     flash_kernel,
@@ -337,11 +341,10 @@ def test_vllm_example_names_a_reasoning_close_its_tokenizer_writes(subtests):
             parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
             if parsed_field(parsed, "rollout_backend") == "sglang":
                 continue
-            subfolder = parsed_field(parsed, "tokenizer_subfolder")
             tokenizer = load_cached_tokenizer(
                 parsed_field(parsed, "model_name_or_path"),
                 trust_remote_code=True,
-                **({"subfolder": subfolder} if subfolder else {}),
+                **resolve_tokenizer_subfolder_kwargs(parsed_field(parsed, "tokenizer_subfolder")),
             )
             resolve_reasoning_end_ids(tokenizer, parsed_field(parsed, "rollout_reasoning_end_token"))
 

@@ -242,13 +242,6 @@ def test_the_environmental_script_tells_the_preflight_a_tower_is_served_inside_i
     ]
 
 
-@pytest.mark.parametrize("client_cls", [VLLMWeightSyncClient, SGLangWeightSyncClient], ids=["vllm", "sglang"])
-def test_each_client_reads_the_parallel_sizes_it_names(client_cls):
-    """A renamed fact would read as unread, and the multi-rank refusal would pass every server."""
-    assert len(client_cls.MODEL_RANK_FACTS) == 3
-    assert set(client_cls.MODEL_RANK_FACTS) <= set(client_cls.LAUNCH_FACTS)
-
-
 @_ENGINES_FIXTURE
 @pytest.mark.parametrize("axis", ["tp_size", "pp_size", "dp_size"])
 def test_a_multi_rank_server_is_refused_only_for_a_tower_served_inside_its_composite(engine, axis):

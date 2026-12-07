@@ -387,8 +387,23 @@ def test_realistic_model_code_unaffected_by_new_bounds():
         "match int:\n    case _sandbox_check_cancelled:\n        pass",
         "match {}:\n    case {**_sandbox_pow}:\n        pass",
         "def _sandbox_check_cancelled():\n    return True",
+        "async def _sandbox_check_cancelled():\n    pass",
+        "class _sandbox_check_cancelled:\n    pass",
+        "try:\n    pass\nexcept Exception as _sandbox_mul:\n    pass",
+        "match []:\n    case [*_sandbox_pow]:\n        pass",
     ],
-    ids=["assignment", "parameter", "lambda-star-parameter", "match-capture", "match-rest", "definition"],
+    ids=[
+        "assignment",
+        "parameter",
+        "lambda-star-parameter",
+        "match-capture",
+        "match-rest",
+        "definition",
+        "async-definition",
+        "class",
+        "except-as",
+        "match-star",
+    ],
 )
 def test_guard_names_not_shadowable(code):
     """User code must not shadow an injected operator guard, or the cancellation check, which rebound to ``int`` lets

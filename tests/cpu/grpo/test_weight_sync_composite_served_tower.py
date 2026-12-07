@@ -333,13 +333,12 @@ def test_the_construction_gate_admits_the_tower_for_environment_grpo_alone(qwen4
         reject_unsyncable_model(qwen4_tower, "vllm", adapter_sync=True, validated_composite_push=True)
 
 
-def test_environment_grpo_alone_is_the_validated_trainer():
-    assert DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH is True
-    assert DistributedOnlineGRPOTrainer.VALIDATED_COMPOSITE_PUSH is False
-
-
-@pytest.mark.parametrize("trainer_cls", [DistributedAsyncEnvironmentalGRPOTrainer, DistributedOnlineGRPOTrainer])
-def test_each_trainer_hands_the_construction_gate_its_own_verdict(monkeypatch, trainer_cls):
+@pytest.mark.parametrize(
+    ("trainer_cls", "validated"),
+    [(DistributedAsyncEnvironmentalGRPOTrainer, True), (DistributedOnlineGRPOTrainer, False)],
+    ids=["environment", "online"],
+)
+def test_environment_grpo_alone_hands_the_construction_gate_a_validated_push(monkeypatch, trainer_cls, validated):
     handed = []
     monkeypatch.setattr(
         on_policy, "reject_unsyncable_model", lambda *args, **kwargs: handed.append(kwargs["validated_composite_push"])
@@ -357,7 +356,7 @@ def test_each_trainer_hands_the_construction_gate_its_own_verdict(monkeypatch, t
     host._verify_full_logits_fit = lambda width: None
     host.model, host._rollout_backend = None, "vllm"
     host._finish_on_policy_init()
-    assert handed == [trainer_cls.VALIDATED_COMPOSITE_PUSH]
+    assert handed == [validated]
 
 
 def _run(backend: str = "vllm", routing_replay: str = "none") -> SimpleNamespace:

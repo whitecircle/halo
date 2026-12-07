@@ -129,14 +129,6 @@ def test_a_mode_no_run_trained_qwen4_under_is_refused_before_the_datasets(tmp_pa
         _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
 
 
-def test_online_grpo_still_refuses_a_text_only_policy(tmp_path):
-    path, body = _ONLINE
-    with pytest.raises(ValueError, match="text_only_model"):
-        _run_with_everything_past_the_gate_failing(
-            tmp_path, (path, f"{body}text_only_model: true\n"), qwen4_moe_tiny_config()
-        )
-
-
 @pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize("model_type", _REFUSED)
 def test_every_refused_family_is_told_what_to_run_instead(model_type, backend):

@@ -29,6 +29,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
+from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_GPTOSS_CONFIG, TINY_QWEN3_MOE_CONFIG
@@ -111,11 +112,6 @@ def _gathered(tensor: torch.Tensor, group=None) -> list[torch.Tensor]:
     copies = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
     dist.all_gather(copies, tensor.contiguous(), group=group)
     return copies
-
-
-def _alike(tensor: torch.Tensor, group=None) -> bool:
-    """COLLECTIVE over ``group``: every rank holds ``tensor``'s bits."""
-    return all(torch.equal(tensor, other) for other in _gathered(tensor, group))
 
 
 def _leads(lead: int) -> list[int]:
@@ -265,14 +261,14 @@ def _block_worker(rank: int, output_dir: str, layout: str) -> None:
                     world_mean = router_grad.clone()
                     dist.all_reduce(world_mean)
                     result["input_grad_matches_the_block_on_the_lead_input"] = _close(leaf.grad, expected_input_grad)
-                    result["partners_hold_one_router_grad"] = _alike(router_grad, group)
+                    result["partners_hold_one_router_grad"] = group_max_abs_diff(router_grad, group) == 0.0
                     result["world_mean_router_grad_matches_the_blocks_on_the_lead_inputs"] = _close(
                         world_mean / dist.get_world_size(), torch.stack(router_grads).mean(0)
                     )
                 picks = torch.cat(layer._captured_routing_chunks).long().sort(dim=-1).values
                 result[call] = {
-                    "partners_pick_alike": _alike(picks, group),
-                    "partners_return_the_same_bits": _alike(out.detach(), group),
+                    "partners_pick_alike": group_max_abs_diff(picks, group) == 0.0,
+                    "partners_return_the_same_bits": group_max_abs_diff(out.detach(), group) == 0.0,
                     "output_matches_the_block_on_the_lead_input": _close(out.detach(), expected),
                     "caller_input_untouched": torch.equal(leaf.detach(), sent),
                 }
@@ -314,7 +310,7 @@ def _gemma4_worker(rank: int, output_dir: str) -> None:
         model.eval()(input_ids=ids)
     agreements = sum(event[5].endswith("AgreeAcrossGroup.forward") for event in log.events)
     result = {
-        "partner_routers_pick_alike": _alike(picked[0]),
+        "partner_routers_pick_alike": group_max_abs_diff(picked[0]) == 0.0,
         "each_layer_agrees_its_router_input_and_its_experts_arguments_once": agreements
         == len(decoders) * AGREED_PER_LAYER["gemma4_text"],
     }
@@ -332,10 +328,10 @@ def _gemma4_peft_worker(rank: int, output_dir: str) -> None:
     loss.backward()
     grads = [param.grad for param in trained.parameters()]
     result = {
-        "partner_routers_pick_alike": _alike(picked[0]),
+        "partner_routers_pick_alike": group_max_abs_diff(picked[0]) == 0.0,
         "router_is_a_modules_to_save_copy": trained is not wrapper.original_module,
         "router_copy_trains": all(grad is not None and bool(grad.abs().sum() > 0) for grad in grads),
-        "partner_router_copy_grads_alike": all(grad is not None and _alike(grad) for grad in grads),
+        "partner_router_copy_grads_alike": all(grad is not None and group_max_abs_diff(grad) == 0.0 for grad in grads),
     }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
@@ -361,7 +357,7 @@ def _gemma4_experts_worker(rank: int, output_dir: str) -> None:
     with torch.no_grad():
         out = container.experts(hidden, picks, weights)
     result = {
-        "partners_return_the_same_bits": _alike(out),
+        "partners_return_the_same_bits": group_max_abs_diff(out) == 0.0,
         "output_matches_the_experts_on_rank_0_arguments": _close(out, expected),
     }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
@@ -375,25 +371,17 @@ def _pure_ep_worker(rank: int, output_dir: str) -> None:
     init_at_release_router_scale(stock, SEED)
     container = nn.Module()
     container.mlp = copy.deepcopy(stock)
-    broadcasts: list[str] = []
-    original = dist.broadcast
-
-    def recorded(*args, **kwargs):
-        broadcasts.append(_issuer())
-        return original(*args, **kwargs)
-
     with gloo_ep_dispatch():
         apply_ep_layers(container, ParallelismConfig(ep_size=2, use_grouped_gemm=False).ep_config())
         x = torch.randn(1, TOKENS, getattr(stock, router_attr).weight.shape[1], generator=_rank_generator(rank))
-        dist.broadcast = recorded
-        try:
-            with torch.no_grad():
-                out = _block_output(container.mlp(x))
-        finally:
-            dist.broadcast = original
+        with _CollectiveLog() as log, torch.no_grad():
+            out = _block_output(container.mlp(x))
         with torch.no_grad():
             expected = _block_output(stock(x))
-    result = {"no_broadcast": not broadcasts, "output_matches_the_block_on_its_own_input": _close(out, expected)}
+    result = {
+        "no_broadcast": all(event[0] != "broadcast" for event in log.events),
+        "output_matches_the_block_on_its_own_input": _close(out, expected),
+    }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
@@ -402,23 +390,12 @@ def _gemma4_pure_ep_worker(rank: int, output_dir: str) -> None:
     torch.manual_seed(SEED)
     model = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"]).float().eval()
     ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=_rank_generator(rank))
-    broadcasts: list[str] = []
-    original = dist.broadcast
-
-    def recorded(*args, **kwargs):
-        broadcasts.append(_issuer())
-        return original(*args, **kwargs)
-
     with gloo_ep_dispatch():
         apply_ep_layers(model, ParallelismConfig(ep_size=2, use_grouped_gemm=False).ep_config())
-        dist.broadcast = recorded
-        try:
-            with torch.no_grad():
-                model(input_ids=ids)
-        finally:
-            dist.broadcast = original
+        with _CollectiveLog() as log, torch.no_grad():
+            model(input_ids=ids)
     hooked = [decoder.router._forward_pre_hooks for decoder in model.model.layers if decoder.router._forward_pre_hooks]
-    result = {"no_router_hook": not hooked, "no_broadcast": not broadcasts}
+    result = {"no_router_hook": not hooked, "no_broadcast": all(event[0] != "broadcast" for event in log.events)}
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
@@ -475,9 +452,9 @@ def _order_worker(rank: int, output_dir: str, family: str, layout: str, reentran
         "every_pass_agrees_each_layer_input": dict(agreements)
         == {"train": expected, "recompute": expected, "eval": expected},
         "no_backward_issues_an_agreement": not any("AgreeAcrossGroup.backward" in event[5] for event in log.events),
-        "partner_streams_differ": not all(_alike(output, group) for output in outputs),
+        "partner_streams_differ": not all(group_max_abs_diff(output, group) == 0.0 for output in outputs),
         "partners_pick_alike_in_every_pass": all(
-            len(chunks) == 3 and all(_alike(chunk, group) for chunk in chunks) for chunks in picks
+            len(chunks) == 3 and all(group_max_abs_diff(chunk, group) == 0.0 for chunk in chunks) for chunks in picks
         ),
         "the_recompute_picks_as_the_forward_did": all(torch.equal(chunks[0], chunks[1]) for chunks in picks),
     }
