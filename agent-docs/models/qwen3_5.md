@@ -141,14 +141,14 @@ The family also carries the per-method canonical examples: Qwen3.5-9B (dense) fo
 
 ## Qwen3.8-27B
 
-`Qwen/Qwen3.8-27B` is a dense `qwen3_5` checkpoint (`Qwen3_5ForConditionalGeneration`: 64 layers, hidden 5120, one MTP layer) and loads through the dense Qwen3.5 path unchanged; its `output_gate_type: swish` is the SiLU gate the Qwen3.5 classes hard-code. No recipe ships for it, and no GPU run has trained it.
+`Qwen/Qwen3.8-27B` is a dense `qwen3_5` checkpoint (`Qwen3_5ForConditionalGeneration`: 64 layers, hidden 5120, one MTP layer) and loads through the dense Qwen3.5 path unchanged; its `output_gate_type: swish` is the SiLU gate the Qwen3.5 classes hard-code. No SFT recipe ships for it; env GRPO runs `examples/grpo/environmental/qwen3_5/vllm/qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml`, six trainer GPUs against two MTP-drafting servers, since the dense 27B's update, not its generation, bounds the step.
 
 Its hub chat template, which Qwen3.8-Flash-Next shares:
 
 - With thinking on (the default), `reasoning_effort` must be `xhigh` (the default), `medium` or `low`; any other value raises `TemplateError`, so online GRPO's `reasoning_effort: high`, or `random`, which can draw it, fails the render. `xhigh` and `low` add a reasoning-effort system turn.
 - `preserve_thinking` defaults to true: every assistant turn renders a `<think>` block, empty when the message carries no `reasoning_content`.
 
-Pin a Halo template with `force_chat_template` where those renders are not the training target, as the shipped SFT configs do.
+Pin a Halo template with `force_chat_template` where those renders are not the training target, as the Qwen3.8-27B env GRPO recipe does.
 
 ## Qwen3.8-2.4T-A95B
 
@@ -182,10 +182,9 @@ Qwen3.5-2B included, whose hub template thinks only when it is true: vLLM derive
 
 A Qwen3.8-27B run pins `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`: its hub template cut to text-only tool use,
 with the hub's own effort lines and levels ([Qwen3.8-27B](#qwen38-27b)), `enable_thinking` and `preserve_thinking`,
-except that under `preserve_thinking: false` a turn carrying no reasoning renders no block, where the hub renders an
-empty one after the last user query. An environment level of `low` or `medium` runs, and no level reads as `xhigh`;
-`high` fails the render, so `random`, which can draw it, is refused at startup. With thinking off the template states
-no level, so a thinking-off run takes a single one.
+except that `high` renders as the hub's `xhigh`, and under `preserve_thinking: false` a turn carrying no reasoning
+renders no block, where the hub renders an empty one after the last user query. Every environment level runs,
+`random` included. With thinking off the template states no level, so a thinking-off run takes a single one.
 
 Both serve like the Qwen3.6 file, with the family's tool parser
 ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).

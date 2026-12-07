@@ -201,29 +201,23 @@ async def save_results(
     while True:
         result = await result_queue.get()
         try:
+            # Uncaught: a failed append raises and stops the run.
             append_jsonl_record(output_path, result)
             stats["written"] += 1
-        except Exception as e:
-            # Not row-local: ENOSPC or a read-only mount fail every following result, so catching this would drop the
-            # run's output while reporting success.
-            raise RuntimeError(
-                f"Failed to append a result to {output_path} after {stats['written']} written "
-                f"row(s): {e}. A write error is not row-local, so the run stops here instead of "
-                f"discarding every remaining result and exiting 0."
-            ) from e
         finally:
             result_queue.task_done()
 
 
-async def join_worker_queue(queue: asyncio.Queue, worker: asyncio.Task) -> None:
-    """Wait for ``queue`` to drain, surfacing ``worker``'s exception if it dies first: ``Queue.join`` would wait
-    forever on items nobody will take."""
+async def join_worker_queue(queue: asyncio.Queue, *workers: asyncio.Task) -> None:
+    """Wait for ``queue`` to drain, surfacing the exception of any of ``workers`` that dies first: ``Queue.join`` would
+    wait forever on items nobody will take, or feed a stage whose results nobody saves."""
     join = asyncio.create_task(queue.join())
-    done, _ = await asyncio.wait({join, worker}, return_when=asyncio.FIRST_COMPLETED)
-    # Worker first: one dying as the queue drained lands in `done` beside the join, and the join would drop its error.
-    if worker in done:
-        join.cancel()
-        await worker
+    done, _ = await asyncio.wait({join, *workers}, return_when=asyncio.FIRST_COMPLETED)
+    # Workers first: one dying as the queue drained lands in `done` beside the join, and the join would drop its error.
+    for worker in workers:
+        if worker in done:
+            join.cancel()
+            await worker
 
 
 async def run_rejection_sampling(args) -> None:
@@ -279,8 +273,12 @@ async def run_rejection_sampling(args) -> None:
         ]
         for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks)):
             await coro
+            # The saver only dies on a failed append, which every later row would repeat: stop generating.
+            if saving_task.done():
+                await saving_task
 
-        await join_worker_queue(scoring_queue, scoring_task)
+        # The saver too: a failed append while the reward model works through a backlog stops the scoring.
+        await join_worker_queue(scoring_queue, scoring_task, saving_task)
         await join_worker_queue(result_queue, saving_task)
     finally:
         # So a worker that died mid-run does not leave its sibling pending when the exception unwinds.

@@ -366,7 +366,7 @@ def test_the_judge_reads_the_call_a_cut_turn_was_writing_and_no_other_turn_carri
     cut, nudge, final = sample.completion
     assert cut[CUT_TOOL_CALLS_KEY] == partial and "tool_calls" not in cut
     assert CUT_TOOL_CALLS_KEY not in nudge and CUT_TOOL_CALLS_KEY not in final
-    head = f"→ calculate (call c1; {CUT_CALL_NOTE}): "
+    head = f"→ calculate (call c1; {CUT_CALL_NOTE})\n"
     veto = {key: value for key, value in CHECKS.items() if key != "source"}
     for view in ("full", "digest"):
         term = JudgeTerm.from_config({**veto, "view": view})

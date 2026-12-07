@@ -120,7 +120,13 @@ def make_row(chosen="A red square", rejected="A blue circle", prompt="Describe t
 
 
 def render(row, processor):
-    return render_vlm_preference_row(row, processor)
+    """The rendered row as the mapped dataset hands it to the collator, its images read back from the image column."""
+    rendered = render_vlm_preference_row(row, processor)
+    return Dataset.from_list([rendered], features=vlm_preference_features(Dataset.from_dict({})))[0]
+
+
+def _pixels(image: Image.Image) -> tuple:
+    return image.mode, image.size, image.tobytes()
 
 
 def test_render_produces_both_sides_whole_and_extracts_the_images():
@@ -134,7 +140,7 @@ def test_render_produces_both_sides_whole_and_extracts_the_images():
     for side, completion in (("chosen", "A red square"), ("rejected", "A blue circle")):
         text = rendered[f"{side}_text"]
         assert text == f"[user] {IMAGE_TOKEN} Describe the picture [end]\n[assistant] {completion} [end]\n"
-    assert rendered["images"] == row["images"]
+    assert [_pixels(image) for image in rendered["images"]] == [_pixels(image) for image in row["images"]]
     assert not {key for key in rendered if "pixel" in key}, "pixels must never reach the Arrow row"
 
 

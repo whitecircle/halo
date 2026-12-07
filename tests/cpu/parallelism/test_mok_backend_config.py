@@ -24,6 +24,7 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBl
 from halo.configs.distillation import SDPGArguments
 from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
 from halo.distributed.expert_parallel import mok
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation, capacity_scope
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.kernels.lowp import deepgemm
@@ -33,6 +34,9 @@ from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS
 from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rounds.packed_rules import reject_undispatchable_budget, resolve_dispatch_ceiling
 from halo.trainers.preference.dpo import DistributedDPOTrainer
 from tests.common.ep_stubs import stubbed_rank_ep_layer
@@ -40,6 +44,9 @@ from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import create_config
 
 BUDGET = {"ep_rows_per_device": 2, "ep_declared_max_length": 4096}
+_BUDGETS = "max_prompt_length plus max_completion_length"
+# OfflineGRPOConfig declares a max_length that is no key: pipeline parallelism writes its fixed row length there.
+_OFFLINE = {"max_length": None}
 
 
 @pytest.fixture(autouse=True)
@@ -243,11 +250,17 @@ def test_an_evaluating_run_sizes_mok_buffers_for_its_eval_batch(backend, rows, c
 
 
 @pytest.mark.parametrize(
-    ("precompute", "rows"), [({"precompute_ref_batch_size": 8}, 16), ({}, 8), ({"precompute_ref_log_probs": False}, 2)]
+    ("backend", "precompute", "rows"),
+    [
+        ("mok", {"precompute_ref_batch_size": 8}, 16),
+        ("mok", {}, 8),
+        ("mok", {"precompute_ref_log_probs": False}, 2),
+        ("deepep", {"precompute_ref_batch_size": 8}, 2),
+    ],
 )
-def test_a_reference_precompute_is_in_the_mok_budget(precompute, rows):
+def test_a_reference_precompute_is_in_the_mok_budget(backend, precompute, rows):
     """TRL sweeps the reference at ``precompute_ref_batch_size``, else the split's batch size, with no evaluation
-    scheduled; DPO forwards two rows an example."""
+    scheduled; DPO forwards two rows an example. DeepEP's buffer grows, so its gate judges the training rows."""
     training = SimpleNamespace(
         per_device_train_batch_size=1,
         per_device_eval_batch_size=4,
@@ -256,7 +269,7 @@ def test_a_reference_precompute_is_in_the_mok_budget(precompute, rows):
         **{"precompute_ref_log_probs": True, **precompute},
     )
     config = parallelism_config_from_args(
-        ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False),
+        ParallelismArguments(moe_backend=backend, fsdp_shard_ep1_experts=False),
         trainer_cls=DistributedDPOTrainer,
         training_config=training,
     )
@@ -289,6 +302,55 @@ def test_online_sdpg_with_an_unbounded_answer_in_its_teacher_rows_is_refused(sdp
             build()
     else:
         assert build().ep_row_length_field == "max_prompt_length plus max_completion_length"
+
+
+def _built(trainer_cls, training: dict, **row_source):
+    return parallelism_config_from_args(
+        ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False),
+        trainer_cls=trainer_cls,
+        training_config=SimpleNamespace(per_device_train_batch_size=1, **training),
+        row_sources=(SimpleNamespace(**row_source),),
+    )
+
+
+@pytest.mark.parametrize(
+    ("trainer_cls", "training", "row_source", "field"),
+    [
+        (DistributedTrainerMixin, {"max_length": 512}, {}, "max_length"),
+        (DistributedAsyncEnvironmentalGRPOTrainer, {}, {"max_train_row_tokens": 512}, "max_train_row_tokens"),
+        (OfflineGRPOTrainer, {**_OFFLINE, "max_prompt_length": 256, "max_completion_length": 256}, {}, _BUDGETS),
+        (
+            DistributedOnlineGRPOTrainer,
+            {"max_completion_length": 256},
+            {"max_prompt_length": 256},
+            _BUDGETS,
+        ),
+    ],
+    ids=["max_length", "environment_grpo", "offline_grpo", "online_grpo"],
+)
+def test_a_forward_past_the_buffers_names_the_field_that_sets_the_trainers_budget(
+    trainer_cls, training, row_source, field
+):
+    """Through the built config and its ``EPConfig``, as a run reaches the message."""
+    experts = mok.MoKExperts(_built(trainer_cls, training, **row_source).ep_config(), 4, 8)
+    with pytest.raises(RuntimeError, match=f"512 tokens per rank .* Raise {field} to the longest row"):
+        experts(torch.zeros(513, 8), torch.zeros(513, 2, dtype=torch.long), torch.zeros(513, 2), ())
+
+
+@pytest.mark.parametrize(
+    ("trainer_cls", "training", "field"),
+    [
+        (OfflineGRPOTrainer, {**_OFFLINE, "max_prompt_length": 1024}, _BUDGETS),
+        (OfflineGRPOTrainer, _OFFLINE, _BUDGETS),
+        (DistributedOnlineGRPOTrainer, {"max_completion_length": 1024}, _BUDGETS),
+        (DistributedAsyncEnvironmentalGRPOTrainer, {}, "max_train_row_tokens"),
+        (DistributedTrainerMixin, {"max_length": None}, "max_length"),
+    ],
+    ids=["offline_grpo", "offline_grpo_no_budget", "online_grpo", "environment_grpo", "max_length"],
+)
+def test_a_run_with_no_budget_is_refused_by_the_name_of_its_trainers_field(trainer_cls, training, field):
+    with pytest.raises(ValueError, match=rf"no declared token budget \(per_device_train_batch_size and {field}\)"):
+        _built(trainer_cls, training)
 
 
 def test_packed_grpo_is_held_to_the_capacity_the_built_config_declares():
@@ -579,7 +641,7 @@ def test_the_adapter_runs_the_layers_experts_through_mok_layouts_and_back(monkey
 def _experts(ep_group_size: int) -> mok.MoKExperts:
     config = SimpleNamespace(
         mok_token_capacity=512,
-        mok_budget_field="max_train_row_tokens",
+        ep_row_length_field="max_train_row_tokens",
         ep_group_size=ep_group_size,
         dispatch_ep_group=None,
     )
@@ -603,6 +665,49 @@ def _forward_on_rank(rank: int) -> None:
 def test_every_rank_raises_when_one_ranks_forward_passes_the_capacity():
     """A rank that raised alone would leave its peers waiting in MoK's exchange."""
     run_gloo_ranks(_forward_on_rank, 2, pg_timeout=datetime.timedelta(seconds=60))
+
+
+def _first_layer_forward_on_rank(rank: int) -> None:
+    mok._mok = object
+    mok._MoKFn.apply = lambda x, *args: x
+    layer = stubbed_rank_ep_layer(EPQwen3MoELayer, _qwen3_block(256), 2, 2, rank, grouped=True, moe_backend="mok")
+    layer.dispatcher = _experts(2)
+    tokens = 513 if rank == 0 else 8
+    bump_forward_generation()
+    with pytest.raises(RuntimeError, match="a rank's forward carried 513"):
+        layer._dispatch_compute_combine(
+            torch.zeros(tokens, 256), torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2), torch.float32
+        )
+    dist.barrier()
+
+
+def test_every_rank_raises_on_a_layers_first_forward_too():
+    """The layer warms MoK's kernels inside its first forward, in that forward's capacity scope: a warm-up that
+    stored its own one token as the group's largest count would leave each rank judging its own."""
+    run_gloo_ranks(_first_layer_forward_on_rank, 2, pg_timeout=datetime.timedelta(seconds=60))
+
+
+@pytest.mark.parametrize(("agreed", "tokens"), [(513, 8), (8, 513)])
+def test_a_later_layer_judges_the_larger_of_the_agreed_count_and_its_own(agreed, tokens):
+    experts = _experts(2)
+    bump_forward_generation()
+    capacity_scope.store(None, id(None), 2, agreed)
+    with pytest.raises(RuntimeError, match="a rank's forward carried 513"):
+        experts(torch.zeros(tokens, 8), torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2), ())
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
+    """It calls MoK's kernels past ``__call__``, so it hands them the recipe itself."""
+    launched = []
+
+    def apply(x, router_weights, top_experts, capacity, group, num_experts, recipe, *banks):
+        launched.append(recipe)
+        return x
+
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    _experts(1).warm((torch.zeros(4, 8, 16),), 2, mxfp8)
+    assert launched == [mxfp8]
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 #!/usr/bin/env python
 """Under autocast the flex-sliding path hands FlexAttention the autocast dtype, as autocast casts SDPA's inputs.
-Uncast, fp32 q and k make a graph the warm-up never compiled and miss the tuned tiles, keyed on 16-bit inputs."""
+Uncast, fp32 q and k make a graph the warm-up never compiled and miss the tiles keyed on 16-bit inputs, which follow
+the GPU's shared memory per block."""
 
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -56,11 +59,58 @@ def test_inputs_keep_their_dtype_outside_autocast():
     assert call["dtypes"] == (torch.float32,) * 3, call["dtypes"]
 
 
+@contextmanager
+def _gpu(capability: tuple[int, int], shared_memory: int):
+    """This process's CUDA device: its compute capability and opt-in shared memory per block."""
+    properties = SimpleNamespace(shared_memory_per_block_optin=shared_memory)
+    with (
+        patch.object(torch.cuda, "is_available", lambda: True),
+        patch.object(torch.cuda, "get_device_capability", lambda device=None: capability),
+        patch.object(torch.cuda, "get_device_properties", lambda device=None: properties),
+    ):
+        yield
+
+
+def _tiles_on(capability: tuple[int, int], shared_memory: int, dim: int = 256):
+    with _gpu(capability, shared_memory):
+        (call,) = _sliding_call(*_inputs(dim, (torch.bfloat16,) * 3), autocast=False)
+    return call["kernel_options"]
+
+
 def test_cast_inputs_take_the_tuned_tiles():
-    """Tiles follow the inputs the kernel receives: cast inputs at head dim 256 on SM100+ take the tuned ones."""
-    with patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True):
+    """Tiles follow the inputs the kernel receives: cast inputs at head dim 256 on SM100 take the tuned ones."""
+    with _gpu((10, 0), 232_448):
         (call,) = _sliding_call(*_inputs(256, (torch.float32,) * 3), autocast=True)
     assert call["kernel_options"] is sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS
+
+
+@pytest.mark.parametrize(
+    ("capability", "shared_memory", "tuned"),
+    [((10, 0), 232_448, True), ((10, 3), 232_448, True), ((9, 0), 232_448, False), ((8, 0), 166_912, False)],
+    ids=["sm100", "sm103", "sm90", "sm80"],
+)
+def test_gpus_with_room_keep_their_tiles(capability, shared_memory, tuned):
+    """SM100 and SM103 keep the tuned tiles; Hopper and A100 keep FlexAttention's defaults."""
+    expected = sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    assert _tiles_on(capability, shared_memory) is expected
+
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1), (8, 9), (8, 6)], ids=["sm120", "sm121", "sm89", "sm86"])
+def test_a_99_kib_gpu_takes_neither_the_sm100_tiles_nor_the_defaults(capability):
+    """Both need more than 99 KiB a block at head dim 256 there; the compact tiles are sized to it."""
+    options = _tiles_on(capability, 99 * 1024)
+    assert options is not None, "FlexAttention's defaults do not fit 99 KiB at head dim 256"
+    assert options is not sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS, "SM100's tiles reached a 99 KiB GPU"
+    assert options is sdpa_flex_sliding._COMPACT_SLIDING_KERNEL_OPTIONS
+
+
+def test_other_widths_keep_the_defaults_on_a_99_kib_gpu():
+    assert _tiles_on((12, 0), 99 * 1024, dim=128) is None
+
+
+def test_a_gpu_under_99_kib_raises_naming_its_limit():
+    with pytest.raises(RuntimeError, match=r"allows 65536 B .*HALO_FLEX_SLIDING=0"):
+        _tiles_on((7, 5), 64 * 1024)
 
 
 def test_the_sdpa_fallback_takes_the_calls_is_causal_over_the_modules():
