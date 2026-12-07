@@ -307,17 +307,24 @@ In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labe
 unless something still needs real logits: CP mode, a subclass loss that reads `outputs.logits`, or a forward
 with no `skip_logits` parameter.
 
-### Known issue: metrics on fp32 logits
+### fp32 logits under the CE kernel
 
 Liger's cross-entropy kernel writes into its input: the gradient on a training step
 ([Liger-Kernel#272](https://github.com/linkedin/Liger-Kernel/issues/272)), and zeros over the rows labeled -100 when
 no gradient is needed ([Liger-Kernel#1594](https://github.com/linkedin/Liger-Kernel/issues/1594)). transformers' loss
 calls `logits.float()` first, so bf16 logits hand the kernel a copy and fp32 logits hand it the model's own tensor.
+The CE patch therefore also wraps `PreTrainedModel.loss_function`, and on a training step the scoped CE scores a copy
+of any input that shares storage with a tensor the model handed its loss, so SFT's `mean_token_accuracy` and `entropy`
+read the model's logits. An eval forward takes no copy: the rows labeled -100 of its fp32 logits come back zeroed,
+which SFT's eval metrics mask, while a `compute_metrics` that reads those rows sees zeros.
 
-So on a training step under Liger with a forward that returns fp32 logits, such as the
-[Nemotron-H composite](../models/nemotron-h.md#images), the logged `mean_token_accuracy` and `entropy` are not
-meaningful. Eval metrics that mask label -100, the loss and the gradients are right, while a `compute_metrics` reading
-logits at ignored positions sees zeros in eval too.
+The copy is one fp32 `[tokens, vocab]` plane, 6.1 GiB at 8,192 tokens of Inkling-2-Mini's 200,058-token vocabulary
+(computed). Training forwards that return fp32 logits take it: Inkling 2, Inkling-2-Mini, the Ling and Ring families,
+the [Nemotron-H composite](../models/nemotron-h.md#images) and Nemotron-H with the fused loss off. So does every family
+in an fp32 run, while bf16 logits take none. The copy sits beside the logits until the trainer drops the outputs, then
+replaces them until the backward. On one B300, tiny configs ran one row of 8,192 tokens of a 200,058-token vocabulary,
+one run each. The step's peak stayed at 54.93 GiB on Inkling-2-Mini, whose softcap already holds three planes. It rose
+from 9.58 to 12.63 GiB on Ling 2.0 (half a plane) and from 14.88 to 20.88 GiB on Qwen3 in fp32 (one plane).
 
 ## EP / CP / TP / PP behavior
 
