@@ -141,7 +141,7 @@ Three Triton kernels carry it: one maps the layout rows to their tokens and expe
 
 Run the image's GPU check with `docker run --gpus 1 --entrypoint python3 halo:vllm-0.34.0rc1.dev1133 /opt/halo/verify_inkling2_expert_lora.py --bench`.
 
-The check passed at `b03c413` on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
+The check passed on one B300 with driver 580.159.03. It used MXFP8 experts at Inkling-2-Small's shapes, adapter slots r8 and r16, and tokens on each slot and on none. The output with LoRA was at most 1.54% off the reference; the base alone was 1.34% to 1.37% off, and the deltas were 8.1% to 36.9% of the output. Zeroing the down B on the kernel side only raised the error to 8.4% to 9.1%; zeroing the gate/up B raised it to 32% to 34%. Both negative controls failed the check.
 
 Two runs on that B300 measured the following expert-layer forward times with slots r8 and r16:
 
@@ -190,7 +190,7 @@ The attention example ran 16 steps of 8 rollouts on WebInstruct-verified at EP2 
 
 The expert example, run the same way, peaked at 232.4 GiB allocated on its largest micro-batch of 7,703 tokens (245.5 GiB in `nvidia-smi`). A step took 24.4–88.1 s: the rollout 8.0–60.4 s, training 3.7–15.3 s and the adapter sync 8.3–19.3 s, which publishes the 4.8 GB adapter and loads it on the server.
 
-Each shipped example also ran 16 rounds against `halo:vllm-0.34.0rc1.dev1133` on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 on the 1.3.0 Blackwell image. The containers ran offline on a local copy of WebInstruct-verified's parquet.
+Each shipped example also ran 16 rounds against `halo:vllm-0.34.0rc1.dev1133` on four B300s with driver 580.159.03. Two GPUs served at TP=2 and two trained at EP2 on the 1.3.0 Blackwell image with a checkout that expects this server tag. The containers ran offline on a local copy of WebInstruct-verified's parquet.
 
 The examples ran as shipped with `--max_steps=16`: eight rollouts per round in two groups of four, up to 2,048 generated tokens, packed micro-batches of up to 8,192 tokens, attention LoRA r16 and expert LoRA r8. Preflight accepted the engine build, Triton MoE backend, `inkling2` quantization and runtime adapter routes. Each run loaded a new adapter in all 16 rounds, with 480 tensors for attention and 288 for expert LoRA. Every loss was finite and both runs exited 0. In 11 rounds per run every group had a single reward, so only five steps per run carried a gradient.
 

@@ -44,7 +44,7 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 
 The Halo Competition runs Dec 1–13. There are tracks for making Halo faster on a model family and for post-training one on a task you pick, and best-use tracks from the partners and White Circle. The prizes are $400k ($250k of it in cash) and $5M in compute and API credits from OpenAI, Mistral, Nebius, Modal, Lovable and others ([details](https://whitecircle.com/halo/competition)).
 
-Participants work from the [`competition`](https://github.com/whitecircle/halo/tree/competition) branch, not from `main`. Its `competition/` folder holds the setup script, the submission manifest and the rules a coding agent follows there, and its README is the participant's starting page. Set up once:
+Participants work from the [`competition`](https://github.com/whitecircle/halo/tree/competition) branch, not from `main`. Its `competition/` folder holds the setup script, the submission manifest and a one-page description of the submission. Its `AGENTS.md` holds the rules a coding agent follows there, and its README is the participant's starting page. Set up once:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/whitecircle/halo/competition/competition/setup.sh -o setup.sh
@@ -159,10 +159,10 @@ The commands below run inside a container started from the image, so the host ne
 
 ### Launch a training run
 
-There are two CLIs — which one you call depends on where you are running:
+Halo has two CLIs, and the one you call depends on where you run it:
 
-- **`halo`** is baked **inside the Halo container** (where PyTorch, FlashAttention, and DeepEP live). It selects `python`, `torchrun`, or `accelerate launch` and runs the training script directly.
-- **`whitehalo`** (`pip install whitehalo`, CLI + Python SDK) runs on your **host** with zero `torch` or CUDA install on the host. On a host, `whitehalo launch` wraps Docker or rootless Podman with GPU, `--shm-size`, `--ulimit`, and scratch mounts and delegates to `halo launch` inside the container; inside a Halo container it runs `halo launch` directly. In any other container, such as a Modal or Hugging Face Jobs sandbox built from another image, it needs a Docker or Podman daemon it can reach. See [`whitehalo` docs](human-docs/whitehalo.md).
+- `halo` comes inside the Halo container, where PyTorch, FlashAttention and DeepEP live. It selects `python`, `torchrun`, or `accelerate launch` and runs the training script directly.
+- `whitehalo` (`pip install whitehalo`, CLI + Python SDK) runs on your host, which needs no `torch` or CUDA install. On a host, `whitehalo launch` wraps Docker or rootless Podman with GPU, `--shm-size`, `--ulimit`, and scratch mounts and delegates to `halo launch` inside the container; inside a Halo container it runs `halo launch` directly. In any other container, such as a Modal or Hugging Face Jobs sandbox built from another image, it needs a Docker or Podman daemon it can reach. See [`whitehalo` docs](human-docs/whitehalo.md).
 
 Inside a Halo container, `halo launch` takes a training method and a YAML config:
 
@@ -413,8 +413,8 @@ Built in. Most apply by default where supported; QAT, the Muon and FlashAdamW op
 - **Family kernels.** GLM-5 Next's DSA attention on Blackwell (`HALO_DSA_MATMUL`) and the hyper-connections of
   GLM-5 Next and DeepSeek-V4 (`HALO_HC_KERNELS`) run on dedicated kernels
   ([GLM-5 Next](agent-docs/models/glm5-next.md), [hyper-connection kernels](agent-docs/optimization/hyper-connection-kernels.md)).
-  So do Qwen3.8-Flash-Next's block-sparse attention (`HALO_QSA_KERNEL`) and gated residuals
-  (`HALO_GATED_RESIDUAL_KERNELS`), both on by default
+  So do the block-sparse attention (`HALO_QSA_KERNEL`) and gated residuals (`HALO_GATED_RESIDUAL_KERNELS`)
+  of Qwen3.8-Flash-Next and Qwen4-35B-A3B, both on by default
   ([kernel defaults](agent-docs/models/qwen4_exp.md#kernel-defaults)). Inkling 2's attention runs on compiled
   FlexAttention, and each frozen NVFP4 or MXFP8 expert bank dequantizes in one Triton kernel
   ([Inkling 2](agent-docs/models/inkling2.md#measured)).

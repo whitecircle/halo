@@ -92,8 +92,8 @@ Grouped GEMM for MoE experts, Flash Attention 4 on Blackwell, Liger and
 atomic-free expert permute, its sync-free routing sort and the fused MoE path.
 TP linears run on their local shards, an FSDP2 shard group holds two decoder
 layers under ZeRO-2, and CP runs one Ulysses all-to-all for Q, K and V. Gemma 4
-and Step-3.7 run `sdpa_flex_sliding`, and Qwen3.8-Flash-Next runs its block-sparse
-attention and gated residual on Triton kernels. Each lever's page carries its measurements:
+and Step-3.7 run `sdpa_flex_sliding`, and Qwen3.8-Flash-Next and Qwen4-35B-A3B run their
+block-sparse attention and gated residual on Triton kernels. Each lever's page carries its measurements:
 [Optimization](../agent-docs/optimization/README.md) ↗.
 
 ## Levers that do not help here

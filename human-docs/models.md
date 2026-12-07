@@ -63,13 +63,15 @@ To load a multimodal checkpoint as text-only, set `text_only_model: true`, as th
 Qwen3.8-Flash-Next and Nemotron 3.5 Super VL recipes do. Qwen3.5/3.6,
 Qwen3.8-Flash-Next, Nemotron 3.5 Super VL and Llama 4 have a text-only variant;
 the others refuse it. Qwen4-35B-A3B is multimodal too, but trains only through
-its text tower, so its runs set `text_only_model: true`.
+its text tower, so its runs set `text_only_model: true`. Muse Spark Open is
+multimodal as well and refuses both image rows and `text_only_model`: it loads
+whole and trains on text rows, with its vision and audio towers frozen.
 
-Image data works for SFT, DPO, KTO, SMPO and both distillation trainers. PaliGemma
-takes it through SFT and distillation only, and Nemotron-H refuses it on DPO and
-KTO. Reward modeling takes images only on checkpoints with a multimodal
-sequence-classification head, such as Gemma 4 and Qwen3.5/3.6. Classification, the
-GRPO trainers and embedding are text-only.
+Image data works for SFT, DPO, KTO, SMPO, offline GRPO and both distillation
+trainers. PaliGemma takes it through SFT and distillation only, and Nemotron-H
+refuses it on DPO and KTO. Reward modeling takes images only on checkpoints with a
+multimodal sequence-classification head, such as Gemma 4 and Qwen3.5/3.6.
+Classification, online and async GRPO and embedding are text-only.
 
 ## Adding a family
 

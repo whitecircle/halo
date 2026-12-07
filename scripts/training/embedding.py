@@ -268,10 +268,10 @@ def _load_sentence_transformer(
     # sentence-transformers reads the backbone's config.json itself, so the stamp would never reach its build.
     if getattr(backbone_config, EXTERNAL_TABLES_STAMP, False):
         raise ValueError(
-            f"{backbone_config.model_type} builds its external tables (Qwen3.8-Flash-Next's n-gram table) in host "
-            "memory only from the config its family patches stamp, and sentence-transformers reads the backbone's "
-            "config itself, so the table would build as a trainable embedding on every rank. Embedding training "
-            "takes no backbone with external tables; train a backbone without them."
+            f"{backbone_config.model_type} builds its external tables (the n-gram table of Qwen3.8-Flash-Next and "
+            "Qwen4) in host memory only from the config its family patches stamp, and sentence-transformers reads the "
+            "backbone's config itself, so the table would build as a trainable embedding on every rank. Embedding "
+            "training takes no backbone with external tables; train a backbone without them."
         )
     with (
         joined_node_load(

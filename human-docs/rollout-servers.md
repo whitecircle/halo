@@ -59,6 +59,7 @@ holding an unparsed call. Set the parser per family:
 - `glm47`: GLM-4.7-Flash.
 - `gemma4`, `lfm2`, `poolside_v1`, `step3p5`: Gemma 4, LFM-2, Laguna and
   Step-3.7 Flash.
+- `muse_glimmer`: Muse Glimmer, which also takes `VLLM_REASONING_PARSER=muse_glimmer`.
 - `hermes` (default): most others, Qwen3 included.
 - No parser (`VLLM_TOOL_CALLING_FLAGS=`): ReAct environments, which send no tool
   schema.

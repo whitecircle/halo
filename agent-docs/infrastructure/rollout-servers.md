@@ -945,6 +945,7 @@ their recipes serve without a parser.
 | LFM-2 | `lfm2` (pythonic calls between `<\|tool_call_start\|>` and `<\|tool_call_end\|>`) |
 | Laguna | `poolside_v1` (`<tool_call>` with `<arg_key>`/`<arg_value>` pairs) |
 | Step-3.7 Flash | `step3p5` (`<tool_call>` around `<function=…>`/`<parameter=…>` XML) |
+| Muse Glimmer | `muse_glimmer`, with `--reasoning-parser muse_glimmer` ([Muse Glimmer](../models/muse-glimmer.md#rollout-engines)) |
 
 **Transport.** The compose file defaults both containers to the no-fabric recipe (`NCCL_IB_DISABLE=1`
 and `NCCL_NET=Socket` on each, `NCCL_P2P_LEVEL=NVL` on the server), so the cross-container group takes
@@ -963,7 +964,8 @@ loader patches an online update needs ([above](#which-families-each-engine-serve
 the prefill result loop to step its log-prob offset over a request retracted while its prefill ran;
 upstream leaves the offset behind, so each later request in the batch reads another request's
 log-probs and the `isr_engine_reference` re-score is silently wrong. The build asserts the weight-sync
-routes, request schemas, rendezvous convention and expert loader layouts the client relies on
+routes, request schemas, rendezvous convention, the two join clean-up replies and the expert loader layouts the
+client relies on
 (`docker/sglang/verify_image.py`) and drives the patched loop on a retracted request.
 An explicit `/unload_lora_adapter` also forgets the adapter's name, which upstream keeps and serves again from its path
 ([Adapter sync](#adapter-sync)).

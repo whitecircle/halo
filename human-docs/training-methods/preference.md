@@ -29,6 +29,9 @@ KTO reads one completion and a label, renamed with `completion_field` and `label
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completion": [{"role": "assistant", "content": "4"}], "label": true}
 ```
 
+KTO also trains on text `chosen`/`rejected` pairs: it splits each pair into a desirable and an undesirable
+row. Image rows have to be unpaired already.
+
 Only SMPO splits `max_length` into a prompt and a completion share. DPO and KTO truncate prompt plus
 completion together, so filter over-long prompts out of the dataset
 ([Sequence length](../../agent-docs/reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets) ↗).

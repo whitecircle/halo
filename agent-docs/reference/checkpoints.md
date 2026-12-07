@@ -318,7 +318,7 @@ no rewrite (its EP-gathered save lands in the hub's per-layer-stacked `moe.*` na
 | vLLM 0.32.0 `step3p5` | Step-3.7 Flash | not needed — the EP-gathered save writes the hub `moe.*` tensors |
 | vLLM 0.32.0 per-expert-only | GLM-4 MoE Lite (raises), LFM-2 (drops it silently), GLM-5 Next (raises on a fused export), DeepSeek-V4 (the release's `w1/w2/w3` names) | un-fuse a fused checkpoint first (the gathered saves of GLM-4 MoE Lite, LFM-2 and GLM-5 Next are per-expert already); DeepSeek-V4 unverified end to end ([DeepSeek-V4](../models/deepseek-v4.md)) |
 | vLLM 0.32.0 `bailing_moe_v3` | Ling 3.0 (`bailing_hybrid`) | per-expert loader; no export served end to end ([Bailing](../models/bailing.md)) |
-| vLLM 0.32.0 — no model class | Mistral4, Ring — its `BailingMoeLinearV2ForCausalLM` matches no registered architecture ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)) | not servable at all ([Mistral4](../models/mistral4.md#serving), [Bailing](../models/bailing.md)) |
+| vLLM 0.32.0 — no model class | Mistral4, Ring (its `BailingMoeLinearV2ForCausalLM` matches no registered architecture), Muse Spark, Qwen4-35B-A3B ([Rollout Servers](../infrastructure/rollout-servers.md#which-families-each-engine-serves)) | not servable at all ([Mistral4](../models/mistral4.md#serving), [Bailing](../models/bailing.md), [Muse Spark](../models/muse-spark.md#serving), [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b)) |
 | vLLM 0.32.0 — no native class | Zaya | resolves through vLLM's generic transformers backend; unvalidated ([Zaya](../models/zaya.md)) |
 | vLLM 0.32.0 `inkling` | Inkling | the export writes the hub's fused `w13_weight` under `model.llm.*`; unverified end to end |
 
@@ -326,7 +326,7 @@ SGLang 0.5.22 reads each family's hub layout through its own per-family loader, 
 applies, Cohere2 MoE and DeepSeek-V4 included (their loaders drop the fused pair without an
 error; a DeepSeek-V4 export is unverified there even after the rewrite), except that its LFM-2 loader also
 takes the fused pair; it registers no class for
-Mistral4 or Ring's architecture, and its Zaya loader reads a per-expert layout the gathered export does
+Mistral4, Ring's architecture, Muse Spark or Qwen4-35B-A3B, and its Zaya loader reads a per-expert layout the gathered export does
 not carry.
 
 Under `frozen_quantized_experts` a run writes no full-model export: its frozen EP layers refuse every gather,

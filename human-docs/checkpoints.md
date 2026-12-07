@@ -112,9 +112,9 @@ and `merge-pp-stages` carry the optimizer shards. Flags and input guards:
 A gathered checkpoint loads with `from_pretrained`. vLLM and SGLang serve it
 only where the pinned engine reads that family's layout:
 
-- **No serving path:** Mistral4 and Ring on either engine (neither registers
-  their architecture), and Zaya on SGLang, whose loader reads a layout the export
-  does not carry.
+- **No serving path:** Mistral4, Ring, Muse Spark and Qwen4-35B-A3B on either
+  engine (neither registers their architecture), and Zaya on SGLang, whose loader
+  reads a layout the export does not carry.
 - **Adapters only:** an Inkling 2 run over the packed release saves adapters and
   has no gathered export. `export-engine-adapter` writes a saved adapter
   (attention, or attention and experts) as the directory vLLM's Inkling 2 image
