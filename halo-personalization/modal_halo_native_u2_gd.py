@@ -3,12 +3,19 @@
 Uses ``public.ecr.aws/whitecircle/halo:hopper-1.3.0`` on H100 (documented Modal
 pairing). Remaps personalization data/adapters off ``/bucket`` onto ``/pkg``.
 
+Continue-from-shared: Halo's resume gate requires ``trainer_state.json``. The
+shared PEFT dir is PEFT-only, so this job copies it into a Halo-complete
+adapter checkpoint under ``/mnt/halo/inputs/shared-resume`` with a minimal
+``trainer_state.json`` (``global_step: 0``) and ``allow_optimizer_warm_restart``.
+Adapters then restore through ``restore_adapters``.
+
   modal run modal_halo_native_u2_gd.py
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -23,6 +30,8 @@ LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "halo_native_u2_gd"
 
 # Pinned release; ~45GB first pull, then cached on Modal.
 HALO_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+SHARED_SRC = "/pkg/adapters/shared"
+SHARED_RESUME = "/mnt/halo/inputs/shared-resume"
 
 volume = modal.Volume.from_name("halo-native-runs", create_if_missing=True, version=2)
 
@@ -46,10 +55,31 @@ image = (
     )
     .add_local_file(str(CONFIG), remote_path="/pkg/configs/cw-stb-u2-halo-modal.yaml")
     .add_local_file(str(U2_DATA), remote_path="/pkg/data/train_u2.jsonl")
-    .add_local_dir(str(SHARED), remote_path="/pkg/adapters/shared")
+    .add_local_dir(str(SHARED), remote_path=SHARED_SRC)
 )
 
 app = modal.App(APP_NAME, image=image)
+
+
+def _wrap_shared_as_halo_resume(src: Path, dst: Path) -> None:
+    """Copy PEFT-only shared adapters into a Halo-complete resume directory.
+
+    Halo ``resolve_resume_checkpoint`` treats a path as complete only when
+    ``trainer_state.json`` is present; adapter weights then reload via
+    ``restore_adapters``. ``global_step: 0`` keeps ``max_steps: 320`` as a full
+    leaf (same length as the debian continue-from-shared recipe).
+    """
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        path = src / name
+        if not path.is_file():
+            raise FileNotFoundError(f"shared adapter missing {path}")
+        shutil.copy2(path, dst / name)
+    (dst / "trainer_state.json").write_text(
+        json.dumps({"global_step": 0, "epoch": 0.0, "log_history": []}, indent=2) + "\n"
+    )
 
 
 @app.function(
@@ -62,23 +92,32 @@ def train_u2_gd() -> dict:
     import os  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
 
-    for subdir in ("hf", "hf/datasets", "tmp", "outputs"):
+    for subdir in ("hf", "hf/datasets", "tmp", "outputs", "inputs"):
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
 
+    _wrap_shared_as_halo_resume(Path(SHARED_SRC), Path(SHARED_RESUME))
+
+    # Fresh leaf output so a prior failed attempt does not confuse resume auto-detect.
+    out = Path("/mnt/halo/outputs/cw-stb-u2-halo")
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=True)
+
     cfg = "/pkg/configs/cw-stb-u2-halo-modal.yaml"
-    # Single-GPU LoRA: halo launch without -n uses python for PEFT recipes.
     cmd = ["halo", "launch", "sft", cfg]
     sys.stdout.write("RUNNING " + " ".join(cmd) + "\n")
+    sys.stdout.write(f"SHARED_RESUME={SHARED_RESUME} files={sorted(p.name for p in Path(SHARED_RESUME).iterdir())}\n")
     sys.stdout.flush()
     proc = subprocess.run(cmd, cwd="/workspace", capture_output=False)
     volume.commit()
 
-    out = Path("/mnt/halo/outputs/cw-stb-u2-halo")
     adapters = list(out.rglob("adapter_config.json")) if out.exists() else []
     return {
         "returncode": proc.returncode,
         "cmd": cmd,
         "config": cfg,
+        "shared_resume": SHARED_RESUME,
+        "shared_resume_files": sorted(p.name for p in Path(SHARED_RESUME).iterdir()),
         "output_dir": str(out),
         "adapter_configs": [str(p) for p in adapters],
         "halo_image": HALO_IMAGE,

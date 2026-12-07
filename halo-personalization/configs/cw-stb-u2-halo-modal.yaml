@@ -11,6 +11,7 @@ test_size: 0.01
 use_peft: true
 lora_r: 8
 lora_alpha: 16
+lora_dropout: 0.05
 lora_target_modules:
 - q_proj
 - k_proj
@@ -46,5 +47,6 @@ padding_free: false
 save_strategy: steps
 seed: 31
 save_steps: 320
-resume_from_checkpoint: /pkg/adapters/shared
+# PEFT-only shared adapter wrapped at launch with trainer_state.json (Halo completeness gate).
+resume_from_checkpoint: /mnt/halo/inputs/shared-resume
 allow_optimizer_warm_restart: true
