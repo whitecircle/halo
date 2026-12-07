@@ -261,7 +261,7 @@ def _reject_fa4_reference_request(args, model_config, sft_config, plan: RowAtten
         return
     reject_fa4_varlen_request(
         model_config,
-        model_config.attn_implementation or plan.attn_default,
+        plan.attn_default,
         varlen_rows=plan.varlen_rows,
         dtype=resolve_training_dtype(sft_config),
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
