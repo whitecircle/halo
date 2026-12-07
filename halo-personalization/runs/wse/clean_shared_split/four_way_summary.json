@@ -1,0 +1,102 @@
+{
+  "u1": {
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.125,
+      "candidate": 1.0,
+      "random": 0.0
+    },
+    "four_way": {
+      "summaries": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "mean_lora_score": 1.0,
+          "invalid": 0.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 16,
+          "preferred": 0.125,
+          "feasible": 0.125,
+          "mean_lora_score": 0.125,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "verdict": {
+        "beats_baseline": true,
+        "beats_placebo": true,
+        "beats_random": true,
+        "ok": true
+      }
+    }
+  },
+  "u2": {
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.0625,
+      "candidate": 1.0,
+      "random": 0.0
+    },
+    "four_way": {
+      "summaries": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "mean_lora_score": 1.0,
+          "invalid": 0.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 16,
+          "preferred": 0.0625,
+          "feasible": 0.125,
+          "mean_lora_score": 0.09375,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "verdict": {
+        "beats_baseline": true,
+        "beats_placebo": true,
+        "beats_random": true,
+        "ok": true
+      }
+    }
+  }
+}

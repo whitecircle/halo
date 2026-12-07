@@ -9,7 +9,7 @@ with no ``resume_from_checkpoint``. Optimizer and schedule start from zero.
 Usage (inside Halo image)::
 
     HALO_SEED_ADAPTER=/pkg/adapters/shared \\
-      python /pkg/halo_sft_seed_adapter.py /pkg/configs/cw-stb-u2-halo-modal.yaml
+      python /pkg/halo_sft_seed_adapter.py /pkg/configs/leaf.yaml
 """
 
 from __future__ import annotations

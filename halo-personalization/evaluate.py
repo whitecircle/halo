@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -85,7 +86,17 @@ def main():
     rows = read_rows(args.cases)
     if args.model:
         write_rows(args.predictions, predict(args, rows))
-    grade(rows, read_rows(args.predictions))
+    totals = grade(rows, read_rows(args.predictions))
+    report = {}
+    for group, counts in sorted(totals.items()):
+        n = counts["n"]
+        report[group] = {
+            "n": n,
+            "preferred": counts["preferred"] / n,
+            "feasible": counts["feasible"] / n,
+            "invalid": counts["invalid"] / n,
+        }
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":
