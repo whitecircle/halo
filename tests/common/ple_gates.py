@@ -9,13 +9,13 @@ from collections.abc import Iterator
 import torch
 
 import halo.models.families.qwen4_exp.documents as qwen4_exp_documents
-from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing import counts_toward_expert_load, in_backward_pass
 
 
 @dataclasses.dataclass
 class GateCalls:
-    """Each gate call's logits in call order: the forwards, and the recomputes a reentrant checkpoint runs inside the
-    backward."""
+    """Each gate call's logits in call order: the forwards a backward reads, and the recomputes a checkpoint runs inside
+    the backward."""
 
     forwards: list[torch.Tensor] = dataclasses.field(default_factory=list)
     recomputes: list[torch.Tensor] = dataclasses.field(default_factory=list)
@@ -31,13 +31,18 @@ class PinnedGates:
 
 @contextlib.contextmanager
 def captured_gate_logits() -> Iterator[GateCalls]:
-    """Every gate call's logits over the body, a model without a PLE layer capturing none."""
+    """The gate logits of every training forward and recompute over the body, a model without a PLE layer capturing
+    none. A no-grad forward no backward reads is left out: a pipeline stage's first step runs one for torch's shape
+    inference."""
     calls = GateCalls()
     compute = qwen4_exp_documents.ple_gate_logits
 
     def capture(key_normed, query_normed, hidden_size):
         logits = compute(key_normed, query_normed, hidden_size)
-        (calls.recomputes if in_backward_pass() else calls.forwards).append(logits.detach().clone())
+        if in_backward_pass():
+            calls.recomputes.append(logits.detach().clone())
+        elif counts_toward_expert_load():
+            calls.forwards.append(logits.detach().clone())
         return logits
 
     qwen4_exp_documents.ple_gate_logits = capture
@@ -71,10 +76,19 @@ def gate_pins(calls: GateCalls) -> tuple[list[torch.Tensor], float]:
     return pins, drift
 
 
+def _gate_slope(logits: torch.Tensor) -> torch.Tensor:
+    """The slope of ``ple_gate`` at each of ``logits``, in fp32."""
+    with torch.enable_grad():
+        point = logits.detach().float().requires_grad_()
+        (slope,) = torch.autograd.grad(qwen4_exp_documents.ple_gate(point).sum(), point)
+    return slope
+
+
 @contextlib.contextmanager
-def gate_logits_pinned(pins: list[torch.Tensor]) -> Iterator[PinnedGates]:
+def gate_logits_pinned(pins: list[torch.Tensor], *, slope_only: bool = False) -> Iterator[PinnedGates]:
     """Each gate call over the body takes the next of ``pins`` as its logits, the gradient still flowing through its
-    own; raises unless the pins tile the calls."""
+    own; with ``slope_only`` the call keeps its own logits and only its gradient takes the gate's slope at the pin.
+    Raises unless the pins tile the calls."""
     queue = list(pins)
     pinned = PinnedGates()
     compute = qwen4_exp_documents.ple_gate_logits
@@ -88,6 +102,11 @@ def gate_logits_pinned(pins: list[torch.Tensor]) -> Iterator[PinnedGates]:
             raise AssertionError(f"a {tuple(value.shape)} pin for {tuple(logits.shape)} gate logits")
         pinned.calls += 1
         pinned.shift = max(pinned.shift, (value.double() - logits.detach().double()).abs().max().item())
+        if slope_only:
+            # Under the gate's floor its own slope is zero, and no factor carries the pin's.
+            own = _gate_slope(logits)
+            scale = torch.where(own > 0, _gate_slope(value) / own, 0.0).to(logits.dtype)
+            return logits.detach() + (logits - logits.detach()) * scale
         # The pin's value exactly, as x - x.detach() is exactly zero; the gradient is the call's own.
         return value + (logits - logits.detach())
 

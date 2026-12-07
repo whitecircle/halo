@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Qwen4's spellings belong to Flash-Next's family spec and its sparse block to Flash-Next's EP layer, so the EP layer,
-the family patches and the MTP refusal reach transformers' Qwen4 classes as they reach Flash-Next's; pipeline
-parallelism refuses Qwen4's backbone until a pipeline row validates it."""
+the family patches, the MTP refusal and pipeline parallelism reach transformers' Qwen4 classes as they reach
+Flash-Next's."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,7 +12,7 @@ import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_moe_modeling
 from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, Qwen4MoeForConditionalGeneration
 
-from halo.distributed.pipeline_parallel.families import QWEN4_EXP_PP
+from halo.distributed.pipeline_parallel.families import QWEN4_EXP_PP, resolve_pp_spec
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel import loader
@@ -42,13 +42,14 @@ def test_the_ep_layer_claims_both_sparse_blocks():
     assert set(ep_layer_class_by_model_type()["qwen4_exp"].HF_MODULE_NAMES) == {block.__name__ for block in blocks}
 
 
-def test_pipeline_parallelism_refuses_qwen4_until_a_pipeline_row_validates_it():
-    """Flash-Next's PP spec claims its own backbone only, so Qwen4's falls to the unregistered refusal."""
+def test_pipeline_parallelism_takes_both_backbones_on_flash_nexts_spec():
+    """Every class set's backbone resolves to Flash-Next's PP spec, whose stream forward is class-agnostic."""
+    assert set(QWEN4_EXP_PP.hf_module_names) == {classes.model.__name__ for classes in FLASH_NEXT_CLASS_SETS}
     config = qwen4_moe_tiny_config()
     apply_family_patches(config, "sdpa")
-    with pytest.raises(ValueError, match="Qwen4MoeTextModel is not registered for pipeline parallelism"):
-        reject_unsupported_pp_structure(AutoModelForCausalLM.from_config(config.text_config))
-    assert QWEN4_MOE_CLASSES.model.__name__ not in QWEN4_EXP_PP.hf_module_names
+    backbone = AutoModelForCausalLM.from_config(config.text_config)
+    reject_unsupported_pp_structure(backbone)
+    assert resolve_pp_spec(backbone.model) is QWEN4_EXP_PP
 
 
 def test_the_composite_and_its_text_tower_resolve_to_the_family():

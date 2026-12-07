@@ -24,7 +24,7 @@ from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.families.qwen4_exp.sparse_attention import QSASelection
 from halo.models.segment_markers import document_ids, segment_marker_kwargs, segment_markers_for
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
-from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_SHARD_SIZE, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_SHARD_SIZE, TinyFamily, tiny_family_model
 
 EOS_TOKEN_ID = TINY_QWEN4_EXP_CONFIG["eos_token_id"]
 QSA_LAYER_IDX = TINY_QWEN4_EXP_CONFIG["layer_types"].index("full_attention")
@@ -116,10 +116,13 @@ class LargestTensor(TorchDispatchMode):
         return output
 
 
-def build_tiny_qwen4_exp_checkpoint(directory: str, *, seed: int = 0, overrides: dict | None = None) -> None:
-    """The seeded tiny text model in bf16 as the release stores it: fused banks beside the table's ``shard_*`` keys."""
+def build_tiny_qwen4_exp_checkpoint(
+    directory: str, *, seed: int = 0, overrides: dict | None = None, family: TinyFamily = TINY_QWEN4_EXP_FAMILY
+) -> None:
+    """The seeded tiny text model in bf16 as the release stores it: fused banks beside the table's ``shard_*`` keys.
+    ``family`` builds Flash-Next's classes under either spelling, its own or Qwen4's."""
     torch.manual_seed(seed)
-    model = tiny_family_model(TINY_QWEN4_EXP_FAMILY, overrides=overrides).to(torch.bfloat16)
+    model = tiny_family_model(family, overrides=overrides).to(torch.bfloat16)
     model._weight_conversions = [
         conversion
         for conversion in get_model_conversion_mapping(model, add_legacy=False)

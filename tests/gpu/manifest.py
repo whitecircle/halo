@@ -86,6 +86,19 @@ _TINY_MOE_FAMILIES = tuple(_TINY_MOE_FAMILY_MARKERS)
 # The families on Qwen3.8-Flash-Next's classes: its own and Qwen4's, transformers' renamed copy, whose rows run beside
 # each other.
 _FLASH_NEXT_FAMILIES = ("qwen4_exp_text", "qwen4_moe_text")
+# What test_pp_qwen4_exp_vs_reference.py runs on those classes.
+_PP_FLASH_NEXT_MODES = (
+    "ep2",
+    "etp2",
+    "packed",
+    "gc",
+    "ep2 --gated-residual",
+    "etp2 --gated-residual",
+    "packed --gated-residual",
+    "gc --gated-residual",
+    "ep2 --qsa-kernel",
+    "gc --qsa-kernel --gated-residual",
+)
 # Families whose spec refuses expert TP (``expert_tp_refusal``), which the per-family ETP rows skip; the roster test holds
 # this to the specs.
 _ETP_REFUSED_FAMILIES = ("muse_spark",)
@@ -1333,9 +1346,12 @@ MANIFEST: dict[str, TestSpec] = {
                 "--family qwen3_5_moe --text-only --ep-size 1 --etp-size 2",
                 markers=("gpu", "full", "4gpu", "pp", "etp", "moe", "vlm", "qwen3"),
             ),
-            Row(
-                "--family qwen4_exp --text-only --ep-size 2",
-                markers=("gpu", "full", "4gpu", "pp", "ep", "moe", "vlm", "qwen3"),
+            *(
+                Row(
+                    f"--family {family} --text-only --ep-size 2",
+                    markers=("gpu", "full", "4gpu", "pp", "ep", "moe", "vlm", "qwen3"),
+                )
+                for family in ("qwen4_exp", "qwen4_moe")
             ),
             Row(
                 "--family nemotron_h_omni --text-only --ep-size 2",
@@ -1421,24 +1437,22 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "full", "4gpu", "pp", "ep", "etp", "moe", "qwen3"),
         timeout=1500,
         args_matrix=(
-            "--mode ep2",
-            "--mode etp2",
-            "--mode packed",
-            "--mode gc",
+            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[:4]),
             "--family qwen3_5_moe_text --mode packed",
-            "--mode ep2 --gated-residual",
-            "--mode etp2 --gated-residual",
-            "--mode packed --gated-residual",
-            "--mode gc --gated-residual",
-            "--mode ep2 --qsa-kernel",
-            "--mode gc --qsa-kernel --gated-residual",
+            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[4:]),
+            *(f"--family qwen4_moe_text --mode {mode}" for mode in _PP_FLASH_NEXT_MODES),
         ),
     ),
     "parallelism/pp/test_pp_qwen4_exp_resume.py": TestSpec(
         nproc=4,
         markers=("gpu", "full", "4gpu", "pp", "ep", "etp", "moe", "qwen3"),
         timeout=1500,
-        args_matrix=("--mode ep2", "--mode etp2"),
+        args_matrix=(
+            "--mode ep2",
+            "--mode etp2",
+            "--family qwen4_moe_text --mode ep2",
+            "--family qwen4_moe_text --mode etp2",
+        ),
     ),
     "parallelism/pp/test_pp_hc_vs_single_gpu.py": TestSpec(
         nproc=4,

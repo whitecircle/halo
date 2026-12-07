@@ -94,6 +94,11 @@ def ple_gate_logits(key_normed: torch.Tensor, query_normed: torch.Tensor, hidden
     return (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(hidden_size)
 
 
+def ple_gate(logits: torch.Tensor) -> torch.Tensor:
+    """The signed square root of :func:`ple_gate_logits` that gates the PLE value."""
+    return logits.abs().clamp_min(1e-6).sqrt() * logits.sign()
+
+
 def document_ple_forward(
     ple: nn.Module,
     hidden_states: torch.Tensor,
@@ -110,8 +115,7 @@ def document_ple_forward(
     key_normed = ple.norm_key(ple.key_proj(embeddings)).unflatten(-1, streams)
     value = ple.value_proj(embeddings)
     query_normed = ple.norm_query(hidden_states).unflatten(-1, streams)
-    gate = ple_gate_logits(key_normed, query_normed, ple.hidden_size)
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    gate = ple_gate(ple_gate_logits(key_normed, query_normed, ple.hidden_size))
     gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
     gated_value_normed = ple.norm_conv(gated_value.flatten(-2))
     gated_value = gated_value.flatten(-2)

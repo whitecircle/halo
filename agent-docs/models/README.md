@@ -17,7 +17,7 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md) | `qwen3_5_moe` | Yes | Yes | No | Yes ³ | Yes ⁴ | `examples/sft/qwen3_5/*-a*b-*` |
 | [Qwen3-Next](qwen3-next.md) | `qwen3_next` | Yes ¹¹ | Yes ¹¹ | No | No | No | `examples/sft/qwen3_next/*` |
 | [Qwen3.8-Flash-Next](qwen4_exp.md) | `qwen4_exp` | Yes ¹² | Yes ¹² | No | No | Yes ¹⁰ ¹³ ¹⁴ | `examples/sft/qwen4_exp/*` |
-| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | No ²⁴ | `examples/sft/qwen4/*` |
+| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | Yes ¹⁴ ²⁴ | `examples/sft/qwen4/*` |
 | [GPT-OSS](gpt-oss.md) | `gpt_oss` | Yes | Yes | Yes | Yes | Yes | `examples/sft/gptoss/*` |
 | [GLM-4 MoE Lite](glm4.md) | `glm4_moe_lite` | Yes | Yes | Yes | Yes ⁵ | Yes ¹³ | `examples/sft/glm4/*` |
 | [Laguna S / XS 2.1](laguna.md) | `laguna` | Yes | Yes ⁶ | No | No | Yes ¹³ | `examples/sft/laguna/*` |
@@ -91,7 +91,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²³ Accepted, not claimed: the EP+ETP layer matches the reference model on a tiny model, and on Qwen4's tiny model the reentrant SFT row passes under pure ETP, but under EP+ETP the ETP partners of one DP replica picked different experts for some tokens ([Expert Tensor Parallelism → Limitations](../parallelism/expert-tensor-parallelism.md#limitations)).
 
-²⁴ Pipeline parallelism refuses Qwen4's backbone, `Qwen4MoeTextModel`, which no PP family spec claims.
+²⁴ Pipeline parallelism runs Qwen4's backbone, `Qwen4MoeTextModel`, on Flash-Next's stage spec, and has run on tiny models only ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
 
 ## MoE knobs
 

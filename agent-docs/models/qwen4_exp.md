@@ -131,7 +131,7 @@ Halo's saver writes the released schema: `qwen4_moe_text` and `Qwen4MoeForCausal
 
 Neither pinned engine (vLLM 0.32.0, SGLang 0.5.22) registers `qwen4_moe`, so both weight-sync clients list its spellings in `UNSERVABLE_MODEL_TYPES`, and online and environment GRPO stop at startup with that reason. A quantized checkpoint of either class set (`Qwen/Qwen4-35B-A3B-FP8`) raises before any weight is read, `"dequantize": true` in its `config.json` included, because the table attach would take its quantized parts without their scales; the load guard and the family patches give the same refusal ([Checkpoints → Quantized checkpoints](../reference/checkpoints.md#quantized-checkpoints)). `mtp_loss_weight`, TP, CP, `padding_free` and tree packing are refused as on Flash-Next ([Refused modes](#refused-modes)). SMPO and offline GRPO load the text tower and have not run on Qwen4; DPO and KTO without a live reference pass their precompute and resume GPU tests on tiny models.
 
-Pipeline parallelism refuses `Qwen4MoeTextModel`, which no PP family spec claims.
+Pipeline parallelism runs `Qwen4MoeTextModel` on Flash-Next's stage spec ([Pipeline parallelism](#pipeline-parallelism)) with `text_only_model: true`, and has run on tiny models only.
 
 ## Qwen4-lineage checklist
 

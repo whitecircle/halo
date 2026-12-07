@@ -352,9 +352,9 @@ GLM5_NEXT_PP = PPFamilySpec(
 # The collapse of the four-stream residual, ``hyper_connection_mixer``, is the backbone's only post-layers module
 # (it holds the final norm). Every per-layer input hangs off the layer's own construction-time attributes
 # (``layer_type``, ``ple``) and both mask kinds are one padding mask, so any split offset is exact; the PLE layers
-# re-read the token ids, which reach every stage.
+# re-read the token ids, which reach every stage. Qwen4's backbone is transformers' renamed copy of Flash-Next's.
 QWEN4_EXP_PP = PPFamilySpec(
-    hf_module_names=("Qwen4ExpTextModel",),
+    hf_module_names=("Qwen4ExpTextModel", "Qwen4MoeTextModel"),
     final_norm_attrs=("hyper_connection_mixer",),
     layer_types_rebase_safe=True,
     stream_forward=qwen4_exp_stream_forward,

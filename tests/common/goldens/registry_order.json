@@ -317,7 +317,8 @@
   "Inkling2TextModel",
   "Inkling2LoopTextModel",
   "NemotronHModel",
-  "Qwen4ExpTextModel"
+  "Qwen4ExpTextModel",
+  "Qwen4MoeTextModel"
  ],
  "head transform claims": {
   "MiniCPM3ForCausalLM": "MiniCPM3HeadTransform",

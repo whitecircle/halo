@@ -1,19 +1,27 @@
 #!/usr/bin/env python
-"""Qwen3.8-Flash-Next split into two stages, against the unsplit model with the same ep1 wrappers.
+"""Qwen3.8-Flash-Next split into two stages, against the unsplit model with the same ep1 wrappers; ``--family
+qwen4_moe_text`` runs Qwen4's spelling of the same classes at its own tiny shape.
 
 Split ``[3, 5]`` off the ``L,L,L,F`` period, with a PLE layer on each stage. ``etp2`` runs fp32 since the sum reorder
 flips picks in bf16; ``packed`` since over ~20-token documents bf16 rounding alone turns the decays' and PLE norms'
 small gradients past the bars.
+
+A PLE layer gates each stream by the signed square root of a key-query logit, whose slope at a logit within bf16
+rounding of zero bf16 cannot resolve, so another kernel upstream (the QSA kernel's) moves that gate's gradient by ~1.5x.
+The reference's backward therefore takes each gate's slope at the logit the stages' backward read, while its forward
+keeps its own logits: a moved forward reshuffles the bf16 rounding that sets the decay gates' gradients of Flash-Next's
+tiny model. Each pin must sit within ``TOL.ple_gate_logit_abs`` of the reference's own logit, every stage must capture
+one gate forward per microbatch and PLE layer, and the partners of a DP replica must compute alike logits.
 """
 
 import argparse
 import copy
 import os
+from collections import defaultdict
 from unittest import mock
 
 import torch
 import torch.distributed as dist
-import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
 
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
@@ -21,13 +29,16 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.pipeline_parallel import stage as stage_module
 from halo.kernels.block_sparse_attention import compiled_variants
 from halo.models.families.qwen4_exp import gated_residual, sparse_attention
+from halo.models.families.qwen4_exp.releases import require_flash_next_classes
 from halo.models.segment_markers import segment_marker_kwargs, segment_markers_for
 from tests.common import pp_equivalence as ppeq
 from tests.common.distributed import shared_output_dir, world_all, world_any, world_max
 from tests.common.fla_autotune import pin_fla_autotune_first_fit
 from tests.common.harness import gpu_test_main
+from tests.common.ple_gates import captured_gate_logits, gate_logits_pinned, gate_pins
 from tests.common.qwen4_exp import build_tiny_qwen4_exp_checkpoint, load_host_table_model
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.tolerances import TOL
 
 SEED = 1234
 PP_SIZE = 2
@@ -38,8 +49,11 @@ QWEN4_OVERRIDES = {
     "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
     "ple_layer_ids": [2, 6],
     "num_experts_per_tok": 2,  # The expert-sum pin commutes over two adds; the PLE gate's gradient amplifies a third's.
+    "vocab_size": ppeq.RAGGED_BATCH_VOCAB_SIZE,
 }
-SPLITS = {"qwen4_exp_text": [3, 5], "qwen3_5_moe_text": [4, 4]}
+# The families on the Flash-Next classes: its own and Qwen4's spelling.
+FLASH_NEXT_FAMILIES = ("qwen4_exp_text", "qwen4_moe_text")
+SPLITS = {**dict.fromkeys(FLASH_NEXT_FAMILIES, [3, 5]), "qwen3_5_moe_text": [4, 4]}
 # Fill the row to its fixed length; positions restart at each.
 PACKED_DOCUMENTS = (20, 27, 17)
 MODES = {
@@ -67,25 +81,27 @@ if ARGS.qsa_kernel:
     os.environ["HALO_QSA_KERNEL"] = "on"
 if ARGS.gated_residual:
     os.environ["HALO_GATED_RESIDUAL_KERNELS"] = "1"
-if ARGS.gated_residual and ARGS.family != "qwen4_exp_text":
+if ARGS.gated_residual and ARGS.family not in FLASH_NEXT_FAMILIES:
     parser.error("--gated-residual is Flash-Next's")
-if ARGS.family != "qwen4_exp_text" and ARGS.mode != "packed":
+if ARGS.family not in FLASH_NEXT_FAMILIES and ARGS.mode != "packed":
     parser.error("--family qwen3_5_moe_text runs the packed mode only; its other rows are test_pp_family_vs_reference")
 FP32 = ARGS.mode in ("etp2", "packed")
-if ARGS.qsa_kernel and (FP32 or ARGS.family != "qwen4_exp_text"):
+if ARGS.qsa_kernel and (FP32 or ARGS.family not in FLASH_NEXT_FAMILIES):
     parser.error("--qsa-kernel is Flash-Next's and runs the bf16 modes (ep2, gc): the kernel takes bf16 or fp16")
 DTYPE = torch.float32 if FP32 else torch.bfloat16
 
 
 def _base_model(ctx):
-    """Qwen4 through the host-table load from a checkpoint rank 0 writes; Qwen3.5-MoE from its seed with eight
-    layers."""
+    """The Flash-Next classes through the host-table load from a checkpoint rank 0 writes; Qwen3.5-MoE from its seed
+    with eight layers."""
     if ARGS.family == "qwen3_5_moe_text":
         torch.manual_seed(SEED)
         return tiny_family_model(TINY_MOE_FAMILIES[ARGS.family], overrides={"num_hidden_layers": 8}).to(DTYPE)
     directory = f"{shared_output_dir(ctx)}/qwen4_exp_checkpoint"
     if ctx.rank == 0:
-        build_tiny_qwen4_exp_checkpoint(directory, seed=SEED, overrides=QWEN4_OVERRIDES)
+        build_tiny_qwen4_exp_checkpoint(
+            directory, seed=SEED, overrides=QWEN4_OVERRIDES, family=TINY_MOE_FAMILIES[ARGS.family]
+        )
     dist.barrier()
     return load_host_table_model(directory, dtype=DTYPE, device=ctx.device)
 
@@ -101,6 +117,42 @@ def _packed_batches(rows: torch.Tensor, labels: torch.Tensor, dp_rank: int, mode
     batch["position_ids"] = positions.expand(PER_DEVICE_BATCH, -1)
     markers = {"position_ids": positions, **segment_marker_kwargs(positions, segment_markers_for(model_config))}
     return labels, batch, [markers] * rows.shape[0]
+
+
+def _reference_gate_pins(ctx, config: ParallelismConfig, stage_pins: list[torch.Tensor], per_row: bool, checks: dict):
+    """COLLECTIVE (world all-gather). The stages' PLE gate logits in the unsplit reference's call order: the PLE layers
+    in stage order, their rows in DP-replica then microbatch order, one batched call per layer or, with ``per_row``,
+    each row's layers in turn. The partners of a DP replica must hold the same logits."""
+    gathered = [None] * ctx.world_size
+    dist.all_gather_object(
+        gathered, (config.pp_rank, config.get_data_parallel_rank(), [pin.cpu() for pin in stage_pins])
+    )
+    by_replica = defaultdict(list)
+    for pp_rank, dp_rank, pins in gathered:
+        by_replica[pp_rank, dp_rank].append(pins)
+    if any(pins for partners in by_replica.values() for pins in partners):
+        checks["dp_replica_partners_gate_alike"] = all(
+            len(pins) == len(partners[0]) and all(torch.equal(a, b) for a, b in zip(partners[0], pins, strict=True))
+            for partners in by_replica.values()
+            for pins in partners[1:]
+        )
+    # Per stage, per PLE layer of that stage, the rows in order; a stage runs its microbatches in order, each through
+    # every PLE layer it holds.
+    layers = []
+    for pp_rank in sorted({pp_rank for pp_rank, _ in by_replica}):
+        replicas = sorted(dp_rank for stage, dp_rank in by_replica if stage == pp_rank)
+        per_microbatch = len(by_replica[pp_rank, replicas[0]][0]) // N_MICROBATCHES
+        for layer in range(per_microbatch):
+            layers.append(
+                [
+                    by_replica[pp_rank, dp_rank][0][microbatch * per_microbatch + layer]
+                    for dp_rank in replicas
+                    for microbatch in range(N_MICROBATCHES)
+                ]
+            )
+    if per_row:
+        return [layer_rows[row] for row in range(len(layers[0]) if layers else 0) for layer_rows in layers]
+    return [torch.cat(layer_rows) for layer_rows in layers]
 
 
 @gpu_test_main(exact_world_size=4, prefix="pp_qwen4_exp_vs_reference")
@@ -130,12 +182,6 @@ def run(ctx):
     ppeq.pin_unfused_expert_sum(ctx)
     pin_fla_autotune_first_fit(ctx)
     twin = ppeq.apply_single_process_ep1(copy.deepcopy(base), ctx.rank, use_grouped_gemm=not FP32).to(ctx.device)
-    if ARGS.qsa_kernel:
-        os.environ["HALO_QSA_KERNEL"] = "off"  # The reference is the tiled path.
-    reference = ppeq.run_unsplit_reference(twin, rows, labels, ctx.device, dp_size, row_kwargs=row_kwargs)
-    if ARGS.qsa_kernel:
-        os.environ["HALO_QSA_KERNEL"] = "on"
-    del twin
 
     trainer = ppeq.build_pp_sft_trainer(
         ctx,
@@ -154,7 +200,7 @@ def run(ctx):
     lo, hi = stage.layer_range
     checks["stage_holds_its_split"] = hi - lo == pp_split[config.pp_rank]
     checks["stage_has_ep_layers"] = bool(named_ep_layers(stage))
-    if ARGS.family == "qwen4_exp_text":
+    if ARGS.family in FLASH_NEXT_FAMILIES:
         checks["stage_holds_a_ple_layer"] = any(layer.ple is not None for layer in stage.model.layers)
     calls = ppeq.count_checkpoint_calls(stage) if ARGS.mode == "gc" else None
 
@@ -164,13 +210,33 @@ def run(ctx):
         mock.patch.object(
             sparse_attention, "block_sparse_attention", wraps=sparse_attention.block_sparse_attention
         ) as attend,
+        captured_gate_logits() as gate_calls,
     ):
         loss = trainer.training_step(trainer.model, dict(batch))
+    stage_pins, recompute_drift = gate_pins(gate_calls)
+    if ARGS.family in FLASH_NEXT_FAMILIES:
+        ple_layers = sum(layer.ple is not None for layer in stage.model.layers)
+        checks["stage_gate_forwards_one_per_microbatch_and_ple_layer"] = world_all(
+            len(stage_pins) == N_MICROBATCHES * ple_layers
+        )
+    pins = _reference_gate_pins(ctx, config, stage_pins, row_kwargs is not None, checks)
+    if ARGS.qsa_kernel:
+        os.environ["HALO_QSA_KERNEL"] = "off"  # The reference is the tiled path.
+    with gate_logits_pinned(pins, slope_only=True) as pinned:
+        reference = ppeq.run_unsplit_reference(twin, rows, labels, ctx.device, dp_size, row_kwargs=row_kwargs)
+    if ARGS.qsa_kernel:
+        os.environ["HALO_QSA_KERNEL"] = "on"
+    del twin
+    if pins:
+        metrics["pinned_gate_shift_max"] = pinned.shift
+        metrics["gate_recompute_drift_max"] = world_max(recompute_drift)
+        checks["pinned_gates_are_reference_near_values"] = pinned.shift <= TOL.ple_gate_logit_abs
     if ARGS.gated_residual:
         checks["gated_residual_kernels_ran"] = world_all(norm.call_count > 0)
     if ARGS.qsa_kernel:
         # Stage 0 holds only linear-attention layers, so the kernel launches on the stages that hold QSA attention.
-        holds_attention = any(isinstance(m, qwen4_exp_modeling.Qwen4ExpTextAttention) for m in stage.modules())
+        attention = require_flash_next_classes(base.config).attention
+        holds_attention = any(isinstance(module, attention) for module in stage.modules())
         checks["a_stage_holds_qsa_attention"] = world_any(holds_attention)
         checks["qsa_kernel_ran_on_every_stage_holding_attention"] = world_all(
             (attend.call_count > 0) == holds_attention
@@ -188,7 +254,7 @@ def run(ctx):
         checks["checkpointing_ran"] = world_all(calls[0] > 0)
         metrics["checkpoint_calls"] = calls[0]
 
-    if ARGS.mode == "packed" and ARGS.family == "qwen4_exp_text":
+    if ARGS.mode == "packed" and ARGS.family in FLASH_NEXT_FAMILIES:
         # Last: the refused forward leaves the stage's FSDP state mid-forward. It raises before the first layer, so
         # stage 0's two ranks join only its root all-gather.
         refused = True
