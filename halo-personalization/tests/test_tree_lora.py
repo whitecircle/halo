@@ -1,4 +1,4 @@
-"""Residual leaf write. Their tree module is imported only where torch is installed."""
+"""Residual and GD leaf write. Their tree module is imported only where torch is installed."""
 
 from __future__ import annotations
 
@@ -15,11 +15,12 @@ def _ctx(method: str = "residual") -> LeafContext:
     return LeafContext(
         branch_path=("0",),
         parent_adapters=("adapters/shared",),
-        task_batch=None,
+        task_batch="data/train_u1.jsonl",
         base_model="Qwen/Qwen3-0.6B",
         method=method,
         user_adapter="adapters/u1",
         work_dir="runs/leaf",
+        train_data="data/train_u1.jsonl",
     )
 
 
@@ -45,16 +46,30 @@ def test_residual_gate():
     assert refused.accepted is False
 
 
-def test_later_methods_refused():
-    for method in (EDITOR, GD):
-        try:
-            update_leaf(_ctx(method))
-        except NotImplementedError as exc:
-            assert "residual" in str(exc)
-        else:
-            raise AssertionError(method)
+def test_gd_leaf_writer():
+    patch = update_leaf(
+        _ctx(GD),
+        writer=lambda ctx: {
+            "delta_lora": "runs/gd_leaf",
+            "energy": None,
+            "gate": {"ok": True, "reason": "gd_trained"},
+        },
+    )
+    assert patch.method == GD
+    assert patch.accepted is True
+    assert patch.delta_lora == "runs/gd_leaf"
+
+
+def test_editor_refused():
+    try:
+        update_leaf(_ctx(EDITOR))
+    except NotImplementedError as exc:
+        assert "gd" in str(exc).lower() or "editor" in str(exc).lower()
+    else:
+        raise AssertionError(EDITOR)
 
 
 if __name__ == "__main__":
     test_residual_gate()
-    test_later_methods_refused()
+    test_gd_leaf_writer()
+    test_editor_refused()
