@@ -87,8 +87,9 @@ The three async CLIs, `openai_batched_generation.py`, `rejection_sample.py` and 
 SIGINT/SIGTERM handler (`run_async_cli`) that exits `128 + signo`, the shell's own convention for a signalled
 process. Progress is stored for resume, so re-running resumes: generation keeps a JSONL resume store under
 `$HALO_DATA_ROOT/inference/resume` (`parallel_openai_requests`), and the two reward-model CLIs resume from their own
-JSONL output. The non-zero exit stops a wrapper script or `&&` chain from consuming a partial output dataset as a
-finished one.
+JSONL output. The generation store replays every reply the run returned, one with no content included (a tool-call
+turn, or a reasoning model cut at `max_tokens` before its answer); only a failed request is left out and sent again.
+The non-zero exit stops a wrapper script or `&&` chain from consuming a partial output dataset as a finished one.
 
 A last line that a killed or out-of-space write left unfinished is cut from either resume file before it is read
 (`truncate_unfinished_line`), so that row runs again, and a zero-byte output resumes from nothing. A failed append
