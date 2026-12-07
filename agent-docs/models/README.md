@@ -89,7 +89,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. On one 8× B300 node the EP8 full fine-tuning and LoRA recipes each trained the release for 30 steps and resumed, and stock transformers 5.26.0 loads an untrained full-depth export. EP passes GPU tests on tiny models, at the release's 256 experts and top-8 too ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
 
-²³ Accepted, not claimed: the EP+ETP layer matches the reference model on a tiny model, and on Qwen4's tiny model the reentrant SFT row passes under pure ETP, but under EP+ETP the ETP partners of one DP replica picked different experts for some tokens ([Expert Tensor Parallelism → Limitations](../parallelism/expert-tensor-parallelism.md#limitations)).
+²³ On tiny models only: the EP+ETP layer matches the reference model, and the reentrant SFT row passes under pure ETP and EP+ETP, the partners of each expert-TP group routing on one copy of the layer input ([Expert Tensor Parallelism → Forward path](../parallelism/expert-tensor-parallelism.md#forward-path)).
 
 ²⁴ Pipeline parallelism runs Qwen4's backbone, `Qwen4MoeTextModel`, on Flash-Next's stage spec, and has run on tiny models only ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)).
 

@@ -29,6 +29,7 @@ share a batch, which reduces DP.
 ## Forward path
 
 ```text
+layer inputs → AgreeAcrossGroup (broadcast from the group's first rank fwd, identity bwd) → router
 tokens, routing weights → SumGradAcrossGroup (identity fwd, all-reduce bwd)
        → dispatch (sub-EP via DeepEP)
        → expert_compute (TP-sharded weights → partial output)
@@ -48,6 +49,25 @@ them in recv space (`combine(Σ) = Σ combine`).
 It **must** stay outside: an all-reduce between dispatch and combine couples the dispatch groups
 inside DeepEP's intranode combine barrier, and under FSDP2 multi-stream drift they form a circular
 wait and the barrier times out.
+
+The sum is right only if every partner picks the same experts for every token: a token picked
+differently gets one partner's share of one expert and the other's share of another, a third or more of its
+MoE output away from any route the router can take. Identical batches do not make bitwise-identical layer
+inputs ([Limitations](#limitations)), so `EPMoELayerBase.__call__` makes every tensor argument of an
+expert-TP layer the group's first rank's copy (`AgreeAcrossGroup`) before any hook or the forward runs; the
+router, the experts and the shared expert of every partner read that one copy. A family whose router sits
+beside its EP layer names it (`_SIBLING_ROUTER_ATTR`, Gemma 4), and `apply_ep_layers` hooks that router's
+input the same way, through a closure over the group that a PEFT `modules_to_save` copy of the router keeps.
+
+The broadcast runs at the layer entry, in the gap the expert-TP all-reduce already uses and never between
+dispatch and combine, in every forward of the layer on every partner: a checkpoint's recompute and the
+no-grad passes included. Its backward is the identity, since `SumGradAcrossGroup` has already summed
+the routed input gradient and each partner hands its own upstream graph the full gradient.
+
+On B300 the agreement cost Qwen3.5-35B-A3B at EP2 x ETP2 0.8% of a step, inside run-to-run noise. Gemma 4
+agrees four tensors per layer call (its router's input, then the experts' hidden states, picks and
+weights), and on Gemma 4 26B-A4B at ETP2 with LoRA and 4,096 tokens per rank, a host-bound step, it cost
+5% to 6%.
 
 The two all-reduces are the Megatron-LM scatter-gather pattern, a matched autograd pair in
 `halo/distributed/grad_reduce.py` that TP shares:
@@ -230,15 +250,20 @@ The rank layout, the DP-rank-sharded dataloader and the ETP-leader rollout broad
 identical. **Nothing asserts this at runtime**: a custom data path that bypasses those would sum
 unrelated tokens with no error.
 
-Identical batches do not make identical routing. Each partner routes its own copy of the MoE input,
-and fla's Triton autotuners pick a kernel config per rank by timing the first call of each key; two
-configs can round a Gated DeltaNet or Kimi Delta Attention output apart, and a router near a tie then
-picks another expert on one partner. That token gets one partner's share of one expert and the other's
-share of another, a third or more of its MoE output away from any route the router can take. Partners
-read every key already in the Triton cache alike ([`TRITON_CACHE_DIR`](../reference/configuration-reference.md#environment-variables)),
-so the keys a run tunes cold are exposed: a fresh or read-only cache, and each new sequence-length
-bucket. This applies to pure ETP, EP+ETP and ETP in PP stages on Qwen3.5/3.6 MoE, Qwen3-Next,
-Qwen3.8-Flash-Next, Qwen4-35B-A3B and GLM-5 Next; nothing detects it at runtime.
+Identical batches do not make bitwise-identical activations. fla's Triton autotuners pick a kernel
+config per rank by timing the first call of each key, and two configs can round a linear-attention output
+apart in the last bit. Partners that read one cache directory
+([`TRITON_CACHE_DIR`](../reference/configuration-reference.md#environment-variables)) agree on every key
+already in it. A key can split them when it is tuned cold (a fresh or read-only cache, a new
+sequence-length bucket, two ranks of one container timing it at once), or when the partners read
+different directories, as partners in containers or on nodes that mount no common cache do, run after
+run. The families that run fla ahead of a router are Qwen3.5/3.6 MoE, Qwen3-Next, Qwen4-35B-A3B and
+Qwen3.8-Flash-Next (Gated DeltaNet), GLM-5 Next and Ling 3.0 (Kimi Delta Attention) and
+Ring-mini-linear-2.0 (Lightning Attention-2). Under pure ETP, EP+ETP and ETP in PP stages the agreement
+([Forward path](#forward-path)) keeps such a split at rounding level: every MoE layer routes, and returns
+its output, alike on the partners, their residual streams differ only by rounding, and their gradients
+are averaged as any replica's are. Attention TP has no such agreement
+([Identical-input requirement](tensor-parallelism.md#identical-input-requirement)).
 
 ## Troubleshooting
 

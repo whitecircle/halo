@@ -4,7 +4,7 @@ qwen4_moe_text`` runs Qwen4's spelling of the same classes at its own tiny shape
 
 Split ``[3, 5]`` off the ``L,L,L,F`` period, with a PLE layer on each stage. ``etp2`` runs fp32 since the sum reorder
 flips picks in bf16; ``packed`` since over ~20-token documents bf16 rounding alone turns the decays' and PLE norms'
-small gradients past the bars.
+small gradients past the bars. ``gc`` and ``etp2_gc`` recompute each stage layer in backward (non-reentrant).
 
 A PLE layer gates each stream by the signed square root of a key-query logit, whose slope at a logit within bf16
 rounding of zero bf16 cannot resolve, so another kernel upstream (the QSA kernel's) moves that gate's gradient by ~1.5x.
@@ -61,7 +61,9 @@ MODES = {
     "etp2": {"expert_tp_size": 2},
     "packed": {"expert_tp_size": 2},
     "gc": {"ep_size": 2},
+    "etp2_gc": {"expert_tp_size": 2},
 }
+CHECKPOINTED_MODES = ("gc", "etp2_gc")
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--mode", choices=sorted(MODES), required=True)
@@ -85,7 +87,7 @@ if ARGS.gated_residual and ARGS.family not in FLASH_NEXT_FAMILIES:
     parser.error("--gated-residual is Flash-Next's")
 if ARGS.family not in FLASH_NEXT_FAMILIES and ARGS.mode != "packed":
     parser.error("--family qwen3_5_moe_text runs the packed mode only; its other rows are test_pp_family_vs_reference")
-FP32 = ARGS.mode in ("etp2", "packed")
+FP32 = ARGS.mode in ("etp2", "etp2_gc", "packed")
 if ARGS.qsa_kernel and (FP32 or ARGS.family not in FLASH_NEXT_FAMILIES):
     parser.error("--qsa-kernel is Flash-Next's and runs the bf16 modes (ep2, gc): the kernel takes bf16 or fp16")
 DTYPE = torch.float32 if FP32 else torch.bfloat16
@@ -193,7 +195,7 @@ def run(ctx):
         n_microbatches=N_MICROBATCHES,
         moe_balancing="none",
         bf16=not FP32,
-        gradient_checkpointing=ARGS.mode == "gc",
+        gradient_checkpointing=ARGS.mode in CHECKPOINTED_MODES,
     )
     ctx.on_teardown(trainer.cleanup_ep)
     stage = trainer._top_level_model()
@@ -202,7 +204,7 @@ def run(ctx):
     checks["stage_has_ep_layers"] = bool(named_ep_layers(stage))
     if ARGS.family in FLASH_NEXT_FAMILIES:
         checks["stage_holds_a_ple_layer"] = any(layer.ple is not None for layer in stage.model.layers)
-    calls = ppeq.count_checkpoint_calls(stage) if ARGS.mode == "gc" else None
+    calls = ppeq.count_checkpoint_calls(stage) if ARGS.mode in CHECKPOINTED_MODES else None
 
     variants_before = compiled_variants()
     with (

@@ -92,6 +92,7 @@ _PP_FLASH_NEXT_MODES = (
     "etp2",
     "packed",
     "gc",
+    "etp2_gc",
     "ep2 --gated-residual",
     "etp2 --gated-residual",
     "packed --gated-residual",
@@ -810,6 +811,15 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/combined/test_ep_etp_fused_glu_correctness.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "etp", "mistral4"), timeout=600
     ),
+    "parallelism/test_etp_partners_route_alike.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "etp", "moe", "qwen3", "gptoss"),
+        args_matrix=(
+            "--layout etp",
+            Row("--layout ep_etp", nproc=4, markers=("gpu", "core", "4gpu", "ep", "etp", "moe", "qwen3", "gptoss")),
+        ),
+        timeout=600,
+    ),
     "parallelism/combined/test_ep_tp_replicated_grad_sync.py": TestSpec(
         nproc=2, markers=("gpu", "full", "2gpu", "ep", "tp", "moe", "gptoss"), timeout=900
     ),
@@ -1437,9 +1447,9 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "full", "4gpu", "pp", "ep", "etp", "moe", "qwen3"),
         timeout=1500,
         args_matrix=(
-            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[:4]),
+            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[:5]),
             "--family qwen3_5_moe_text --mode packed",
-            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[4:]),
+            *(f"--mode {mode}" for mode in _PP_FLASH_NEXT_MODES[5:]),
             *(f"--family qwen4_moe_text --mode {mode}" for mode in _PP_FLASH_NEXT_MODES),
         ),
     ),
