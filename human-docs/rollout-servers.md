@@ -18,7 +18,7 @@ sides; an overlap fails group formation at its 120 s deadline.
 Build the image from `Dockerfile.vllm`, or pull it:
 
 ```bash
-make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 and set VLLM_IMAGE to it
+make build-vllm        # or pull public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1 and set VLLM_IMAGE to it
 
 VLLM_MODEL=Qwen/Qwen3-30B-A3B VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 \
     docker compose -f docker-compose.vllm.yml up -d vllm-server
@@ -96,7 +96,7 @@ Async GRPO can use SGLang with `rollout_backend: sglang`. Online GRPO is
 vLLM-only.
 
 ```bash
-make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.0 and set SGLANG_IMAGE to it
+make build-sglang      # or pull public.ecr.aws/whitecircle/halo:sglang-0.5.22-1.3.1 and set SGLANG_IMAGE to it
 SGLANG_MODEL=Qwen/Qwen3-30B-A3B SGLANG_MODEL_DIR=/path/to/checkpoints SGLANG_CUDA_DEVICES=7 \
     docker compose -f docker-compose.sglang.yml up -d
 ```

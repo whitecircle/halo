@@ -85,6 +85,11 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
+- **2026-12-08 — Halo 1.3.1.** Bug fixes for 1.3.0 on Transformers 5.26.0. Qwen3.5 and related models no longer stop
+  at the first backward on H100 and H200, VLM runs train on their source images, and a new Gemma 4 template trains
+  replies with thinking off after the prefix they are served with. Qwen4-35B-A3B joins as an experimental family
+  through its text tower ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
+  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
 - **2026-12-04 — Muse Glimmer and Muse Spark.** Halo trains Meta's Muse models: Muse Glimmer 30B, a dense vision
   and text model, under FSDP2, TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its
   bf16 release and at EP4 from its NVFP4 release ([Muse Glimmer](agent-docs/models/muse-glimmer.md),
@@ -139,9 +144,9 @@ docker pull public.ecr.aws/whitecircle/halo:blackwell
 docker pull public.ecr.aws/whitecircle/halo:hopper
 ```
 
-Versioned tags (`:blackwell-1.3.0`, `:hopper-1.3.0`) pin the release. There is no `latest` tag, since
+Versioned tags (`:blackwell-1.3.1`, `:hopper-1.3.1`) pin the release. There is no `latest` tag, since
 the images are architecture-specific. The RL inference images are published alongside them
-(`:vllm-0.32.0`, `:sglang-0.5.22`), pinned as `:vllm-0.32.0-1.3.0` and `:sglang-0.5.22-1.3.0`.
+(`:vllm-0.32.0`, `:sglang-0.5.22`), pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
 Inkling 2 is served from its own vLLM image. [Registry](agent-docs/infrastructure/docker.md#registry) lists its
 tag and pin, and [Inkling 2](agent-docs/models/inkling2.md#rollouts) has the commands that serve and train with it.
 

@@ -17,7 +17,6 @@ Across the move to transformers 5.26.0 the two fail at `import halo` when mixed:
 the 1.3.0 images, which shipped transformers 5.24.1, and a checkout from before the pin fails on an image built on
 it. The images are x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does
 not provide.
-Inkling 2's server image is published under its moving tag, `vllm-0.34.0rc1.dev1133`.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
 tiers run on 580.159.03), and the NVIDIA Container Toolkit.
@@ -292,15 +291,15 @@ docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133   # Inkling 2
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
-Each moving tag has an immutable release pin: `blackwell-1.3.0`, `hopper-1.3.0`, `vllm-0.32.0-1.3.0`,
-`sglang-0.5.22-1.3.0`. There is deliberately no `latest`, which would let a Hopper host pull a
-Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
+Each moving tag has an immutable release pin: `blackwell-1.3.1`, `hopper-1.3.1`, `vllm-0.32.0-1.3.1`,
+`vllm-0.34.0rc1.dev1133-1.3.1`, `sglang-0.5.22-1.3.1`. There is deliberately no `latest`, which would let a Hopper
+host pull a Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
 the trainer's `ncclUniqueId` through a shim at the trainer's module path. Pin a release by pulling its
 tag and retagging it under the local name the `make` targets use:
 
 ```bash
-docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.0
-docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.0 halo:hopper
+docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.1
+docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.1 halo:hopper
 ```
 
 The compose files take the server images from `VLLM_IMAGE` / `SGLANG_IMAGE` (default: the local
