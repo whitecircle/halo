@@ -10,10 +10,9 @@ import torch.nn.functional as F
 from halo.kernels.lowp import dequant_triton, frozen_bank
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from tests.common.block_scaled_decoding import unpack_e2m1
 from tests.common.repo import probe_findings
 
-# e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 _NVFP4_DENOMINATOR = 448.0 * 6.0
 
 
@@ -37,9 +36,7 @@ def _random_mxfp8_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExp
 def _reference_nvfp4(bank: FrozenExpertBank) -> torch.Tensor:
     """The release arithmetic written out: code x e4m3 block scale x the global scale of the row's expert and group
     (group ``n // (N / G)``), rounded once to bf16."""
-    lut = torch.tensor(_E2M1)
-    codes = torch.stack([bank.data & 15, bank.data >> 4], dim=-1).long().flatten(-2)
-    values = lut[codes]
+    values = unpack_e2m1(bank.data)
     block = bank.scales.float().repeat_interleave(16, dim=-1)
     per_expert = bank.global_scale.reshape(bank.num_experts, -1)
     rows = torch.arange(bank.out_features)

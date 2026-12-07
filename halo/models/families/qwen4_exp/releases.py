@@ -15,8 +15,7 @@ from halo.models.introspection.config_access import config_model_types
 
 # Why no Qwen4 run trains through the multimodal class; set to None once a GPU run trains its image rows.
 COMPOSITE_TRAINING_REFUSAL: str | None = "no GPU run has trained Qwen4's image rows"
-# Why neither class set takes a quantized checkpoint, as both refusals of one (the load guard's and the family
-# patches') give it.
+# Why neither class set takes a quantized checkpoint.
 FLASH_NEXT_QUANTIZED_REFUSAL = (
     "The Qwen3.8-Flash-Next classes, Qwen4's included, train from no quantized checkpoint: the host n-gram table "
     "attaches the stored table parts without their scales, whatever the load decodes, so a quantization_config "

@@ -39,6 +39,7 @@ from halo.checkpoint.format import (
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import (
+    SAFETENSORS_FLOAT_DTYPES,
     StreamingCheckpointReader,
     checkpoint_shard_files,
     detect_model_type,
@@ -88,8 +89,6 @@ _LORA_WEIGHT_KEY = re.compile(r"^(?P<module>.+)\.lora_(?P<half>[AB])\.(?P<param>
 _MAGNITUDE_KEY = re.compile(r"^(?P<module>.+)\.lora_magnitude_vector$")
 _EXPERT_KEY = re.compile(r"^(?P<layer>.+)\.experts\.(?P<attr>[^.]+)\.lora_(?P<half>[AB])$")
 _DELTA_BYTES_PER_ELEMENT = 4
-# Stored dtypes (safetensors names) whose values are the weight itself, so a delta adds to them.
-_FOLDABLE_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 _LAYER_COPIES_IN_FLIGHT = 3
 _FUSED_GATE_UP_KINDS = frozenset(
     {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
@@ -624,7 +623,7 @@ def _reject_packed_tensors(base_dir: str, adapter_dir: str, rewritten: dict[str,
     """``rewritten`` maps each base tensor the merge would rewrite to its stored dtype. A packed tensor (NVFP4
     nibbles, MXFP8 or fp8 bytes with their scales apart) is no weight, and a fold adds its delta to the stored
     values at the stored dtype. A quantized base whose rewritten tensors are all stored as floats merges."""
-    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in _FOLDABLE_DTYPES)
+    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in SAFETENSORS_FLOAT_DTYPES)
     if not packed:
         return
     raise ValueError(

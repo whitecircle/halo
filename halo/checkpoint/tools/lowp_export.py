@@ -358,7 +358,7 @@ def _round_trip_relerr(name: str, tensor: torch.Tensor, quantized: BlockScaledTe
 class _ExportPlan:
     """What one export block-scales: the name filters, the kept blocks, the live names each stored key loads into, the
     family whose fused experts set their contraction axis, and the dtype the QAT forward quantized from (``None`` until
-    :func:`_require_compute_dtype` settles it)."""
+    :func:`_resolve_compute_dtype` settles it)."""
 
     fmt: str
     include: re.Pattern
@@ -429,7 +429,7 @@ def _recorded_compute_dtype(input_dir: str, *, trust_remote_code: bool) -> torch
     return resolve_training_dtype(args)
 
 
-def _require_compute_dtype(plan: _ExportPlan) -> torch.dtype:
+def _resolve_compute_dtype(plan: _ExportPlan) -> torch.dtype:
     """The dtype the QAT forward quantized from: the run's, as its flags or its ``training_args.bin`` give it, else
     bf16, which raises for a selected weight stored in fp32. Such a master is quantized from its bf16 copy under
     ``bf16: true`` (``fp32_experts``, ``fp32_non_ep_params``) and as it is under ``bf16: false``. Headers only."""
@@ -655,6 +655,22 @@ def _quantize(t: torch.Tensor, fmt: str, axis: int, compute_dtype: torch.dtype) 
     return QUANTIZERS[fmt](_on_export_device(t, compute_dtype), axis=axis)
 
 
+def _share_global_scale(q: BlockScaledTensor, shared: torch.Tensor) -> tuple[BlockScaledTensor, int]:
+    """``(q under shared, how many of its e4m3 block scales round)``: ``shared`` is a power of two at least ``q``'s own
+    global scale, so the block scales step down by the ratio and the codes stay. That is exact while every stepped-down
+    scale is an e4m3 value, and a scale that falls below e4m3's smallest normal (2^-6) rounds to a subnormal, which moves
+    its block's served weights by at most half a subnormal step times the e2m1 max."""
+    shared = shared.to(q.global_scale.device)
+    if torch.equal(q.global_scale, shared):
+        return q, 0
+    want = q.scales.float() * (q.global_scale / shared)
+    scales = want.to(torch.float8_e4m3fn)
+    rounded = int((scales.float() != want).sum())
+    return BlockScaledTensor(
+        q.data, scales.contiguous(), q.block_size, q.axis, q.packed, q.pow2_scale, global_scale=shared
+    ), rounded
+
+
 def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
     """Under compressed-tensors, the nvfp4 global scale each merged-layer partition is written with: the largest of its
     partitions'. vLLM decodes a merged layer under one global scale (a dense layer the largest stored divisor, a MoE
@@ -716,22 +732,6 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
             f"with --export_format {BLOCK_SCALED}, or pass --exclude to keep the pair in high precision."
         )
     return shared
-
-
-def _share_global_scale(q: BlockScaledTensor, shared: torch.Tensor) -> tuple[BlockScaledTensor, int]:
-    """``(q under shared, how many of its e4m3 block scales round)``: ``shared`` is a power of two at least ``q``'s own
-    global scale, so the block scales step down by the ratio and the codes stay. That is exact while every stepped-down
-    scale is an e4m3 value, and a scale that falls below e4m3's smallest normal (2^-6) rounds to a subnormal, which moves
-    its block's served weights by at most half a subnormal step times the e2m1 max."""
-    shared = shared.to(q.global_scale.device)
-    if torch.equal(q.global_scale, shared):
-        return q, 0
-    want = q.scales.float() * (q.global_scale / shared)
-    scales = want.to(torch.float8_e4m3fn)
-    rounded = int((scales.float() != want).sum())
-    return BlockScaledTensor(
-        q.data, scales.contiguous(), q.block_size, q.axis, q.packed, q.pow2_scale, global_scale=shared
-    ), rounded
 
 
 def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bool) -> dict[str, torch.Tensor]:
@@ -936,7 +936,7 @@ def quantize_checkpoint(
         compute_dtype,
         export_format,
     )
-    plan = replace(plan, compute_dtype=_require_compute_dtype(plan))
+    plan = replace(plan, compute_dtype=_resolve_compute_dtype(plan))
     _reject_unexportable_tensors(plan)
     _reject_unexportable_experts(
         input_dir,
