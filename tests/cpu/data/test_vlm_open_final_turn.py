@@ -58,7 +58,12 @@ def _image_turns() -> list[dict]:
 
 def _row(conversation) -> dict:
     history, images = extract_conversation_images(conversation)
-    return {"history": history, "images": images, "tools_json": None, "reasoning_effort": None}
+    return {
+        "history": history,
+        "images": [image.pixels for image in images],
+        "tools_json": None,
+        "reasoning_effort": None,
+    }
 
 
 def _plain(processor, row) -> dict:

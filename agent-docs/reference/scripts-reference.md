@@ -90,6 +90,11 @@ process. Progress is stored for resume, so re-running resumes: generation keeps 
 JSONL output. The non-zero exit stops a wrapper script or `&&` chain from consuming a partial output dataset as a
 finished one.
 
+A last line that a killed or out-of-space write left unfinished is cut from either resume file before it is read
+(`truncate_unfinished_line`), so that row runs again, and a zero-byte output resumes from nothing. A failed append
+stops `score.py` and `rejection_sample.py` with an error naming the file rather than counting as one dropped row: a
+full disk or a read-only mount fails every later row too.
+
 A run that produced no usable row raises rather than writing an empty result (`reject_empty_results`), so a dead endpoint or a
 wrong `--model` cannot republish the resumed rows as a finished job. Each CLI's summary line
 names its per-reason drop counts (first-response failures, degenerate skips).
@@ -231,7 +236,7 @@ Every tool here refuses an input it cannot express, rather than writing a plausi
     so those keep their own diagnosis.
 
 - **`merge_models.py` inputs.** Asymmetric key sets (past a Hub base's keys the shipped model never
-  reads), a key stored at different shapes, a `--tokenizer_source` that is not a local directory and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused
+  reads), a key stored at different shapes, a `--tokenizer_source` that is not a local directory or holds no `config.json` and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused before any output exists
   ([Model Merging](model-merging.md#memory-and-output)).
 
 ## Preparation scripts

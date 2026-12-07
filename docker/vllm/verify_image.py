@@ -15,6 +15,8 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
+import os
+import shutil
 import sys
 import typing
 from importlib.metadata import requires, version
@@ -334,8 +336,20 @@ def check_pause_keep_clears_cache(engine: str) -> None:
     print("/pause mode=keep + clear_cache: OK")
 
 
+def check_python_on_path() -> None:
+    """`python` resolves to the same interpreter as `python3`: upstream vllm/vllm-openai omits the
+    symlink, which breaks callers that invoke `python` directly (e.g. Modal's `Image.pip_install`)."""
+    python = shutil.which("python")
+    assert python is not None, "python is not on PATH"
+    assert os.path.realpath(python) == os.path.realpath(sys.executable), (
+        f"python ({python}) resolves to {os.path.realpath(python)}, expected {os.path.realpath(sys.executable)}"
+    )
+    print(f"python symlink: {python} -> {os.path.realpath(python)}")
+
+
 CHECKS = (
     check_engine_stack,
+    check_python_on_path,
     check_unique_id_pickle_shim,
     check_layerwise_reload_patch,
     check_layerwise_skip_coverage,

@@ -293,9 +293,7 @@ def test_merge_models_remote_code_source_ships_the_modules_its_auto_map_names():
         out.mkdir()
 
         # This fake repo has no tokenizer, a separate contract from the auto_map one under test.
-        mm._copy_aux_files(
-            str(repo), str(out), "bfloat16", verbose=False, allow_missing_tokenizer=True, trust_remote_code=True
-        )
+        mm._copy_aux_files(str(repo), str(out), "bfloat16", verbose=False, trust_remote_code=True)
 
         with open(out / "config.json") as f:
             written = json.load(f)
