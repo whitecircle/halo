@@ -300,11 +300,134 @@ modal run train_halo_modal.py::train_multinode
 
 ## Online and environmental GRPO
 
-These methods need a rollout server beside the trainer, in its own container
-from the vLLM or SGLang image, and this page has no Modal recipe for one. Run
-them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
-starts the server and the trainer as two jobs
-([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
+These methods need a vLLM server beside the trainer. On Modal, run both in one
+container: vLLM on one GPU, the trainer on the others, with the trainer pushing
+its weights to vLLM over NCCL on localhost after each step.
+
+Halo's trainer image has no vLLM, so the script builds one image from two
+release images: the trainer image, plus the vLLM image's packages and patches
+in `/opt/vllm-env`. A small `vllm-serve` wrapper starts vLLM from there with
+the vLLM image's own settings.
+
+Save `grpo_halo_modal.py`:
+
+```python
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+import modal
+
+TRAINER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+VLLM_SITE = "/opt/vllm-env/lib/python3.12/site-packages"
+
+image = (
+    modal.Image.from_registry(TRAINER_IMAGE)
+    .entrypoint([])
+    .run_commands("python3 -m venv --without-pip /opt/vllm-env")
+    .dockerfile_commands(
+        [
+            f"COPY --from={VLLM_IMAGE} /usr/local/lib/python3.12/dist-packages {VLLM_SITE}",
+            f"COPY --from={VLLM_IMAGE} /opt/vllm_patches /opt/vllm_patches",
+            f"COPY --from={VLLM_IMAGE} /opt/nccl_compat /opt/nccl_compat",
+        ]
+    )
+    # PYTHONSAFEPATH keeps the trainer's /workspace off vLLM's import path.
+    .run_commands(
+        "printf '%s\\n' '#!/bin/bash' "
+        "'export PYTHONPATH=/opt/vllm_patches:/opt/nccl_compat PYTHONSAFEPATH=1' "
+        f"'export VLLM_NCCL_SO_PATH={VLLM_SITE}/nvidia/nccl/lib/libnccl.so.2' "
+        "'export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENFORCE_STRICT_TOOL_CALLING=0 VLLM_SERVER_DEV_MODE=1' "
+        "'exec /opt/vllm-env/bin/python -m vllm.entrypoints.cli.main serve \"$@\"' "
+        "> /usr/local/bin/vllm-serve && chmod +x /usr/local/bin/vllm-serve"
+    )
+    .env(
+        {
+            "PYTHONPATH": "/workspace",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+            "TMPDIR": "/mnt/halo/tmp",
+            "HALO_DATA_ROOT": "/mnt/halo",
+        }
+    )
+)
+
+app = modal.App("halo-online-grpo")
+volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
+
+
+@app.function(
+    image=image,
+    gpu="H100:4",
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=6 * 3600,
+)
+def train(
+    config: str = "examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml",
+    model: str = "Qwen/Qwen3-4B-Instruct-2507",
+) -> None:
+    for subdir in ("hf/datasets", "tmp"):
+        (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
+
+    server = subprocess.Popen(
+        [
+            "vllm-serve", model,
+            "--port", "8000",
+            "--gpu-memory-utilization", "0.85",
+            "--weight-transfer-config", '{"backend": "nccl"}',
+            "--return-tokens-as-token-ids",
+            "--logprobs-mode", "processed_logprobs",
+            "--enable-prefix-caching",
+        ],
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "0"},
+        cwd="/",
+    )
+    try:
+        while True:  # the port answers once the model has loaded
+            if server.poll() is not None:
+                raise RuntimeError("vLLM exited before it was ready")
+            try:
+                urllib.request.urlopen("http://localhost:8000/health", timeout=5)
+                break
+            except OSError:
+                time.sleep(5)
+        subprocess.run(
+            ["halo", "launch", "grpo/online", config, "-n", "3", "--",
+             "--output_dir=/mnt/halo/checkpoints/online-grpo", "--report_to=none"],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "1,2,3"},
+            cwd="/workspace",
+            check=True,
+        )
+    finally:
+        server.terminate()
+        server.wait(timeout=60)
+        volume.commit()
+```
+
+Run it:
+
+```bash
+modal run grpo_halo_modal.py
+```
+
+On 4× H100 the first run builds the image in about 8 minutes. After that,
+vLLM is ready in about 3 minutes, and the smoke config trains 3 steps with a
+weight sync after each.
+
+- **B200:** use `blackwell-1.3.0` and `gpu="B200:4"`.
+- **A bigger model:** give vLLM more GPUs (`CUDA_VISIBLE_DEVICES=0,1` and
+  `--tensor-parallel-size 2`) and the trainer the rest (`-n`).
+- **Environmental GRPO:** launch `grpo/environmental` with an environmental
+  config. An environment that calls tools natively also needs
+  `--enable-auto-tool-choice --tool-call-parser <parser>` on the server
+  ([Environment GRPO](training-methods/async-grpo-environments.md)).
+- When the function stops vLLM at the end, vLLM 0.32 prints an
+  `AttributeError` traceback as it shuts down. Training has already finished.
 
 ## Serving with vLLM
 
