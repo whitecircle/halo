@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 # :func:`is_bounded_length` alone would read it as a real window.
 UNSET_MODEL_MAX_LENGTH = int(1e9)
 _CONTEXT_WINDOW_FIELDS = ("max_position_embeddings", "max_seq_length", "n_positions")
+ROW_BUDGET_FIELDS = ("max_prompt_length", "max_completion_length")
 
 
 def is_bounded_length(value: int | None) -> bool:
@@ -54,9 +55,6 @@ def resolve_length_to_context(value: int | None, model: PreTrainedModel, tokeniz
     if is_global_main_process():
         logger.info("max_length unset → resolved to the model context window (%d)", context)
     return context
-
-
-ROW_BUDGET_FIELDS = ("max_prompt_length", "max_completion_length")
 
 
 def _first_bounded(sources, field: str) -> int | None:

@@ -154,13 +154,15 @@ def _mxfp8_layer_cast(w: torch.Tensor) -> tuple[torch.Tensor, ...]:
 
 def _mxfp8_banks(weights: tuple[torch.Tensor, ...]) -> _Banks:
     """Each bank cast to MXFP8 in both layouts, ``(data, scales, data_t, scales_t)``: the forward reads the first
-    pair, the backward gate/up all four and down the transposed pair. Cached per optimizer step, keyed on the first
-    bank and every bank's identity and version."""
+    pair, the backward gate/up all four and down the transposed pair. Cached per optimizer step on every bank's
+    identity and version, and stored under every bank: an optimizer step advances only the banks it holds an entry
+    for, and a frozen first bank leaves the others stepped by an optimizer that writes without advancing them."""
     fingerprint = tuple((id(w), w._version) for w in weights)
     casts = _mxfp8_cache.get(weights[0], fingerprint)
     if casts is None:
         casts = tuple(_mxfp8_layer_cast(w) for w in _layer_banks(weights))
-        _mxfp8_cache.put(weights[0], fingerprint, casts)
+        for w in weights:
+            _mxfp8_cache.put(w, fingerprint, casts)
     gate, up, down = casts
     return _Banks(tuple(cast[:2] for cast in casts), (gate, up, down[2:]))
 
