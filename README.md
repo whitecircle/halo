@@ -85,7 +85,7 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-12-08 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
+- **2026-12-09 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
   GRPO against vLLM and SGLang, environment GRPO can grade code in [Daytona](human-docs/daytona.md) sandboxes,
   and the trainer moves to Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on
   H100 and H200, and VLM runs, Gemma 4 replies with thinking off and some low-precision MoE runs train on their
