@@ -23,6 +23,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, t
 
 _ONLINE = ("scripts/training/grpo/online.py", "max_completion_length: 64\n")
 _ONLINE_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE[1]}text_only_model: true\n")
+_SDPG = (_ONLINE[0], f"{_ONLINE[1]}use_sdpg: true\n")
 _SDPG_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE_TEXT_ONLY[1]}use_sdpg: true\n")
 _ENVIRONMENTAL = ("scripts/training/grpo/environmental.py", "environment_type: react_math\n")
 _ENVIRONMENTAL_TEXT_ONLY = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}text_only_model: true\n")
@@ -89,29 +90,24 @@ def test_flash_next_passes_the_construction_gate_on_both_engines(model_type, bac
 
 @pytest.mark.parametrize(
     "script",
-    [
-        _ONLINE,
-        _ONLINE_TEXT_ONLY,
-        _SDPG_TEXT_ONLY,
-        _ENVIRONMENTAL,
-        _ENVIRONMENTAL_TEXT_ONLY,
-        _ENVIRONMENTAL_SGLANG,
-        _ENVIRONMENTAL_SGLANG_TEXT_ONLY,
-    ],
-    ids=[
-        "online_composite",
-        "online_text_only",
-        "sdpg_text_only",
-        "environment_composite",
-        "environment_text_only",
-        "environment_sglang_composite",
-        "environment_sglang_text_only",
-    ],
+    [_ONLINE_TEXT_ONLY, _SDPG_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY, _ENVIRONMENTAL_SGLANG_TEXT_ONLY],
+    ids=["online", "sdpg", "environment", "environment_sglang"],
 )
-def test_online_and_environment_grpo_take_qwen4_past_the_gate(tmp_path, script):
-    """The composite class itself is refused at the load, which names text_only_model."""
+def test_online_and_environment_grpo_take_qwen4s_text_tower_past_the_gate(tmp_path, script):
     with pytest.raises(AssertionError, match="went past the gate"):
         _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
+
+
+@pytest.mark.parametrize(
+    "script",
+    [_ONLINE, _SDPG, _ENVIRONMENTAL, _ENVIRONMENTAL_SGLANG],
+    ids=["online", "sdpg", "environment", "environment_sglang"],
+)
+def test_online_and_environment_grpo_refuse_qwen4s_whole_composite_before_the_datasets(tmp_path, script):
+    """Its push would carry the vision tower beside the text tower."""
+    with pytest.raises(ValueError, match="no engine run has pushed a vision tower") as refused:
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
+    assert "Set text_only_model: true" in str(refused.value)
 
 
 def test_online_grpo_takes_no_rollout_backend(tmp_path):

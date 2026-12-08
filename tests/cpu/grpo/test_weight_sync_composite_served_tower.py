@@ -1,13 +1,16 @@
 #!/usr/bin/env python
 """A text tower its engine serves only inside its composite checkpoint (Qwen4's, on either engine) pushes every tensor
 under the name, and with the value, the composite's own push sends it. The gates admit that push from the on-policy
-trainers whose push spells it (online, SDPG and environment GRPO), refuse every other text-only load of a composite, and
-refuse on each engine the environment GRPO fields no run has trained such a tower under there."""
+trainers whose push spells it (online, SDPG and environment GRPO), refuse every other text-only load of a composite and
+a policy holding Qwen4's whole composite, and refuse on each engine the environment GRPO fields no run has trained such a
+tower under there."""
 
 import dataclasses
+import itertools
 import json
 import os
 import re
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +45,7 @@ from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backen
 from tests.common.lora_sync_exactness import syncable_moe_families
 from tests.common.parallelism import single_process_ep_config
 from tests.common.qwen4_moe import qwen4_moe_tiny_config
-from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 from tests.common.weight_sync import RecordingSender, ep_model, gathering_on_the_host, pushed_values
 
 _TOWER = "model.language_model."
@@ -50,6 +53,9 @@ _VISION = "model.visual."
 _LANDS_NOWHERE = "every update would land nowhere"
 _UNVALIDATED = "no engine run has validated this trainer's push"
 _UNREAD = "no rank could read the checkpoint's config.json"
+_VISION_PUSH = "no engine run has pushed a vision tower"
+# The tiny roster by model_type: dense and MoE, text and composite.
+_ROSTER = {**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 
 
 @pytest.fixture(autouse=True)
@@ -146,11 +152,50 @@ def test_each_engine_lists_the_composite_served_towers_a_run_validated():
 
 
 @pytest.mark.parametrize("backend", rollout_backends())
-@pytest.mark.parametrize("text_only", [True, False], ids=["text_only", "composite"])
-def test_a_validated_push_of_qwen4_passes_the_gate(text_only, backend):
+def test_a_validated_push_of_qwen4_passes_the_gate(backend):
     composite = _composite("qwen4_moe")
-    reject_unsyncable_config(composite, backend, text_only_model=text_only, validated_composite_push=True)
+    reject_unsyncable_config(composite, backend, text_only_model=True, validated_composite_push=True)
     reject_unsyncable_config(text_config(composite), backend, validated_composite_push=True)
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_a_validated_push_of_qwen4s_whole_composite_is_refused_for_its_vision_tower(backend):
+    """The script's gate, before the load: the composite policy would push a vision tower no engine run has taken."""
+    with pytest.raises(ValueError, match=_VISION_PUSH) as refused:
+        reject_unsyncable_config(_composite("qwen4_moe"), backend, validated_composite_push=True)
+    assert "Set text_only_model: true" in str(refused.value)
+
+
+def _vision_push_refused(check) -> bool:
+    """Whether ``check`` raises the composite policy's refusal; any other verdict, a refusal or a pass, is ``False``."""
+    try:
+        check()
+    except ValueError as refusal:
+        return _VISION_PUSH in str(refusal)
+    return False
+
+
+@pytest.mark.parametrize("family", sorted(_ROSTER))
+def test_the_vision_push_refusal_reaches_qwen4s_composite_alone(family):
+    """The refusal is the gate's last check and only raises, so a family it never fires on decides as it did without
+    it: Flash-Next's composite, which shares Qwen4's family spec and classes, and every other family of the tiny roster,
+    dense and MoE, text and composite."""
+    torch.manual_seed(0)
+    config = tiny_family_model(_ROSTER[family]).config
+    for backend in rollout_backends():
+        for validated, adapter_sync, text_only in itertools.product((True, False), repeat=3):
+            refused = _vision_push_refused(
+                partial(
+                    reject_unsyncable_config,
+                    config,
+                    backend,
+                    adapter_sync=adapter_sync,
+                    text_only_model=text_only,
+                    validated_composite_push=validated,
+                )
+            )
+            expected = family == "qwen4_moe" and validated and not adapter_sync and not text_only
+            assert refused is expected, (backend, validated, adapter_sync, text_only)
 
 
 @pytest.mark.parametrize("backend", rollout_backends())
@@ -348,6 +393,25 @@ def qwen4_tower():
     model = Qwen4MoeForCausalLM(text_config(_composite("qwen4_moe")))
     apply_ep_layers(model, single_process_ep_config())
     return model
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_the_construction_gate_refuses_qwen4s_whole_composite_for_its_vision_tower(qwen4_pair, backend):
+    """The trainer's gate, on every rank, for a run whose config the script could not read."""
+    composite, tower = qwen4_pair
+    assert any(name.startswith(_VISION) for name in _pushed(composite)), "premise: the composite pushes its tower"
+    with pytest.raises(ValueError, match=_VISION_PUSH):
+        reject_unsyncable_model(composite, backend, validated_composite_push=True)
+    reject_unsyncable_model(tower, backend, validated_composite_push=True)
+
+
+@pytest.mark.parametrize("family", sorted(TINY_MOE_VLM_FAMILIES))
+def test_the_construction_gate_refuses_no_other_composite_for_its_vision_tower(family):
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_VLM_FAMILIES[family])
+    for backend in rollout_backends():
+        refused = _vision_push_refused(partial(reject_unsyncable_model, model, backend, validated_composite_push=True))
+        assert refused is (family == "qwen4_moe"), backend
 
 
 @pytest.mark.parametrize("backend", rollout_backends())

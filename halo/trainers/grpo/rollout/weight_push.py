@@ -328,7 +328,8 @@ def _reject_unvalidated_tower_push(
     """A text tower pushes under its own names unless its engine serves it only inside its composite, whose names the
     push then spells (:func:`resolve_served_spelling`). Refuses ``text_only_model`` for any other tower, and a
     composite-served tower where no run validated its push: under ``rollout_adapter_sync``, whose adapters keep the
-    tower's module names, and from a trainer whose push into one no engine run validated (``validated_composite_push``)."""
+    tower's module names, from a trainer whose push into one no engine run validated (``validated_composite_push``),
+    and from a policy that holds the whole composite, whose push would carry its vision tower too."""
     tower = text_config(config)
     layout = composite_text_layout(find_moe_family_spec_for_config(config))
     composite_served = is_composite_served(config, backend)
@@ -368,6 +369,13 @@ def _reject_unvalidated_tower_push(
             f"spell every name as the composite does (VALIDATED_COMPOSITE_PUSH). Train it with online or environment "
             f"GRPO (text_only_model: true over the composite release), or offline: offline GRPO needs no server "
             f"(agent-docs/training-methods/grpo/offline.md)."
+        )
+    if not text_only_model and tower is not config:
+        raise ValueError(
+            f"{served_inside}, and this policy is the whole {getattr(config, 'model_type', None)} composite: the push "
+            f"would send its vision tower beside the text tower, and no engine run has pushed a vision tower into such "
+            f"a server. Set text_only_model: true, which trains the text tower and pushes it under the composite's "
+            f"names while the server keeps the release's vision tower."
         )
 
 
