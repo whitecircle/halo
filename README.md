@@ -91,10 +91,10 @@ Only the highlights are here. Each release's full notes, with its breaking chang
   runs, Gemma 4 replies with thinking off and some low-precision MoE runs train on their source pixels, the served
   prefix and updated experts ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
   [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
-- **2026-12-04 — Muse Glimmer and Muse Spark.** Halo trains Meta's Muse models: Muse Glimmer 30B, a dense vision
-  and text model, under FSDP2, TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its
-  bf16 release and at EP4 from its NVFP4 release ([Muse Glimmer](agent-docs/models/muse-glimmer.md),
-  [Muse Spark](agent-docs/models/muse-spark.md)).
+  - **Muse Glimmer and Muse Spark:** Meta's Muse Glimmer 30B, a dense vision and text model, trains under FSDP2,
+    TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its bf16 release and at EP4
+    from its NVFP4 release ([Muse Glimmer](agent-docs/models/muse-glimmer.md),
+    [Muse Spark](agent-docs/models/muse-spark.md)).
 - **2026-12-01 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
   takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
   ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
