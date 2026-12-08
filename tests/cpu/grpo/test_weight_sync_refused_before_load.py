@@ -22,6 +22,8 @@ from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _ONLINE = ("scripts/training/grpo/online.py", "max_completion_length: 64\n")
+_ONLINE_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE[1]}text_only_model: true\n")
+_SDPG_TEXT_ONLY = (_ONLINE[0], f"{_ONLINE_TEXT_ONLY[1]}use_sdpg: true\n")
 _ENVIRONMENTAL = ("scripts/training/grpo/environmental.py", "environment_type: react_math\n")
 _ENVIRONMENTAL_TEXT_ONLY = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}text_only_model: true\n")
 _ENVIRONMENTAL_SGLANG = (_ENVIRONMENTAL[0], f"{_ENVIRONMENTAL[1]}rollout_backend: sglang\n")
@@ -94,28 +96,36 @@ def test_sglang_refuses_qwen4_before_any_data_or_load(tmp_path, checkpoint):
         )
 
 
-@pytest.mark.parametrize("checkpoint", ["composite", "text"])
-def test_online_grpo_refuses_qwen4_before_any_data_or_load(tmp_path, checkpoint):
-    """vLLM serves Qwen4's tower inside its composite, and only environment GRPO's push into it has run."""
-    config = qwen4_moe_tiny_config()
-    with pytest.raises(ValueError, match="environment GRPO's push is the only one"):
-        _run_with_everything_past_the_gate_failing(
-            tmp_path, _ONLINE, config.text_config if checkpoint == "text" else config
-        )
-
-
-@pytest.mark.parametrize("script", [_ENVIRONMENTAL, _ENVIRONMENTAL_TEXT_ONLY], ids=["composite", "text_only"])
-def test_environment_grpo_takes_qwen4_on_vllm_past_the_gate(tmp_path, script):
+@pytest.mark.parametrize(
+    "script",
+    [_ONLINE, _ONLINE_TEXT_ONLY, _SDPG_TEXT_ONLY, _ENVIRONMENTAL, _ENVIRONMENTAL_TEXT_ONLY],
+    ids=["online_composite", "online_text_only", "sdpg_text_only", "environment_composite", "environment_text_only"],
+)
+def test_online_and_environment_grpo_take_qwen4_on_vllm_past_the_gate(tmp_path, script):
     """The composite class itself is refused at the load, which names text_only_model."""
     with pytest.raises(AssertionError, match="went past the gate"):
         _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config())
 
 
+@pytest.mark.parametrize("script", [_ONLINE, _ENVIRONMENTAL], ids=["online", "environmental"])
+def test_a_qwen4_text_export_passes_the_gate(tmp_path, script):
+    """A resume, or a run from Halo's own text export, holds the tower at its root."""
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, qwen4_moe_tiny_config().text_config)
+
+
+@pytest.mark.parametrize("script", [_ONLINE_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY], ids=["online", "environmental"])
 @pytest.mark.parametrize("family", ["qwen4_exp", "qwen3_5_moe"])
-def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tmp_path, family):
+def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tmp_path, family, script):
     config = tiny_family_model(TINY_MOE_VLM_FAMILIES[family]).config
     with pytest.raises(ValueError, match="every update would land nowhere"):
-        _run_with_everything_past_the_gate_failing(tmp_path, _ENVIRONMENTAL_TEXT_ONLY, config)
+        _run_with_everything_past_the_gate_failing(tmp_path, script, config)
+
+
+@pytest.mark.parametrize("script", [_ONLINE_TEXT_ONLY, _ENVIRONMENTAL_TEXT_ONLY], ids=["online", "environmental"])
+def test_text_only_model_over_an_unread_config_is_refused_before_the_datasets(tmp_path, script):
+    with pytest.raises(ValueError, match="no rank could read the checkpoint's config.json"):
+        _run_with_everything_past_the_gate_failing(tmp_path, script, None)
 
 
 @pytest.mark.parametrize("mode", ["recompute", "rollout"])

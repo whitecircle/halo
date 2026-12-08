@@ -17,7 +17,7 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md) | `qwen3_5_moe` | Yes | Yes | No | Yes ³ | Yes ⁴ | `examples/sft/qwen3_5/*-a*b-*` |
 | [Qwen3-Next](qwen3-next.md) | `qwen3_next` | Yes ¹¹ | Yes ¹¹ | No | No | No | `examples/sft/qwen3_next/*` |
 | [Qwen3.8-Flash-Next](qwen4_exp.md) | `qwen4_exp` | Yes ¹² | Yes ¹² | No | No | Yes ¹⁰ ¹³ ¹⁴ | `examples/sft/qwen4_exp/*` |
-| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | Yes ¹⁴ ²⁴ | `examples/sft/qwen4/*`, `examples/grpo/environmental/qwen4/vllm/*` |
+| [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | Yes ¹⁴ ²⁴ | `examples/sft/qwen4/*`, `examples/grpo/environmental/qwen4/vllm/*`, `examples/grpo/online/qwen4/*` |
 | [GPT-OSS](gpt-oss.md) | `gpt_oss` | Yes | Yes | Yes | Yes | Yes | `examples/sft/gptoss/*` |
 | [GLM-4 MoE Lite](glm4.md) | `glm4_moe_lite` | Yes | Yes | Yes | Yes ⁵ | Yes ¹³ | `examples/sft/glm4/*` |
 | [Laguna S / XS 2.1](laguna.md) | `laguna` | Yes | Yes ⁶ | No | No | Yes ¹³ | `examples/sft/laguna/*` |
@@ -87,7 +87,7 @@ LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-
 
 ²¹ LoRA on the text tower's attention at `expert_parallel_size: 8`, SFT and offline GRPO, ran twice each on one 8× B300 node ([Measured on the release](muse-spark.md#measured-on-the-release)). ETP, image rows and online RL are refused, and a full fine-tune runs out of memory on one node ([Muse Spark](muse-spark.md#what-is-refused)). The NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only; its recipe trains at `expert_parallel_size: 4` as a four-GPU job, which ran once for 10 steps on four B300s ([NVFP4 release](muse-spark.md#nvfp4-release)).
 
-²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. On one 8× B300 node the EP8 full fine-tuning and LoRA recipes each trained the release for 30 steps and resumed, and stock transformers 5.26.0 loads an untrained full-depth export. EP passes GPU tests on tiny models, at the release's 256 experts and top-8 too ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)). Environment GRPO runs against vLLM alone ([Environment GRPO on vLLM](qwen4_exp.md#environment-grpo-on-vllm)).
+²² Experimental, text tower only (`text_only_model: true`, `tokenizer_subfolder: tokenizer-compat`), on transformers' own `qwen4_moe` classes, which Halo's Flash-Next patches cover as they cover `qwen4_exp`'s. On one 8× B300 node the EP8 full fine-tuning and LoRA recipes each trained the release for 30 steps and resumed, and stock transformers 5.26.0 loads an untrained full-depth export. EP passes GPU tests on tiny models, at the release's 256 experts and top-8 too ([Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b)). Online and environment GRPO run against vLLM alone ([Environment GRPO on vLLM](qwen4_exp.md#environment-grpo-on-vllm)).
 
 ²³ On tiny models only: the EP+ETP layer matches the reference model, and the reentrant SFT row passes under pure ETP and EP+ETP, the partners of each expert-TP group routing on one copy of the layer input ([Expert Tensor Parallelism → Forward path](../parallelism/expert-tensor-parallelism.md#forward-path)).
 

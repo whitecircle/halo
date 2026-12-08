@@ -1,0 +1,80 @@
+# Experimental. Online GRPO (RLVR) — Qwen4-35B-A3B (qwen4_moe) on GSM8K, LoRA on the text tower's attention and
+# GatedDeltaNet, one trainer GPU, against one vLLM server of the composite release on another GPU of the same host.
+# The push sends each tower tensor under the composite's name, LoRA merged into it. Config-checked only: no GPU run
+# has trained this file.
+# See agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm.
+# Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads
+# too, from halo:vllm-0.32.0 built from this tree (make build-vllm), on one GPU (the trainer refuses more ranks):
+#   <release dir> --served-model-name <release dir> --tokenizer <release dir>/tokenizer-compat --max-model-len 8192
+#     --gpu-memory-utilization 0.5 --limit-mm-per-prompt '{"image":0,"video":0}' --moe-backend triton
+#     --weight-transfer-config '{"backend": "nccl"}'
+# Launch once /health answers: CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/online.py \
+#   <this config> --model_name_or_path=<release dir>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen4-35B-A3B  # at launch, the local release directory the server serves
+text_only_model: true                   # the multimodal class is refused for training
+tokenizer_subfolder: tokenizer-compat   # the root tokenizer is remote code; this one is transformers' own
+attn_implementation: sdpa               # the class declares no flash support
+moe_balancing: none                     # the router is frozen, so there is no routing to balance
+
+# --- Dataset ---
+dataset: openai/gsm8k:main@train   # @train: with test_size set, a dataset that ships a 'test' split is re-split
+test_size: 0.01
+prompt_field: question
+system_prompt: "Solve the problem step by step and put your final numeric answer alone in \\boxed{}."
+
+# --- Rewards ---
+rewards:
+  - source: accuracy   # the last \boxed{} equals the answer, weight 1.0
+
+# --- GRPO Hyperparameters ---
+beta: 0.0  # without the adapter, a KL reference would load the multimodal class, which is refused
+num_iterations: 1
+epsilon: 0.2
+scale_rewards: group
+num_generations: 4
+temperature: 1.0
+loss_type: grpo
+# Per token, as environment GRPO corrects: the trainer and the server sit about 0.06 to 0.09 nats apart per token
+# on identical weights, which a sequence_* mode sums over up to 4,096 tokens before it masks.
+vllm_importance_sampling_mode: token_truncate
+
+# --- Training ---
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 8   # 32 completions, eight questions a step
+max_steps: 200
+learning_rate: 1.0e-05
+lr_scheduler_type: constant
+use_chunked_grpo_logprobs: true  # about 248k vocab
+gradient_checkpointing_kwargs:
+  use_reentrant: true            # a MoE runs reentrant GC (the trainer force-promotes false)
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 4096  # the compat template thinks at high effort
+
+# --- vLLM Generation ---
+use_vllm: true
+vllm_mode: server
+
+# --- LoRA (the default r=16, alpha 32): attention and GatedDeltaNet via PEFT ---
+use_peft: true
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj_qkv
+- in_proj_z
+- out_proj
+
+# --- Output ---
+output_dir: checkpoints/online-grpo-qwen4-35b-a3b-gsm8k-lora-ep1
+save_steps: 50
+save_total_limit: 2
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_completions: true

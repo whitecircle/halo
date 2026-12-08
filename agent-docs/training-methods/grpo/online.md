@@ -67,7 +67,7 @@ learning_rate: 1.0e-06
 - `max_completion_length` must be a positive int; `null` raises, and leaving it out takes TRL's default, so set it. With both length knobs bounded, their sum becomes `model_max_length`.
 - The recipes (`examples/grpo/online/`) run `loss_type: grpo`, `beta: 0` (`0.04` in the two White Circle code recipes), `epsilon` `0.15`–`0.2`, `num_generations` 4 or 8 and `max_completion_length` 128–4096; a field a config leaves out takes TRL's default ([GRPOConfig](../../reference/configuration-reference.md#grpoconfig--distributedonlinegrpotrainer-distributedasyncenvironmentalgrpotrainer-trl-docs)).
 - `reasoning_effort` is applied at dataset-map time and needs a template that reads it. `reasoning_effort_field` gives each prompt its row's own level instead; setting both raises.
-- Learning rate: `1e-6` to `5e-6` in the recipes, all full fine-tunes; LoRA takes more ([sizing](../sft.md#learning-rate-and-global-batch-size)).
+- Learning rate: `1e-6` to `5e-6` in the full fine-tuning recipes; LoRA takes more, `1e-5` in Qwen4's ([sizing](../sft.md#learning-rate-and-global-batch-size)).
 
 ### Optional objective changes
 
@@ -119,7 +119,7 @@ TRL sends `top_k`, `min_p` and `repetition_penalty` on every request, so the mod
 - **Dropout is off**, EP expert-LoRA dropout included, overriding `disable_dropout: false`; a config-level float only warns.
 - **MoE balancing is off:** `aux_loss` is inert under a policy-gradient loss, and both bias-update modes downgrade to `none` ([Callbacks](../callbacks.md#balancingbiascallback)).
 - **TRL's `use_liger_kernel` is off:** it routes the log-probs through TRL's chunked LM head, past the family's head transform. Model-level Liger kernels still apply.
-- **`text_only_model` is refused** by the script: the sync forwards names verbatim, and the text-only sibling's `model.layers.*` would miss a multimodal server's `model.language_model.layers.*`.
+- **`text_only_model` is refused**, except for a tower its engine serves only inside the composite (Qwen4's on vLLM), whose push spells each name as the composite does: elsewhere the text-only sibling's `model.layers.*` would miss a multimodal server's `model.language_model.layers.*` ([Construction gates](../../infrastructure/rollout-servers.md#construction-gates)).
 - **Token budget refused at load:** `reject_unsupported_model` sizes `per_device_train_batch_size × (max_prompt_length + max_completion_length)` against the proxy-GIN ceiling on a group spanning NVLink domains (cross-node EP) before any weight is read ([Dispatch token ceiling](../../infrastructure/deepep.md#dispatch-token-ceiling)).
 - **Refused at construction** (online and async GRPO): `use_adaptive_entropy` (a sharded resume does not restore its coefficient), a non-zero `entropy_coef` with `use_chunked_grpo_logprobs` (the chunked sweep returns a detached entropy), and an `IterableDataset` on the DP-sharded loader that TP, ETP and pre-sharded datasets use.
 

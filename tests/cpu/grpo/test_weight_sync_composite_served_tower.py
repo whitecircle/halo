@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """A text tower its engine serves only inside its composite checkpoint (Qwen4's on vLLM) pushes every tensor under the
-name, and with the value, the composite's own push sends it. The gates admit that push from environment GRPO alone,
-and refuse every other text-only load of a composite."""
+name, and with the value, the composite's own push sends it. The gates admit that push from the on-policy trainers whose
+push spells it (online, SDPG and environment GRPO), and refuse every other text-only load of a composite."""
 
 import json
 import os
@@ -18,6 +18,7 @@ from halo.model_loading.model_preparation import resolve_auto_model_class, resol
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import find_moe_family_spec
+from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.grpo import on_policy
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
@@ -31,15 +32,16 @@ from halo.trainers.grpo.rollout.weight_push import (
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from tests.common.lora_sync_exactness import syncable_moe_families
 from tests.common.parallelism import single_process_ep_config
 from tests.common.qwen4_moe import qwen4_moe_tiny_config
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
-from tests.common.weight_sync import RecordingSender, gathering_on_the_host
+from tests.common.weight_sync import RecordingSender, ep_model, gathering_on_the_host, pushed_values
 
 _TOWER = "model.language_model."
 _VISION = "model.visual."
 _LANDS_NOWHERE = "every update would land nowhere"
-_ENVIRONMENT_ONLY = "environment GRPO's push is the only one"
+_UNVALIDATED = "no engine run has validated this trainer's push"
 _UNREAD = "no rank could read the checkpoint's config.json"
 
 
@@ -118,7 +120,7 @@ def test_each_engine_lists_the_composite_served_towers_a_run_validated():
 
 
 @pytest.mark.parametrize("text_only", [True, False], ids=["text_only", "composite"])
-def test_environment_grpos_push_of_qwen4_passes_the_vllm_gate(text_only):
+def test_a_validated_push_of_qwen4_passes_the_vllm_gate(text_only):
     composite = _composite("qwen4_moe")
     reject_unsyncable_config(composite, "vllm", text_only_model=text_only, validated_composite_push=True)
     reject_unsyncable_config(text_config(composite), "vllm", validated_composite_push=True)
@@ -126,8 +128,9 @@ def test_environment_grpos_push_of_qwen4_passes_the_vllm_gate(text_only):
 
 @pytest.mark.parametrize("config", ["composite", "tower"])
 def test_a_trainer_no_run_validated_is_refused_qwen4_on_vllm(config):
+    """The default a new on-policy trainer inherits, until a run shows its push spells the composite's names."""
     composite = _composite("qwen4_moe")
-    with pytest.raises(ValueError, match=_ENVIRONMENT_ONLY):
+    with pytest.raises(ValueError, match=_UNVALIDATED):
         reject_unsyncable_config(composite if config == "composite" else text_config(composite), "vllm")
 
 
@@ -323,20 +326,20 @@ def qwen4_tower():
     return model
 
 
-def test_the_construction_gate_admits_the_tower_for_environment_grpo_alone(qwen4_tower):
+def test_the_construction_gate_admits_the_tower_for_a_validated_push_alone(qwen4_tower):
     reject_unsyncable_model(qwen4_tower, "vllm", validated_composite_push=True)
-    with pytest.raises(ValueError, match=_ENVIRONMENT_ONLY):
+    with pytest.raises(ValueError, match=_UNVALIDATED):
         reject_unsyncable_model(qwen4_tower, "vllm")
     with pytest.raises(ValueError, match="rollout_adapter_sync publishes"):
         reject_unsyncable_model(qwen4_tower, "vllm", adapter_sync=True, validated_composite_push=True)
 
 
 @pytest.mark.parametrize(
-    ("trainer_cls", "validated"),
-    [(DistributedAsyncEnvironmentalGRPOTrainer, True), (DistributedOnlineGRPOTrainer, False)],
-    ids=["environment", "online"],
+    "trainer_cls",
+    [DistributedAsyncEnvironmentalGRPOTrainer, DistributedOnlineGRPOTrainer, DistributedSDPGTrainer],
+    ids=["environment", "online", "sdpg"],
 )
-def test_environment_grpo_alone_hands_the_construction_gate_a_validated_push(monkeypatch, trainer_cls, validated):
+def test_each_on_policy_trainer_hands_the_construction_gate_a_validated_push(monkeypatch, trainer_cls):
     handed = []
     monkeypatch.setattr(
         on_policy, "reject_unsyncable_model", lambda *args, **kwargs: handed.append(kwargs["validated_composite_push"])
@@ -354,7 +357,56 @@ def test_environment_grpo_alone_hands_the_construction_gate_a_validated_push(mon
     host._verify_full_logits_fit = lambda width: None
     host.model, host._rollout_backend = None, "vllm"
     host._finish_on_policy_init()
-    assert handed == [validated]
+    assert handed == [True]
+
+
+def _online_host(trainer_cls, model, sender) -> DistributedOnlineGRPOTrainer:
+    """An online trainer past construction as far as its push reads it; the first-push probe has run."""
+    host = object.__new__(trainer_cls)
+    host.model = model
+    host.parallelism_config = SimpleNamespace(is_tp_mode=False, has_ep_group=False, is_expert_tp_mode=False)
+    host.accelerator = SimpleNamespace(is_main_process=True)
+    host.state = SimpleNamespace(global_step=0)
+    host.vllm_generation = SimpleNamespace(vllm_client=sender)
+    host.first_push_verified = True
+    return host
+
+
+@pytest.mark.parametrize("trainer_cls", [DistributedOnlineGRPOTrainer, DistributedSDPGTrainer], ids=["online", "sdpg"])
+def test_online_grpos_push_sends_the_composites_names(qwen4_policy, trainer_cls):
+    """TRL's sync goes through this method; an unspelled push would land nowhere on the composite's server."""
+    sender = RecordingSender(keep_values=True)
+    _online_host(trainer_cls, qwen4_policy, sender)._distributed_sync_weights()
+    pushed = {param.name: param.value for param in sender.params}
+    expected = _pushed(qwen4_policy, resolve_served_spelling(qwen4_policy.config, "vllm"))
+    assert pushed.keys() == expected.keys() and all(name.startswith((_TOWER, "lm_head.")) for name in pushed)
+    for name, value in pushed.items():
+        assert torch.equal(value, expected[name]), f"{name} differs from the spelled push"
+
+
+@pytest.mark.parametrize("trainer_cls", [DistributedOnlineGRPOTrainer, DistributedSDPGTrainer], ids=["online", "sdpg"])
+def test_every_online_push_is_spelled_the_first_included(monkeypatch, qwen4_policy, trainer_cls):
+    """A resumed run's first push carries the checkpoint's weights, which the server holds only once that push lands."""
+    monkeypatch.setenv("HALO_WEIGHT_SYNC_PARITY_PROBE", "off")
+    sender = RecordingSender()
+    host = _online_host(trainer_cls, qwen4_policy, sender)
+    host.first_push_verified = False
+    for _ in range(2):
+        host._distributed_sync_weights()
+    assert host.first_push_verified, "premise: the first push went through the parity probe's first-push path"
+    assert sender.names == 2 * list(_pushed(qwen4_policy, resolve_served_spelling(qwen4_policy.config, "vllm")))
+
+
+@pytest.mark.parametrize("family", [family for family in syncable_moe_families() if family != "qwen4_moe_text"])
+def test_online_grpos_push_of_every_other_tower_keeps_its_own_names(family):
+    """The online push renames no tower its engine serves directly, Flash-Next's among them, which shares Qwen4's
+    family spec and classes."""
+    model = ep_model(family)
+    sender = RecordingSender(keep_values=True)
+    _online_host(DistributedOnlineGRPOTrainer, model, sender)._distributed_sync_weights()
+    expected = pushed_values(model)
+    assert sender.names == list(expected)
+    assert all(torch.equal(param.value, expected[param.name]) for param in sender.params)
 
 
 if __name__ == "__main__":

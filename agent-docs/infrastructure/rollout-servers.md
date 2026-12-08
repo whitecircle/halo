@@ -620,8 +620,8 @@ model load and the server preflights:
 - **A text tower the push does not reach.** A `text_only_model` load of a composite pushes the tower's own names
   (`model.layers.*`), which the composite the server loads never maps. It passes only where the engine serves that
   tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on vLLM), and then the push
-  spells each name as the composite does. Such a tower is admitted from environment GRPO alone, the trainer whose push
-  into one ran (`VALIDATED_COMPOSITE_PUSH`), without `rollout_adapter_sync`
+  spells each name as the composite does. Such a tower is admitted from the trainers that set
+  `VALIDATED_COMPOSITE_PUSH` (online GRPO, SDPG and environment GRPO), without `rollout_adapter_sync`
   ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). A `text_only_model` run whose `config.json` no rank can
   read is refused too.
 - **A stock module tree no engine layout covers**, in three cases:
@@ -744,7 +744,7 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | Laguna (`laguna`) | ✓ | ✗ | SGLang's `load_weights` asserts every routed-expert tensor of every sparse layer per call; vLLM's loader drops the exported balancing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
 | Step-3.7 (`step3p7`, `step3p5`) | ✓ | ✗ | `Step3p5ForCausalLM.load_weights` asserts full parameter coverage per call |
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
-| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✗ | SGLang registers no `qwen4_moe` class. vLLM serves the composite release through the image's source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: environment GRPO pushes the tower spelled as the composite ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) |
+| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✗ | SGLang registers no `qwen4_moe` class. vLLM serves the composite release through the image's source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: online and environment GRPO push the tower spelled as the composite ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)

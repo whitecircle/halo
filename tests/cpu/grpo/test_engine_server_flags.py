@@ -230,16 +230,19 @@ def test_each_script_hands_the_preflight_the_scale_start(script):
     assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
 
 
-def test_the_environmental_script_tells_the_preflight_a_tower_is_served_inside_its_composite():
+@pytest.mark.parametrize(
+    ("script", "backend"),
+    [(_ENV_SCRIPT, "async_config.rollout_backend"), (_ONLINE_SCRIPT, "VLLM_BACKEND")],
+    ids=["environmental", "online"],
+)
+def test_each_script_tells_the_preflight_a_tower_is_served_inside_its_composite(script, backend):
     """A script that drops the keyword leaves a sharded server unrefused for that push."""
     requirements = [
         {k.arg: ast.unparse(k.value) for k in node.keywords}
-        for node in ast.walk(ast.parse(_ENV_SCRIPT.read_text()))
+        for node in ast.walk(ast.parse(script.read_text()))
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
     ]
-    assert [r.get("composite_served") for r in requirements] == [
-        "is_composite_served(model.config, async_config.rollout_backend)"
-    ]
+    assert [r.get("composite_served") for r in requirements] == [f"is_composite_served(model.config, {backend})"]
 
 
 @_ENGINES_FIXTURE
