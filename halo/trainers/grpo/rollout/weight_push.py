@@ -328,7 +328,7 @@ def _reject_unvalidated_tower_push(
     """A text tower pushes under its own names unless its engine serves it only inside its composite, whose names the
     push then spells (:func:`resolve_served_spelling`). Refuses ``text_only_model`` for any other tower, and a
     composite-served tower where no run validated its push: under ``rollout_adapter_sync``, whose adapters keep the
-    tower's module names, and from a trainer other than environment GRPO's (``validated_composite_push``)."""
+    tower's module names, and from a trainer whose push into one no engine run validated (``validated_composite_push``)."""
     tower = text_config(config)
     layout = composite_text_layout(find_moe_family_spec_for_config(config))
     composite_served = is_composite_served(config, backend)
@@ -336,8 +336,8 @@ def _reject_unvalidated_tower_push(
         raise ValueError(
             f"text_only_model: true loads the text tower of a multimodal checkpoint, and this "
             f"{getattr(config, 'model_type', None)} checkpoint nests no text config, so there is no tower to take. "
-            f"Environment GRPO reads the field only for a tower {client_cls.ENGINE_RELEASE} serves inside its "
-            f"composite alone (COMPOSITE_SERVED_TOWERS: {sorted(client_cls.COMPOSITE_SERVED_TOWERS)}). Set "
+            f"Online and environment GRPO read the field only for a tower {client_cls.ENGINE_RELEASE} serves inside "
+            f"its composite alone (COMPOSITE_SERVED_TOWERS: {sorted(client_cls.COMPOSITE_SERVED_TOWERS)}). Set "
             f"text_only_model: false."
         )
     if text_only_model and not composite_served:
@@ -364,9 +364,10 @@ def _reject_unvalidated_tower_push(
         )
     if not validated_composite_push:
         raise ValueError(
-            f"{served_inside}, and environment GRPO's push is the only one into such a server an engine run has "
-            f"validated, spelled as the composite. Train it with environment GRPO (text_only_model: true over the "
-            f"composite release), or offline: offline GRPO needs no server (agent-docs/training-methods/grpo/offline.md)."
+            f"{served_inside}, and no engine run has validated this trainer's push into such a server, which must "
+            f"spell every name as the composite does (VALIDATED_COMPOSITE_PUSH). Train it with online or environment "
+            f"GRPO (text_only_model: true over the composite release), or offline: offline GRPO needs no server "
+            f"(agent-docs/training-methods/grpo/offline.md)."
         )
 
 
