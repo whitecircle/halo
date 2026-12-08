@@ -55,7 +55,7 @@ def _copy_dir(src: Path, dst: Path) -> None:
 @app.function(gpu="A10G", timeout=120 * 60, memory=32768, volumes={"/mnt/halo": volume})
 def theta_both(
     base_model: str = "Qwen/Qwen3-0.6B",
-    theta_repo: str = "weightspacelabs/theta-200M",
+    theta_repo: str | None = None,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
     from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415

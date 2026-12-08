@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from halo_pers.eval.four_way import run_residual_candidate_four_way, summarize_four_way  # noqa: E402
 from halo_pers.io import read_jsonl  # noqa: E402
 from halo_pers.store.db import RunStore  # noqa: E402
-from halo_pers.tree.theta_lora import DEFAULT_THETA_REPO  # noqa: E402
+from halo_pers.tree.theta_lora import DEFAULT_BASE_MODEL, DEFAULT_THETA_REPO  # noqa: E402
 from halo_pers.tree.update import THETA, LeafContext, update_leaf  # noqa: E402
 from halo_pers.wsp.residual import write_matched_random_lora  # noqa: E402
 
@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed-adapter", type=Path, required=True, help="PEFT LoRA dir to encode")
     p.add_argument("--user", choices=("u1", "u2"))
     p.add_argument("--description")
-    p.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
+    p.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     p.add_argument("--theta-repo", default=DEFAULT_THETA_REPO)
     p.add_argument("--device", default="cuda")
     p.add_argument("--merged-shared", type=Path, help="Merged shared weights for residual-style four-way")

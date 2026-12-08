@@ -91,14 +91,24 @@ def test_theta_leaf_writer():
 
 
 def test_theta_adapter_module_roundtrip_keys():
+    import json  # noqa: PLC0415
+    from tempfile import TemporaryDirectory  # noqa: PLC0415
+
     import torch  # noqa: PLC0415
+    from halo_pers.tree.editor import DEFAULT_BASE_MODEL as EDITOR_BASE_MODEL  # noqa: PLC0415
+    from halo_pers.tree.editor import frobenius_norm_state as editor_frobenius  # noqa: PLC0415
     from halo_pers.tree.theta_lora import (  # noqa: PLC0415
+        DEFAULT_BASE_MODEL,
         DEFAULT_THETA_REPO,
         AdapterWeightModule,
+        frobenius_norm_state,
+        load_adapter_config,
         relative_frobenius_error,
     )
 
     assert "theta-200M" in DEFAULT_THETA_REPO
+    assert DEFAULT_BASE_MODEL is EDITOR_BASE_MODEL
+    assert frobenius_norm_state is editor_frobenius
     state = {
         "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(8, 16),
         "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn(16, 8),
@@ -107,6 +117,16 @@ def test_theta_adapter_module_roundtrip_keys():
     got = module.state_dict()
     assert set(got) == set(state)
     assert relative_frobenius_error(state, got) == 0.0
+    try:
+        relative_frobenius_error(state, {})
+        raise AssertionError("expected KeyError for missing decoded key")
+    except KeyError:
+        pass
+    with TemporaryDirectory() as td:
+        seed = Path(td)
+        (seed / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}) + "\n")
+        cfg = load_adapter_config(seed)
+        assert cfg["r"] == 8
 
 
 def test_editor_module_imports():
