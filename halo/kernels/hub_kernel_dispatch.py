@@ -1,6 +1,7 @@
 """Repair of transformers' ``use_kernel_func_from_hub_with_fallback``: run a packed call of the causal conv or fla's
 chunked scans per document off CUDA, where upstream refuses it, and import the mapped submodule chain ahead of
-upstream, which turns any failure of that import into a silent capture of the ~10x slower torch body."""
+upstream, which turns any failure of that import into a silent capture of the ~10x slower torch body. With hub kernels
+off, modeling modules imported afterwards keep plain functions and forwards, free of kernels' per-call wrappers."""
 
 import functools
 import importlib
@@ -168,9 +169,32 @@ def _redecorate_earlier_captures(original_factory, factory) -> None:
             setattr(module, name, redecorated[value])
 
 
+def _plain_decorator(*_args, **_kwargs):
+    """A kernels decorator factory's stand-in: what it decorates comes back unchanged."""
+
+    def decorator(obj):
+        return obj
+
+    return decorator
+
+
+def _patch_hub_kernels_attr(name: str, value) -> None:
+    setattr(hub_kernels, name, value)
+    # The lazy ``transformers.integrations`` package caches resolved attributes in its __dict__.
+    if name in vars(transformers.integrations):
+        setattr(transformers.integrations, name, value)
+
+
 def ensure_device_aware_kernel_dispatch() -> None:
     if getattr(hub_kernels, _PATCHED_FLAG, False):
         return
+    kernels_enabled = getattr(hub_kernels, "_kernels_enabled", None)
+    if kernels_enabled is None:
+        raise RuntimeError(
+            "transformers.integrations.hub_kernels no longer defines _kernels_enabled, the USE_HUB_KERNELS switch its "
+            "kernelize obeys, so ensure_device_aware_kernel_dispatch cannot tell whether kernels' per-call wrappers "
+            "may be left off; update it to read this transformers release's switch."
+        )
     original_factory = hub_kernels.use_kernel_func_from_hub_with_fallback
 
     def device_aware_factory(func_name, package, internal_path=None):
@@ -191,17 +215,19 @@ def ensure_device_aware_kernel_dispatch() -> None:
                     return fixup(torch_function, *args, **kwargs)
                 return dispatched(*args, **kwargs)
 
-            # Through kernels' decorator, as upstream returns its own capture: a modeling class lists the function
-            # in ``use_kernelized_func``, which takes only what that decorator made.
+            # Through the decorator hub_kernels holds: kernels' own for a module imported ahead of this one, whose
+            # class lists the function in ``use_kernelized_func``, which takes only what that decorator made.
             return hub_kernels.use_kernel_forward_from_hub(func_name)(device_aware)
 
         return decorator
 
-    hub_kernels.use_kernel_func_from_hub_with_fallback = device_aware_factory
-    # The lazy ``transformers.integrations`` package caches resolved attributes in its __dict__.
-    if "use_kernel_func_from_hub_with_fallback" in vars(transformers.integrations):
-        transformers.integrations.use_kernel_func_from_hub_with_fallback = device_aware_factory
+    _patch_hub_kernels_attr("use_kernel_func_from_hub_with_fallback", device_aware_factory)
     _redecorate_earlier_captures(original_factory, device_aware_factory)
+    # kernels makes each decorated function a module and wraps each listed layer's forward in a ContextVar swap, host
+    # work on every layer forward that only kernelize reads, which hub kernels switched off refuses.
+    if not kernels_enabled():
+        for name in ("use_kernel_forward_from_hub", "use_kernelized_func"):
+            _patch_hub_kernels_attr(name, _plain_decorator)
     setattr(hub_kernels, _PATCHED_FLAG, True)
 
 

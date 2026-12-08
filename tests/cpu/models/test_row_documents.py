@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """A training row's documents as spans, and the upstream guard on a forward written against one release."""
 
+import kernels
 import pytest
 import torch
-from transformers.integrations import hub_kernels
 
 from halo.models.row_documents import RowDocument, row_documents
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -89,7 +89,7 @@ def test_the_guard_reads_the_function_behind_a_kernels_module():
     def conv(hidden_states, weight, bias=None):
         return hidden_states
 
-    module = hub_kernels.use_kernel_forward_from_hub("halo_guard_probe")(conv)
+    module = kernels.use_kernel_forward_from_hub("halo_guard_probe")(conv)
     verify_upstream_parameters(module, ("hidden_states", "weight", "bias"), "patch_conv")
     with pytest.raises(RuntimeError, match=r"conv takes \('hidden_states', 'weight', 'bias'\).*patch_conv"):
         verify_upstream_parameters(module, ("hidden_states", "weight"), "patch_conv")
@@ -97,9 +97,9 @@ def test_the_guard_reads_the_function_behind_a_kernels_module():
 
 def test_the_guard_reads_the_init_use_kernelized_func_replaced():
     """kernels replaces the class's ``__init__`` with one taking ``(self, *args, **kwargs)``."""
-    conv = hub_kernels.use_kernel_forward_from_hub("halo_guard_probe")(lambda hidden_states: hidden_states)
+    conv = kernels.use_kernel_forward_from_hub("halo_guard_probe")(lambda hidden_states: hidden_states)
 
-    @hub_kernels.use_kernelized_func(conv)
+    @kernels.use_kernelized_func(conv)
     class Mixer(torch.nn.Module):
         def __init__(self, config, layer_idx):
             super().__init__()
