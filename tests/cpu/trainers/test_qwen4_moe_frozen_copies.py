@@ -2,7 +2,7 @@
 """A frozen Qwen4 model on its tiny release (``tests/common/qwen4_moe_release.json``): the composite a reference or
 teacher loads scores text rows bit for bit as the text-tower policy does, so each entry script holding one logs a
 first-step reward, divergence or KL term of exactly 0; a teacher or separate reference reads its tokenizer from its
-own subfolder; an image run refuses a Qwen4 one before any weight loads, while text rows and Flash-Next pass."""
+own subfolder."""
 
 import runpy
 import shlex
@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 import torch
-import yaml
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeForConditionalGeneration
 
 from halo.configs.distillation import SelfDistillScriptArguments
@@ -23,39 +22,28 @@ from halo.model_loading.parallel.frozen_models import (
     load_frozen_auxiliary_model,
     load_reference_model_for_on_policy_grpo,
 )
-from halo.models.families.qwen4_exp import releases
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
-from halo.models.families.qwen4_exp.releases import reject_qwen4_image_rows
 from halo.models.upstream.qwen4_processor import RELEASE_TOKENIZER_SUBFOLDER
-from tests.common.datasets import digit_image
 from tests.common.entry_scripts import logged_steps, method_scripts
 from tests.common.mtp_heads import run_entry
-from tests.common.qwen4_exp import build_tiny_qwen4_exp_checkpoint, ngram_table, tiny_qwen4_exp_text_config
+from tests.common.qwen4_exp import build_tiny_qwen4_exp_checkpoint, ngram_table
 from tests.common.qwen4_moe import (
     COMPAT_WORDS,
     FROZEN_COPY_ROWS,
-    FROZEN_COPY_RUN_FIELDS,
     FROZEN_COPY_RUNS,
     build_tiny_qwen4_release,
     frozen_copy_logit_mismatches,
-    frozen_copy_rows,
     load_tiny_release_policy,
-    qwen4_moe_tiny_config,
     release_row,
     write_frozen_copy_config,
 )
 from tests.common.repo import REPO_ROOT
-from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES
 from tests.gpu.manifest import MANIFEST
 
 # Two steps saving the second. The reference runs the model's own MoE forward; so does the policy here, so the two
 # score the same sums.
 _CPU_FIELDS = {"max_steps": 2, "save_steps": 2, "bf16": False, "use_cpu": True, "use_grouped_gemm": False}
-# reject_qwen4_image_rows's refusal, the composite policy's (reject_qwen4_composite_training), and a traceback frame of
-# the student's load, which every check on the frozen model precedes.
-_IMAGE_ROWS_REFUSAL = "scores text rows only"
-_COMPOSITE_POLICY_REFUSAL = "loads for training only through its text tower"
-_STUDENT_LOAD_FRAME = "in load_policy_model"
 
 
 @pytest.fixture(scope="module")
@@ -117,11 +105,6 @@ def test_the_frozen_copy_reads_the_policys_table_files(release):
     assert tables[0].files.directory == tables[1].files.directory == str(release)
     assert tables[0].files.files == tables[1].files.files
     assert all(torch.equal(a, b) for a, b in zip(tables[0].parts, tables[1].parts, strict=True))
-
-
-def test_a_composite_policy_stays_refused(release):
-    with pytest.raises(ValueError, match=_COMPOSITE_POLICY_REFUSAL):
-        load_tiny_release_policy(release, torch.float32, text_only_model=False)
 
 
 @pytest.mark.parametrize("checkpoint", ["qwen4_release", "qwen4_moe_text", "qwen4_exp_text", "qwen4_exp"])
@@ -299,83 +282,6 @@ def test_a_reference_tokenizer_subfolder_on_the_students_own_checkpoint_is_refus
     else:
         with pytest.raises(ValueError, match="names the student's own checkpoint"):
             script["_require_reference_token_ids"](args, model_config)
-
-
-def test_image_rows_into_a_frozen_qwen4_are_refused(monkeypatch):
-    composite = qwen4_moe_tiny_config()
-    with pytest.raises(ValueError, match=_IMAGE_ROWS_REFUSAL):
-        reject_qwen4_image_rows(composite)
-    with pytest.raises(ValueError, match=_IMAGE_ROWS_REFUSAL):
-        reject_qwen4_image_rows(composite.text_config)
-    reject_qwen4_image_rows(tiny_qwen4_exp_text_config())
-    monkeypatch.setattr(releases, "COMPOSITE_TRAINING_REFUSAL", None)
-    reject_qwen4_image_rows(composite)
-
-
-def _flash_next_composite(release: Path, tmp_path: Path) -> Path:
-    """A tiny Qwen3.8-Flash-Next composite, the other spelling of Qwen4's class set, with the release's compat
-    tokenizer, so the token-id checks pass it as they pass the release."""
-    directory = tmp_path / "flash_next"
-    torch.manual_seed(0)
-    tiny_family_model(TINY_MOE_VLM_FAMILIES["qwen4_exp"]).save_pretrained(directory)
-    shutil.copytree(release / RELEASE_TOKENIZER_SUBFOLDER, directory / RELEASE_TOKENIZER_SUBFOLDER)
-    return directory
-
-
-def _failed_distill_run(release: Path, tmp_path: Path, name: str, *, images: bool, frozen: Path | None) -> str:
-    """``name``'s run over the composite student (``text_only_model: false``), with ``frozen`` (the release by default)
-    as its teacher or separate reference; the output of the run, which must fail."""
-    run = FROZEN_COPY_RUNS[name]
-    if name == "self_distill_reference":
-        separate = {
-            "reference_model_name_or_path": str(frozen or _reference_copy(release, tmp_path)),
-            "reference_tokenizer_subfolder": RELEASE_TOKENIZER_SUBFOLDER,
-        }
-    else:
-        separate = {"teacher_model": str(frozen)} if frozen is not None else {}
-    frozen_copy_rows(run.rows, images=(lambda i: [digit_image(i % 10)]) if images else None).save_to_disk(
-        tmp_path / "rows"
-    )
-    config = {
-        **FROZEN_COPY_RUN_FIELDS,
-        **_CPU_FIELDS,
-        **run.fields,
-        **dict.fromkeys(run.release_fields, str(release)),
-        **separate,
-        "text_only_model": False,
-        "dataset": str(tmp_path / "rows"),
-        "output_dir": str(tmp_path / "run"),
-        **({"images_field": "images"} if images else {}),
-    }
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
-    done = _entry(tmp_path / "config.yaml", run.method)
-    assert done.returncode != 0, "premise: the composite student is refused for training"
-    return done.stderr + done.stdout
-
-
-_FROZEN_MODEL_RUNS = ["qwen4_teacher_qwen4_student", "self_distill_reference"]
-
-
-@pytest.mark.parametrize("name", _FROZEN_MODEL_RUNS)
-def test_an_image_run_refuses_a_frozen_qwen4_before_any_weight(release, tmp_path, name):
-    """The student is the composite, whose own load would refuse it later; the frozen model's refusal comes first."""
-    output = _failed_distill_run(release, tmp_path, name, images=True, frozen=None)
-    assert _IMAGE_ROWS_REFUSAL in output, output[-3000:]
-
-
-@pytest.mark.parametrize("name", _FROZEN_MODEL_RUNS)
-def test_a_text_run_over_a_multimodal_student_passes_the_image_row_check(release, tmp_path, name):
-    """The check reads the run's rows, not the student's class: text rows reach the student's own load."""
-    output = _failed_distill_run(release, tmp_path, name, images=False, frozen=None)
-    assert _IMAGE_ROWS_REFUSAL not in output and _COMPOSITE_POLICY_REFUSAL in output, output[-3000:]
-
-
-@pytest.mark.parametrize("name", _FROZEN_MODEL_RUNS)
-def test_an_image_run_takes_a_flash_next_frozen_model_past_the_image_row_check(release, tmp_path, name):
-    """The check reads the frozen model's class set: Flash-Next's spelling passes it, and the run stops in the student's
-    own load, at the processor the tiny release does not ship."""
-    output = _failed_distill_run(release, tmp_path, name, images=True, frozen=_flash_next_composite(release, tmp_path))
-    assert _IMAGE_ROWS_REFUSAL not in output and _STUDENT_LOAD_FRAME in output, output[-3000:]
 
 
 if __name__ == "__main__":

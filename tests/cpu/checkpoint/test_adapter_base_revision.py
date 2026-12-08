@@ -338,7 +338,6 @@ def _stamp_after_load(monkeypatch, model_name_or_path: str, **load) -> str | Non
     model = SimpleNamespace(config=SimpleNamespace())
     monkeypatch.setattr(loader, "reject_unsupported_structure", lambda *args, **kwargs: None)
     monkeypatch.setattr(loader, "_dispatch_model_loading", lambda *args, **kwargs: model)
-    monkeypatch.setattr(loader, "reject_qwen4_composite_training", lambda *args, **kwargs: None)
     monkeypatch.setattr(loader, "apply_run_model_policies", lambda *args, **kwargs: None)
     monkeypatch.setattr(loader, "warm_attention_kernels", lambda *args, **kwargs: None)
     loader.load_distributed_model(

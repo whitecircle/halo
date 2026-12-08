@@ -28,7 +28,6 @@ from halo.model_loading.lazy_safetensors.conversion import Concat
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.external_tables import named_external_tables
-from halo.models.families.qwen4_exp.releases import COMPOSITE_TRAINING_REFUSAL, QWEN4_MOE_CLASSES
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.family_specs import expert_weight_roots, experts_container_attrs, moe_model_types
 from halo.trainers.grpo.rollout.weight_push import _dense_params, gather_and_send_weights
@@ -384,11 +383,9 @@ def test_step3p7_writes_the_release_spelling(tmp_path):
 
 
 def test_the_rosters_cover_every_multimodal_model_type_the_ep_registry_claims():
-    """A wrapper whose training is refused (Qwen4's, while ``COMPOSITE_TRAINING_REFUSAL`` stands) writes no EP export."""
     multimodal = moe_model_types() & set(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES)
-    refused = {QWEN4_MOE_CLASSES.model_types[0]} if COMPOSITE_TRAINING_REFUSAL is not None else set()
     assert multimodal, "premise: the registry claims multimodal wrappers"
-    assert multimodal - refused <= set(FAMILIES), f"no tiny model for {sorted(multimodal - refused - set(FAMILIES))}"
+    assert multimodal <= set(FAMILIES), f"no tiny model for {sorted(multimodal - set(FAMILIES))}"
 
 
 if __name__ == "__main__":

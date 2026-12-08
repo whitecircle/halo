@@ -7,7 +7,7 @@
 
 # --- Model ---
 model_name_or_path: Qwen/Qwen4-35B-A3B
-text_only_model: true                 # Qwen4MoeForCausalLM; the multimodal class is refused for training
+text_only_model: true                 # Qwen4MoeForCausalLM on text rows; image rows train the composite
 tokenizer_subfolder: tokenizer-compat # the root tokenizer is remote code; this one is transformers' own
 # The class declares no flash support; the sparse (QSA) layers run the toolkit's block-sparse kernel on SDPA where it
 # can (HALO_QSA_KERNEL=auto), the tiled kernel elsewhere.

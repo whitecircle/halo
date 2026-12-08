@@ -64,7 +64,6 @@ from halo.model_loading.parallel.frozen_models import load_frozen_reference_mode
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.families.qwen4_exp.releases import reject_qwen4_image_rows
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -266,13 +265,6 @@ def _fetch_reference_config(ref_path: str, model_config) -> PretrainedConfig:
     return hub_metadata_main_first("reference_config", fetch)
 
 
-def _reject_image_rows_to_reference(args, model_config, *, is_vlm: bool) -> None:
-    """COLLECTIVE where an image run weights a separate reference: it scores the policy's image rows."""
-    ref_path = _find_separate_reference(args, model_config)
-    if is_vlm and ref_path is not None:
-        reject_qwen4_image_rows(_fetch_reference_config(ref_path, model_config))
-
-
 def _reject_fa4_reference_request(args, model_config, sft_config, plan: RowAttentionPlan) -> None:
     """COLLECTIVE where a separate reference is weighted. It resolves the policy's request against its own config and
     scores the same padded rows, so a pinned FA4 its load keeps on attention FA4's varlen kernels refuse (Gemma 2 27B
@@ -389,7 +381,6 @@ def main():
     # The data path follows the run: a multimodal student distilled on text-only rows is a text run. Decided before the
     # model load, which needs the checkpoint's processor for an image run.
     is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
-    _reject_image_rows_to_reference(args, model_config, is_vlm=is_vlm)
 
     # One padded row per conversation in each branch: more than one per batch reaches the varlen kernel.
     plan = plan_row_attention(

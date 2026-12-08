@@ -41,6 +41,13 @@ class _Recipe:
     members: dict[str, Callable[[], object]]
 
 
+_QWEN_VL = _Recipe(
+    Qwen3VLProcessor,
+    lambda: Qwen2VLImageProcessor(patch_size=16, merge_size=2, min_pixels=64**2, max_pixels=64**2),
+    ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"),
+    "<|vision_start|><|image_pad|><|vision_end|>",
+    {"video_processor": Qwen3VLVideoProcessor},
+)
 _RECIPES = {
     "minimax_m3_vl": _Recipe(
         MiniMaxM3VLProcessor,
@@ -76,13 +83,10 @@ _RECIPES = {
         "<image>",
         {"video_processor": NemotronH_Omni_Reasoning_V3VideoProcessor, "feature_extractor": FeatureExtractionMixin},
     ),
-    "qwen3_5_moe": _Recipe(
-        Qwen3VLProcessor,
-        lambda: Qwen2VLImageProcessor(patch_size=16, merge_size=2, min_pixels=64**2, max_pixels=64**2),
-        ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"),
-        "<|vision_start|><|image_pad|><|vision_end|>",
-        {"video_processor": Qwen3VLVideoProcessor},
-    ),
+    "qwen3_5_moe": _QWEN_VL,
+    # Qwen3.8-Flash-Next and Qwen4 build transformers' Qwen3VLProcessor at Qwen3.5's patch and merge sizes.
+    "qwen4_exp": _QWEN_VL,
+    "qwen4_moe": _QWEN_VL,
 }
 TINY_PROCESSOR_MODEL_TYPES = tuple(sorted(_RECIPES))
 

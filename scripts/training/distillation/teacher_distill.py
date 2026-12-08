@@ -54,7 +54,6 @@ from halo.models.attention.gpt_oss_sinks import (
     SinksPolicy,
     uses_gpt_oss_sinks,
 )
-from halo.models.families.qwen4_exp.releases import reject_qwen4_image_rows
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -196,8 +195,6 @@ def main():
     if aligned_groups:
         reject_tokenizer_without_byte_offsets(teacher_tokenizer, "teacher")
     _reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
-    if is_vlm:
-        reject_qwen4_image_rows(teacher_config)
     # One request for both loads, so the forwards compared token by token take the same backend where both accept it.
     attn_default = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)

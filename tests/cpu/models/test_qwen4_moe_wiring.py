@@ -109,9 +109,11 @@ def test_the_policy_load_builds_the_text_tower_from_the_composite(composite_chec
     assert table.is_attached and table.files.directory == composite_checkpoint
 
 
-def test_the_policy_load_refuses_the_composite(composite_checkpoint, monkeypatch):
-    with pytest.raises(ValueError, match="text_only_model: true"):
-        _policy_load(composite_checkpoint, monkeypatch, text_only_model=False)
+def test_the_policy_load_takes_the_composite_with_its_table(composite_checkpoint, monkeypatch):
+    model = _policy_load(composite_checkpoint, monkeypatch, text_only_model=False)
+    assert type(model) is Qwen4MoeForConditionalGeneration and model.config.model_type == "qwen4_moe"
+    [(_, table)] = named_external_tables(model)
+    assert table.is_attached and table.files.directory == composite_checkpoint
 
 
 if __name__ == "__main__":

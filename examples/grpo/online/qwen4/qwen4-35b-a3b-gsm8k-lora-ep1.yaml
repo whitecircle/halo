@@ -15,7 +15,7 @@
 
 # --- Model ---
 model_name_or_path: Qwen/Qwen4-35B-A3B  # at launch, the local release directory the server serves
-text_only_model: true                   # the multimodal class is refused for training
+text_only_model: true                   # the text tower, pushed under the composite's names
 tokenizer_subfolder: tokenizer-compat   # the root tokenizer is remote code; this one is transformers' own
 attn_implementation: sdpa               # the class declares no flash support
 moe_balancing: none                     # the router is frozen, so there is no routing to balance

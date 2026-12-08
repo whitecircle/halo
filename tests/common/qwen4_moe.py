@@ -4,14 +4,14 @@ reads off it, and the entry-script runs that hold a frozen copy of it."""
 
 import contextlib
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
 import yaml
-from datasets import Dataset, DatasetDict, Image, Sequence
+from datasets import Dataset, DatasetDict
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, Qwen4MoeConfig
 
 from halo.model_loading.finalization import finalize_loaded_model
@@ -195,9 +195,9 @@ def _question(i: int) -> list[dict]:
     return [_turn("user", f"What is {i} + {i} ?")]
 
 
-def frozen_copy_rows(kind: str, *, images: Callable[[int], list] | None = None) -> DatasetDict:
+def frozen_copy_rows(kind: str) -> DatasetDict:
     """The sums as ``kind`` rows: preference ``pairs``, ``unpaired`` KTO rows, ``graded`` offline GRPO completions, or
-    conversations under the column ``kind``; ``images`` gives each row the images of its sum's index."""
+    conversations under the column ``kind``."""
     if kind == "pairs":
         rows = [
             {"prompt": _question(i), "chosen": [_turn("assistant", str(s))], "rejected": [_turn("assistant", "0")]}
@@ -219,13 +219,8 @@ def frozen_copy_rows(kind: str, *, images: Callable[[int], list] | None = None) 
         ]
     else:
         rows = [{kind: [*_question(i), _turn("assistant", str(s))], "answer": str(s)} for i, s in _FROZEN_COPY_SUMS]
-    if images is not None:
-        rows = [{**row, "images": images(i)} for row, (i, _) in zip(rows, _FROZEN_COPY_SUMS, strict=True)]
     splits = {"train": rows[:_FROZEN_COPY_TRAIN_ROWS], "test": rows[_FROZEN_COPY_TRAIN_ROWS:]}
-    built = {name: Dataset.from_list(split) for name, split in splits.items()}
-    if images is not None:
-        built = {name: split.cast_column("images", Sequence(Image())) for name, split in built.items()}
-    return DatasetDict(built)
+    return DatasetDict({name: Dataset.from_list(split) for name, split in splits.items()})
 
 
 def write_frozen_copy_config(run: FrozenCopyRun, release: Path, scratch: Path, **fields) -> Path:

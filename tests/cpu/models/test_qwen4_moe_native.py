@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Qwen4 on transformers' own ``qwen4_moe`` classes, a renamed copy of the Qwen3.8-Flash-Next ones: each family patch
-installs on that class set as on Flash-Next's, the functions both share are one body, the Auto classes resolve as
-Flash-Next's do, and only the text tower trains."""
+installs on that class set as on Flash-Next's, the functions both share are one body, and the Auto classes resolve as
+Flash-Next's do."""
 
 import inspect
 import json
@@ -19,18 +19,15 @@ from transformers import (
     Qwen4MoeForConditionalGeneration,
     Qwen4MoeTextConfig,
     Qwen4MoeTextModel,
-    Qwen4MoeVisionModel,
 )
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
 from halo.model_loading.liger import dispatch
 from halo.model_loading.model_preparation import (
     apply_family_patches,
-    apply_run_model_policies,
     resolve_auto_model_class,
 )
 from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
-from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.families.qwen4_exp import releases
 from halo.models.families.qwen4_exp.forwards import document_forwards_installed, verify_qwen4_exp_patched
 from halo.models.families.qwen4_exp.gated_residual import gated_residual_layouts
@@ -39,7 +36,6 @@ from halo.models.families.qwen4_exp.releases import (
     QWEN4_EXP_CLASSES,
     QWEN4_MOE_CLASSES,
     find_flash_next_classes,
-    reject_qwen4_composite_training,
 )
 from halo.models.families.qwen4_exp.sparse_attention import qsa_layouts
 from tests.common.models import QWEN3_0_6B, TINY_QWEN4_EXP_CONFIG, TINY_QWEN4_EXP_VISION_CONFIG
@@ -59,7 +55,7 @@ def _flash_next_config():
 def test_each_class_set_is_its_modules_own():
     assert QWEN4_MOE_CLASSES.model_types == ("qwen4_moe", "qwen4_moe_text")
     assert QWEN4_EXP_CLASSES.model_types == ("qwen4_exp", "qwen4_exp_text")
-    assert QWEN4_MOE_CLASSES.model is Qwen4MoeTextModel and QWEN4_MOE_CLASSES.vision is Qwen4MoeVisionModel
+    assert QWEN4_MOE_CLASSES.model is Qwen4MoeTextModel
     for field in ("model", "layer", "attention", "indexer", "ple", "ngram_embedding", "gated_residual"):
         moe, exp = getattr(QWEN4_MOE_CLASSES, field), getattr(QWEN4_EXP_CLASSES, field)
         assert moe.__module__ == qwen4_moe_modeling.__name__ and exp.__module__ == qwen4_exp_modeling.__name__
@@ -144,22 +140,6 @@ def test_flash_nexts_patches_leave_qwen4s_classes_stock_and_the_verifier_names_t
     config = qwen4_moe_tiny_config()
     with pytest.raises(RuntimeError, match="forwards are transformers' own"):
         verify_qwen4_exp_patched(AutoModelForCausalLM.from_config(config.text_config))
-
-
-def test_the_composite_is_refused_for_training_and_the_text_tower_is_not(monkeypatch):
-    """The policy load refuses the composite; the run policies every load takes, a frozen copy's included, do not."""
-    config = qwen4_moe_tiny_config()
-    apply_family_patches(config, "sdpa")
-    composite = AutoModelForImageTextToText.from_config(config)
-    with pytest.raises(ValueError, match="text_only_model: true"):
-        reject_qwen4_composite_training(composite)
-    apply_run_model_policies(
-        composite, composite.config, sinks_policy=SinksPolicy.NEUTRALIZED, attn_implementation="sdpa"
-    )
-    reject_qwen4_composite_training(AutoModelForCausalLM.from_config(config))
-    reject_qwen4_composite_training(qwen4_exp_modeling.Qwen4ExpForConditionalGeneration(_flash_next_config()))
-    monkeypatch.setattr(releases, "COMPOSITE_TRAINING_REFUSAL", None)
-    reject_qwen4_composite_training(composite)
 
 
 @pytest.mark.parametrize("flash_next", [False, True], ids=["qwen4", "flash_next"])

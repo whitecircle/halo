@@ -3213,6 +3213,25 @@ MANIFEST: dict[str, TestSpec] = {
             "--family muse_glimmer_30b --data mixed --freeze-tower",
             "--family muse_glimmer_30b --data mixed",
             "--family muse_glimmer_30b --data mixed --tower-adapters",
+            *(
+                Row(f"--family {family} {case}", markers=("gpu", "core", "2gpu", "vlm", "moe", "qwen3"))
+                for family, cases in (
+                    ("qwen4_exp", ("--data all", "--data mixed")),
+                    (
+                        "qwen4_moe",
+                        (
+                            "--data all",
+                            "--data mixed",
+                            "--data mixed --freeze-tower",
+                            "--data mixed --tower-adapters",
+                            "--data mixed --ep-size 1",
+                            "--data mixed --ep-size 1 --zero3",
+                            "--data mixed --ep-size 1 --freeze-embedding",
+                        ),
+                    ),
+                )
+                for case in cases
+            ),
         ),
     ),
     "trainers/sft/test_sft_vlm.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "vlm", "qwen3"), timeout=600),
