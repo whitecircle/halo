@@ -432,7 +432,8 @@ def _kernel_options_on(gpu: tuple[tuple[int, int], int], dtype: torch.dtype) -> 
 @pytest.mark.parametrize("gpu", [SM100, SM103, SM90], ids=["sm100", "sm103", "sm90"])
 def test_a_gpu_with_room_keeps_the_forward_defaults(gpu):
     """A 16-bit call passes only its backward tiles and an fp32 call passes none."""
-    assert all(options is kernel._KERNEL_OPTIONS for options in _kernel_options_on(gpu, torch.bfloat16))
+    for dtype in (torch.bfloat16, torch.float16):
+        assert all(options is kernel._KERNEL_OPTIONS for options in _kernel_options_on(gpu, dtype))
     assert _kernel_options_on(gpu, torch.float32) == [None, None]
 
 
