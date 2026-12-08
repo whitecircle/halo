@@ -61,7 +61,9 @@ live_executors: "weakref.WeakSet[DaytonaSandbox]" = weakref.WeakSet()
 @atexit.register
 def close_live_executors() -> None:
     for executor in list(live_executors):
-        executor.close(at_exit=True)
+        # A forked child inherits the registry, but the sandboxes in it are its parent's, which still uses them.
+        if executor.pid == os.getpid():
+            executor.close(at_exit=True)
 
 
 class SandboxGone(SandboxInfraError):
@@ -170,6 +172,12 @@ class DaytonaApi:
                 )
             if not record.get("toolboxProxyUrl") or not isinstance(record["toolboxProxyUrl"], str):
                 raise SandboxInfraError("daytona sandbox answered without toolboxProxyUrl")
+            if body.get("networkBlockAll") and record.get("networkBlockAll") is False:
+                raise SandboxInfraError(
+                    f"daytona sandbox {name!r} started with its network open although networkBlockAll was requested, "
+                    f"so it would not confine model-written code. Check the organization's network settings, or pass "
+                    f"network_block_all=False to run unconfined under the coding environments' warning."
+                )
         except BaseException:
             # The service may hold the sandbox although the create failed here, and it would count against the
             # organization's quota until its auto-stop. One request: a create refused under load is not followed by
@@ -304,6 +312,7 @@ class DaytonaSandbox(SandboxExecutor):
         self.slots = threading.BoundedSemaphore(max_concurrency)
         self._live_sandboxes: set[Sandbox] = set()
         self._lock = threading.Lock()
+        self.pid = os.getpid()
         live_executors.add(self)
 
     def close(self, *, at_exit: bool = False) -> None:
@@ -348,7 +357,13 @@ class DaytonaSandbox(SandboxExecutor):
         try:
             self.api.delete_sandbox(sandbox.id, at_exit=at_exit)
         except SandboxInfraError as error:
-            logger.debug("daytona sandbox %s was not deleted: %s", sandbox.id, error)
+            # Billed until its auto-stop; a key without the delete permission fails every delete.
+            logger.warning(
+                "daytona sandbox %s was not deleted and runs until its auto-stop (%d min): %s",
+                sandbox.id,
+                self.create_body["autoStopInterval"],
+                error,
+            )
 
 
 class DaytonaSession(RunnerSession):
