@@ -6,6 +6,7 @@ on the other tag is refused before training."""
 import ast
 import dataclasses
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -242,6 +243,43 @@ def test_sitecustomize_applies_the_split_guard_only_where_the_image_ships_it(mon
     assert (SPLIT_GUARD in hooks._PATCHES.values()) is guard_shipped
     assert "vllm_layerwise_reload_patch" in hooks._PATCHES.values()
     assert (PATCHES_DIR / f"{SPLIT_GUARD}.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("alias", "host_raises"),
+    [(False, False), (False, True), (True, False)],
+    ids=["after-the-patches", "host-hook-raises", "patches-again-through-a-symlink"],
+)
+def test_sitecustomize_runs_the_one_it_shadows(tmp_path, alias, host_raises):
+    """Python imports only the first ``sitecustomize`` on the path. A host runtime's later on ``PYTHONPATH`` (Modal's
+    puts its dependencies on the path) still runs, once, beside one patch hook."""
+    host = tmp_path / "host"
+    host.mkdir()
+    hook = "import sys\nsys.halo_test_host_runs = getattr(sys, 'halo_test_host_runs', 0) + 1\n"
+    (host / "sitecustomize.py").write_text(hook + ("raise RuntimeError('host hook failed')\n" if host_raises else ""))
+    entries = [PATCHES_DIR, host]
+    if alias:
+        # site drops a repeated path but not a second spelling of it.
+        (tmp_path / "patches").symlink_to(PATCHES_DIR, target_is_directory=True)
+        entries.insert(1, tmp_path / "patches")
+    probe = (
+        "import json, sys\n"
+        "ours = sys.modules['sitecustomize']\n"
+        "print(json.dumps({'file': ours.__file__, 'table': bool(ours._PATCHES), 'runs': sys.halo_test_host_runs,"
+        " 'hooks': [type(f).__name__ for f in sys.meta_path].count('_PatchOnImport')}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, entries))},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    seen = json.loads(proc.stdout)
+    assert seen == {"file": str(PATCHES_DIR / "sitecustomize.py"), "table": True, "runs": 1, "hooks": 1}
+    assert ("host hook failed" in proc.stderr) is host_raises
 
 
 @pytest.mark.parametrize("image", [RELEASE, INKLING2_TAG], ids=["release", "inkling2"])

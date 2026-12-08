@@ -499,6 +499,9 @@ top-p guard:
   with a build other than the one its family's tag pins ([Startup preflight](#startup-preflight)). It lands only
   where `sitecustomize` ran, so a `PYTHONPATH` override loses it with the patches.
 
+Python imports only the first `sitecustomize` on the path, so Halo's runs the next one on `sys.path` once its hook is
+in. Modal's runtime puts its dependencies on the path through its own, and the build checks that it runs.
+
 **Build-time source edits** (`docker/vllm/patches/patch_vllm_source.py`, through
 `docker/engine_source_patch.py`, the patcher the SGLang image shares) turn vLLM's harmony pipeline off
 for gpt-oss, point the server log at stderr and move FlashInfer CUTLASS to the back of the unquantized

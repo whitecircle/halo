@@ -320,13 +320,6 @@ modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
 To serve a trained model or a LoRA adapter, for example to score it, use the
 vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1`.
 Inkling 2 is served from its own vLLM image ([Installation](installation.md)).
-On Image Builder `2025.06`, a Modal function on either image fails in Modal's
-own startup with
-`No module named 'grpclib'`, before your code runs. Python runs only the first
-`sitecustomize` module on its path. The image's `PYTHONPATH` puts Halo's first,
-which loads the vLLM patches, so Modal's own, which puts Modal's dependencies
-on the path, never runs. Install the Modal client into the image, so that Modal
-imports from the image's own packages:
 
 ```python
 import modal
@@ -334,16 +327,23 @@ import modal
 vllm_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1")
     .entrypoint([])
-    .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
     # Off for a server other people can reach; see below.
     .env({"VLLM_SERVER_DEV_MODE": "0"})
 )
 ```
 
-For Modal 1.7.0 the install adds Modal and eight packages it needs, and changes
-no version already in the image. Keep the image's `PYTHONPATH`: with Modal's
-path first or alone, Modal starts, but none of Halo's vLLM patches load
+Keep the image's `PYTHONPATH`. It puts Halo's `sitecustomize` first, which loads
+the vLLM patches and then runs Modal's own, which puts Modal's dependencies on
+the path. With Modal's path first or alone, Modal starts, but none of Halo's
+vLLM patches load
 ([vLLM server patches](../agent-docs/infrastructure/rollout-servers.md#vllm-server-patches) ↗).
+
+The vLLM images before 1.3.1 never run Modal's `sitecustomize`, so on Image
+Builder `2025.06` a function on them fails in Modal's own startup with
+`No module named 'grpclib'`, before your code runs. On those images, add
+`.run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")`
+to the image. For Modal 1.7.0 it adds Modal and eight packages it needs, and
+changes no version already in the image.
 
 The image turns on vLLM's development routes, which RL weight sync drives. They
 let any caller sleep or pause the engine, load weights into it and call methods
