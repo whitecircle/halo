@@ -171,6 +171,7 @@ and inference nodes for the rollout servers; the two deployment scenarios are dr
 Start the cluster manually; there are no helper scripts:
 
 ```bash
+export RAY_prestart_worker_first_driver=0                # on every node, before ray start
 ray start --head --port=6379 --include-dashboard=false   # head node
 ray start --address="head-node:6379"                     # each worker node
 ```
@@ -178,6 +179,12 @@ ray start --address="head-node:6379"                     # each worker node
 then set `ray_address: "head-node:6379"`. Pass `--include-dashboard=false` on the head: `ray start` turns the
 dashboard on wherever the `ray[default]` dashboard dependencies are installed, as the pin installs them, and a
 `ray.init` that joins the head cannot turn it off, so the head would serve the jobs API on 8265.
+
+Export `RAY_prestart_worker_first_driver=0` before each `ray start` as well, since the raylet reads it from its own
+environment. Without it the raylet starts one idle worker per CPU it counts when the first trainer rank joins. A worker
+holds about 50 threads whatever the core count. The pool starts its own worker for each actor, so on a 192-core node the
+prestart adds about 9,600 threads, mostly in workers that stay idle. That can exhaust a container's
+process limit ([Monitoring](#monitoring)).
 
 Halo configures no other Ray ports; upstream defaults apply. Across nodes these must hold:
 
@@ -233,6 +240,7 @@ stack-dump helpers find torchrun PIDs only, and actor processes are children of 
 |---|---|
 | Pool start raises: the actors `did not build their environments within episode_timeout` | Ray could not place every actor (no free CPU anywhere in the cluster; a saturated local node spills, it does not pin) or an environment constructor hangs → `ray status` for PENDING actors; free cores or lower `rollout_actor_budget`, or raise `episode_timeout` for a slow constructor |
 | `ray.exceptions.RayActorError` in logs | Actor process died (OOM, native crash); the episode is masked and the actor restarts — check `ray logs`, reduce per-node concurrency if OOM |
+| `(raylet) … pthread_create failed: Resource temporarily unavailable` and `Some workers of the worker process(…) have not registered within the timeout`; a rank then stops inside `ray.init` (`CoreWorker` construction in a stack dump) while its peers wait in the next collective | The container ran out of processes or threads while a raylet started workers, typically a `ray start` raylet prestarting one idle worker per CPU → export `RAY_prestart_worker_first_driver=0` before `ray start` ([Multi-node](#multi-node)), or raise the limit: `pids.max` of the container's cgroup and of every cgroup above it, whose `pids.events` `max` count shows the one that refused |
 | Rollouts fail with connection refused on some ranks only | Loopback/unresolvable server URL from an actor node → use routable hostnames in `rollout_server_configs` |
 | Search/MCP env scores all zero on a shared cluster | Backend key or `npx`/`uvx` missing from the actor node's env → export before `ray start` |
 | Sandbox runs queue far beyond core count | Per-process gate × many actors → set `HALO_SANDBOX_MAX_CONCURRENCY` so slots sum to cores |
