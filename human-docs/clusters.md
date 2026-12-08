@@ -200,6 +200,13 @@ For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
 `H100`) using Halo's prebuilt Amazon ECR Public images, `whitehalo`, and Modal
 Volumes v2, see [Running Halo on Modal](modal.md).
 
+## Daytona
+
+For one GPU sandbox of up to 8 GPUs (`B300`, `B200`, `H200`, `H100`) started from
+Halo's prebuilt images, with checkpoints on a Daytona volume, see
+[Running Halo on Daytona](daytona.md). Daytona's guides cover no multi-node
+training.
+
 ## When it hangs
 
 NCCL timeouts, rendezvous errors and stragglers are in

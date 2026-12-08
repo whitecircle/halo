@@ -73,6 +73,8 @@ mechanism.
   (`h200`, `rtx-pro-6000`) with Storage Buckets and Network Groups.
 - [Modal](modal.md): run Halo on Modal GPUs (`B200`, `H200`, `H100`) with
   `whitehalo`, Volumes v2, and multi-node clusters.
+- [Daytona](daytona.md): run Halo in a Daytona GPU sandbox (up to 8 GPUs), and
+  send environmental GRPO's code execution to Daytona sandboxes.
 - [Performance](performance.md): the throughput to expect, the levers that move
   it, and the ones that don't.
 - [Supported matrix](supported-matrix.md): model family × mode, runtime
