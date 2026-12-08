@@ -663,6 +663,16 @@ def test_sandbox_started_with_its_network_open_is_refused_and_deleted(fake):
     assert result.error is not None and "network open" in result.error and fake.deleted == ["sbx-1"]
 
 
+def test_sandbox_started_with_its_network_open_as_asked_runs(fake):
+    toolbox = f"http://127.0.0.1:{fake.port}/toolbox"
+    answer = {"id": "sbx-1", "state": "started", "networkBlockAll": False, "toolboxProxyUrl": toolbox}
+    fake.bodies["/api/sandbox"] = [json.dumps(answer).encode()]
+
+    result = _sandbox(fake, network_block_all=False).run("print(1)")
+
+    assert result.ok and result.stdout == "1\n", result.error
+
+
 def test_stopped_sandbox_is_an_error_then_replaced(fake):
     sandbox = _sandbox(fake, max_concurrency=1)
     with sandbox.open_session() as session:
