@@ -278,7 +278,7 @@ The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=da
 
 - Each session gets its own sandbox, created from `snapshot` on first use and deleted on close. `run()` creates and deletes one per call.
 - The backend uploads the runner and each request through the sandbox's toolbox and runs the runner with one `process/execute` call. Limits and verdicts are `local`'s, and the program runs as a different user from the runner, so it cannot signal it or replace its files.
-- The runner needs root. Where the toolbox runs as another user, as in Daytona's default snapshots (user `daytona`, with passwordless `sudo`, `python3`, `gcc` and `g++`), it starts through `sudo -n` with the toolbox's `PATH`, which sudo's `secure_path` would replace; a snapshot with neither root nor that `sudo` fails every call with the runner's error.
+- The runner needs root. Where the toolbox runs as another user (`daytona` in the default snapshots), it starts through `sudo -n env PATH="$PATH"`, keeping the snapshot's `PATH`. A snapshot with neither root nor passwordless `sudo` fails every call.
 - As on [Baseten](#baseten-sandboxes), the Python REPL tools stay in the environment's process unless `HALO_SANDBOX_REPL=1`, since each of their calls would create a sandbox.
 
 **Quota and lifetime**
@@ -289,7 +289,7 @@ A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteI
 
 **Snapshots**
 
-`snapshot` names a Daytona snapshot that has `python3`. The default, `daytona-medium` (2 vCPU, 4 GiB), holds the 2 GiB compile limit. For C and C++, create a snapshot from an image with a compiler once, such as `python:3.12`, and pass its name.
+`snapshot` names a Daytona snapshot that has `python3`. The default, `daytona-medium` (2 vCPU, 4 GiB), has `python3`, `gcc` and `g++`, passwordless `sudo`, and room for the 2 GiB compile limit.
 
 **Network**
 
@@ -299,9 +299,9 @@ A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteI
 
 | What happened | What the caller sees |
 |---|---|
-| A connection error before the request was sent, or 429 / 5xx on a GET or DELETE | Nothing if a retry succeeds (`max_retries` 4, exponential backoff), otherwise `error` |
-| 429 or 5xx on a create, an upload or the program call | `error`; a POST is not sent again, so a program never runs twice |
-| The sandbox ends in `error` or `build_failed`, or is not `started` within `create_timeout` | `error`; the sandbox is deleted by the name the backend gave it |
+| A connection error before the request was sent, or 429 / 5xx on a GET, a DELETE or an upload | Nothing if a retry succeeds (`max_retries` 4, exponential backoff), otherwise `error` |
+| 429 or 5xx on a create or the program call | `error`; neither is sent again, so a program never runs twice |
+| The sandbox leaves the starting states for any state but `started`, or is not `started` within `create_timeout` | `error`; the sandbox is deleted by the name the backend gave it |
 | The service does not answer within the deadline (run timeout + 30 s + `request_overhead`, plus the compile timeout for a compiled language) | `error`; the call is not sent again |
 | Daytona deleted the sandbox (auto-stop) | `error` once; the next call creates a new sandbox. A session that had written a file with `write_file` raises `SandboxInfraError` on every later call |
 

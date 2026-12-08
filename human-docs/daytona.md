@@ -1,192 +1,236 @@
 # Running Halo on Daytona
 
-You can train with Halo in a Daytona GPU sandbox: one machine with up to 8
-GPUs (`B300`, `B200`, `H200`, `H100` and others), started from Halo's prebuilt
-image, with no local GPU and no image build. Environmental GRPO can also send
-its code execution to Daytona: `--halo-rollout-backend daytona` runs
-code-contests grading and the `swe` tools in Daytona sandboxes while the
-trainer runs on your own GPUs
+`--halo-rollout-backend daytona` runs the code that environmental GRPO's policy
+writes in [Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes/) instead of
+on your training host. A Daytona GPU sandbox can also run training itself: Halo's
+prebuilt image on one machine with up to 8 GPUs.
+
+## Environmental GRPO with Daytona sandboxes
+
+The trainer and the rollout servers stay on your 8-GPU host. Each test run
+and each submission grade gets its own Daytona sandbox, with its network
+blocked, deleted when the call ends. The policy's programs can't read your
+host's files or `.env` secrets, which the default `local` sandbox exposes.
+
+This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
+[Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first: the recipe's
+`dataset` is a placeholder, and its judge reward needs `OPENROUTER_API_KEY`.
+
+1. Add the keys to the repo-root `.env`:
+
+   ```bash
+   DAYTONA_API_KEY=dtn_...
+   OPENROUTER_API_KEY=sk-or-...
+   ```
+
+2. Start two vLLM servers on GPUs 4–7:
+
+   ```bash
+   export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1
+   export VLLM_MODEL=Qwen/Qwen3.6-35B-A3B
+   export VLLM_CHAT_TEMPLATE=/jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja
+   export VLLM_TOOL_PARSER=qwen3_xml VLLM_REASONING_PARSER=qwen3
+   VLLM_CUDA_DEVICES=4,5 VLLM_TP=2 VLLM_PORT=8000 \
+     docker compose -p qwen36-rollout-0 -f docker-compose.vllm.yml up -d vllm-server
+   VLLM_CUDA_DEVICES=6,7 VLLM_TP=2 VLLM_PORT=8001 \
+     docker compose -p qwen36-rollout-1 -f docker-compose.vllm.yml up -d vllm-server
+   ```
+
+3. In the training container, copy the recipe, set its `dataset`, and launch
+   the trainer on GPUs 0–3:
+
+   ```bash
+   cp examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-code-contests-lora-ep4.yaml qwen3.6-grpo.yaml
+   CUDA_VISIBLE_DEVICES=0,1,2,3 DIST_NCCL_TIMEOUT_MINUTES=60 \
+     halo launch grpo/environmental qwen3.6-grpo.yaml -n 4 \
+     --halo-rollout-backend daytona \
+     --output_dir=/data/checkpoints/qwen3.6-35b-a3b-grpo-daytona
+   ```
+
+Size the run to your Daytona quota. The recipe runs up to 50 episodes at once
+(`max_concurrent_rollouts`). Each sandbox has the default `daytona-medium`
+size of 2 vCPUs and 4 GiB, so 50 sandboxes need 100 vCPUs and 200 GiB. Past the
+quota, a create fails and its episode is voided. Lower `max_concurrent_rollouts`
+or raise the quota.
+
+To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
+`sandbox_options` under `environment_kwargs`
 ([Daytona Sandboxes](../agent-docs/training-methods/async-grpo/environments/sandbox.md#daytona-sandboxes) ↗).
 
-A GPU sandbox is ephemeral: stopping it deletes it with its disk. Keep
-checkpoints on a Daytona volume or push them to the Hub.
+## Training in a GPU sandbox
 
-## Prerequisites
+A GPU sandbox is one machine with 1 to 8 GPUs: `B300`, `B200`, `H200`, `H100`,
+`L40S`, `RTX-PRO-6000`, `RTX-4090`, `RTX-5090` or `MI355X`. Stopping it deletes
+it and its disk, so write checkpoints to a Daytona volume or push them to the
+Hub.
 
-1. A Daytona API key allowed to create snapshots, volumes and sandboxes, and
-   GPU credits on the account (Wallet page of the dashboard). On-demand GPU
-   sandboxes need credits.
-2. The Daytona SDK on your machine, not in the Halo image:
+Use `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` for B300 and B200 and
+`public.ecr.aws/whitecircle/halo:hopper-1.3.1` for H200 and H100. Daytona
+refuses the `latest` tag.
+
+### SFT Qwen3-4B on 8× B300
+
+This recipe fine-tunes Qwen3-4B on UltraChat on one 8× B300 sandbox and pushes
+the model to the Hub. You need `DAYTONA_API_KEY` and an `HF_TOKEN` with write
+access.
+
+1. Save the training config as `qwen3-4b-daytona.yaml`. It is the shipped
+   `examples/sft/qwen3/qwen3-4b-ultrachat.yaml` with its output on the volume
+   and a push to the Hub:
+
+   ```yaml
+   model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+   dataset:
+   - HuggingFaceH4/ultrachat_200k@train_sft
+   conversation_field: messages
+   assistant_message_template: "<|im_start|>assistant\n"
+   test_size: 0.01
+
+   per_device_train_batch_size: 2
+   per_device_eval_batch_size: 2
+   num_train_epochs: 1.0
+   gradient_accumulation_steps: 8
+   learning_rate: 2.0e-05
+   lr_scheduler_type: cosine
+   warmup_steps: 32
+   max_length: 4096
+   packing: true
+
+   output_dir: /mnt/halo/checkpoints/qwen3-4b-ultrachat
+   eval_strategy: steps
+   eval_steps: 500
+   save_total_limit: 3
+   save_only_model: true
+   push_to_hub: true
+   hub_model_id: <your-user>/qwen3-4b-ultrachat
+
+   logging_steps: 1
+   report_to: none
+   dataloader_num_workers: 4
+   ```
+
+2. Save the driver as `train_halo_daytona.py`. It builds the snapshot on its
+   first run, creates the volume and the sandbox, uploads the config, trains,
+   prints the log every minute and deletes the sandbox at the end:
+
+   ```python
+   import os
+   import sys
+   import time
+   import uuid
+   from pathlib import Path
+
+   from daytona import Daytona, DaytonaNotFoundError
+   from daytona.v0 import (
+       CreateSandboxFromSnapshotParams,
+       CreateSnapshotParams,
+       GpuType,
+       Resources,
+       SessionExecuteRequest,
+       VolumeMount,
+   )
+
+   IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.1"
+   SNAPSHOT = "halo-blackwell-1.3.1-8xb300"
+   GPUS = 8
+   CONFIG = Path(sys.argv[1])
+   RUN = CONFIG.stem
+
+   daytona = Daytona()
+
+   # The snapshot holds the 45 GB image and the sandbox size, so only the first run pulls the image.
+   try:
+       daytona.v0.snapshot.get(SNAPSHOT)
+   except DaytonaNotFoundError:
+       daytona.v0.snapshot.create(
+           CreateSnapshotParams(
+               name=SNAPSHOT,
+               image=IMAGE,
+               resources=Resources(cpu=16 * GPUS, memory=192 * GPUS, disk=512 * GPUS, gpu=GPUS, gpu_type=GpuType.B300),
+           ),
+           on_logs=print,
+       )
+
+   volume = daytona.v0.volume.get("halo-runs", create=True)
+   while volume.state != "ready":
+       time.sleep(1)
+       volume = daytona.v0.volume.get("halo-runs")
+
+   name = f"halo-{RUN}-{uuid.uuid4().hex[:8]}"
+   params = CreateSandboxFromSnapshotParams(
+       name=name,
+       snapshot=SNAPSHOT,
+       auto_stop_interval=0,    # training makes no toolbox calls; auto-stop would delete the sandbox
+       auto_delete_interval=0,  # required for GPU sandboxes
+       ttl_minutes=12 * 60,     # caps the cost of a sandbox you forget
+       env_vars={
+           "HF_TOKEN": os.environ["HF_TOKEN"],
+           "PYTHONPATH": "/workspace",
+           "HF_HOME": "/root/halo/hf",
+           "HF_DATASETS_CACHE": "/root/halo/hf/datasets",
+           "TMPDIR": "/root/halo/tmp",
+           "HALO_DATA_ROOT": "/root/halo",
+       },
+       volumes=[VolumeMount(volume_id=volume.id, mount_path="/mnt/halo")],
+   )
+   try:
+       sandbox = daytona.v0.create(params, timeout=0)  # waits for free GPU capacity
+   except BaseException:
+       daytona.v0.get(name).delete()
+       raise
+
+   log = f"/mnt/halo/logs/{RUN}.log"
+   try:
+       print(sandbox.process.exec("nvidia-smi -L && df -h /dev/shm").result)
+       sandbox.process.exec("mkdir -p /root/halo/hf/datasets /root/halo/tmp /root/halo/configs /mnt/halo/logs")
+       sandbox.fs.upload_file(CONFIG.read_bytes(), f"/root/halo/configs/{CONFIG.name}")
+
+       sandbox.process.create_session("train")
+       command = sandbox.process.execute_session_command(
+           "train",
+           SessionExecuteRequest(
+               command=f"cd /workspace && halo launch sft /root/halo/configs/{CONFIG.name} -n {GPUS} > {log} 2>&1",
+               run_async=True,
+           ),
+       )
+       while (exit_code := sandbox.process.get_session_command("train", command.cmd_id).exit_code) is None:
+           time.sleep(60)
+           print(sandbox.process.exec(f"tail -n 3 {log}").result)
+   finally:
+       sandbox.delete()
+   sys.exit(exit_code)
+   ```
+
+3. Run it from your machine:
 
    ```bash
    pip install "daytona[v0-sdk]>=2,<3"
-   export DAYTONA_API_KEY=...
-   export HF_TOKEN=hf_...
+   export DAYTONA_API_KEY=dtn_... HF_TOKEN=hf_...
+   python train_halo_daytona.py qwen3-4b-daytona.yaml
    ```
 
-## GPUs and Halo images
+The model lands on the Hub under `hub_model_id`, and the checkpoints and
+`logs/qwen3-4b-daytona.log` stay on the `halo-runs` volume.
 
-Daytona needs an image tag other than `latest`, and Halo publishes release
-tags such as `1.3.0` ([Installation](installation.md#2-get-the-image)).
+- For H100 or H200, use the `hopper-1.3.1` image and that `GpuType`. For fewer
+  GPUs, lower `GPUS`. The snapshot name carries the size, so each size gets its
+  own snapshot.
+- The Hub cache and `TMPDIR` go on the sandbox disk. The volume is a FUSE mount
+  over object storage and is too slow for them.
+- Daytona sizes `/dev/shm`, and you can't pass `--shm-size`. The first `exec`
+  prints its size: NCCL between 8 GPUs fails on 64 MB.
+- To read a checkpoint from the volume, mount it in a small CPU sandbox and call
+  `sandbox.fs.download_file(...)`.
 
-| Daytona `gpu_type` | Architecture | Halo image |
-| --- | --- | --- |
-| `B300`, `B200` | Datacenter Blackwell SM100/SM103 | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` |
-| `H200`, `H100` | Hopper SM90 | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
+### Limits
 
-## Build a snapshot once
+- **One machine.** For more than 8 GPUs, use
+  [Clusters and multi-node](clusters.md) or [Modal](modal.md#multi-node-training).
+- **No GRPO trainer in a sandbox.** Online and environmental GRPO need a rollout
+  server in its own container next to the trainer, and a sandbox runs only
+  one container. Run the trainer on your own GPUs as in
+  [Environmental GRPO with Daytona sandboxes](#environmental-grpo-with-daytona-sandboxes).
 
-A snapshot holds the 45 GB image and the sandbox's resources, so later
-sandboxes start without pulling it again. A sandbox started from it gets the
-snapshot's GPUs, vCPUs, memory and disk. Each GPU allows up to 16 vCPUs,
-192 GiB of memory and 512 GiB of disk.
-
-```python
-from daytona import Daytona
-from daytona.v0 import CreateSnapshotParams, GpuType, Resources
-
-daytona = Daytona()
-daytona.v0.snapshot.create(
-    CreateSnapshotParams(
-        name="halo-blackwell-1.3.0-8gpu",
-        image="public.ecr.aws/whitecircle/halo:blackwell-1.3.0",
-        resources=Resources(cpu=64, memory=1024, disk=1024, gpu=8, gpu_type=GpuType.B300),
-    ),
-    on_logs=print,
-)
-```
-
-For one GPU, build a second snapshot with `gpu=1, cpu=16, memory=192, disk=512`.
-
-## SFT on eight GPUs
-
-Save `train_halo_daytona.py`:
-
-```python
-import os
-import time
-import uuid
-
-from daytona import Daytona
-from daytona.v0 import CreateSandboxFromSnapshotParams, SessionExecuteRequest, VolumeMount
-
-daytona = Daytona()
-
-volume = daytona.v0.volume.get("halo-runs", create=True)
-while volume.state != "ready":
-    time.sleep(1)
-    volume = daytona.v0.volume.get("halo-runs")
-
-name = f"halo-sft-{uuid.uuid4().hex[:8]}"
-try:
-    sandbox = daytona.v0.create(
-        CreateSandboxFromSnapshotParams(
-            name=name,
-            snapshot="halo-blackwell-1.3.0-8gpu",
-            # A training job makes no toolbox calls, and auto-stop would stop it after
-            # the default 15 idle minutes; on a GPU sandbox, stop deletes it.
-            auto_stop_interval=0,
-            # Daytona refuses a GPU sandbox that is not deleted when it stops.
-            auto_delete_interval=0,
-            # The TTL bounds what a forgotten sandbox costs.
-            ttl_minutes=12 * 60,
-            env_vars={
-                "HF_TOKEN": os.environ["HF_TOKEN"],
-                "PYTHONPATH": "/workspace",
-                "HF_HOME": "/root/halo/hf",
-                "HF_DATASETS_CACHE": "/root/halo/hf/datasets",
-                "TMPDIR": "/root/halo/tmp",
-                "HALO_DATA_ROOT": "/root/halo",
-            },
-            volumes=[VolumeMount(volume_id=volume.id, mount_path="/mnt/halo")],
-        ),
-        timeout=0,  # an on-demand GPU sandbox waits for free capacity
-    )
-except Exception:
-    # The sandbox can exist although create raised, as when its wait gets a 502.
-    daytona.v0.get(name).delete()
-    raise
-print("sandbox", sandbox.id)
-try:
-    print(sandbox.process.exec("nvidia-smi -L && df -h /dev/shm").result)
-
-    sandbox.process.create_session("train")
-    command = sandbox.process.execute_session_command(
-        "train",
-        SessionExecuteRequest(
-            command=(
-                "mkdir -p /root/halo/hf/datasets /root/halo/tmp /mnt/halo/logs && cd /workspace && "
-                "halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml -n 8 "
-                "--output_dir=/mnt/halo/checkpoints/qwen3-4b-8gpu --report_to=none "
-                "> /mnt/halo/logs/qwen3-4b-8gpu.log 2>&1"
-            ),
-            run_async=True,
-        ),
-    )
-
-    while (exit_code := sandbox.process.get_session_command("train", command.cmd_id).exit_code) is None:
-        time.sleep(60)
-        print(sandbox.process.exec("tail -n 3 /mnt/halo/logs/qwen3-4b-8gpu.log").result)
-finally:
-    # An error or Ctrl-C here would otherwise leave the GPUs billing until the TTL.
-    sandbox.delete()
-raise SystemExit(exit_code)
-```
-
-Run it from your machine with `python train_halo_daytona.py`. The job runs the
-Halo 1.3.0 that the image holds at `/workspace`, not your checkout. For one GPU,
-use the one-GPU snapshot and `-n 1`.
-
-What goes where:
-
-- `HF_HOME` and `TMPDIR` sit on the sandbox's own disk, which is deleted with
-  the sandbox. A volume is a FUSE mount over object storage, too slow for the
-  Hub cache and for temporary files.
-- `output_dir` and the log sit on the volume, which keeps them after the
-  sandbox is deleted.
-- `dataset` cannot be set on the command line
-  ([Overriding on the command line](configuration.md#overriding-on-the-command-line)):
-  upload your own YAML with `sandbox.fs.upload_file(...)` and launch it by path.
-- Daytona sets the container's limits, and `/dev/shm` is not yours to size as
-  with `docker run --shm-size`. The first `exec` prints it with the GPU list:
-  NCCL's shared-memory transport between 8 GPUs fails on Docker's 64 MB
-  default.
-
-If your script stops before the job ends, the sandbox keeps training until the
-job ends or the TTL deletes it. Find it in the dashboard by the printed ID, and
-delete it with `daytona.v0.get("<id>").delete()`.
-
-## Multi-node training
-
-The training recipe on this page covers one sandbox, at most 8 GPUs. Daytona's
-guides describe nothing larger. Its SDK reference also describes multi-node GPU
-sandboxes, whole 8-GPU nodes with a fabric address per rank, but no guide shows
-how to start a process on each rank, and this page has no recipe for them. For
-more than one node, see [Clusters and multi-node](clusters.md) or
-[Running Halo on Modal](modal.md#multi-node-training).
-
-## Online and environmental GRPO
-
-These methods need a rollout server beside the trainer, in its own container
-from the vLLM or SGLang image, and this page has no Daytona recipe for one. Run
-the trainer on your own machine. Its code execution can still run on Daytona:
-
-```bash
-DAYTONA_API_KEY=... halo launch grpo/environmental <config>.yaml -n 4 --halo-rollout-backend daytona
-```
-
-Each episode's code runs in its own Daytona sandbox, created from a CPU
-snapshot (`daytona-medium` by default) with its network blocked. The snapshot,
-the quota sizing and the failure modes are on the
-[Daytona Sandboxes](../agent-docs/training-methods/async-grpo/environments/sandbox.md#daytona-sandboxes) ↗
-page.
-
-## Checkpoints on the volume
-
-A sandbox reads the volume at the mount path. To copy a checkpoint to your
-machine, start a small CPU sandbox with the same `VolumeMount`, then use
-`sandbox.fs.download_file(...)`, or push to the Hub from the training job with
-`--push_to_hub=true --hub_model_id=<user>/<name>`.
-
-See also [Installation](installation.md), [Clusters and multi-node](clusters.md)
+See also [Installation](installation.md), [Rollout servers](rollout-servers.md)
 and [Checkpoints](checkpoints.md).
