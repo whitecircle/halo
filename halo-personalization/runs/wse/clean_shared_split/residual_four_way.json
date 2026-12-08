@@ -3,47 +3,47 @@
   "users": {
     "u1": {
       "verdict": "likely",
-      "kept_weighted": 0.7520085054894131,
+      "kept_weighted": 0.7998810927578558,
       "kept_weighted_at": {
-        "1": 0.3339,
-        "4": 0.6308,
-        "16": 0.7646,
-        "64": 0.7976,
-        "256": 0.886,
-        "512": 0.9523,
+        "1": 0.3404,
+        "4": 0.6671,
+        "16": 0.8134,
+        "64": 0.8393,
+        "256": 0.9089,
+        "512": 0.9615,
         "1024": 1.0
       },
-      "delta_norm": 2.2421,
+      "delta_norm": 2.6588,
       "gate": {
         "ok": true,
         "rank": 16,
         "min_kept": 0.7,
-        "kept": 0.7646,
+        "kept": 0.8134,
         "reason": "pass"
       },
       "energy": {
         "kept_weighted_at": {
-          "1": 0.3339,
-          "4": 0.6308,
-          "16": 0.7646,
-          "64": 0.7976,
-          "256": 0.886,
-          "512": 0.9523,
+          "1": 0.3404,
+          "4": 0.6671,
+          "16": 0.8134,
+          "64": 0.8393,
+          "256": 0.9089,
+          "512": 0.9615,
           "1024": 1.0
         },
-        "kept_weighted": 0.7520085054894131,
-        "delta_norm": 2.2421,
+        "kept_weighted": 0.7998810927578558,
+        "delta_norm": 2.6588,
         "verdict": "likely"
       },
       "adapter_out": "/mnt/halo/export/cw-stb-u1-residual-r8",
       "rank": 8,
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "reused_volume_export": false,
-      "n_cases": 128,
+      "n_cases": 256,
       "arms": {
         "baseline": {
           "arm": "baseline",
-          "n": 128,
+          "n": 256,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -51,26 +51,26 @@
         },
         "placebo": {
           "arm": "placebo",
-          "n": 128,
-          "preferred": 0.3359375,
-          "feasible": 0.3359375,
-          "mean_lora_score": 0.3359375,
+          "n": 256,
+          "preferred": 0.44921875,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.62890625,
           "invalid": 0.0
         },
         "candidate": {
           "arm": "candidate",
-          "n": 128,
-          "preferred": 0.984375,
-          "feasible": 0.9921875,
-          "mean_lora_score": 0.98828125,
+          "n": 256,
+          "preferred": 0.609375,
+          "feasible": 0.68359375,
+          "mean_lora_score": 0.646484375,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
-          "n": 128,
-          "preferred": 0.328125,
-          "feasible": 0.328125,
-          "mean_lora_score": 0.328125,
+          "n": 256,
+          "preferred": 0.453125,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.630859375,
           "invalid": 0.0
         }
       },
@@ -78,7 +78,7 @@
         "summaries": {
           "baseline": {
             "arm": "baseline",
-            "n": 128,
+            "n": 256,
             "preferred": 0.0,
             "feasible": 0.0,
             "mean_lora_score": 0.0,
@@ -86,26 +86,26 @@
           },
           "candidate": {
             "arm": "candidate",
-            "n": 128,
-            "preferred": 0.984375,
-            "feasible": 0.9921875,
-            "mean_lora_score": 0.98828125,
+            "n": 256,
+            "preferred": 0.609375,
+            "feasible": 0.68359375,
+            "mean_lora_score": 0.646484375,
             "invalid": 0.0
           },
           "placebo": {
             "arm": "placebo",
-            "n": 128,
-            "preferred": 0.3359375,
-            "feasible": 0.3359375,
-            "mean_lora_score": 0.3359375,
+            "n": 256,
+            "preferred": 0.44921875,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.62890625,
             "invalid": 0.0
           },
           "random": {
             "arm": "random",
-            "n": 128,
-            "preferred": 0.328125,
-            "feasible": 0.328125,
-            "mean_lora_score": 0.328125,
+            "n": 256,
+            "preferred": 0.453125,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.630859375,
             "invalid": 0.0
           }
         },
@@ -114,52 +114,182 @@
           "beats_placebo": true,
           "beats_random": true,
           "ok": true
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.9166666666666666,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.025,
+              "feasible": 0.025,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.7291666666666666,
+              "feasible": 0.9791666666666666,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.9375,
+              "feasible": 0.9375,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5104166666666666,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0625,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5208333333333334,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0625,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          }
         }
       }
     },
     "u2": {
       "verdict": "likely",
-      "kept_weighted": 0.7721046173911985,
+      "kept_weighted": 0.7747895123321971,
       "kept_weighted_at": {
-        "1": 0.3432,
-        "4": 0.6462,
-        "16": 0.7847,
-        "64": 0.8148,
-        "256": 0.8956,
-        "512": 0.9562,
+        "1": 0.3365,
+        "4": 0.6483,
+        "16": 0.7882,
+        "64": 0.8177,
+        "256": 0.8969,
+        "512": 0.9566,
         "1024": 1.0
       },
-      "delta_norm": 2.3771,
+      "delta_norm": 2.4422,
       "gate": {
         "ok": true,
         "rank": 16,
         "min_kept": 0.7,
-        "kept": 0.7847,
+        "kept": 0.7882,
         "reason": "pass"
       },
       "energy": {
         "kept_weighted_at": {
-          "1": 0.3432,
-          "4": 0.6462,
-          "16": 0.7847,
-          "64": 0.8148,
-          "256": 0.8956,
-          "512": 0.9562,
+          "1": 0.3365,
+          "4": 0.6483,
+          "16": 0.7882,
+          "64": 0.8177,
+          "256": 0.8969,
+          "512": 0.9566,
           "1024": 1.0
         },
-        "kept_weighted": 0.7721046173911985,
-        "delta_norm": 2.3771,
+        "kept_weighted": 0.7747895123321971,
+        "delta_norm": 2.4422,
         "verdict": "likely"
       },
       "adapter_out": "/mnt/halo/export/cw-stb-u2-residual-r8",
       "rank": 8,
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "reused_volume_export": false,
-      "n_cases": 128,
+      "n_cases": 256,
       "arms": {
         "baseline": {
           "arm": "baseline",
-          "n": 128,
+          "n": 256,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -167,26 +297,26 @@
         },
         "placebo": {
           "arm": "placebo",
-          "n": 128,
-          "preferred": 0.28125,
-          "feasible": 0.4609375,
-          "mean_lora_score": 0.37109375,
+          "n": 256,
+          "preferred": 0.5234375,
+          "feasible": 0.8984375,
+          "mean_lora_score": 0.7109375,
           "invalid": 0.0
         },
         "candidate": {
           "arm": "candidate",
-          "n": 128,
-          "preferred": 1.0,
-          "feasible": 1.0,
-          "mean_lora_score": 1.0,
+          "n": 256,
+          "preferred": 0.63671875,
+          "feasible": 0.890625,
+          "mean_lora_score": 0.763671875,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
-          "n": 128,
-          "preferred": 0.2734375,
-          "feasible": 0.4609375,
-          "mean_lora_score": 0.3671875,
+          "n": 256,
+          "preferred": 0.5390625,
+          "feasible": 0.90234375,
+          "mean_lora_score": 0.720703125,
           "invalid": 0.0
         }
       },
@@ -194,7 +324,7 @@
         "summaries": {
           "baseline": {
             "arm": "baseline",
-            "n": 128,
+            "n": 256,
             "preferred": 0.0,
             "feasible": 0.0,
             "mean_lora_score": 0.0,
@@ -202,26 +332,26 @@
           },
           "candidate": {
             "arm": "candidate",
-            "n": 128,
-            "preferred": 1.0,
-            "feasible": 1.0,
-            "mean_lora_score": 1.0,
+            "n": 256,
+            "preferred": 0.63671875,
+            "feasible": 0.890625,
+            "mean_lora_score": 0.763671875,
             "invalid": 0.0
           },
           "placebo": {
             "arm": "placebo",
-            "n": 128,
-            "preferred": 0.28125,
-            "feasible": 0.4609375,
-            "mean_lora_score": 0.37109375,
+            "n": 256,
+            "preferred": 0.5234375,
+            "feasible": 0.8984375,
+            "mean_lora_score": 0.7109375,
             "invalid": 0.0
           },
           "random": {
             "arm": "random",
-            "n": 128,
-            "preferred": 0.2734375,
-            "feasible": 0.4609375,
-            "mean_lora_score": 0.3671875,
+            "n": 256,
+            "preferred": 0.5390625,
+            "feasible": 0.90234375,
+            "mean_lora_score": 0.720703125,
             "invalid": 0.0
           }
         },
@@ -230,6 +360,136 @@
           "beats_placebo": true,
           "beats_random": true,
           "ok": true
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.5625,
+              "feasible": 0.5625,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.7916666666666666,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.775,
+              "feasible": 0.775,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.041666666666666664,
+              "feasible": 0.9791666666666666,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.875,
+              "feasible": 0.875,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4895833333333333,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.6875,
+              "feasible": 0.6875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5208333333333334,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.7,
+              "feasible": 0.7,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          }
         }
       }
     }

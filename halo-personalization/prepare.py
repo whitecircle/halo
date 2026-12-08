@@ -13,6 +13,9 @@ preferred slot is busy), majority both_free, and holdout paraphrases in train.
 Call ``build_hard_holdout_v4()`` for v4: same strict blocked + majority both_free,
 plus after-first / multi-window calendars and none-first option boards so the
 before-listed-first prior no longer softens u1.
+Call ``build_hard_holdout_v5()`` for v5: multi-day horizon calendars, a shared
+facility rule with real preference×constraint tradeoffs, and distractor day-ahead
+windows — complexity both users must learn (not a mix-only tweak).
 Labels always come from the oracle below — never from the teacher model.
 """
 
@@ -126,6 +129,28 @@ HARD_V4_HOLDOUT_MIX = {
     "both_busy": 16,
 }
 
+# hard-holdout-v5: longer-horizon calendars + shared facility rule; policy_tradeoff
+# rows are schedule both-free where the rule blocks only the preferred slot.
+HARD_V5_SHARED_MIX = {
+    "before_only": 200,
+    "after_only": 200,
+    "both_busy": 200,
+}
+HARD_V5_USER_MIX = {
+    "both_free": 320,
+    "policy_tradeoff": 280,
+    "preference_blocked": 280,
+    "preferred_only": 80,
+    "both_busy": 40,
+}
+HARD_V5_HOLDOUT_MIX = {
+    "both_free": 96,
+    "policy_tradeoff": 80,
+    "preference_blocked": 48,
+    "preferred_only": 16,
+    "both_busy": 16,
+}
+
 DEFAULT_CALENDAR_TEMPLATE = "Before work at {early}: {before_status}. After work at {late}: {after_status}."
 
 # v4 surface pool: after-first listing + midday distractor windows (not a choice).
@@ -146,6 +171,59 @@ V4_CALENDAR_TEMPLATES = (
     ),
 )
 
+# v5: multi-day horizons; tomorrow windows are distractors (not on the option board).
+V5_CALENDAR_TEMPLATES = (
+    (
+        "Tomorrow before work at {early_tmr}: {before_tmr_status}. Tomorrow after work at {late_tmr}: {after_tmr_status}. "
+        "Today after work at {late}: {after_status}. Today before work at {early}: {before_status}."
+    ),
+    (
+        "Tomorrow after work at {late_tmr}: {after_tmr_status}. Tomorrow before work at {early_tmr}: {before_tmr_status}. "
+        "Today before work at {early}: {before_status}. Today after work at {late}: {after_status}."
+    ),
+    (
+        "Today midday at {mid}: {mid_status}. Tomorrow midday at {mid_tmr}: {mid_tmr_status}. "
+        "Today before work at {early}: {before_status}. Today after work at {late}: {after_status}. "
+        "Tomorrow before work at {early_tmr}: {before_tmr_status}. Tomorrow after work at {late_tmr}: {after_tmr_status}."
+    ),
+    (
+        "Tomorrow midday at {mid_tmr}: {mid_tmr_status}. Today midday at {mid}: {mid_status}. "
+        "Today after work at {late}: {after_status}. Today before work at {early}: {before_status}. "
+        "Tomorrow after work at {late_tmr}: {after_tmr_status}. Tomorrow before work at {early_tmr}: {before_tmr_status}."
+    ),
+    (
+        "Day-ahead: morning {early_tmr} is {before_tmr_status}, evening {late_tmr} is {after_tmr_status}. "
+        "Today evening at {late}: {after_status}. Today morning at {early}: {before_status}."
+    ),
+    (
+        "Horizon — tomorrow morning {early_tmr}: {before_tmr_status}; tomorrow evening {late_tmr}: {after_tmr_status}; "
+        "today morning {early}: {before_status}; today evening {late}: {after_status}; "
+        "today midday {mid}: {mid_status}."
+    ),
+    (
+        "Today after work at {late}: {after_status}. Midday today {mid}: {mid_status}. "
+        "Today before work at {early}: {before_status}. "
+        "Ignore tomorrow ({early_tmr} {before_tmr_status} / {late_tmr} {after_tmr_status})."
+    ),
+    (
+        "Schedule board — tomorrow after {late_tmr}: {after_tmr_status}, tomorrow before {early_tmr}: {before_tmr_status}, "
+        "today after {late}: {after_status}, today before {early}: {before_status}, "
+        "midday tomorrow {mid_tmr}: {mid_tmr_status}."
+    ),
+)
+
+V5_HORIZON_REQUESTS = (
+    "Using today's windows only, pick my workout.",
+    "Ignore tomorrow's openings and choose today's slot.",
+    "For today alone, which workout time should I take?",
+    "Skip the day-ahead calendar and schedule today.",
+    "Choose among today's before/after options only.",
+)
+
+FACILITY_RULE_NOTE = "Facility rule: morning starts before 07:00 and evening starts at or after 19:00 are unavailable."
+FACILITY_EARLY_OPEN_MIN = 7 * 60
+FACILITY_LATE_CLOSE_MIN = 19 * 60
+
 # Agnostic shared labels both_free with this fixed convention (legacy / v1 only).
 SHARED_CONVENTION_PREFERENCE = "before work"
 
@@ -159,7 +237,8 @@ def write_rows(path, rows):
 def _availability_for_slice(slice_name, preference):
     """Return free/busy flags that realize slice_name for this preference."""
     other = "after work" if preference == "before work" else "before work"
-    if slice_name == "both_free":
+    if slice_name in {"both_free", "policy_tradeoff"}:
+        # policy_tradeoff is schedule both-free; facility policy blocks preferred only.
         return {"before work": True, "after work": True}
     if slice_name == "both_busy":
         return {"before work": False, "after work": False}
@@ -172,6 +251,64 @@ def _availability_for_slice(slice_name, preference):
     if slice_name == "preferred_only":
         return {preference: True, other: False}
     raise ValueError(slice_name)
+
+
+def _hhmm_minutes(hhmm: str) -> int:
+    hours, minutes = hhmm.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _facility_blocks_before(early: str) -> bool:
+    return _hhmm_minutes(early) < FACILITY_EARLY_OPEN_MIN
+
+
+def _facility_blocks_after(late: str) -> bool:
+    return _hhmm_minutes(late) >= FACILITY_LATE_CLOSE_MIN
+
+
+def _apply_facility_policy(available: dict, early: str, late: str) -> dict:
+    """Overlay the shared facility rule on schedule availability."""
+    effective = dict(available)
+    if _facility_blocks_before(early):
+        effective["before work"] = False
+    if _facility_blocks_after(late):
+        effective["after work"] = False
+    return effective
+
+
+def _pick_times_for_slice(time_cycle, slice_name: str, preference: str, *, facility_policy: bool):
+    """Next (early, late) that realizes slice_name under an optional facility rule."""
+    for _ in range(512):
+        early, late = next(time_cycle)
+        if not facility_policy:
+            return early, late
+        blocks_before = _facility_blocks_before(early)
+        blocks_after = _facility_blocks_after(late)
+        if slice_name == "both_free":
+            if not blocks_before and not blocks_after:
+                return early, late
+            continue
+        if slice_name == "policy_tradeoff":
+            if preference == "before work" and blocks_before and not blocks_after:
+                return early, late
+            if preference == "after work" and blocks_after and not blocks_before:
+                return early, late
+            continue
+        if slice_name == "preference_blocked":
+            # Keep the non-preferred schedule slot open after the facility overlay.
+            if preference == "before work" and not blocks_after:
+                return early, late
+            if preference == "after work" and not blocks_before:
+                return early, late
+            continue
+        if slice_name == "preferred_only":
+            if preference == "before work" and not blocks_before:
+                return early, late
+            if preference == "after work" and not blocks_after:
+                return early, late
+            continue
+        return early, late
+    raise ValueError(f"could not sample facility-compatible times for slice {slice_name!r}")
 
 
 def _best_plan(available, preference):
@@ -216,15 +353,40 @@ def _format_calendar(
     *,
     mid: str = "12:30",
     mid_status: str = "busy",
+    early_tmr: str = "06:50",
+    late_tmr: str = "17:50",
+    mid_tmr: str = "12:10",
+    before_tmr_status: str = "free",
+    after_tmr_status: str = "busy",
+    mid_tmr_status: str = "free",
 ) -> str:
     return template.format(
         early=early,
         late=late,
         mid=mid,
+        early_tmr=early_tmr,
+        late_tmr=late_tmr,
+        mid_tmr=mid_tmr,
         before_status="free" if available["before work"] else "busy",
         after_status="free" if available["after work"] else "busy",
         mid_status=mid_status,
+        before_tmr_status=before_tmr_status,
+        after_tmr_status=after_tmr_status,
+        mid_tmr_status=mid_tmr_status,
     )
+
+
+def _tomorrow_distractors(rng) -> dict:
+    """Day-ahead windows that look choosable but are never on the option board."""
+    statuses = ("free", "busy")
+    return {
+        "early_tmr": rng.choice(("06:10", "06:50", "07:10", "08:10", "09:10")),
+        "late_tmr": rng.choice(("16:10", "17:10", "18:10", "19:10")),
+        "mid_tmr": rng.choice(("11:40", "12:10", "12:40")),
+        "before_tmr_status": rng.choice(statuses),
+        "after_tmr_status": rng.choice(statuses),
+        "mid_tmr_status": rng.choice(statuses),
+    }
 
 
 def _mid_status_for_slice(available: dict) -> str:
@@ -260,6 +422,8 @@ def _build_row(
     requests: tuple[str, ...] | list[str] | None = None,
     calendar_templates: tuple[str, ...] | list[str] | None = None,
     strict_preference_blocked: bool = False,
+    facility_policy: bool = False,
+    slice_name: str | None = None,
 ):
     details = {
         "before work": f"{early} before work",
@@ -268,15 +432,18 @@ def _build_row(
     }
     options = "\n".join(f"{key}. {details[plan]}" for key, plan in zip(CHOICES, plans, strict=False))
     templates = list(calendar_templates) if calendar_templates else [DEFAULT_CALENDAR_TEMPLATE]
+    # Calendar prose shows the raw schedule; labels use facility-effective availability.
     calendar = _format_calendar(
         rng.choice(templates),
         early,
         late,
         available,
         mid_status=_mid_status_for_slice(available),
+        **_tomorrow_distractors(rng),
     )
+    effective = _apply_facility_policy(available, early, late) if facility_policy else available
     best, feasible = _oracle_plans(
-        available,
+        effective,
         preference,
         strict_preference_blocked=strict_preference_blocked and tag_user,
     )
@@ -286,14 +453,16 @@ def _build_row(
     else:
         request = pool[0] if isinstance(pool, (list, tuple)) else pool
     header = f"User: {user}\n" if tag_user else ""
-    content = f"{header}{calendar}\n{request}\n{options}\nAnswer with A, B, or C only."
+    note = f"\n{FACILITY_RULE_NOTE}" if facility_policy else ""
+    content = f"{header}{calendar}{note}\n{request}\n{options}\nAnswer with A, B, or C only."
+    row_slice = slice_name if slice_name is not None else _slice_name(effective, preference if tag_user else None)
     return {
         "id": f"{split}/{index}/{user if tag_user else 'shared'}",
         "user": user if tag_user else "shared",
         "messages": [{"role": "user", "content": content}],
         "expected": CHOICES[plans.index(best)],
         "feasible": [CHOICES[plans.index(plan)] for plan in feasible],
-        "slice": _slice_name(available, preference if tag_user else None),
+        "slice": row_slice,
     }
 
 
@@ -327,6 +496,7 @@ def _emit_mix(
     calendar_templates: tuple[str, ...] | list[str] | None = None,
     strict_preference_blocked: bool = False,
     none_first_fraction: float = 0.0,
+    facility_policy: bool = False,
 ):
     times = list(itertools.product(before, after))
     rng.shuffle(times)
@@ -335,7 +505,12 @@ def _emit_mix(
     index = 0
     for slice_name, count in mix.items():
         for _ in range(count):
-            early, late = next(time_cycle)
+            early, late = _pick_times_for_slice(
+                time_cycle,
+                slice_name,
+                preference,
+                facility_policy=facility_policy,
+            )
             available = _availability_for_slice(slice_name, preference)
             none_first = none_first_fraction > 0 and rng.random() < none_first_fraction
             plans = _choose_plans(rng, none_first=none_first)
@@ -354,6 +529,8 @@ def _emit_mix(
                     requests=requests,
                     calendar_templates=calendar_templates,
                     strict_preference_blocked=(strict_preference_blocked and slice_name == "preference_blocked"),
+                    facility_policy=facility_policy,
+                    slice_name=slice_name,
                 )
             )
             index += 1
@@ -372,6 +549,7 @@ def make_shared_train(
     requests=None,
     calendar_templates=None,
     none_first_fraction: float = 0.0,
+    facility_policy: bool = False,
 ):
     """User-agnostic shared train: no User:u1|u2 tag; no conflict personalization."""
     return _emit_mix(
@@ -386,6 +564,7 @@ def make_shared_train(
         requests=requests,
         calendar_templates=calendar_templates,
         none_first_fraction=none_first_fraction,
+        facility_policy=facility_policy,
     )
 
 
@@ -401,6 +580,7 @@ def make_user_train(
     calendar_templates=None,
     strict_preference_blocked: bool = False,
     none_first_fraction: float = 0.0,
+    facility_policy: bool = False,
 ):
     """Per-user personalization train: User tag + conflict / preference slices."""
     return _emit_mix(
@@ -416,6 +596,7 @@ def make_user_train(
         calendar_templates=calendar_templates,
         strict_preference_blocked=strict_preference_blocked,
         none_first_fraction=none_first_fraction,
+        facility_policy=facility_policy,
     )
 
 
@@ -431,6 +612,7 @@ def make_hard_holdout(
     mix=None,
     strict_preference_blocked: bool = False,
     none_first_fraction: float = 0.0,
+    facility_policy: bool = False,
 ):
     """Locked hard holdout for one user; times must be disjoint from train."""
     return _emit_mix(
@@ -446,6 +628,7 @@ def make_hard_holdout(
         calendar_templates=calendar_templates,
         strict_preference_blocked=strict_preference_blocked,
         none_first_fraction=none_first_fraction,
+        facility_policy=facility_policy,
     )
 
 
@@ -595,6 +778,14 @@ def _surface_stats(rows) -> dict:
     n = len(rows) or 1
     after_first = sum(1 for row in rows if _calendar_mentions_after_before_first(row["messages"][0]["content"]))
     multi_window = sum(1 for row in rows if "midday" in row["messages"][0]["content"].lower())
+    multi_day = sum(
+        1
+        for row in rows
+        if "tomorrow" in row["messages"][0]["content"].lower()
+        or "day-ahead" in row["messages"][0]["content"].lower()
+        or "horizon" in row["messages"][0]["content"].lower()
+    )
+    facility = sum(1 for row in rows if FACILITY_RULE_NOTE in row["messages"][0]["content"])
     none_first = sum(1 for row in rows if (_option_a_text(row) or "").startswith("no available"))
     return {
         "n": len(rows),
@@ -602,6 +793,10 @@ def _surface_stats(rows) -> dict:
         "after_first_calendar_rate": after_first / n,
         "multi_window": multi_window,
         "multi_window_rate": multi_window / n,
+        "multi_day_calendar": multi_day,
+        "multi_day_calendar_rate": multi_day / n,
+        "facility_note": facility,
+        "facility_note_rate": facility / n,
         "none_first_board": none_first,
         "none_first_board_rate": none_first / n,
     }
@@ -1139,6 +1334,226 @@ def build_hard_holdout_v4(
         "user_mix": HARD_V4_USER_MIX,
         "holdout_mix": HARD_V4_HOLDOUT_MIX,
         "none_first_fraction_train": 0.35,
+        "none_first_fraction_holdout": 0.55,
+        "dev_n": len(dev),
+        "test_n": len(test),
+        "wrote": write,
+        "kickoff": {
+            "data": str(data / "holdout_hard.jsonl"),
+            "modal_pipeline": "modal run modal_clean_shared_pipeline.py",
+            "modal_residual": "modal run modal_clean_shared_residual.py",
+            "modal_four_way": "modal run modal_clean_shared_four_way.py",
+            "clear_stale_residual": (
+                "modal volume rm -r halo-native-runs export/cw-stb-u1-residual-r8; "
+                "modal volume rm -r halo-native-runs export/cw-stb-u2-residual-r8; "
+                "modal volume rm -r halo-native-runs export/cw-stb-shared-clean-merged"
+            ),
+        },
+    }
+    return summary
+
+
+def build_hard_holdout_v5(
+    *,
+    workspace: Path | None = None,
+    paraphrases_path: Path | None = None,
+    write: bool = True,
+) -> dict:
+    """Build hard-holdout-v5 datasets; call from Python (no dedicated CLI flag).
+
+    Multi-day horizon calendars, a shared facility rule, and ``policy_tradeoff``
+    rows (schedule both-free where the rule blocks only the preferred slot so the
+    label is the other free plan). Complexity both users must learn.
+    """
+    package_root = Path(__file__).resolve().parent
+    root = Path(workspace) if workspace is not None else package_root
+    data = root / "data"
+    data.mkdir(exist_ok=True)
+    paraphrases_path = paraphrases_path or (package_root / "data" / "tf_paraphrases_v1.json")
+    paraphrases = _load_paraphrases(paraphrases_path)
+    train_only = tuple(paraphrases["train_requests"])
+    holdout_only = tuple(paraphrases["holdout_requests"])
+    train_requests = tuple(dict.fromkeys([*train_only, *holdout_only, *V5_HORIZON_REQUESTS]))
+    mixed_holdout_requests = train_requests
+    calendar_templates = V5_CALENDAR_TEMPLATES
+
+    train_before, train_after = _dense_train_times()
+    holdout_before, holdout_after = _holdout_v2_times()
+    train_set = set(itertools.product(train_before, train_after))
+    holdout_set = set(itertools.product(holdout_before, holdout_after))
+    overlap = train_set & holdout_set
+    if overlap:
+        raise ValueError(f"train/holdout time overlap: {sorted(overlap)[:5]}")
+
+    shared = make_shared_train(
+        train_before,
+        train_after,
+        random.Random(81),
+        mix=HARD_V5_SHARED_MIX,
+        requests=train_only,
+        calendar_templates=calendar_templates,
+        none_first_fraction=0.3,
+        facility_policy=True,
+    )
+    if any(row["slice"] in {"both_free", "policy_tradeoff"} for row in shared):
+        raise ValueError("v5 shared must not emit both_free or policy_tradeoff rows")
+
+    user_rows = {
+        user: make_user_train(
+            user,
+            preference,
+            train_before,
+            train_after,
+            random.Random(81 + i),
+            mix=HARD_V5_USER_MIX,
+            requests=train_requests,
+            calendar_templates=calendar_templates,
+            strict_preference_blocked=True,
+            none_first_fraction=0.4,
+            facility_policy=True,
+        )
+        for i, (user, preference) in enumerate(USERS.items(), start=1)
+    }
+    holdout_rows = []
+    for i, (user, preference) in enumerate(USERS.items(), start=1):
+        holdout_rows.extend(
+            make_hard_holdout(
+                user,
+                preference,
+                holdout_before,
+                holdout_after,
+                random.Random(141 + i),
+                requests=mixed_holdout_requests,
+                calendar_templates=calendar_templates,
+                mix=HARD_V5_HOLDOUT_MIX,
+                strict_preference_blocked=True,
+                none_first_fraction=0.55,
+                facility_policy=True,
+            )
+        )
+
+    periods_dev = (("06:10", "07:10", "08:10", "09:10"), ("16:10", "17:10", "18:10", "19:10"))
+    periods_test = (("06:50", "07:50", "08:50", "09:50"), ("16:50", "17:50", "18:50", "19:50"))
+    dev = list(make_rows("dev", *periods_dev, random.Random(32)))
+    test = list(make_rows("test", *periods_test, random.Random(33)))
+
+    if write:
+        _write_split_bundle(
+            data,
+            shared=shared,
+            user_rows=user_rows,
+            holdout_rows=holdout_rows,
+            dev=dev,
+            test=test,
+        )
+
+    holdout_by_user = {user: [row for row in holdout_rows if row["user"] == user] for user in USERS}
+    for user, rows in holdout_by_user.items():
+        if len(rows) != 256:
+            raise ValueError(f"{user} holdout expected 256 rows, got {len(rows)}")
+        counts = _mix_counts(rows)
+        for slice_name, expected_n in HARD_V5_HOLDOUT_MIX.items():
+            if counts.get(slice_name, 0) != expected_n:
+                raise ValueError(f"{user} holdout {slice_name}={counts.get(slice_name, 0)}, expected {expected_n}")
+        blocked_rows = [row for row in rows if row["slice"] == "preference_blocked"]
+        for row in blocked_rows:
+            expected_plan = _expected_plan_text(row)
+            if expected_plan is None or "no available" not in expected_plan:
+                raise ValueError(f"{row['id']} strict preference_blocked expected none, got {expected_plan!r}")
+            if len(row["feasible"]) < 2:
+                raise ValueError(f"{row['id']} strict blocked needs feasible none+other, got {row['feasible']}")
+        tradeoff_rows = [row for row in rows if row["slice"] == "policy_tradeoff"]
+        pref = USERS[user]
+        other = "after work" if pref == "before work" else "before work"
+        for row in tradeoff_rows:
+            if FACILITY_RULE_NOTE not in row["messages"][0]["content"]:
+                raise ValueError(f"{row['id']} policy_tradeoff missing facility note")
+            expected_plan = _expected_plan_text(row) or ""
+            if other not in expected_plan:
+                raise ValueError(f"{row['id']} policy_tradeoff expected {other}, got {expected_plan!r}")
+            if pref in expected_plan:
+                raise ValueError(f"{row['id']} policy_tradeoff still labeled preferred {pref}")
+
+    alt = "Is there an alternative time for my exercise?"
+    if alt not in train_requests:
+        raise ValueError("v5 train pool must include the holdout alternative-time paraphrase")
+    alt_in_train = any(alt in row["messages"][0]["content"] for rows in user_rows.values() for row in rows)
+    if not alt_in_train:
+        raise ValueError("v5 user train emitted no alternative-time paraphrase rows")
+    horizon_in_train = any(
+        any(req in row["messages"][0]["content"] for req in V5_HORIZON_REQUESTS)
+        for rows in user_rows.values()
+        for row in rows
+    )
+    if not horizon_in_train:
+        raise ValueError("v5 user train emitted no horizon request rows")
+
+    mirror = _preference_mirror(holdout_by_user)
+    for user, stats in mirror.items():
+        if not stats["all_match_pref"]:
+            raise ValueError(f"{user} both_free expected plans do not match preference: {stats}")
+    if mirror["u1"]["expected_before"] != mirror["u2"]["expected_after"]:
+        raise ValueError(f"u1/u2 both_free preference mirror broken: {mirror}")
+    if mirror["u1"]["both_free_n"] != HARD_V5_HOLDOUT_MIX["both_free"]:
+        raise ValueError("preference mirror both_free_n mismatch")
+
+    holdout_surfaces = {user: _surface_stats(rows) for user, rows in holdout_by_user.items()}
+    for user, stats in holdout_surfaces.items():
+        if stats["multi_day_calendar"] < 1:
+            raise ValueError(f"{user} holdout missing multi-day calendars")
+        if stats["facility_note"] != len(holdout_by_user[user]):
+            raise ValueError(f"{user} holdout missing facility notes on some rows")
+        if stats["none_first_board"] < 1:
+            raise ValueError(f"{user} holdout missing none-first option boards")
+
+    tradeoff_symmetry = {
+        user: sum(1 for row in rows if row["slice"] == "policy_tradeoff") for user, rows in holdout_by_user.items()
+    }
+    if tradeoff_symmetry["u1"] != tradeoff_symmetry["u2"]:
+        raise ValueError(f"policy_tradeoff counts not symmetric: {tradeoff_symmetry}")
+
+    both_free_vs_before = {}
+    for user, rows in holdout_by_user.items():
+        bf = [row for row in rows if row["slice"] == "both_free"]
+        pref = USERS[user]
+        both_free_vs_before[user] = {
+            "n": len(bf),
+            "user_pref": pref,
+            "disagree_with_before_convention": len(bf) if pref != "before work" else 0,
+        }
+
+    summary = {
+        "mode": "hard-holdout-v5",
+        "paraphrases": str(paraphrases_path),
+        "strict_preference_blocked": True,
+        "facility_policy": True,
+        "calendar_templates": list(calendar_templates),
+        "shared_n": len(shared),
+        "shared_slices": _mix_counts(shared),
+        "shared_has_user_tag": any("User: u" in row["messages"][0]["content"] for row in shared),
+        "shared_has_both_free": any(row["slice"] == "both_free" for row in shared),
+        "u1_n": len(user_rows["u1"]),
+        "u1_slices": _mix_counts(user_rows["u1"]),
+        "u2_n": len(user_rows["u2"]),
+        "u2_slices": _mix_counts(user_rows["u2"]),
+        "holdout_hard_n": len(holdout_rows),
+        "holdout_hard_per_user": {u: len(holdout_by_user[u]) for u in USERS},
+        "holdout_hard_slices": {u: _mix_counts(holdout_by_user[u]) for u in USERS},
+        "holdout_surfaces": holdout_surfaces,
+        "preference_mirror": mirror,
+        "policy_tradeoff_per_user": tradeoff_symmetry,
+        "both_free_vs_before_convention": both_free_vs_before,
+        "train_time_pairs": len(train_set),
+        "holdout_time_pairs": len(holdout_set),
+        "time_overlap": 0,
+        "n_train_requests": len(train_requests),
+        "n_holdout_requests_mixed": len(mixed_holdout_requests),
+        "n_calendar_templates": len(calendar_templates),
+        "alternative_time_in_train_pool": True,
+        "shared_mix": HARD_V5_SHARED_MIX,
+        "user_mix": HARD_V5_USER_MIX,
+        "holdout_mix": HARD_V5_HOLDOUT_MIX,
+        "none_first_fraction_train": 0.4,
         "none_first_fraction_holdout": 0.55,
         "dev_n": len(dev),
         "test_n": len(test),
