@@ -151,7 +151,7 @@ Ray does not bound it; the environment class does:
 
 - **Sandbox-backed** (`code_contests`, `codeforces`, `swe`, any env with a `python`/code tool): a
   gate of `HALO_SANDBOX_MAX_CONCURRENCY` slots (default: the CPUs the process may use), per
-  process. It gates `local` and `bubblewrap` only, not `remote`, `modal` or `baseten`.
+  process. It gates `local` and `bubblewrap` only, not `remote`, `modal`, `baseten` or `daytona`.
 
     Each actor is its own process, so N actors on a node can run N × that many concurrent sandbox
     subprocesses unless the var is set so the slots sum to the core budget. Per-run rlimits and
