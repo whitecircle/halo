@@ -56,7 +56,6 @@ from halo.models.attention.selection import (
     select_supported_attn_implementation,
     supports_fa4_backward,
 )
-from halo.models.families.qwen4_exp.releases import reject_qwen4_composite_training
 from halo.models.introspection.config_access import apply_config_overrides, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
@@ -455,7 +454,6 @@ def load_distributed_model(
     # The commit every rank agreed on, which an adapter save records as its base's revision.
     read_from_hub = not init_from_scratch and not os.path.isdir(model_name_or_path)
     setattr(model, LOADED_WEIGHTS_REVISION_ATTR, source.revision if read_from_hub else None)
-    reject_qwen4_composite_training(model)
     apply_run_model_policies(
         model,
         model_config,
