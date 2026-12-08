@@ -25,6 +25,7 @@ from halo.environments.rollout_config import (
 from halo.environments.rollouts.engine_wire import reject_unenforceable_thinking_budget
 from halo.environments.rollouts.eval_runner import trajectory_path, write_trajectories_jsonl
 from halo.inference.openai_client import REQUEST_TIMEOUT_SECONDS
+from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
 from halo.models.introspection.config_access import config_model_types
 from halo.weight_sync.registry import resolve_weight_sync_client
 
@@ -55,12 +56,12 @@ class TrainingContract:
         return cls(path, *parser.parse_yaml_file(path, allow_extra_keys=True))
 
     def rollout_config(self, env: EnvironmentBase) -> RolloutConfig:
-        """The run's ``RolloutConfig`` for an eval of ``env``, stop tokens resolved by the trained tokenizer. A vLLM
-        reasoning cap the run binds is refused where vLLM cannot enforce it, and has the eval capture
-        sampled ids to count reasoning as training does; routing is never captured. A run that samples without
-        thinking refuses an ``env`` that reads reasoning and, on vLLM, captures the ids a cut call is decoded from,
-        which training captures only under ``train_on_sampled_tokens``. The eval joins no process group, so no NCCL
-        watchdog bound."""
+        """The run's ``RolloutConfig`` for an eval of ``env``, stop tokens resolved by the tokenizer the run trained
+        with (its ``tokenizer_subfolder`` at its revision). A vLLM reasoning cap the run binds is refused where vLLM
+        cannot enforce it, and has the eval capture sampled ids to count reasoning as training does; routing is never
+        captured. A run that samples without thinking refuses an ``env`` that reads reasoning and, on vLLM, captures
+        the ids a cut call is decoded from, which training captures only under ``train_on_sampled_tokens``. The eval
+        joins no process group, so no NCCL watchdog bound."""
         cfg, model = self.async_config, self.model_config
         if not cfg.rollout_thinking:
             env.reject_settings_without_thinking()
@@ -83,7 +84,10 @@ class TrainingContract:
         tokenizer = None
         if capped or cfg.rollout_stop_tokens:
             tokenizer = AutoTokenizer.from_pretrained(
-                model.model_name_or_path, trust_remote_code=model.trust_remote_code
+                model.model_name_or_path,
+                revision=model.model_revision,
+                trust_remote_code=model.trust_remote_code,
+                **resolve_tokenizer_subfolder_kwargs(model.tokenizer_subfolder),
             )
         reasoning_end_token_id = (
             resolve_reasoning_end_token_id(find_reasoning_end_ids(tokenizer, cfg.rollout_reasoning_end_token))

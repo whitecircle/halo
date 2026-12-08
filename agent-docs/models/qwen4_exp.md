@@ -145,6 +145,8 @@ Pipeline parallelism runs `Qwen4MoeTextModel` on Flash-Next's stage spec ([Pipel
 
 The run sets `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`, as SFT does, and `beta: 0`, since a KL reference loads the multimodal class. vLLM's client lists the tower in `COMPOSITE_SERVED_TOWERS`, so the push sends each tensor under the composite's name (`model.language_model.layers.*`, `lm_head.*` unchanged), the spelling read off the loaded model. LoRA syncs as merged weights on that push. The n-gram table, the vision tower and the MTP head are never pushed, and the server keeps the release's.
 
+The trainer and the server render the compat template alike. It takes `reasoning_effort` `low` and `high` and refuses `medium`, so `reasoning_effort: random` and a row's `medium` are refused at startup; no level renders as `high`, which the recipe runs. `rollout_thinking: false` closes the block and states no level, and a level beside it is refused ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
+
 SGLang is refused at startup, as it registers no `qwen4_moe`. So is each mode no run has covered: online GRPO, `rollout_adapter_sync` (the adapters keep the tower's names), `routing_replay: recompute` and `rollout`, a thinking budget (`rollout_max_thinking_tokens` or `rollout_max_answer_tokens`), a server on more than one rank, and `text_only_model` over a `config.json` no rank could read. A KL reference, `rollout_weight_precision: fp8_block`, the FP8 release and image rows stay refused as above. Each refusal names its remedy ([Troubleshooting](../reference/troubleshooting.md#symptom--cause--fix)).
 
 What ran, on two B300s with one server at tensor-parallel size 1, from an image built from this tree:
