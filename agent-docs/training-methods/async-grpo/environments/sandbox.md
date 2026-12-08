@@ -278,7 +278,7 @@ The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=da
 
 - Each session gets its own sandbox, created from `snapshot` on first use and deleted on close. `run()` creates and deletes one per call.
 - The backend uploads the runner and each request through the sandbox's toolbox and runs the runner with one `process/execute` call. Limits and verdicts are `local`'s, and the program runs as a different user from the runner, so it cannot signal it or replace its files.
-- The runner needs root. Where the toolbox runs as another user, as in Daytona's default snapshots, it starts through passwordless `sudo -n`; a snapshot with neither root nor that `sudo` fails every call with the runner's error.
+- The runner needs root. Where the toolbox runs as another user, as in Daytona's default snapshots (user `daytona`, with passwordless `sudo`, `python3`, `gcc` and `g++`), it starts through `sudo -n` with the toolbox's `PATH`, which sudo's `secure_path` would replace; a snapshot with neither root nor that `sudo` fails every call with the runner's error.
 - As on [Baseten](#baseten-sandboxes), the Python REPL tools stay in the environment's process unless `HALO_SANDBOX_REPL=1`, since each of their calls would create a sandbox.
 
 **Quota and lifetime**
@@ -293,7 +293,7 @@ A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteI
 
 **Network**
 
-`network_block_all: true` (the default) blocks the sandbox's outbound network, and the backend counts as confining. On Daytona's Tier 1 and 2, package registries and other essential services stay reachable under block-all; on Tier 3 and 4 the block is strict ([Daytona network limits](https://www.daytona.io/docs/en/network-limits.md)). With `network_block_all: false` the backend does not confine and coding environments log the warning.
+`network_block_all: true` (the default) blocks all of the sandbox's outbound network, GitHub and PyPI included, and the backend counts as confining. With `network_block_all: false` the organization's policy applies ([Daytona network limits](https://www.daytona.io/docs/en/network-limits.md)): on Tier 1 and 2 only essential services such as GitHub and PyPI stay reachable, on Tier 3 and 4 the whole internet. The backend then does not confine, and coding environments log the warning.
 
 **When something fails**
 

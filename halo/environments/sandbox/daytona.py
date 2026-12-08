@@ -38,9 +38,11 @@ logger = logging.getLogger(__name__)
 
 DAYTONA_API_URL = "https://app.daytona.io/api"
 RETRIED_STATUSES = (429, 500, 502, 503, 504)
-# Every call that runs a program, creates a sandbox or uploads a file is a POST, so a status is never retried there.
+# A create and a program call are POSTs that are never sent again after a status: a retry could make a second sandbox
+# or run the program twice. An upload is a POST too, but it only overwrites a file.
 IDEMPOTENT_METHODS = frozenset({"GET", "DELETE"})
-FAILED_STATES = frozenset({"error", "build_failed", "destroyed", "destroying"})
+# The states a new sandbox passes on its way to ``started``; any other state ends the wait as a failed create.
+STARTING_STATES = frozenset({"creating", "pending_build", "building_snapshot", "pulling_snapshot", "starting"})
 CREATE_POLL_SECONDS = 0.5
 
 # Files of the toolbox's user in the sandbox's /tmp, all in place before any program runs: a program, which runs as
@@ -73,11 +75,12 @@ class Sandbox:
 
 
 def runner_command(interpreter: str) -> str:
-    """The runner as root, through passwordless sudo where the toolbox runs as another user. On failure the command
-    prints the end of the runner's stderr in place of a reply and exits with the runner's code."""
-    runner = f"{interpreter} -I {RUNNER_PATH} {REQUEST_PATH} 2>{STDERR_PATH}"
+    """The runner as root, through passwordless sudo where the toolbox runs as another user, with the toolbox's
+    ``PATH``, which sudo's ``secure_path`` would replace. On failure the command prints the end of the runner's stderr
+    in place of a reply and exits with the runner's code."""
+    runner = f"{shlex.quote(interpreter)} -I {RUNNER_PATH} {REQUEST_PATH} 2>{STDERR_PATH}"
     script = (
-        f'if [ "$(id -u)" -eq 0 ]; then {runner}; else sudo -n {runner}; fi; '
+        f'if [ "$(id -u)" -eq 0 ]; then {runner}; else sudo -n env PATH="$PATH" {runner}; fi; '
         f'status=$?; [ "$status" -eq 0 ] || tail -n 3 {STDERR_PATH}; exit "$status"'
     )
     # The toolbox runs a command through the first of zsh, bash and sh it finds; sh keeps the script's meaning fixed.
@@ -102,8 +105,8 @@ def json_object(response: requests.Response, *fields: str) -> dict:
 class DaytonaApi:
     """HTTP to Daytona's API and to a sandbox's toolbox. Every failure raises :class:`SandboxInfraError`.
 
-    Connection errors are retried with exponential backoff, and so are 429 and 5xx on GET and DELETE. A POST, which
-    runs a program, creates a sandbox or uploads a file, is sent again only when the connection was never made."""
+    Connection errors are retried with exponential backoff, and so are 429 and 5xx on GET, DELETE and an upload. A
+    create or a program call is sent again only when the connection was never made."""
 
     def __init__(
         self,
@@ -118,54 +121,72 @@ class DaytonaApi:
         self.api_key_env = api_key_env
         self.api_url = api_url.rstrip("/")
         self.request_timeout = request_timeout
-        self.http = session or requests.Session()
+        self.http = self._mounted(session or requests.Session(), max_retries, backoff_factor, IDEMPOTENT_METHODS)
+        self.http_uploads = self._mounted(requests.Session(), max_retries, backoff_factor, None)
+        self.http_once = requests.Session()
+
+    @staticmethod
+    def _mounted(
+        http: requests.Session, max_retries: int, backoff_factor: float, methods: frozenset[str] | None
+    ) -> requests.Session:
         retry = Retry(
             total=max_retries,
             read=False,
             backoff_factor=backoff_factor,
             status_forcelist=RETRIED_STATUSES,
-            allowed_methods=IDEMPOTENT_METHODS,
+            allowed_methods=methods,
             raise_on_status=False,
         )
         for scheme in ("https://", "http://"):
-            self.http.mount(scheme, HTTPAdapter(max_retries=retry))
-        self.http_once = requests.Session()
+            http.mount(scheme, HTTPAdapter(max_retries=retry))
+        return http
 
     def create_sandbox(self, body: dict, *, timeout: float) -> Sandbox:
-        """Create a sandbox from ``body`` and wait until it is started. A sandbox the call may have made is deleted
-        when the create fails."""
+        """Create a sandbox from ``body`` and wait, ``timeout`` in all, until it is started. A sandbox the call may
+        have made is deleted when the create fails or is interrupted."""
         # The name lets a failed create be undone without the service's answer.
         name = f"halo-{uuid.uuid4().hex[:16]}"
         deadline = time.monotonic() + timeout
         try:
             record = json_object(
-                self._send("POST", f"{self.api_url}/sandbox", json={"name": name, **body}), "id", "state"
+                self._send("POST", f"{self.api_url}/sandbox", json={"name": name, **body}, timeout=timeout),
+                "id",
+                "state",
             )
             while record["state"] != "started":
-                if record["state"] in FAILED_STATES:
+                if record["state"] not in STARTING_STATES:
                     reason = record.get("errorReason") or "no reason given"
                     raise SandboxInfraError(f"daytona sandbox {name!r} is {record['state']}: {reason}")
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise SandboxInfraError(
                         f"daytona sandbox {name!r} was not started within {timeout:g} s (state {record['state']})"
                     )
-                time.sleep(CREATE_POLL_SECONDS)
-                record = json_object(self._send("GET", f"{self.api_url}/sandbox/{record['id']}"), "id", "state")
-            if not isinstance(record.get("toolboxProxyUrl"), str):
+                time.sleep(min(CREATE_POLL_SECONDS, remaining))
+                url = f"{self.api_url}/sandbox/{record['id']}"
+                timeout_left = max(deadline - time.monotonic(), 0.1)
+                record = json_object(
+                    self._send("GET", url, timeout=min(self.request_timeout, timeout_left)), "id", "state"
+                )
+            if not record.get("toolboxProxyUrl") or not isinstance(record["toolboxProxyUrl"], str):
                 raise SandboxInfraError("daytona sandbox answered without toolboxProxyUrl")
-        except SandboxInfraError:
+        except BaseException:
             # The service may hold the sandbox although the create failed here, and it would count against the
-            # organization's quota until its auto-stop.
+            # organization's quota until its auto-stop. One request: a create refused under load is not followed by
+            # retried deletes.
             with contextlib.suppress(SandboxInfraError):
-                self.delete_sandbox(name)
+                self.delete_sandbox(name, once=True)
             raise
         return Sandbox(id=record["id"], toolbox_url=f"{record['toolboxProxyUrl'].rstrip('/')}/{record['id']}")
 
-    def delete_sandbox(self, sandbox_id: str, *, at_exit: bool = False) -> None:
+    def delete_sandbox(self, sandbox_id: str, *, at_exit: bool = False, once: bool = False) -> None:
+        """``once`` sends the delete a single time; ``at_exit`` also bounds its wait."""
         url = f"{self.api_url}/sandbox/{sandbox_id}"
         with contextlib.suppress(SandboxGone):
             if at_exit:
                 self._send("DELETE", url, timeout=EXIT_DELETE_TIMEOUT, http=self.http_once)
+            elif once:
+                self._send("DELETE", url, http=self.http_once)
             else:
                 self._send("DELETE", url)
 
@@ -175,6 +196,7 @@ class DaytonaApi:
             f"{sandbox.toolbox_url}/files/upload-v2",
             params={"path": path},
             files={"file": (os.path.basename(path), content.encode("utf-8"))},
+            http=self.http_uploads,
         )
 
     def execute(self, sandbox: Sandbox, command: str, *, deadline: float, timeout: float) -> dict:
@@ -298,7 +320,7 @@ class DaytonaSandbox(SandboxExecutor):
         sandbox = self.api.create_sandbox(self.create_body, timeout=self.create_timeout)
         try:
             self.api.upload(sandbox, RUNNER_PATH, inlined_source(PROGRAM_RUNNER_FILES))
-        except SandboxInfraError:
+        except BaseException:
             self.delete_sandbox(sandbox)
             raise
         with self._lock:

@@ -81,6 +81,8 @@ sandbox = daytona.v0.create(
         # A training job makes no toolbox calls, and auto-stop would stop it after
         # the default 15 idle minutes; on a GPU sandbox, stop deletes it.
         auto_stop_interval=0,
+        # Daytona refuses a GPU sandbox that is not deleted when it stops.
+        auto_delete_interval=0,
         # The TTL bounds what a forgotten sandbox costs.
         ttl_minutes=12 * 60,
         env_vars={
@@ -96,27 +98,29 @@ sandbox = daytona.v0.create(
     timeout=0,  # an on-demand GPU sandbox waits for free capacity
 )
 print("sandbox", sandbox.id)
-print(sandbox.process.exec("nvidia-smi -L && df -h /dev/shm").result)
+try:
+    print(sandbox.process.exec("nvidia-smi -L && df -h /dev/shm").result)
 
-sandbox.process.create_session("train")
-command = sandbox.process.execute_session_command(
-    "train",
-    SessionExecuteRequest(
-        command=(
-            "mkdir -p /root/halo/hf/datasets /root/halo/tmp /mnt/halo/logs && cd /workspace && "
-            "halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml -n 8 "
-            "--output_dir=/mnt/halo/checkpoints/qwen3-4b-8gpu --report_to=none "
-            "> /mnt/halo/logs/qwen3-4b-8gpu.log 2>&1"
+    sandbox.process.create_session("train")
+    command = sandbox.process.execute_session_command(
+        "train",
+        SessionExecuteRequest(
+            command=(
+                "mkdir -p /root/halo/hf/datasets /root/halo/tmp /mnt/halo/logs && cd /workspace && "
+                "halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml -n 8 "
+                "--output_dir=/mnt/halo/checkpoints/qwen3-4b-8gpu --report_to=none "
+                "> /mnt/halo/logs/qwen3-4b-8gpu.log 2>&1"
+            ),
+            run_async=True,
         ),
-        run_async=True,
-    ),
-)
+    )
 
-while (exit_code := sandbox.process.get_session_command("train", command.cmd_id).exit_code) is None:
-    time.sleep(60)
-    print(sandbox.process.exec("tail -n 3 /mnt/halo/logs/qwen3-4b-8gpu.log").result)
-
-sandbox.delete()
+    while (exit_code := sandbox.process.get_session_command("train", command.cmd_id).exit_code) is None:
+        time.sleep(60)
+        print(sandbox.process.exec("tail -n 3 /mnt/halo/logs/qwen3-4b-8gpu.log").result)
+finally:
+    # An error or Ctrl-C here would otherwise leave the GPUs billing until the TTL.
+    sandbox.delete()
 raise SystemExit(exit_code)
 ```
 
@@ -126,9 +130,9 @@ use the one-GPU snapshot and `-n 1`.
 
 What goes where:
 
-- `HF_HOME` and `TMPDIR` sit on the sandbox's own disk. A volume is a FUSE
-  mount over object storage, too slow for the Hub cache and for temporary
-  files, and it goes with the sandbox.
+- `HF_HOME` and `TMPDIR` sit on the sandbox's own disk, which is deleted with
+  the sandbox. A volume is a FUSE mount over object storage, too slow for the
+  Hub cache and for temporary files.
 - `output_dir` and the log sit on the volume, which keeps them after the
   sandbox is deleted.
 - `dataset` cannot be set on the command line

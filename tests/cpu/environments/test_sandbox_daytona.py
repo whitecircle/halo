@@ -17,6 +17,7 @@ import time
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -52,9 +53,10 @@ def _multipart_file(content_type: str, body: bytes) -> bytes:
 class FakeDaytona:
     """The API under /api; sandbox ``sbx-N``'s toolbox under /toolbox/sbx-N, its ``/tmp`` and session directory mapped
     into a private host directory. ``faults`` maps a ``METHOD path`` prefix to statuses returned once each before the
-    real handler runs; ``bodies`` maps a path prefix to bodies that each replace one 2xx answer; ``polls_to_start`` is
-    how many GETs a new sandbox answers ``creating`` before ``started``; ``bin_dir`` goes first on the PATH of each
-    executed command; ``runner_requests`` are the requests the backend handed the runner."""
+    real handler runs; ``fail_after_create`` statuses each answer one create the fake carried out; ``bodies`` maps a
+    path prefix to bodies that each replace one 2xx answer; ``polls_to_start`` is how many answers a new sandbox gives
+    ``creating`` before ``started``, or ``failed_state`` when set; ``bin_dir`` goes first on the PATH of each executed
+    command; ``runner_requests`` are the requests the backend handed the runner."""
 
     def __init__(self):
         self.requests: list[dict] = []
@@ -67,6 +69,8 @@ class FakeDaytona:
         self.named: dict[str, str] = {}
         self.polls_to_start = 0
         self.failed_state: str | None = None
+        self.fail_after_create: list[int] = []
+        self.toolbox_proxy_url: str | None = None
         self.bin_dir: str | None = None
         self.runner_requests: list[Request] = []
         fake = self
@@ -90,9 +94,13 @@ class FakeDaytona:
                 return {
                     "id": path,
                     "name": next(name for name, sid in fake.named.items() if sid == path),
-                    "state": fake.failed_state or ("creating" if fake.polls_left[path] > 0 else "started"),
+                    "state": "creating" if fake.polls_left[path] > 0 else fake.failed_state or "started",
                     "errorReason": "injected" if fake.failed_state else None,
-                    "toolboxProxyUrl": f"http://127.0.0.1:{fake.port}/toolbox",
+                    "toolboxProxyUrl": (
+                        f"http://127.0.0.1:{fake.port}/toolbox"
+                        if fake.toolbox_proxy_url is None
+                        else fake.toolbox_proxy_url
+                    ),
                 }
 
             def _handle(self):
@@ -120,6 +128,8 @@ class FakeDaytona:
                     os.chmod(fake.roots[sid], 0o755)
                     os.makedirs(fake.roots[sid] + "/tmp")
                     fake.polls_left[sid] = fake.polls_to_start
+                    if fake.fail_after_create:
+                        return self._reply(fake.fail_after_create.pop(0), {"message": "injected"})
                     return self._reply(200, self._record(sid))
                 if url.path.startswith("/api/sandbox/"):
                     requested = url.path.rsplit("/", 1)[-1]
@@ -262,15 +272,67 @@ def test_create_waits_until_the_sandbox_is_started(fake):
     assert len(fake.calls("/api/sandbox/sbx-1", "GET")) == 3
 
 
-def test_sandbox_that_failed_to_start_is_an_error_and_deleted(fake):
+@pytest.mark.parametrize("state", ["build_failed", "error", "stopped", "archived", "unknown"])
+def test_sandbox_that_left_the_starting_states_is_an_error_and_deleted(fake, state):
+    """A poll that finds the sandbox anywhere but on its way to ``started`` ends the create at once."""
     fake.polls_to_start = 1
-    fake.failed_state = "build_failed"
+    fake.failed_state = state
     sandbox = _sandbox(fake, max_concurrency=1)
 
+    start = time.monotonic()
     result = sandbox.run("print(1)")
 
-    assert result.error is not None and "build_failed: injected" in result.error
+    assert result.error is not None and f"{state}: injected" in result.error
+    assert len(fake.calls("/api/sandbox/sbx-1", "GET")) == 1 and time.monotonic() - start < 5
     assert fake.deleted == ["sbx-1"] and sandbox.slots.acquire(timeout=1)
+
+
+def test_slow_create_answer_is_waited_for_up_to_create_timeout(fake):
+    """The create call may block until the sandbox started; ``create_timeout`` bounds it, not ``request_timeout``."""
+    fake.delay["/api/sandbox"] = 1.0
+
+    result = _sandbox(fake, request_timeout=0.3, create_timeout=30).run("print(1)")
+
+    assert result.stdout == "1\n", result
+
+
+def test_poll_that_does_not_answer_ends_at_create_timeout(fake):
+    fake.polls_to_start = 1
+    sandbox = _sandbox(fake, create_timeout=0.5, max_retries=0)
+    fake.delay["/api/sandbox/sbx-1"] = 3.0
+
+    start = time.monotonic()
+    result = sandbox.run("print(1)")
+
+    assert result.error is not None and "timed out" in result.error
+    assert time.monotonic() - start < 2.5
+
+
+def test_create_interrupted_while_waiting_deletes_the_sandbox(fake, monkeypatch):
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    fake.polls_to_start = 1
+    monkeypatch.setattr(daytona, "time", SimpleNamespace(monotonic=time.monotonic, sleep=interrupted))
+    sandbox = _sandbox(fake, max_concurrency=1)
+
+    with sandbox.open_session() as session, pytest.raises(KeyboardInterrupt):
+        session.write_file("a.txt", "1")
+
+    assert fake.deleted == ["sbx-1"] and sandbox.slots.acquire(timeout=1)
+
+
+def test_runner_upload_interrupted_deletes_the_sandbox(fake, monkeypatch):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    sandbox = _sandbox(fake, max_concurrency=1)
+    monkeypatch.setattr(sandbox.api, "upload", interrupted)
+
+    with sandbox.open_session() as session, pytest.raises(KeyboardInterrupt):
+        session.write_file("a.txt", "1")
+
+    assert fake.deleted == ["sbx-1"] and sandbox._live_sandboxes == set() and sandbox.slots.acquire(timeout=1)
 
 
 def test_sandbox_not_started_in_time_is_deleted_by_name(fake):
@@ -383,16 +445,31 @@ def test_program_past_its_time_limit_is_a_timeout_verdict(fake):
     assert time.monotonic() - start < 15
 
 
+# A sudo that, like a real one under secure_path, replaces PATH before it runs the command.
+SECURE_PATH_SUDO = 'shift\nPATH=/usr/sbin:/usr/bin:/sbin:/bin exec "$@"'
+
+
 def test_toolbox_user_other_than_root_starts_the_runner_through_sudo(fake):
-    log = tempfile.mktemp(prefix="fake-sudo-")
-    _bin_dir(fake, {"id": "echo 1000", "sudo": f'printf "%s " "$@" > {log}\nshift\nexec "$@"'})
+    bin_dir = _bin_dir(
+        fake, {"id": "echo 1000", "sudo": f'printf "%s " "$@" > "$(dirname "$0")/log"\n{SECURE_PATH_SUDO}'}
+    )
 
     result = _sandbox(fake).run("print('as root')")
 
     assert result.ok and result.stdout == "as root\n"
-    with open(log) as fh:
-        assert fh.read().startswith(f"-n python3 -I {fake.roots['sbx-1']}{RUNNER_PATH} ")
-    os.remove(log)
+    with open(os.path.join(bin_dir, "log")) as fh:
+        assert fh.read().startswith(f"-n env PATH={bin_dir}:")
+
+
+def test_runner_under_sudo_keeps_the_toolboxs_path(fake):
+    """An interpreter only on the toolbox's PATH, as in a snapshot with Python under /opt, still starts under sudo."""
+    bin_dir = _bin_dir(fake, {"id": "echo 1000", "sudo": SECURE_PATH_SUDO})
+    os.symlink(sys.executable, os.path.join(bin_dir, "snapshot-python"))
+    os.chmod(bin_dir, 0o755)  # the program, which runs as the session's user, starts the same interpreter
+
+    result = _sandbox(fake, interpreter="snapshot-python").run("import shutil\nprint(shutil.which('snapshot-python'))")
+
+    assert result.ok and result.stdout == f"{bin_dir}/snapshot-python\n", result
 
 
 def test_runner_that_fails_is_an_error_carrying_its_last_stderr_line(fake):
@@ -424,6 +501,44 @@ def test_create_answered_with_5xx_is_not_sent_again(fake):
     assert len(fake.calls("/api/sandbox", "POST")) == 1 and sandbox.slots.acquire(timeout=1)
 
 
+def test_create_answered_with_5xx_after_it_succeeded_is_deleted_by_name(fake):
+    """The service can create the sandbox and still answer 5xx; the backend deletes it under the name it chose."""
+    fake.fail_after_create = [503]
+    sandbox = _sandbox(fake, max_concurrency=1)
+
+    result = sandbox.run("print(1)")
+
+    assert result.error is not None and "HTTP 503" in result.error
+    (create,) = fake.calls("/api/sandbox", "POST")
+    (delete,) = fake.calls("/api/sandbox/", "DELETE")
+    assert delete["path"] == f"/api/sandbox/{create['body']['name']}" and fake.deleted == ["sbx-1"]
+    assert sandbox.slots.acquire(timeout=1)
+
+
+def test_failed_create_sends_its_cleanup_delete_once(fake):
+    """Under 429 or 5xx the cleanup delete is not retried, so a refused create does not add load."""
+    fake.faults["POST /api/sandbox"] = [429]
+    fake.faults["DELETE /api/sandbox/"] = [503, 503, 503]
+
+    result = _sandbox(fake, max_retries=3).run("print(1)")
+
+    assert result.error is not None and "HTTP 429" in result.error
+    assert len(fake.calls("/api/sandbox/", "DELETE")) == 1
+
+
+@pytest.mark.parametrize("status", [503, 429])
+def test_upload_answered_with_a_status_is_sent_again(fake, status):
+    """An upload only overwrites a file, so it is retried; the sandbox stays."""
+    with _sandbox(fake).open_session() as session:
+        session.write_file("warm.txt", "")
+        fake.faults["POST /toolbox/sbx-1/files/upload-v2"] = [status]
+        result = session.run("print(1)")
+
+    assert result.stdout == "1\n", result
+    assert fake.deleted == ["sbx-1"], "only the close deleted the sandbox"
+    assert len(fake.calls("/toolbox/sbx-1/files/upload-v2", "POST")) == 4  # runner, file call, program call twice
+
+
 def test_auth_failure_is_an_error(fake, monkeypatch):
     monkeypatch.setenv("DAYTONA_API_KEY", "wrong")
 
@@ -450,6 +565,7 @@ def test_error_status_on_the_program_call_is_never_sent_again(fake, status):
         ("/api/sandbox", b"<html>bad gateway</html>"),
         ("/api/sandbox", b"[]"),
         ("/api/sandbox", b'{"id": "sbx-1", "state": "started"}'),
+        ("/api/sandbox", b'{"id": "sbx-1", "state": "started", "toolboxProxyUrl": ""}'),
         ("/toolbox/sbx-1/process/execute", b"<html>bad gateway</html>"),
         ("/toolbox/sbx-1/process/execute", b"{}"),
     ],
@@ -515,7 +631,7 @@ def test_exit_cleanup_sends_each_delete_once(fake):
 
 
 def test_stopped_sandbox_is_an_error_then_replaced(fake):
-    sandbox = _sandbox(fake)
+    sandbox = _sandbox(fake, max_concurrency=1)
     with sandbox.open_session() as session:
         assert session.run("print(1)").ok
         fake.deleted.append("sbx-1")  # auto-stop stopped it, which deletes it
@@ -530,7 +646,7 @@ def test_stopped_sandbox_is_an_error_then_replaced(fake):
 
 
 def test_session_raises_once_a_stopped_sandbox_took_the_files_it_wrote(fake):
-    sandbox = _sandbox(fake)
+    sandbox = _sandbox(fake, max_concurrency=1)
     with sandbox.open_session() as session:
         session.write_file("note.txt", "kept only while the sandbox lives")
         fake.deleted.append("sbx-1")
@@ -571,7 +687,7 @@ def test_service_not_answering_is_an_error_and_not_rerun(fake, monkeypatch):
         fake.delay.clear()
 
     assert result.error is not None and "timed out" in result.error and not result.timed_out
-    assert len(fake.program_runs()) == 1
+    assert len(fake.calls("/toolbox/sbx-1/process/execute", "POST")) == 2  # one call for the file, one for the program
 
 
 def test_name_no_filesystem_takes_is_refused_before_a_sandbox_exists(fake):
