@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import typing
@@ -392,9 +393,22 @@ def check_python_on_path() -> None:
     print(f"python symlink: {python} -> {os.path.realpath(python)}")
 
 
+def check_shadowed_sitecustomize() -> None:
+    """A ``sitecustomize`` later on ``PYTHONPATH`` still runs after the image's: Python imports only the first, and
+    Modal's runtime puts its dependencies on the path through its own."""
+    with tempfile.TemporaryDirectory() as host:
+        pathlib.Path(host, "sitecustomize.py").write_text("import sys\nsys.halo_host_hook_ran = True\n")
+        probe = "import sys; print(sys.modules['sitecustomize'].__file__, getattr(sys, 'halo_host_hook_ran', False))"
+        env = {**os.environ, "PYTHONPATH": f"{os.environ['PYTHONPATH']}{os.pathsep}{host}"}
+        seen = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    assert seen.stdout.split() == ["/opt/vllm_patches/sitecustomize.py", "True"], f"shadowed hook: {seen.stdout!r}"
+    print("shadowed sitecustomize runs: OK")
+
+
 CHECKS = (
     check_engine_stack,
     check_python_on_path,
+    check_shadowed_sitecustomize,
     check_unique_id_pickle_shim,
     check_layerwise_reload_patch,
     check_layerwise_skip_coverage,
