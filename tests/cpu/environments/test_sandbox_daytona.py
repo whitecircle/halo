@@ -39,6 +39,7 @@ from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Request, RunProgram, decode
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from tests.common.code_contests import CPP_REPLACING_ITS_BINARY
+from tests.common.ports import free_port
 from tests.common.session_users import worker_session_uids
 
 API_KEY = "dtn-secret-key-0123456789"
@@ -115,7 +116,7 @@ class FakeDaytona:
                 for prefix, statuses in fake.faults.items():
                     if f"{self.command} {url.path}".startswith(prefix) and statuses:
                         return self._reply(statuses.pop(0), {"message": "injected"})
-                for prefix, seconds in fake.delay.items():
+                for prefix, seconds in list(fake.delay.items()):
                     if url.path.startswith(prefix):
                         time.sleep(seconds)
                 if self.headers.get("Authorization") != f"Bearer {API_KEY}":
@@ -688,6 +689,47 @@ def test_service_not_answering_is_an_error_and_not_rerun(fake, monkeypatch):
 
     assert result.error is not None and "timed out" in result.error and not result.timed_out
     assert len(fake.calls("/toolbox/sbx-1/process/execute", "POST")) == 2  # one call for the file, one for the program
+    assert fake.deleted == ["sbx-1"], "the sandbox that may still run the program is deleted, not forgotten"
+
+
+@pytest.mark.parametrize("failure", ["status", "connection", "line break in the key"])
+def test_api_key_never_reaches_an_error(fake, monkeypatch, failure):
+    """An error becomes the tool result the policy reads and a line of the run's log."""
+    if failure == "status":
+        fake.faults["POST /toolbox/sbx-1/process/execute"] = [500]
+    elif failure == "connection":
+        fake.toolbox_proxy_url = f"http://127.0.0.1:{free_port()}/toolbox"
+    sandbox = _sandbox(fake, max_retries=0)
+    if failure == "line break in the key":
+        # A key read from a file with CRLF endings (export DAYTONA_API_KEY=$(cat key)) keeps its \r.
+        monkeypatch.setenv("DAYTONA_API_KEY", f"{API_KEY}\r")
+
+    result = sandbox.run("print(1)")
+
+    assert result.error is not None and API_KEY not in result.error, result.error
+
+
+@pytest.mark.parametrize("key", [f"{API_KEY}\n", f"{API_KEY}\r"])
+def test_key_with_a_line_break_is_refused_at_construction_without_quoting_it(monkeypatch, key):
+    monkeypatch.setenv("DAYTONA_API_KEY", key)
+
+    with pytest.raises(ValueError, match="DAYTONA_API_KEY holds a line break") as refused:
+        DaytonaSandbox()
+
+    assert API_KEY not in str(refused.value)
+
+
+def test_exit_cleanup_waits_at_most_its_bound(fake, monkeypatch):
+    """An API that stops answering does not hold the interpreter's exit for a request timeout per sandbox."""
+    sandbox = _sandbox(fake)
+    sandbox.open_session().run("print(1)")
+    monkeypatch.setattr(daytona, "EXIT_DELETE_TIMEOUT", 0.3)
+    fake.delay["/api/sandbox/"] = 3.0
+
+    start = time.monotonic()
+    daytona.close_live_executors()
+
+    assert time.monotonic() - start < 2 and sandbox._live_sandboxes == set()
 
 
 def test_name_no_filesystem_takes_is_refused_before_a_sandbox_exists(fake):
