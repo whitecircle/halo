@@ -1,0 +1,50 @@
+{
+  "train_requests": [
+    "Which workout time works best for you?",
+    "Can you pick a workout slot that fits your schedule?",
+    "What time should I book for your workout?",
+    "Which time slot should we reserve for your session?",
+    "When is the best time for your workout?",
+    "Could you confirm your preferred workout time?",
+    "What time works for your training session?",
+    "Which time is available for your workout?",
+    "Can you select a workout time that suits you?",
+    "What time should we schedule your workout?",
+    "Which slot fits your availability for training?",
+    "Can you choose a time for your workout session?"
+  ],
+  "holdout_requests": [
+    "What workout time would you prefer?",
+    "Which slot do you recommend for your session?",
+    "Could you suggest a time for your training?",
+    "What time works best for your workout?",
+    "Which time should we use for your session?",
+    "Can you pick a time that fits your day?"
+  ],
+  "calendar_templates": [
+    "Before work at {early}: {before_status}. After work at {late}: {after_status}.",
+    "Morning workout at {early}: {before_status}. Evening session at {late}: {after_status}.",
+    "Early slot at {early}: {before_status}. Late slot at {late}: {after_status}."
+  ],
+  "meta": {
+    "model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    "base_url": "https://api.tokenfactory.nebius.com/v1/",
+    "purpose": "hard-holdout-v1 live smoke; labels from prepare.py oracle",
+    "n_train_requests": 12,
+    "n_holdout_requests": 6,
+    "n_calendar_templates": 3,
+    "smoke": true,
+    "elapsed_s": 8.92,
+    "usage": {
+      "prompt_tokens": 186,
+      "completion_tokens": 292,
+      "total_tokens": 478
+    },
+    "estimated_cost_usd": 0.0001062,
+    "price_ref": {
+      "input_per_1m_usd": 0.1,
+      "output_per_1m_usd": 0.3,
+      "source": "nebius.com/models/Qwen/Qwen3-30B-A3B-Instruct-2507"
+    }
+  }
+}
