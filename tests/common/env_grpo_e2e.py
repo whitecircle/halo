@@ -829,6 +829,9 @@ def run_env_grpo_e2e(
         attn_implementation=ATTN_IMPL,
         lora_target_modules=LORA_TARGETS,
         trust_remote_code=TRUST_REMOTE_CODE,
+        text_only_model=TEXT_ONLY,
+        # A save writes the tokenizer at the checkpoint root; only the base keeps it in a subfolder.
+        tokenizer_subfolder=TOKENIZER_SUBFOLDER if weights_source == model_name else None,
     )
     trainer = _make_trainer(
         model=model,
