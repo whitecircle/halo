@@ -8,7 +8,7 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(_SRC))
 
-from halo_pers.tree.update import EDITOR, GD, LeafContext, update_leaf  # noqa: E402
+from halo_pers.tree.update import EDITOR, GD, THETA, LeafContext, update_leaf  # noqa: E402
 
 
 def _ctx(method: str = "residual") -> LeafContext:
@@ -75,6 +75,40 @@ def test_editor_leaf_writer():
     assert patch.energy["verdict"] == "editor"
 
 
+def test_theta_leaf_writer():
+    patch = update_leaf(
+        _ctx(THETA),
+        writer=lambda ctx: {
+            "delta_lora": "runs/theta_leaf",
+            "energy": {"delta_norm": 2.0, "verdict": "theta", "rel_frobenius_vs_seed": 0.1},
+            "gate": {"ok": True, "reason": "theta_decoded"},
+        },
+    )
+    assert patch.method == THETA
+    assert patch.accepted is True
+    assert patch.delta_lora == "runs/theta_leaf"
+    assert patch.energy["verdict"] == "theta"
+
+
+def test_theta_adapter_module_roundtrip_keys():
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.theta_lora import (  # noqa: PLC0415
+        DEFAULT_THETA_REPO,
+        AdapterWeightModule,
+        relative_frobenius_error,
+    )
+
+    assert "theta-200M" in DEFAULT_THETA_REPO
+    state = {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(8, 16),
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn(16, 8),
+    }
+    module = AdapterWeightModule(state)
+    got = module.state_dict()
+    assert set(got) == set(state)
+    assert relative_frobenius_error(state, got) == 0.0
+
+
 def test_editor_module_imports():
     from tempfile import TemporaryDirectory  # noqa: PLC0415
 
@@ -115,4 +149,6 @@ if __name__ == "__main__":
     test_residual_gate()
     test_gd_leaf_writer()
     test_editor_leaf_writer()
+    test_theta_leaf_writer()
+    test_theta_adapter_module_roundtrip_keys()
     test_editor_module_imports()
