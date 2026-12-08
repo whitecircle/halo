@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """A text tower its engine serves only inside its composite checkpoint (Qwen4's on vLLM) pushes every tensor under the
 name, and with the value, the composite's own push sends it. The gates admit that push from environment GRPO alone,
-refuse every other text-only load of a composite, and refuse routing replay, which no engine run has trained it under."""
+and refuse every other text-only load of a composite."""
 
 import json
 import os
@@ -19,12 +19,10 @@ from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.trainers.grpo import on_policy
-from halo.trainers.grpo.environmental.environmental_rules import reject_unvalidated_composite_served_modes
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rollout.weight_push import (
     gather_and_send_weights,
-    is_composite_served,
     reject_unsyncable_config,
     reject_unsyncable_model,
     resolve_served_spelling,
@@ -357,29 +355,6 @@ def test_environment_grpo_alone_hands_the_construction_gate_a_validated_push(mon
     host.model, host._rollout_backend = None, "vllm"
     host._finish_on_policy_init()
     assert handed == [validated]
-
-
-def _run(backend: str = "vllm", routing_replay: str = "none") -> SimpleNamespace:
-    return SimpleNamespace(rollout_backend=backend, routing_replay=routing_replay)
-
-
-@pytest.mark.parametrize("routing_replay", ["recompute", "rollout"])
-@pytest.mark.parametrize("config", ["composite", "tower"])
-def test_routing_replay_on_a_composite_served_tower_is_refused(routing_replay, config):
-    composite = _composite("qwen4_moe")
-    checked = composite if config == "composite" else text_config(composite)
-    with pytest.raises(ValueError, match=f"routing_replay: {routing_replay}"):
-        reject_unvalidated_composite_served_modes(checked, _run(routing_replay=routing_replay))
-
-
-def test_the_validated_route_passes_and_other_towers_keep_every_mode():
-    reject_unvalidated_composite_served_modes(_composite("qwen4_moe"), _run())
-    for family in ("qwen4_exp", "qwen3_5_moe"):
-        reject_unvalidated_composite_served_modes(_composite(family), _run(routing_replay="rollout"))
-    reject_unvalidated_composite_served_modes(
-        _composite("qwen4_moe"), _run(backend="sglang", routing_replay="rollout")
-    )
-    assert not is_composite_served(_composite("qwen4_moe"), "sglang")
 
 
 if __name__ == "__main__":

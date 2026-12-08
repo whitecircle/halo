@@ -13,11 +13,9 @@ from halo.environments.rollout_config import (
     SGLANG_BACKEND,
     VLLM_BACKEND,
 )
-from halo.models.introspection.config_access import config_model_types
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
-from halo.trainers.grpo.rollout.weight_push import is_composite_served
 
 logger = logging.getLogger(__name__)
 
@@ -420,16 +418,3 @@ def reject_unsupported_routing_replay(
             "off, beta=0). Enable the IS correction (or beta/num_iterations>1) or set "
             "routing_replay='none'."
         )
-
-
-def reject_unvalidated_composite_served_modes(config, async_config) -> None:
-    """Refuses routing replay for a text tower its engine serves only inside its composite (:func:`is_composite_served`):
-    no run has read its rows back from that server (R3) or replayed them through the tower (R2)."""
-    if async_config.routing_replay == "none" or not is_composite_served(config, async_config.rollout_backend):
-        return
-    raise ValueError(
-        f"model_type {sorted(config_model_types(config))} trains a text tower its rollout_backend="
-        f"{async_config.rollout_backend!r} server holds only inside the composite checkpoint, and environment GRPO on "
-        f"it has run without routing replay, so routing_replay: {async_config.routing_replay} would train through a "
-        f"path no run has checked. Set routing_replay: none."
-    )

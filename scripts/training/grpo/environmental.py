@@ -107,7 +107,6 @@ from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
     reject_unsupported_score_centering,
-    reject_unvalidated_composite_served_modes,
     reject_whole_trajectory_render_of_rewritten_view,
 )
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
@@ -444,7 +443,6 @@ def main():
         text_only_model=args.text_only_model,
         validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
     )
-    reject_unvalidated_composite_served_modes(checkpoint_config, async_config)
 
     # The trainer gets dataset_presharded so it does not re-shard a per-rank load.
     ds, dataset_presharded = load_script_datasets(

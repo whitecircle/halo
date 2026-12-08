@@ -118,11 +118,13 @@ def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tm
         _run_with_everything_past_the_gate_failing(tmp_path, _ENVIRONMENTAL_TEXT_ONLY, config)
 
 
-@pytest.mark.parametrize("knob", ["routing_replay: recompute\n", "routing_replay: rollout\n"], ids=["r2", "r3"])
-def test_a_mode_no_run_trained_qwen4_under_is_refused_before_the_datasets(tmp_path, knob):
+@pytest.mark.parametrize("mode", ["recompute", "rollout"])
+def test_environment_grpo_takes_qwen4_under_routing_replay_past_the_gate(tmp_path, mode):
     path, body = _ENVIRONMENTAL_TEXT_ONLY
-    with pytest.raises(ValueError, match="has run without routing replay"):
-        _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
+    with pytest.raises(AssertionError, match="went past the gate"):
+        _run_with_everything_past_the_gate_failing(
+            tmp_path, (path, f"{body}routing_replay: {mode}\n"), qwen4_moe_tiny_config()
+        )
 
 
 @pytest.mark.parametrize(
