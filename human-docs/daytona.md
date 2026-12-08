@@ -13,8 +13,9 @@ checkpoints on a Daytona volume or push them to the Hub.
 
 ## Prerequisites
 
-1. A Daytona API key and GPU credits on the account (Wallet page of the
-   dashboard). On-demand GPU sandboxes need credits.
+1. A Daytona API key allowed to create snapshots, volumes and sandboxes, and
+   GPU credits on the account (Wallet page of the dashboard). On-demand GPU
+   sandboxes need credits.
 2. The Daytona SDK on your machine, not in the Halo image:
 
    ```bash
@@ -49,7 +50,7 @@ daytona.v0.snapshot.create(
     CreateSnapshotParams(
         name="halo-blackwell-1.3.0-8gpu",
         image="public.ecr.aws/whitecircle/halo:blackwell-1.3.0",
-        resources=Resources(cpu=64, memory=1024, disk=1024, gpu=8, gpu_type=GpuType.B200),
+        resources=Resources(cpu=64, memory=1024, disk=1024, gpu=8, gpu_type=GpuType.B300),
     ),
     on_logs=print,
 )
@@ -64,6 +65,7 @@ Save `train_halo_daytona.py`:
 ```python
 import os
 import time
+import uuid
 
 from daytona import Daytona
 from daytona.v0 import CreateSandboxFromSnapshotParams, SessionExecuteRequest, VolumeMount
@@ -75,28 +77,35 @@ while volume.state != "ready":
     time.sleep(1)
     volume = daytona.v0.volume.get("halo-runs")
 
-sandbox = daytona.v0.create(
-    CreateSandboxFromSnapshotParams(
-        snapshot="halo-blackwell-1.3.0-8gpu",
-        # A training job makes no toolbox calls, and auto-stop would stop it after
-        # the default 15 idle minutes; on a GPU sandbox, stop deletes it.
-        auto_stop_interval=0,
-        # Daytona refuses a GPU sandbox that is not deleted when it stops.
-        auto_delete_interval=0,
-        # The TTL bounds what a forgotten sandbox costs.
-        ttl_minutes=12 * 60,
-        env_vars={
-            "HF_TOKEN": os.environ["HF_TOKEN"],
-            "PYTHONPATH": "/workspace",
-            "HF_HOME": "/root/halo/hf",
-            "HF_DATASETS_CACHE": "/root/halo/hf/datasets",
-            "TMPDIR": "/root/halo/tmp",
-            "HALO_DATA_ROOT": "/root/halo",
-        },
-        volumes=[VolumeMount(volume_id=volume.id, mount_path="/mnt/halo")],
-    ),
-    timeout=0,  # an on-demand GPU sandbox waits for free capacity
-)
+name = f"halo-sft-{uuid.uuid4().hex[:8]}"
+try:
+    sandbox = daytona.v0.create(
+        CreateSandboxFromSnapshotParams(
+            name=name,
+            snapshot="halo-blackwell-1.3.0-8gpu",
+            # A training job makes no toolbox calls, and auto-stop would stop it after
+            # the default 15 idle minutes; on a GPU sandbox, stop deletes it.
+            auto_stop_interval=0,
+            # Daytona refuses a GPU sandbox that is not deleted when it stops.
+            auto_delete_interval=0,
+            # The TTL bounds what a forgotten sandbox costs.
+            ttl_minutes=12 * 60,
+            env_vars={
+                "HF_TOKEN": os.environ["HF_TOKEN"],
+                "PYTHONPATH": "/workspace",
+                "HF_HOME": "/root/halo/hf",
+                "HF_DATASETS_CACHE": "/root/halo/hf/datasets",
+                "TMPDIR": "/root/halo/tmp",
+                "HALO_DATA_ROOT": "/root/halo",
+            },
+            volumes=[VolumeMount(volume_id=volume.id, mount_path="/mnt/halo")],
+        ),
+        timeout=0,  # an on-demand GPU sandbox waits for free capacity
+    )
+except Exception:
+    # The sandbox can exist although create raised, as when its wait gets a 502.
+    daytona.v0.get(name).delete()
+    raise
 print("sandbox", sandbox.id)
 try:
     print(sandbox.process.exec("nvidia-smi -L && df -h /dev/shm").result)
