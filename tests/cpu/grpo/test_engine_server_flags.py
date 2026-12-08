@@ -7,10 +7,14 @@ import ast
 import json
 import logging
 import threading
+import types
 
 import pytest
 from huggingface_hub import constants
+from transformers import Qwen4ExpTextConfig, Qwen4MoeTextConfig
 
+import scripts.training.grpo.environmental as environmental_script
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES, QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import QWEN4_EXP
 from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_group_servers, verify_server_flags
 from halo.weight_sync.clients.base import ServerFlags
@@ -125,15 +129,68 @@ def test_an_sglang_image_with_the_mix_up_patch_passes_for_a_family_that_needs_it
         server.close()
 
 
-def test_each_family_needs_exactly_the_patch_the_image_names():
-    """The client's requirement must be a name the image's patch table reports: Flash-Next's mix-up loader, and the
-    Llava processor every ``mistral3`` update clears."""
+def test_each_family_needs_exactly_the_patches_the_image_names():
+    """The client's requirements must be names the image's patch table reports: Flash-Next's mix-up loader, Qwen4's
+    release patch beside it, and the Llava processor every ``mistral3`` update clears."""
     patch_names = load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES
     assert {
-        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
-        "mistral3": "llava_selected_processor",
+        **dict.fromkeys(QWEN4_EXP_CLASSES.model_types, ("hyperconnection_mix_up",)),
+        **dict.fromkeys(QWEN4_MOE_CLASSES.model_types, ("hyperconnection_mix_up", "qwen4_moe_release")),
+        "mistral3": ("llava_selected_processor",),
     } == SGLangWeightSyncClient.REQUIRED_PATCHES
-    assert set(SGLangWeightSyncClient.REQUIRED_PATCHES.values()) <= set(patch_names)
+    assert set(QWEN4_EXP.model_types) <= SGLangWeightSyncClient.REQUIRED_PATCHES.keys()
+    assert {name for names in SGLangWeightSyncClient.REQUIRED_PATCHES.values() for name in names} <= set(patch_names)
+
+
+def test_a_qwen4_server_needs_the_release_patch_beside_the_mix_up_loader():
+    """An image with Flash-Next's patch alone serves no qwen4_moe, or, reading the release another way, decodes its
+    special reasoning and tool markers away; the image built from this tree reports both."""
+    needs = frozenset(SGLangWeightSyncClient.REQUIRED_PATCHES[Qwen4MoeTextConfig.model_type])
+    server = FakeSGLangServer()
+    try:
+        server.image_patches = ["hyperconnection_mix_up"]
+        with pytest.raises(ValueError, match="lacks the qwen4_moe_release patch") as refused:
+            _verify(server, SGLangWeightSyncClient, is_moe=True, patches=needs)
+        assert "decodes its special </think> and <tool_call> markers away" in str(refused.value)
+        assert "lacks the hyperconnection_mix_up patch" not in str(refused.value)
+        server.image_patches = list(load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES)
+        _verify(server, SGLangWeightSyncClient, is_moe=True, patches=needs)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    ("backend", "model_type", "patches"),
+    [
+        ("sglang", Qwen4MoeTextConfig.model_type, {"hyperconnection_mix_up", "qwen4_moe_release"}),
+        ("sglang", Qwen4ExpTextConfig.model_type, {"hyperconnection_mix_up"}),
+        ("vllm", Qwen4MoeTextConfig.model_type, set()),
+    ],
+    ids=["qwen4-sglang", "flash-next-sglang", "qwen4-vllm"],
+)
+def test_the_environmental_script_asks_the_server_for_every_patch_the_tower_needs(
+    monkeypatch, backend, model_type, patches
+):
+    """Read off the trained tower's config, every name a spelling needs, never one of them alone."""
+    monkeypatch.setattr(environmental_script, "efforts_by_level", lambda environment, **caps: {})
+    monkeypatch.setattr(environmental_script, "pushes_base", lambda model, adapter_sync: True)
+    model = types.SimpleNamespace(config=types.SimpleNamespace(model_type=model_type, num_experts=8))
+    async_config = types.SimpleNamespace(
+        rollout_backend=backend,
+        rollout_adapter_sync=False,
+        rollout_max_tokens=64,
+        rollout_max_thinking_tokens=None,
+        rollout_max_answer_tokens=None,
+        rollout_max_episode_tokens=None,
+        routing_replay="none",
+        train_on_sampled_tokens=False,
+        rollout_weight_precision="bf16",
+        score_centering_top_k=None,
+        reasoning_floor=0.0,
+    )
+    environment = types.SimpleNamespace(carry_reasoning=False, get_tools_schema=list, TOOLS_ARRIVE_ON_RESET=False)
+    requirements = environmental_script.server_requirements(async_config, environment, model)
+    assert requirements.patches == patches
 
 
 # Ministral 3's llama-4 query scale start (``original_max_position_embeddings``).

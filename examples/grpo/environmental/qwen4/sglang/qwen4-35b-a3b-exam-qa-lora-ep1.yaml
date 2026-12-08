@@ -1,0 +1,95 @@
+# Experimental, NOT RUN. Environmental GRPO — Qwen4-35B-A3B (qwen4_moe) on WebInstruct-verified (exam QA, closed-book),
+# LoRA on the text tower's attention and GatedDeltaNet, one trainer GPU, against one SGLang server of the composite
+# release on another GPU of the same host. The push sends each tower tensor under the composite's name, LoRA merged into
+# it. This is the vLLM recipe (qwen4/vllm/) on SGLang; no GPU row has served Qwen4 from SGLang or trained against it.
+# See agent-docs/models/qwen4_exp.md#environment-grpo-on-sglang.
+# Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads
+# too, from halo:sglang-0.5.22 built from this tree (make build-sglang), on one GPU (the trainer refuses more ranks),
+# through docker-compose.sglang.yml with SGLANG_MODEL=<release dir> SGLANG_MODEL_DIR=<release dir> SGLANG_TP=1
+#   SGLANG_GPU_MEM=0.5 SGLANG_TOOL_PARSER=qwen3_coder SGLANG_REASONING_PARSER=qwen3 (auto reads no template: the root
+#   tokenizer carries none) and SGLANG_EXTRA_ARGS holding --tokenizer-path <release dir>/tokenizer-compat
+#   --json-model-override-args '{"language_model_only": true}' --context-length 8192, single quotes included (SGLang
+#   refuses --language-model-only for this class); the compose file passes --moe-runner-backend triton and
+#   NCCL_CUMEM_ENABLE=1.
+# Launch: CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/environmental.py <this config> \
+#   --model_name_or_path=<release dir>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen4-35B-A3B  # at launch, the local release directory the server serves
+text_only_model: true                   # the multimodal class is refused for training
+tokenizer_subfolder: tokenizer-compat   # the root tokenizer is remote code; this one is transformers' own
+attn_implementation: sdpa               # the class declares no flash support
+moe_balancing: none                     # the router is frozen, so there is no routing to balance
+
+# --- Environment ---
+environment_type: exam_qa
+max_turns: 1
+# The exam grader reads the last \boxed{}; under the class's own prompt Qwen4 wrote out its working and scored 0.
+environment_kwargs:
+  system_prompt: >-
+    You are taking an exam. Answer the question.
+
+    End your reply with the final answer alone inside \boxed{}: one number (a unit may follow it), one choice
+    letter, Yes or No, True or False, or a short expression or phrase. Put plain text in the box: no working, no
+    second form of the answer and no LaTeX command such as \text{}.
+
+# --- Ray Workers ---
+rollout_actor_budget: 8
+
+# --- Rollout server (SGLang) ---
+rollout_backend: sglang
+rollout_server_configs:
+- url: "http://localhost:30000"
+  group_port: 51216
+request_timeout: 900.0
+
+# --- Rollout Generation ---
+rollout_temperature: 1.0
+rollout_max_tokens: 4096  # the compat template thinks at high effort: on vLLM at 768, 14 of 16 episodes stopped at the cap
+
+# --- Prefetch ---
+enable_prefetch: false  # one server, so each round rolls out, then trains on-policy
+
+# --- Dataset ---
+dataset:
+- TIGER-Lab/WebInstruct-verified
+test_size: 0.01
+prompt_field: question
+
+# --- GRPO ---
+num_generations: 4
+beta: 0.0  # KL-free; a non-zero beta scores the reference as the policy with its adapters off
+epsilon: 0.2
+scale_rewards: batch
+
+# --- Training ---
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 8
+max_steps: 200
+learning_rate: 1.0e-05
+lr_scheduler_type: constant
+use_chunked_grpo_logprobs: true  # about 248k vocab
+gradient_checkpointing_kwargs:
+  use_reentrant: true            # a MoE runs reentrant GC (the trainer force-promotes false)
+
+# --- LoRA (the default r=16, alpha 32): attention and GatedDeltaNet via PEFT ---
+use_peft: true
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj_qkv
+- in_proj_z
+- out_proj
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-qwen4-35b-a3b-exam-qa-lora-ep1-sglang
+save_steps: 50
+save_total_limit: 2
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_completions: true
+num_completions_to_print: 2

@@ -209,7 +209,7 @@ address differs per server.
 ## Shipped recipes
 
 `examples/grpo/environmental/<family>/<backend>/`: `gemma4`, `gptoss` and `qwen3_5`, each with `vllm/` and `sglang/`
-(`sglang/` ships ep1 files only), plus `inkling2/vllm/`, `qwen4_exp/vllm/`, `qwen4/vllm/` and the dense
+(`sglang/` ships ep1 files only), plus `inkling2/vllm/`, `qwen4_exp/vllm/`, `qwen4/{vllm,sglang}/` and the dense
 `muse_glimmer/{vllm,sglang}/`. In a filename, `-lora-` / `-full-` is
 the adapter and `-ep<N>` the expert distribution (`-ep1` none, otherwise an N-rank DeepEP group: 2, 4 or 8; a dense
 recipe carries none). Each

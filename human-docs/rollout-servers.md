@@ -51,7 +51,12 @@ To serve Qwen4-35B-A3B, point the server at a local copy of the release and add
 `--tokenizer <release>/tokenizer-compat --limit-mm-per-prompt '{"image":0,"video":0}'`
 through `VLLM_EXTRA_ARGS`, at `VLLM_TP=1`. The root tokenizer carries no chat template,
 and the trainer takes a server on one GPU alone, the only shape a push into it has run
-on ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
+on ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). On SGLang,
+which no GPU run has served it from yet, add `--tokenizer-path <release>/tokenizer-compat
+--json-model-override-args '{"language_model_only": true}'` through `SGLANG_EXTRA_ARGS`
+(`--language-model-only` stops SGLang at start for this model), with `SGLANG_TP=1`,
+`SGLANG_TOOL_PARSER=qwen3_coder` and `SGLANG_REASONING_PARSER=qwen3`
+([Qwen4 on SGLang](../agent-docs/models/qwen4_exp.md#environment-grpo-on-sglang) ↗).
 
 ### Tool parsers
 

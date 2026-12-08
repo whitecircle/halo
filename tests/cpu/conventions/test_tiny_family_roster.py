@@ -287,12 +287,17 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
         ("qwen4_moe_text", "vllm"),
+        ("qwen4_moe_text", "sglang"),
     }
     for backend in rollout_backends():
         refused = resolve_weight_sync_client(backend).UNSERVABLE_MODEL_TYPES
         served = {row.family for row, _ in rows if row.backend == backend}
+        # A reach row repeats a family's rounds name by name; it stands in for neither plain EP shape.
+        shapes = {(row.family, row.ep_size) for row, _ in rows if row.backend == backend and not row.reach}
         for family in syncable_moe_families():
             assert (family in served) == (family not in refused), (family, backend)
+            if family not in refused:
+                assert {(family, 1), (family, 2)} <= shapes, (family, backend)
     for row, markers in rows:
         assert f"{row.backend}_server" in markers, f"{row} would run with no {row.backend} server gate"
 

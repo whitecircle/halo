@@ -111,7 +111,7 @@ learning_rate: 1.0e-06
 `examples/grpo/environmental/environmental-grpo-template.yaml` is the annotated starting point. GPT-OSS,
 Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer ship recipes under
 `examples/grpo/environmental/<family>/{vllm,sglang}/`; the MoE recipes on SGLang are `ep1` only, and
-Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 have vLLM recipes only.
+Qwen3.8-Flash-Next and Inkling 2 have vLLM recipes only. Qwen4-35B-A3B's SGLang recipe has not run.
 
 Qwen4's recipe is experimental. Qwen4 writes out its working, and the exam grader scores such a reply as
 wrong, so the recipe asks for the final answer alone in `\boxed{}`. It ran for 24 steps: every step had

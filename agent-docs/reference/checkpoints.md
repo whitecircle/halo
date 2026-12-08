@@ -326,8 +326,9 @@ no rewrite (its EP-gathered save lands in the hub's per-layer-stacked `moe.*` na
 SGLang 0.5.22 reads each family's hub layout through its own per-family loader, so the same un-fuse rule
 applies there, Cohere2 MoE and DeepSeek-V4 included. Their loaders drop the fused pair without an error, and a
 DeepSeek-V4 export is unverified there even after the rewrite. SGLang's LFM-2 loader also takes the fused pair. SGLang
-registers no class for Mistral4, Ring's architecture, Muse Spark or Qwen4-35B-A3B, and its Zaya loader reads a
-per-expert layout the gathered export does not carry.
+registers no class for Mistral4, Ring's architecture or Muse Spark, and its Zaya loader reads a per-expert layout the
+gathered export does not carry. Halo's SGLang image reads Qwen4-35B-A3B's composite as Flash-Next's, as the vLLM image
+does ([Qwen4 on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang)).
 
 Under `frozen_quantized_experts` a run writes no full-model export: its frozen EP layers refuse every gather,
 merged save and weight sync, so the run saves adapters ([Frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
@@ -344,7 +345,7 @@ Every writer (the gathered and EP saves, the base-Trainer save, the weight sync,
 `save_full_checkpoint`) reverts the load's conversions minus that strip (`save_pretrained_layout`), so the
 export stores `model.*` under its `*_text` config; `reattach_vision_tower.py` restores the multimodal
 layout ([Qwen3.5/3.6](../models/qwen3_5.md)). A tower its engine serves only inside the
-composite, as vLLM serves Qwen4's, is pushed under the composite's names ([Construction gates](../infrastructure/rollout-servers.md#construction-gates)). A family whose composite keeps its text tower elsewhere declares where
+composite, as both engines serve Qwen4's, is pushed under the composite's names ([Construction gates](../infrastructure/rollout-servers.md#construction-gates)). A family whose composite keeps its text tower elsewhere declares where
 (`text_only_layout`, [Adding a model](../models/adding-a-model.md#text-only-load-of-a-composite)).
 
 ### LoRA adapters on vLLM

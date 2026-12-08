@@ -619,9 +619,11 @@ model load and the server preflights:
   the backends the spec lists in `adapter_sync_backends` ([Adapter sync](#adapter-sync)).
 - **A text tower the push does not reach.** A `text_only_model` load of a composite pushes the tower's own names
   (`model.layers.*`), which the composite the server loads never maps. It passes only where the engine serves that
-  tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on vLLM), and then the push
-  spells each name as the composite does. Such a tower is admitted from the trainers that set
-  `VALIDATED_COMPOSITE_PUSH` (online GRPO, SDPG and environment GRPO), without `rollout_adapter_sync`
+  tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on both engines), and then the
+  push spells each name as the composite does. Such a tower is admitted from the trainers that set
+  `VALIDATED_COMPOSITE_PUSH` (environment GRPO, and online GRPO and SDPG, which push to vLLM alone), without
+  `rollout_adapter_sync`, and without an environment GRPO field the engine's client lists in
+  `COMPOSITE_SERVED_UNVALIDATED_FIELDS` (SGLang's: `routing_replay` and `rollout_max_answer_tokens`)
   ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). A `text_only_model` run whose `config.json` no rank can
   read is refused too.
 - **A stock module tree no engine layout covers**, in three cases:
@@ -672,7 +674,7 @@ server that does not answer is logged as unread.
 |---|---|
 | A server off Halo's image (no `VLLM_HALO_PATCHES` in `vllm_env`, or one naming a build neither vLLM tag pins; no `halo_patches` on SGLang) | Upstream takes the same routes at the same version, with none of the patches: experts revert behind a `200`. Each client also refuses it at group formation; serving-only use without a sync stays free |
 | A vLLM server on the other tag: Inkling 2 on `halo:vllm-0.32.0`, any other family on `halo:vllm-0.34.0rc1.dev1133` (`FAMILY_IMAGES` on the client) | The release has no Inkling 2 model, and no other family has run on the Inkling 2 build. The refusal names the tag and the `make` target that serve the family |
-| A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged and part of the model keeps serving launch weights, or, for `mistral3` on SGLang, every push answers `500` |
+| A server whose image lacks a patch the served family needs (`REQUIRED_PATCHES` on the client against the `halo_patches` names; an image that reports only its identity has none) | A push is acknowledged and part of the model keeps serving launch weights; for `mistral3` on SGLang every push answers `500`, and Qwen4 on SGLang decodes its reasoning and tool markers away |
 | A vLLM server launched without `--config-format mistral` and with a window past the trained tower's llama-4 scale start (`original_max_position_embeddings`: 16,384 on Ministral 3) | On a `config.json` vLLM applies no llama-4 query scale, and `/server_info` does not show which route `auto` took, so every token past the start may be scored off-policy ([Dense mistral3 towers](#dense-mistral3-towers)) |
 | An SGLang server whose window reaches past a tower's scale start other than 16,384 (Devstral Small 2: 8,192) | SGLang 0.5.22 scales every `ministral3` tower from 16,384, so the trainer and it part from the earlier start ([Dense mistral3 towers](#dense-mistral3-towers)) |
 | A MoE on a backend other than `triton` | The auto backends repack expert weights and a push corrupts them |
@@ -744,7 +746,7 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | Laguna (`laguna`) | ✓ | ✗ | SGLang's `load_weights` asserts every routed-expert tensor of every sparse layer per call; vLLM's loader drops the exported balancing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
 | Step-3.7 (`step3p7`, `step3p5`) | ✓ | ✗ | `Step3p5ForCausalLM.load_weights` asserts full parameter coverage per call |
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
-| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✗ | SGLang registers no `qwen4_moe` class. vLLM serves the composite release through the image's source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: online and environment GRPO push the tower spelled as the composite ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) |
+| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✓ | Each image serves the composite release on Flash-Next's model through its source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: online and environment GRPO push the tower spelled as the composite on vLLM, environment GRPO on SGLang ([on vLLM](../models/qwen4_exp.md#environment-grpo-on-vllm); [on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang), where no GPU row has run) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
@@ -771,7 +773,7 @@ gpt-oss, Bailing, LFM-2): they `continue` before their `not found in params_dict
 update returns `200 OK`, so the engine keeps its launch experts under a synced router. The server
 tier's expert-only round catches it; the construction gate is the whole guard.
 
-Five SGLang 0.5.22 loader facts shape its image and client:
+Six SGLang 0.5.22 loader facts shape its image and client:
 
 - **Routers that cache a derived form.** Upstream, the Gemma 4 router folds `scale` into its norm once,
   behind a latch, so a synced `scale` never reaches routing. `docker/sglang/patches/patch_sglang.py`
@@ -784,6 +786,12 @@ Five SGLang 0.5.22 loader facts shape its image and client:
   weight a loader that writes it and rewrites the copy in place, since the copy is built at first use and never
   rebuilt, and reports `hyperconnection_mix_up` among the `halo_patches` names on `/server_info`. The family's
   `REQUIRED_PATCHES` entry makes the [startup preflight](#startup-preflight) refuse an image that lacks the name.
+- **No `qwen4_moe`.** 0.5.22's transformers (5.19.0) has no `qwen4_moe`, so Qwen4-35B-A3B's release does not parse.
+  The image reads a `qwen4_moe` `config.json` as the Qwen3.8-Flash-Next composite whose classes Qwen4's rename, under
+  Flash-Next's model types and architecture (`source_model_type` keeps the release's), and keeps special tokens in
+  every chat reply of the release, whose tokenizer marks `<think>` and `<tool_call>` special. It reports
+  `qwen4_moe_release`, which `REQUIRED_PATCHES` names for Qwen4 beside `hyperconnection_mix_up`
+  ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-sglang)).
 - **Fused a-projection halves.** The MLA loaders (GLM-4 MoE Lite) concatenate `q_a_proj` and
   `kv_a_proj_with_mqa` from a cache local to one `load_weights` call and drop a half that arrives alone.
   The client declares the pair (`CO_LOADED_PARAM_GROUPS`) and the chunker keeps it in one chunk; a
@@ -1068,7 +1076,9 @@ opens `<think>` in the generation prompt, and a parser that starts outside reaso
 
 Serve the Qwen3 2507 releases with `SGLANG_TOOL_PARSER=qwen25`, which ran on Qwen3-30B-A3B-Instruct-2507 (0.5.22 logs it
 as the old spelling of `qwen`), and Ling-mini-2.0 with `SGLANG_TOOL_PARSER=hermes`, the parser its rows ran on.
-GLM-5.3-Flash writes GLM-4.7's call format: serve it with `SGLANG_TOOL_PARSER=glm47`.
+GLM-5.3-Flash writes GLM-4.7's call format: serve it with `SGLANG_TOOL_PARSER=glm47`. `auto` reads the template off the
+model path's tokenizer, and Qwen4-35B-A3B's root tokenizer carries none, so serve it with `SGLANG_TOOL_PARSER=qwen3_coder`
+and `SGLANG_REASONING_PARSER=qwen3` ([Qwen4 on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang)).
 
 Sampling stays off any grammar. By upstream's code, `glm47`, the parser `auto` resolves on GLM-4.7, builds a
 full-assistant grammar for every tool-bearing request: the sampler masks tokens under it, the reported log-probs carry
@@ -1283,7 +1293,7 @@ Other checkpoints, async GRPO at 2 ranks:
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
 | Inkling-2-Small | on the 1.3.0 training image: attention and expert LoRA at EP=2 through adapter sync, 16 rounds each against `halo:vllm-0.34.0rc1.dev1133` at TP=2 ([Inkling 2](../models/inkling2.md#measured)) | refused |
-| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe, GatedDeltaNet targets included, on one trainer rank for 24 steps, 15 with a gradient; under the exam class's own prompt at one question a step, four steps at each of a 768- and a 4,096-token cap and a resume, none with a gradient | refused |
+| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe, GatedDeltaNet targets included, on one trainer rank for 24 steps, 15 with a gradient; under the exam class's own prompt at one question a step, four steps at each of a 768- and a 4,096-token cap and a resume, none with a gradient | - |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated
