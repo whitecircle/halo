@@ -122,7 +122,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Mistral4, Zaya, DeepSeek-V4, Ling 3.0 and Ring's linear checkpoints | No | No | No | |
 | GLM-5 Next | Yes | Yes | Not run | Not run: the weight-push test has rows for a tiny GLM-5 Next checkpoint on both engines, and none has run against a live server |
 | Qwen3.8-Flash-Next | Yes | Yes, from this repo's image only | Not run | On 1.3.0rc2, tiny composite checkpoints on both engines at two ranks: an exact weight push. No GRPO run on the release checkpoint |
-| Qwen4-35B-A3B | Environment GRPO on the text tower only, from this repo's image, experimental | No (SGLang registers no `qwen4_moe`) | No | On the 1.3.1 candidate, one server at TP=1: an exact weight push of a tiny composite at two ranks, a full push of the release, and LoRA environment GRPO on the release at `ep1` for four steps. Online GRPO, adapter sync, replay, thinking budgets and a server on more than one GPU are refused ([details](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗) |
+| Qwen4-35B-A3B | Environment GRPO on the text tower only, from this repo's image, experimental | No (SGLang registers no `qwen4_moe`) | No | On the 1.3.1 candidate, one server at TP=1: an exact weight push of a tiny composite at two ranks, a full push of the release, and LoRA environment GRPO on the release at `ep1`: four steps of the end-to-end test, and the shipped recipe for 24 steps, 15 of them with a gradient. Online GRPO, adapter sync, replay, thinking budgets and a server on more than one GPU are refused ([details](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗) |
 | Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Inkling-2-Small on this image, 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 rounds each; 5 steps per run carried gradients ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
 | Inkling-2-Mini | No: its spec lists no adapter-sync backend, as no engine run has served it | No | No | |
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
@@ -137,8 +137,11 @@ ports, weight sync and adapter sync: [Rollout Servers](rollout-servers.md). `rou
 
 A push of unchanged weights leaves the served log-probs bit-identical on every
 family that syncs except GLM-5 Next, on each engine that takes it (MoE at `ep1`
-and `ep2`, Qwen3.8-Flash-Next at `ep2`). Trainer
-and engine still disagree on identical weights. bf16 routing flips carry part of that
+and `ep2`, Qwen3.8-Flash-Next at `ep2`). Qwen4-35B-A3B's release is the exception
+past its 2,048-key sparse-attention budget: there the server does not repeat its own
+log-probs, so an unchanged push moves them as much as a plain repeat does.
+
+Trainer and engine still disagree on identical weights. bf16 routing flips carry part of that
 gap, and how much varies by family. On vLLM at `ep1`, before any update, one run per
 arm, `routing_replay: rollout` lowers the mean gap about 1.9× on gpt-oss-20b, 2.5× on
 Qwen3.6-35B-A3B and 1.2× on GLM-4.7-Flash, and `recompute` stays level with no replay.
