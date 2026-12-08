@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """A text tower its engine serves only inside its composite checkpoint (Qwen4's on vLLM) pushes every tensor under the
 name, and with the value, the composite's own push sends it. The gates admit that push from environment GRPO alone,
-refuse every other text-only load of a composite, and refuse each mode no engine run has trained it under."""
+refuse every other text-only load of a composite, and refuse routing replay, which no engine run has trained it under."""
 
 import json
 import os
@@ -369,22 +369,15 @@ def test_routing_replay_on_a_composite_served_tower_is_refused(routing_replay, c
     composite = _composite("qwen4_moe")
     checked = composite if config == "composite" else text_config(composite)
     with pytest.raises(ValueError, match=f"routing_replay: {routing_replay}"):
-        reject_unvalidated_composite_served_modes(checked, _run(routing_replay=routing_replay), thinking_cap=False)
-
-
-def test_a_thinking_budget_on_a_composite_served_tower_is_refused():
-    with pytest.raises(ValueError, match="a thinking budget"):
-        reject_unvalidated_composite_served_modes(_composite("qwen4_moe"), _run(), thinking_cap=True)
+        reject_unvalidated_composite_served_modes(checked, _run(routing_replay=routing_replay))
 
 
 def test_the_validated_route_passes_and_other_towers_keep_every_mode():
-    reject_unvalidated_composite_served_modes(_composite("qwen4_moe"), _run(), thinking_cap=False)
+    reject_unvalidated_composite_served_modes(_composite("qwen4_moe"), _run())
     for family in ("qwen4_exp", "qwen3_5_moe"):
-        reject_unvalidated_composite_served_modes(
-            _composite(family), _run(routing_replay="rollout"), thinking_cap=True
-        )
+        reject_unvalidated_composite_served_modes(_composite(family), _run(routing_replay="rollout"))
     reject_unvalidated_composite_served_modes(
-        _composite("qwen4_moe"), _run(backend="sglang", routing_replay="rollout"), thinking_cap=True
+        _composite("qwen4_moe"), _run(backend="sglang", routing_replay="rollout")
     )
     assert not is_composite_served(_composite("qwen4_moe"), "sglang")
 

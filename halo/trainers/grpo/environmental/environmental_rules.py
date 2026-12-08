@@ -422,20 +422,14 @@ def reject_unsupported_routing_replay(
         )
 
 
-def reject_unvalidated_composite_served_modes(config, async_config, *, thinking_cap: bool) -> None:
-    """Refuses, for a text tower its engine serves only inside its composite (:func:`is_composite_served`), each mode no
-    engine run has trained it under: routing replay, whose rows no run has read back from that server (R3) or replayed
-    through the tower (R2), and a thinking budget, which no run has had that server force to a close."""
-    if not is_composite_served(config, async_config.rollout_backend):
+def reject_unvalidated_composite_served_modes(config, async_config) -> None:
+    """Refuses routing replay for a text tower its engine serves only inside its composite (:func:`is_composite_served`):
+    no run has read its rows back from that server (R3) or replayed them through the tower (R2)."""
+    if async_config.routing_replay == "none" or not is_composite_served(config, async_config.rollout_backend):
         return
-    modes = [f"routing_replay: {async_config.routing_replay}"] if async_config.routing_replay != "none" else []
-    if thinking_cap:
-        modes.append("a thinking budget (rollout_max_thinking_tokens, or rollout_max_answer_tokens)")
-    if modes:
-        raise ValueError(
-            f"model_type {sorted(config_model_types(config))} trains a text tower its rollout_backend="
-            f"{async_config.rollout_backend!r} server holds only inside the composite checkpoint, and environment GRPO "
-            f"on it has run with neither routing replay nor a thinking budget, so {' and '.join(modes)} would train "
-            f"through a path no run has checked. Set routing_replay: none, and leave rollout_max_thinking_tokens and "
-            f"rollout_max_answer_tokens unset."
-        )
+    raise ValueError(
+        f"model_type {sorted(config_model_types(config))} trains a text tower its rollout_backend="
+        f"{async_config.rollout_backend!r} server holds only inside the composite checkpoint, and environment GRPO on "
+        f"it has run without routing replay, so routing_replay: {async_config.routing_replay} would train through a "
+        f"path no run has checked. Set routing_replay: none."
+    )

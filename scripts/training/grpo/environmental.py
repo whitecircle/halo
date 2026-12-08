@@ -444,9 +444,7 @@ def main():
         text_only_model=args.text_only_model,
         validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
     )
-    reject_unvalidated_composite_served_modes(
-        checkpoint_config, async_config, thinking_cap=has_thinking_cap(resolve_run_efforts(async_config, probe_env))
-    )
+    reject_unvalidated_composite_served_modes(checkpoint_config, async_config)
 
     # The trainer gets dataset_presharded so it does not re-shard a per-rank load.
     ds, dataset_presharded = load_script_datasets(

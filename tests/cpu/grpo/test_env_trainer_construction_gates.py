@@ -102,9 +102,9 @@ def test_every_gate_is_still_called_from_the_trainers_init():
     assert not missing, f"DistributedAsyncEnvironmentalGRPOTrainer.__init__ no longer calls: {missing}"
 
 
-def test_the_trainer_hands_the_composite_modes_rule_its_policy_and_its_own_thinking_verdict():
+def test_the_trainer_hands_the_composite_modes_rule_its_policy():
     """The script's check reads the checkpoint config. A trainer built by hand, or from a config the probe missed, has
-    only this one, so a call handing it no config or a fixed verdict admits replay or a budget unchecked."""
+    only this one, so a call handing it no config admits replay unchecked."""
     (call,) = [
         node
         for node in ast.walk(_method_source("__init__"))
@@ -114,7 +114,7 @@ def test_the_trainer_hands_the_composite_modes_rule_its_policy_and_its_own_think
         "getattr(unwrap_framework_wrappers(self.model), 'config', None)",
         "self.async_config",
     ]
-    assert {k.arg: ast.unparse(k.value) for k in call.keywords} == {"thinking_cap": "self._any_episode_capped"}
+    assert not call.keywords
 
 
 @pytest.mark.parametrize("gate", ["reject_off_policy_mask_threshold", "reject_vespo_loss"])

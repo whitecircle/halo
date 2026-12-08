@@ -162,9 +162,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         reject_inert_reasoning_terms(self.async_config, self._rollout_env, self._level_reasoning_terms)
         self._configure_rollout_state()
         reject_unvalidated_composite_served_modes(
-            getattr(unwrap_framework_wrappers(self.model), "config", None),
-            self.async_config,
-            thinking_cap=self._any_episode_capped,
+            getattr(unwrap_framework_wrappers(self.model), "config", None), self.async_config
         )
         self._configure_importance_sampling()
         reject_unread_grpo_knobs(self.args)

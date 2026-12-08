@@ -118,14 +118,21 @@ def test_a_text_only_load_of_another_composite_is_refused_before_the_datasets(tm
         _run_with_everything_past_the_gate_failing(tmp_path, _ENVIRONMENTAL_TEXT_ONLY, config)
 
 
-@pytest.mark.parametrize(
-    "knob",
-    ["routing_replay: recompute\n", "routing_replay: rollout\n", "rollout_max_thinking_tokens: 256\n"],
-    ids=["r2", "r3", "thinking_budget"],
-)
+@pytest.mark.parametrize("knob", ["routing_replay: recompute\n", "routing_replay: rollout\n"], ids=["r2", "r3"])
 def test_a_mode_no_run_trained_qwen4_under_is_refused_before_the_datasets(tmp_path, knob):
     path, body = _ENVIRONMENTAL_TEXT_ONLY
-    with pytest.raises(ValueError, match="has run with neither routing replay nor a thinking budget"):
+    with pytest.raises(ValueError, match="has run without routing replay"):
+        _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
+
+
+@pytest.mark.parametrize(
+    "knob", ["rollout_max_thinking_tokens: 256\n", "rollout_max_answer_tokens: 256\n"], ids=["cap", "answer_room"]
+)
+def test_a_thinking_budget_takes_qwen4_on_vllm_past_the_gate(tmp_path, knob):
+    """The budget is the engine's and the trainer's alike for every family vLLM serves with a reasoning parser; the
+    composite-served push leaves it as it is."""
+    path, body = _ENVIRONMENTAL_TEXT_ONLY
+    with pytest.raises(AssertionError, match="went past the gate"):
         _run_with_everything_past_the_gate_failing(tmp_path, (path, f"{body}{knob}"), qwen4_moe_tiny_config())
 
 

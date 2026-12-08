@@ -621,7 +621,7 @@ model load and the server preflights:
   (`model.layers.*`), which the composite the server loads never maps. It passes only where the engine serves that
   tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on vLLM), and then the push
   spells each name as the composite does. Such a tower is admitted from environment GRPO alone, the trainer whose push
-  into one ran (`VALIDATED_COMPOSITE_PUSH`), without `rollout_adapter_sync`, routing replay or a thinking budget
+  into one ran (`VALIDATED_COMPOSITE_PUSH`), without `rollout_adapter_sync` or routing replay
   ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). A `text_only_model` run whose `config.json` no rank can
   read is refused too.
 - **A stock module tree no engine layout covers**, in three cases:
