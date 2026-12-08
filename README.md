@@ -44,14 +44,14 @@ On 8× B300, Halo 1.2.0 trains Qwen3.6-35B-A3B on packed 64k and 128k rows at 1.
 
 The Halo Competition runs Dec 1–13. There are tracks for making Halo faster on a model family and for post-training one on a task you pick, and best-use tracks from the partners and White Circle. The prizes are $400k ($250k of it in cash) and $5M in compute and API credits from OpenAI, Mistral, Nebius, Modal, Lovable and others ([details](https://whitecircle.com/halo/competition)).
 
-Participants work from the [`competition`](https://github.com/whitecircle/halo/tree/competition) branch, not from `main`. Its `competition/` folder holds the setup script, the submission manifest and a one-page description of the submission. Its `AGENTS.md` holds the rules a coding agent follows there, and its README is the participant's starting page. Set up once:
+Participants work from the [`competition`](https://github.com/whitecircle/halo/tree/competition) branch, not from `main`. Its `competition/` folder holds the setup script, the submission manifest, a one-page description of the submission and `relaxed_repeats.py`, which measures the rows with long launches at two repeats per side. Its `AGENTS.md` holds the rules a coding agent follows there, and its README is the participant's starting page. Set up once:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/whitecircle/halo/competition/competition/setup.sh -o setup.sh
 bash setup.sh
 ```
 
-The script forks Halo, creates your private copy and checks out a work branch that starts from `competition`. Every branch you submit from has to descend from it.
+The script creates your private copy and checks out a work branch that starts from `competition`. It also forks Halo into the public fork you hand your final code in through, at setup or on a later run. Every branch you submit from has to descend from `competition`.
 
 [CONTRIBUTING.md](CONTRIBUTING.md#halo-competition) says where Halo bugs and competition questions go
 during the competition.
@@ -72,7 +72,7 @@ during the competition.
 
 - SFT can train a release's MTP head. The multi-token-prediction head that ships for speculative decoding trains beside a fine-tune or over a frozen trunk ([MTP heads](agent-docs/optimization/mtp-heads.md)).
 
-- Performance optimizations are integrated. Halo includes DeepEP V2, FlashAttention 4, Liger, Grouped GEMM, padding-free and tree packing, AdamWBF16, and kernels for GLM-5 Next, with fallbacks for Blackwell, Hopper, and older GPUs.
+- Performance optimizations are integrated. Halo includes DeepEP V2, FlashAttention 4, Liger, Grouped GEMM, padding-free and tree packing, AdamWBF16, and family kernels for GLM-5 Next, DeepSeek-V4, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2, with fallbacks for Blackwell, Hopper, and older GPUs.
 
 - RL is asynchronous, with training and rollout serving in separate processes. Multi-turn environment rollouts run as Ray actors against vLLM or SGLang servers, and the trainer pushes updated weights to them over native NCCL. The training side stays plain Transformers, with no Megatron backend or veRL dependency. See [Async GRPO with Environments](human-docs/training-methods/async-grpo-environments.md).
 
