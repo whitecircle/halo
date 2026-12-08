@@ -26,6 +26,7 @@ DOCKERFILE = (REPO_ROOT / "Dockerfile.vllm").read_text(encoding="utf-8")
 MAKEFILE = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
 PATCHES_DIR = REPO_ROOT / "docker/vllm/patches"
 SPLIT_GUARD = "vllm_topp_split_guard_patch"
+QSA_ORDER = "patch_vllm_qsa_order"
 RELEASE, INKLING2_TAG = VLLMWeightSyncClient.IMAGE, VLLMWeightSyncClient.INKLING2_IMAGE
 PATCHES = "vllm_layerwise_reload_patch"
 
@@ -167,15 +168,21 @@ def test_a_trainer_dialing_another_server_than_the_one_on_its_port_names_its_ada
 
 
 def test_each_tag_carries_its_own_engine_specifics():
-    """The release pins Model Runner V2 and ships the split top-p guard; the Inkling 2 build has neither a V1 runner
-    nor the wiped row, and takes Inkling 2's source edits."""
+    """The release pins Model Runner V2, ships the split top-p guard and sorts Flash-Next's QSA block selection, with
+    the GPU check the docs name; the Inkling 2 build has neither a V1 runner nor the wiped row nor that model, and
+    takes Inkling 2's source edits."""
     release, inkling2 = _stage("server-release"), _stage("server-inkling2")
     shared = DOCKERFILE[DOCKERFILE.index("\nFROM server-${VLLM_ENGINE}\n") :]
     assert "ENV VLLM_USE_V2_MODEL_RUNNER=1" in release
     assert f"COPY docker/vllm/patches/{SPLIT_GUARD}.py /opt/vllm_patches/" in release
+    assert (
+        f"COPY docker/vllm/patches/{QSA_ORDER}.py docker/vllm/verify_qsa_selection_order.py /opt/halo/\n"
+        f"RUN python3 /opt/halo/{QSA_ORDER}.py\n"
+    ) in release
+    assert DOCKERFILE.count(f"RUN python3 /opt/halo/{QSA_ORDER}.py") == 1
     assert "RUN cd /opt/halo && python3 patch_vllm_inkling2.py" in inkling2
     for other in (inkling2, shared):
-        assert "VLLM_USE_V2_MODEL_RUNNER" not in other and SPLIT_GUARD not in other
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in other and SPLIT_GUARD not in other and QSA_ORDER not in other
     for other in (release, shared):
         assert "patch_vllm_inkling2" not in other
     assert _arg("VLLM_ENGINE") == "release", "a bare build is not the image every family is served from"

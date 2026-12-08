@@ -54,6 +54,11 @@ ENV VLLM_USE_V2_MODEL_RUNNER=1
 # `--verify`.
 COPY docker/vllm/patches/patch_vllm_qwen4.py /opt/halo/
 RUN python3 /opt/halo/patch_vllm_qwen4.py
+# Flash-Next's sparse attention (Qwen4's too) reads its selected key blocks in ascending order, so a request scored
+# alone repeats itself past the selection budget. The image keeps the GPU check:
+# docker run --gpus 1 --entrypoint python3 halo:vllm-0.32.0 /opt/halo/verify_qsa_selection_order.py
+COPY docker/vllm/patches/patch_vllm_qsa_order.py docker/vllm/verify_qsa_selection_order.py /opt/halo/
+RUN python3 /opt/halo/patch_vllm_qsa_order.py
 
 FROM patched-source AS server-inkling2
 

@@ -506,8 +506,14 @@ MoE backends. On `halo:vllm-0.32.0` alone, `docker/vllm/patches/patch_vllm_qwen4
 the config parser reads a `qwen4_moe` `config.json` as the Qwen3.8-Flash-Next composite whose classes Qwen4's rename,
 under Flash-Next's model types and architecture, and the registry takes `Qwen4MoeForConditionalGeneration` on that
 model. Every engine choice keyed on either name is then Flash-Next's, and its build fails once vLLM registers the
-released name itself. Each edit asserts its pre- and post-image; `python3 /opt/halo/patch_vllm_source.py --verify`
-(and `patch_vllm_qwen4.py --verify`) re-checks a running container.
+released name itself. On the same tag `docker/vllm/patches/patch_vllm_qsa_order.py` sorts each query's selected key
+blocks in Flash-Next's sparse attention (Qwen4 runs it too): both top-k kernels write a selection in arrival order,
+and the attention's online softmax sums it in that order, so without the sort identical requests differ once a query
+selects ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). Its build fails if a second top-k launch appears in
+the family's CUDA path, and `docker run --gpus 1 --entrypoint python3 halo:vllm-0.32.0
+/opt/halo/verify_qsa_selection_order.py` checks the order on a GPU. Each edit asserts its pre- and post-image;
+`python3 /opt/halo/patch_vllm_source.py --verify` (and `patch_vllm_qwen4.py --verify`, `patch_vllm_qsa_order.py
+--verify`) re-checks a running container.
 
 **Model Runner V2** is pinned on `halo:vllm-0.32.0` (`VLLM_USE_V2_MODEL_RUNNER=1`) and is the only runner the
 Inkling 2 build ships: it enforces thinking budgets, is the only
