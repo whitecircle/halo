@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Qwen4's released config and tiny release (``tests/common/qwen4_moe_release.json``) through Halo's loads: the config
 reads as transformers 5.26.0 reads it, the policy load places every text tensor of the release as stored and attaches
-the n-gram table from its shards, takes its tokenizer from ``tokenizer-compat``, and the loads Qwen4 cannot train
-through refuse before a weight is read."""
+the n-gram table from its shards, takes its tokenizer from ``tokenizer-compat``, and a quantized release is refused
+before a weight is read."""
 
 import json
 import shutil
@@ -13,7 +13,6 @@ import torch
 from transformers import AutoConfig, Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
 from halo.model_loading.parallel import loader
-from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from tests.common.qwen4_exp import ngram_table
 from tests.common.qwen4_moe import (
     COMPAT_WORDS,
@@ -92,12 +91,6 @@ def test_the_tokenizer_subfolder_reads_the_compat_tokenizer(release):
     _, tokenizer = load_tiny_release_policy(release, torch.float32)
     ids = tokenizer(" ".join(COMPAT_WORDS))["input_ids"]
     assert ids == list(range(2, 2 + len(COMPAT_WORDS))), "the root tokenizer loaded"
-
-
-def test_the_frozen_loader_refuses_the_release(release):
-    """A DPO reference or a distillation teacher loads the checkpoint's multimodal class."""
-    with pytest.raises(ValueError, match="text_only_model: true"):
-        load_frozen_auxiliary_model(str(release), dtype=torch.float32, trust_remote_code=False, download_tag=None)
 
 
 @pytest.mark.parametrize("dequantize", [False, True], ids=["as_released", "dequantize_true"])

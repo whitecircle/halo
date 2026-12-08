@@ -384,6 +384,7 @@ def _load_recording_order(monkeypatch, request_value) -> list[str]:
     monkeypatch.setattr(loader, "reject_unsupported_structure", lambda *args, **kwargs: None)
     monkeypatch.setattr(loader, "_dispatch_model_loading", lambda *args, **kwargs: order.append("trunk") or model)
     monkeypatch.setattr(loader, "attach_mtp_head", lambda *args, **kwargs: order.append("head"))
+    monkeypatch.setattr(loader, "reject_qwen4_composite_training", lambda *args, **kwargs: order.append("refusal"))
     monkeypatch.setattr(loader, "apply_run_model_policies", lambda *args, **kwargs: order.append("policies"))
     monkeypatch.setattr(loader, "warm_attention_kernels", lambda *args, **kwargs: order.append("warmup"))
     loader.load_distributed_model(
@@ -394,12 +395,12 @@ def _load_recording_order(monkeypatch, request_value) -> list[str]:
 
 def test_no_request_never_reaches_the_seam(monkeypatch):
     """At weight 0 the trunk's load runs its own path and nothing of the head's is called."""
-    assert _load_recording_order(monkeypatch, None) == ["trunk", "policies", "warmup"]
+    assert _load_recording_order(monkeypatch, None) == ["trunk", "refusal", "policies", "warmup"]
 
 
 def test_a_request_attaches_right_after_the_trunk_and_before_the_walks_over_its_modules(monkeypatch):
     request = MtpHeadRequest(MtpObjective(weight=1.0))
-    assert _load_recording_order(monkeypatch, request) == ["trunk", "head", "policies", "warmup"]
+    assert _load_recording_order(monkeypatch, request) == ["trunk", "head", "refusal", "policies", "warmup"]
 
 
 @pytest.mark.parametrize("name", sorted(MTP_TINY_FAMILIES))

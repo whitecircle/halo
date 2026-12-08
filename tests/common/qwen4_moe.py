@@ -1,14 +1,17 @@
 """The tiny Qwen4 (``qwen4_moe``) the Qwen4 tests share: Flash-Next's tiny towers under Qwen4's config classes, and the
 recorded tiny release (``tests/common/qwen4_moe_release.py``) with the policy load, rows and QSA key sets Halo's side
-reads off it."""
+reads off it, and the entry-script runs that hold a frozen copy of it."""
 
 import contextlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import yaml
+from datasets import Dataset, DatasetDict, Image, Sequence
 from transformers import PreTrainedModel, PreTrainedTokenizerBase, Qwen4MoeConfig
 
 from halo.model_loading.finalization import finalize_loaded_model
@@ -29,6 +32,87 @@ COMPAT_CHAT_TEMPLATE = "{% for message in messages %}{{ message['role'] }} {{ me
 ROOT_WORDS = ("remote", "processor")
 # What the text-only class names a composite key: its text tower moves to the root.
 TEXT_TOWER_PREFIX = "model.language_model."
+# The recorded rows a frozen copy is compared on beside the policy.
+FROZEN_COPY_ROWS = ("single", "right_padded", "left_padded", "packed")
+# The sums a frozen-copy run trains on, every word of them in ``COMPAT_WORDS``; the last two rows are the test split.
+_FROZEN_COPY_SUMS = tuple((i, 2 * i) for i in range(12))
+_FROZEN_COPY_TRAIN_ROWS = 10
+# The row cap of every frozen-copy method but offline GRPO, which caps the prompt and the completion apart.
+_FROZEN_COPY_MAX_LENGTH = {"max_length": 48}
+# Every frozen-copy run's fields on the release: the text-tower policy and its tokenizer, the family's SDPA, one logged
+# step per optimizer step.
+FROZEN_COPY_RUN_FIELDS = {
+    "text_only_model": True,
+    "tokenizer_subfolder": RELEASE_TOKENIZER_SUBFOLDER,
+    "attn_implementation": "sdpa",
+    "per_device_train_batch_size": 2,
+    "learning_rate": 1e-3,
+    "lr_scheduler_type": "constant",
+    "logging_steps": 1,
+    "save_strategy": "steps",
+    "use_liger_kernel": False,
+    "gradient_checkpointing": False,
+    "report_to": "none",
+    "seed": 42,
+    "moe_balancing": "none",
+}
+
+
+@dataclass(frozen=True)
+class FrozenCopyRun:
+    """One entry script's run holding a frozen copy of the release: its ``halo launch`` name, rows and fields, the
+    metrics a frozen copy scoring what the policy scores logs as 0 at the first step, and the fields naming the
+    release."""
+
+    method: str
+    rows: str
+    fields: dict
+    zero_metrics: tuple[str, ...]
+    release_fields: tuple[str, ...] = field(default=("model_name_or_path",))
+
+
+FROZEN_COPY_RUNS = {
+    "dpo_live_reference": FrozenCopyRun(
+        "preference/dpo", "pairs", {"beta": 0.1, **_FROZEN_COPY_MAX_LENGTH}, ("rewards/chosen", "rewards/rejected")
+    ),
+    "dpo_precomputed_reference": FrozenCopyRun(
+        "preference/dpo",
+        "pairs",
+        {"beta": 0.1, "precompute_ref_log_probs": True, **_FROZEN_COPY_MAX_LENGTH},
+        ("rewards/chosen", "rewards/rejected"),
+    ),
+    "kto_live_reference": FrozenCopyRun(
+        "preference/kto", "unpaired", {"beta": 0.1, **_FROZEN_COPY_MAX_LENGTH}, ("kl",)
+    ),
+    "qwen4_teacher_qwen4_student": FrozenCopyRun(
+        "distillation/teacher-distill",
+        "messages",
+        {
+            "teacher_tokenizer_subfolder": RELEASE_TOKENIZER_SUBFOLDER,
+            "train_on_completions_only": False,
+            **_FROZEN_COPY_MAX_LENGTH,
+        },
+        ("distillation_loss",),
+        release_fields=("model_name_or_path", "teacher_model"),
+    ),
+    "self_distill_reference": FrozenCopyRun(
+        "distillation/self-distill",
+        "prompt",
+        {
+            "reference_kl_coef": 0.5,
+            "sdpg_beta_base": 0.0,
+            "train_on_completions_only": False,
+            **_FROZEN_COPY_MAX_LENGTH,
+        },
+        ("reference_kl",),
+    ),
+    "offline_grpo_run_start_kl": FrozenCopyRun(
+        "grpo/offline",
+        "graded",
+        {"kl_beta": 0.1, "max_prompt_length": 24, "max_completion_length": 8},
+        ("positive/kl_max", "negative/kl_max"),
+    ),
+}
 
 
 def qwen4_moe_tiny_config(**text_overrides) -> Qwen4MoeConfig:
@@ -52,10 +136,11 @@ def build_tiny_qwen4_release(directory: Path) -> Path:
 
 
 def load_tiny_release_policy(
-    directory: Path, dtype: torch.dtype, **kwargs
+    directory: Path, dtype: torch.dtype, *, device: int | str = "cpu", **kwargs
 ) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
-    """The policy load a training script runs, on the CPU: the composite's text tower and the compat tokenizer."""
-    with patch.object(loader, "get_local_rank", lambda: "cpu"):
+    """The policy load a training script runs, on ``device`` (a GPU's index, or the CPU): the composite's text tower
+    and the compat tokenizer."""
+    with patch.object(loader, "get_local_rank", lambda: device):
         return loader.load_distributed_model(
             str(directory),
             parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1, use_grouped_gemm=False),
@@ -102,6 +187,64 @@ def text_export_problems(directory: Path) -> list[str]:
     return problems
 
 
+def _turn(role: str, content: str) -> dict:
+    return {"role": role, "content": content}
+
+
+def _question(i: int) -> list[dict]:
+    return [_turn("user", f"What is {i} + {i} ?")]
+
+
+def frozen_copy_rows(kind: str, *, images: Callable[[int], list] | None = None) -> DatasetDict:
+    """The sums as ``kind`` rows: preference ``pairs``, ``unpaired`` KTO rows, ``graded`` offline GRPO completions, or
+    conversations under the column ``kind``; ``images`` gives each row the images of its sum's index."""
+    if kind == "pairs":
+        rows = [
+            {"prompt": _question(i), "chosen": [_turn("assistant", str(s))], "rejected": [_turn("assistant", "0")]}
+            for i, s in _FROZEN_COPY_SUMS
+        ]
+    elif kind == "unpaired":
+        rows = [
+            {"prompt": _question(i), "completion": [_turn("assistant", str(s if i % 2 else 0))], "label": bool(i % 2)}
+            for i, s in _FROZEN_COPY_SUMS
+        ]
+    elif kind == "graded":
+        rows = [
+            {
+                "prompt": _question(i),
+                "completions": [[_turn("assistant", str(s))], [_turn("assistant", "0")]],
+                "rewards": [1.0, 0.0],
+            }
+            for i, s in _FROZEN_COPY_SUMS
+        ]
+    else:
+        rows = [{kind: [*_question(i), _turn("assistant", str(s))], "answer": str(s)} for i, s in _FROZEN_COPY_SUMS]
+    if images is not None:
+        rows = [{**row, "images": images(i)} for row, (i, _) in zip(rows, _FROZEN_COPY_SUMS, strict=True)]
+    splits = {"train": rows[:_FROZEN_COPY_TRAIN_ROWS], "test": rows[_FROZEN_COPY_TRAIN_ROWS:]}
+    built = {name: Dataset.from_list(split) for name, split in splits.items()}
+    if images is not None:
+        built = {name: split.cast_column("images", Sequence(Image())) for name, split in built.items()}
+    return DatasetDict(built)
+
+
+def write_frozen_copy_config(run: FrozenCopyRun, release: Path, scratch: Path, **fields) -> Path:
+    """``run``'s config on ``release``, its rows saved under ``scratch``, with ``fields`` over the shared ones; the run
+    writes ``scratch / "run"``."""
+    frozen_copy_rows(run.rows).save_to_disk(scratch / "rows")
+    config = {
+        **FROZEN_COPY_RUN_FIELDS,
+        **run.fields,
+        **fields,
+        **dict.fromkeys(run.release_fields, str(release)),
+        "dataset": str(scratch / "rows"),
+        "output_dir": str(scratch / "run"),
+    }
+    path = scratch / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
 def release_row(name: str) -> dict[str, torch.Tensor]:
     return {key: torch.tensor(values) for key, values in load_record()["rows"][name].items()}
 
@@ -125,6 +268,21 @@ def packed_release_row(config, *, cu_seq_lens: bool = True) -> dict[str, torch.T
         "labels": labels,
         **packed_markers(config, positions, cu_seq_lens=cu_seq_lens),
     }
+
+
+def frozen_copy_logit_mismatches(policy: PreTrainedModel, frozen: PreTrainedModel) -> list[str]:
+    """The rows of :data:`FROZEN_COPY_ROWS` on which ``frozen``, on ``policy``'s device, scores other logits than
+    ``policy``, both under ``no_grad``: none where the composite's text path runs what the text tower runs."""
+    device = next(policy.parameters()).device
+    rows = {name: release_row(name) for name in FROZEN_COPY_ROWS if name != "packed"}
+    rows["packed"] = {key: value for key, value in packed_release_row(policy.config).items() if key != "labels"}
+    mismatched = []
+    with torch.no_grad():
+        for name, row in rows.items():
+            row = {key: value.to(device) if isinstance(value, torch.Tensor) else value for key, value in row.items()}
+            if not torch.equal(frozen(**row, use_cache=False).logits, policy(**row, use_cache=False).logits):
+                mismatched.append(name)
+    return mismatched
 
 
 @contextlib.contextmanager

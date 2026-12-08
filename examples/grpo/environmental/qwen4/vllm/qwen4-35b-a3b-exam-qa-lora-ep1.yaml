@@ -61,7 +61,7 @@ prompt_field: question
 
 # --- GRPO ---
 num_generations: 4
-beta: 0.0  # a KL reference loads the multimodal class, which is refused
+beta: 0.0  # KL-free, as measured above; a non-zero beta scores the reference as the policy with its adapters off
 epsilon: 0.2
 scale_rewards: batch
 

@@ -98,16 +98,16 @@ def reject_quantized_flash_next(config) -> None:
 
 
 def reject_qwen4_composite_training(model: nn.Module) -> None:
-    """Refuse a loaded model holding Qwen4's vision tower while :data:`COMPOSITE_TRAINING_REFUSAL` stands."""
+    """Refuse a policy holding Qwen4's vision tower while :data:`COMPOSITE_TRAINING_REFUSAL` stands. A frozen
+    reference or teacher trains nothing, so it may load the composite, whose forward on text rows is the tower's."""
     if COMPOSITE_TRAINING_REFUSAL is None or not any(
         isinstance(module, QWEN4_MOE_CLASSES.vision) for module in model.modules()
     ):
         return
     raise ValueError(
         f"Qwen4 (model_type qwen4_moe) loads for training only through its text tower: {COMPOSITE_TRAINING_REFUSAL}. "
-        f"Set text_only_model: true for the policy; a frozen reference or teacher, which loads the checkpoint's "
-        f"multimodal class, is refused too. reattach_vision_tower.py restores the vision tower and the MTP head on "
-        f"an export."
+        f"Set text_only_model: true for the policy. reattach_vision_tower.py restores the vision tower and the MTP "
+        f"head on an export."
     )
 
 

@@ -694,6 +694,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_cudnn_sdpa_hopper_guard.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_relative_flex.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_block_residual.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
+    "models/test_qwen4_frozen_copy_logits.py": TestSpec(
+        nproc=1, markers=("gpu", "full", "1gpu", "moe", *_family_markers(("qwen4_moe_text",))), timeout=600
+    ),
     "kernels/test_weight_sync_param_buffer_cuda.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stage_once.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "kernels/test_weight_sync_stream_safety.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
@@ -2547,6 +2550,24 @@ MANIFEST: dict[str, TestSpec] = {
                 ),
                 markers=("gpu", "full", "2gpu", "qwen3"),
             ),
+        ),
+        timeout=1500,
+        launcher="python",
+    ),
+    # A row per run of FROZEN_COPY_RUNS (tests/common/qwen4_moe.py); test_qwen4_moe_frozen_copies.py holds them to it.
+    "trainers/other/test_qwen4_frozen_copies.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "moe", *_family_markers(("qwen4_moe_text",))),
+        args_matrix=tuple(
+            f"--run {run}"
+            for run in (
+                "dpo_live_reference",
+                "dpo_precomputed_reference",
+                "kto_live_reference",
+                "offline_grpo_run_start_kl",
+                "qwen4_teacher_qwen4_student",
+                "self_distill_reference",
+            )
         ),
         timeout=1500,
         launcher="python",

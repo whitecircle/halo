@@ -147,13 +147,15 @@ def test_flash_nexts_patches_leave_qwen4s_classes_stock_and_the_verifier_names_t
 
 
 def test_the_composite_is_refused_for_training_and_the_text_tower_is_not(monkeypatch):
+    """The policy load refuses the composite; the run policies every load takes, a frozen copy's included, do not."""
     config = qwen4_moe_tiny_config()
     apply_family_patches(config, "sdpa")
     composite = AutoModelForImageTextToText.from_config(config)
     with pytest.raises(ValueError, match="text_only_model: true"):
-        apply_run_model_policies(
-            composite, composite.config, sinks_policy=SinksPolicy.NEUTRALIZED, attn_implementation="sdpa"
-        )
+        reject_qwen4_composite_training(composite)
+    apply_run_model_policies(
+        composite, composite.config, sinks_policy=SinksPolicy.NEUTRALIZED, attn_implementation="sdpa"
+    )
     reject_qwen4_composite_training(AutoModelForCausalLM.from_config(config))
     reject_qwen4_composite_training(qwen4_exp_modeling.Qwen4ExpForConditionalGeneration(_flash_next_config()))
     monkeypatch.setattr(releases, "COMPOSITE_TRAINING_REFUSAL", None)

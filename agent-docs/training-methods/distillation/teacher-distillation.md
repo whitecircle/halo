@@ -118,7 +118,7 @@ torchrun --nproc_per_node=8 scripts/training/distillation/teacher_distill.py \
 
 One script serves both modalities. The student class follows its checkpoint; the data path follows the run, so a multimodal student distilled on text-only rows takes the text path, a text teacher included. An image run refuses a text teacher, which cannot score its rows. Images ride embedded in messages or in an `images_field` column, as in [VLM SFT](../sft.md#vision-language-models).
 
-An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary. A Qwen4 teacher takes no image run ([Qwen4](../../models/qwen4_exp.md#qwen4-35b-a3b)).
+An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary. A Qwen4 teacher takes no image run ([Qwen4](../../models/qwen4_exp.md#frozen-references-and-teachers)).
 
 `train_on_completions_only` is honored on both paths via `assistant_message_template`: both loss terms mask on `labels`. Without it, the text path's padded collator keeps the turn-ending EOS label where pad and EOS share an id.
 
