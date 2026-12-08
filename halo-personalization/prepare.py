@@ -623,63 +623,8 @@ def main():
         holdout_requests = tuple(paraphrases["holdout_requests"])
         calendar_templates = tuple(paraphrases["calendar_templates"])
 
-        # 2× denser than the original 8×8 :00/:30 grid; holdout uses disjoint :05/:25 offsets.
-        train_before = (
-            "06:00",
-            "06:20",
-            "06:30",
-            "06:40",
-            "07:00",
-            "07:20",
-            "07:30",
-            "07:40",
-            "08:00",
-            "08:20",
-            "08:30",
-            "08:40",
-            "09:00",
-            "09:20",
-            "09:30",
-            "09:40",
-        )
-        train_after = (
-            "16:00",
-            "16:20",
-            "16:30",
-            "16:40",
-            "17:00",
-            "17:20",
-            "17:30",
-            "17:40",
-            "18:00",
-            "18:20",
-            "18:30",
-            "18:40",
-            "19:00",
-            "19:20",
-            "19:30",
-            "19:40",
-        )
-        holdout_before = (
-            "06:05",
-            "06:25",
-            "06:45",
-            "07:05",
-            "07:25",
-            "07:45",
-            "08:05",
-            "08:25",
-        )
-        holdout_after = (
-            "16:05",
-            "16:25",
-            "16:45",
-            "17:05",
-            "17:25",
-            "17:45",
-            "18:05",
-            "18:25",
-        )
+        train_before, train_after = _dense_train_times()
+        holdout_before, holdout_after = _holdout_v1_times()
         train_set = set(itertools.product(train_before, train_after))
         holdout_set = set(itertools.product(holdout_before, holdout_after))
         overlap = train_set & holdout_set
@@ -727,20 +672,14 @@ def main():
         dev = list(make_rows("dev", *periods_dev, random.Random(32)))
         test = list(make_rows("test", *periods_test, random.Random(33)))
 
-        write_rows(data / "dev.jsonl", dev)
-        write_rows(data / "test.jsonl", test)
-        write_rows(data / "holdout_hard.jsonl", holdout_rows)
-        write_rows(data / "train_shared.jsonl", (_sft_messages(row) for row in shared))
-        for user in USERS:
-            write_rows(data / f"train_{user}.jsonl", (_sft_messages(row) for row in user_rows[user]))
-        meta = [_meta(row, "shared") for row in shared]
-        for user in USERS:
-            meta.extend(_meta(row, user) for row in user_rows[user])
-        meta.extend(_meta(row, "holdout_hard") for row in holdout_rows)
-        write_rows(data / "train_meta.jsonl", meta)
-
-        def mix_counts(rows):
-            return dict(Counter(row["slice"] for row in rows))
+        _write_split_bundle(
+            data,
+            shared=shared,
+            user_rows=user_rows,
+            holdout_rows=holdout_rows,
+            dev=dev,
+            test=test,
+        )
 
         holdout_by_user = {user: [row for row in holdout_rows if row["user"] == user] for user in USERS}
         sys.stdout.write(
@@ -749,15 +688,15 @@ def main():
                     "mode": "hard-holdout-v1",
                     "paraphrases": str(args.paraphrases),
                     "shared_n": len(shared),
-                    "shared_slices": mix_counts(shared),
+                    "shared_slices": _mix_counts(shared),
                     "shared_has_user_tag": any("User: u" in row["messages"][0]["content"] for row in shared),
                     "u1_n": len(user_rows["u1"]),
-                    "u1_slices": mix_counts(user_rows["u1"]),
+                    "u1_slices": _mix_counts(user_rows["u1"]),
                     "u2_n": len(user_rows["u2"]),
-                    "u2_slices": mix_counts(user_rows["u2"]),
+                    "u2_slices": _mix_counts(user_rows["u2"]),
                     "holdout_hard_n": len(holdout_rows),
                     "holdout_hard_per_user": {u: len(holdout_by_user[u]) for u in USERS},
-                    "holdout_hard_slices": {u: mix_counts(holdout_by_user[u]) for u in USERS},
+                    "holdout_hard_slices": {u: _mix_counts(holdout_by_user[u]) for u in USERS},
                     "train_time_pairs": len(train_set),
                     "holdout_time_pairs": len(holdout_set),
                     "time_overlap": 0,
@@ -836,19 +775,16 @@ def main():
             with (configs / f"{name}.yaml").open("w") as output:
                 yaml.safe_dump(config, output, sort_keys=False)
 
-    def mix_counts(rows):
-        return dict(Counter(row["slice"] for row in rows))
-
     sys.stdout.write(
         json.dumps(
             {
                 "shared_n": len(shared),
-                "shared_slices": mix_counts(shared),
+                "shared_slices": _mix_counts(shared),
                 "shared_has_user_tag": any("User: u" in row["messages"][0]["content"] for row in shared),
                 "u1_n": len(user_rows["u1"]),
-                "u1_slices": mix_counts(user_rows["u1"]),
+                "u1_slices": _mix_counts(user_rows["u1"]),
                 "u2_n": len(user_rows["u2"]),
-                "u2_slices": mix_counts(user_rows["u2"]),
+                "u2_slices": _mix_counts(user_rows["u2"]),
                 "dev_n": len(dev),
                 "test_n": len(test),
                 "shared_mix": SHARED_MIX,
