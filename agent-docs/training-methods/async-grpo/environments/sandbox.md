@@ -182,7 +182,7 @@ BASETEN_API_KEY=... halo launch grpo/environmental <config>.yaml -n 4 --halo-rol
 
 The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=baseten`. An explicit `sandbox_backend` in `environment_kwargs` takes precedence.
 
-- `BASETEN_API_KEY` is the only credential: a personal or full-access team key. A missing key raises at construction.
+- `BASETEN_API_KEY` is the only credential: a personal or full-access team key. A missing key, or one holding a line break, raises at construction.
 - `HALO_SANDBOX_URL` must be unset: a URL belongs to `remote` only.
 - On a shared Ray cluster (`ray_address`) the backend selection travels to the actors with the job. The key does not: put it on every cluster node.
 
