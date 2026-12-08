@@ -61,16 +61,20 @@ MTP_GPU_MODES: dict[str, tuple[dict, int]] = {
     "ep1_ignored": ({"fsdp_shard_ep1_experts": False}, 2),
     "ep1_fp32_router": ({"ep_fp32_router": True}, 2),
 }
-# The CPU named in place of the GPU: the loader's device map, the process group's backend and the shard mesh. The one
-# script serves one process and gloo ranks.
+# The CPU named in place of the GPU: the loader's device map and a frozen model's (an image run's teacher takes the
+# local rank), the process group's backend and the shard mesh. The one script serves one process and gloo ranks.
 _ENTRY_ON_CPU = """
 import functools, runpy, sys
 import torch
 import torch.distributed as dist
 from halo.distributed import fsdp
 from halo.distributed.mesh import build_dp_mesh
-from halo.model_loading.parallel import loader
+from halo.model_loading.parallel import frozen_models, loader
 loader.get_local_rank = lambda: "cpu"
+load_frozen = frozen_models.load_frozen_auxiliary_model
+frozen_models.load_frozen_auxiliary_model = lambda *args, device_map=None, **kwargs: load_frozen(
+    *args, device_map=None if device_map is None else {"": "cpu"}, **kwargs
+)
 fsdp.build_dp_mesh = functools.partial(build_dp_mesh, device_type="cpu")
 init_process_group = dist.init_process_group
 dist.init_process_group = lambda *args, **kwargs: init_process_group(**{**kwargs, "backend": "gloo"})
