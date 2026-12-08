@@ -265,6 +265,20 @@ def test_plan_run_cpu_mode_uses_host_cwd_and_drops_gpu_flags(tmp_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize("backend", list(RolloutBackend))
+def test_every_rollout_backend_selects_its_sandbox_backend(tmp_path: Path, backend: RolloutBackend) -> None:
+    req = RunRequest(
+        tool=ToolName(value="eval-code-contests"),
+        container=ContainerOptions(gpus=CpuOnly(), repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+        rollout_backend=backend,
+    )
+    plan = plan_run(
+        req, mode=ExecutionMode.DOCKER, image=ImageRef.parse("halo:blackwell"), scratch=None, cwd=tmp_path, host_env={}
+    )
+    assert f"HALO_SANDBOX_BACKEND={backend.value}" in plan.argv
+    assert plan.argv[plan.argv.index("--halo-rollout-backend") + 1] == backend.value
+
+
 def test_in_container_setup_is_a_clean_noop(tmp_path: Path) -> None:
     with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
         res = client.setup(SetupRequest())
