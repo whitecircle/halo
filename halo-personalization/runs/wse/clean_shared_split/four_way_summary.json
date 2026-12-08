@@ -2,15 +2,15 @@
   "u1": {
     "preferred": {
       "baseline": 0.0,
-      "placebo": 0.125,
-      "candidate": 1.0,
+      "placebo": 0.3359375,
+      "candidate": 0.984375,
       "random": 0.0
     },
     "four_way": {
       "summaries": {
         "baseline": {
           "arm": "baseline",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -18,23 +18,23 @@
         },
         "candidate": {
           "arm": "candidate",
-          "n": 16,
-          "preferred": 1.0,
-          "feasible": 1.0,
-          "mean_lora_score": 1.0,
+          "n": 128,
+          "preferred": 0.984375,
+          "feasible": 0.9921875,
+          "mean_lora_score": 0.98828125,
           "invalid": 0.0
         },
         "placebo": {
           "arm": "placebo",
-          "n": 16,
-          "preferred": 0.125,
-          "feasible": 0.125,
-          "mean_lora_score": 0.125,
+          "n": 128,
+          "preferred": 0.3359375,
+          "feasible": 0.3359375,
+          "mean_lora_score": 0.3359375,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -52,7 +52,7 @@
   "u2": {
     "preferred": {
       "baseline": 0.0,
-      "placebo": 0.0625,
+      "placebo": 0.28125,
       "candidate": 1.0,
       "random": 0.0
     },
@@ -60,7 +60,7 @@
       "summaries": {
         "baseline": {
           "arm": "baseline",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -68,7 +68,7 @@
         },
         "candidate": {
           "arm": "candidate",
-          "n": 16,
+          "n": 128,
           "preferred": 1.0,
           "feasible": 1.0,
           "mean_lora_score": 1.0,
@@ -76,15 +76,15 @@
         },
         "placebo": {
           "arm": "placebo",
-          "n": 16,
-          "preferred": 0.0625,
-          "feasible": 0.125,
-          "mean_lora_score": 0.09375,
+          "n": 128,
+          "preferred": 0.28125,
+          "feasible": 0.4609375,
+          "mean_lora_score": 0.37109375,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,

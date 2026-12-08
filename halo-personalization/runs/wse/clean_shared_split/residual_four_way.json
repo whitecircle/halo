@@ -3,47 +3,47 @@
   "users": {
     "u1": {
       "verdict": "likely",
-      "kept_weighted": 0.7544104360238565,
+      "kept_weighted": 0.7520085054894131,
       "kept_weighted_at": {
-        "1": 0.3289,
-        "4": 0.6363,
-        "16": 0.7669,
-        "64": 0.7995,
-        "256": 0.887,
-        "512": 0.9526,
+        "1": 0.3339,
+        "4": 0.6308,
+        "16": 0.7646,
+        "64": 0.7976,
+        "256": 0.886,
+        "512": 0.9523,
         "1024": 1.0
       },
-      "delta_norm": 2.2612,
+      "delta_norm": 2.2421,
       "gate": {
         "ok": true,
         "rank": 16,
         "min_kept": 0.7,
-        "kept": 0.7669,
+        "kept": 0.7646,
         "reason": "pass"
       },
       "energy": {
         "kept_weighted_at": {
-          "1": 0.3289,
-          "4": 0.6363,
-          "16": 0.7669,
-          "64": 0.7995,
-          "256": 0.887,
-          "512": 0.9526,
+          "1": 0.3339,
+          "4": 0.6308,
+          "16": 0.7646,
+          "64": 0.7976,
+          "256": 0.886,
+          "512": 0.9523,
           "1024": 1.0
         },
-        "kept_weighted": 0.7544104360238565,
-        "delta_norm": 2.2612,
+        "kept_weighted": 0.7520085054894131,
+        "delta_norm": 2.2421,
         "verdict": "likely"
       },
       "adapter_out": "/mnt/halo/export/cw-stb-u1-residual-r8",
       "rank": 8,
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "reused_volume_export": false,
-      "n_cases": 16,
+      "n_cases": 128,
       "arms": {
         "baseline": {
           "arm": "baseline",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -51,26 +51,26 @@
         },
         "placebo": {
           "arm": "placebo",
-          "n": 16,
-          "preferred": 0.125,
-          "feasible": 0.125,
-          "mean_lora_score": 0.125,
+          "n": 128,
+          "preferred": 0.3359375,
+          "feasible": 0.3359375,
+          "mean_lora_score": 0.3359375,
           "invalid": 0.0
         },
         "candidate": {
           "arm": "candidate",
-          "n": 16,
-          "preferred": 1.0,
-          "feasible": 1.0,
-          "mean_lora_score": 1.0,
+          "n": 128,
+          "preferred": 0.984375,
+          "feasible": 0.9921875,
+          "mean_lora_score": 0.98828125,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
-          "n": 16,
-          "preferred": 0.125,
-          "feasible": 0.125,
-          "mean_lora_score": 0.125,
+          "n": 128,
+          "preferred": 0.328125,
+          "feasible": 0.328125,
+          "mean_lora_score": 0.328125,
           "invalid": 0.0
         }
       },
@@ -78,7 +78,7 @@
         "summaries": {
           "baseline": {
             "arm": "baseline",
-            "n": 16,
+            "n": 128,
             "preferred": 0.0,
             "feasible": 0.0,
             "mean_lora_score": 0.0,
@@ -86,26 +86,26 @@
           },
           "candidate": {
             "arm": "candidate",
-            "n": 16,
-            "preferred": 1.0,
-            "feasible": 1.0,
-            "mean_lora_score": 1.0,
+            "n": 128,
+            "preferred": 0.984375,
+            "feasible": 0.9921875,
+            "mean_lora_score": 0.98828125,
             "invalid": 0.0
           },
           "placebo": {
             "arm": "placebo",
-            "n": 16,
-            "preferred": 0.125,
-            "feasible": 0.125,
-            "mean_lora_score": 0.125,
+            "n": 128,
+            "preferred": 0.3359375,
+            "feasible": 0.3359375,
+            "mean_lora_score": 0.3359375,
             "invalid": 0.0
           },
           "random": {
             "arm": "random",
-            "n": 16,
-            "preferred": 0.125,
-            "feasible": 0.125,
-            "mean_lora_score": 0.125,
+            "n": 128,
+            "preferred": 0.328125,
+            "feasible": 0.328125,
+            "mean_lora_score": 0.328125,
             "invalid": 0.0
           }
         },
@@ -119,47 +119,47 @@
     },
     "u2": {
       "verdict": "likely",
-      "kept_weighted": 0.7695585743535833,
+      "kept_weighted": 0.7721046173911985,
       "kept_weighted_at": {
-        "1": 0.3456,
-        "4": 0.6499,
-        "16": 0.7814,
-        "64": 0.8121,
-        "256": 0.8942,
-        "512": 0.9557,
+        "1": 0.3432,
+        "4": 0.6462,
+        "16": 0.7847,
+        "64": 0.8148,
+        "256": 0.8956,
+        "512": 0.9562,
         "1024": 1.0
       },
-      "delta_norm": 2.3365,
+      "delta_norm": 2.3771,
       "gate": {
         "ok": true,
         "rank": 16,
         "min_kept": 0.7,
-        "kept": 0.7814,
+        "kept": 0.7847,
         "reason": "pass"
       },
       "energy": {
         "kept_weighted_at": {
-          "1": 0.3456,
-          "4": 0.6499,
-          "16": 0.7814,
-          "64": 0.8121,
-          "256": 0.8942,
-          "512": 0.9557,
+          "1": 0.3432,
+          "4": 0.6462,
+          "16": 0.7847,
+          "64": 0.8148,
+          "256": 0.8956,
+          "512": 0.9562,
           "1024": 1.0
         },
-        "kept_weighted": 0.7695585743535833,
-        "delta_norm": 2.3365,
+        "kept_weighted": 0.7721046173911985,
+        "delta_norm": 2.3771,
         "verdict": "likely"
       },
       "adapter_out": "/mnt/halo/export/cw-stb-u2-residual-r8",
       "rank": 8,
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "reused_volume_export": false,
-      "n_cases": 16,
+      "n_cases": 128,
       "arms": {
         "baseline": {
           "arm": "baseline",
-          "n": 16,
+          "n": 128,
           "preferred": 0.0,
           "feasible": 0.0,
           "mean_lora_score": 0.0,
@@ -167,15 +167,15 @@
         },
         "placebo": {
           "arm": "placebo",
-          "n": 16,
-          "preferred": 0.0625,
-          "feasible": 0.125,
-          "mean_lora_score": 0.09375,
+          "n": 128,
+          "preferred": 0.28125,
+          "feasible": 0.4609375,
+          "mean_lora_score": 0.37109375,
           "invalid": 0.0
         },
         "candidate": {
           "arm": "candidate",
-          "n": 16,
+          "n": 128,
           "preferred": 1.0,
           "feasible": 1.0,
           "mean_lora_score": 1.0,
@@ -183,10 +183,10 @@
         },
         "random": {
           "arm": "random",
-          "n": 16,
-          "preferred": 0.0625,
-          "feasible": 0.125,
-          "mean_lora_score": 0.09375,
+          "n": 128,
+          "preferred": 0.2734375,
+          "feasible": 0.4609375,
+          "mean_lora_score": 0.3671875,
           "invalid": 0.0
         }
       },
@@ -194,7 +194,7 @@
         "summaries": {
           "baseline": {
             "arm": "baseline",
-            "n": 16,
+            "n": 128,
             "preferred": 0.0,
             "feasible": 0.0,
             "mean_lora_score": 0.0,
@@ -202,7 +202,7 @@
           },
           "candidate": {
             "arm": "candidate",
-            "n": 16,
+            "n": 128,
             "preferred": 1.0,
             "feasible": 1.0,
             "mean_lora_score": 1.0,
@@ -210,18 +210,18 @@
           },
           "placebo": {
             "arm": "placebo",
-            "n": 16,
-            "preferred": 0.0625,
-            "feasible": 0.125,
-            "mean_lora_score": 0.09375,
+            "n": 128,
+            "preferred": 0.28125,
+            "feasible": 0.4609375,
+            "mean_lora_score": 0.37109375,
             "invalid": 0.0
           },
           "random": {
             "arm": "random",
-            "n": 16,
-            "preferred": 0.0625,
-            "feasible": 0.125,
-            "mean_lora_score": 0.09375,
+            "n": 128,
+            "preferred": 0.2734375,
+            "feasible": 0.4609375,
+            "mean_lora_score": 0.3671875,
             "invalid": 0.0
           }
         },

@@ -18,7 +18,7 @@ from modal_support import debian_wsp_image, native_runs_volume
 APP_NAME = "halo-clean-shared-four-way"
 LOCAL_ROOT = Path(__file__).resolve().parent
 SRC = LOCAL_ROOT / "src"
-CASES = LOCAL_ROOT / "data" / "test.jsonl"
+CASES = LOCAL_ROOT / "data" / "holdout_hard.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
 volume = native_runs_volume()
