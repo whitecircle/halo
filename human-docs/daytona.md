@@ -2,8 +2,8 @@
 
 `--halo-rollout-backend daytona` runs the code that environmental GRPO's policy
 writes in [Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes/) instead of
-on your training host. A Daytona GPU sandbox can also run training itself: Halo's
-prebuilt image on one machine with up to 8 GPUs.
+on your training host. A Daytona GPU sandbox can also run training itself from Halo's
+prebuilt image; the recipe below uses one machine of up to 8 GPUs.
 
 ## Environmental GRPO with Daytona sandboxes
 
@@ -16,14 +16,18 @@ This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
 [Before a GRPO run](cookbooks/README.md#before-a-grpo-run) first: the recipe's
 `dataset` is a placeholder, and its judge reward needs `OPENROUTER_API_KEY`.
 
-1. Add the keys to the repo-root `.env`:
+1. Add the keys to the repo-root `.env`, which the training container reads
+   through `--env-file .env`. The recipe logs to W&B:
 
    ```bash
    DAYTONA_API_KEY=dtn_...
    OPENROUTER_API_KEY=sk-or-...
+   WANDB_API_KEY=...
    ```
 
-2. Start two vLLM servers on GPUs 4–7:
+2. From a host shell set up as in
+   [Serve from the host](cookbooks/README.md#serve-from-the-host), start two
+   vLLM servers on GPUs 4–7:
 
    ```bash
    export VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1
@@ -59,14 +63,13 @@ To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
 
 ## Training in a GPU sandbox
 
-A GPU sandbox is one machine with 1 to 8 GPUs: `B300`, `B200`, `H200`, `H100`,
-`L40S`, `RTX-PRO-6000`, `RTX-4090`, `RTX-5090` or `MI355X`. Stopping it deletes
-it and its disk, so write checkpoints to a Daytona volume or push them to the
-Hub.
+Halo's images cover Daytona's `B300`, `B200`, `H200` and `H100` GPU types. The
+driver below creates the sandbox with `auto_delete_interval=0`, which Daytona
+asks of a GPU sandbox, so stopping it deletes it and its disk: write checkpoints
+to a Daytona volume or push them to the Hub.
 
 Use `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` for B300 and B200 and
-`public.ecr.aws/whitecircle/halo:hopper-1.3.1` for H200 and H100. Daytona
-refuses the `latest` tag.
+`public.ecr.aws/whitecircle/halo:hopper-1.3.1` for H200 and H100.
 
 ### SFT Qwen3-4B on 8× B300
 
@@ -75,8 +78,8 @@ the model to the Hub. You need `DAYTONA_API_KEY` and an `HF_TOKEN` with write
 access.
 
 1. Save the training config as `qwen3-4b-daytona.yaml`. It is the shipped
-   `examples/sft/qwen3/qwen3-4b-ultrachat.yaml` with its output on the volume
-   and a push to the Hub:
+   `examples/sft/qwen3/qwen3-4b-ultrachat.yaml` with its output on the volume,
+   a push to the Hub and no W&B logging:
 
    ```yaml
    model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
@@ -96,6 +99,7 @@ access.
    warmup_steps: 32
    max_length: 4096
    packing: true
+   gradient_checkpointing: false
 
    output_dir: /mnt/halo/checkpoints/qwen3-4b-ultrachat
    eval_strategy: steps
@@ -115,6 +119,7 @@ access.
    prints the log every minute and deletes the sandbox at the end:
 
    ```python
+   import contextlib
    import os
    import sys
    import time
@@ -139,7 +144,7 @@ access.
 
    daytona = Daytona()
 
-   # The snapshot holds the 45 GB image and the sandbox size, so only the first run pulls the image.
+   # The snapshot holds the image and the sandbox size, so only the first run pulls the image.
    try:
        daytona.v0.snapshot.get(SNAPSHOT)
    except DaytonaNotFoundError:
@@ -161,7 +166,7 @@ access.
    params = CreateSandboxFromSnapshotParams(
        name=name,
        snapshot=SNAPSHOT,
-       auto_stop_interval=0,    # training makes no toolbox calls; auto-stop would delete the sandbox
+       auto_stop_interval=0,    # an auto-stop deletes a GPU sandbox, training included
        auto_delete_interval=0,  # required for GPU sandboxes
        ttl_minutes=12 * 60,     # caps the cost of a sandbox you forget
        env_vars={
@@ -177,7 +182,8 @@ access.
    try:
        sandbox = daytona.v0.create(params, timeout=0)  # waits for free GPU capacity
    except BaseException:
-       daytona.v0.get(name).delete()
+       with contextlib.suppress(DaytonaNotFoundError):  # create may have failed before the sandbox existed
+           daytona.v0.get(name).delete()
        raise
 
    log = f"/mnt/halo/logs/{RUN}.log"
@@ -210,8 +216,8 @@ access.
    python train_halo_daytona.py qwen3-4b-daytona.yaml
    ```
 
-The model lands on the Hub under `hub_model_id`, and the checkpoints and
-`logs/qwen3-4b-daytona.log` stay on the `halo-runs` volume.
+The config pushes the model to the Hub under `hub_model_id`, and the run writes
+its checkpoints and `logs/qwen3-4b-daytona.log` to the `halo-runs` volume.
 
 - For H100 or H200, use the `hopper-1.3.1` image and that `GpuType`. For fewer
   GPUs, lower `GPUS`. The snapshot name carries the size, so each size gets its
@@ -225,7 +231,7 @@ The model lands on the Hub under `hub_model_id`, and the checkpoints and
 
 ### Limits
 
-- **One machine.** For more than 8 GPUs, use
+- **One machine.** The recipe runs in one sandbox. For more than 8 GPUs, use
   [Clusters and multi-node](clusters.md) or [Modal](modal.md#multi-node-training).
 - **No GRPO trainer in a sandbox.** Online and environmental GRPO need a rollout
   server in its own container next to the trainer, and a sandbox runs only

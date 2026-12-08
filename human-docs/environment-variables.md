@@ -50,11 +50,11 @@ to choose the volume yourself: `make` does not read `.env`, so a value set only 
   `modal` code sandbox
   ([Modal](../agent-docs/training-methods/async-grpo/environments/sandbox.md#modal) ↗).
 - `BASETEN_API_KEY`: the `baseten` code sandbox.
+- `DAYTONA_API_KEY`: the `daytona` code sandbox, with the optional `DAYTONA_API_URL`
+  and `DAYTONA_TARGET` (region).
 - `GITHUB_PERSONAL_ACCESS_TOKEN`, or `SLACK_BOT_TOKEN` and `SLACK_TEAM_ID`: the
   `github` or `slack` MCP server
   ([MCP](../agent-docs/training-methods/async-grpo/environments/protocols/mcp.md) ↗).
-- `DAYTONA_API_KEY`: the `daytona` code sandbox, with the optional `DAYTONA_API_URL`
-  and `DAYTONA_TARGET` (region).
 - `VLLM_API_KEY`: a keyed OpenAI-compatible endpoint.
 
 ## When to set the others

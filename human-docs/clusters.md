@@ -202,10 +202,10 @@ Volumes v2, see [Running Halo on Modal](modal.md).
 
 ## Daytona
 
-For one GPU sandbox of up to 8 GPUs (`B300`, `B200`, `H200`, `H100`) started from
-Halo's prebuilt images, with checkpoints on a Daytona volume, see
-[Running Halo on Daytona](daytona.md). Daytona's guides cover no multi-node
-training.
+For one Daytona GPU sandbox of up to 8 GPUs (`B300`, `B200`, `H200`, `H100`)
+started from Halo's prebuilt images, with checkpoints on a Daytona volume, see
+[Running Halo on Daytona](daytona.md). Halo has no multi-node recipe for
+Daytona.
 
 ## When it hangs
 

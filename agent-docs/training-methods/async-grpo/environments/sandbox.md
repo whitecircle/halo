@@ -270,9 +270,9 @@ DAYTONA_API_KEY=... halo launch grpo/environmental <config>.yaml -n 4 --halo-rol
 
 The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=daytona`. An explicit `sandbox_backend` in `environment_kwargs` takes precedence.
 
-- `DAYTONA_API_KEY` authenticates every call; a missing key raises at construction. `DAYTONA_API_URL` (default `https://app.daytona.io/api`) and `DAYTONA_TARGET` (the region) are read when `api_url` / `target` are not set.
+- `DAYTONA_API_KEY` authenticates every call; a missing key, or one holding a line break, raises at construction. `DAYTONA_API_URL` (default `https://app.daytona.io/api`) and `DAYTONA_TARGET` (the region) are read when `api_url` / `target` are not set.
 - `HALO_SANDBOX_URL` must be unset: a URL belongs to `remote` only.
-- On a shared Ray cluster (`ray_address`) the backend selection travels to the actors with the job. The key does not: put it on every cluster node.
+- On a shared Ray cluster (`ray_address`) the backend selection travels to the actors with the job. The key, `DAYTONA_API_URL` and `DAYTONA_TARGET` do not: put them on every cluster node, or set `target` in `sandbox_options`, which travels with the config.
 
 **How it runs**
 
@@ -285,7 +285,7 @@ The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=da
 
 Daytona bounds an organization by vCPU, memory and disk, not by a sandbox count. `max_concurrency` (default 10) caps live sandboxes per process; a session past it waits, and after `slot_timeout` its call is an `error` naming the cap. Across Ray actors, size the sum to the organization's quota divided by the snapshot's size.
 
-A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteInterval: 0`, so Daytona deletes it after that many minutes without a toolbox call, which also reclaims one a killed trainer left. Closing a session deletes its sandbox, and an `atexit` hook deletes the ones still open, each with one request that waits at most 5 s.
+A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteInterval: 0`, so Daytona deletes it after that many minutes without a toolbox call, which also reclaims one a killed trainer left. Closing a session deletes its sandbox, and an `atexit` hook deletes the ones the process created and still holds, each with one request that waits at most 5 s, so a forked child's exit leaves its parent's sandboxes alone. A delete that fails, for example with a key that lacks the delete permission, logs a warning, and the sandbox runs until its auto-stop.
 
 **Snapshots**
 
@@ -293,7 +293,7 @@ A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteI
 
 **Network**
 
-`network_block_all: true` (the default) blocks all of the sandbox's outbound network, GitHub and PyPI included, and the backend counts as confining. With `network_block_all: false` the organization's policy applies ([Daytona network limits](https://www.daytona.io/docs/en/network-limits.md)): on Tier 1 and 2 only essential services such as GitHub and PyPI stay reachable, on Tier 3 and 4 the whole internet. The backend then does not confine, and coding environments log the warning.
+`network_block_all: true` (the default) blocks all of the sandbox's outbound network, GitHub and PyPI included, and the backend counts as confining. With `network_block_all: false` the organization's policy applies ([Daytona network limits](https://www.daytona.io/docs/en/network-limits.md)), which can leave the internet reachable. The backend then does not confine, and coding environments log the warning.
 
 **When something fails**
 
@@ -303,6 +303,7 @@ A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteI
 | 429 or 5xx on a create or the program call | `error`; neither is sent again, so a program never runs twice |
 | The sandbox leaves the starting states for any state but `started`, or is not `started` within `create_timeout` | `error`; the sandbox is deleted by the name the backend gave it |
 | The service does not answer within the deadline (run timeout + 30 s + `request_overhead`, plus the compile timeout for a compiled language) | `error`; the call is not sent again |
+| The service reports the sandbox's network open although `network_block_all` is on | `error`; the sandbox is deleted |
 | Daytona deleted the sandbox (auto-stop) | `error` once; the next call creates a new sandbox. A session that had written a file with `write_file` raises `SandboxInfraError` on every later call |
 
 After any other `error` the sandbox is deleted and the next call creates a new one.
