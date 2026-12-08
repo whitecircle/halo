@@ -60,6 +60,9 @@ def debian_wsp_image(
         .run_commands(_WSP_CLONE)
         .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
         .add_local_dir(str(src), remote_path="/pkg/src")
+        # Entry scripts import this module at top level; Modal does not auto-mount
+        # a sibling .py unless it is declared as local Python source.
+        .add_local_python_source("modal_support")
     )
     return _attach_locals(image, local_dirs=local_dirs, local_files=local_files)
 
@@ -81,6 +84,7 @@ def halo_ecr_image(
         .entrypoint([])
         .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
         .env(env)
+        .add_local_python_source("modal_support")
     )
     return _attach_locals(image, local_dirs=local_dirs, local_files=local_files)
 

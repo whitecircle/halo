@@ -8,7 +8,13 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(_SRC))
 
-from halo_pers.eval.four_way import four_way_verdict, summarize_arm, summarize_four_way  # noqa: E402
+from halo_pers.eval import four_way as four_way_mod  # noqa: E402
+from halo_pers.eval.four_way import (  # noqa: E402
+    four_way_verdict,
+    run_residual_candidate_four_way,
+    summarize_arm,
+    summarize_four_way,
+)
 from halo_pers.wsp.residual import energy_gate, residual_gate_fields  # noqa: E402
 
 
@@ -77,6 +83,47 @@ def test_residual_gate_fields_and_energy_gate():
     assert fields["adapter_out"] == "/tmp/residual"
     assert energy_gate(fields, rank=16, min_kept=0.70)["ok"] is True
     assert energy_gate({"kept_weighted_at": {"16": 0.2}}, rank=16, min_kept=0.70)["ok"] is False
+
+
+def test_run_residual_candidate_four_way_arm_wiring(monkeypatch, tmp_path):
+    """Candidate/random load on merged_shared; placebo stays PEFT on base."""
+    residual = tmp_path / "residual"
+    residual.mkdir()
+    (residual / "adapter_config.json").write_text("{}\n")
+    random_dir = tmp_path / "random"
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_write_matched_random_lora(*, template_adapter, out_dir, seed=0):
+        del template_adapter, seed
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        return Path(out_dir)
+
+    def fake_grade_arms(*, cases, arms):
+        del cases
+        for name, spec in arms.items():
+            seen.append((name, spec))
+        return {name: _rows(0.0 if name != "candidate" else 1.0) for name in arms}
+
+    monkeypatch.setattr(four_way_mod, "grade_arms", fake_grade_arms)
+    monkeypatch.setattr(
+        "halo_pers.wsp.residual.write_matched_random_lora",
+        fake_write_matched_random_lora,
+    )
+
+    report = run_residual_candidate_four_way(
+        base_model="base-model",
+        shared_adapter="/pkg/shared",
+        residual_adapter=residual,
+        merged_shared="/pkg/merged",
+        cases=[{"user": "u1"}],
+        random_dir=random_dir,
+    )
+    by_arm = dict(seen)
+    assert by_arm["baseline"] == ("base-model", None)
+    assert by_arm["placebo"] == ("base-model", "/pkg/shared")
+    assert by_arm["candidate"] == ("/pkg/merged", str(residual))
+    assert by_arm["random"][0] == "/pkg/merged"
+    assert report["four_way"]["verdict"]["ok"] is True
 
 
 if __name__ == "__main__":

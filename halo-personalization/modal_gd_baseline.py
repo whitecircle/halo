@@ -51,16 +51,13 @@ def gd_baseline(
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
     from halo_pers.eval.four_way import (  # noqa: PLC0415
-        grade_arms,
         run_leaf_four_way,
-        summarize_arm,
-        summarize_four_way,
+        run_residual_candidate_four_way,
     )
     from halo_pers.io import read_jsonl  # noqa: PLC0415
     from halo_pers.wsp.residual import (  # noqa: PLC0415
         export_residual_lora,
         residual_gate_fields,
-        write_matched_random_lora,
     )
 
     all_cases = read_jsonl("/pkg/data/test.jsonl")
@@ -88,20 +85,13 @@ def gd_baseline(
             gate_rank=gate_rank,
         )
         energy = residual_gate_fields(residual)
-        residual_dir = Path(residual["adapter_out"])
-        merged = Path(residual["merged_shared"])
-        random_dir = Path(f"/tmp/random_{user}_r{rank}")
-        if not random_dir.exists():
-            write_matched_random_lora(template_adapter=residual_dir, out_dir=random_dir, seed=0)
-
-        residual_graded = grade_arms(
+        residual_of_leaf = run_residual_candidate_four_way(
+            base_model=base_model,
+            shared_adapter="/pkg/adapters/shared",
+            residual_adapter=residual["adapter_out"],
+            merged_shared=residual["merged_shared"],
             cases=cases,
-            arms={
-                "baseline": (base_model, None),
-                "placebo": (base_model, "/pkg/adapters/shared"),
-                "candidate": (str(merged), str(residual_dir)),
-                "random": (str(merged), str(random_dir)),
-            },
+            random_dir=Path(f"/tmp/random_{user}_r{rank}"),
         )
 
         out["users"][user] = {
@@ -111,8 +101,7 @@ def gd_baseline(
             },
             "residual_of_gd_leaf": {
                 "energy": energy,
-                "arms": {k: summarize_arm(k, v) for k, v in residual_graded.items()},
-                "four_way": summarize_four_way(residual_graded),
+                **residual_of_leaf,
             },
         }
         gate = energy.get("gate") or {}

@@ -34,8 +34,10 @@
         "delta_norm": 2.2612,
         "verdict": "likely"
       },
-      "adapter_out": "/tmp/residual_u1/residual_r8",
-      "rank": 8
+      "adapter_out": "/mnt/halo/export/cw-stb-u1-residual-r8",
+      "rank": 8,
+      "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
+      "reused_volume_export": false
     },
     "u2": {
       "verdict": "likely",
@@ -71,8 +73,10 @@
         "delta_norm": 2.3365,
         "verdict": "likely"
       },
-      "adapter_out": "/tmp/residual_u2/residual_r8",
-      "rank": 8
+      "adapter_out": "/mnt/halo/export/cw-stb-u2-residual-r8",
+      "rank": 8,
+      "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
+      "reused_volume_export": false
     }
   }
 }

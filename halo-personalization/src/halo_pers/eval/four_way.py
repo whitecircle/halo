@@ -90,3 +90,42 @@ def run_leaf_four_way(
         "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
         "four_way": summarize_four_way(graded),
     }
+
+
+def run_residual_candidate_four_way(
+    *,
+    base_model: str,
+    shared_adapter: Path | str,
+    residual_adapter: Path | str,
+    merged_shared: Path | str,
+    cases: Sequence[Mapping[str, Any]],
+    random_dir: Path | str,
+    random_seed: int = 0,
+) -> dict[str, Any]:
+    """Baseline / shared placebo / residual-on-merged candidate / matched-random.
+
+    Candidate and random load the residual (or noise) adapter on ``merged_shared``
+    (shared weights already baked in). Placebo keeps the PEFT shared adapter on
+    ``base_model``.
+    """
+    from halo_pers.wsp.residual import write_matched_random_lora  # noqa: PLC0415
+
+    residual = Path(residual_adapter)
+    merged = Path(merged_shared)
+    rand = Path(random_dir)
+    if not rand.exists():
+        write_matched_random_lora(template_adapter=residual, out_dir=rand, seed=random_seed)
+
+    graded = grade_arms(
+        cases=cases,
+        arms={
+            "baseline": (base_model, None),
+            "placebo": (base_model, str(shared_adapter)),
+            "candidate": (str(merged), str(residual)),
+            "random": (str(merged), str(rand)),
+        },
+    )
+    return {
+        "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
+        "four_way": summarize_four_way(graded),
+    }
