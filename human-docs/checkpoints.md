@@ -118,7 +118,10 @@ only where the pinned engine reads that family's layout:
 - **This repo's images only:** Qwen4-35B-A3B. Each image serves the composite
   release, so run `reattach-vision-tower` on a text export first
   ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
-  No GPU run has served it from SGLang.
+  `merge-peft-adapters` folds a LoRA adapter at a higher precision than the
+  push to the rollout server did, so on Qwen4 the merged export's served
+  log-probs sit about 0.06 nats per token from that server's
+  ([details](../agent-docs/optimization/peft.md#online-rl--rollout-server-weight-sync) ↗).
 - **Adapters only:** an Inkling 2 run over the packed release saves adapters and
   has no gathered export. `export-engine-adapter` writes a saved adapter
   (attention, or attention and experts) as the directory vLLM's Inkling 2 image

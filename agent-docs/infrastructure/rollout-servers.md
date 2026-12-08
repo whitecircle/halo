@@ -749,7 +749,7 @@ update for; each client declares those with the loader fact (`UNSERVABLE_MODEL_T
 | Laguna (`laguna`) | ✓ | ✗ | SGLang's `load_weights` asserts every routed-expert tensor of every sparse layer per call; vLLM's loader drops the exported balancing bias ([Callbacks](../training-methods/callbacks.md#moe-balancing-modes)) |
 | Step-3.7 (`step3p7`, `step3p5`) | ✓ | ✗ | `Step3p5ForCausalLM.load_weights` asserts full parameter coverage per call |
 | Muse Spark (`muse_spark`, `muse_spark_text`) | ✗ | ✗ | neither registers a class ([Muse Spark](../models/muse-spark.md#serving)) |
-| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✓ | Each image serves the composite release on Flash-Next's model through its source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: online and environment GRPO push the tower spelled as the composite on vLLM, environment GRPO on SGLang ([on vLLM](../models/qwen4_exp.md#environment-grpo-on-vllm); [on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang), where no GPU row has run) |
+| Qwen4 (`qwen4_moe`, `qwen4_moe_text`) | ✓ | ✓ | Each image serves the composite release on Flash-Next's model through its source edit (`COMPOSITE_SERVED_TOWERS`) and takes an update for its text tower alone: online and environment GRPO push the tower spelled as the composite on vLLM, environment GRPO on SGLang ([on vLLM](../models/qwen4_exp.md#environment-grpo-on-vllm); [on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang)) |
 
 Inkling, Inkling 2, Qwen3-Next, Nemotron-H and Cohere2 MoE are refused on both engines by their
 family spec ([construction gates](#construction-gates)); Inkling 2 runs on vLLM under [adapter sync](#adapter-sync)
@@ -1258,7 +1258,7 @@ A dash is a shape the code admits with no row on that engine.
 **Weight push** (`test_weight_push_exact.py`). A push of the unchanged checkpoint leaves every served
 log-prob bit-identical: dense Qwen3-0.6B plain and at TP=2;
 gpt-oss-20b, every full fine-tuning checkpoint of the second table below and Step-3.7 at `ep1` and `ep2`, on each engine that takes the
-family; on 1.3.0rc2 the tiny Qwen3.8-Flash-Next composite at two ranks on both engines. The Step-3.7 release passes at EP=2 against a vLLM server at TP=2. On the 1.3.1 candidate, Qwen4's tiny composite, pushed from its text tower, passes on vLLM at `ep1`, `ep2` and `ep2 --reach` ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)).
+family; on 1.3.0rc2 the tiny Qwen3.8-Flash-Next composite at two ranks on both engines. The Step-3.7 release passes at EP=2 against a vLLM server at TP=2. On the 1.3.1 candidate, Qwen4's tiny composite, pushed from its text tower, passes on both engines at `ep1`, `ep2` and `ep2 --reach`. The release's full push from one rank is bit-identical on vLLM, whose image sorts the sparse-attention selection, and on SGLang stays within twice the server's own repeat noise past position 2,051 ([on vLLM](../models/qwen4_exp.md#environment-grpo-on-vllm), [on SGLang](../models/qwen4_exp.md#environment-grpo-on-sglang)).
 
 **Async GRPO, full fine-tuning**: vLLM on Qwen3-30B-A3B at 2 ranks and gpt-oss-20b at 4, SGLang on gpt-oss-20b at 2 and
 4, dense rows on Qwen3-0.6B.
@@ -1296,11 +1296,11 @@ Other checkpoints, async GRPO at 2 ranks:
 | Laguna-XS-2.1 | `ep1`, EP=2, R2 and R3 at EP=2 | refused |
 | Ling-mini-2.0 | `ep1`, EP=2, R2 and R3 at EP=2 | R2 and R3 at EP=2 |
 | Inkling-2-Small | on the 1.3.0 training image: attention and expert LoRA at EP=2 through adapter sync, 16 rounds each against `halo:vllm-0.34.0rc1.dev1133` at TP=2 ([Inkling 2](../models/inkling2.md#measured)) | refused |
-| Qwen4-35B-A3B | on the 1.3.1 candidate: attention LoRA at `ep1`, four steps with a gradient; the recipe, GatedDeltaNet targets included, on one trainer rank for 24 steps, 15 with a gradient; under the exam class's own prompt at one question a step, four steps at each of a 768- and a 4,096-token cap and a resume, none with a gradient | - |
+| Qwen4-35B-A3B | on the 1.3.1 candidate, attention LoRA: `ep1`, also under a 64-token thinking budget; R2 and R3 at `ep1` and EP=2; the recipe on one trainer rank for 24 steps, under R2 and R3 for four steps each and under a 3,072-token reasoning cap for eight ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)) | on the 1.3.1 candidate, attention LoRA: `ep1`; the recipe on one trainer rank for four steps and a resume ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-sglang)) |
 
 Online GRPO and SDPG ran on Qwen3-30B-A3B (`ep1`, EP=2, EP=2 × DP=2, EP=2 on two simulated domains, EP=2 + TP=2, EP=2 +
 ETP=2, attention and expert LoRA) and Qwen3-0.6B (FSDP2, one rank, TP=2, TP=2 × DP=2, ZeRO-3, HSDP on two simulated
-domains, LoRA); online GRPO also on gpt-oss-20b, Qwen3.6-35B-A3B and Gemma 4 26B-A4B at EP=2. Step-3.7 ran as a weight
+domains, LoRA); online GRPO also on gpt-oss-20b, Qwen3.6-35B-A3B, Gemma 4 26B-A4B and Qwen4-35B-A3B at EP=2, and both on Qwen4's tiny composite ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). Step-3.7 ran as a weight
 push on a tiny hub-layout checkpoint and on the release, with no training loop, and on the release as one step of expert
 LoRA at EP=4. The R2 and R3 rows show capture and replay work; what they
 change: [Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise).

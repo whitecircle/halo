@@ -1,7 +1,9 @@
 # Experimental. Online GRPO (RLVR) — Qwen4-35B-A3B (qwen4_moe) on GSM8K, LoRA on the text tower's attention and
 # GatedDeltaNet, one trainer GPU, against one vLLM server of the composite release on another GPU of the same host.
-# The push sends each tower tensor under the composite's name, LoRA merged into it. Config-checked only: no GPU run
-# has trained this file.
+# The push sends each tower tensor under the composite's name, LoRA merged into it.
+# What ran (2 B300, one run): this file for 4 steps, saving at step 2 (--max_steps=4 --save_steps=2). The reward was
+# 0.97 to 1, so 2 of the 4 steps carried a gradient, and the parity probe read 0.003 nats. A resume from checkpoint-2
+# ran steps 3 and 4. The 200-step horizon and whether the reward rises have not run.
 # See agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm.
 # Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads
 # too, from halo:vllm-0.32.0 built from this tree (make build-vllm), on one GPU (the trainer refuses more ranks):

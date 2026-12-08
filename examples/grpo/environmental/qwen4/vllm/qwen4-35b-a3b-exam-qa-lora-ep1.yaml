@@ -7,6 +7,9 @@
 # about 50 s; the trainer GPU peaked at 103 GiB and the server GPU at 141 GiB. The 200-step horizon, a resume of this
 # file and whether the reward rises have not run. Under the exam class's own prompt at one question a step it ran 4
 # steps at 768 and at 4,096 tokens, saved and resumed, and every reward and gradient norm was 0.
+# With --rollout_max_answer_tokens=1024 (a 3,072-token reasoning cap) and rollout_stop_tokens: ["<|im_start|>"] it ran
+# 8 steps, 7 with a gradient. It ran 4 steps under --routing_replay=recompute, and 4 under =rollout against a server
+# whose launch line adds --enable-return-routed-experts and --max-logprobs 64.
 # Right answers in LaTeX notation (4.97 \times 10^{5} N/C against a gold of 4.97e5 N/C) still score 0.
 # See agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm.
 # Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads

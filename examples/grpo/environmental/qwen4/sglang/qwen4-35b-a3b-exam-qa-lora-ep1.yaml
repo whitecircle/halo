@@ -1,7 +1,10 @@
-# Experimental, NOT RUN. Environmental GRPO — Qwen4-35B-A3B (qwen4_moe) on WebInstruct-verified (exam QA, closed-book),
+# Experimental. Environmental GRPO — Qwen4-35B-A3B (qwen4_moe) on WebInstruct-verified (exam QA, closed-book),
 # LoRA on the text tower's attention and GatedDeltaNet, one trainer GPU, against one SGLang server of the composite
 # release on another GPU of the same host. The push sends each tower tensor under the composite's name, LoRA merged into
-# it. This is the vLLM recipe (qwen4/vllm/) on SGLang; no GPU row has served Qwen4 from SGLang or trained against it.
+# it. This is the vLLM recipe (qwen4/vllm/) on SGLang.
+# What ran (2 B300, one run): this file for 4 steps, saving at step 2 (--max_steps=4 --save_steps=2). The reward was
+# 0.19 to 0.38, 3 of the 4 steps carried a gradient, and the parity probe read 0.002 nats. A resume from checkpoint-2
+# ran steps 3 and 4. The 200-step horizon and whether the reward rises have not run.
 # See agent-docs/models/qwen4_exp.md#environment-grpo-on-sglang.
 # Serve a local copy of the release (hf download Qwen/Qwen4-35B-A3B --local-dir <release dir>), which the trainer loads
 # too, from halo:sglang-0.5.22 built from this tree (make build-sglang), on one GPU (the trainer refuses more ranks),
