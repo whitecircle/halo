@@ -30,6 +30,9 @@ def grade_prediction(case: dict[str, Any], raw_answer: str) -> dict[str, Any]:
     answer = parse_choice(raw_answer)
     return {
         "id": case["id"],
+        "user": case.get("user"),
+        "slice": case.get("slice"),
+        "expected": case.get("expected"),
         "answer": answer if answer is not None else raw_answer.strip(),
         "raw": raw_answer.strip(),
         "lora_score": lora_score(case, answer),

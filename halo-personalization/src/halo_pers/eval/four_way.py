@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,23 @@ def summarize_arm(arm: str, rows: Sequence[Mapping[str, Any]]) -> dict[str, floa
     }
 
 
+def preferred_by_slice(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, float | int]]:
+    """Per-slice preferred / feasible rates; rows missing slice count under ``unknown``."""
+    buckets: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in rows:
+        buckets[str(row.get("slice") or "unknown")].append(row)
+    out: dict[str, dict[str, float | int]] = {}
+    for slice_name, group in sorted(buckets.items()):
+        n = len(group) or 1
+        out[slice_name] = {
+            "n": len(group),
+            "preferred": sum(int(r["preferred"]) for r in group) / n,
+            "feasible": sum(int(r["feasible"]) for r in group) / n,
+            "invalid": sum(int(r.get("invalid", 0)) for r in group) / n,
+        }
+    return out
+
+
 def four_way_verdict(summaries: Mapping[str, Mapping[str, Any]]) -> dict[str, bool]:
     c = float(summaries["candidate"]["preferred"])
     return {
@@ -38,7 +56,11 @@ def summarize_four_way(
     if missing:
         raise KeyError(f"four_way missing arms: {missing}")
     summaries = {a: summarize_arm(a, graded_by_arm[a]) for a in ARMS}
-    return {"summaries": summaries, "verdict": four_way_verdict(summaries)}
+    return {
+        "summaries": summaries,
+        "verdict": four_way_verdict(summaries),
+        "preferred_by_slice": {a: preferred_by_slice(graded_by_arm[a]) for a in ARMS},
+    }
 
 
 def grade_arms(
@@ -58,6 +80,14 @@ def grade_arms(
         finally:
             runner.close()
     return graded
+
+
+def _pack_four_way(graded: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
+    return {
+        "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
+        "four_way": summarize_four_way(graded),
+        "cases": {name: list(rows) for name, rows in graded.items()},
+    }
 
 
 def run_leaf_four_way(
@@ -86,10 +116,7 @@ def run_leaf_four_way(
             "random": (base_model, str(rand)),
         },
     )
-    return {
-        "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
-        "four_way": summarize_four_way(graded),
-    }
+    return _pack_four_way(graded)
 
 
 def run_residual_candidate_four_way(
@@ -125,7 +152,4 @@ def run_residual_candidate_four_way(
             "random": (str(merged), str(rand)),
         },
     )
-    return {
-        "arms": {name: summarize_arm(name, rows) for name, rows in graded.items()},
-        "four_way": summarize_four_way(graded),
-    }
+    return _pack_four_way(graded)

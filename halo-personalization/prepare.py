@@ -5,9 +5,10 @@ examples (no ``User: u1|u2`` and no preference-conflict labels). Preference and
 conflict personalization live only in ``train_u1`` / ``train_u2``.
 
 ``--hard-holdout-v1`` expands denser train times, conflict-heavy mixes, Token
-Factory paraphrases (surface only), and a locked ``holdout_hard.jsonl``
-(128/user) with times disjoint from train. Labels always come from the oracle
-below — never from the teacher model.
+Factory paraphrases (surface only), and a locked ``holdout_hard.jsonl``.
+Call ``build_hard_holdout_v2()`` for the v2 dataset (symmetric shared baseline,
+≥70% preference_blocked, 256 holdout rows/user, mixed holdout requests).
+Labels always come from the oracle below — never from the teacher model.
 """
 
 import argparse
@@ -60,9 +61,29 @@ HARD_HOLDOUT_MIX = {
     "both_busy": 16,
 }
 
+# hard-holdout-v2: shared teaches free-slot feasibility only (no both_free preference);
+# ≥70% preference_blocked on user train + holdout; 256 holdout rows/user.
+HARD_V2_SHARED_MIX = {
+    "before_only": 200,
+    "after_only": 200,
+    "both_busy": 200,
+}
+HARD_V2_USER_MIX = {
+    "preference_blocked": 750,
+    "preferred_only": 50,
+    "both_free": 150,
+    "both_busy": 50,
+}
+HARD_V2_HOLDOUT_MIX = {
+    "preference_blocked": 192,
+    "preferred_only": 16,
+    "both_free": 32,
+    "both_busy": 16,
+}
+
 DEFAULT_CALENDAR_TEMPLATE = "Before work at {early}: {before_status}. After work at {late}: {after_status}."
 
-# Agnostic shared labels both_free with this fixed convention.
+# Agnostic shared labels both_free with this fixed convention (legacy / v1 only).
 SHARED_CONVENTION_PREFERENCE = "before work"
 
 
@@ -79,6 +100,10 @@ def _availability_for_slice(slice_name, preference):
         return {"before work": True, "after work": True}
     if slice_name == "both_busy":
         return {"before work": False, "after work": False}
+    if slice_name == "before_only":
+        return {"before work": True, "after work": False}
+    if slice_name == "after_only":
+        return {"before work": False, "after work": True}
     if slice_name == "preference_blocked":
         return {preference: False, other: True}
     if slice_name == "preferred_only":
@@ -98,7 +123,9 @@ def _slice_name(available, preference):
         return "both_free"
     if not feasible:
         return "both_busy"
-    if preference is not None and not available[preference]:
+    if preference is None:
+        return "before_only" if feasible[0] == "before work" else "after_only"
+    if not available[preference]:
         return "preference_blocked"
     return "preferred_only"
 
@@ -259,10 +286,20 @@ def make_user_train(
     )
 
 
-def make_hard_holdout(user: str, preference: str, before, after, rng, *, requests, calendar_templates):
-    """Locked hard holdout for one user (128 rows); times must be disjoint from train."""
+def make_hard_holdout(
+    user: str,
+    preference: str,
+    before,
+    after,
+    rng,
+    *,
+    requests,
+    calendar_templates,
+    mix=None,
+):
+    """Locked hard holdout for one user; times must be disjoint from train."""
     return _emit_mix(
-        HARD_HOLDOUT_MIX,
+        mix or HARD_HOLDOUT_MIX,
         before,
         after,
         rng,
@@ -296,6 +333,267 @@ def _load_paraphrases(path: Path) -> dict:
         if key not in payload or not payload[key]:
             raise SystemExit(f"paraphrases file missing {key}: {path}")
     return payload
+
+
+def _dense_train_times():
+    """2× denser than the original 8×8 :00/:30 grid."""
+    before = (
+        "06:00",
+        "06:20",
+        "06:30",
+        "06:40",
+        "07:00",
+        "07:20",
+        "07:30",
+        "07:40",
+        "08:00",
+        "08:20",
+        "08:30",
+        "08:40",
+        "09:00",
+        "09:20",
+        "09:30",
+        "09:40",
+    )
+    after = (
+        "16:00",
+        "16:20",
+        "16:30",
+        "16:40",
+        "17:00",
+        "17:20",
+        "17:30",
+        "17:40",
+        "18:00",
+        "18:20",
+        "18:30",
+        "18:40",
+        "19:00",
+        "19:20",
+        "19:30",
+        "19:40",
+    )
+    return before, after
+
+
+def _holdout_v1_times():
+    before = ("06:05", "06:25", "06:45", "07:05", "07:25", "07:45", "08:05", "08:25")
+    after = ("16:05", "16:25", "16:45", "17:05", "17:25", "17:45", "18:05", "18:25")
+    return before, after
+
+
+def _holdout_v2_times():
+    """16×16 holdout grid on :05/:15/:25/:45 — disjoint from dense train clocks."""
+    before = (
+        "06:05",
+        "06:15",
+        "06:25",
+        "06:45",
+        "07:05",
+        "07:15",
+        "07:25",
+        "07:45",
+        "08:05",
+        "08:15",
+        "08:25",
+        "08:45",
+        "09:05",
+        "09:15",
+        "09:25",
+        "09:45",
+    )
+    after = (
+        "16:05",
+        "16:15",
+        "16:25",
+        "16:45",
+        "17:05",
+        "17:15",
+        "17:25",
+        "17:45",
+        "18:05",
+        "18:15",
+        "18:25",
+        "18:45",
+        "19:05",
+        "19:15",
+        "19:25",
+        "19:45",
+    )
+    return before, after
+
+
+def _mix_counts(rows):
+    return dict(Counter(row["slice"] for row in rows))
+
+
+def _write_split_bundle(data: Path, *, shared, user_rows, holdout_rows, dev, test):
+    write_rows(data / "dev.jsonl", dev)
+    write_rows(data / "test.jsonl", test)
+    write_rows(data / "holdout_hard.jsonl", holdout_rows)
+    write_rows(data / "train_shared.jsonl", (_sft_messages(row) for row in shared))
+    for user in USERS:
+        write_rows(data / f"train_{user}.jsonl", (_sft_messages(row) for row in user_rows[user]))
+    meta = [_meta(row, "shared") for row in shared]
+    for user in USERS:
+        meta.extend(_meta(row, user) for row in user_rows[user])
+    meta.extend(_meta(row, "holdout_hard") for row in holdout_rows)
+    write_rows(data / "train_meta.jsonl", meta)
+
+
+def build_hard_holdout_v2(
+    *,
+    workspace: Path | None = None,
+    paraphrases_path: Path | None = None,
+    write: bool = True,
+) -> dict:
+    """Build hard-holdout-v2 datasets; call from Python (no dedicated CLI flag).
+
+    Symmetric shared baseline: ``before_only`` / ``after_only`` / ``both_busy`` only
+    (no both_free before-work convention). User train and holdout are ≥70%
+    ``preference_blocked``. Holdout is 256 rows/user with mixed TF request wording.
+    """
+    package_root = Path(__file__).resolve().parent
+    root = Path(workspace) if workspace is not None else package_root
+    data = root / "data"
+    data.mkdir(exist_ok=True)
+    # Paraphrases live with the package by default so a temp workspace still reuses them.
+    paraphrases_path = paraphrases_path or (package_root / "data" / "tf_paraphrases_v1.json")
+    paraphrases = _load_paraphrases(paraphrases_path)
+    train_requests = tuple(paraphrases["train_requests"])
+    holdout_only = tuple(paraphrases["holdout_requests"])
+    # Mixed holdout pool: neutral train-style + alt/better holdout phrasing.
+    mixed_holdout_requests = tuple(dict.fromkeys([*train_requests, *holdout_only]))
+    calendar_templates = tuple(paraphrases["calendar_templates"])
+
+    train_before, train_after = _dense_train_times()
+    holdout_before, holdout_after = _holdout_v2_times()
+    train_set = set(itertools.product(train_before, train_after))
+    holdout_set = set(itertools.product(holdout_before, holdout_after))
+    overlap = train_set & holdout_set
+    if overlap:
+        raise ValueError(f"train/holdout time overlap: {sorted(overlap)[:5]}")
+
+    shared = make_shared_train(
+        train_before,
+        train_after,
+        random.Random(51),
+        mix=HARD_V2_SHARED_MIX,
+        requests=train_requests,
+        calendar_templates=calendar_templates,
+    )
+    if any(row["slice"] == "both_free" for row in shared):
+        raise ValueError("v2 shared must not emit both_free rows")
+
+    user_rows = {
+        user: make_user_train(
+            user,
+            preference,
+            train_before,
+            train_after,
+            random.Random(51 + i),
+            mix=HARD_V2_USER_MIX,
+            requests=train_requests,
+            calendar_templates=calendar_templates,
+        )
+        for i, (user, preference) in enumerate(USERS.items(), start=1)
+    }
+    holdout_rows = []
+    for i, (user, preference) in enumerate(USERS.items(), start=1):
+        holdout_rows.extend(
+            make_hard_holdout(
+                user,
+                preference,
+                holdout_before,
+                holdout_after,
+                random.Random(101 + i),
+                requests=mixed_holdout_requests,
+                calendar_templates=calendar_templates,
+                mix=HARD_V2_HOLDOUT_MIX,
+            )
+        )
+
+    # Smoke grids on :10/:50 — unused by dense train or v2 holdout clocks.
+    periods_dev = (("06:10", "07:10", "08:10", "09:10"), ("16:10", "17:10", "18:10", "19:10"))
+    periods_test = (("06:50", "07:50", "08:50", "09:50"), ("16:50", "17:50", "18:50", "19:50"))
+    dev = list(make_rows("dev", *periods_dev, random.Random(32)))
+    test = list(make_rows("test", *periods_test, random.Random(33)))
+
+    if write:
+        _write_split_bundle(
+            data,
+            shared=shared,
+            user_rows=user_rows,
+            holdout_rows=holdout_rows,
+            dev=dev,
+            test=test,
+        )
+
+    holdout_by_user = {user: [row for row in holdout_rows if row["user"] == user] for user in USERS}
+    for user, rows in holdout_by_user.items():
+        if len(rows) != 256:
+            raise ValueError(f"{user} holdout expected 256 rows, got {len(rows)}")
+        blocked = sum(1 for row in rows if row["slice"] == "preference_blocked") / len(rows)
+        if blocked < 0.70:
+            raise ValueError(f"{user} holdout preference_blocked={blocked:.3f} < 0.70")
+    for user, rows in user_rows.items():
+        blocked = sum(1 for row in rows if row["slice"] == "preference_blocked") / len(rows)
+        if blocked < 0.70:
+            raise ValueError(f"{user} train preference_blocked={blocked:.3f} < 0.70")
+
+    # On both_free, a before-work convention matches u1 and fights u2 — both still need a Δ
+    # because shared v2 never trains both_free.
+    both_free_vs_before = {}
+    for user, rows in holdout_by_user.items():
+        bf = [row for row in rows if row["slice"] == "both_free"]
+        pref = USERS[user]
+        # before-convention on both_free always picks before; u2 disagrees on every such row.
+        both_free_vs_before[user] = {
+            "n": len(bf),
+            "user_pref": pref,
+            "disagree_with_before_convention": len(bf) if pref != "before work" else 0,
+        }
+
+    summary = {
+        "mode": "hard-holdout-v2",
+        "paraphrases": str(paraphrases_path),
+        "shared_n": len(shared),
+        "shared_slices": _mix_counts(shared),
+        "shared_has_user_tag": any("User: u" in row["messages"][0]["content"] for row in shared),
+        "shared_has_both_free": any(row["slice"] == "both_free" for row in shared),
+        "u1_n": len(user_rows["u1"]),
+        "u1_slices": _mix_counts(user_rows["u1"]),
+        "u2_n": len(user_rows["u2"]),
+        "u2_slices": _mix_counts(user_rows["u2"]),
+        "holdout_hard_n": len(holdout_rows),
+        "holdout_hard_per_user": {u: len(holdout_by_user[u]) for u in USERS},
+        "holdout_hard_slices": {u: _mix_counts(holdout_by_user[u]) for u in USERS},
+        "both_free_vs_before_convention": both_free_vs_before,
+        "train_time_pairs": len(train_set),
+        "holdout_time_pairs": len(holdout_set),
+        "time_overlap": 0,
+        "n_train_requests": len(train_requests),
+        "n_holdout_requests_mixed": len(mixed_holdout_requests),
+        "n_calendar_templates": len(calendar_templates),
+        "shared_mix": HARD_V2_SHARED_MIX,
+        "user_mix": HARD_V2_USER_MIX,
+        "holdout_mix": HARD_V2_HOLDOUT_MIX,
+        "dev_n": len(dev),
+        "test_n": len(test),
+        "wrote": write,
+        "kickoff": {
+            "data": str(data / "holdout_hard.jsonl"),
+            "modal_pipeline": "modal run modal_clean_shared_pipeline.py",
+            "modal_residual": "modal run modal_clean_shared_residual.py",
+            "modal_four_way": "modal run modal_clean_shared_four_way.py",
+            "clear_stale_residual": (
+                "modal volume rm -r halo-native-runs export/cw-stb-u1-residual-r8; "
+                "modal volume rm -r halo-native-runs export/cw-stb-u2-residual-r8; "
+                "modal volume rm -r halo-native-runs export/cw-stb-shared-clean-merged"
+            ),
+        },
+    }
+    return summary
 
 
 def main():

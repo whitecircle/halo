@@ -203,12 +203,20 @@ def main() -> None:
                 arm: result["users"][u]["arms"][arm]["preferred"]
                 for arm in ("baseline", "placebo", "candidate", "random")
             },
+            "preferred_by_slice": (result["users"][u].get("four_way") or {}).get("preferred_by_slice", {}),
             "four_way": result["users"][u]["four_way"]["verdict"],
         }
         for u in result["users"]
     }
     summary_path = LOCAL_REPORT / "residual_four_way_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+
+    for user, payload in result["users"].items():
+        cases = payload.get("cases") or {}
+        if cases:
+            cases_path = LOCAL_REPORT / f"residual_four_way_cases_{user}.json"
+            cases_path.write_text(json.dumps(cases, indent=2) + "\n")
+            sys.stdout.write(f"wrote {cases_path}\n")
 
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     sys.stdout.write(f"wrote {gate_path}\n")

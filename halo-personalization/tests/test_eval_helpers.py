@@ -11,6 +11,7 @@ sys.path.insert(0, str(_SRC))
 from halo_pers.eval import four_way as four_way_mod  # noqa: E402
 from halo_pers.eval.four_way import (  # noqa: E402
     four_way_verdict,
+    preferred_by_slice,
     run_residual_candidate_four_way,
     summarize_arm,
     summarize_four_way,
@@ -52,6 +53,20 @@ def test_summarize_four_way_ok():
     report = summarize_four_way(graded)
     assert report["verdict"]["ok"] is True
     assert report["summaries"]["candidate"]["preferred"] == 1.0
+    assert "preferred_by_slice" in report
+    assert "unknown" in report["preferred_by_slice"]["candidate"]
+
+
+def test_preferred_by_slice_groups():
+    rows = [
+        {"slice": "both_free", "preferred": 1, "feasible": 1, "invalid": 0},
+        {"slice": "both_free", "preferred": 0, "feasible": 1, "invalid": 0},
+        {"slice": "preference_blocked", "preferred": 1, "feasible": 1, "invalid": 0},
+    ]
+    rates = preferred_by_slice(rows)
+    assert rates["both_free"]["n"] == 2
+    assert rates["both_free"]["preferred"] == 0.5
+    assert rates["preference_blocked"]["preferred"] == 1.0
 
 
 def test_four_way_verdict_requires_placebo_and_random():
@@ -129,5 +144,6 @@ def test_run_residual_candidate_four_way_arm_wiring(monkeypatch, tmp_path):
 if __name__ == "__main__":
     test_summarize_arm_rates()
     test_summarize_four_way_ok()
+    test_preferred_by_slice_groups()
     test_four_way_verdict_requires_placebo_and_random()
     test_residual_gate_fields_and_energy_gate()
