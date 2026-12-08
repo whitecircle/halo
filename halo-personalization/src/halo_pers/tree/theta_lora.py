@@ -119,7 +119,7 @@ def build_lape(
         raise ValueError("adapter state has no floating-point tensors for LAPE")
     prompts = [LAYER_PROMPT + layer_string(k, tuple(state[k].shape)) for k in keys]
     vectors = embed_texts(prompts, model_id=embed_model)
-    return {key: vec for key, vec in zip(keys, vectors, strict=True)}
+    return dict(zip(keys, vectors, strict=True))
 
 
 def write_theta_adapter(

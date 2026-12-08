@@ -27,18 +27,16 @@ MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
 
 volume = native_runs_volume()
 
-image = (
-    debian_wsp_image(
-        src=SRC,
-        extra_pip=(
-            "datasets",
-            "trl",
-            "sentence-transformers",
-            "wsl-theta==1.0.1",
-            "diffusers>=0.30",
-        ),
-        local_files=((CASES, "/pkg/data/test.jsonl"),),
-    )
+image = debian_wsp_image(
+    src=SRC,
+    extra_pip=(
+        "datasets",
+        "trl",
+        "sentence-transformers",
+        "wsl-theta==1.0.1",
+        "diffusers>=0.30",
+    ),
+    local_files=((CASES, "/pkg/data/test.jsonl"),),
 )
 
 app = modal.App(APP_NAME, image=image)
