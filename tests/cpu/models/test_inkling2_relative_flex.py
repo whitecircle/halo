@@ -1,15 +1,18 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
 eager path on padded and packed rows, KV-cache decoding, the warm-up's coverage of the first training and scoring
-rows, the family's short convolutions on packed rows, and the resolver's choice of the kernel."""
+rows, the family's short convolutions on packed rows, the tiles it passes on each GPU, and the resolver's choice of the
+kernel."""
 
 from __future__ import annotations
 
 import contextlib
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from torch._inductor.template_heuristics.triton import CUDAConfigHeuristic
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
@@ -27,6 +30,7 @@ from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
+from tests.common.fake_cuda import fake_gpu
 from tests.common.flex_sliding import no_device_check
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -386,6 +390,90 @@ def test_every_load_warms_the_kernel_behind_the_fence(monkeypatch):
     )
     whole_model.warm_attention_kernels("model", dtype=torch.bfloat16)
     assert warmed == [("model", torch.bfloat16)]
+
+
+# Compute capability and opt-in shared memory per block.
+SM100, SM103, SM90, SM80 = ((10, 0), 232_448), ((10, 3), 232_448), ((9, 0), 232_448), ((8, 0), 166_912)
+SM120, SM121, SM89, SM86 = ((12, 0), 101_376), ((12, 1), 101_376), ((8, 9), 101_376), ((8, 6), 101_376)
+
+
+def _kernel_options_on(gpu: tuple[tuple[int, int], int], dtype: torch.dtype) -> list:
+    """The ``kernel_options`` of each compiled call one two-row attention call makes on ``gpu``."""
+    seen = []
+
+    def compiled(query, key, value, *, kernel_options, **kwargs):
+        seen.append(kernel_options)
+        return query.clone(), SimpleNamespace(lse=torch.zeros(query.shape[:-1]))
+
+    heads, kv_heads, length, extent = 4, 2, 130, 16
+
+    def tensor(*shape):
+        return torch.randn(*shape, dtype=dtype)
+
+    with (
+        fake_gpu(*gpu),
+        mock.patch.object(kernel, "_compiled_flex", compiled),
+        mock.patch.object(kernel, "_row_block_masks", lambda *args: [None, None]),
+    ):
+        kernel.inkling2_relative_flex_attention(
+            None,
+            tensor(2, heads, length, 16),
+            tensor(2, kv_heads, length, 16),
+            tensor(2, kv_heads, length, 16),
+            None,
+            0.25,
+            position_bias=tensor(2, heads, length, extent),
+            sinks=tensor(2, heads, length, 1),
+        )
+    assert len(seen) == 2, "premise: one compiled call per row"
+    return seen
+
+
+@pytest.mark.parametrize("gpu", [SM100, SM103, SM90], ids=["sm100", "sm103", "sm90"])
+def test_a_gpu_with_room_keeps_the_forward_defaults(gpu):
+    """A 16-bit call passes only its backward tiles and an fp32 call passes none."""
+    assert all(options is kernel._KERNEL_OPTIONS for options in _kernel_options_on(gpu, torch.bfloat16))
+    assert _kernel_options_on(gpu, torch.float32) == [None, None]
+
+
+def test_sm80_takes_the_smaller_fp32_forward_and_keeps_the_16_bit_tiles():
+    """With this score_mod FlexAttention's fp32 forward defaults need more than its 166,912 B there."""
+    assert all(options is kernel._KERNEL_OPTIONS for options in _kernel_options_on(SM80, torch.bfloat16))
+    assert all(options is kernel._FP32_KERNEL_OPTIONS for options in _kernel_options_on(SM80, torch.float32))
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (8, 0)], ids=["sm90", "sm80"])
+def test_the_fp32_defaults_follow_the_shared_memory_not_the_capability(capability):
+    needs = kernel._FP32_TILES.above_compact_needs
+    assert _kernel_options_on((capability, needs), torch.float32) == [None, None]
+    smaller = _kernel_options_on((capability, needs - 1), torch.float32)
+    assert all(options is kernel._FP32_KERNEL_OPTIONS for options in smaller)
+
+
+@pytest.mark.parametrize("gpu", [SM120, SM121, SM89, SM86], ids=["sm120", "sm121", "sm89", "sm86"])
+def test_a_99_kib_gpu_pins_a_forward_tile_that_fits(gpu):
+    """FlexAttention's fp32 forward defaults need more than 99 KiB with this score_mod on every GPU, and its 16-bit
+    ones on 8.6 and 8.9; the 16-bit backward keeps its tiles."""
+    assert all(options is kernel._FP32_KERNEL_OPTIONS for options in _kernel_options_on(gpu, torch.float32))
+    (options, _) = _kernel_options_on(gpu, torch.bfloat16)
+    assert options is kernel._COMPACT_KERNEL_OPTIONS
+    assert {name: options[name] for name in kernel._KERNEL_OPTIONS} == kernel._KERNEL_OPTIONS
+
+
+def test_the_99_kib_16_bit_forward_is_the_one_sm120_runs_by_default():
+    """So a 12.x GPU compiles the 16-bit forward FlexAttention picks there by default."""
+    default = CUDAConfigHeuristic().sm_120_default_flex_config[(torch.bfloat16, 128)]
+    options = kernel._COMPACT_KERNEL_OPTIONS
+    pinned = (options["fwd_BLOCK_M"], options["fwd_BLOCK_N"], options["fwd_num_stages"], options["fwd_num_warps"])
+    assert pinned == (default.block_m, default.block_n, default.num_stages, default.num_warps)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_gpu_under_99_kib_raises_naming_eager(dtype):
+    with pytest.raises(
+        RuntimeError, match=r"inkling2_relative_flex: this GPU allows 65536 B .*attn_implementation: eager"
+    ):
+        _kernel_options_on(((7, 5), 65_536), dtype)
 
 
 def test_every_spec_kernel_has_its_registrar():
