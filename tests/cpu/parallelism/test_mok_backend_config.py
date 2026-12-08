@@ -484,11 +484,44 @@ def test_the_mxfp8_cast_is_redone_after_a_write_to_a_bank_and_only_then(monkeypa
 
     rebound = (banks[0], nn.Parameter(banks[1].detach().clone()))
     with torch.no_grad():
-        rebound[1].add_(0.0)
-        rebound[1].add_(0.0)
+        while rebound[1]._version < banks[1]._version:
+            rebound[1].add_(0.0)
     assert rebound[1]._version == banks[1]._version, "premise: another tensor at the same version"
     mok._mxfp8_banks(rebound)
     assert len(casts) == 12, "a rebound bank"
+
+
+@pytest.mark.parametrize("frozen", [0, -1], ids=["first_bank_frozen", "last_bank_frozen"])
+@pytest.mark.parametrize("bank_count", [2, 3], ids=["gate_up_proj", "gate_proj_up_proj"])
+def test_a_fused_step_over_some_banks_recasts_the_ones_it_moved(monkeypatch, bank_count, frozen):
+    """Torch's fused AdamW writes a bank without advancing its version; the step post-hook advances only the banks it
+    holds a cache entry for. A ``freeze_layers_patterns`` matching ``gate_proj`` leaves the first bank out of the
+    optimizer, and the last one stands for any fingerprint that skips a bank."""
+    casts = []
+
+    def quantize(w, normal, transposed):
+        casts.append(w)
+        cast = w.clone()
+        return cast, cast, cast, cast
+
+    monkeypatch.setattr(mok, "_mxfp8_quantize", lambda: quantize)
+    intermediate = 256 * (2 if bank_count == 2 else 1)
+    banks = tuple(nn.Parameter(torch.randn(2, 256, intermediate)) for _ in range(bank_count - 1))
+    banks += (nn.Parameter(torch.randn(2, 256, 256)),)
+    stepped = [bank for index, bank in enumerate(banks) if index != frozen % bank_count]
+    mok._mxfp8_banks(banks)
+
+    for bank in stepped:
+        bank.grad = torch.ones_like(bank)
+    before = [bank._version for bank in stepped]
+    torch.optim.AdamW(stepped, lr=0.1, fused=True).step()
+    assert [bank._version for bank in stepped] > before, "premise: the hook advanced the stepped banks"
+
+    cast = mok._mxfp8_banks(banks)
+    assert len(casts) == 6, "one recast after the step"
+    current = tuple(bank.to(torch.bfloat16) for bank in mok._layer_banks(banks))
+    assert all(torch.equal(pair[0], bank) for pair, bank in zip(cast.forward, current, strict=True))
+    assert torch.equal(cast.backward[2][0], current[2]), "the backward's down operand"
 
 
 def test_the_mxfp8_casts_reach_the_forward_and_the_backward_in_moks_operand_order(monkeypatch):
@@ -708,6 +741,27 @@ def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
     monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
     _experts(1).warm((torch.zeros(4, 8, 16),), 2, mxfp8)
     assert launched == [mxfp8]
+
+
+@pytest.mark.parametrize("lowp", [None, MXFP8], ids=["bf16", "mxfp8"])
+def test_a_layers_forward_launches_its_recipe_in_the_warm_up_and_the_run(monkeypatch, lowp):
+    """The layer reads the recipe off its low-precision spec and hands it to the warm-up and to the forward, which
+    passes it past its capacity check to the kernels."""
+    launched = []
+
+    def apply(x, router_weights, top_experts, capacity, group, num_experts, recipe, *banks):
+        launched.append(recipe)
+        return x
+
+    layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
+    if lowp is not None:
+        assert layer.set_lowp_compute(lowp, weight_cacheable=True)
+    layer.dispatcher = _experts(1)
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    layer._dispatch_compute_combine(
+        torch.zeros(8, 256), torch.zeros(8, 2, dtype=torch.long), torch.zeros(8, 2), torch.float32
+    )
+    assert launched == [lowp is not None] * 2, "the warm-up's launch, then the forward's"
 
 
 if __name__ == "__main__":
