@@ -175,8 +175,11 @@ class WeightSyncClientBase(UpdateStream, ABC):
     # Text towers (their ``model_type``) the engine serves only inside their composite checkpoint, so a push of one
     # spells its names as the composite does (``resolve_served_spelling``).
     COMPOSITE_SERVED_TOWERS: frozenset[str] = frozenset()
-    # ``model_type`` → the image patch (a name in ``ServerFlags.patches``) an update of the family needs.
-    REQUIRED_PATCHES: Mapping[str, str] = {}
+    # ``AsyncRolloutConfig`` fields environment GRPO refuses, set off their default, for such a tower: no run has
+    # trained one under them against this engine.
+    COMPOSITE_SERVED_UNVALIDATED_FIELDS: frozenset[str] = frozenset()
+    # ``model_type`` → the image patches (names in ``ServerFlags.patches``) an update of the family needs.
+    REQUIRED_PATCHES: Mapping[str, tuple[str, ...]] = {}
     # Patch → what an update does on an image without it and what serves one with it, quoted in the refusal. A patch
     # not listed leaves part of a push unapplied.
     MISSING_PATCH_EFFECTS: Mapping[str, str] = {}

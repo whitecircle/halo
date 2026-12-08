@@ -107,6 +107,7 @@ from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
     reject_unsupported_score_centering,
+    reject_unvalidated_composite_served_modes,
     reject_whole_trajectory_render_of_rewritten_view,
 )
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
@@ -233,7 +234,7 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         candidate_logprobs=async_config.score_centering_top_k or 0,
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
-        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
+        patches=frozenset(name for t in config_model_types(model.config) for name in required_patches.get(t, ())),
         llama_4_scale_start=llama_4_query_scale_start(model.config),
         composite_served=is_composite_served(model.config, async_config.rollout_backend),
     )
@@ -443,6 +444,7 @@ def main():
         text_only_model=args.text_only_model,
         validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
     )
+    reject_unvalidated_composite_served_modes(checkpoint_config, async_config)
 
     # The trainer gets dataset_presharded so it does not re-shard a per-rank load.
     ds, dataset_presharded = load_script_datasets(

@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import requests
 import torch
 import torch.distributed as dist
+from transformers import Qwen4MoeTextConfig
 
 from halo.checkpoint.reading import find_checkpoint_config
 from halo.models.families.qwen4_exp.releases import QWEN4_MOE_CLASSES
@@ -105,18 +106,26 @@ class SGLangWeightSyncClient(WeightSyncClientBase):
             f"{ENGINE_RELEASE} registers no Muse Spark model class; train it with offline GRPO, which needs no server "
             "(agent-docs/models/muse-spark.md#serving)",
         ),
-        # Qwen4 shares Flash-Next's family spec and sync, which its spellings must not borrow.
-        **dict.fromkeys(
-            QWEN4_MOE_CLASSES.model_types,
-            f"{ENGINE_RELEASE} registers no qwen4_moe model class to load a Qwen4 update into",
-        ),
     }
+    # The image's source edit serves Qwen4's composite release, never a text export, on Qwen3.8-Flash-Next's model,
+    # whose loader folds ``model.language_model.`` into the ``model.`` its parameters sit under.
+    COMPOSITE_SERVED_TOWERS = frozenset({Qwen4MoeTextConfig.model_type})
+    # AsyncRolloutConfig refuses rollout_max_thinking_tokens on SGLang for every model.
+    COMPOSITE_SERVED_UNVALIDATED_FIELDS = frozenset({"routing_replay", "rollout_max_answer_tokens"})
     REQUIRED_PATCHES = {
-        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
+        **dict.fromkeys(QWEN4_EXP.model_types, ("hyperconnection_mix_up",)),
+        # Qwen4 is served on Flash-Next's model only through the release patch (docker/sglang/patches/patch_sglang.py).
+        **dict.fromkeys(QWEN4_MOE_CLASSES.model_types, ("hyperconnection_mix_up", "qwen4_moe_release")),
         # Every update of a ``mistral3`` composite answers 500 without it (docker/sglang/patches/patch_sglang.py).
-        "mistral3": "llava_selected_processor",
+        "mistral3": ("llava_selected_processor",),
     }
     MISSING_PATCH_EFFECTS = {
+        "qwen4_moe_release": (
+            "without it the server parses no qwen4_moe config, and a server that reads Qwen4's release as Flash-Next's "
+            "another way decodes its special </think> and <tool_call> markers away on a request without tools, so the "
+            "reasoning parser serves the whole turn as reasoning. Serve from an image built from this tree (make "
+            "build-sglang)."
+        ),
         "llava_selected_processor": (
             "without it every update answers 500, as LlavaMultimodalProcessor has no mm_preprocess_cache for the cache "
             "clear after the load, and SGLang images published before Halo 1.3.0 lack it. Pull the 1.3.0 SGLang image "

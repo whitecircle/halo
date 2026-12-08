@@ -1,10 +1,13 @@
 #!/usr/bin/env python
-"""A text tower its engine serves only inside its composite checkpoint (Qwen4's on vLLM) pushes every tensor under the
-name, and with the value, the composite's own push sends it. The gates admit that push from the on-policy trainers whose
-push spells it (online, SDPG and environment GRPO), and refuse every other text-only load of a composite."""
+"""A text tower its engine serves only inside its composite checkpoint (Qwen4's, on either engine) pushes every tensor
+under the name, and with the value, the composite's own push sends it. The gates admit that push from the on-policy
+trainers whose push spells it (online, SDPG and environment GRPO), refuse every other text-only load of a composite, and
+refuse on each engine the environment GRPO fields no run has trained such a tower under there."""
 
+import dataclasses
 import json
 import os
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -13,17 +16,21 @@ from huggingface_hub import constants
 from peft import LoraConfig, get_peft_model
 from transformers import Qwen4MoeForCausalLM
 
+from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.environments.rollout_config import VLLM_BACKEND
 from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_text_only_config
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.models.introspection.config_access import text_config
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.grpo import on_policy
+from halo.trainers.grpo.environmental.environmental_rules import reject_unvalidated_composite_served_modes
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rollout.weight_push import (
     gather_and_send_weights,
+    is_composite_served,
     reject_unsyncable_config,
     reject_unsyncable_model,
     resolve_served_spelling,
@@ -75,14 +82,15 @@ def qwen4_pair():
     return composite, tower
 
 
-def test_the_towers_push_sends_the_composites_text_tower_name_for_name(qwen4_pair):
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_the_towers_push_sends_the_composites_text_tower_name_for_name(qwen4_pair, backend):
     composite, tower = qwen4_pair
     reference = _pushed(composite)
     tower_names = {name for name in reference if not name.startswith(_VISION)}
     assert any(name.startswith(_TOWER) for name in tower_names), "premise: the composite pushes its tower prefixed"
     assert any(".mlp.experts." in name for name in tower_names), "premise: the experts ride the push"
 
-    spelled = _pushed(tower, resolve_served_spelling(tower.config, "vllm"))
+    spelled = _pushed(tower, resolve_served_spelling(tower.config, backend))
     assert set(spelled) == tower_names
     for name, value in spelled.items():
         assert torch.equal(value, reference[name]), f"{name} differs from the composite's push"
@@ -95,22 +103,40 @@ def test_unspelled_the_towers_push_misses_every_name_the_composite_loads(qwen4_p
     assert not set(_pushed(tower)) & {name for name in reference if name.startswith(_TOWER)}
 
 
-def test_only_a_composite_served_tower_is_spelled_and_only_on_its_engine():
+def _index_free(names) -> set[str]:
+    return {re.sub(r"\.\d+\.", ".N.", name) for name in names}
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_the_towers_push_names_what_a_flash_next_composite_push_names(qwen4_pair, backend):
+    """Each engine serves Qwen4 on Qwen3.8-Flash-Next's model, whose ``--reach`` row holds that loader to every name a
+    Flash-Next composite push sends: the spelled tower push sends those names and no other, layer index aside."""
+    torch.manual_seed(0)
+    flash_next = tiny_family_model(TINY_MOE_VLM_FAMILIES["qwen4_exp"])
+    apply_ep_layers(flash_next, single_process_ep_config())
+    served = {name for name in _pushed(flash_next) if not name.startswith(_VISION)}
+    _, tower = qwen4_pair
+    assert _index_free(_pushed(tower, resolve_served_spelling(tower.config, backend))) == _index_free(served)
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_only_a_composite_served_tower_is_spelled(backend):
     composite = _composite("qwen4_moe")
     tower = text_config(composite)
-    spell = resolve_served_spelling(tower, "vllm")
+    spell = resolve_served_spelling(tower, backend)
     assert spell("model.layers.0.self_attn.q_proj.weight") == f"{_TOWER}layers.0.self_attn.q_proj.weight"
     assert spell("lm_head.weight") == "lm_head.weight"
-    assert resolve_served_spelling(composite, "vllm") is None, "the composite pushes its own names"
-    assert resolve_served_spelling(tower, "sglang") is None
-    assert resolve_served_spelling(text_config(_composite("qwen4_exp")), "vllm") is None, "Flash-Next's own text class"
-    assert resolve_served_spelling(None, "vllm") is None
+    assert resolve_served_spelling(composite, backend) is None, "the composite pushes its own names"
+    assert resolve_served_spelling(text_config(_composite("qwen4_exp")), backend) is None, (
+        "Flash-Next's own text class"
+    )
+    assert resolve_served_spelling(None, backend) is None
 
 
 def test_each_engine_lists_the_composite_served_towers_a_run_validated():
     """Pinned: a tower added here pushes spelled as its composite, which only a GPU row shows it takes."""
     assert {"qwen4_moe_text"} == VLLMWeightSyncClient.COMPOSITE_SERVED_TOWERS
-    assert frozenset() == SGLangWeightSyncClient.COMPOSITE_SERVED_TOWERS
+    assert {"qwen4_moe_text"} == SGLangWeightSyncClient.COMPOSITE_SERVED_TOWERS
     for backend in rollout_backends():
         client_cls = resolve_weight_sync_client(backend)
         for tower in client_cls.COMPOSITE_SERVED_TOWERS:
@@ -119,39 +145,34 @@ def test_each_engine_lists_the_composite_served_towers_a_run_validated():
             assert tower not in client_cls.UNSERVABLE_MODEL_TYPES, f"{tower} is listed unservable on {backend}"
 
 
+@pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize("text_only", [True, False], ids=["text_only", "composite"])
-def test_a_validated_push_of_qwen4_passes_the_vllm_gate(text_only):
+def test_a_validated_push_of_qwen4_passes_the_gate(text_only, backend):
     composite = _composite("qwen4_moe")
-    reject_unsyncable_config(composite, "vllm", text_only_model=text_only, validated_composite_push=True)
-    reject_unsyncable_config(text_config(composite), "vllm", validated_composite_push=True)
+    reject_unsyncable_config(composite, backend, text_only_model=text_only, validated_composite_push=True)
+    reject_unsyncable_config(text_config(composite), backend, validated_composite_push=True)
 
 
+@pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize("config", ["composite", "tower"])
-def test_a_trainer_no_run_validated_is_refused_qwen4_on_vllm(config):
+def test_a_trainer_no_run_validated_is_refused_qwen4(config, backend):
     """The default a new on-policy trainer inherits, until a run shows its push spells the composite's names."""
     composite = _composite("qwen4_moe")
     with pytest.raises(ValueError, match=_UNVALIDATED):
-        reject_unsyncable_config(composite if config == "composite" else text_config(composite), "vllm")
+        reject_unsyncable_config(composite if config == "composite" else text_config(composite), backend)
 
 
+@pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize("validated", [True, False], ids=["environment", "engine_adapter_export"])
-def test_rollout_adapter_sync_of_qwen4_is_refused_for_its_adapter_names(validated):
+def test_rollout_adapter_sync_of_qwen4_is_refused_for_its_adapter_names(validated, backend):
     """The adapter export tool reaches the gate under adapter sync with no trainer, so the adapter reason comes first."""
     with pytest.raises(ValueError, match="rollout_adapter_sync publishes the adapters under the tower's own"):
         reject_unsyncable_config(
             _composite("qwen4_moe"),
-            "vllm",
+            backend,
             adapter_sync=True,
             text_only_model=True,
             validated_composite_push=validated,
-        )
-
-
-@pytest.mark.parametrize("text_only", [True, False], ids=["text_only", "composite"])
-def test_sglang_still_refuses_qwen4(text_only):
-    with pytest.raises(ValueError, match="registers no qwen4_moe model class"):
-        reject_unsyncable_config(
-            _composite("qwen4_moe"), "sglang", text_only_model=text_only, validated_composite_push=True
         )
 
 
@@ -184,12 +205,12 @@ def test_an_unread_config_fails_closed_under_text_only_model(backend):
     reject_unsyncable_config(None, backend)
 
 
-def _probed_gate(path, *, text_only: bool = True) -> None:
+def _probed_gate(path, *, text_only: bool = True, backend: str = "vllm") -> None:
     """The environment script's order: the real checkpoint probe, then its gate."""
     config, _ = probe_checkpoint(str(path))
     reject_unsyncable_config(
         config,
-        "vllm",
+        backend,
         text_only_model=text_only,
         validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
     )
@@ -259,22 +280,23 @@ def _text_config_naming_flash_next(config: dict) -> dict:
     return config
 
 
+@pytest.mark.parametrize("backend", rollout_backends())
 @pytest.mark.parametrize(
     "edit",
     [lambda config: config, _text_config_without_model_type, _text_config_naming_flash_next],
     ids=["release", "text_config_without_model_type", "text_config_naming_flash_next"],
 )
-def test_a_text_only_accept_builds_a_tower_whose_push_is_spelled(tmp_path, edit):
+def test_a_text_only_accept_builds_a_tower_whose_push_is_spelled(tmp_path, edit, backend):
     """Whatever the composite's text config says of itself, the gate and the push read one tower."""
     _write_config(tmp_path, edit(qwen4_moe_tiny_config().to_dict()))
     config, _ = probe_checkpoint(str(tmp_path))
     try:
-        _probed_gate(tmp_path)
+        _probed_gate(tmp_path, backend=backend)
     except ValueError as refusal:
         assert _LANDS_NOWHERE in str(refusal) or _UNREAD in str(refusal)
         return
     built = resolve_auto_model_class(config, text_only=True).from_config(resolve_text_only_config(config))
-    assert resolve_served_spelling(built.config, "vllm") is not None, (
+    assert resolve_served_spelling(built.config, backend) is not None, (
         f"the gate admitted {config.model_type} text-only, and the {type(built).__name__} it builds pushes unspelled"
     )
 
@@ -287,7 +309,7 @@ def qwen4_policy():
     return model
 
 
-def _pushed_by_the_trainer(model) -> dict[str, torch.Tensor]:
+def _pushed_by_the_trainer(model, backend: str) -> dict[str, torch.Tensor]:
     trainer = SimpleNamespace(
         model=model,
         parallelism_config=SimpleNamespace(is_tp_mode=False, has_ep_group=False, is_expert_tp_mode=False),
@@ -296,16 +318,17 @@ def _pushed_by_the_trainer(model) -> dict[str, torch.Tensor]:
         _get_tp_rank=lambda: 0,
     )
     sender = RecordingSender(keep_values=True)
-    sync_trainer_weights(trainer, sender, backend="vllm")
+    sync_trainer_weights(trainer, sender, backend=backend)
     return {param.name: param.value for param in sender.params}
 
 
-def test_a_lora_policy_pushes_its_folds_under_the_composites_names(qwen4_policy):
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_a_lora_policy_pushes_its_folds_under_the_composites_names(qwen4_policy, backend):
     lora = get_peft_model(
         qwen4_policy, LoraConfig(target_modules=["q_proj", "in_proj_qkv"], r=2, init_lora_weights=False)
     )
     try:
-        pushed = _pushed_by_the_trainer(lora)
+        pushed = _pushed_by_the_trainer(lora, backend)
         assert pushed and all(name.startswith((_TOWER, "lm_head.")) for name in pushed), sorted(pushed)[:5]
         base = qwen4_policy.model.layers[3].self_attn.q_proj.base_layer.weight
         assert not torch.equal(pushed[f"{_TOWER}layers.3.self_attn.q_proj.weight"], base), "the push sent the base"
@@ -313,9 +336,10 @@ def test_a_lora_policy_pushes_its_folds_under_the_composites_names(qwen4_policy)
         lora.unload()
 
 
-def test_a_wrapped_policy_pushes_under_the_composites_names(qwen4_policy):
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_a_wrapped_policy_pushes_under_the_composites_names(qwen4_policy, backend):
     """A framework wrapper (DataParallel here, as accelerate's DDP) holds the config on the module it wraps."""
-    pushed = _pushed_by_the_trainer(torch.nn.DataParallel(qwen4_policy))
+    pushed = _pushed_by_the_trainer(torch.nn.DataParallel(qwen4_policy), backend)
     assert pushed and all(name.startswith((_TOWER, "lm_head.")) for name in pushed), sorted(pushed)[:5]
 
 
@@ -326,12 +350,13 @@ def qwen4_tower():
     return model
 
 
-def test_the_construction_gate_admits_the_tower_for_a_validated_push_alone(qwen4_tower):
-    reject_unsyncable_model(qwen4_tower, "vllm", validated_composite_push=True)
+@pytest.mark.parametrize("backend", rollout_backends())
+def test_the_construction_gate_admits_the_tower_for_a_validated_push_alone(qwen4_tower, backend):
+    reject_unsyncable_model(qwen4_tower, backend, validated_composite_push=True)
     with pytest.raises(ValueError, match=_UNVALIDATED):
-        reject_unsyncable_model(qwen4_tower, "vllm")
+        reject_unsyncable_model(qwen4_tower, backend)
     with pytest.raises(ValueError, match="rollout_adapter_sync publishes"):
-        reject_unsyncable_model(qwen4_tower, "vllm", adapter_sync=True, validated_composite_push=True)
+        reject_unsyncable_model(qwen4_tower, backend, adapter_sync=True, validated_composite_push=True)
 
 
 @pytest.mark.parametrize(
@@ -407,6 +432,62 @@ def test_online_grpos_push_of_every_other_tower_keeps_its_own_names(family):
     expected = pushed_values(model)
     assert sender.names == list(expected)
     assert all(torch.equal(param.value, expected[param.name]) for param in sender.params)
+
+
+_SGLANG_UNVALIDATED = [
+    pytest.param({"routing_replay": "recompute"}, id="r2"),
+    pytest.param({"routing_replay": "rollout"}, id="r3"),
+    pytest.param({"rollout_max_answer_tokens": 256}, id="answer_cap"),
+]
+
+
+@pytest.mark.parametrize("fields", _SGLANG_UNVALIDATED)
+@pytest.mark.parametrize("config", ["composite", "tower"])
+def test_sglang_refuses_qwen4_each_field_no_run_trained_it_under_there_and_names_vllm(fields, config):
+    composite = _composite("qwen4_moe")
+    checked = composite if config == "composite" else text_config(composite)
+    with pytest.raises(ValueError, match="no run has trained such a tower against that engine") as refused:
+        reject_unvalidated_composite_served_modes(checked, AsyncRolloutConfig(rollout_backend="sglang", **fields))
+    message = str(refused.value)
+    assert f"under {next(iter(fields))}," in message
+    assert message.endswith("or train against rollout_backend: vllm instead."), message
+
+
+@pytest.mark.parametrize("fields", _SGLANG_UNVALIDATED)
+def test_vllm_admits_qwen4_under_each_field_sglang_refuses(fields):
+    reject_unvalidated_composite_served_modes(
+        _composite("qwen4_moe"), AsyncRolloutConfig(rollout_backend="vllm", **fields)
+    )
+
+
+@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen3_5_moe"])
+def test_a_tower_no_engine_serves_inside_its_composite_keeps_every_field(family, backend):
+    """Flash-Next shares Qwen4's family spec and classes, and its composite pushes its own names on both engines."""
+    composite = _composite(family)
+    assert not is_composite_served(composite, backend)
+    reject_unvalidated_composite_served_modes(
+        composite, AsyncRolloutConfig(rollout_backend=backend, routing_replay="rollout", rollout_max_answer_tokens=256)
+    )
+
+
+def test_every_unvalidated_field_a_client_lists_is_a_defaulted_rollout_field():
+    """A misspelled name would never read as set, so its refusal would never fire."""
+    defaulted = {
+        field.name
+        for field in dataclasses.fields(AsyncRolloutConfig)
+        if field.default is not dataclasses.MISSING or field.default_factory is not dataclasses.MISSING
+    }
+    for backend in rollout_backends():
+        listed = resolve_weight_sync_client(backend).COMPOSITE_SERVED_UNVALIDATED_FIELDS
+        assert listed <= defaulted, f"{backend}: {sorted(listed - defaulted)}"
+
+
+def test_online_grpo_reaches_qwen4_through_vllm_alone():
+    """Online GRPO and SDPG push through TRL's vLLM client: their config takes no rollout_backend, and SGLang's route
+    for Qwen4 has run with neither trainer."""
+    for trainer_cls in (DistributedOnlineGRPOTrainer, DistributedSDPGTrainer):
+        assert trainer_cls._rollout_backend == VLLM_BACKEND, trainer_cls.__name__
 
 
 if __name__ == "__main__":
