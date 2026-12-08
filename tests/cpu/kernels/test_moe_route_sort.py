@@ -118,9 +118,9 @@ print({marker!r} + "|".join([scan_ok(moe_route_sort._CHECKSUM_MASK), scan_ok(-1)
 """
 
 
-def test_the_scan_masks_a_weighted_group_sum_past_31_bits_as_the_host_does():
-    """One block whose fourth local expert holds 2**29 + 128 slots: weighted by 4 the sum passes int32, and the host
-    count the scan compares it with is masked. With every bit kept (-1) the scan refuses the same counts."""
+def test_the_scan_masks_a_weighted_group_sum_past_31_bits():
+    """One block whose fourth local expert holds 2**29 + 128 slots: weighted by 4 the sum passes int32, and the probe
+    hands the scan that sum masked to 31 bits. With every bit kept (-1) the scan refuses the same counts."""
     assert probe_findings(_MASK_PROBE.format(marker=_MARKER), _MARKER) == ["1", "0"]
 
 

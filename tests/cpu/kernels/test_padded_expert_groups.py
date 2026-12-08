@@ -5,7 +5,9 @@ weighted unpermute through the padded layout give the dense layout's outputs and
 
 import pytest
 import torch
+import torch.nn as nn
 
+from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.kernels import moe_route_sort
 from halo.kernels.lowp.spec import GROUP_ROW_ALIGN
 from halo.kernels.moe_permute import (
@@ -108,6 +110,20 @@ def test_a_padding_row_takes_a_zero_bias_and_returns_it_no_gradient():
     assert torch.equal(out[eids < 0], torch.zeros(2, 4))
     out.backward(torch.ones_like(out))
     assert torch.equal(bias.grad, torch.ones(3, 4)), "each expert's one real row is its whole gradient"
+
+
+def test_a_gpt_oss_layer_padding_its_groups_gives_a_padding_row_a_zero_bias():
+    """GptOss adds its expert bias through the padded gather when its groups are padded: a -1 row takes zeros, where
+    the dense gather would read -1 as an index."""
+    layer = object.__new__(EPGptOssMoELayer)
+    nn.Module.__init__(layer)
+    layer._uses_padded_groups = True
+    layer.down_proj_bias = nn.Parameter(torch.randn(LOCAL, 4))
+    layer._expert_proj = lambda x, weight_attr, offs, out_dtype: torch.zeros(x.shape[0], 4)
+    eids = torch.tensor([0, 0, -1, 3, -1])
+    out = layer._grouped_proj_with_bias(torch.zeros(5, 4), "down_proj", torch.tensor([2, 4]), torch.float32, eids)
+    expected = torch.cat([layer.down_proj_bias, torch.zeros(1, 4)])[eids]
+    assert torch.equal(out, expected) and not out[eids == -1].any()
 
 
 def test_a_padding_row_takes_no_gradient_from_an_unpermute_whose_first_upstream_row_is_not_finite():
