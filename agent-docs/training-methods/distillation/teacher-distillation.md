@@ -4,7 +4,7 @@ Fit a student to a separate, frozen teacher's token-level distribution over a fi
 
 Trainer `DistributedTeacherDistillationTrainer`, script `scripts/training/distillation/teacher_distill.py` (text or VLM). EP, TP and ETP apply to the student. CP and PP are rejected, since every loss needs a second whole-model forward through the teacher, which no stage or sequence shard holds ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
 
-Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). Every loss but `uld` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
+Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`; the tokenizer from `teacher_tokenizer_subfolder` where set, as a Qwen4 teacher needs). Every loss but `uld` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
 
 ## Configuration
 
@@ -118,7 +118,7 @@ torchrun --nproc_per_node=8 scripts/training/distillation/teacher_distill.py \
 
 One script serves both modalities. The student class follows its checkpoint; the data path follows the run, so a multimodal student distilled on text-only rows takes the text path, a text teacher included. An image run refuses a text teacher, which cannot score its rows. Images ride embedded in messages or in an `images_field` column, as in [VLM SFT](../sft.md#vision-language-models).
 
-An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary.
+An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary. A Qwen4 teacher takes no image run ([Qwen4](../../models/qwen4_exp.md#qwen4-35b-a3b)).
 
 `train_on_completions_only` is honored on both paths via `assistant_message_template`: both loss terms mask on `labels`. Without it, the text path's padded collator keeps the turn-ending EOS label where pad and EOS share an id.
 

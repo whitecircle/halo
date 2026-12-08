@@ -78,8 +78,8 @@ dist.init_process_group = lambda *args, **kwargs: init_process_group(**{**kwargs
 _ENTRY = (
     _ENTRY_ON_CPU
     + """
-sys.argv = ["sft.py", sys.argv[1]]
-runpy.run_path("scripts/training/sft.py", run_name="__main__")
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
 """
 )
 # A GPU row's own run(), through the harness that launches it: what no CPU test of its parts reaches.
@@ -320,9 +320,10 @@ def _run_on_cpu(
     )
 
 
-def run_entry(config: Path, *, ranks: int = 1) -> subprocess.CompletedProcess:
-    """The SFT entry script on ``config``, on one process or ``ranks`` gloo ranks. Never raises on a failed run."""
-    return _run_on_cpu(config.parent / "entry.py", _ENTRY, str(config), ranks=ranks)
+def run_entry(config: Path, *, ranks: int = 1, script: str = "scripts/training/sft.py") -> subprocess.CompletedProcess:
+    """The entry ``script`` (SFT by default) on ``config``, on one process or ``ranks`` gloo ranks. Never raises on a
+    failed run."""
+    return _run_on_cpu(config.parent / "entry.py", _ENTRY, script, str(config), ranks=ranks)
 
 
 def run_gpu_row(

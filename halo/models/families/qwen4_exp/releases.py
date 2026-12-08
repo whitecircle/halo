@@ -109,3 +109,15 @@ def reject_qwen4_composite_training(model: nn.Module) -> None:
         f"multimodal class, is refused too. reattach_vision_tower.py restores the vision tower and the MTP head on "
         f"an export."
     )
+
+
+def reject_qwen4_image_rows(config) -> None:
+    """Refuse an image run's rows for a frozen Qwen4 model (a distillation teacher, a separate reference) while
+    :data:`COMPOSITE_TRAINING_REFUSAL` stands: the policy trains on what that model scores."""
+    if COMPOSITE_TRAINING_REFUSAL is None or find_flash_next_classes(config) is not QWEN4_MOE_CLASSES:
+        return
+    raise ValueError(
+        f"This run's rows carry images, and its frozen teacher or reference is Qwen4 (model_type "
+        f"{config.model_type}), which scores text rows only: {COMPOSITE_TRAINING_REFUSAL}. Use a teacher or "
+        f"reference of another family for image rows, or train on text rows."
+    )

@@ -62,8 +62,9 @@ from halo.entrypoints.script import (
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.families.qwen4_exp.releases import reject_qwen4_image_rows
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -223,19 +224,32 @@ def _find_separate_reference(args, model_config) -> str | None:
 
 
 def _require_reference_token_ids(args, model_config) -> None:
-    """A weighted anchor from another repo must tokenize as the policy's does. Reads only the tokenizer files, so main
-    runs it before the dataset prep and policy load."""
+    """A weighted anchor from another repo must tokenize as the policy's does, and only such an anchor reads
+    ``reference_tokenizer_subfolder``. Reads only the tokenizer files, so main runs it before the dataset prep and
+    policy load."""
     ref_path = _find_separate_reference(args, model_config)
     if ref_path is None:
+        # reference_kl_coef <= 0 with a reference named is refused before this, so the anchor is the student's own.
+        if args.reference_tokenizer_subfolder:
+            raise ValueError(
+                f"reference_tokenizer_subfolder={args.reference_tokenizer_subfolder!r} is set, but "
+                f"reference_model_name_or_path names the student's own checkpoint, which takes the student's tokenizer "
+                f"(tokenizer_subfolder). Drop reference_tokenizer_subfolder."
+            )
         return
 
     def fetch(local_files_only: bool):
         options = {"trust_remote_code": model_config.trust_remote_code, "local_files_only": local_files_only}
         return (
             AutoTokenizer.from_pretrained(
-                model_config.model_name_or_path, revision=model_config.model_revision, **options
+                model_config.model_name_or_path,
+                revision=model_config.model_revision,
+                **options,
+                **resolve_tokenizer_subfolder_kwargs(model_config.tokenizer_subfolder),
             ),
-            AutoTokenizer.from_pretrained(ref_path, **options),
+            AutoTokenizer.from_pretrained(
+                ref_path, **options, **resolve_tokenizer_subfolder_kwargs(args.reference_tokenizer_subfolder)
+            ),
         )
 
     verify_same_token_ids(*hub_metadata_main_first("reference_tokenizers", fetch))
@@ -250,6 +264,13 @@ def _fetch_reference_config(ref_path: str, model_config) -> PretrainedConfig:
         )
 
     return hub_metadata_main_first("reference_config", fetch)
+
+
+def _reject_image_rows_to_reference(args, model_config, *, is_vlm: bool) -> None:
+    """COLLECTIVE where an image run weights a separate reference: it scores the policy's image rows."""
+    ref_path = _find_separate_reference(args, model_config)
+    if is_vlm and ref_path is not None:
+        reject_qwen4_image_rows(_fetch_reference_config(ref_path, model_config))
 
 
 def _reject_fa4_reference_request(args, model_config, sft_config, plan: RowAttentionPlan) -> None:
@@ -368,6 +389,7 @@ def main():
     # The data path follows the run: a multimodal student distilled on text-only rows is a text run. Decided before the
     # model load, which needs the checkpoint's processor for an image run.
     is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
+    _reject_image_rows_to_reference(args, model_config, is_vlm=is_vlm)
 
     # One padded row per conversation in each branch: more than one per batch reaches the varlen kernel.
     plan = plan_row_attention(

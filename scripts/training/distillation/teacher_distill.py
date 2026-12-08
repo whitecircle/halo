@@ -47,13 +47,14 @@ from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import (
     NEUTRALIZED_TEACHER_SINKS_COST,
     SINK_CARRYING_ATTN_HINT,
     SinksPolicy,
     uses_gpt_oss_sinks,
 )
+from halo.models.families.qwen4_exp.releases import reject_qwen4_image_rows
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
 from halo.runtime.ranks import is_global_main_process
@@ -117,7 +118,8 @@ def _reject_neutralized_teacher_sinks(teacher_config: PretrainedConfig, *, reset
 
 
 def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBase, PretrainedConfig]:
-    """The teacher repo's own tokenizer and config, at the teacher's pin."""
+    """The teacher repo's own tokenizer, from ``teacher_tokenizer_subfolder`` where set, and config, at the teacher's
+    pin."""
 
     def fetch(local_files_only: bool):
         kwargs = {
@@ -126,7 +128,9 @@ def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBa
             "local_files_only": local_files_only,
         }
         return (
-            AutoTokenizer.from_pretrained(args.teacher_model, **kwargs),
+            AutoTokenizer.from_pretrained(
+                args.teacher_model, **kwargs, **resolve_tokenizer_subfolder_kwargs(args.teacher_tokenizer_subfolder)
+            ),
             AutoConfig.from_pretrained(args.teacher_model, **kwargs),
         )
 
@@ -192,6 +196,8 @@ def main():
     if aligned_groups:
         reject_tokenizer_without_byte_offsets(teacher_tokenizer, "teacher")
     _reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
+    if is_vlm:
+        reject_qwen4_image_rows(teacher_config)
     # One request for both loads, so the forwards compared token by token take the same backend where both accept it.
     attn_default = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)
