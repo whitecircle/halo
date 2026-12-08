@@ -81,7 +81,9 @@ Set these per run:
 - **`fsdp_defer_grad_sync: true` with `fsdp_reshard_after_backward: false`**
   under gradient accumulation: one gradient reduce and one re-gather per
   optimizer step, at an unsharded gradient copy per GPU.
-- **`use_chunked_grpo_logprobs: true`** on GRPO when the full logits do not fit.
+- **`use_chunked_grpo_logprobs: true`** on GRPO when the full logits do not fit, and
+  `use_chunked_dpo_logprobs: true` on text-only full fine-tuning DPO with precomputed reference
+  log-probs ([Bounded head scoring](../agent-docs/training-methods/preference/dpo.md#bounded-head-scoring) ↗).
 
 Grouped GEMM for MoE experts, Flash Attention 4 on Blackwell, Liger and
 `AdamWBF16` (6 bytes per parameter instead of 12) are on by default. So are the

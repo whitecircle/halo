@@ -16,7 +16,7 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [Qwen3.5 / Qwen3.6 / Qwen3.8-27B (dense)](qwen3_5.md) | `qwen3_5_text` | — | — | Yes (CP2 SFT) ¹⁶ | Yes | Yes ⁴ | `examples/*/qwen3_5/*9b*` |
 | [Qwen3.5 / Qwen3.6 MoE](qwen3_5.md) | `qwen3_5_moe` | Yes | Yes | No | Yes ³ | Yes ⁴ | `examples/sft/qwen3_5/*-a*b-*` |
 | [Qwen3-Next](qwen3-next.md) | `qwen3_next` | Yes ¹¹ | Yes ¹¹ | No | No | No | `examples/sft/qwen3_next/*` |
-| [Qwen3.8-Flash-Next](qwen4_exp.md) | `qwen4_exp` | Yes ¹² | Yes ¹² | No | No | Yes ¹⁰ ¹³ ¹⁴ | `examples/sft/qwen4_exp/*` |
+| [Qwen3.8-Flash-Next](qwen4_exp.md) | `qwen4_exp` | Yes ¹² | Yes ¹² | No | No | Yes ¹⁰ ¹³ ¹⁴ | `examples/sft/qwen4_exp/*`, `examples/grpo/environmental/qwen4_exp/*/*` |
 | [Qwen4-35B-A3B](qwen4_exp.md#qwen4-35b-a3b) | `qwen4_moe` | Yes ²² | Yes ²³ | No | No | Yes ¹⁴ ²⁴ | `examples/sft/qwen4/*`, `examples/grpo/environmental/qwen4/*/*`, `examples/grpo/online/qwen4/*` |
 | [GPT-OSS](gpt-oss.md) | `gpt_oss` | Yes | Yes | Yes | Yes | Yes | `examples/sft/gptoss/*` |
 | [GLM-4 MoE Lite](glm4.md) | `glm4_moe_lite` | Yes | Yes | Yes | Yes ⁵ | Yes ¹³ | `examples/sft/glm4/*` |
@@ -29,7 +29,7 @@ The registries behind the matrix: the family specs (`MOE_FAMILY_SPECS`, `halo/mo
 | [LFM-2 MoE](lfm2.md) | `lfm2_moe` | Yes | Yes | No | Yes | No | `examples/sft/lfm2/*` |
 | [Mistral4 MoE](mistral4.md) | `mistral4` | Yes | Yes | Yes ⁸ | Yes | No | `examples/sft/mistral4/*` |
 | [Ministral 3 (dense)](ministral3.md) | `ministral3` | — | — | No | Yes ¹⁹ | No | `examples/*/ministral3/*`, `examples/grpo/offline/ministral3/*` |
-| [Muse Glimmer (dense)](muse-glimmer.md) | `muse_glimmer` | — | — | Yes ²⁰ | Yes ²⁰ | Yes ²⁰ | `examples/*/muse_glimmer/*`, `examples/grpo/*/muse_glimmer/*` |
+| [Muse Glimmer (dense)](muse-glimmer.md) | `muse_glimmer` | — | — | Yes ²⁰ | Yes ²⁰ | Yes ²⁰ | `examples/*/muse_glimmer/*`, `examples/grpo/*/muse_glimmer/*`, `examples/grpo/environmental/muse_glimmer/*/*` |
 | [DeepSeek-V4](deepseek-v4.md) | `deepseek_v4` | Yes | Yes ⁶ | No | No | Yes | `examples/sft/deepseek_v4/*` |
 | [Nemotron-H (Nemotron 3.5 Super VL, Lightning)](nemotron-h.md) | `nemotron_h` | Yes ¹⁵ | Yes ¹⁵ | No | No | Yes ¹⁰ ¹³ | `examples/sft/nemotron_h/*` |
 | [Zaya (ZAYA1)](zaya.md) | `zaya` | Yes ⁹ | Yes ⁹ | No | No | No | `examples/sft/zaya/*` |

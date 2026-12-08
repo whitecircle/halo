@@ -1253,7 +1253,7 @@ JIT-fails on compute capability 10.0.
 
 ## Coverage
 
-What passed against a live server on Halo 1.2.0, and on 1.3.0rc2 where a row says so, on one node with each server at TP=1 unless a row says otherwise.
+What passed against a live server on Halo 1.2.0, or on the later version or image a row names, on one node with each server at TP=1 unless a row says otherwise.
 A dash is a shape the code admits with no row on that engine.
 
 **Weight push** (`test_weight_push_exact.py`). A push of the unchanged checkpoint leaves every served

@@ -101,13 +101,13 @@ uses vLLM by default; `rollout_backend: sglang` switches engines. The engines
 differ in which families they can take an online weight update for. The scripts
 refuse an unsupported pair at startup, naming the family and the reason.
 
-The last column is what passed on Halo 1.2.0 (1.3.0rc2 where a row says so): async GRPO, full fine-tuning on
-a real checkpoint, on one 8× B300 node with a TP=1 server, unless it says
-otherwise. `ep1` is `expert_parallel_size: 1` on the EP layers, `tp2` is
+The last column is what passed on Halo 1.2.0, or on the later version or image a
+row names: async GRPO, full fine-tuning on a real checkpoint, on one 8× B300 node
+with a TP=1 server, unless it says otherwise. `ep1` is `expert_parallel_size: 1` on the EP layers, `tp2` is
 `tensor_parallel_size: 2`, ETP2 is `expert_tensor_parallel_size: 2`, DP2 is two
 data-parallel replicas, and replay is `routing_replay: rollout`.
 
-| Family | vLLM 0.32.0 | SGLang 0.5.22 | Replay | Ran on 1.2.0 |
+| Family | vLLM 0.32.0 | SGLang 0.5.22 | Replay | What ran |
 | --- | :---: | :---: | :---: | --- |
 | Dense families | Yes | Yes | No, MoE only | vLLM: online GRPO, SDPG and async GRPO on Qwen3-0.6B. SGLang: a weight push on Qwen3-0.6B, no training loop |
 | GPT-OSS | Yes | Yes | Yes | `unsloth/gpt-oss-20b-BF16`. SGLang: every SGLang mode marked Ran below. vLLM: `ep4`, `ep2` with `tp2` or ETP2, `tp2` and `ep2` at DP2, HSDP, online GRPO at `ep2` |

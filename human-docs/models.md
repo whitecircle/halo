@@ -60,10 +60,11 @@ dataset, not the checkpoint:
   with packing available.
 
 To load a multimodal checkpoint as text-only, set `text_only_model: true`, as the
-Qwen3.8-Flash-Next and Nemotron 3.5 Super VL recipes do. Qwen3.5/3.6,
-Qwen3.8-Flash-Next, Nemotron 3.5 Super VL and Llama 4 have a text-only variant;
-the others refuse it. Qwen4-35B-A3B is multimodal too, but trains only through
-its text tower, so its runs set `text_only_model: true`. Muse Spark Open is
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Nemotron 3.5 Super VL recipes do.
+Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Nemotron 3.5 Super VL and
+Llama 4 have a text-only variant; the others refuse it. With `text_only_model`
+unset, SFT and distillation train Qwen4-35B-A3B's image rows on the whole model,
+which is experimental ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗). Muse Spark Open is
 multimodal as well and refuses both image rows and `text_only_model`: it loads
 whole and trains on text rows, with its vision and audio towers frozen.
 

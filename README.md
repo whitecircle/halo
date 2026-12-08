@@ -86,10 +86,10 @@ Only the highlights are here. Each release's full notes, with its breaking chang
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
 - **2026-12-08 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
-  GRPO against vLLM and SGLang, environment GRPO can grade code in Daytona sandboxes, and the trainer moves to
-  Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on H100 and H200, and VLM
-  runs, Gemma 4 replies with thinking off and some low-precision MoE runs train on their source pixels, the served
-  prefix and updated experts ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
+  GRPO against vLLM and SGLang, environment GRPO can grade code in [Daytona](human-docs/daytona.md) sandboxes,
+  and the trainer moves to Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on
+  H100 and H200, and VLM runs, Gemma 4 replies with thinking off and some low-precision MoE runs train on their
+  source pixels, the served prefix and updated experts ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
   [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
   - **Muse Glimmer and Muse Spark:** Meta's Muse Glimmer 30B, a dense vision and text model, trains under FSDP2,
     TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its bf16 release and at EP4
@@ -425,8 +425,9 @@ Halo has these built in. Most apply by default where supported; QAT, the Muon an
   So do the block-sparse attention (`HALO_QSA_KERNEL`) and gated residuals (`HALO_GATED_RESIDUAL_KERNELS`)
   of Qwen3.8-Flash-Next and Qwen4-35B-A3B, both on by default
   ([kernel defaults](agent-docs/models/qwen4_exp.md#kernel-defaults)). Inkling 2's attention runs on compiled
-  FlexAttention, and each frozen NVFP4 or MXFP8 expert bank dequantizes in one Triton kernel
-  ([Inkling 2](agent-docs/models/inkling2.md#measured)).
+  FlexAttention ([Inkling 2](agent-docs/models/inkling2.md#measured)), and each frozen NVFP4 or MXFP8 expert
+  bank, Inkling 2's or Muse Spark's, dequantizes in one Triton kernel
+  ([frozen expert banks](agent-docs/optimization/low-precision-moe-kernels.md#frozen-expert-banks)).
 
 - **Parallel steps.** TP linears run on their local shards, CP sends one Ulysses all-to-all per exchange, the
   MoE routing sort is sync-free, and under ZeRO-2 each FSDP2 shard group holds two decoder layers.

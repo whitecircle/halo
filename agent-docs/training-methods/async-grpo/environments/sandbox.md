@@ -38,7 +38,7 @@ A confined program cannot write the host filesystem or reach the network, but ca
 - On `local` the program can rewrite what grades it, fetch a solution, and read the trainer's `--env-file` secrets from `/proc/<pid>/environ`.
 - `swe` and `code_contests` log a warning when built on an executor that does not confine.
 
-Use `bubblewrap` without network, `remote` or `modal` for RL on untrusted code and whenever the trainer's environment carries secrets.
+Use `bubblewrap` without network, `remote`, `modal` or `daytona` with `network_block_all` on for RL on untrusted code and whenever the trainer's environment carries secrets.
 
 Only `bubblewrap` lets a compile error show under code contests' `verdict_detail: outcome` (`COMPILES_WITHOUT_TEST_INPUT`): its build runs before any test and its program cannot force a rebuild ([Grading rules](tasks/code-contests/grading.md#grading-rules)).
 

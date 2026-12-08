@@ -270,6 +270,7 @@ changes.
 | `scripts/training/**`, `scripts/inference/**`, `scripts/before_training/**`, `scripts/after_training/**` | `agent-docs/reference/scripts-reference.md` + the relevant method/data page |
 | `scripts/profiling/**` | `agent-docs/reference/debugging.md`, `agent-docs/reference/scripts-reference.md` |
 | `scripts/environments/**` | `agent-docs/reference/scripts-reference.md`, `agent-docs/training-methods/async-grpo/evaluation.md` |
+| `scripts/benchmarks/reference/**` | `agent-docs/optimization/reference-benchmarks.md` |
 | `scripts/cli_arguments.py`, `scripts/inference/inference_arguments.py`, `scripts/inference/reward_model/reward_model_arguments.py`, `halo/entrypoints/{resumable_generation,reward_scoring,rejection_sampling,offline_reward_scoring}.py`, `halo/entrypoints/eval_contract.py` | `agent-docs/reference/scripts-reference.md` |
 | `scripts/after_training/merge_ep_shards.py`, `halo/checkpoint/tools/ep_shard_merge.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/scripts-reference.md`, `agent-docs/parallelism/expert-parallelism.md` |
 | `scripts/after_training/export_engine_adapter.py`, `halo/entrypoints/engine_adapter_export.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/models/inkling2.md`, `agent-docs/infrastructure/rollout-servers.md`, `human-docs/checkpoints.md` |
@@ -328,6 +329,7 @@ what a user sets, runs or can combine there, update the page with its owner. A n
 | `human-docs/parallelism.md` | `halo/distributed/{parallelism_config,parallelism_rules}.py`, `halo/configs/parallelism_arguments.py`; `agent-docs/parallelism/` |
 | `human-docs/supported-matrix.md` | every support verdict: version pins, attention backends, trainer × mode, the rollout-engine roster (`halo/weight_sync/clients/`, `weight_sync_refusal` in `halo/models/moe/family_specs.py`), families, parallelism modes, PEFT and quantization |
 | `human-docs/clusters.md` | multi-node launch, `launcher-configs/**`; `agent-docs/parallelism/{multi-node,launch-recipes}.md`, `agent-docs/infrastructure/{skypilot,runpod,nomad}.md` |
+| `human-docs/daytona.md` | `halo/environments/sandbox/daytona.py`, the `--halo-rollout-backend` flag (`halo/cli.py`), the image tags; `agent-docs/training-methods/async-grpo/environments/sandbox.md` (Daytona Sandboxes), `agent-docs/infrastructure/docker.md` |
 | `human-docs/checkpoints.md` | `halo/checkpoint/parallel/`, `halo/checkpoint/`, `scripts/after_training/**`; `agent-docs/reference/{checkpoints,model-merging}.md` |
 | `human-docs/data.md` | `halo/data/`; `agent-docs/data/` |
 | `human-docs/monitoring.md` | `halo/callbacks/`, `halo/entrypoints/run_setup.py` (the `run.log` tee, the tracking vars); `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/debugging.md`, `agent-docs/training-methods/async-grpo/monitoring.md` |

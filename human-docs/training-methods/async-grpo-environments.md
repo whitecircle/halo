@@ -34,15 +34,16 @@ their hosts need those terms' keys, a route to their services and a reward model
 joined with `ray_address`, export the keys before `ray start` on each node: actors take that daemon's
 environment, not the trainer's.
 
-Export `RAY_prestart_worker_first_driver=0` before `ray start` too. Without it each node starts
-one idle Ray worker per CPU when the first trainer rank joins, and on a many-core node those workers can use up the
+Export `RAY_prestart_worker_first_driver=0` before `ray start` too, or for the trainer when `ray_address` is
+unset. Without it each node starts one idle Ray worker per CPU when the first trainer rank joins, and on a many-core node those workers can use up the
 container's thread limit
 ([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗).
 
 > [!WARNING]
 > The default `local` sandbox does not confine the program it runs. Policy-written code can read the
 > trainer's environment, `--env-file` secrets included. For RL on untrusted code, set
-> `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`. `bubblewrap` needs extra
+> `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`, or launch with
+> `--halo-rollout-backend modal` or `daytona` ([Daytona](../daytona.md)). `bubblewrap` needs extra
 > container rights
 > ([Sandboxes](../../agent-docs/training-methods/async-grpo/environments/sandbox.md#choosing-a-backend) ↗).
 

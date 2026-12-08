@@ -21,6 +21,8 @@ memory is the binding constraint and the shipped recipe puts LoRA on the student
 tokenizer maps every token to the student's id works with every `distill_loss` but `uld`. A teacher
 of another tokenizer works only with `uld`, which compares the two models on groups of tokens that
 spell the same text. The script checks this before any teacher weight loads.
+`examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-uld.yaml` distills LFM2.5-1.2B from Qwen3-4B
+this way.
 
 ```bash
 halo launch teacher-distill \

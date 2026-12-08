@@ -37,9 +37,9 @@ halo launch grpo/offline examples/grpo/offline/qwen3_5/offline-grpo-qwen3.6-35b-
 
 Point the recipe's `dataset:` at your file before you launch; it holds a placeholder path. Nothing else
 has to run, so the families online RL refuses for weight sync still train here. On Qwen3.8-Flash-Next,
-offline GRPO is CPU-tested only. `examples/grpo/offline/` also holds the GPT-OSS, Gemma 4, Ministral 3
-and Nemotron versions, with the same placeholder. Test a config first with `--max_steps=10 --save_strategy=no` on a
-slice of the data.
+offline GRPO is CPU-tested only. `examples/grpo/offline/` also holds the GPT-OSS, Gemma 4, Ministral 3,
+Muse Glimmer, Muse Spark and Nemotron versions, with the same placeholder. Test a config first with
+`--max_steps=10 --save_strategy=no` on a slice of the data.
 
 Context and pipeline parallelism take full fine-tuning only, and pipeline parallelism needs
 `max_prompt_length` and `max_completion_length` set.
