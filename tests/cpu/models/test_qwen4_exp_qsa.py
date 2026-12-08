@@ -62,6 +62,29 @@ def test_selection_matches_transformers_per_query(attention, config, rows):
     _assert_same_keys(transformers_keys(attention, inputs), selection_keys(selection, batch, length))
 
 
+@pytest.mark.parametrize("rows", ROWS.values(), ids=ROWS.keys())
+def test_a_query_inside_the_budget_attends_every_key_whatever_the_indexer_scores(attention, config, rows):
+    """A query that sees fewer than ``indexer_budget + compress_ratio`` keys of its document holds at most the budget's
+    complete blocks and takes them all, so its keys are no choice a rounding of the scores could move; past that, the
+    scores choose."""
+    inputs = build_inputs(config, rows)
+    batch, length = inputs.hidden.shape[:2]
+
+    def select(hidden: torch.Tensor):
+        return select_qsa_keys(
+            attention.indexer, hidden, inputs.position_embeddings, inputs.seq_idx, inputs.padding_mask
+        )
+
+    selection = select(inputs.hidden)
+    torch.manual_seed(SEED + 3)
+    moved = selection_keys(select(inputs.hidden + torch.randn_like(inputs.hidden)), batch, length)
+    changed = (selection_keys(selection, batch, length) != moved).any(dim=-1)
+    visible = selection.spans[..., 1]
+    inside = visible < attention.indexer.token_budget + attention.indexer.compress_ratio
+    assert inside.any() and not changed[inside].any(), "a query inside the budget attends keys the scores chose"
+    assert changed[~inside].any(), "no query past the budget moved: the comparison cannot see a choice"
+
+
 def test_tie_rows_resolve_in_transformers_order(attention, config, monkeypatch):
     """Blocks of zero hidden states score exactly 0 for every query, and a zero query scores every block 0, so most
     rows tie at their k-th block. transformers' ``topk`` order over the row of a document alone decides them."""
