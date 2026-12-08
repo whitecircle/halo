@@ -2,7 +2,7 @@
 
 ``residual`` is merge(user) − merge(parent), then the energy gate.
 ``gd`` continues LoRA SFT from the parent (TreeLoRA ``train_one_task`` style).
-``editor`` is refused until a locked GD baseline exists.
+``editor`` runs the small HF LoRA hypernetwork (same AdapterPatch slot).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
 from halo_pers.tree.gd import train_gd_leaf
 from halo_pers.wsp.residual import energy_gate, export_residual_lora
 
@@ -36,6 +37,11 @@ class LeafContext:
     max_steps: int = 320
     lr: float = 1e-4
     seed: int = 31
+    user: str | None = None
+    editor_rule_type: str | None = None
+    editor_description: str | None = None
+    editor_repo: str | None = None
+    editor_ckpt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -100,23 +106,47 @@ def gd_writer(ctx: LeafContext) -> dict[str, Any]:
     return {"delta_lora": str(leaf), "energy": None, "gate": gate}
 
 
+def editor_writer(ctx: LeafContext) -> dict[str, Any]:
+    """Predict a ΔA/ΔB leaf with the small HF LoRA hypernetwork."""
+    if ctx.work_dir is None:
+        raise ValueError("editor update_leaf needs work_dir")
+    kwargs: dict[str, Any] = {
+        "work_dir": ctx.work_dir,
+        "base_model": ctx.base_model,
+        "user": ctx.user,
+        "rule_type": ctx.editor_rule_type,
+        "description": ctx.editor_description,
+    }
+    if ctx.editor_repo:
+        kwargs["editor_repo"] = ctx.editor_repo
+    if ctx.editor_ckpt:
+        # Local fine-tuned checkpoint path (state_dict+config), not a Hub repo file.
+        kwargs["editor"] = load_editor_checkpoint(ctx.editor_ckpt)
+    payload = export_editor_lora(**kwargs)
+    return {
+        "delta_lora": payload.get("adapter_out"),
+        "energy": payload.get("energy"),
+        "gate": payload.get("gate"),
+    }
+
+
+def _accepted_patch(method: str, raw: dict[str, Any], *, default_reason: str) -> AdapterPatch:
+    gate = raw.get("gate") or {"ok": True, "reason": default_reason}
+    return AdapterPatch(
+        delta_lora=raw.get("delta_lora"),
+        energy=raw.get("energy"),
+        method=method,
+        gate=gate,
+        accepted=gate.get("ok") is True,
+    )
+
+
 def update_leaf(ctx: LeafContext, writer: LeafWriter | None = None) -> AdapterPatch:
-    """Write one leaf. Residual uses the energy gate; GD accepts the trained adapter."""
+    """Write one leaf. Residual uses the energy gate; GD/editor accept their adapters."""
     if ctx.method == EDITOR:
-        raise NotImplementedError(
-            f"update_leaf method {EDITOR!r} waits on a locked GD baseline; "
-            f"supported methods are {RESIDUAL!r} and {GD!r}"
-        )
+        return _accepted_patch(EDITOR, (writer or editor_writer)(ctx), default_reason="editor_inferred")
     if ctx.method == GD:
-        raw = (writer or gd_writer)(ctx)
-        gate = raw.get("gate") or {"ok": True, "reason": "gd_trained"}
-        return AdapterPatch(
-            delta_lora=raw.get("delta_lora"),
-            energy=raw.get("energy"),
-            method=GD,
-            gate=gate,
-            accepted=gate.get("ok") is True,
-        )
+        return _accepted_patch(GD, (writer or gd_writer)(ctx), default_reason="gd_trained")
     if ctx.method != RESIDUAL:
         raise ValueError(f"unknown update_leaf method {ctx.method!r}")
     raw = (writer or residual_writer)(ctx)

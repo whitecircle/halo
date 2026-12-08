@@ -19,6 +19,7 @@ eval = ["transformers", "peft", "accelerate", "safetensors", "huggingface_hub"]
 [project.scripts]
 halo-residual = "halo_pers.scripts.run_residual_compare:main"
 halo-delta-to-lora = "halo_pers.scripts.run_delta_to_lora:main"
+halo-editor = "halo_pers.scripts.run_editor_leaf:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

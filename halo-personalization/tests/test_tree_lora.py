@@ -60,16 +60,59 @@ def test_gd_leaf_writer():
     assert patch.delta_lora == "runs/gd_leaf"
 
 
-def test_editor_refused():
-    try:
-        update_leaf(_ctx(EDITOR))
-    except NotImplementedError as exc:
-        assert "gd" in str(exc).lower() or "editor" in str(exc).lower()
-    else:
-        raise AssertionError(EDITOR)
+def test_editor_leaf_writer():
+    patch = update_leaf(
+        _ctx(EDITOR),
+        writer=lambda ctx: {
+            "delta_lora": "runs/editor_leaf",
+            "energy": {"delta_norm": 1.2, "verdict": "editor"},
+            "gate": {"ok": True, "reason": "editor_inferred"},
+        },
+    )
+    assert patch.method == EDITOR
+    assert patch.accepted is True
+    assert patch.delta_lora == "runs/editor_leaf"
+    assert patch.energy["verdict"] == "editor"
+
+
+def test_editor_module_imports():
+    from tempfile import TemporaryDirectory  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.editor import (  # noqa: PLC0415
+        DEFAULT_EDITOR_REPO,
+        MODULE_IDS,
+        RULE_TYPE_IDS,
+        USER_RULES,
+        RuleLoRAHypernetwork,
+        load_editor_checkpoint,
+    )
+
+    assert "hypernetwork-qwen3-0.6b" in DEFAULT_EDITOR_REPO
+    assert RULE_TYPE_IDS["Persona"] == 4
+    assert set(MODULE_IDS) == {"q_proj", "k_proj", "v_proj", "o_proj"}
+    assert set(USER_RULES) == {"u1", "u2"}
+    cfg = {
+        "embedding_dim": 384,
+        "rule_type_embed_dim": 32,
+        "layer_id_embed_dim": 16,
+        "num_rule_types": 6,
+        "num_layers": 4,
+        "lora_rank": 16,
+        "lora_a_cols": 1024,
+        "lora_b_rows": 1024,
+    }
+    net = RuleLoRAHypernetwork(cfg)
+    assert net.config["lora_rank"] == 16
+    with TemporaryDirectory() as td:
+        path = Path(td) / "ckpt.pt"
+        torch.save({"state_dict": net.state_dict(), "config": net.config}, path)
+        loaded = load_editor_checkpoint(path)
+        assert loaded.config["lora_rank"] == 16
 
 
 if __name__ == "__main__":
     test_residual_gate()
     test_gd_leaf_writer()
-    test_editor_refused()
+    test_editor_leaf_writer()
+    test_editor_module_imports()
