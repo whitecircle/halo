@@ -87,8 +87,9 @@ Only the highlights are here. Each release's full notes, with its breaking chang
 
 - **2026-12-08 — Halo 1.3.1.** Bug fixes for 1.3.0 on Transformers 5.26.0. Qwen3.5 and related models no longer stop
   at the first backward on H100 and H200, VLM runs train on their source images, and a new Gemma 4 template trains
-  replies with thinking off after the prefix they are served with. Qwen4-35B-A3B joins as an experimental family
-  through its text tower ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
+  replies with thinking off after the prefix they are served with. Qwen4-35B-A3B joins as an experimental family:
+  text rows train its text tower and image rows the whole model
+  ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
   [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
 - **2026-12-04 — Muse Glimmer and Muse Spark.** Halo trains Meta's Muse models: Muse Glimmer 30B, a dense vision
   and text model, under FSDP2, TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its

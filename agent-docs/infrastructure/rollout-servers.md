@@ -625,7 +625,8 @@ model load and the server preflights:
   tower inside its composite alone (`COMPOSITE_SERVED_TOWERS` on the client: Qwen4's on both engines), and then the
   push spells each name as the composite does. Such a tower is admitted from the trainers that set
   `VALIDATED_COMPOSITE_PUSH` (environment GRPO, and online GRPO and SDPG, which push to vLLM alone), without
-  `rollout_adapter_sync`, and without an environment GRPO field the engine's client lists in
+  `rollout_adapter_sync`, from a policy that is the tower alone (a policy holding the whole composite would push its
+  vision tower too, which no engine run has taken), and without an environment GRPO field the engine's client lists in
   `COMPOSITE_SERVED_UNVALIDATED_FIELDS` (SGLang's: `routing_replay` and `rollout_max_answer_tokens`)
   ([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)). A `text_only_model` run whose `config.json` no rank can
   read is refused too.
