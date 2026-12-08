@@ -572,6 +572,14 @@ def test_a_forward_past_the_capacity_raises_before_any_kernel(monkeypatch):
         _experts(1)(torch.zeros(513, 8), torch.zeros(513, 2, dtype=torch.long), torch.zeros(513, 2), ())
 
 
+def test_a_forward_of_exactly_the_capacity_reaches_the_kernels(monkeypatch):
+    """The buffers hold 512 tokens, so 512 runs; only 513 raises."""
+    launched = []
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=lambda x, *args: launched.append(x.shape[0]) or x))
+    _experts(1)(torch.zeros(512, 8), torch.zeros(512, 2, dtype=torch.long), torch.zeros(512, 2), ())
+    assert launched == [512]
+
+
 def _forward_on_rank(rank: int) -> None:
     tokens = 513 if rank == 0 else 8
     with pytest.raises(RuntimeError, match="a rank's forward carried 513"):
