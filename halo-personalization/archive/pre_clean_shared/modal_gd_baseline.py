@@ -1,13 +1,10 @@
-"""Modal GD baseline: score shared→user GD leaves vs residual energy + candidate.
+"""Archived Modal GD baseline (pre clean-shared).
 
-Uses existing ``cw-stb-{shared,u1,u2}`` adapters (GD = continue-from-shared SFT).
-For each user: personalization rates on ``test.jsonl`` + residual SVD energy of
-Δ = merge(user) − merge(shared), and preferred rate of the residual candidate.
+Combined GD leaf four-way + residual-of-GD on local ``runs/adapters/cw-stb-*``
+exports. Live path: ``modal_clean_shared_four_way.py`` +
+``modal_clean_shared_residual.py``. Goldens: ``runs/wse/gd_baseline_modal/``.
 
-Prefer the clean-shared path (``modal_clean_shared_*.py``) for new runs; this job
-keeps the combined GD + residual-of-GD four-way on local ``runs/adapters`` exports.
-
-  modal run modal_gd_baseline.py
+Do not launch for new work.
 """
 
 from __future__ import annotations

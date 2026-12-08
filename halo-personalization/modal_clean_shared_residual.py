@@ -3,7 +3,7 @@
 Reads ``cw-stb-{shared,u1,u2}-clean`` from Modal volume ``halo-native-runs``.
 For each user: Δ = merge(user) − merge(shared) → residual LoRA, energy gate, then
 preferred-rate arms baseline / placebo(shared) / candidate(merged+residual) /
-random matched (same harness as ``modal_gd_baseline`` residual half).
+random matched via ``run_residual_candidate_four_way``.
 
 Reuses volume residual exports under ``export/cw-stb-{user}-residual-r{rank}`` and
 ``export/cw-stb-shared-clean-merged`` when present; otherwise exports and commits them.
