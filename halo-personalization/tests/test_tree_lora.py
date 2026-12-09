@@ -61,6 +61,26 @@ def test_gd_leaf_writer():
     assert patch.delta_lora == "runs/gd_leaf"
 
 
+def test_gd_budget_defaults_agree():
+    import inspect  # noqa: PLC0415
+
+    from halo_pers.tree import theta_edit, theta_lora  # noqa: PLC0415
+    from halo_pers.tree import update as update_mod  # noqa: PLC0415
+    from halo_pers.tree.gd import train_gd_leaf  # noqa: PLC0415
+
+    params = inspect.signature(train_gd_leaf).parameters
+    budget = tuple(params[name].default for name in ("max_steps", "lr", "seed"))
+    ctx = _ctx(GD)
+    assert budget == (ctx.max_steps, ctx.lr, ctx.seed)
+    assert budget == (
+        theta_lora.DEFAULT_PREFERRED_STEPS,
+        theta_lora.DEFAULT_PREFERRED_LR,
+        theta_lora.DEFAULT_PREFERRED_SEED,
+    )
+    assert budget[0] == theta_edit.DEFAULT_EDIT_STEPS
+    assert update_mod.THETA_LATENT_EDIT is theta_edit.THETA_LATENT_EDIT
+
+
 def test_editor_leaf_writer():
     patch = update_leaf(
         _ctx(EDITOR),
@@ -400,6 +420,7 @@ def test_editor_module_imports():
 if __name__ == "__main__":
     test_residual_gate()
     test_gd_leaf_writer()
+    test_gd_budget_defaults_agree()
     test_editor_leaf_writer()
     test_theta_leaf_writer()
     test_theta_writer_routes_recipe()

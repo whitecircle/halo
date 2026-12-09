@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
-from halo_pers.tree.gd import train_gd_leaf
-from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE, export_theta_latent_edit
+from halo_pers.tree.gd import GD_LR, GD_MAX_STEPS, GD_SEED, train_gd_leaf
+from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE, THETA_LATENT_EDIT, export_theta_latent_edit
 from halo_pers.tree.theta_lora import (
     DEFAULT_PREFERRED_LR,
     DEFAULT_PREFERRED_PASSES,
@@ -31,7 +31,6 @@ RESIDUAL = "residual"
 EDITOR = "editor"
 THETA = "theta"
 GD = "gd"
-THETA_LATENT_EDIT = "latent_edit"
 THETA_ROUNDTRIP = "roundtrip"
 
 
@@ -48,9 +47,9 @@ class LeafContext:
     gate_rank: int = 16
     min_kept: float = 0.70
     train_data: str | None = None
-    max_steps: int = 320
-    lr: float = 1e-4
-    seed: int = 31
+    max_steps: int = GD_MAX_STEPS
+    lr: float = GD_LR
+    seed: int = GD_SEED
     user: str | None = None
     editor_rule_type: str | None = None
     editor_description: str | None = None
