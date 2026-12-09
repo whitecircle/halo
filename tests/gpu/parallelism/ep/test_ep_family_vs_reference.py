@@ -4,7 +4,8 @@ gradient.
 
 ``--expert-tp-size 2`` also splits each expert FFN two ways. ``--no-latent`` runs Nemotron-H's experts on the hidden state,
 as its Lightning release does. ``--empty-rank`` lifts the bias of EP rank 0's experts so every pick lands there and rank
-1's experts receive no token. A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
+1's experts receive no token. ``--num-experts`` and ``--top-k`` route as a release past the tiny config does (Qwen4's
+256 experts, 8 a token). A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
 which must be the stock router's own up to bf16 near-ties.
 """
 
@@ -23,7 +24,9 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.model_preparation import apply_family_patches
+from halo.models.introspection.config_access import text_config
 from halo.models.moe.balancing import resolve_balancing_mode
+from halo.models.moe.config_fields import resolve_expert_count, resolve_router_topk
 from halo.models.moe.expert_layout import SEPARATE_GLU_PROJECTIONS
 from tests.common.distributed import world_max, world_min, world_spread
 from tests.common.ep_reference import (
@@ -302,6 +305,14 @@ def run_family(ctx, family: str, cos_min: float, expert_tp_size: int = 1, *, ove
     log(f"{family}: {pc.mode_string} {overrides or ''}")
     torch.manual_seed(SEED)
     reference = tiny_family_model(TINY_MOE_FAMILIES[family], overrides=overrides).to(ctx.device, torch.bfloat16)
+    routing = text_config(reference.config)
+    if ARGS.num_experts not in (None, resolve_expert_count(routing)) or ARGS.top_k not in (
+        None,
+        resolve_router_topk(routing),
+    ):
+        raise ValueError(
+            f"{family}'s router reads no num_experts or num_experts_per_tok field: drop --num-experts, --top-k"
+        )
     # The patches every production load applies: Inkling 2's stock router cannot run its bf16-cast weight.
     apply_family_patches(reference.config, None)
     if family in FP32_BIAS_FAMILIES:
@@ -372,6 +383,8 @@ parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), required=True
 parser.add_argument("--expert-tp-size", type=int, choices=(1, 2), default=1)
 parser.add_argument("--no-latent", action="store_true", help=f"{NO_LATENT_FAMILY} with moe_latent_size unset")
 parser.add_argument("--empty-rank", action="store_true", help=f"{EMPTY_RANK_FAMILY} with every pick on EP rank 0")
+parser.add_argument("--num-experts", type=int, default=None, help="the router's expert count, past the tiny config's")
+parser.add_argument("--top-k", type=int, default=None, help="experts a token, past the tiny config's")
 ARGS = parser.parse_args()
 if ARGS.no_latent and ARGS.family != NO_LATENT_FAMILY:
     parser.error(f"--no-latent takes --family {NO_LATENT_FAMILY}")
@@ -385,8 +398,12 @@ if ARGS.empty_rank and (ARGS.family != EMPTY_RANK_FAMILY or ARGS.expert_tp_size 
 def run(ctx):
     default = TOL.ep_grad_cosine_min
     cos_min = GRAD_COS_MIN.get(ARGS.family, default) if ARGS.expert_tp_size == 1 else default
-    overrides = {"moe_latent_size": None} if ARGS.no_latent else None
-    return run_family(ctx, ARGS.family, cos_min, expert_tp_size=ARGS.expert_tp_size, overrides=overrides)
+    overrides = {
+        **({"moe_latent_size": None} if ARGS.no_latent else {}),
+        **({"num_experts": ARGS.num_experts} if ARGS.num_experts is not None else {}),
+        **({"num_experts_per_tok": ARGS.top_k} if ARGS.top_k is not None else {}),
+    }
+    return run_family(ctx, ARGS.family, cos_min, expert_tp_size=ARGS.expert_tp_size, overrides=overrides or None)
 
 
 if __name__ == "__main__":

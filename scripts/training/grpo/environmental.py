@@ -76,6 +76,7 @@ from halo.entrypoints.script import (
 )
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.episodes.reasoning_effort import (
+    EpisodeEffort,
     bind_episode_effort,
     drawable_levels,
     efforts_by_level,
@@ -106,6 +107,7 @@ from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
     reject_unsupported_score_centering,
+    reject_unvalidated_composite_served_modes,
     reject_whole_trajectory_render_of_rewritten_view,
 )
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
@@ -120,7 +122,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_server_flags,
     verify_turn_deadline,
 )
-from halo.trainers.grpo.rollout.weight_push import pushes_base, reject_unsyncable_config
+from halo.trainers.grpo.rollout.weight_push import is_composite_served, pushes_base, reject_unsyncable_config
 from halo.weight_sync.registry import resolve_weight_sync_client
 
 logger = logging.getLogger(__name__)
@@ -199,15 +201,20 @@ def verify_rollout_template(
         verify_template_reads_preserve_thinking(tokenizer, template_kwargs)
 
 
-def server_requirements(async_config: AsyncRolloutConfig, environment, model) -> ServerRequirements:
-    """What this run reads off its servers' launch flags."""
-    efforts = efforts_by_level(
+def resolve_run_efforts(async_config: AsyncRolloutConfig, environment) -> dict[str | None, EpisodeEffort]:
+    """Each level an episode of this run can draw, bound under the run's token caps."""
+    return efforts_by_level(
         environment,
         max_tokens=async_config.rollout_max_tokens,
         max_thinking_tokens=async_config.rollout_max_thinking_tokens,
         max_answer_tokens=async_config.rollout_max_answer_tokens,
         max_episode_tokens=async_config.rollout_max_episode_tokens,
     )
+
+
+def server_requirements(async_config: AsyncRolloutConfig, environment, model) -> ServerRequirements:
+    """What this run reads off its servers' launch flags."""
+    efforts = resolve_run_efforts(async_config, environment)
     capped = async_config.rollout_backend == VLLM_BACKEND and has_thinking_cap(efforts)
     prices_reasoning = any(environment.reasoning_terms_for_effort(level)[1] > 0 for level in efforts)
     consumers = (
@@ -227,22 +234,15 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
         candidate_logprobs=async_config.score_centering_top_k or 0,
         pushes_base=pushes_base(model, adapter_sync=async_config.rollout_adapter_sync),
         model_types=config_model_types(model.config),
-        patches=frozenset(required_patches[t] for t in config_model_types(model.config) if t in required_patches),
+        patches=frozenset(name for t in config_model_types(model.config) for name in required_patches.get(t, ())),
         llama_4_scale_start=llama_4_query_scale_start(model.config),
+        composite_served=is_composite_served(model.config, async_config.rollout_backend),
     )
 
 
 def verify_served_template(async_config: AsyncRolloutConfig, environment, tokenizer) -> None:
     """COLLECTIVE. Reads the two contracts a run can tell apart: two drawn levels, or a fixed level against none."""
-    levels = list(
-        efforts_by_level(
-            environment,
-            max_tokens=async_config.rollout_max_tokens,
-            max_thinking_tokens=async_config.rollout_max_thinking_tokens,
-            max_answer_tokens=async_config.rollout_max_answer_tokens,
-            max_episode_tokens=async_config.rollout_max_episode_tokens,
-        ).values()
-    )[:2]
+    levels = list(resolve_run_efforts(async_config, environment).values())[:2]
     efforts = levels if len(levels) == 2 or levels[0].level is None else [levels[0], None]
     system = [{"role": "system", "content": environment.system_prompt}] if environment.system_prompt else []
     messages = [*system, {"role": "user", "content": "Probe."}]
@@ -399,9 +399,6 @@ def main():
         "as a reasoning_effort column named in context_fields)",
         **template_column_kwargs(args),
     )
-    # The weight sync forwards names verbatim: a text-only sibling's model.layers.* would miss a multimodal server's
-    # model.language_model.layers.*.
-    reject_unsupported_args("Environmental GRPO", text_only_model=args.text_only_model)
     # The script pins max_completion_length to rollout_max_tokens below, so any other value is discarded.
     if grpo_config.max_completion_length not in (GRPOConfig.max_completion_length, async_config.rollout_max_tokens):
         raise ValueError(
@@ -444,7 +441,10 @@ def main():
         async_config.rollout_backend,
         async_config.rollout_weight_precision,
         adapter_sync=async_config.rollout_adapter_sync,
+        text_only_model=args.text_only_model,
+        validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH,
     )
+    reject_unvalidated_composite_served_modes(checkpoint_config, async_config)
 
     # The trainer gets dataset_presharded so it does not re-shard a per-rank load.
     ds, dataset_presharded = load_script_datasets(

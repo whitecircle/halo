@@ -37,9 +37,17 @@ _WGRAD_MAX_GROUPS = 128  # the k-grouped kernel's scale-layout transform takes a
 _WGRAD_LONG_GROUP_BLOCKS = {torch.float32: 32}
 _WGRAD_LONG_GROUP_BLOCKS_DEFAULT = 16
 _CAST_CHUNK_BYTES = 256 << 20  # the fp32 temporaries of one weight-cast call, which are the size of its input
+_NON_FINITE_WEIGHT = (
+    "Non-finite expert weight{}: e2m1 has no NaN code, so the MXFP4 cast gives a NaN or inf element a finite one and "
+    "the run would train on it. The checkpoint or an optimizer step wrote it: check the loaded weights, or resume "
+    "from an earlier save at a lower learning rate."
+)
 
 # w -> (data, scales) per format, re-quantized once per optimizer step; the MXFP4 forward and its FP8 dgrad each keep one.
 _weight_caches = {fmt: WeightVersionCache() for fmt in DEEPGEMM_FORMATS}
+# Set on the device by an MXFP4 cast of a NaN or inf weight. Read once per model forward: a read per cast would sync
+# the host with the GPU at every expert GEMM of an uncached weight.
+_nonfinite_weight: dict[torch.device, torch.Tensor] = {}
 
 
 @functools.lru_cache(maxsize=1)
@@ -226,16 +234,6 @@ def _cast_experts(b: torch.Tensor, cast, block_scaled: bool):
         sf[start : start + len(sf_c)] = sf_c
         del data_c, sf_c  # the next cast starts with no chunk of the quantized weight held beside the full outputs
     return data, sf
-
-
-_NON_FINITE_WEIGHT = (
-    "Non-finite expert weight{}: e2m1 has no NaN code, so the MXFP4 cast gives a NaN or inf element a finite one and "
-    "the run would train on it. The checkpoint or an optimizer step wrote it: check the loaded weights, or resume "
-    "from an earlier save at a lower learning rate."
-)
-# Set on the device by an MXFP4 cast of a NaN or inf weight. Read once per model forward: a read per cast would sync
-# the host with the GPU at every expert GEMM of an uncached weight.
-_nonfinite_weight: dict[torch.device, torch.Tensor] = {}
 
 
 def verify_finite_mxfp4_weights(named_weights: Iterable[tuple[str, torch.Tensor]] = ()) -> None:

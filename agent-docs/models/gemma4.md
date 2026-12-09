@@ -45,7 +45,7 @@ No Gemma 4 attention class appears in `TP_SHARDABLE_ATTENTION_CLASSES` (`halo/di
 
 Pipeline parallelism refuses Gemma 4 (`GEMMA4_PP`): the per-layer embeddings are sliced by enumerate position, which a sliced layer list re-bases, and the KV-shared layers read an earlier layer's K/V through a forward-threaded dict a stage boundary breaks ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 
-ETP only shards the expert FFN weights (gate/up/down), leaving attention untouched and the sibling `Gemma4TextRouter` FSDP-managed and replicated across ETP ranks. The fused-GLU `gate_up_proj` is split into separate `gate_proj`/`up_proj` shards at init so each rank holds matching gate/up positions on the intermediate dim. See [Expert Tensor Parallelism](../parallelism/expert-tensor-parallelism.md).
+ETP only shards the expert FFN weights (gate/up/down), leaving attention untouched and the sibling `Gemma4TextRouter` FSDP-managed and replicated across ETP ranks. `apply_ep_layers` hooks that router's input, so every expert-TP partner routes on the group's first rank's copy ([Expert Tensor Parallelism → Forward path](../parallelism/expert-tensor-parallelism.md#forward-path)). Gemma 4 runs no fla kernel ahead of its router, so that agreement costs it a share of each step and guards no autotuned split. The fused-GLU `gate_up_proj` is split into separate `gate_proj`/`up_proj` shards at init so each rank holds matching gate/up positions on the intermediate dim. See [Expert Tensor Parallelism](../parallelism/expert-tensor-parallelism.md).
 
 ## Buffer fixes
 
@@ -53,7 +53,7 @@ ETP only shards the expert FFN weights (gate/up/down), leaving attention untouch
 
 ## Export
 
-An exported `config.json` states the full-attention layers' geometry as transformers 5.24's
+An exported `config.json` states the full-attention layers' geometry as transformers 5.26's
 `per_layer_config` rather than the hub's flat `global_head_dim` / `num_global_key_value_heads`; both
 pinned engines read it ([Exported `config.json`](../reference/checkpoints.md#exported-configjson)).
 
@@ -97,7 +97,7 @@ On CUDA the model is then built with the attention implementation `sdpa_flex_sli
 
 End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpointing runs 14,980 cluster tok/s at 2,048 tokens and 16,204 at 16,384 in the [framework comparison](../optimization/throughput-benchmarks.md#full-parameter-sft-framework-comparison). Plain SDPA, measured in a separate run set, runs 11,152 and 4,124 (1.34× and 3.93× across the two sets), at 237.6 against 225.0 GiB peak at 16,384.
 
-The KV-repeat override is not what makes the global layers legal, since transformers 5.24 disables GQA above head_dim 256 itself. It stays because the patch pins mem-efficient as the *only* enabled backend process-wide, where native `enable_gqa` for the 256-dim sliding layers is unverified; the manual repeat is the one measured path. See [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
+The KV-repeat override is not what makes the global layers legal, since transformers' SDPA path (`use_gqa_in_sdpa`) disables GQA above head_dim 256 itself. It stays because the patch pins mem-efficient as the *only* enabled backend process-wide, where native `enable_gqa` for the 256-dim sliding layers is unverified; the manual repeat is the one measured path. See [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
 
 Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
 

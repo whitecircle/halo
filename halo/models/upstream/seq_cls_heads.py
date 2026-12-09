@@ -1,4 +1,4 @@
-"""Sequence-classification heads transformers 5.24 does not ship (Gemma 4, MoE Qwen3.5/3.6, Muse Glimmer), registered at
+"""Sequence-classification heads transformers 5.26 does not ship (Gemma 4, MoE Qwen3.5/3.6, Muse Glimmer), registered at
 import; a release that lands a native head takes precedence."""
 
 from transformers import AutoModelForSequenceClassification

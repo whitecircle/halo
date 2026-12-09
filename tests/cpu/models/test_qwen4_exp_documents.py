@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""Document-aware ``qwen4_exp`` PLE against transformers' own. Stock PLE resets its n-gram history only after eos and
-never resets its dilated conv, so a packed row leaks each document into the next."""
+"""Document-aware ``qwen4_exp`` PLE against transformers' own. Stock PLE resets its n-gram history at eos and, given
+``seq_idx``, at every document start; without it, and through its dilated conv, a packed row leaks each document into
+the next."""
 
 import pytest
 import torch
@@ -12,7 +13,6 @@ from halo.models.families.qwen4_exp.documents import (
     document_ple_forward,
     document_short_conv,
     reject_unmarked_documents,
-    shift_within_documents,
 )
 from halo.models.segment_markers import document_starts
 from tests.common.qwen4_exp import EOS_TOKEN_ID, packed_positions, packed_seq_idx, tiny_qwen4_exp_text_config
@@ -68,23 +68,19 @@ def test_document_starts_mark_each_documents_first_token():
         document_starts(seq_idx.float(), 2, 6, seq_idx.device)
 
 
-def test_shift_matches_stock_on_one_document_rows(ple, config):
-    ids = _token_ids(64, batch=2)
-    starts = torch.zeros_like(ids)
-    for shift in range(config.ngram_size):
-        expected = ple.ple_embedding._shift_right_ignore_eos(ids, shift)
-        assert torch.equal(shift_within_documents(ids, shift, EOS_TOKEN_ID, starts), expected), shift
-
-
-def test_ngram_history_restarts_at_every_document(ple):
+def test_ngram_history_restarts_at_every_document(ple, config):
     ids = _token_ids(sum(DOCUMENTS))
-    starts = document_starts(packed_seq_idx(packed_positions([DOCUMENTS])), 1, ids.shape[1], ids.device)
-    packed = document_ngram_ids(ple.ple_embedding, ids, starts)
-    leaked = document_ngram_ids(ple.ple_embedding, ids, torch.zeros_like(ids))
+    seq_idx = packed_seq_idx(packed_positions([DOCUMENTS]))
+    packed = document_ngram_ids(ple.ple_embedding, ids, seq_idx)
+    leaked = document_ngram_ids(ple.ple_embedding, ids, None)
     for document in _document_slices():
-        alone = document_ngram_ids(ple.ple_embedding, ids[:, document], torch.zeros_like(ids[:, document]))
+        alone = document_ngram_ids(ple.ple_embedding, ids[:, document], None)
         assert torch.equal(packed[:, document], alone), document
     assert not torch.equal(packed, leaked), "the row's documents never start without an eos before them"
+    # The host forward's history leads with eos context that seq_idx does not cover.
+    context = ids.new_full((1, config.ngram_size - 1), EOS_TOKEN_ID)
+    history = document_ngram_ids(ple.ple_embedding, torch.cat([context, ids], dim=-1), seq_idx)
+    assert torch.equal(history[:, context.shape[1] :], packed)
 
 
 def test_ple_matches_stock_on_one_document_rows(ple, config):

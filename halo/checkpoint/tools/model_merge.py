@@ -27,6 +27,7 @@ from halo.checkpoint.tools.offline_export import (
 from halo.checkpoint.writing import StreamingShardWriter, is_tie_reconcile_key
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.model_preparation import declared_load_ignores
+from halo.model_loading.quantization_routes import find_quantization_claim
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.mtp.spec import tail_load_patterns
@@ -346,6 +347,19 @@ def _reject_incomplete_aux_source(aux_source: str, *, allow_missing_tokenizer: b
     logger.warning(f"{aux_source} ships no tokenizer files (--allow_missing_tokenizer).")
 
 
+def _reject_quantized_input(source: str) -> None:
+    """Refuse a merge input whose tensors hold quantized codes, which no merge op reads as the weights they encode."""
+    claim = find_quantization_claim(source)
+    if claim is None:
+        return
+    written = " and write them under the source's quantization_config" if claim.method is not None else ""
+    raise ValueError(
+        f"{source}: {claim.evidence}. A merge averages each stored tensor as a value, so it would average the "
+        f"quantized codes and their scales apart{written}. Merge the BF16 checkpoints (a release's BF16 sibling, or "
+        f"its convert_*_bf16.py conversion) and quantize the merge afterwards (quantize_to_lowp.py)."
+    )
+
+
 def _stream_merged_tensors(
     ref_keys: list[str],
     readers: list[_TensorReader],
@@ -429,6 +443,8 @@ def merge_models(
     for source in [*paths, base_model, tokenizer_source]:
         if source and os.path.isdir(source):
             reject_in_place_conversion(source, output_dir)
+    for source in [*paths, *([base_model] if base_model else [])]:
+        _reject_quantized_input(source)
     readers = [_TensorReader(p) for p in paths]
     base_reader = _TensorReader(base_model) if base_model else None
     contributors = [*readers, *([base_reader] if base_reader is not None else [])]

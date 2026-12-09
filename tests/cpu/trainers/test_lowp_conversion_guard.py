@@ -33,10 +33,16 @@ class _MLPBlock(nn.Module):
             setattr(self, name, nn.Linear(WIDTH, WIDTH))
 
 
+class _Layer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mlp = _MLPBlock()
+
+
 class _Stack(nn.Module):
     def __init__(self, n_layers: int = 2):
         super().__init__()
-        self.layers = nn.ModuleList(_MLPBlock() for _ in range(n_layers))
+        self.layers = nn.ModuleList(_Layer() for _ in range(n_layers))
 
 
 class _EPStub(EPMoELayerBase):
@@ -70,7 +76,7 @@ def test_a_model_the_loader_converted_passes(precision):
 
 
 def test_a_converted_model_under_bf16_is_refused():
-    with pytest.raises(ValueError, match=CONVERTED_UNDER_BF16.format(6, r"layers\.0\.gate_proj, .* and 3 more")):
+    with pytest.raises(ValueError, match=CONVERTED_UNDER_BF16.format(6, r"layers\.0\.mlp\.gate_proj, .* and 3 more")):
         verify_lowp_conversion(_converted("mxfp4"), LowpSpec(precision="bf16"))
 
 
@@ -147,7 +153,7 @@ def test_trainer_setup_refuses_an_unconverted_model_under_lowp():
 
 
 def test_trainer_setup_refuses_a_converted_model_under_bf16():
-    with pytest.raises(ValueError, match=CONVERTED_UNDER_BF16.format(3, r"layers\.0\.gate_proj, .*down_proj")):
+    with pytest.raises(ValueError, match=CONVERTED_UNDER_BF16.format(3, r"layers\.0\.mlp\.gate_proj, .*down_proj")):
         _configure_modes(_converted("fp4", n_layers=1), "bf16")
 
 

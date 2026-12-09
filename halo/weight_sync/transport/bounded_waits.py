@@ -11,6 +11,15 @@ from halo.env import env_positive_float
 # Covers the update RPC that declares a chunk and the drain of its broadcasts. Read once at import so a malformed
 # value cannot raise mid-RL-step.
 CHUNK_SYNC_TIMEOUT_S = env_positive_float("HALO_NCCL_SYNC_TIMEOUT_SECONDS", 600.0)
+# What keeps an engine's ranks out of a weight-sync collective, quoted wherever a wait on them ends.
+PEER_ABSENCE_CAUSES = (
+    "Causes: a dead or wedged rollout server; a group address the peer cannot reach (VLLM_GROUP_HOST / "
+    "SGLANG_GROUP_HOST — same-host setups need loopback, multi-homed nodes the NIC the server can route to); the two "
+    "containers on different NCCL transports (NCCL_NET / NCCL_NET_PLUGIN must match) or on different aws-ofi-nccl "
+    "builds; or cuMem off on one side only (NCCL_CUMEM_ENABLE: SGLang turns it off unless its launch sets "
+    "NCCL_CUMEM_ENABLE=1). scripts/profiling/weight_sync_transport.py reports the transport the group actually "
+    "formed on."
+)
 
 
 @contextmanager
@@ -31,13 +40,7 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
             if time.monotonic() > deadline:
                 raise RuntimeError(
                     f"NCCL weight-sync {what} did not complete within {timeout_s:.0f}s — the peer "
-                    f"never joined the collective. Causes: a dead or wedged rollout server; a group "
-                    f"address the peer cannot reach (VLLM_GROUP_HOST / SGLANG_GROUP_HOST — same-host "
-                    f"setups need loopback, multi-homed nodes the NIC the server can route to); the two "
-                    f"containers on different NCCL transports (NCCL_NET / NCCL_NET_PLUGIN must match) or "
-                    f"on different aws-ofi-nccl builds; or cuMem disabled on one side only "
-                    f"(NCCL_CUMEM_ENABLE). scripts/profiling/weight_sync_transport.py reports the "
-                    f"transport the group actually formed on."
+                    f"never joined the collective. {PEER_ABSENCE_CAUSES}"
                 )
             # 1 ms, as the poll is on the per-chunk critical path and still yields the GIL.
             time.sleep(0.001)

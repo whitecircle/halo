@@ -149,8 +149,7 @@ def _log_throttle_wait(wait: float, events: int, *, first_blocked: bool) -> None
 
 
 class _EventPacerState:
-    """Pure synchronous AIMD sliding-window state for White Circle's per-second Event limit, hosted directly inside the
-    named Ray actor or wrapped by :class:`_EventPacer` in-process."""
+    """Synchronous AIMD sliding-window state for White Circle's per-second Event limit."""
 
     def __init__(self) -> None:
         self._limit: int | None = None
@@ -488,9 +487,7 @@ class WhiteCircleScorer(Scorer):
             )
         return self._client
 
-    def _verdict(
-        self, results: Sequence[EventResult | None], events_by_id: dict[str, Event] | None = None
-    ) -> ScoreResult:
+    def _verdict(self, results: Sequence[EventResult | None], events_by_id: dict[str, Event]) -> ScoreResult:
         """Raises when any completion event the score reads has no verdict or no policy outcome (unless its event type
         is listed in ``allow_unjudged`` and another completion event was judged), or a listed policy was checked on none
         of them."""
@@ -555,14 +552,14 @@ class WhiteCircleScorer(Scorer):
             metrics.update({self._key(policy): float(hit) for policy, hit in read.items()})
         return ScoreResult(score, metrics, detail=f"flagged: {', '.join(broken)}" if broken else None)
 
-    def _event_type(self, result: EventResult, events_by_id: dict[str, Event] | None) -> str:
-        event = events_by_id.get(result.event_id) if events_by_id else None
+    def _event_type(self, result: EventResult, events_by_id: dict[str, Event]) -> str:
+        event = events_by_id.get(result.event_id)
         return event.type if event is not None else result.type
 
-    def _raise_uncovered(self, uncovered: Sequence[EventResult], events_by_id: dict[str, Event] | None) -> None:
+    def _raise_uncovered(self, uncovered: Sequence[EventResult], events_by_id: dict[str, Event]) -> None:
         first = uncovered[0]
-        event = events_by_id.get(first.event_id) if events_by_id else None
-        event_type = event.type if event is not None else first.type
+        event_type = self._event_type(first, events_by_id)
+        event = events_by_id.get(first.event_id)
         tool_name = event.name if event is not None else None
         label = (
             f"{first.event_id} ({event_type} {tool_name!r})"

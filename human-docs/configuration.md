@@ -133,7 +133,7 @@ Batch size is per device. The global batch is
 so the same file trains a different global batch on 1 GPU and on 8.
 
 `gradient_checkpointing: true` adds 22 to 32% to step time on Halo's GPT-OSS 20B
-benchmark rows on 8 B300s and saves a lot of activation memory
+benchmark rows on 8 B300s and saves activation memory
 ([Throughput Benchmarks](../agent-docs/optimization/throughput-benchmarks.md#maximizing-throughput-sequence--batch) ↗).
 It is usually the first thing to turn on when a run doesn't fit.
 

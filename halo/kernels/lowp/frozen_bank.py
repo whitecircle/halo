@@ -18,7 +18,12 @@ from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
-from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
+from halo.kernels.lowp.quantization import (
+    FORMAT_BLOCK_SIZE,
+    TRITON_FP8_MIN_CAPABILITY,
+    BlockScaledTensor,
+    dequantize,
+)
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
 
@@ -96,10 +101,11 @@ class FrozenExpertBank:
                 _eager_cuda_banks_warned,
                 (self.quant_format, self.in_features),
                 "A CUDA %s frozen expert bank of K=%d dequantizes on the eager path: the fused kernel takes K a "
-                "multiple of %d.",
+                "multiple of %d on SM %d.%d or newer.",
                 self.quant_format,
                 self.in_features,
                 FUSED_DEQUANT_BLOCK,
+                *TRITON_FP8_MIN_CAPABILITY,
             )
         packed = self.quant_format == "nvfp4"
         out = torch.empty(

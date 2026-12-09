@@ -40,7 +40,7 @@ On 8× H200 (the 1.3.0rc2 Hopper image), the SFT, SMPO and DPO recipes each ran 
 
 Every grad norm was finite. After the full fine-tune, all 222 vision-tower and projector tensors of the save equal the release's bit for bit. The save loads in stock transformers as `Mistral3ForConditionalGeneration` with no missing or unexpected key and generates, at an NLL of 1.555 on 32 UltraChat test rows where the release reads 1.959. The LoRA adapter holds 560 keys over the seven projections of all 40 language-model layers and none in the tower or the projector.
 
-On 8× B300 (the 1.3.0rc2 Blackwell image with transformers 5.24.1), the two SFT recipes each ran 20 steps on the same rows, and both resolve to FA4. Every grad norm was finite.
+On 8× B300, measured with transformers 5.24.1 on the 1.3.0rc2 Blackwell image, the two SFT recipes each ran 20 steps on the same rows, and both resolve to FA4. Every grad norm was finite.
 
 | Recipe | Attention | Loss, first → last | tok/s per rank | Peak allocated | Reserved | In use |
 |---|---|---|---|---|---|---|

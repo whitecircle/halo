@@ -187,7 +187,9 @@ or evaluation must be disabled.
 
 Downstream map/filter caches key on a forced deterministic fingerprint (`load_datasets` in
 `halo/data/sources/loading.py`) that folds in a content signature of the freshly loaded data, so
-an in-place re-push cannot serve stale mapped rows.
+an in-place re-push cannot serve stale mapped rows. Every cache name also carries the transformers and TRL versions
+(`halo/data/pipeline/map_cache_key.py`), since no third-party source is hashed, so the first run on an image with
+another transformers or TRL tokenizes and packs its datasets again, once.
 
 A tokenizer or processor in the map's `fn_kwargs` keys by content, not by path: the fast
 backend's serialized state (vocabulary, merges, normalizer), else the sorted vocabulary table, plus the

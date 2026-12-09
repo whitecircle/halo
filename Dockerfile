@@ -46,6 +46,10 @@ ENV CUTE_DSL_ENABLE_TVM_FFI=1
 # matmul precision; the toolkit also sets this policy at runtime.
 ENV TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
 
+# transformers kernelizes a stock from_pretrained from the Hub once `kernels` is installed. Halo's own loads turn
+# that off per call; this keeps a user's own load in the image on the in-library path too.
+ENV USE_HUB_KERNELS=NO
+
 # NCCL defaults for Mellanox IB/RoCE, the default fabric. AWS EFA needs no extra packages but is
 # opt-in per job — see agent-docs/parallelism/multi-node.md#rdma-fabrics.
 ENV NCCL_DEBUG=WARN
@@ -317,7 +321,7 @@ ARG SOURCE_REVISION=dev
 RUN echo "Building Halo source revision: ${SOURCE_REVISION}"
 
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
-ARG VERSION=1.3.0
+ARG VERSION=1.3.1
 ARG BUILD_DATE
 LABEL version="${VERSION}"
 LABEL org.opencontainers.image.version="${VERSION}"

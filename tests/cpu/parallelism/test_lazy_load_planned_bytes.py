@@ -16,11 +16,13 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.model_loading.lazy_safetensors import materialization
 from halo.model_loading.parallel.expert_fuser import ExpertFuser
 from halo.models.moe.config_fields import require_expert_count
+from halo.models.moe.family_specs import QWEN4_EXP
 from tests.common.parallelism import stubbed_rank_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, build_tiny_family_checkpoint
 
-# The lazy planner refuses the tiny Qwen3.8-Flash-Next save's n-gram table concat before the check runs.
-_UNPLANNABLE = frozenset({"qwen4_exp", "qwen4_exp_text"})
+# The lazy planner refuses a tiny save's n-gram table concat on the Qwen3.8-Flash-Next classes, Qwen4's copy included,
+# before the check runs.
+_UNPLANNABLE = frozenset(QWEN4_EXP.model_types)
 _ROSTER = {
     name: family for name, family in {**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}.items() if name not in _UNPLANNABLE
 }

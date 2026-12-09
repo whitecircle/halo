@@ -28,7 +28,7 @@ BALANCING_KEY = "model.layers.0.mlp.gate.e_score_correction_bias"
 TRAINED_BIAS = torch.tensor([1e-3, -3e-3, 7.5e-4, -1.25e-3], dtype=torch.float32)
 # The families whose routers have no balancing slot (callbacks.md, MoE balancing modes), so their bias is transient.
 SLOTLESS_FAMILIES = frozenset(
-    {"cohere2_moe", "mistral4", "qwen3_5_moe_text", "qwen3_moe", "qwen3_next", "qwen4_exp_text"}
+    {"cohere2_moe", "mistral4", "qwen3_5_moe_text", "qwen3_moe", "qwen3_next", "qwen4_exp_text", "qwen4_moe_text"}
 )
 # Gemma 4 has no balancing route at all, so no run of it writes a sidecar.
 BALANCED_FAMILIES = sorted(set(TINY_MOE_FAMILIES) - {"gemma4_text"})

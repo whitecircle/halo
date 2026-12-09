@@ -1,5 +1,5 @@
 """The sandbox programs shipped as one file each, to a sandbox that has no ``halo`` package to import from: the program
-runner Modal and Baseten run, and the init of a bubblewrap batch jail."""
+runner Modal, Baseten and Daytona run, and the init of a bubblewrap batch jail."""
 
 import functools
 import re

@@ -9,7 +9,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from jinja2 import TemplateError
-from transformers import AutoProcessor, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer, PreTrainedTokenizerBase
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizer,
+    PreTrainedTokenizerBase,
+)
 from transformers.utils import cached_file
 
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
@@ -49,6 +56,15 @@ def _holds_no_tokenizer(processing_class, path: str, revision: str | None) -> bo
         return False
     lookup = {"_raise_exceptions_for_missing_entries": False, "_raise_exceptions_for_connection_errors": False}
     return not any(cached_file(path, name, revision=revision, **lookup) for name in _TOKENIZER_FILES)
+
+
+def resolve_tokenizer_subfolder_kwargs(subfolder: str | None) -> dict[str, object]:
+    """The ``from_pretrained`` keywords that read the tokenizer from ``subfolder`` of a checkpoint; none when unset. A
+    tokenizer subfolder holds no ``config.json``, which ``AutoTokenizer`` reads to pick a class: a local directory falls
+    back to an empty config, but an offline Hub cache raises on the missing file first, so the empty config is passed."""
+    if subfolder is None:
+        return {}
+    return {"subfolder": subfolder, "config": PretrainedConfig()}
 
 
 def load_processing_class(path: str, *, trust_remote_code: bool = False, revision: str | None = None):

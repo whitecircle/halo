@@ -265,6 +265,20 @@ def test_plan_run_cpu_mode_uses_host_cwd_and_drops_gpu_flags(tmp_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize("backend", list(RolloutBackend))
+def test_every_rollout_backend_selects_its_sandbox_backend(tmp_path: Path, backend: RolloutBackend) -> None:
+    req = RunRequest(
+        tool=ToolName(value="eval-code-contests"),
+        container=ContainerOptions(gpus=CpuOnly(), repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+        rollout_backend=backend,
+    )
+    plan = plan_run(
+        req, mode=ExecutionMode.DOCKER, image=ImageRef.parse("halo:blackwell"), scratch=None, cwd=tmp_path, host_env={}
+    )
+    assert f"HALO_SANDBOX_BACKEND={backend.value}" in plan.argv
+    assert plan.argv[plan.argv.index("--halo-rollout-backend") + 1] == backend.value
+
+
 def test_in_container_setup_is_a_clean_noop(tmp_path: Path) -> None:
     with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
         res = client.setup(SetupRequest())
@@ -425,15 +439,15 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         info=info_x86,
         images={
             "halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=()),
-            "halo:blackwell-1.3.0": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.0", repo_tags=()),
+            "halo:blackwell-1.3.1": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.1", repo_tags=()),
         },
         remote=True,
     )
     with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_pinned, cwd=tmp_path) as client:
         report = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
         assert report.ok is True
-        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.0"
-        assert report.image_version == "1.3.0"
+        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.1"
+        assert report.image_version == "1.3.1"
         assert any(c.name == "gpu_hardware" and c.status is CheckStatus.SKIP for c in report.checks)
 
     # 2. ARM64 host fails host_architecture check deterministically
@@ -464,7 +478,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
     fake_arm_custom = _FakeEngineClient(
         info=info_arm,
         images={
-            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.0", repo_tags=())
+            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.1", repo_tags=())
         },
         remote=True,
     )
@@ -473,7 +487,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         assert report_custom.ok is True
         assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
 
-    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0)
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.1)
     fake_stale = _FakeEngineClient(
         info=info_x86,
         images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},

@@ -46,28 +46,28 @@ At EP8 the lazy loader plans 124 expert slices and 1,876 whole tensors on each r
 
 ## Measured on the release
 
-On one 8× B300 node (275,040 MiB per GPU, as `nvidia-smi` reports it), with the recipes as shipped unless a row says otherwise, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and the 65 shards in the host page cache. Each figure comes from one run unless a row gives two. Rows marked "before the fix" ran before the residual gates mixed in fp32; the fix moved peak allocated memory by under 0.1 GiB and the rate by about 1%.
+On one 8× B300 node (275,040 MiB per GPU, as `nvidia-smi` reports it), with the recipes as shipped unless a row says otherwise, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and the 65 shards in the host page cache. Each figure comes from one run unless a row gives two. Rows marked "gates in bf16" ran with the residual gates mixed in bf16; the fp32 mix the code runs moves peak allocated memory by under 0.1 GiB and the rate by about 1%.
 
 | Run | Result |
 |---|---|
 | Load at EP8 (`[EP] model load timing`) | 60.8 s (the node's other loads 55.5 to 66.9 s); stock `from_pretrained` with `device_map="auto"` took 235 s. 198.7 GiB allocated per rank after the load |
 | LoRA SFT, `max_length` 4096, unpacked UltraChat, 10 steps (two runs) | about 1,020 to 1,030 attended tokens/s per GPU from step 2; peak 265,363 to 270,173 MiB per GPU. Halo warns after step 1 that peak allocated is 93% of the device; all 10 steps ran |
 | LoRA SFT, `packing: true`, `max_length` 4096, 5 steps (two runs) | fits, with 950 to 2,330 MiB free per GPU at the peak; about 473 attended tokens/s per GPU |
-| LoRA SFT, `packing: true`, `max_length` 8192 (before the fix) | out of memory in step 1's forward, at the post-expert norm's fp32 upcast |
+| LoRA SFT, `packing: true`, `max_length` 8192 (gates in bf16) | out of memory in step 1's forward, at the post-expert norm's fp32 upcast |
 | Offline GRPO on GSM8K completions, 10 steps and 5 (two runs) | trains; peak near 255,000 MiB per GPU |
-| Full fine-tune, `use_peft: false`, `max_length` 1024 (before the fix) | loads in 63 s, builds AdamWBF16 over 122.9B bf16 parameters per rank, and runs out of memory in the first backward at 264.4 GiB allocated |
+| Full fine-tune, `use_peft: false`, `max_length` 1024 (gates in bf16) | loads in 63 s, builds AdamWBF16 over 122.9B bf16 parameters per rank, and runs out of memory in the first backward at 264.4 GiB allocated |
 
 UltraChat rows average about 1,360 tokens, so `max_length` alone does not change the unpacked batch: at 8192 it runs as at 4096. Train with LoRA; a full fine-tune needs the experts spread over more GPUs than one node holds.
 
 Against stock transformers, on the model Halo's loader built at EP8 with LoRA B at zero:
 
 - **Router.** Each EP layer's picks and weights equal the stock router module's on the same input, bit for bit, at layers 0, 31 and 61, on all 294 tokens of a reference input and on FA4, SDPA and FA2.
-- **Forward.** On that input the loss sits +0.0005 (FA4), -0.0022 (SDPA) and +0.0148 (FA2) from stock's on the same backend; stock's own backends spread over 0.024. Before the fix the gaps were +0.052, +0.010 and +0.048.
+- **Forward.** On that input the loss sits +0.0005 (FA4), -0.0022 (SDPA) and +0.0148 (FA2) from stock's on the same backend; stock's own backends spread over 0.024.
 - **Training batch.** On the 64 micro-batches of the SFT recipe's first step, the per-micro-batch loss sits 0.0033 RMS from stock's (worst 0.0112).
 
 ## NVFP4 release
 
-`unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (revision `fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, public, 127 shards, 496.4 GiB) is a ModelOpt NVFP4 export of the same weights. Its `config.json` declares `quant_method: modelopt`, which transformers 5.24.1 skips with a warning, and no transformers conversion dequantizes the family's experts. So Halo loads it only through [frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks): adapters on the text tower's attention over the packed experts.
+`unsloth/Muse-Spark-Open-816B-A42B-NVFP4` (revision `fc6908f53c6882d4ec48fca5ba144e41d21e1f92`, public, 127 shards, 496.4 GiB) is a ModelOpt NVFP4 export of the same weights. Its `config.json` declares `quant_method: modelopt`, which transformers 5.26.0 skips with a warning, and no transformers conversion dequantizes the family's experts. So Halo loads it only through [frozen expert banks](../optimization/low-precision-moe-kernels.md#frozen-expert-banks): adapters on the text tower's attention over the packed experts.
 
 **Layout**, read from the safetensors headers. Only the routed experts of layers 1 to 60 are packed. Layers 0 and 61 keep bf16 banks, and every other tensor keeps the bf16 release's name, dtype and shape.
 

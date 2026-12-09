@@ -46,8 +46,8 @@ whitehalo setup --engine podman
 ```
 
 By default `setup` pulls the tags of the release the package pins: `whitehalo`
-1.3.0 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or
-`hopper-1.3.0`. It tags each image locally twice, as `halo:blackwell-1.3.0` and
+1.3.1 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or
+`hopper-1.3.1`. It tags each image locally twice, as `halo:blackwell-1.3.1` and
 `halo:blackwell` for example, unless you pass `--no-retag`. `--version` pulls
 another release and `--moving` the moving tags. `whitehalo images` shows which
 of these images you have, and `whitehalo jobs` lists the Halo containers that

@@ -3,14 +3,13 @@
 Uncast, fp32 q and k make a graph the warm-up never compiled and miss the tiles keyed on 16-bit inputs, which follow
 the GPU's shared memory per block."""
 
-from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
 from halo.models.attention import sdpa_flex_sliding
+from tests.common.fake_cuda import fake_gpu
 
 HEADS, KV_HEADS, SEQ = 4, 2, 200
 
@@ -59,27 +58,15 @@ def test_inputs_keep_their_dtype_outside_autocast():
     assert call["dtypes"] == (torch.float32,) * 3, call["dtypes"]
 
 
-@contextmanager
-def _gpu(capability: tuple[int, int], shared_memory: int):
-    """This process's CUDA device: its compute capability and opt-in shared memory per block."""
-    properties = SimpleNamespace(shared_memory_per_block_optin=shared_memory)
-    with (
-        patch.object(torch.cuda, "is_available", lambda: True),
-        patch.object(torch.cuda, "get_device_capability", lambda device=None: capability),
-        patch.object(torch.cuda, "get_device_properties", lambda device=None: properties),
-    ):
-        yield
-
-
 def _tiles_on(capability: tuple[int, int], shared_memory: int, dim: int = 256):
-    with _gpu(capability, shared_memory):
+    with fake_gpu(capability, shared_memory):
         (call,) = _sliding_call(*_inputs(dim, (torch.bfloat16,) * 3), autocast=False)
     return call["kernel_options"]
 
 
 def test_cast_inputs_take_the_tuned_tiles():
     """Tiles follow the inputs the kernel receives: cast inputs at head dim 256 on SM100 take the tuned ones."""
-    with _gpu((10, 0), 232_448):
+    with fake_gpu((10, 0), 232_448):
         (call,) = _sliding_call(*_inputs(256, (torch.float32,) * 3), autocast=True)
     assert call["kernel_options"] is sdpa_flex_sliding._SM100_SLIDING_KERNEL_OPTIONS
 

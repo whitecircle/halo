@@ -98,7 +98,7 @@ A resume writes the bytes of a run that never stopped. It reads the checkpoint's
 | `merge_ep_shards` | Merged with the trunk's experts into the gathered save's bytes. A family whose export writes trunk copies refuses `save_sharded_ep`, and Nemotron-H refuses it for its trunk's names. |
 | `merge_models` | Merged where every input carries it, refused where only some do, except a base's under `task_arithmetic` or `ties` that no fine-tune stores, which the merge leaves out. |
 | `reattach_vision_tower` | The export's head supersedes the base's whole, at the composite's level; with none, the base's is carried with a warning, which offers a `head_only` fit only on a family with a head spec. |
-| `unfuse_moe_experts`, `quantize_to_lowp` | Streamed with the trunk. |
+| `unfuse_moe_experts`, `quantize_to_lowp` | Streamed with the trunk; `quantize_to_lowp` quantizes its projections as the trunk's, as post-training quantization, since no QAT forward runs the head, and refuses it under a keep window. |
 
 ## Serving
 

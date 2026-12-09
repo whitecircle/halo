@@ -59,6 +59,7 @@ _ROLLOUT_BACKEND_ENV: dict[RolloutBackend, tuple[EnvEntry, ...]] = {
         EnvEntry(name="HALO_SANDBOX_REPL", value="1"),
     ),
     RolloutBackend.BASETEN: (EnvEntry(name="HALO_SANDBOX_BACKEND", value="baseten"),),
+    RolloutBackend.DAYTONA: (EnvEntry(name="HALO_SANDBOX_BACKEND", value="daytona"),),
 }
 
 

@@ -47,7 +47,7 @@ from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import (
     NEUTRALIZED_TEACHER_SINKS_COST,
     SINK_CARRYING_ATTN_HINT,
@@ -117,7 +117,8 @@ def _reject_neutralized_teacher_sinks(teacher_config: PretrainedConfig, *, reset
 
 
 def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBase, PretrainedConfig]:
-    """The teacher repo's own tokenizer and config, at the teacher's pin."""
+    """The teacher repo's own tokenizer, from ``teacher_tokenizer_subfolder`` where set, and config, at the teacher's
+    pin."""
 
     def fetch(local_files_only: bool):
         kwargs = {
@@ -126,7 +127,9 @@ def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBa
             "local_files_only": local_files_only,
         }
         return (
-            AutoTokenizer.from_pretrained(args.teacher_model, **kwargs),
+            AutoTokenizer.from_pretrained(
+                args.teacher_model, **kwargs, **resolve_tokenizer_subfolder_kwargs(args.teacher_tokenizer_subfolder)
+            ),
             AutoConfig.from_pretrained(args.teacher_model, **kwargs),
         )
 

@@ -16,8 +16,10 @@ import torch
 from huggingface_hub.constants import HF_HUB_CACHE
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from transformers import AutoModelForCausalLM
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import _bridge_gated_norm
@@ -25,6 +27,7 @@ from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.moe.family_specs import moe_model_types
 from halo.models.moe.router_logits import honors_router_logits_flag
 from tests.common.liger_appliers import liger_applier
+from tests.common.models import TINY_LFM2_MOE_CONFIG
 from tests.common.repo import probe_findings
 
 NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.modeling_module]
@@ -49,6 +52,7 @@ RESOLVED_THROUGH_TEXT_CONFIG = {
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
     "qwen4_exp": "qwen4_exp_text",
+    "qwen4_moe": "qwen4_moe_text",
     "nemotron_h_omni": "nemotron_h",
 }
 
@@ -67,6 +71,20 @@ UNDECLARABLE_NORMS = {
 # A clamp, trained output scale or differently named projection means the fused kernel would not compute what the
 # family computes.
 CANONICAL_GLU_ATTRIBUTES = {"down_proj", "act_fn", "gate_proj", "up_proj"}
+
+# A tiny model of each family whose rotary is Liger's, its attention layers among short convolutions.
+_TINY_ROTARY_FAMILIES = {
+    "lfm2": {
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "layer_types": ["conv", "full_attention", "full_attention"],
+    },
+    "lfm2_moe": TINY_LFM2_MOE_CONFIG,
+}
 
 
 def _roster_model_types() -> set[str]:
@@ -486,7 +504,7 @@ print("FAILURES:" + "|".join(failures))
 def test_rope_is_only_declared_where_the_rotary_is_ligers(spec):
     """Liger's rotary rotates the full head_dim; partial, GPT-J interleaved and per-layer-type rotaries compute a
     different function."""
-    family_rope = importlib.import_module(spec.modeling_module).apply_rotary_pos_emb
+    family_rope = resolve_kernels_wrapped(importlib.import_module(spec.modeling_module).apply_rotary_pos_emb)
     source = inspect.getsource(family_rope)
     assert "rotary_dim" not in source, f"{spec.model_types[0]} gained a partial rotary; rope must go back off"
     assert "::2" not in source, f"{spec.model_types[0]} gained an interleaved rotary; rope must go back off"
@@ -499,6 +517,25 @@ def test_rope_is_only_declared_where_the_rotary_is_ligers(spec):
         f"{spec.model_types[0]}'s apply_rotary_pos_emb takes {parameters}, which liger_rotary_pos_emb "
         f"cannot stand in for"
     )
+
+
+@pytest.mark.parametrize("spec", [s for s in NATIVE_SPECS if s.rope], ids=lambda s: s.model_types[0])
+def test_every_attention_layer_calls_the_rotary_name_liger_rebinds(spec, monkeypatch):
+    """kernels routes the rotary through a module its attention class holds, and Liger rebinds the modeling module's
+    name, which reaches only a call that reads that name when it runs."""
+    module = importlib.import_module(spec.modeling_module)
+    stock = resolve_kernels_wrapped(module.apply_rotary_pos_emb)
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return stock(*args, **kwargs)
+
+    monkeypatch.setattr(module, "apply_rotary_pos_emb", counted)
+    config = CONFIG_MAPPING[spec.model_types[0]](**_TINY_ROTARY_FAMILIES[spec.model_types[0]])
+    with torch.no_grad():
+        AutoModelForCausalLM.from_config(config)(input_ids=torch.arange(8).unsqueeze(0), use_cache=False)
+    assert len(calls) == config.layer_types.count("full_attention") > 0
 
 
 def test_the_applier_offers_only_the_roles_the_spec_fills(subtests):
@@ -551,6 +588,7 @@ def test_the_fused_head_forwards_the_router_flag_where_the_head_adds_no_aux_loss
         "deepseek_v4",
         "laguna",
         "qwen4_exp_text",
+        "qwen4_moe_text",
     }
 
     # The backbone would otherwise resolve the omitted flag from the config.

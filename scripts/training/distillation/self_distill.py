@@ -62,7 +62,7 @@ from halo.entrypoints.script import (
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
@@ -223,19 +223,32 @@ def _find_separate_reference(args, model_config) -> str | None:
 
 
 def _require_reference_token_ids(args, model_config) -> None:
-    """A weighted anchor from another repo must tokenize as the policy's does. Reads only the tokenizer files, so main
-    runs it before the dataset prep and policy load."""
+    """A weighted anchor from another repo must tokenize as the policy's does, and only such an anchor reads
+    ``reference_tokenizer_subfolder``. Reads only the tokenizer files, so main runs it before the dataset prep and
+    policy load."""
     ref_path = _find_separate_reference(args, model_config)
     if ref_path is None:
+        # reference_kl_coef <= 0 with a reference named is refused before this, so the anchor is the student's own.
+        if args.reference_tokenizer_subfolder:
+            raise ValueError(
+                f"reference_tokenizer_subfolder={args.reference_tokenizer_subfolder!r} is set, but "
+                f"reference_model_name_or_path names the student's own checkpoint, which takes the student's tokenizer "
+                f"(tokenizer_subfolder). Drop reference_tokenizer_subfolder."
+            )
         return
 
     def fetch(local_files_only: bool):
         options = {"trust_remote_code": model_config.trust_remote_code, "local_files_only": local_files_only}
         return (
             AutoTokenizer.from_pretrained(
-                model_config.model_name_or_path, revision=model_config.model_revision, **options
+                model_config.model_name_or_path,
+                revision=model_config.model_revision,
+                **options,
+                **resolve_tokenizer_subfolder_kwargs(model_config.tokenizer_subfolder),
             ),
-            AutoTokenizer.from_pretrained(ref_path, **options),
+            AutoTokenizer.from_pretrained(
+                ref_path, **options, **resolve_tokenizer_subfolder_kwargs(args.reference_tokenizer_subfolder)
+            ),
         )
 
     verify_same_token_ids(*hub_metadata_main_first("reference_tokenizers", fetch))
@@ -261,7 +274,7 @@ def _reject_fa4_reference_request(args, model_config, sft_config, plan: RowAtten
         return
     reject_fa4_varlen_request(
         model_config,
-        model_config.attn_implementation or plan.attn_default,
+        plan.attn_default,
         varlen_rows=plan.varlen_rows,
         dtype=resolve_training_dtype(sft_config),
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
