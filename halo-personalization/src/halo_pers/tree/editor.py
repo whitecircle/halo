@@ -539,12 +539,11 @@ def frobenius_norm_state(state: dict[str, torch.Tensor]) -> float:
     return math.sqrt(sum(float(t.float().pow(2).sum()) for t in state.values()))
 
 
-def lora_delta_norm(state: dict[str, torch.Tensor], adapter_config: dict[str, Any]) -> float:
-    """‖ΔW‖_F over every ``scaling · B @ A`` pair, the units a residual export reports as ``delta_norm``.
+def lora_products(state: dict[str, torch.Tensor], adapter_config: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """``scaling · B @ A`` per LoRA module (rsLoRA-aware), keyed by the module prefix.
 
-    The stacked A/B factor norm depends on how the product is split between the factors,
-    so it is not comparable with a residual's ΔW norm. Raises ``ValueError`` when the state
-    holds no A/B pair or a factor without its partner, rather than reporting a partial norm.
+    Raises ``ValueError`` when the state holds no A/B pair or a factor without its partner,
+    rather than returning a partial set of products.
     """
     rank = int(adapter_config["r"])
     alpha = float(adapter_config.get("lora_alpha", rank))
@@ -555,15 +554,22 @@ def lora_delta_norm(state: dict[str, torch.Tensor], adapter_config: dict[str, An
     if not a_keys or paired_b != b_keys:
         unpaired = sorted(paired_b ^ b_keys)
         raise ValueError(
-            f"lora_delta_norm needs matched lora_A/lora_B factors; found {len(a_keys)} A and "
+            f"LoRA products need matched lora_A/lora_B factors; found {len(a_keys)} A and "
             f"{len(b_keys)} B keys, unpaired: {unpaired[:4]}. Pass the full adapter state dict."
         )
-    total = 0.0
-    for key in sorted(a_keys):
-        lora_a = state[key].float()
-        lora_b = state[key.replace(".lora_A.", ".lora_B.")].float()
-        total += float((lora_b @ lora_a).pow(2).sum()) * scaling**2
-    return math.sqrt(total)
+    return {
+        key.split(".lora_A.")[0]: scaling * (state[key.replace(".lora_A.", ".lora_B.")].float() @ state[key].float())
+        for key in sorted(a_keys)
+    }
+
+
+def lora_delta_norm(state: dict[str, torch.Tensor], adapter_config: dict[str, Any]) -> float:
+    """‖ΔW‖_F over every ``scaling · B @ A`` pair, the units a residual export reports as ``delta_norm``.
+
+    The stacked A/B factor norm depends on how the product is split between the factors,
+    so it is not comparable with a residual's ΔW norm. Raises as ``lora_products`` does.
+    """
+    return frobenius_norm_state(lora_products(state, adapter_config))
 
 
 def export_editor_lora(
