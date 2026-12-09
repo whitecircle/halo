@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """``jinja-templates/gemma4/gemma4-reasoning-effort.jinja`` states the episode's reasoning effort level and what it
 asks for in the system turn, never a token count, thinks unless ``enable_thinking`` is false, and otherwise renders the
-hub template token-for-token under the same switch on string content; a turn carrying no reasoning renders no thought
-channel."""
+hub template token-for-token under the same switch on string content. A turn carrying no reasoning renders no thought
+channel with thinking on, and opens with the closed channel the generation prompt writes with thinking off."""
 
 import functools
 
@@ -180,15 +180,34 @@ TOOL_LOOP = [
 
 
 @pytest.mark.parametrize("preserve", [{}, {"preserve_thinking": True}, {"preserve_thinking": False}], ids=str)
-@pytest.mark.parametrize("thinking", [True, False])
-def test_a_turn_carrying_no_reasoning_renders_no_channel(template, preserve, thinking):
-    """The hub renders no channel on a turn without reasoning, so no switch value leaves an empty block in history."""
+def test_with_thinking_on_a_turn_carrying_no_reasoning_renders_no_channel(template, preserve):
+    """As the hub: with reasoning on and none carried, an empty block in history leads the model to end its turn inside
+    its reasoning."""
     stock = stock_template(STOCK_TEMPLATE_REPO)
-    kwargs = {"tools": RUN_CODE_TOOLS, "add_generation_prompt": True, "enable_thinking": thinking, **preserve}
+    kwargs = {"tools": RUN_CODE_TOOLS, "add_generation_prompt": True, "enable_thinking": True, **preserve}
     ours = _render(template, TOOL_LOOP, **kwargs)
     assert "<|turn>model\n<|tool_call>call:run_code{" in ours
     assert "<|channel>" not in ours[: ours.rindex("<|turn>model\n")]
     assert ours == _render(stock, TOOL_LOOP, **kwargs)
+
+
+# A tool round answered in the same model turn, no turn carrying reasoning.
+TOOL_ROUND = [*TOOL_LOOP[:3], {"role": "assistant", "content": "Done."}]
+
+
+@pytest.mark.parametrize("preserve", [{}, {"preserve_thinking": True}, {"preserve_thinking": False}], ids=str)
+@pytest.mark.parametrize("conversation", [TOOL_LOOP, TOOL_ROUND], ids=["nudged", "answered"])
+def test_with_thinking_off_every_model_turn_opens_with_the_closed_channel(template, preserve, conversation):
+    """The hub writes the closed channel in its generation prompt only, so its history holds turns the model never
+    wrote; this file writes it where each turn was sampled after it, never inside a turn a tool reply continues, and is
+    otherwise the hub's render."""
+    stock = stock_template(STOCK_TEMPLATE_REPO)
+    kwargs = {"tools": RUN_CODE_TOOLS, "add_generation_prompt": True, "enable_thinking": False, **preserve}
+    ours = _render(template, conversation, **kwargs)
+    hub = _render(stock, conversation, **kwargs)
+    assert "<|turn>model\n<|channel>thought\n<channel|><|tool_call>call:run_code{" in ours
+    assert ours == hub.replace("<|turn>model\n<|tool_call>", "<|turn>model\n<|channel>thought\n<channel|><|tool_call>")
+    assert ours.count("<|channel>") == 1 + ours.endswith("<|turn>model\n<|channel>thought\n<channel|>")
 
 
 if __name__ == "__main__":

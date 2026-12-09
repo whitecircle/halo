@@ -17,21 +17,29 @@ before it is applied.
 
 Two comparisons, both against the stock Hugging Face model built from the same weights:
 
-* fp32 against fp32: the stack must match to fp32 round-off (reduction order, fused-kernel accumulation);
-  torch's TF32 is off on both sides (``fla``'s Triton dots keep Triton's TF32 default on both). How far
-  round-off moves each gradient is measured, not assumed: the stock model is rerun with every parameter
-  nudged one ulp, and a parameter's bound widens to a multiple of the upper-quartile move those nudges cause
-  where that is looser than the fixed bound. The upper quartile, because a nudge that flips a discrete choice
-  (GLM-5 Next's indexer top-k below) moves many gradients wholesale, which the stack at this seed does
-  not, while a median of eight draws from the decay gradient's heavy spread moved 3.5x between two cuBLAS
-  builds. A gated-delta-rule layer with a steep decay needs the widening (Qwen3.5's first layer at this
-  seed, log-decay down to -25 per token): an fp32 chunked backward gets its decay gradient to ~1e-2
-  only (``fla``'s and transformers' torch path alike), ``fla`` re-draws that error under any round-off
-  change of its inputs, and the parameters reached only through the decay (``A_log``, ``dt_bias``,
-  ``in_proj_a``) move by ~1e-3 in cosine within the stock model itself. How large that error comes out
-  depends on the autotune config, so every ``fla`` kernel runs its first launchable one
-  (``pin_fla_autotune_first_fit``): a pick timed per launch carries Qwen3-Next's first-layer ``A_log``
-  norm across its bound on some launches.
+* fp32 against fp32: the stack must match to fp32 round-off (reduction order, fused-kernel accumulation); torch's TF32
+  is off on both sides (``fla``'s Triton dots keep Triton's TF32 default on both). A top-k the stack makes through the
+  stock model's own code (a router's, a sparse-attention indexer's) takes the stock model's pick
+  (``tests.common.topk_decisions``): those dots leave the stock forward ~1e-3 off fp64 on Qwen4's tiny config, where
+  any other reduction order, transformers' own batched experts included, lands a near-tie on its other side, and one
+  token routed to another expert moves that layer's expert gradients by ~1e-3 in cosine. The pin may take the stock
+  pick on at most :data:`FLIP_RATE_MAX` of a call site's selections, and each site's largest regret (the score sum the
+  stack's own pick held over the pinned one) is reported. The limit: where the stack routes through the stock model's
+  own top-k (Qwen4's router, and every family whose stack makes no top-k call of its own), the fp32 half takes its
+  selection from the reference and checks the values on it, not the selection, so a defect that only moves a few
+  near-ties, within that share and with values inside the bounds, passes it; the bf16 half's medians still see
+  selection. Routing Halo's EP layer computes itself (group-limited top-k) never pairs and runs free, so a wrong
+  selection there still fails. How far round-off moves each gradient is measured, not assumed: the stock model is rerun
+  with every parameter nudged one ulp, and a parameter's bound widens to a multiple of the upper-quartile move those
+  nudges cause where that is looser than the fixed bound. The upper quartile, because a nudge that flips a discrete
+  choice (GLM-5 Next's indexer top-k below) moves many gradients wholesale, while a median of eight draws from the
+  decay gradient's heavy spread moved 3.5x between two cuBLAS builds. A gated-delta-rule layer with a steep decay needs
+  the widening (Qwen3.5's first layer at this seed, log-decay down to -25 per token): an fp32 chunked backward gets its
+  decay gradient to ~1e-2 only (``fla``'s and transformers' torch path alike), ``fla`` re-draws that error under any
+  round-off change of its inputs, and the parameters reached only through the decay (``A_log``, ``dt_bias``,
+  ``in_proj_a``) move by ~1e-3 in cosine within the stock model itself. How large that error comes out depends on the
+  autotune config, so every ``fla`` kernel runs its first launchable one (``pin_fla_autotune_first_fit``): a pick timed
+  per launch carries Qwen3-Next's first-layer ``A_log`` norm across its bound on some launches.
 * bf16 against the fp32 stock model: the stack's bf16 loss error, and its median per-parameter gradient
   error, must stay within a small multiple of the stock model's own bf16 error, since two correct bf16
   implementations already differ. A per-parameter bound would not hold: the hyper-connection scales of
@@ -42,8 +50,8 @@ the same FLA launch options.
 
 GLM-5 Next's sparse-attention indexer picks KV blocks by a top-k (``index_topk``) that fp32
 reduction-order noise flips on some inputs, which moves a few gradients wholesale. The fixed seed below
-sits near such a tie: a quarter of the one-ulp nudges of the stock model flip it (the upper-quartile spread
-absorbs them), while the stack's own reduction order does not.
+sits near such a tie: a quarter of the one-ulp nudges of the stock model flip it, which the upper quartile leaves out
+of the spread, and the stack takes the stock model's pick there.
 
     torchrun --nproc_per_node=1 tests/gpu/kernels/test_family_kernel_stack_numerics.py --family qwen3_moe
 """
@@ -51,6 +59,7 @@ absorbs them), while the stack's own reduction order does not.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import os
 import statistics
@@ -69,10 +78,11 @@ from halo.models.moe.config_fields import require_expert_count
 from tests.common.ep_merge_oracle import post_process_merged_weights
 from tests.common.fla_autotune import pin_fla_autotune_first_fit
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import cos_sim, fro_rel_err
+from tests.common.numerics import cos_sim, fro_rel_err, nudge_one_ulp
 from tests.common.parallelism import single_process_ep_config
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.common.topk_decisions import TopkCapture, TopkPin, check_pinned_share
 
 SEED = 0
 BATCH, SEQ = 2, 96
@@ -89,6 +99,9 @@ ROUNDOFF_PROBES = 16
 ROUNDOFF_SPREAD_MULTIPLE = 2.0
 ROUNDOFF_GRAD_COS_FLOOR = 0.99
 ROUNDOFF_GRAD_NORM_RTOL_CEILING = 1e-1
+# Round-off flips near-ties only: on a B300 the stack lands one of Qwen4's 1,536 router selections and two of its 384
+# indexer rows on the other side, while a wrong router or indexer input reroutes wholesale.
+FLIP_RATE_MAX = 2e-2
 # The stack's error against the fp32 stock model, relative to the stock model's own bf16 error, median across seeds: a
 # single seed is noisy, a wrong precision or a dropped fp32 accumulation is not.
 BF16_LOSS_ERROR_RATIO_MAX = 3.0
@@ -100,9 +113,11 @@ def _norm_rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return abs(a.double().norm().item() - b.double().norm().item()) / max(b.double().norm().item(), 1e-30)
 
 
-def _loss_and_grads(model, input_ids) -> tuple[float, dict[str, torch.Tensor]]:
+def _loss_and_grads(model, input_ids, forward_mode=None) -> tuple[float, dict[str, torch.Tensor]]:
+    """The loss and every parameter gradient, the forward run under ``forward_mode``."""
     model.zero_grad(set_to_none=True)
-    out = model(input_ids=input_ids, labels=input_ids)
+    with forward_mode or contextlib.nullcontext():
+        out = model(input_ids=input_ids, labels=input_ids)
     out.loss.backward()
     grads = {n: p.grad.detach().float().cpu() for n, p in model.named_parameters() if p.grad is not None}
     return out.loss.item(), grads
@@ -145,11 +160,7 @@ def _stack_model(model_cls: type, config, state: dict, dtype: torch.dtype):
 
 def _round_off_probe(model_cls: type, config, state: dict, probe: int):
     model = _stock_model(model_cls, config, state, torch.float32)
-    generator = torch.Generator().manual_seed(probe)
-    with torch.no_grad():
-        for param in model.parameters():
-            up = torch.rand(param.shape, generator=generator) < 0.5
-            param.copy_(torch.nextafter(param, torch.where(up, torch.inf, -torch.inf).to(param.device)))
+    nudge_one_ulp(model, probe)
     return model
 
 
@@ -176,8 +187,8 @@ def _round_off_spread(model_cls: type, config, state: dict, input_ids, ref_grads
 
 
 def run_family(ctx, model_type: str, seed: int = SEED) -> dict:
-    """The references run before the applier, then the stack in fp32 and bf16, each fla kernel on its first launchable
-    autotune config."""
+    """The references run before the applier, then the stack in fp32 on the fp32 reference's top-k picks and in bf16,
+    each fla kernel on its first launchable autotune config."""
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     family = TINY_MOE_FAMILIES[model_type]
@@ -189,7 +200,8 @@ def run_family(ctx, model_type: str, seed: int = SEED) -> dict:
     vocab = text_config(config).vocab_size
     input_ids = torch.randint(0, vocab, (BATCH, SEQ), generator=torch.Generator().manual_seed(seed)).cuda()
     state = {k: v.clone() for k, v in reference.state_dict().items()}
-    ref_loss, ref_grads = _loss_and_grads(reference, input_ids)
+    capture = TopkCapture()
+    ref_loss, ref_grads = _loss_and_grads(reference, input_ids, capture)
     spread = _round_off_spread(model_cls, config, state, input_ids, ref_grads)
     ref16_loss, ref16_grads = _loss_and_grads(_stock_model(model_cls, config, state, torch.bfloat16), input_ids)
     del reference
@@ -203,7 +215,11 @@ def run_family(ctx, model_type: str, seed: int = SEED) -> dict:
     for label, dtype in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
         model = _stack_model(model_cls, config, state, dtype)
         layers = named_ep_layers(model)
-        loss, grads = _loss_and_grads(model, input_ids)
+        pin = TopkPin(capture) if label == "fp32" else None
+        loss, grads = _loss_and_grads(model, input_ids, pin)
+        if pin is not None:
+            result["pinned_topk"] = pin.summary()
+            result["pinned_sites"] = pin.site_report()
         named, not_loaded, unexpected = _hf_named_grads(model_type, model_cls, config, grads)
         missing = sorted((set(ref_grads) - set(named)) | (set(not_loaded) & set(ref_grads)))
         per_param = {}
@@ -285,6 +301,12 @@ def run(ctx) -> dict:
     model_type = args.family
     checks: dict[str, bool] = {}
     result = run_family(ctx, model_type)
+    log(f"{model_type}: fp32 stack top-k on the reference's picks {result['pinned_topk']}")
+    metrics = {}
+    for site, report in sorted(result["pinned_sites"].items()):
+        log(f"  {site}: {report}")
+        metrics[f"pinned_share[{site}]"] = report["pinned_share"]
+        metrics[f"pinned_max_regret[{site}]"] = report["max_regret"]
     fixed = (FP32_GRAD_COS_MIN, FP32_GRAD_NORM_RTOL)
     widened = {n: _fp32_bounds(s) for n, s in result["round_off_spread"].items() if _fp32_bounds(s) != fixed}
     if widened:
@@ -295,10 +317,15 @@ def run(ctx) -> dict:
         )
     record_check(
         checks,
+        f"pinned_topk_within_flip_rate[{model_type}]",
+        lambda: check_pinned_share(result["pinned_sites"], FLIP_RATE_MAX),
+    )
+    record_check(
+        checks,
         f"stack_matches_the_stock_model[{model_type}]",
         lambda: check_family_stack_matches_the_stock_model(model_type, result),
     )
-    return {"checks": checks}
+    return {"checks": checks, "metrics": metrics}
 
 
 if __name__ == "__main__":

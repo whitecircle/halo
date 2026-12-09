@@ -1,0 +1,194 @@
+#!/usr/bin/env python
+"""Every Gemma 4 chat template Halo ships renders a turn for training after the generation prompt the model answers
+after: a conversation's render up to an assistant turn starts with the generation prompt of the conversation before
+it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history and an image row,
+with thinking off and no turn carrying reasoning, and with thinking on and every turn carrying its reasoning. With
+thinking off, the one render of a whole row starts with every one of its turns' generation prompts too.
+``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on, and with thinking off the
+closed thought channel opens every model turn the hub leaves without one."""
+
+import functools
+import re
+
+import pytest
+
+from halo.data.chat_render import render_generation_prompt, tokenize_rendered
+from halo.data.pipeline.preferences import render_preference_row
+from halo.data.pipeline.text_rows import tokenize_training_row
+from halo.data.vlm_render import render_vlm_text, render_vlm_training_text
+from tests.common.effort_templates import render_template, stock_template
+from tests.common.models import GEMMA4_26B_A4B
+from tests.common.repo import REPO_ROOT
+from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer, resolve_cached_eos_token_ids
+
+TEMPLATES = sorted((REPO_ROOT / "jinja-templates" / "gemma4").glob("*.jinja"))
+CHAT_TEMPLATE = REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-chat.jinja"
+# The hub revision gemma4-chat.jinja was cut from.
+HUB_REVISION = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+CLOSED_CHANNEL = "<|channel>thought\n<channel|>"
+MODEL_TURN = "<|turn>model\n"
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather for a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }
+]
+CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "image")
+SWITCHES = ("off", "on", "unset")
+
+
+def _user(content) -> dict:
+    return {"role": "user", "content": content}
+
+
+def _reply(content: str, reasoning: bool, **fields) -> dict:
+    message = {"role": "assistant", "content": content, **fields}
+    if reasoning:
+        message["reasoning_content"] = f"Thinking about {content or 'a call'}."
+    return message
+
+
+def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
+    """The row and the template variables it renders with; every assistant turn carries reasoning under
+    ``reasoning``."""
+    tool_round = [
+        _user("Weather in Paris?"),
+        _reply("", reasoning, tool_calls=[CALL]),
+        {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"},
+        _reply("It is sunny.", reasoning),
+    ]
+    rows = {
+        "single": ([_user("hi"), _reply("ok", reasoning)], {}),
+        "system": ([{"role": "system", "content": "You are terse."}, _user("hi"), _reply("ok", reasoning)], {}),
+        "multi-turn": ([_user("hi"), _reply("ok", reasoning), _user("and then?"), _reply("done", reasoning)], {}),
+        "tool-round": (tool_round, {"tools": TOOLS}),
+        "tool-round-in-history": ([*tool_round, _user("Thanks."), _reply("Welcome.", reasoning)], {"tools": TOOLS}),
+        "image": (
+            [_user([{"type": "image"}, {"type": "text", "text": "What is this?"}]), _reply("A cat.", reasoning)],
+            {},
+        ),
+    }
+    return rows[shape]
+
+
+def _thinks_by_default(template: str) -> bool:
+    return "<|think|>" in render_template(template, [_user("q")], add_generation_prompt=True, bos_token="<bos>")
+
+
+def _mode(template: str, switch: str) -> tuple[dict, bool]:
+    """The switch's template variables, and whether the rows carry reasoning: a thinking row does, as the model writes
+    it."""
+    if switch == "unset":
+        return {}, _thinks_by_default(template)
+    return {"enable_thinking": switch == "on"}, switch == "on"
+
+
+def _assistant_turns(messages: list[dict]) -> list[int]:
+    return [k for k, message in enumerate(messages) if message["role"] == "assistant"]
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_each_turn_renders_after_its_generation_prompt(path, shape, switch):
+    template = path.read_text()
+    variables, reasoning = _mode(template, switch)
+    messages, extra = _conversation(shape, reasoning)
+    render = functools.partial(render_template, template, bos_token="<bos>", **extra, **variables)
+    whole = render(messages)
+    for k in _assistant_turns(messages):
+        prompt = render(messages[:k], add_generation_prompt=True)
+        assert render(messages[: k + 1]).startswith(prompt), (
+            f"{path.name}: the render up to turn {k} does not start with its generation prompt {prompt[-60:]!r}"
+        )
+        if not reasoning:
+            # With thinking on, the hub drops a past turn's reasoning, as Google's card says history must.
+            assert whole.startswith(prompt), (
+                f"{path.name}: the whole row's render trains turn {k} after a prefix other than {prompt[-60:]!r}"
+            )
+
+
+def test_the_suite_covers_every_shipped_template():
+    """Guards the sweep: an empty glob would pass asserting nothing."""
+    assert {path.name for path in TEMPLATES} >= {"gemma4-chat.jinja", "gemma4-reasoning-effort.jinja"}
+
+
+def _close_every_model_turn(text: str) -> str:
+    return re.sub(re.escape(MODEL_TURN) + r"(?!<\|channel>)", MODEL_TURN + CLOSED_CHANNEL, text)
+
+
+@pytest.mark.parametrize("generation", [False, True], ids=["training", "generation"])
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, switch, generation):
+    hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
+    ours = CHAT_TEMPLATE.read_text()
+    variables, reasoning = _mode(hub, switch)
+    messages, extra = _conversation(shape, reasoning)
+    if generation:
+        messages = messages[: _assistant_turns(messages)[-1]]
+    kwargs = {"bos_token": "<bos>", "add_generation_prompt": generation, **extra, **variables}
+    theirs = render_template(hub, messages, **kwargs)
+    mine = render_template(ours, messages, **kwargs)
+    if reasoning:
+        assert mine == theirs
+        return
+    assert mine == _close_every_model_turn(theirs)
+    assert generation or mine != theirs, "the row renders no model turn the hub leaves open: this case tests nothing"
+
+
+def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):
+    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B, revision=HUB_REVISION)
+    tokenizer.chat_template = template_path.read_text()
+    return tokenizer
+
+
+@pytest.mark.parametrize("shape", ["single", "system", "multi-turn", "tool-round", "tool-round-in-history"])
+def test_a_text_training_row_starts_with_each_turns_generation_prompt_ids(shape):
+    """Through the SFT row path on the real tokenizer, in ids as the trainer reads them: the one row of the whole
+    conversation starts with every one of its turns' generation prompts."""
+    tokenizer = _gemma4_tokenizer()
+    eos_token_ids = resolve_cached_eos_token_ids(GEMMA4_26B_A4B, tokenizer)
+    messages, extra = _conversation(shape, reasoning=False)
+    row = {"messages": messages, "tools": extra.get("tools")}
+    tools = {"tools_field": "tools"} if extra else {}
+    ids = tokenize_training_row(row, tokenizer, eos_token_ids, conversation_field="messages", **tools)["input_ids"]
+    prompts = [render_generation_prompt(tokenizer, messages[:k], **extra) for k in _assistant_turns(messages)]
+    for prompt in prompts:
+        prompt_ids = tokenize_rendered(tokenizer, prompt, for_generation=True)["input_ids"]
+        assert ids[: len(prompt_ids)] == prompt_ids, prompt[-60:]
+    assert prompts[0].endswith(MODEL_TURN + CLOSED_CHANNEL)
+
+
+def test_a_preference_pairs_replies_open_with_the_closed_channel():
+    """A pair's completions are the full render minus the prompt's, so each opens the turn the generation prompt
+    opens."""
+    tokenizer = _gemma4_tokenizer()
+    pair = render_preference_row(
+        {"prompt": [_user("hi")], "chosen": [_reply("ok", False)], "rejected": [_reply("no", False)]}, tokenizer
+    )
+    generation = render_generation_prompt(tokenizer, [_user("hi")])
+    for side in ("chosen", "rejected"):
+        assert (pair["prompt"] + pair[side]).startswith(generation), side
+
+
+def test_an_image_row_renders_after_its_generation_prompt():
+    processor = load_cached_processor(GEMMA4_26B_A4B, revision=HUB_REVISION)
+    processor.chat_template = CHAT_TEMPLATE.read_text()
+    tokenizer = processor.tokenizer
+    messages, _ = _conversation("image", reasoning=False)
+    eos_token_ids = resolve_cached_eos_token_ids(GEMMA4_26B_A4B, tokenizer)
+    text = render_vlm_training_text(processor, tokenizer, messages, eos_token_ids)
+    prompt = render_vlm_text(processor, messages[:-1], add_generation_prompt=True)
+    assert "<|image|>" in prompt
+    assert prompt.endswith(MODEL_TURN + CLOSED_CHANNEL)
+    assert text.startswith(prompt)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

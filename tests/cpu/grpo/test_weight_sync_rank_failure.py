@@ -20,13 +20,24 @@ from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.consensus import DeferredRankFailure
 from halo.trainers.grpo.rollout.weight_push import _send_ep_expert_weights, sync_weights_to_client
+from halo.weight_sync import pool as pool_module
+from halo.weight_sync.clients import base as client_base
+from halo.weight_sync.clients import sglang as sglang_client
+from halo.weight_sync.clients import vllm as vllm_client
+from halo.weight_sync.pool import WeightSyncPool
 from tests.common.ep_stubs import ReadyGatherMixin
 from tests.common.gloo import new_groups, run_gloo_ranks
+from tests.common.weight_sync_ring import FakeRing, fake_servers, ring_client_class
 
 WORLD_SIZE = 2
 NUM_PARAMS, ROWS, COLS = 5, 8, 4
 # Mid-loop by construction: gathers must still run for the params after it.
 FAIL_AT = 3
+# What each engine's chunk route answers when its half of the group fails in NCCL before loading anything.
+_DECLARE_REFUSAL = {
+    "sglang": ("/update_weights_from_distributed", "Failed to receive weights: NCCL error: invalid argument"),
+    "vllm": ("/update_weights", "NCCL error: invalid argument"),
+}
 
 # A stuck rank surfaces as a failed assertion, since gloo aborts the blocked collective at the group timeout. That
 # timeout is far above the work it bounds because the suite runs 8-way under xdist, where a starved rendezvous is no
@@ -138,6 +149,68 @@ def test_a_failing_flush_raises_on_every_rank(tmp_path):
     # The flush closes the update only on paths that reach the close. A raise before it leaves the engine quiesced
     # behind an open reload, and nothing else on this path ends it.
     assert counters[0][2] == 1, "the failing flush left the engine's update open — no abort followed it"
+
+
+def _held_send_worker(rank: int, tmp_dir: str, engine: str, chunk_budget: int | None) -> None:
+    """Rank 0 pushes through a real pool to a fake server that refuses the chunk while the trainer's send is held;
+    rank 1 only gathers. A ``chunk_budget`` cuts the push into chunks, so the first one fails mid-gather."""
+    for module in (client_base, sglang_client, vllm_client):
+        module.CLEANUP_TIMEOUT_S = 2
+    if chunk_budget is not None:
+        pool_module.WEIGHT_SYNC_CHUNK_BYTES = chunk_budget
+    model = _ShardedPolicy(init_device_mesh("cpu", (WORLD_SIZE,)))
+    ring = FakeRing(ready=False, abortable=False)
+    pool, servers = None, []
+    if rank == 0:
+        servers = fake_servers(engine, [1])
+        route, reply = _DECLARE_REFUSAL[engine]
+        servers[0].refusals[route] = (400, reply)
+        if engine == "vllm":  # its failed chunk ends the update session, so the close is refused too
+            servers[0].refusals["/finish_weight_update"] = (
+                400,
+                "finish_weight_update called without a matching start",
+            )
+        pool = WeightSyncPool(
+            server_configs=[{"url": servers[0].url}],
+            connection_timeout=5.0,
+            client_cls=ring_client_class(engine, ring),
+            base_group_port=0,
+            topology="per_server",
+        )
+        pool.init_communicator("cpu")
+    try:
+        sync_weights_to_client(model, pool, is_main=(rank == 0), is_tp_main=True)
+        result = "NO RAISE"
+    except Exception as e:
+        result = f"{type(e).__name__}: {e}"
+    finally:
+        ring.peers_ready.set()
+        if pool is not None:
+            pool.close_communicator()
+        for server in servers:
+            server.close()
+    with open(os.path.join(tmp_dir, f"result_{rank}.txt"), "w") as fh:
+        fh.write(result)
+
+
+@pytest.mark.parametrize("chunk_budget", [None, 1], ids=["tail-only", "chunk-per-param"])
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+def test_a_chunk_the_engine_refuses_while_its_send_is_held_raises_on_every_rank(tmp_path, engine, chunk_budget):
+    """Rank 0 holds the push's only engine client, and rank 1 waits for it in the next gather or in the flush verdict,
+    so a held send with the engine's refusal unread would park rank 1 in that collective. Every rank must end with the
+    engine's reply."""
+    run_gloo_ranks(_held_send_worker, WORLD_SIZE, str(tmp_path), engine, chunk_budget, pg_timeout=PG_TIMEOUT)
+    results = {
+        rank: (tmp_path / f"result_{rank}.txt").read_text()
+        if (tmp_path / f"result_{rank}.txt").exists()
+        else "NO RESULT (the rank never returned)"
+        for rank in range(WORLD_SIZE)
+    }
+
+    for rank, result in results.items():
+        assert result != "NO RAISE", f"rank {rank} sailed past a refused weight sync: {results}"
+        assert _DECLARE_REFUSAL[engine][1] in result, f"rank {rank} was not told the engine's reply: {results}"
+        assert "rank 0" in result, f"rank {rank} was not told which rank failed: {results}"
 
 
 class _FakeEPLayer(ReadyGatherMixin):

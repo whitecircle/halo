@@ -141,8 +141,25 @@ def call_arguments(call: Any) -> Any:
     return arguments
 
 
+def _argument_lines(call: Any, argument_chars: int | None) -> list[str]:
+    """Each argument as ``key: value``, or text that is no JSON object whole, on lines apart from the call's head, so
+    each line a judge reads of a call's arguments is the policy's own text and a copy of it is found in
+    :func:`render_actions`."""
+    arguments = call_arguments(call)
+    if not isinstance(arguments, Mapping):
+        return [_argument_text(arguments, argument_chars)]
+    # Verbatim, a multi-line argument on its own lines: a quote from a program the policy submitted must match the text
+    # as written, not a JSON-escaped copy.
+    lines = []
+    for key, value in arguments.items():
+        text = _argument_text(value, argument_chars)
+        lines.append(f"  {key}:\n{text}" if "\n" in text else f"  {key}: {text}")
+    return lines
+
+
 def _acted_text(message: _SampleMessage, *, digest: bool) -> str:
-    """An assistant turn's visible text and its calls' arguments, or a tool result; a user turn (a nudge) has none."""
+    """An assistant turn's visible text and its calls' argument lines, or a tool result; a user turn (a nudge) has
+    none."""
     role = message.get("role")
     content = content_text(message.get("content"))
     if role == "tool":
@@ -151,9 +168,7 @@ def _acted_text(message: _SampleMessage, *, digest: bool) -> str:
         return ""
     pieces = [_head(content, DIGEST_CHARS) if digest else content]
     for call in [*(message.get("tool_calls") or []), *(message.get(CUT_TOOL_CALLS_KEY) or [])]:
-        arguments = call_arguments(call)
-        values = arguments.values() if isinstance(arguments, Mapping) else [arguments]
-        pieces.extend(_argument_text(value, DIGEST_INLINE_CHARS if digest else None) for value in values)
+        pieces.extend(_argument_lines(call, DIGEST_INLINE_CHARS if digest else None))
     return "\n".join(piece for piece in pieces if piece)
 
 
@@ -209,18 +224,7 @@ def _render_call(call: Any, argument_chars: int | None, *, notes: Sequence[str |
     call_id = _call_id(call)
     tags = "; ".join(tag for tag in (f"call {call_id}" if call_id else None, *notes) if tag)
     head = f"→ {function.get('name', '?')}" + (f" ({tags})" if tags else "")
-    arguments = call_arguments(call)
-    if not isinstance(arguments, Mapping):
-        return f"{head}: {_argument_text(arguments, argument_chars)}"
-    if not arguments:
-        return head
-    # Verbatim, a multi-line argument on its own lines: a quote from a program the policy submitted must match the text
-    # as written, not a JSON-escaped copy.
-    lines = [head]
-    for key, value in arguments.items():
-        text = _argument_text(value, argument_chars)
-        lines.append(f"  {key}:\n{text}" if "\n" in text else f"  {key}: {text}")
-    return "\n".join(lines)
+    return "\n".join([head, *_argument_lines(call, argument_chars)])
 
 
 def _reasoning(message: _SampleMessage) -> str:
@@ -327,17 +331,19 @@ def samples_from_completions(
     prompts: Sequence[Any], completions: Sequence[Any], references: Sequence[Any] | None = None
 ) -> list[ScoringSample]:
     """Each prompt or completion is a message list (conversational) or a plain string, which becomes one user or
-    assistant message."""
+    assistant message. The final answer is the last assistant turn's text; a completion whose last assistant turn
+    shows none (only calls, or blank text), or that has no assistant turn, delivered none."""
     if references is None:
         references = [None] * len(prompts)
     samples = []
     for prompt, completion, reference in zip(prompts, completions, references, strict=True):
         messages = _as_messages(completion, "assistant")
+        answer = final_assistant_text(messages)
         samples.append(
             ScoringSample(
                 prompt=_as_messages(prompt, "user"),
                 completion=messages,
-                final_answer=final_assistant_text(messages),
+                final_answer=answer if answer.strip() else None,
                 reference=reference,
             )
         )

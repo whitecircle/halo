@@ -206,7 +206,7 @@ def run_precompute_resume(
     log(f"  {label}: {pc.mode_string or 'dp'}, data_parallel_size={pc.data_parallel_size}")
     first_resumed_step = SAVE_AT_STEP + 1
 
-    def make_trainer(weights_dir: str, output_dir: str, *, save_at=None, **resume_context):
+    def build_trainer(weights_dir: str, output_dir: str, *, save_at=None, **resume_context):
         """The trainer over a policy loaded from ``weights_dir`` the way the entry scripts load it."""
         if peft:
             model, tokenizer, peft_config = load_peft_model(
@@ -248,7 +248,7 @@ def run_precompute_resume(
         return source, {"resume_checkpoint": checkpoint, "policy_from_checkpoint": source == checkpoint}
 
     log(f"\n--- Phase 1 ({label}): continuous {TOTAL_STEPS} steps, checkpoint at {SAVE_AT_STEP} ---")
-    built = make_trainer(tiny_dir, train_out, save_at=SAVE_AT_STEP)
+    built = build_trainer(tiny_dir, train_out, save_at=SAVE_AT_STEP)
     base_columns = _reference_columns(built)
     checks["every_split_was_precomputed"] = set(base_columns) == {"train", *EVAL_SPLITS} and _precomputed(
         built, base_columns
@@ -304,7 +304,7 @@ def run_precompute_resume(
     from_checkpoint = told["policy_from_checkpoint"]
     checks["policy_source_matches_the_layout"] = from_checkpoint is not peft
     log(f"\n--- Phase 2 ({label}): resume from checkpoint-{SAVE_AT_STEP}, policy from {source} ---")
-    built = make_trainer(source, os.path.join(shared, "resume_out"), **told)
+    built = build_trainer(source, os.path.join(shared, "resume_out"), **told)
     resumed_columns = _reference_columns(built)
     built.train(resume_from_checkpoint=ckpt_dir)
     resumed = _losses_by_step(built)
@@ -317,7 +317,7 @@ def run_precompute_resume(
     checks["resumed_first_step_loss_matches_continuous"] = resumed_delta < TOL.replayed_resume_loss_abs
 
     log(f"\n--- Phase 3 ({label}): the same resume, trainer NOT told (control) ---")
-    built = make_trainer(source, os.path.join(shared, "control_out"))
+    built = build_trainer(source, os.path.join(shared, "control_out"))
     control_columns = _reference_columns(built)
     built.train(resume_from_checkpoint=ckpt_dir)
     control = _losses_by_step(built)
@@ -347,7 +347,7 @@ def run_precompute_resume(
     ctx.barrier()
     bare_source, bare_told = resume_context(bare_ckpt_dir)
     try:
-        built = make_trainer(bare_source, os.path.join(shared, "refusal_out"), **bare_told)
+        built = build_trainer(bare_source, os.path.join(shared, "refusal_out"), **bare_told)
         refusal = None
     except RuntimeError as exc:
         built, refusal = None, str(exc)

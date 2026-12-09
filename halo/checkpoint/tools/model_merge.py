@@ -14,6 +14,7 @@ from typing import NamedTuple
 import torch
 from safetensors import safe_open
 from transformers import AutoConfig
+from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
@@ -26,6 +27,7 @@ from halo.checkpoint.tools.offline_export import (
 from halo.checkpoint.writing import StreamingShardWriter, is_tie_reconcile_key
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.model_preparation import declared_load_ignores
+from halo.model_loading.quantization_routes import find_quantization_claim
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.mtp.spec import tail_load_patterns
@@ -322,6 +324,42 @@ def _validated_request(
     return paths, weights, knob_values
 
 
+def _reject_incomplete_aux_source(aux_source: str, *, allow_missing_tokenizer: bool) -> None:
+    """Refuse, before any output exists, a source of the merged checkpoint's non-weight files that holds no config,
+    which the merge reads back after writing the weights, or, unless ``allow_missing_tokenizer``, no tokenizer
+    files."""
+    source = f"{aux_source} (--tokenizer_source, else --base_model, else the first --models entry)"
+    remedy = f"Point --tokenizer_source at a local directory holding {CONFIG_NAME} and the tokenizer (copied verbatim)"
+    if not os.path.isfile(os.path.join(aux_source, CONFIG_NAME)):
+        raise ValueError(
+            f"{source} holds no {CONFIG_NAME}, and the merged checkpoint takes its config from there, so it would "
+            f"have none to load. {remedy}."
+        )
+    if any(name.startswith(("tokenizer", "vocab", "spiece", "merges")) for name in os.listdir(aux_source)):
+        return
+    # A merged artifact with no usable tokenizer would fail at the next pipeline stage's load instead.
+    if not allow_missing_tokenizer:
+        raise ValueError(
+            f"{source} ships no tokenizer files, so the merged checkpoint would have none and every "
+            f"from_pretrained-based consumer would fail to build a tokenizer. {remedy}, or pass "
+            f"--allow_missing_tokenizer if a tokenizer-less artifact is genuinely what you want."
+        )
+    logger.warning(f"{aux_source} ships no tokenizer files (--allow_missing_tokenizer).")
+
+
+def _reject_quantized_input(source: str) -> None:
+    """Refuse a merge input whose tensors hold quantized codes, which no merge op reads as the weights they encode."""
+    claim = find_quantization_claim(source)
+    if claim is None:
+        return
+    written = " and write them under the source's quantization_config" if claim.method is not None else ""
+    raise ValueError(
+        f"{source}: {claim.evidence}. A merge averages each stored tensor as a value, so it would average the "
+        f"quantized codes and their scales apart{written}. Merge the BF16 checkpoints (a release's BF16 sibling, or "
+        f"its convert_*_bf16.py conversion) and quantize the merge afterwards (quantize_to_lowp.py)."
+    )
+
+
 def _stream_merged_tensors(
     ref_keys: list[str],
     readers: list[_TensorReader],
@@ -366,32 +404,13 @@ def _stream_merged_tensors(
             logger.info(f"  merged {i + 1}/{len(ref_keys)} tensors")
 
 
-def _copy_aux_files(
-    source_dir: str,
-    output_dir: str,
-    dtype: str,
-    verbose: bool,
-    *,
-    allow_missing_tokenizer: bool,
-    trust_remote_code: bool,
-) -> None:
+def _copy_aux_files(source_dir: str, output_dir: str, dtype: str, verbose: bool, *, trust_remote_code: bool) -> None:
     """Reproduce ``source_dir``'s non-weight files in ``output_dir``, since re-saving the config would write the
     source's ``auto_map`` with none of the modules it names. The config's ``dtype`` is then set to the merged dtype and
     the card tagged."""
     # No resume state: it describes a single training run, so one input's would seed a resume with state the merged
     # weights never trained under.
     copy_checkpoint_aux_files(source_dir, output_dir, include_resume_sidecars=False)
-    if not any(name.startswith(("tokenizer", "vocab", "spiece", "merges")) for name in os.listdir(output_dir)):
-        # A merged artifact with no usable tokenizer would fail at the next pipeline stage's load instead.
-        if not allow_missing_tokenizer:
-            raise RuntimeError(
-                f"{source_dir} shipped no tokenizer files, so the merged checkpoint in {output_dir} "
-                f"has none and every from_pretrained-based consumer will fail to build a tokenizer. "
-                f"The merged weights are already written — re-run with --tokenizer_source pointing at "
-                f"a local directory that carries the tokenizer (it is copied verbatim), or pass "
-                f"--allow_missing_tokenizer if a tokenizer-less artifact is genuinely what you want."
-            )
-        logger.warning(f"{source_dir} shipped no tokenizer files (--allow_missing_tokenizer).")
     if verbose:
         logger.info(f"  copied config/tokenizer/processor files from {source_dir}")
 
@@ -424,12 +443,16 @@ def merge_models(
     for source in [*paths, base_model, tokenizer_source]:
         if source and os.path.isdir(source):
             reject_in_place_conversion(source, output_dir)
+    for source in [*paths, *([base_model] if base_model else [])]:
+        _reject_quantized_input(source)
     readers = [_TensorReader(p) for p in paths]
     base_reader = _TensorReader(base_model) if base_model else None
     contributors = [*readers, *([base_reader] if base_reader is not None else [])]
 
-    # Minus the base keys the shipped model rebuilds or drops at load; every contributor must provide exactly these.
     aux_source = tokenizer_source or base_model or paths[0]
+    _reject_incomplete_aux_source(aux_source, allow_missing_tokenizer=allow_missing_tokenizer)
+
+    # Minus the base keys the shipped model rebuilds or drops at load; every contributor must provide exactly these.
     ref_keys = _reference_keys(readers, base_reader)
     excused = _excused_base_keys(ref_keys, readers, aux_source, trust_remote_code=trust_remote_code)
     ref_keys = [key for key in ref_keys if key not in excused]
@@ -467,12 +490,5 @@ def merge_models(
         writer.close_as_hf_checkpoint()
     if verbose:
         logger.info(f"  wrote merged weights to {output_dir}")
-    _copy_aux_files(
-        aux_source,
-        output_dir,
-        dtype,
-        verbose,
-        allow_missing_tokenizer=allow_missing_tokenizer,
-        trust_remote_code=trust_remote_code,
-    )
+    _copy_aux_files(aux_source, output_dir, dtype, verbose, trust_remote_code=trust_remote_code)
     logger.info(f"✓ Merged model saved to {output_dir}")

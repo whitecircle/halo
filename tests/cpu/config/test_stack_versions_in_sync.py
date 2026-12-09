@@ -401,6 +401,24 @@ def test_historical_exemption_orders_prerelease_builds(version, accepted):
     assert bool(_exemption(statement, {"0.34.0rc1.dev1133"})) is accepted
 
 
+@pytest.mark.parametrize(
+    ("constant", "dockerfile"),
+    [
+        ("VLLM_VERSION", "Dockerfile.vllm"),
+        ("VLLM_INKLING2_VERSION", "Dockerfile.vllm"),
+        ("SGLANG_VERSION", "Dockerfile.sglang"),
+    ],
+)
+def test_whitehalo_pulls_the_engine_builds_the_dockerfiles_pin(constant, dockerfile):
+    """``whitehalo`` pulls the engine tags its catalog names. One off the Dockerfile ``ARG`` is a tag no release
+    publishes, or an image the trainer's preflight refuses."""
+    catalog = (REPO_ROOT / "packages/whitehalo/src/whitehalo/_catalog.py").read_text(encoding="utf-8")
+    stated = re.findall(rf'^{constant} = "([^"]+)"$', catalog, flags=re.MULTILINE)
+    assert stated == [_dockerfile_value(dockerfile, rf"^ARG {constant}=(\S+)$")], (
+        f"whitehalo's {constant} is {stated}, off the build {dockerfile} pins"
+    )
+
+
 def test_ruff_is_pinned_once_in_the_lock():
     """``uv.lock`` is ruff's one pin: CI and ``make lint`` read it, and pre-commit, which takes only a
     literal ``rev``, is held to it here, so a ruff bump is a ``uv lock`` plus that one line."""

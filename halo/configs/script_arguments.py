@@ -111,6 +111,14 @@ class ModelArguments(ModelConfig):
         default=False,
         metadata={"help": "Trust the checkpoint's remote modeling and tokenizer code when loading it."},
     )
+    tokenizer_subfolder: str | None = field(
+        default=None,
+        metadata={
+            "help": "Load the policy's tokenizer from this subfolder of model_name_or_path, at the same revision "
+            "(Qwen4: tokenizer-compat, the release's transformers tokenizer). Unset reads the checkpoint's root. "
+            "See agent-docs/reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags."
+        },
+    )
 
     def __post_init__(self):
         targets = self.lora_target_modules

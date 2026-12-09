@@ -205,6 +205,7 @@ _EXPECTED = {
         "reference_kl_coef": "0.0",
         "reference_kl_loss": "'unnormalized_kl'",
         "reference_model_name_or_path": "None",
+        "reference_tokenizer_subfolder": "None",
         "sdpg_answer_field": "'answer'",
         "sdpg_beta_base": "1.0",
         "sdpg_beta_decay_steps": "0",
@@ -229,6 +230,7 @@ _EXPECTED = {
         "system_prompt": "None",
         "teacher_model": "None",
         "teacher_model_revision": "None",
+        "teacher_tokenizer_subfolder": "None",
         "train_on_completions_only": "True",
     },
 }

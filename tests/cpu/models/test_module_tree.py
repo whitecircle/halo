@@ -13,6 +13,7 @@ from halo.models.introspection.module_tree import (
     hidden_state_backbone,
     module_path,
     split_layer_path,
+    text_backbone_prefix,
 )
 from tests.common.tiny_models import (
     TINY_DENSE_FAMILIES,
@@ -108,6 +109,33 @@ def test_a_wrapper_is_peeled_to_the_same_backbone():
     model = tiny_family_model(_ROOT_COMPOSITES["nemotron_h_omni"])
     backbone = model.language_model.model
     assert hidden_state_backbone(get_peft_model(model, LoraConfig(r=2, target_modules=["q_proj"]))) is backbone
+
+
+class _Decoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Linear(2, 2)])
+
+
+class _Composite(nn.Module):
+    """A decoder under ``model.language_model`` beside a deeper vision tower, as a VLM nests them."""
+
+    def __init__(self, *, decoder_is_model: bool = False):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.language_model = _Decoder()
+        self.model.vision_tower = _Decoder()
+        self._decoder_is_model = decoder_is_model
+
+    def get_decoder(self):
+        return self if self._decoder_is_model else self.model.language_model
+
+
+def test_the_text_backbone_prefix_names_the_decoder_and_none_for_a_model_that_is_its_own_decoder():
+    """A ``""`` prefix for a model that is its own decoder would number no block at all."""
+    assert text_backbone_prefix(_Composite()) == "model.language_model"
+    assert text_backbone_prefix(_Composite(decoder_is_model=True)) is None
+    assert text_backbone_prefix(_Decoder()) is None
 
 
 def test_embedding_module_reads_the_getter_and_misses_with_none():

@@ -308,7 +308,7 @@ def _reject_without_frozen_experts(model_config) -> None:
 def test_the_packed_release_without_frozen_experts_is_refused_off_its_config(release):
     """transformers only warns on ``quant_method: modelopt`` and would read packed codes into bf16 experts, failing
     after the whole checkpoint is read; the refusal reads config.json before the process groups form."""
-    with pytest.raises(ValueError, match=r"quant_method 'modelopt'.*Set frozen_quantized_experts: true"):
+    with pytest.raises(ValueError, match=r"quant_method 'modelopt'.*frozen_quantized_experts: true keeps"):
         _reject_without_frozen_experts(_release_config(release.release))
 
 
@@ -324,7 +324,9 @@ def test_the_bf16_release_and_inkling_2_minis_dequantizing_load_are_not_refused(
 def test_inkling_2s_packed_release_without_frozen_experts_is_refused_too(tmp_path):
     """No transformers conversion dequantizes Inkling-2-Small's experts either."""
     write_tiny_inkling2_release(str(tmp_path / "small"), str(tmp_path / "small_reference"))
-    with pytest.raises(ValueError, match=r"'inkling2' declares quantization_config quant_method 'modelopt'"):
+    with pytest.raises(
+        ValueError, match=r"'inkling2': its config declares quantization_config quant_method 'modelopt'"
+    ):
         _reject_without_frozen_experts(_release_config(tmp_path / "small"))
 
 

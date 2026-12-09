@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, FineGrainedFP8Config
 
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
-from halo.checkpoint.reading import (
-    FP8_HEADER_DTYPE,
-    checkpoint_shard_files,
-    iter_checkpoint_shard_entries,
-    reject_partial_checkpoint,
-)
+from halo.checkpoint.reading import checkpoint_shard_files, reject_partial_checkpoint
 from halo.checkpoint.tools.offline_export import (
     preflight_resource_warning,
     reject_in_place_conversion,
@@ -45,23 +39,6 @@ def _restore_parallel_plans(config) -> None:
         config.__dict__.pop(attr, None)
 
 
-def reject_uneven_fp8_blocks(source: str, block_shape: tuple[int, int]) -> None:
-    """Refuse an fp8 tensor whose scale grid transformers would misapply: ``Fp8Dequantize`` splits into
-    ``rows // grid`` equal pieces, so a dimension neither one block nor a block multiple shifts every scale. Headers
-    only."""
-    for _shard, reader, key in iter_checkpoint_shard_entries(source):
-        header = reader.get_slice(key)
-        if header.get_dtype() != FP8_HEADER_DTYPE:
-            continue
-        for dim, block in zip(header.get_shape()[-2:], block_shape, strict=True):
-            if math.ceil(dim / block) > 1 and dim % block:
-                raise ValueError(
-                    f"{key}: dimension {dim} is neither one block nor a multiple of the {block}-wide fp8 "
-                    f"block, and transformers' dequantizer would scale its blocks off by the tail. "
-                    f"Convert this checkpoint with a block-wise streaming dequantizer instead."
-                )
-
-
 def convert_deepseek_v4_checkpoint(
     model_id: str,
     output_dir: str,
@@ -82,9 +59,6 @@ def convert_deepseek_v4_checkpoint(
 
     config = source_config(source, trust_remote_code=trust_remote_code)
     reject_source_without_fp8(source, tool="convert_deepseek_v4_bf16")
-    quantization = getattr(config, "quantization_config", None) or {}
-    block = tuple(quantization.get("weight_block_size") or FineGrainedFP8Config().weight_block_size)
-    reject_uneven_fp8_blocks(source, block)
     # The dequantized model lands in host RAM at bf16: twice the fp8 bytes, and about as much again on disk.
     fp8_bytes = sum(os.path.getsize(shard) for shard in checkpoint_shard_files(source))
     preflight_resource_warning(
@@ -92,7 +66,8 @@ def convert_deepseek_v4_checkpoint(
     )
 
     logger.info(f"Loading {source} with dequantize=True (FP8 dense + FP4 experts → BF16)...")
-    # A truncated download would otherwise re-save random tensors as a complete-looking BF16 checkpoint.
+    # A truncated download would otherwise re-save random tensors as a complete-looking BF16 checkpoint, and the
+    # dequantize=True load refuses an fp8 block grid transformers' dequantizer would misapply.
     model = from_pretrained_verified(
         AutoModelForCausalLM,
         source,
