@@ -84,7 +84,7 @@ Nothing checks the manifest while the competition runs, so check it yourself bef
 
 ### The reproduce command
 
-`run.command` is one command that reproduces the result from a clean checkout on the public Halo image, on one node. The judges run it again, on the base commit and on the submission, several times inside a 30-minute budget. Write it so that it survives that:
+`run.command` is one command that reproduces the result from a clean checkout on the public Halo image of the release `base_commit` is on (1.3.0 before the branch moved to 1.3.1, 1.3.1 after), on one node. The judges run it again, on the base commit and on the submission, several times inside a 30-minute budget. Write it so that it survives that:
 
 - It runs on unmodified Halo at `base_commit` too. Use scripts and config keys the base already has: Halo refuses a config key no config declares.
 - It finishes in a few minutes. A warm-up and a timed run on each side have to fit in the budget, with the model download.
