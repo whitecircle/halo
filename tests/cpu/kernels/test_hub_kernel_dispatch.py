@@ -1,7 +1,8 @@
-"""Device-aware kernel dispatch: transformers 5.24's fallback captures the CUDA-only package, so without the shim
-every CPU forward of a conv/linear-attention family raises ``Expected x.is_cuda()``."""
+"""Kernel dispatch repair: transformers' fallback refuses a packed CPU call of the causal conv and fla's scans, and
+turns a failing kernel import into a silent capture of the torch body."""
 
 import os
+import re
 import subprocess
 import sys
 
@@ -91,6 +92,7 @@ import sys
 
 import fla
 import halo
+import torch
 from transformers.integrations import hub_kernels
 
 SUBMODULE = "fla.ops.gated_delta_rule"
@@ -102,10 +104,13 @@ def probe(query, key, value, **kwargs):
     return value, None
 
 
+# A kernels-decorated function is a module, whose class's forward holds the function in its closure.
 def closure_functions(fn, seen):
     if callable(fn) and id(fn) not in seen:
         seen.add(id(fn))
         yield fn
+        if isinstance(fn, torch.nn.Module):
+            yield from closure_functions(type(fn).forward, seen)
         for cell in getattr(fn, "__closure__", None) or ():
             yield from closure_functions(getattr(cell, "cell_contents", None), seen)
 
@@ -180,9 +185,8 @@ def test_importing_src_installs_the_shim_before_anything_binds_the_factory():
 
 
 def test_importing_halo_redecorates_what_a_module_imported_earlier_bound():
-    """A module imported ahead of ``halo`` holds upstream's capture. The premise check is the negative control.
-    Fresh interpreter: this process installed the shim long ago."""
-    pytest.importorskip("causal_conv1d")
+    """A module imported ahead of ``halo`` holds upstream's capture, which refuses a packed CPU call. The premise check
+    is the negative control. Fresh interpreter: this process installed the shim long ago."""
     script = """
 import torch
 import torch.nn.functional as F
@@ -190,20 +194,24 @@ from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5.modeling_qwen3_5 import causal_conv1d_fn
 
 x, weight = torch.randn(1, 4, 6), torch.randn(4, 3)
-reference = F.silu(F.conv1d(x, weight.unsqueeze(1), padding=2, groups=4)[..., :6])
+seq_idx = torch.tensor([[0, 0, 0, 1, 1, 1]], dtype=torch.int32)
+reference = torch.cat(
+    [F.silu(F.conv1d(x[..., a:b], weight.unsqueeze(1), padding=2, groups=4)[..., : b - a]) for a, b in ((0, 3), (3, 6))],
+    dim=-1,
+)
 
 
 def cpu_error(fn):
     try:
-        out = fn(x, weight, None, activation="silu")
-    except RuntimeError as exc:
+        out = fn(x, weight, None, activation="silu", seq_idx=seq_idx)
+    except (RuntimeError, ValueError) as exc:
         return str(exc)
-    return None if torch.allclose(out, reference) else "a CPU result off the torch conv"
+    return None if torch.allclose(out, reference) else "a CPU result off the per-document torch conv"
 
 
 findings = []
 if cpu_error(modeling_qwen3_5.causal_conv1d_fn) is None:
-    findings.append("premise: the capture bound ahead of halo ran on CPU, so a missed re-decoration would pass unseen")
+    findings.append("premise: the capture bound ahead of halo ran a packed CPU row, so a missed re-decoration would pass")
 
 # After the modeling module, as a test module whose third-party imports sort above its first-party ones.
 import halo
@@ -217,6 +225,130 @@ print("FINDINGS:" + "|".join(findings))
 """
     findings = probe_findings(script, "FINDINGS:")
     assert not findings, "\n".join(findings)
+
+
+_KERNELS_WRAPPER_PROBE = """
+import os
+
+os.environ["USE_HUB_KERNELS"] = "{use_hub_kernels}"
+import kernels
+import torch
+import transformers.integrations
+
+{before_halo}
+cached_ahead = sorted(vars(transformers.integrations).keys() & {{"use_kernel_forward_from_hub", "use_kernelized_func"}})
+import halo
+from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
+import transformers.models.nemotron_h.modeling_nemotron_h as nemotron
+import transformers.models.qwen3_5_moe.modeling_qwen3_5_moe as qwen
+from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+
+findings = []
+if not isinstance(kernels.use_kernel_forward_from_hub("halo_probe")(lambda: None), torch.nn.Module):
+    findings.append("premise: kernels no longer turns a decorated function into a module")
+if cached_ahead != {cached_ahead}:
+    findings.append(f"premise: transformers.integrations cached {{cached_ahead}} ahead of halo")
+
+layers = {{
+    "Qwen3_5MoeGatedDeltaNet": qwen.Qwen3_5MoeGatedDeltaNet(
+        Qwen3_5MoeTextConfig(
+            hidden_size=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+        ),
+        layer_idx=0,
+    ),
+    "NemotronHMamba2Mixer": nemotron.NemotronHMamba2Mixer(
+        NemotronHConfig(
+            hidden_size=64,
+            mamba_num_heads=4,
+            mamba_head_dim=16,
+            n_groups=2,
+            ssm_state_size=8,
+            chunk_size=8,
+            num_hidden_layers=1,
+            layers_block_type=["mamba"],
+        ),
+        layer_idx=0,
+    ),
+}}
+kernel_calls = []
+
+
+def count_kernel_modules(module, args):
+    if resolve_kernels_wrapped(module) is not module:
+        kernel_calls.append(type(module).__name__)
+
+
+hook = torch.nn.modules.module.register_module_forward_pre_hook(count_kernel_modules)
+for name, layer in layers.items():
+    kernel_calls.clear()
+    output = layer(torch.randn(1, 24, 64, requires_grad=True))
+    (output[0] if isinstance(output, tuple) else output).square().sum().backward()
+    wrapped = "_kernel_funcs" in vars(layer)
+    findings.append(f"{{name}}: {{len(kernel_calls)}} kernels module calls, forward wrapped {{wrapped}}")
+hook.remove()
+print("FINDINGS:" + "|".join(findings))
+"""
+
+
+@pytest.mark.parametrize(
+    ("use_hub_kernels", "before_halo", "cached_ahead", "kernel_calls", "wrapped"),
+    [
+        pytest.param("NO", "", [], "0", "False", id="off"),
+        pytest.param(
+            "NO",
+            "import transformers.models.llama.modeling_llama",
+            ["use_kernel_forward_from_hub", "use_kernelized_func"],
+            "0",
+            "False",
+            id="off-modeling-module-first",
+        ),
+        pytest.param("YES", "", [], "[1-9][0-9]*", "True", id="on"),
+    ],
+)
+def test_layers_imported_after_halo_run_kernels_wrappers_only_with_hub_kernels_on(
+    use_hub_kernels, before_halo, cached_ahead, kernel_calls, wrapped
+):
+    """kernels turns a decorated function into a module and wraps each listed layer's forward: host work on every
+    linear-attention layer forward that only kernelize reads, which hub kernels switched off refuses. ``YES`` is the
+    control that the probe sees the wrappers. A modeling module imported ahead of ``halo`` leaves the lazy
+    ``transformers.integrations`` holding kernels' decorators, where a later modeling import would take them. Fresh
+    interpreter: the two layers' modules import after ``halo``."""
+    probe = _KERNELS_WRAPPER_PROBE.format(
+        use_hub_kernels=use_hub_kernels, before_halo=before_halo, cached_ahead=cached_ahead
+    )
+    findings = probe_findings(probe, "FINDINGS:")
+    assert not [finding for finding in findings if finding.startswith("premise")], findings
+    assert len(findings) == 2, findings
+    for finding in findings:
+        assert re.fullmatch(rf"\w+: {kernel_calls} kernels module calls, forward wrapped {wrapped}", finding), (
+            f"USE_HUB_KERNELS={use_hub_kernels}: {finding}"
+        )
+
+
+def test_a_transformers_release_without_the_hub_kernels_switch_fails_the_import():
+    """The dispatch leaves kernels' wrappers off only where transformers' ``USE_HUB_KERNELS`` switch refuses
+    kernelize, so a release without that switch must stop the import. Fresh interpreter: ``halo`` imports after the
+    switch is gone."""
+    script = """
+from transformers.integrations import hub_kernels
+
+del hub_kernels._kernels_enabled
+try:
+    import halo
+except RuntimeError as error:
+    print("FINDINGS:" + ("" if "_kernels_enabled" in str(error) else f"the refusal names no switch: {error}"))
+else:
+    print("FINDINGS:halo imported without transformers' USE_HUB_KERNELS switch")
+"""
+    findings = probe_findings(script, "FINDINGS:")
+    assert not findings, findings
 
 
 if __name__ == "__main__":

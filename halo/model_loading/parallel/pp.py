@@ -430,9 +430,11 @@ def load_pp_stage_model(
     if not agree_lazy_load(source):
         raise ValueError(
             f"Pipeline parallelism needs a safetensors checkpoint the stage-aware loader can read, "
-            f"but {source.name!r} has none. Falling back to a whole-model load would make "
+            f"but {source.name!r} is not one. Falling back to a whole-model load would make "
             f"every rank hold all pipeline_parallel_size={pc.pp_size} stages — the ceiling PP "
-            f"exists to remove. Either the checkpoint is not safetensors (convert it), or this "
+            f"exists to remove. Either the checkpoint is not safetensors (convert it), or it declares a "
+            f"quantization_config the stage loader does not decode, as it decodes gpt-oss's MXFP4 alone (drop "
+            f"pipeline parallelism, whose whole-model loads decode it, or train from a BF16 copy), or this "
             f"family's spec declares supports_lazy_loading=False / nests its expert index "
             f"under an extra module (pre-5.14 Zaya checkpoints), in which case the model cannot "
             f"use PP at all (see agent-docs/parallelism/pipeline-parallelism.md)."

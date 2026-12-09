@@ -1,10 +1,14 @@
 """A tiny composite with rows its tower really reads: one holding an image, and one holding only text. The family's own
-processor builds them where it has a local one, a Qwen-shaped grid or the family's pixel layout elsewhere."""
+processor builds them where it has a local one, a Qwen-shaped grid or the family's pixel layout elsewhere; a seeded
+noise image for such rows, and each row's loss."""
 
 import inspect
 
+import numpy as np
 import torch
+from PIL import Image
 
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from tests.common.tiny_models import (
     TINY_LLAMA4_FAMILY,
     TINY_MOE_FAMILIES,
@@ -140,3 +144,16 @@ def composite_model_and_rows(name: str) -> tuple[torch.nn.Module, dict[str, torc
         model.config.vision_start_token_id = _VISION_START
         return model, _grid_row(model.config), text_row()
     return model, _pixel_row(name, model), text_row()
+
+
+def noise_picture(seed: int, width: int, height: int) -> Image.Image:
+    """A seeded RGB image of uniform noise, ``width`` by ``height``."""
+    return Image.fromarray((np.random.RandomState(seed).rand(height, width, 3) * 255).astype("uint8"))
+
+
+def row_losses(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Each row's mean next-token loss over its trained labels."""
+    per_token = torch.nn.functional.cross_entropy(
+        logits[:, :-1].transpose(1, 2), labels[:, 1:], ignore_index=LABEL_IGNORE_INDEX, reduction="none"
+    )
+    return per_token.sum(-1) / (labels[:, 1:] != LABEL_IGNORE_INDEX).sum(-1)

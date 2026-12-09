@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import unicodedata
 import weakref
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from halo.data.conversation import (
     resolve_row_tools,
 )
 from halo.data.turn_markers import lacks_terminator
+from halo.log import warn_once
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +29,10 @@ _tokenizer_specials_cache: "weakref.WeakKeyDictionary[Any, _TokenizerSpecials]" 
 # Each probe's result beside the text of the template it was probed on, as a run sets its template on a loaded
 # tokenizer.
 _wire_form_support_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[bool, bool]]]" = weakref.WeakKeyDictionary()
+_string_content_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[str, bool]]]" = weakref.WeakKeyDictionary()
 _turn_closer_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, int | None]]]" = weakref.WeakKeyDictionary()
+# The chat templates already warned about, by text.
+_warned_generation_prompt_gaps: set[str] = set()
 
 
 def _strip_leading_bos(text: str, tokenizer: PreTrainedTokenizer) -> str:
@@ -112,9 +118,12 @@ def _template_probe_results(cache: weakref.WeakKeyDictionary, owner: Any) -> dic
     return cached[1]
 
 
-def _render_probe(template_owner: Any, conversation: list[dict[str, Any]], *, with_tools: bool) -> str | None:
+def _render_probe(
+    template_owner: Any, conversation: list[dict[str, Any]], *, with_tools: bool, add_generation_prompt: bool = False
+) -> str | None:
     """``conversation`` as the chat template of ``template_owner`` writes it, declaring the probe tool under
-    ``with_tools``; ``None`` where the template raises."""
+    ``with_tools`` and followed by the generation prompt under ``add_generation_prompt``; ``None`` where the template
+    raises."""
     tool = {
         "type": "function",
         "function": {
@@ -129,7 +138,10 @@ def _render_probe(template_owner: Any, conversation: list[dict[str, Any]], *, wi
     }
     try:
         return template_owner.apply_chat_template(
-            conversation, tokenize=False, **({"tools": [tool]} if with_tools else {})
+            conversation,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **({"tools": [tool]} if with_tools else {}),
         )
     except Exception as exc:  # a template's own raise on a turn it does not render
         logger.debug(f"Chat-template probe render failed: {exc}")
@@ -165,6 +177,41 @@ def render_reasoning_probe(template_owner: Any) -> str | None:
     return _render_probe(template_owner, conversation, with_tools=False)
 
 
+def find_generation_prompt_gap(template_owner: Any) -> tuple[str, str] | None:
+    """Where a reply the chat template of ``template_owner`` renders for training parts from the generation prompt it
+    writes before that reply, for a user turn and a plain reply under the template's own defaults: the prompt's text and
+    the reply's from that point. ``None`` where the reply's render starts with the prompt, or either render raises."""
+    question = [{"role": "user", "content": "q"}]
+    prompt = _render_probe(template_owner, question, with_tools=False, add_generation_prompt=True)
+    replied = _render_probe(template_owner, [*question, {"role": "assistant", "content": "a"}], with_tools=False)
+    if not isinstance(prompt, str) or not isinstance(replied, str) or replied.startswith(prompt):
+        return None
+    parted = len(os.path.commonprefix([prompt, replied]))
+    return prompt[parted:], replied[parted:]
+
+
+def warn_if_reply_misses_generation_prompt(template_owner: Any) -> None:
+    """Warn, once per chat template and on global rank 0, where a reply the template renders for training does not
+    start with the generation prompt it writes before one (:func:`find_generation_prompt_gap`): each trained reply
+    then follows a prefix the served model never answers after. ``template_owner`` is the tokenizer or processor whose
+    template renders the training rows."""
+    gap = find_generation_prompt_gap(template_owner)
+    if gap is not None and is_global_main_process():
+        warn_once(
+            logger,
+            _warned_generation_prompt_gaps,
+            str(getattr(template_owner, "chat_template", None)),
+            "The chat template's generation prompt opens a reply with %r, but a reply it renders for training opens "
+            "with %r, so every trained reply follows a prefix the model never answers after when served under the "
+            "same template variables. Pin a chat_template whose rendered reply starts with its generation prompt, with "
+            "force_chat_template: true over a shipped one (for Gemma 4 26B-A4B and 31B, "
+            "jinja-templates/gemma4/gemma4-chat.jinja), "
+            "or, where the rendered reply is the form the template takes under another value of a switch such as "
+            "enable_thinking, serve the trained model under that value.",
+            *gap,
+        )
+
+
 def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: bool) -> bool:
     """Whether the chat template writes a tool call whose ``arguments`` is JSON text (the OpenAI wire form) as that
     text, or as it writes the mapping. False where it renders the mapping and raises on the text, as a template writing
@@ -182,6 +229,27 @@ def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: 
         as_mapping = render_tool_round_probe(tokenizer, arguments, with_tools=with_tools)
         verdicts[with_tools] = as_text is not None and (as_mapping is None or as_text == as_mapping or wire in as_text)
     return verdicts[with_tools]
+
+
+def _writes_probe_texts(template_owner: Any, conversation: list[dict[str, Any]], texts: tuple[str, ...]) -> bool:
+    """Whether the chat template renders ``conversation`` with every one of ``texts`` in it."""
+    rendered = _render_probe(template_owner, conversation, with_tools=False)
+    return rendered is not None and all(text in rendered for text in texts)
+
+
+def supports_string_content(template_owner: Any) -> bool:
+    """Whether the chat template of ``template_owner`` writes a message's string content. False only where it writes
+    a text part's text and not the same text as a string, as a template looping over the content with no string branch
+    does (LLaVA's); one writing neither tells nothing and takes the content as given. Probed once per template."""
+    verdicts = _template_probe_results(_string_content_cache, template_owner)
+    if "string" not in verdicts:
+        texts = ("Which shape is this?", "A probe shape.")
+        as_string = [{"role": role, "content": text} for role, text in zip(("user", "assistant"), texts, strict=True)]
+        as_parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in as_string]
+        verdicts["string"] = _writes_probe_texts(template_owner, as_string, texts) or not _writes_probe_texts(
+            template_owner, as_parts, texts
+        )
+    return verdicts["string"]
 
 
 def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: Any, *, with_tools: bool) -> Any:

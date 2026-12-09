@@ -235,7 +235,7 @@ def _no_tail_warning(caplog) -> None:
 @pytest.mark.parametrize("name", _ROUTES)
 def test_a_bf16_conversion_keeps_the_trained_head_and_its_fp32_bias(name, tmp_path, corpus, caplog):
     """The trunk's pinned tensors keep their width through the class's pins, so the head's must, or a converted head
-    flips near-ties its fit never saw. transformers 5.24 pins the router weight beside the bias."""
+    flips near-ties its fit never saw. transformers 5.26 pins the router weight beside the bias."""
     checkpoint = _trained(name, tmp_path, corpus)
     trained = _head_of(saved_tensors(checkpoint), name)
     with caplog.at_level(logging.WARNING, logger=offline_export.__name__):
@@ -298,7 +298,8 @@ def test_quantizing_streams_the_head_with_the_trunk(tmp_path, corpus):
     checkpoint = _trained("nemotron_h", tmp_path, corpus)
     trained = _head_of(saved_tensors(checkpoint), "nemotron_h")
     out = tmp_path / "out"
-    quantize_checkpoint(str(checkpoint), str(out), "mxfp8", apply_moe_experts=True)
+    # The run's own precision flag, as its bf16: false checkpoint records none.
+    quantize_checkpoint(str(checkpoint), str(out), "mxfp8", apply_moe_experts=True, compute_dtype=torch.float32)
     written = saved_tensors(out)
     assert "mtp.layers.1.mixer.experts.0.down_proj.weight_packed" in written
     assert "backbone.layers.1.mixer.experts.0.down_proj.weight_packed" in written

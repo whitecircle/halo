@@ -11,14 +11,10 @@ import re
 import torch
 import torch.nn as nn
 from safetensors import safe_open
-from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
 from halo.checkpoint.reading import resolve_checkpoint_weights
 from halo.distributed.expert_parallel.families.roster import frozen_bank_families
-from halo.model_loading.finalization import get_quant_method
-from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
-from halo.models.introspection.config_access import config_model_types
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.models.moe.family_specs import FrozenExpertSlot, MoEFamilySpec, find_moe_family_spec_for_config
 
@@ -53,30 +49,6 @@ def reject_frozen_expert_lora(config, expert_lora: ExpertLoraSpec | None) -> Non
         f"frozen_quantized_experts on {config.model_type!r} refuses expert LoRA targets (the "
         f"{', '.join(sorted(expert_lora.projections))} projections here): {spec.frozen_expert_lora_refusal}. Keep "
         f"lora_target_modules on the attention, or train expert adapters without frozen_quantized_experts."
-    )
-
-
-def reject_packed_release_without_frozen_experts(config) -> None:
-    """Refuse, with ``frozen_quantized_experts`` off, a release whose experts only frozen banks hold: its family declares
-    frozen slots for the quantization its ``quantization_config`` names, and no transformers conversion for its model
-    types dequantizes them (Inkling-2-Mini's does, and loads as bf16)."""
-    spec = find_moe_family_spec_for_config(config)
-    method = get_quant_method(getattr(config, "quantization_config", None))
-    if spec is None or method not in {slot.sidecars.quant_method for slot in spec.frozen_expert_slots}:
-        return
-    conversions = (
-        entry
-        for model_type in config_model_types(config)
-        for entry in get_checkpoint_conversion_mapping(model_type) or ()
-    )
-    if any(map(dequantizes_loop_experts, conversions)):
-        return
-    raise ValueError(
-        f"{config.model_type!r} declares quantization_config quant_method {method!r}: its routed experts are stored "
-        f"packed, and no transformers conversion for this family dequantizes them, so a load without "
-        f"frozen_quantized_experts reads packed codes into bf16 expert weights and either fails after the read or "
-        f"loads wrong experts. Set frozen_quantized_experts: true, with expert_parallel_size >= 2 and use_peft: true "
-        f"with a LoRA target outside the routed experts."
     )
 
 

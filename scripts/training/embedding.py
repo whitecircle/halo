@@ -43,6 +43,7 @@ from halo.model_loading.model_preparation import apply_family_patches, apply_run
 from halo.model_loading.parallel.model_source import fetch_checkpoint_config, resolve_model_source
 from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.model_loading.parallel.whole_model import warm_attention_kernels
+from halo.model_loading.quantization_routes import reject_undecodable_quantization
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.introspection.config_access import drop_toolkit_stamps
@@ -238,7 +239,9 @@ def _load_sentence_transformer(
 ) -> SentenceTransformer:
     """The pipeline sentence-transformers loads itself, with the parallel loader's post-load steps and settings."""
     parallelism_config = context.parallelism_config
-    model_kwargs: dict = {"dtype": resolve_training_dtype(embedding_config)}
+    # Unkernelized, as every toolkit load is (``from_pretrained_verified``): sentence-transformers calls
+    # ``from_pretrained`` itself, whose default swaps layer forwards for kernel-hub builds.
+    model_kwargs: dict = {"dtype": resolve_training_dtype(embedding_config), "use_kernels": False}
 
     # The parallel loader's two seams, as sentence-transformers loads the backbone itself: the source fetched once per
     # scope and agreed across ranks, then a node-batched load joined over the store. The whole repo: pooling and dense
@@ -251,6 +254,13 @@ def _load_sentence_transformer(
     backbone_config = resolve_build_config(
         context.model_source, revision=revision, trust_remote_code=model_config.trust_remote_code
     )
+    # sentence-transformers loads through transformers, past the refusal every from_pretrained_verified load runs.
+    reject_undecodable_quantization(
+        context.model_source,
+        config=backbone_config,
+        revision=revision,
+        trust_remote_code=model_config.trust_remote_code,
+    )
     sinks_policy = SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks)
     reject_trainable_sinks_without_sinks(backbone_config, sinks_policy)
     if attn_implementation := apply_family_patches(backbone_config, model_config.attn_implementation):
@@ -258,10 +268,10 @@ def _load_sentence_transformer(
     # sentence-transformers reads the backbone's config.json itself, so the stamp would never reach its build.
     if getattr(backbone_config, EXTERNAL_TABLES_STAMP, False):
         raise ValueError(
-            f"{backbone_config.model_type} builds its external tables (Qwen3.8-Flash-Next's n-gram table) in host "
-            "memory only from the config its family patches stamp, and sentence-transformers reads the backbone's "
-            "config itself, so the table would build as a trainable embedding on every rank. Embedding training "
-            "takes no backbone with external tables; train a backbone without them."
+            f"{backbone_config.model_type} builds its external tables (the n-gram table of Qwen3.8-Flash-Next and "
+            "Qwen4) in host memory only from the config its family patches stamp, and sentence-transformers reads the "
+            "backbone's config itself, so the table would build as a trainable embedding on every rank. Embedding "
+            "training takes no backbone with external tables; train a backbone without them."
         )
     with (
         joined_node_load(

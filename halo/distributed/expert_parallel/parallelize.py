@@ -31,17 +31,24 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         non_float = [n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point()]
         if non_float:
             raise ValueError(
-                f"Expert Parallelism requires a de-quantized (BF16) checkpoint, but MoE layer "
-                f"'{path}' has non-float expert tensor(s) {non_float} — this is a natively "
-                f"quantized model (e.g. MXFP4 gpt-oss). Load a BF16-dequantized checkpoint "
-                f"(e.g. 'unsloth/gpt-oss-20b-BF16' or a local BF16 export) instead."
+                f"Expert Parallelism requires floating-point expert weights, but MoE layer '{path}' has non-float "
+                f"expert tensor(s) {non_float}: the whole-model load kept a natively quantized model's packed "
+                f"experts (gpt-oss's MXFP4, where transformers' MXFP4 kernels are installed). Of the layouts that reach "
+                f"this refusal, only the lazy EP loader decodes gpt-oss's MXFP4 release to bf16 as it reads it: an EP "
+                f"group (expert_parallel_size or "
+                f"expert_tensor_parallel_size above 1) with ep_lazy_loading: true (the default). Every other layout "
+                f"(ep_lazy_loading: false, use_grouped_gemm with no EP group, context parallelism without one, TP-only "
+                f"MoE) loads the model whole and needs a BF16 checkpoint (e.g. 'unsloth/gpt-oss-20b-BF16' or a local "
+                f"BF16 export)."
             )
         # Detect once, off the first matched block; a set ``num_experts`` means already finalized.
         if ep_config.num_experts is None:
             ep_config.finalize_expert_assignment(layer_cls.detect_num_experts(block))
         if is_global_main_process():
             logger.info(f"Patched {path} ({type(block).__name__}) -> {layer_cls.__name__}")
-        return layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded)
+        layer = layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded)
+        layer.install_sibling_router_agreement(model.get_submodule(path.rpartition(".")[0]))
+        return layer
 
     # No descent into a wrapped block: Gemma4 registers the expert tensors on the mapped class
     # itself, so walking a match's subtree would re-match what was just wrapped.

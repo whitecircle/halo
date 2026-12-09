@@ -105,14 +105,20 @@ from transformers import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
     Qwen4ExpTextConfig,
+    Qwen4MoeConfig,
+    Qwen4MoeForCausalLM,
+    Qwen4MoeForConditionalGeneration,
+    Qwen4MoeTextConfig,
     Step3p7Config,
     Step3p7ForConditionalGeneration,
     ZayaConfig,
     ZayaForCausalLM,
 )
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import PrefixChange
 from transformers.models.mistral4 import Mistral4Config, Mistral4ForCausalLM
 from transformers.models.muse_spark.modeling_muse_spark import MuseSparkResidualGate
-from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
 from transformers.models.zaya.modeling_zaya import ZayaQKNorm
 
 from halo.checkpoint.config_export import restore_model_type
@@ -120,6 +126,7 @@ from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.sdpa_flex_sliding import FLEX_MIN_HEAD_DIM
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.introspection.param_roles import fp32_pinned_names
 from halo.models.upstream.seq_cls_heads import Gemma4TextForSequenceClassification
 from tests.common.distributed import shared_scratch_dir
@@ -184,6 +191,7 @@ from tests.common.models import (
     TINY_TIED_QWEN3_MOE_FIELDS,
     TINY_ZAYA_CONFIG,
 )
+from tests.common.qwen4_moe_release import load_record as load_qwen4_moe_release_record
 
 # Multiple a tiny family checkpoint pads the tokenizer's vocab to, and the shard size it is saved at.
 VOCAB_PAD_MULTIPLE = 128
@@ -480,10 +488,73 @@ def _tiny_muse_spark(overrides: dict) -> PreTrainedModel:
 
 def _with_live_ple_convs(model: PreTrainedModel) -> PreTrainedModel:
     """Random init zeroes every PLE depthwise conv, and every gradient into it; a release carries it learned."""
+    ple_classes = tuple(classes.ple for classes in FLASH_NEXT_CLASS_SETS)
     for module in model.modules():
-        if isinstance(module, Qwen4ExpTextPLELayer):
+        if isinstance(module, ple_classes):
             torch.nn.init.normal_(module.conv1d.weight, std=model.config.get_text_config().initializer_range)
     return model
+
+
+def _flash_next_text(config_cls: type, model_cls: type, tiny: dict) -> Callable[[dict], PreTrainedModel]:
+    return lambda overrides: _with_live_ple_convs(_causal(config_cls, model_cls, tiny)(overrides))
+
+
+def _flash_next_composite(
+    config_cls: type, model_cls: type, text: dict, vision: dict
+) -> Callable[[dict], PreTrainedModel]:
+    """The vision tower writes onto the text embeddings, so its output width follows the text tower's."""
+    return lambda overrides: _with_live_ple_convs(
+        _composite(
+            config_cls,
+            model_cls,
+            text,
+            {**vision, "out_hidden_size": overrides.get("hidden_size", text["hidden_size"])},
+        )(overrides)
+    )
+
+
+def _qwen4_moe_release_fields(part: str) -> dict:
+    """The recorded tiny Qwen4 release's ``part`` config (``text_config`` or ``vision_config``), less the fields only a
+    save writes."""
+    return {
+        key: value
+        for key, value in load_qwen4_moe_release_record()["config"][part].items()
+        if key not in ("model_type", "dtype", "architectures", "transformers_version")
+    }
+
+
+# The recorded tiny release at twice its width, with 8 key and 16 value heads, which keeps every width the release sets
+# against its hidden size.
+TINY_QWEN4_MOE_TEXT_CONFIG = {
+    **_qwen4_moe_release_fields("text_config"),
+    "hidden_size": 128,
+    "ple_embed_dim": 128,
+    "linear_num_key_heads": 8,
+    "linear_num_value_heads": 16,
+}
+TINY_QWEN4_MOE_VISION_CONFIG = {
+    **_qwen4_moe_release_fields("vision_config"),
+    "out_hidden_size": TINY_QWEN4_MOE_TEXT_CONFIG["hidden_size"],
+}
+
+
+def _with_release_decays(build: Callable[[dict], PreTrainedModel]) -> Callable[[dict], PreTrainedModel]:
+    """Random init draws each GatedDeltaNet value head's decay rate from U(0.01, 16) at ``dt_bias`` 1, so about 78% of
+    the heads forget their state within a token, where 2.6% of the Qwen4 release's do. Then fla's TF32 dots round the
+    decay gates' (``A_log``, ``dt_bias``) gradients past the rows' bars, and a reordered bf16 sum moves the routers
+    behind them past the near-tie bar. Draws ``A_log`` from U(-2, 3) and ``dt_bias`` from U(-7, 0) instead, the
+    release's 5th to 95th percentiles."""
+
+    def build_decayed(overrides: dict) -> PreTrainedModel:
+        model = build(overrides)
+        with torch.no_grad():
+            for module in model.modules():
+                if isinstance(module, Qwen4MoeTextGatedDeltaNet):
+                    module.A_log.uniform_(-2.0, 3.0)
+                    module.dt_bias.uniform_(-7.0, 0.0)
+        return model
+
+    return build_decayed
 
 
 def _with_release_scale_bias(build: Callable[[dict], PreTrainedModel]) -> Callable[[dict], PreTrainedModel]:
@@ -566,7 +637,7 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
     # Neither attention is one the Ulysses wrapper implements.
     "laguna": TinyFamily(_causal(LagunaConfig, LagunaForCausalLM, TINY_LAGUNA_CONFIG)),
     "lfm2_moe": TinyFamily(_causal(Lfm2MoeConfig, Lfm2MoeForCausalLM, TINY_LFM2_MOE_CONFIG)),
-    # No AutoModelForCausalLM entry for mistral4 in transformers 5.24.
+    # No AutoModelForCausalLM entry for mistral4 in transformers 5.26.
     "mistral4": TinyFamily(
         _causal(Mistral4Config, Mistral4ForCausalLM, TINY_MISTRAL4_CONFIG),
         load_class=Mistral4ForCausalLM,
@@ -599,10 +670,10 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
     "qwen3_moe": TinyFamily(_causal(Qwen3MoeConfig, Qwen3MoeForCausalLM, TINY_QWEN3_MOE_CONFIG), ulysses_cp=True),
     "qwen3_next": TinyFamily(_causal(Qwen3NextConfig, Qwen3NextForCausalLM, TINY_QWEN3_NEXT_CONFIG)),
     # Gated DeltaNet layers and the PLE conv along the sequence.
-    "qwen4_exp_text": TinyFamily(
-        lambda overrides: _with_live_ple_convs(
-            _causal(Qwen4ExpTextConfig, Qwen4ExpForCausalLM, TINY_QWEN4_EXP_CONFIG)(overrides)
-        ),
+    "qwen4_exp_text": TinyFamily(_flash_next_text(Qwen4ExpTextConfig, Qwen4ExpForCausalLM, TINY_QWEN4_EXP_CONFIG)),
+    # Qwen4's classes, transformers' renamed copy of Flash-Next's, at the release's shape.
+    "qwen4_moe_text": TinyFamily(
+        _with_release_decays(_flash_next_text(Qwen4MoeTextConfig, Qwen4MoeForCausalLM, TINY_QWEN4_MOE_TEXT_CONFIG))
     ),
     # Not an attention the Ulysses wrapper implements.
     "step3p7": TinyFamily(
@@ -697,16 +768,19 @@ TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
         load_class=AutoModelForImageTextToText,
     ),
     "qwen4_exp": TinyFamily(
-        lambda overrides: _with_live_ple_convs(
-            _composite(
-                Qwen4ExpConfig,
-                Qwen4ExpForConditionalGeneration,
-                TINY_QWEN4_EXP_CONFIG,
-                {
-                    **TINY_QWEN4_EXP_VISION_CONFIG,
-                    "out_hidden_size": overrides.get("hidden_size", TINY_QWEN4_EXP_CONFIG["hidden_size"]),
-                },
-            )(overrides)
+        _flash_next_composite(
+            Qwen4ExpConfig, Qwen4ExpForConditionalGeneration, TINY_QWEN4_EXP_CONFIG, TINY_QWEN4_EXP_VISION_CONFIG
+        ),
+        load_class=AutoModelForImageTextToText,
+    ),
+    "qwen4_moe": TinyFamily(
+        _with_release_decays(
+            _flash_next_composite(
+                Qwen4MoeConfig,
+                Qwen4MoeForConditionalGeneration,
+                TINY_QWEN4_MOE_TEXT_CONFIG,
+                TINY_QWEN4_MOE_VISION_CONFIG,
+            )
         ),
         load_class=AutoModelForImageTextToText,
     ),
@@ -947,6 +1021,20 @@ def build_tiny_family_checkpoint(
     restore_model_type(model.config, target_dir)
     if tokenizer is not None:
         tokenizer.save_pretrained(target_dir)
+
+
+def save_tiny_hub_checkpoint(family: TinyFamily, directory: str) -> None:
+    """``family``'s seeded bf16 tiny model saved in its hub checkpoint's namespace, the one an EP-gathered save writes.
+    transformers drops every ``PrefixChange`` when it saves a config-built model, so a sub-model's own is kept;
+    DeepSeek-V4's root keys keep the ``model.`` prefix."""
+    torch.manual_seed(0)
+    model = tiny_family_model(family).to(torch.bfloat16)
+    model._weight_conversions = [
+        conversion
+        for conversion in get_model_conversion_mapping(model, add_legacy=False)
+        if not (isinstance(conversion, PrefixChange) and not conversion.scope_prefix)
+    ]
+    model.save_pretrained(directory)
 
 
 def shared_tiny_family_checkpoint(

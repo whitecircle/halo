@@ -15,13 +15,12 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tests.common.block_scaled_decoding import E2M1_LEVELS, unpack_e2m1
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
 from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
 
 E4M3_MAX = 448.0
 E2M1_MAX = 6.0
-# e2m1 magnitudes by code 0..7; bit 3 of a code is the sign.
-E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 NVFP4_GROUP = 16
 TINY_MUSE_SPARK_LAYERS = TINY_MUSE_SPARK_TEXT_CONFIG["num_hidden_layers"]
 # The release's split, scaled down: the first and last layers keep bf16 experts.
@@ -49,8 +48,7 @@ class PackedBank(NamedTuple):
 def _round_e2m1(scaled: torch.Tensor) -> torch.Tensor:
     """uint8 codes of values already divided by their scale: the nearest e2m1 level, ties to the even code, saturating
     at 6, the sign kept for a value rounding to zero."""
-    levels = torch.tensor(E2M1_LEVELS)
-    distance = (scaled.abs().clamp(max=E2M1_MAX)[..., None] - levels).abs()
+    distance = (scaled.abs().clamp(max=E2M1_MAX)[..., None] - E2M1_LEVELS).abs()
     nearest = distance == distance.min(dim=-1, keepdim=True).values
     code_parity = torch.arange(len(E2M1_LEVELS)) % 2
     magnitude = (nearest * (2 - code_parity)).argmax(dim=-1).to(torch.uint8)
@@ -81,9 +79,7 @@ def quantize_modelopt_nvfp4(weight: torch.Tensor, groups: int, generator: torch.
 
 def decode_modelopt_nvfp4(bank: PackedBank) -> torch.Tensor:
     """bf16 ``[E, N, K]``: each code's e2m1 value times its block scale times the global of its row's group."""
-    levels = torch.tensor(E2M1_LEVELS)
-    codes = torch.stack([bank.codes & 0x0F, bank.codes >> 4], dim=-1).flatten(-2).long()
-    values = levels[codes & 7] * torch.where(codes >= 8, -1.0, 1.0)
+    values = unpack_e2m1(bank.codes)
     experts, rows, width = values.shape
     global_scale = bank.global_scale.reshape(experts, -1)
     per_row = global_scale[:, torch.arange(rows) // (rows // global_scale.shape[1])]

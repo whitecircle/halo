@@ -445,6 +445,7 @@ _PP_MOE_EXPORTS_BIAS = {
     "qwen3_moe": False,
     "qwen3_5_moe_text": False,
     "qwen4_exp_text": False,
+    "qwen4_moe_text": False,
 }
 
 
@@ -528,6 +529,7 @@ REGISTERED_BACKBONES = {
     "Glm5NextTextModel",
     "NemotronHModel",
     "Qwen4ExpTextModel",
+    "Qwen4MoeTextModel",
     "MuseGlimmerTextModel",
 }
 _TINY_FAMILIES = {**TINY_DENSE_FAMILIES, **TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}

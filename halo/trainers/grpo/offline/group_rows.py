@@ -23,7 +23,12 @@ from halo.data.pipeline.prompt_completion import (
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.data.vlm_render import extract_conversation_images, render_vlm_text, run_vlm_processor
+from halo.data.vlm_render import (
+    encode_conversation_images,
+    extract_conversation_images,
+    render_vlm_text,
+    run_vlm_processor,
+)
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.consensus import reject_across_ranks
@@ -178,6 +183,7 @@ def tokenize_offline_grpo_vlm_rows(
         history, images = build_vlm_history(
             batch["prompt"][position], batch[images_column][position] if images_column else None
         )
+        pixels = [image.pixels for image in images]
         completions = []
         for completion in batch["completions"][position]:
             completion_history, completion_images = extract_conversation_images(completion)
@@ -190,7 +196,7 @@ def tokenize_offline_grpo_vlm_rows(
         prompt_text, completion_texts = render_prompt_completions(
             partial(render_vlm_text, processing_class), history, completions
         )
-        prompt_ids = run_vlm_processor(processing_class, [prompt_text], [images])["input_ids"][0].tolist()
+        prompt_ids = run_vlm_processor(processing_class, [prompt_text], [pixels])["input_ids"][0].tolist()
         if lacks_emitted_bos(prompt_ids, tokenizer):
             prompt_ids = [tokenizer.bos_token_id, *prompt_ids]
         if is_bounded_length(max_prompt_length) and len(prompt_ids) > max_prompt_length:
@@ -204,7 +210,11 @@ def tokenize_offline_grpo_vlm_rows(
             prompt_ids,
             completion_ids_list,
             advantages_list,
-            **{_IMAGES_COLUMN: images, IMAGE_DIGEST_COLUMN: _image_digest(images), PROMPT_TEXT_COLUMN: prompt_text},
+            **{
+                _IMAGES_COLUMN: encode_conversation_images(images),
+                IMAGE_DIGEST_COLUMN: _image_digest(pixels),
+                PROMPT_TEXT_COLUMN: prompt_text,
+            },
         )
     return columns
 
@@ -231,6 +241,8 @@ def tokenize_offline_splits(
             {
                 "features": OFFLINE_GRPO_VLM_FEATURES,
                 "cache_key_extras": {"image_processor": processing_class.image_processor.to_json_string()},
+                # Read undecoded, each image can be stored as its source file.
+                "decode_images": False,
             },
         )
         if is_vlm

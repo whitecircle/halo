@@ -21,6 +21,7 @@ from halo.checkpoint.reading import reject_partial_checkpoint
 from halo.data.chat_render import render_chat_template, tokenize_rendered
 from halo.data.conversation import build_base_prompt, reject_image_content, resolve_system_prompt
 from halo.entrypoints.resumable_generation import assistant_turn, follow_up_messages, reject_empty_results
+from halo.inference.batch_requests import truncate_unfinished_line
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS, get_finish_reason
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
@@ -254,17 +255,31 @@ def load_prompts_dataframe(args) -> pd.DataFrame:
 
 def load_local_jsonl_resume(output_path: Path, id_field: str) -> tuple[set, pd.DataFrame]:
     """``(ids already written, their rows)`` for a run resuming its own JSONL output; the local twin of
-    ``load_prompts_with_resume``. The rows come back for summary statistics over the whole job."""
+    ``load_prompts_with_resume``. The rows come back for summary statistics over the whole job; a torn last line is
+    cut first, so its prompt runs again."""
     if not output_path.exists():
         return set(), pd.DataFrame()
+    truncate_unfinished_line(output_path)
     existing = read_jsonl_frame(output_path)
+    # A zero-byte file reads as a frame with no columns.
+    if existing.empty:
+        return set(), existing
     return set(existing[id_field]), existing
 
 
 def append_jsonl_record(output_path: Path, record: dict) -> None:
-    """Append one finished row. The write holds no ``await``, so coroutines sharing the loop never interleave lines."""
-    with open(output_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    """Append one finished row. The write holds no ``await``, so coroutines sharing the loop never interleave lines.
+    Raises ``RuntimeError`` on a failed write, which is not row-local: a full disk or a read-only mount fails every
+    later row, so the caller lets it stop the run."""
+    try:
+        with open(output_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        raise RuntimeError(
+            f"Failed to append a result to {output_path}: {e}. A write error is not row-local, so the run stops "
+            f"here instead of discarding every remaining result and exiting 0. Free the space or fix the mount and "
+            f"re-run: it resumes from the rows already written."
+        ) from e
 
 
 async def generate_and_evaluate(
@@ -309,11 +324,6 @@ async def generate_and_evaluate(
             }
             if correct_answer is not None:
                 record["target_answer"] = correct_answer
-
-            append_jsonl_record(output_path, record)
-
-            responses.append(response["content"])
-            rewards.append(reward)
         except OverlongConversationError as e:
             stats["overlong"] += 1
             logger.warning(f"Over --rm_max_seq_len for {row.get(args.id_field, '?')}: row dropped ({e})")
@@ -329,6 +339,11 @@ async def generate_and_evaluate(
             # its prompts read as complete.
             stats["failed"] += 1
             logger.warning(f"Error for {row.get(args.id_field, '?')}: {e}")
+        else:
+            # Past the per-row handlers: a failed append stops the run.
+            append_jsonl_record(output_path, record)
+            responses.append(response["content"])
+            rewards.append(reward)
 
 
 def print_statistics(responses: list, rewards: list, model_name: str):

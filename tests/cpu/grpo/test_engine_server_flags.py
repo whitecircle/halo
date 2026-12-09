@@ -7,10 +7,14 @@ import ast
 import json
 import logging
 import threading
+import types
 
 import pytest
 from huggingface_hub import constants
+from transformers import Qwen4ExpTextConfig, Qwen4MoeTextConfig
 
+import scripts.training.grpo.environmental as environmental_script
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES, QWEN4_MOE_CLASSES
 from halo.models.moe.family_specs import QWEN4_EXP
 from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, verify_group_servers, verify_server_flags
 from halo.weight_sync.clients.base import ServerFlags
@@ -125,15 +129,68 @@ def test_an_sglang_image_with_the_mix_up_patch_passes_for_a_family_that_needs_it
         server.close()
 
 
-def test_each_family_needs_exactly_the_patch_the_image_names():
-    """The client's requirement must be a name the image's patch table reports: Flash-Next's mix-up loader, and the
-    Llava processor every ``mistral3`` update clears."""
+def test_each_family_needs_exactly_the_patches_the_image_names():
+    """The client's requirements must be names the image's patch table reports: Flash-Next's mix-up loader, Qwen4's
+    release patch beside it, and the Llava processor every ``mistral3`` update clears."""
     patch_names = load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES
     assert {
-        **dict.fromkeys(QWEN4_EXP.model_types, "hyperconnection_mix_up"),
-        "mistral3": "llava_selected_processor",
+        **dict.fromkeys(QWEN4_EXP_CLASSES.model_types, ("hyperconnection_mix_up",)),
+        **dict.fromkeys(QWEN4_MOE_CLASSES.model_types, ("hyperconnection_mix_up", "qwen4_moe_release")),
+        "mistral3": ("llava_selected_processor",),
     } == SGLangWeightSyncClient.REQUIRED_PATCHES
-    assert set(SGLangWeightSyncClient.REQUIRED_PATCHES.values()) <= set(patch_names)
+    assert set(QWEN4_EXP.model_types) <= SGLangWeightSyncClient.REQUIRED_PATCHES.keys()
+    assert {name for names in SGLangWeightSyncClient.REQUIRED_PATCHES.values() for name in names} <= set(patch_names)
+
+
+def test_a_qwen4_server_needs_the_release_patch_beside_the_mix_up_loader():
+    """An image with Flash-Next's patch alone serves no qwen4_moe, or, reading the release another way, decodes its
+    special reasoning and tool markers away; the image built from this tree reports both."""
+    needs = frozenset(SGLangWeightSyncClient.REQUIRED_PATCHES[Qwen4MoeTextConfig.model_type])
+    server = FakeSGLangServer()
+    try:
+        server.image_patches = ["hyperconnection_mix_up"]
+        with pytest.raises(ValueError, match="lacks the qwen4_moe_release patch") as refused:
+            _verify(server, SGLangWeightSyncClient, is_moe=True, patches=needs)
+        assert "decodes its special </think> and <tool_call> markers away" in str(refused.value)
+        assert "lacks the hyperconnection_mix_up patch" not in str(refused.value)
+        server.image_patches = list(load_script_module("docker/sglang/patches/patch_sglang.py").PATCH_NAMES)
+        _verify(server, SGLangWeightSyncClient, is_moe=True, patches=needs)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize(
+    ("backend", "model_type", "patches"),
+    [
+        ("sglang", Qwen4MoeTextConfig.model_type, {"hyperconnection_mix_up", "qwen4_moe_release"}),
+        ("sglang", Qwen4ExpTextConfig.model_type, {"hyperconnection_mix_up"}),
+        ("vllm", Qwen4MoeTextConfig.model_type, set()),
+    ],
+    ids=["qwen4-sglang", "flash-next-sglang", "qwen4-vllm"],
+)
+def test_the_environmental_script_asks_the_server_for_every_patch_the_tower_needs(
+    monkeypatch, backend, model_type, patches
+):
+    """Read off the trained tower's config, every name a spelling needs, never one of them alone."""
+    monkeypatch.setattr(environmental_script, "efforts_by_level", lambda environment, **caps: {})
+    monkeypatch.setattr(environmental_script, "pushes_base", lambda model, adapter_sync: True)
+    model = types.SimpleNamespace(config=types.SimpleNamespace(model_type=model_type, num_experts=8))
+    async_config = types.SimpleNamespace(
+        rollout_backend=backend,
+        rollout_adapter_sync=False,
+        rollout_max_tokens=64,
+        rollout_max_thinking_tokens=None,
+        rollout_max_answer_tokens=None,
+        rollout_max_episode_tokens=None,
+        routing_replay="none",
+        train_on_sampled_tokens=False,
+        rollout_weight_precision="bf16",
+        score_centering_top_k=None,
+        reasoning_floor=0.0,
+    )
+    environment = types.SimpleNamespace(carry_reasoning=False, get_tools_schema=list, TOOLS_ARRIVE_ON_RESET=False)
+    requirements = environmental_script.server_requirements(async_config, environment, model)
+    assert requirements.patches == patches
 
 
 # Ministral 3's llama-4 query scale start (``original_max_position_embeddings``).
@@ -228,6 +285,37 @@ def test_each_script_hands_the_preflight_the_scale_start(script):
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
     ]
     assert [r.get("llama_4_scale_start") for r in requirements] == ["llama_4_query_scale_start(model.config)"]
+
+
+@pytest.mark.parametrize(
+    ("script", "backend"),
+    [(_ENV_SCRIPT, "async_config.rollout_backend"), (_ONLINE_SCRIPT, "VLLM_BACKEND")],
+    ids=["environmental", "online"],
+)
+def test_each_script_tells_the_preflight_a_tower_is_served_inside_its_composite(script, backend):
+    """A script that drops the keyword leaves a sharded server unrefused for that push."""
+    requirements = [
+        {k.arg: ast.unparse(k.value) for k in node.keywords}
+        for node in ast.walk(ast.parse(script.read_text()))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ServerRequirements"
+    ]
+    assert [r.get("composite_served") for r in requirements] == [f"is_composite_served(model.config, {backend})"]
+
+
+@_ENGINES_FIXTURE
+@pytest.mark.parametrize("axis", ["tp_size", "pp_size", "dp_size"])
+def test_a_multi_rank_server_is_refused_only_for_a_tower_served_inside_its_composite(engine, axis):
+    """Every push spelled as the composite has gone to a server of one rank: a tensor or pipeline split narrows each
+    rank's names, and data-parallel ranks (expert-parallel ones among them) each hold their own copy or slice."""
+    server, client_cls = engine
+    composite_served = {"is_moe": True, "composite_served": True, "model_types": ("qwen4_moe_text",)}
+    server.tp_size = 1
+    _verify(server, client_cls, **composite_served)
+    setattr(server, axis, 2)
+    refusal = r"more than one rank \(\w+ 2\), and every push of a text tower .*qwen4_moe_text"
+    with pytest.raises(ValueError, match=refusal):
+        _verify(server, client_cls, **composite_served)
+    _verify(server, client_cls, is_moe=True)
 
 
 def test_a_report_that_cannot_be_read_does_not_stop_a_vllm_group_forming(caplog):

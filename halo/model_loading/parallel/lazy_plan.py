@@ -22,6 +22,7 @@ from halo.model_loading.lazy_safetensors.materialization import WeightAction, We
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
+from halo.model_loading.quantization_routes import is_native_mxfp4
 from halo.models.moe.config_fields import require_expert_count
 from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS
 from halo.models.moe.family_specs import (
@@ -57,14 +58,6 @@ LAZY_QUANTIZED = "quantized_checkpoint"
 LAZY_NESTED_EXPERT_KEYS = "lazy_incompatible_expert_layout"
 
 
-def is_native_mxfp4(config: dict) -> bool:
-    """Whether a ``config.json`` describes an MXFP4 release of a family whose spec sets ``lazy_decodes_mxfp4``
-    (``openai/gpt-oss-*``)."""
-    spec = find_moe_family_spec(config.get("model_type"))
-    quantization = config.get("quantization_config") or {}
-    return spec is not None and spec.lazy_decodes_mxfp4 and quantization.get("quant_method") == "mxfp4"
-
-
 class ExpertKeyLayout(Enum):
     FUSED = auto()  # 3D tensors with the expert dim: sliced directly
     PER_EXPERT = auto()  # one key per expert: this rank's read and fused
@@ -93,7 +86,8 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     if spec is not None and not spec.supports_lazy_loading:
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
-    if config.get("quantization_config") and not is_native_mxfp4(config) and not frozen:
+    quantization = config.get("quantization_config")
+    if quantization and not is_native_mxfp4(spec, quantization) and not frozen:
         return LAZY_QUANTIZED
     try:
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
@@ -275,7 +269,8 @@ def lazy_load_prologue(
     dtype = resolve_load_dtype(dtype, config)
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    native_mxfp4 = is_native_mxfp4(read_checkpoint_config(model_path, missing_ok=True) or {})
+    stored = read_checkpoint_config(model_path, missing_ok=True) or {}
+    native_mxfp4 = is_native_mxfp4(find_moe_family_spec(stored.get("model_type")), stored.get("quantization_config"))
     if native_mxfp4:
         # The experts load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 quantizer
         # whatever its kernels allow, and the model's config, which every save writes, no longer claims MXFP4.

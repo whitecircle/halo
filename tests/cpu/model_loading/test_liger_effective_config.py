@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from liger_kernel.transformers import _apply_liger_kernel_to_instance
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
-from transformers import AutoConfig
+from transformers import AutoConfig, PreTrainedModel
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.utils import CONFIG_NAME
@@ -79,6 +79,14 @@ def _wrapper_config(wrapper: str, text: str):
     return types.SimpleNamespace(model_type=wrapper, text_config=text_config, get_text_config=lambda: text_config)
 
 
+@pytest.fixture(autouse=True)
+def _restore_loss_utils():
+    """An upstream-resolved application installs the scoped CE patch."""
+    original, loss_function = loss_utils.nn, PreTrainedModel.loss_function
+    yield
+    loss_utils.nn, PreTrainedModel.loss_function = original, loss_function
+
+
 def test_an_appliers_own_swiglu_default_off_is_honored(monkeypatch):
     """The shared default-on must not override an applier that declares the kernel cannot serve it."""
     applier = _SwigluOffApplier()
@@ -131,14 +139,10 @@ def test_an_upstream_applier_gets_cross_entropy_off_and_the_scoped_patch(monkeyp
     scoped patch instead."""
     applier = _RecordingApplier()
     monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "family_upstream_covers", applier)
-    original = loss_utils.nn
-    try:
-        applied = dispatch.apply_liger_kernel(
-            types.SimpleNamespace(model_type="family_upstream_covers", text_config=None), None
-        )
-        assert loss_utils.nn.functional.cross_entropy is liger_cross_entropy
-    finally:
-        loss_utils.nn = original
+    applied = dispatch.apply_liger_kernel(
+        types.SimpleNamespace(model_type="family_upstream_covers", text_config=None), None
+    )
+    assert loss_utils.nn.functional.cross_entropy is liger_cross_entropy
     assert applied["cross_entropy"] is True
     assert applier.calls[0]["cross_entropy"] is False
     assert F.cross_entropy is _TORCH_CROSS_ENTROPY
@@ -150,12 +154,8 @@ def test_a_prefix_lm_never_gets_the_fused_loss(monkeypatch, caplog):
     monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "paligemma", applier)
     config = tiny_paligemma_config(tiny_paligemma_processor())
     request = {"fused_linear_cross_entropy": True}
-    original = loss_utils.nn
-    try:
-        with caplog.at_level(logging.WARNING, logger="halo.model_loading.liger.dispatch"):
-            applied = dispatch.apply_liger_kernel(config, request)
-    finally:
-        loss_utils.nn = original
+    with caplog.at_level(logging.WARNING, logger="halo.model_loading.liger.dispatch"):
+        applied = dispatch.apply_liger_kernel(config, request)
     assert applier.calls[0]["fused_linear_cross_entropy"] is False
     assert applied["fused_linear_cross_entropy"] is False and applied["cross_entropy"] is True
     assert any("prefix LM" in record.getMessage() for record in caplog.records)

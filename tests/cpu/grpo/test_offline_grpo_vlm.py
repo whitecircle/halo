@@ -3,14 +3,18 @@
 that expands each group's prompt once, the collator that expands it again beside its pixels, the reference identity
 that tells two images apart, and the construction refusal of a batch the per-row path would cut."""
 
+import base64
+import io
+import struct
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from accelerate import PartialState
-from datasets import Dataset, DatasetDict
-from PIL import Image
+from datasets import Dataset, DatasetDict, List
+from datasets import Image as ImageFeature
+from PIL import ExifTags, Image, TiffTags
 from tokenizers.processors import TemplateProcessing
 from transformers import Qwen3Config
 
@@ -27,10 +31,12 @@ from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import data_setup
 from halo.entrypoints.model_setup import PolicyLoad
+from halo.trainers.grpo.offline.group_rows import OFFLINE_GRPO_VLM_FEATURES, _image_digest
 from halo.trainers.grpo.offline.offline_rules import reject_image_batches_cut_per_row
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin, _token_row_keys
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.reference_logps import token_digest
+from tests.common.exif_blocks import ORIENTATION_6, exif_block
 from tests.common.offline_grpo_vlm import (
     IMAGE_TOKENS,
     REPLIES,
@@ -103,6 +109,91 @@ def test_every_completion_of_a_group_keeps_its_images():
     assert len({row[IMAGE_DIGEST_COLUMN] for row in rows}) == 1
     assert all(len(row["images"]) == 1 for row in rows)
     assert rows["group_size"] == [len(REPLIES)] * len(REPLIES)
+
+
+def _jpeg(seed: int = 0, exif: bytes | None = None) -> bytes:
+    """A noise image as a quality-95 JPEG; given ``exif``, carrying that block beside a JFIF density."""
+    buffer = io.BytesIO()
+    noise_image(seed).save(buffer, format="JPEG", quality=95, **({"exif": exif, "dpi": (72, 72)} if exif else {}))
+    return buffer.getvalue()
+
+
+def _jpeg_groups(raws: list[bytes], form: str) -> Dataset:
+    """One group carrying ``raws``, in order, in an images column or as data URIs inside its prompt."""
+    group = _without_images_column(image_group())
+    if form == "data_uri_part":
+        parts = [
+            {"type": "image", "image": "data:image/jpeg;base64," + base64.b64encode(raw).decode()} for raw in raws
+        ]
+        group["prompt"][0]["content"][:0] = parts
+        return Dataset.from_list([group])
+    group["prompt"][0]["content"][:0] = [{"type": "image"} for _ in raws]
+    group["images"] = [{"bytes": raw, "path": None} for raw in raws]
+    return Dataset.from_list([group]).cast_column("images", List(ImageFeature()))
+
+
+@pytest.mark.parametrize("form", ["images_column", "data_uri_part"])
+def test_the_map_stores_each_image_as_its_source_file(form):
+    """The image column would save a decoded JPEG again at quality 75, so the collator, the forward and the reference
+    identity would read other pixels than the source's."""
+    raw = _jpeg()
+
+    rows = vlm_rows(tiny_processor(VLM_PROCESSOR), _jpeg_groups([raw], form))
+
+    assert rows.with_format("arrow")["images"].to_pylist() == [[{"bytes": raw, "path": None}]] * len(REPLIES)
+    assert rows[0][IMAGE_DIGEST_COLUMN] == _image_digest(rows[0]["images"])
+
+
+@pytest.mark.parametrize("form", ["images_column", "data_uri_part"])
+def test_a_group_with_two_images_stores_expands_and_hashes_both(form):
+    """Without the later image's tokens the collator's id check would refuse the row, and without its pixels in the
+    digest two groups that differ only there would share a reference entry."""
+    raws = [_jpeg(seed=0), _jpeg(seed=1)]
+    processor = tiny_processor(VLM_PROCESSOR)
+
+    rows = vlm_rows(processor, _jpeg_groups(raws, form))
+
+    assert rows.with_format("arrow")["images"].to_pylist()[0] == [{"bytes": raw, "path": None} for raw in raws]
+    assert rows[0]["prompt_input_ids"].count(processor.image_token_id) == 2 * IMAGE_TOKENS
+    assert rows[0][IMAGE_DIGEST_COLUMN] == _image_digest(rows[0]["images"])
+
+
+def test_the_stored_images_column_is_read_with_no_mode():
+    """The map reads each image as an image column with no mode does; a mode on the stored column would hand the
+    collator other pixels than the map expanded."""
+    assert OFFLINE_GRPO_VLM_FEATURES["images"].feature == ImageFeature()
+
+
+# EXIF blocks the image column's read raises on, each with the turn the map gives the pixels: a TIFF header that does
+# not parse, from which Pillow reads no orientation, and orientation 6 beside a Make typed as a rational, which Pillow
+# reads but cannot write back after the turn.
+_FAILING_EXIF = {
+    "unparsable_header": (b"Exif\x00\x00\x01\x02not a TIFF header", None),
+    "rational_make": (
+        exif_block([ORIENTATION_6, (ExifTags.Base.Make, TiffTags.RATIONAL, 1, struct.pack("<LL", 1, 2))]),
+        Image.Transpose.ROTATE_270,
+    ),
+}
+
+
+@pytest.mark.parametrize("exif", list(_FAILING_EXIF))
+@pytest.mark.parametrize("form", ["images_column", "data_uri_part"])
+def test_a_group_whose_image_metadata_fails_the_column_read_maps(form, exif):
+    """The image column's read of such a file raises, at collation as in the map, so the map stores the pixels it reads
+    losslessly, turned upright where Pillow reads an orientation."""
+    block, turn = _FAILING_EXIF[exif]
+    raw = _jpeg(exif=block)
+    read = Image.open(io.BytesIO(raw))
+    read.load()
+    if turn is not None:
+        read = read.transpose(turn)
+
+    rows = vlm_rows(tiny_processor(VLM_PROCESSOR), _jpeg_groups([raw], form))
+
+    stored = rows.with_format("arrow")["images"].to_pylist()[0][0]
+    assert Image.open(io.BytesIO(stored["bytes"])).format == "PNG"
+    assert (rows[0]["images"][0].size, rows[0]["images"][0].tobytes()) == (read.size, read.tobytes())
+    assert rows[0][IMAGE_DIGEST_COLUMN] == _image_digest([read])
 
 
 def test_a_group_over_the_budget_once_its_image_expands_is_dropped():

@@ -4,15 +4,19 @@ against this trunk, when the export has none), and the composite config is regra
 
 from __future__ import annotations
 
+import copy
+import itertools
 import json
 import logging
 import os
 import shutil
+from collections.abc import Iterable
 
-from transformers import AutoConfig
+from transformers import AutoConfig, PretrainedConfig
 
 from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE, PROCESSOR_FILES
+from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import checkpoint_shard_files, iter_checkpoint_shard_entries, iter_checkpoint_tensors
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
@@ -21,7 +25,11 @@ from halo.checkpoint.tools.offline_export import (
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter
-from halo.model_loading.model_preparation import declared_load_ignores
+from halo.model_loading.checkpoint_keys import build_key_plan
+from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
+from halo.model_loading.model_preparation import declared_load_ignores, resolve_auto_model_class
+from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
+from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.family_specs import CompositeTextLayout, composite_text_layout, find_moe_family_spec
 from halo.models.mtp.spec import find_mtp_head_spec, stored_tail_keys
 
@@ -69,6 +77,54 @@ def _require_text_tower_keys(
         f"({layout.composite_tower}{{{', '.join(sorted(base_text_children))}}}; e.g. {misplaced[0]!r}): it is not "
         f"a text-only export of this base."
     )
+
+
+def _require_superseded_weights(
+    input_dir: str,
+    base_dir: str,
+    superseded: set[str],
+    composite: PretrainedConfig,
+    layout: CompositeTextLayout,
+    trust_remote_code: bool,
+) -> None:
+    """Refuse an export that supplies no tensor for a weight the composite reads from a key it supersedes: the base's
+    copy is left out, so that weight would load random-initialized. Both key sets are planned onto the composite's live
+    names as ``from_pretrained`` renames and fuses them, so expert banks stored in another layout than the base's
+    count. A tied weight counts as its partner only where every config level ties it, as transformers' composite reads
+    the root's flag and vLLM the text level's. Header-only; a class the meta device cannot build skips the check."""
+    try:
+        # On a copy: the build stamps its dtype on the config, which the artifact then writes.
+        shell = instantiate_on_meta(
+            base_dir,
+            resolve_auto_model_class(composite),
+            copy.deepcopy(composite),
+            trust_remote_code=trust_remote_code,
+            config_only=True,
+        )
+    except MetaShellBuildError as e:
+        logger.warning(f"{e} Not checking that {input_dir} supplies every weight of the text tower it supersedes.")
+        return
+    live = {
+        name for name, _ in itertools.chain(shell.named_parameters(remove_duplicate=False), persistent_buffers(shell))
+    }
+    namespace = CheckpointNamespace.of(shell)
+
+    def reached(keys: Iterable[str]) -> set[str]:
+        return build_key_plan(keys, live, namespace.conversions, namespace.base_model_prefix).keys & live
+
+    supplied = reached(
+        layout.to_composite_key(key) for _shard, _reader, key in iter_checkpoint_shard_entries(input_dir)
+    )
+    if all(getattr(level, TIE_WORD_EMBEDDINGS_FLAG, False) for level in config_sources(composite)):
+        ties = shell.get_expanded_tied_weights_keys(all_submodels=True)
+        supplied |= {target for target, source in ties.items() if source in supplied}
+    missing = sorted(reached(superseded) - supplied)
+    if missing:
+        raise ValueError(
+            f"{input_dir} supplies no tensor for {len(missing)} weight(s) of the text tower or head whose base copy it "
+            f"supersedes (e.g. {missing[0]!r}), so the composite would load them random-initialized. Re-attach the "
+            f"complete export the run saved, or export the run's checkpoint again."
+        )
 
 
 def _require_the_bases_tower_shape(
@@ -162,6 +218,7 @@ def reattach_vision_tower(
             f"re-attach. Its weight layout does not match the expected multimodal wrapper."
         )
     _require_text_tower_keys(input_dir, text_config.model_type, base_text_children, layout, trained_tail)
+    _require_superseded_weights(input_dir, base_dir, superseded, composite, layout, trust_remote_code)
     _require_the_bases_tower_shape(input_dir, base_dir, base_shapes, text_config.vocab_size, layout)
 
     with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:

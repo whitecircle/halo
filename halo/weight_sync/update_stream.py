@@ -66,6 +66,16 @@ class UpdateStream(ABC):
         return self._buffered_bytes
 
     @property
+    def is_unusable(self) -> bool:
+        """Whether a failure left the engine(s) paused in a state no sync repairs, refusing every later one."""
+        return self._unusable_reason is not None
+
+    @property
+    def unusable_reason(self) -> str | None:
+        """What that failure left the engine(s) holding and the remedy, ``None`` while usable."""
+        return self._unusable_reason
+
+    @property
     def can_replay_sync(self) -> bool:
         """False once a chunk is on the wire: the trainer keeps no copy, so a replay would send only the tail."""
         return self._chunks_sent == 0

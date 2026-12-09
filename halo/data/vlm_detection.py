@@ -334,7 +334,7 @@ def is_vlm_run_across_ranks(
     config=None,
     vlm_checkpoint: bool | None = None,
 ) -> bool:
-    """A multimodal checkpoint plus image data, agreed across ranks once. A natively multimodal family (Gemma 4,
+    """COLLECTIVE: a multimodal checkpoint plus image data on any rank. A natively multimodal family (Gemma 4,
     Qwen3.5/3.6) is a VLM by config while its text-only recipes are text runs, so the run must also name an
     ``images_field`` or carry image data. One of ``config`` or ``vlm_checkpoint`` is required."""
     if vlm_checkpoint is None:

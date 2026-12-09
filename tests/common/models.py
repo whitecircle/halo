@@ -153,7 +153,7 @@ TINY_COHERE2_MOE_CONFIG = {
 }
 
 # At the hub's attention geometry (sliding vs full ``head_dim`` and KV heads, under ``attention_k_eq_v``), which
-# transformers 5.24 folds into ``per_layer_config``. ``enable_moe_block`` is off by default: no experts to wrap without
+# transformers 5.26 folds into ``per_layer_config``. ``enable_moe_block`` is off by default: no experts to wrap without
 # it.
 TINY_GEMMA4_MOE_CONFIG = {
     "vocab_size": 128,
@@ -801,6 +801,16 @@ TINY_GEMMA4_VISION_CONFIG = {
     "num_attention_heads": 2,
     "num_key_value_heads": 2,
     "head_dim": 16,
+}
+# The audio tower E2B and E4B carry, whose class takes eager attention alone.
+TINY_GEMMA4_AUDIO_CONFIG = {
+    "hidden_size": 32,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "subsampling_conv_channels": [8, 8],
+    "conv_kernel_size": 3,
+    "attention_chunk_size": 4,
+    "attention_context_left": 3,
 }
 TINY_QWEN35_VISION_CONFIG = {
     "depth": 1,

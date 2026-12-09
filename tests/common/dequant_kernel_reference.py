@@ -7,9 +7,8 @@ import triton
 import triton.language as tl
 
 from halo.kernels.lowp import dequant_triton
+from tests.common.block_scaled_decoding import unpack_e2m1
 
-# e2m1 codes 0..15, low nibble first, bit 3 the sign.
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 # (experts, rows, K, global-scale groups); 0 groups is a per-expert ``[E]`` global.
 _CASES = ((3, 8, 256, 0), (3, 8, 256, 1), (3, 8, 256, 2), (2, 8, 512, 4))
 
@@ -33,7 +32,7 @@ def _truncated_reference(codes: torch.Tensor, scales: torch.Tensor, global_scale
     """The release arithmetic in fp32, rounded to bf16 by truncation as the interpreter's store rounds it: the bits of
     each element's code value times its block scale times the global of its row's group."""
     experts, rows = codes.shape[:2]
-    values = torch.tensor(_E2M1)[torch.stack([codes & 15, codes >> 4], dim=-1).long().flatten(-2)]
+    values = unpack_e2m1(codes)
     per_expert = global_scale.reshape(experts, -1)
     per_row = per_expert[:, torch.arange(rows) // (rows // per_expert.shape[1])]
     exact = values * (scales.float() * per_row[..., None]).repeat_interleave(16, dim=-1)
