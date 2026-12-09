@@ -15,10 +15,9 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from halo_pers.tree.editor import USER_RULES
+from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
-DEFAULT_BASE_MODEL = "Qwen/Qwen3-0.6B"
 # Local ≥512-d producer; WSL trains LAPE with Qwen3-Embedding-8B (OOD noted in meta).
 DEFAULT_LAPE_EMBED_MODEL = "sentence-transformers/all-mpnet-base-v2"
 LAPE_DIM = 512
@@ -66,10 +65,6 @@ def load_adapter_config(adapter_dir: Path | str) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(path)
     return json.loads(path.read_text())
-
-
-def frobenius_norm_state(state: dict[str, torch.Tensor]) -> float:
-    return math.sqrt(sum(float(t.float().pow(2).sum()) for t in state.values()))
 
 
 def relative_frobenius_error(
