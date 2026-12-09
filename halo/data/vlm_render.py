@@ -45,9 +45,11 @@ VLM_OUTPUT_FEATURES = Features(
 
 # Per-token processor tensors (M-RoPE): padded and swapped with ``input_ids``, never row-major concatenated.
 SEQUENCE_ALIGNED_VISION_KEYS = frozenset({"mm_token_type_ids", "token_type_ids"})
-# A batch's distinct images, processed once each beside the row-order inputs, and their positions per image slot.
+# A batch's distinct images, processed once each beside the row-order inputs, their positions per image slot and the
+# number of images each distinct list holds.
 UNIQUE_IMAGES_KEY = "unique_images"
 IMAGE_SLOTS_KEY = "image_slots"
+IMAGE_LIST_SIZES_KEY = "image_list_sizes"
 # The history message key holding, as JSON text, every key the message carries beside its role and content (tool calls,
 # reasoning, a tool reply's call id and name): the mapped schema pins one struct for every message, which would drop a
 # key it does not name, and JSON text keeps a call's arguments exact.
@@ -177,8 +179,9 @@ def process_unique_images(
     processor, texts: list[str], row_images: list[list], row_keys: list[str]
 ) -> dict[str, torch.Tensor] | None:
     """The processor's image tensors over each distinct image list of the batch once, rows of one key holding the same
-    list, and under :data:`IMAGE_SLOTS_KEY` each row's images in order as their positions among the distinct images.
-    ``None`` where no two rows hold the same list. A row's text only carries its placeholders to the processor."""
+    list, under :data:`IMAGE_SLOTS_KEY` each row's images in order as their positions among the distinct images, and
+    under :data:`IMAGE_LIST_SIZES_KEY` each distinct list's image count. ``None`` where no two rows hold the same list.
+    A row's text only carries its placeholders to the processor."""
     first_slot: dict[str, int] = {}
     distinct: list[int] = []
     distinct_images = 0
@@ -201,7 +204,11 @@ def process_unique_images(
         for key, value in encoded.items()
         if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS
     }
-    return {**images, IMAGE_SLOTS_KEY: torch.tensor(slots)}
+    return {
+        **images,
+        IMAGE_SLOTS_KEY: torch.tensor(slots),
+        IMAGE_LIST_SIZES_KEY: torch.tensor([len(row_images[row]) for row in distinct]),
+    }
 
 
 def split_unique_images(vision_inputs: dict[str, Any]) -> tuple[dict[str, torch.Tensor] | None, dict[str, Any]]:

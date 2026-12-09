@@ -471,6 +471,9 @@ class OfflineGRPOTrainer(
         """A batch's distinct images reach the policy's hooks; a separate reference model encodes every row's."""
         unique_images, vision_inputs = split_unique_images(vision_inputs)
         encodes = self._image_encodes if unique_images is not None and model is not self.ref_model else None
+        if encodes is not None and not encodes.uses_unique_images:
+            # Loader workers keep the copy they started with until the next epoch's.
+            self.data_collator.encode_unique_images = False
         with encodes.encoding(unique_images) if encodes else nullcontext():
             if not self._scores_full_logits:
                 return self._chunked_completion_logps(

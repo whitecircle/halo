@@ -17,7 +17,7 @@ from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen3_vl.modeling_qwen3_vl import BaseModelOutputWithDeepstackFeatures
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY, OfflineGRPOVLMDataCollatorWithPadding
-from halo.data.vlm_render import IMAGE_SLOTS_KEY, UNIQUE_IMAGES_KEY
+from halo.data.vlm_render import IMAGE_LIST_SIZES_KEY, IMAGE_SLOTS_KEY, UNIQUE_IMAGES_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -73,6 +73,7 @@ def test_the_collator_processes_each_distinct_image_list_once():
     unique = vision[UNIQUE_IMAGES_KEY]
     slots = unique[IMAGE_SLOTS_KEY].tolist()
     assert slots == [0, 1, 2, 0, 3, 3]
+    assert unique[IMAGE_LIST_SIZES_KEY].tolist() == [1, 2, 1]
     every_row = _per_image(vision["pixel_values"], vision["image_grid_thw"])
     distinct = _per_image(unique["pixel_values"], unique["image_grid_thw"])
     assert len(distinct) == 4 and len(every_row) == len(slots)
@@ -298,6 +299,114 @@ def test_features_with_no_entry_per_image_keep_every_rows_encode(tmp_path, caplo
             trainer.compute_loss(trainer.model, batch)
     assert images == [4, 4, 4]
     assert caplog.text.count("hold no entry per image") == 1, caplog.text
+
+
+def _rows_of(per_row: list[int]):
+    """Wraps ``get_image_features`` to return one entry per row, as Idefics3's does, while ``per_row[0]`` images make a
+    row; ``0`` keeps the entry per image."""
+
+    def merged(entries, size):
+        return type(entries)(torch.cat(entries[i : i + size]) for i in range(0, len(entries), size))
+
+    def wrap(encode):
+        def per_row_features(pixel_values, image_grid_thw=None, **kwargs):
+            features = encode(pixel_values, image_grid_thw, **kwargs)
+            if per_row[0]:
+                features.pooler_output = merged(features.pooler_output, per_row[0])
+                features.deepstack_features = [merged(layer, per_row[0]) for layer in features.deepstack_features]
+            return features
+
+        return per_row_features
+
+    return wrap
+
+
+@pytest.mark.parametrize("layout", ["per_image", "per_row"])
+def test_a_longer_list_probes_again_after_single_image_lists(tmp_path, caplog, layout):
+    """Lists of one image each show an entry per row and per image alike, so the first batch repeating a two-image
+    list probes again. An entry per image goes on encoding each distinct image once; an entry per row turns the
+    distinct encode off with one log line, and the collator stops building the distinct images."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor)
+    backbone = hidden_state_backbone(model)
+    per_row = [0]
+    backbone.get_image_features = _rows_of(per_row)(backbone.get_image_features)
+    trainer = _trainer(
+        tmp_path, model, processor, [image_group(_A)], peft_config=_LORA, kl_beta=0.0, gradient_checkpointing=False
+    )
+    single = _interleaved_batch(trainer, processor)
+    rows = vlm_rows(processor, [_two_image_group(_A, _B), _two_image_group(_B, _A)])
+    two = trainer._prepare_inputs(trainer.data_collator([rows[0], rows[2], rows[1], rows[3]]))
+    images = _count_encoded_images(model)
+    with caplog.at_level(logging.INFO, logger=_LOG), torch.no_grad():
+        for _ in range(2):
+            trainer.compute_loss(trainer.model, single)
+        per_row[0] = 2 if layout == "per_row" else 0
+        for _ in range(2):
+            trainer.compute_loss(trainer.model, two)
+    if layout == "per_image":
+        assert images == [4, 2, 8, 4], images
+        assert "hold no entry per image" not in caplog.text
+        assert trainer.data_collator.encode_unique_images
+    else:
+        assert images == [4, 2, 8, 8], images
+        assert caplog.text.count("hold no entry per image") == 1, caplog.text
+        assert not trainer.data_collator.encode_unique_images
+        assert UNIQUE_IMAGES_KEY not in trainer.data_collator([rows[0], rows[2]])[VISION_INPUTS_KEY]
+
+
+class _Raise(Exception):
+    pass
+
+
+def test_a_forward_that_raised_leaves_nothing_to_the_next(tmp_path):
+    """A forward that raised after its features were handed over skips the hook that reads them back; the next
+    forward, over a batch repeating nothing, must not read them."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor)
+    trainer = _trainer(
+        tmp_path, model, processor, [image_group(_A)], peft_config=_LORA, kl_beta=0.0, gradient_checkpointing=False
+    )
+    batch = _interleaved_batch(trainer, processor)
+    rows = vlm_rows(processor, [image_group(_A), image_group(_B)])
+    nothing_repeats = trainer._prepare_inputs(trainer.data_collator([rows[0], rows[2]]))
+    assert UNIQUE_IMAGES_KEY not in nothing_repeats[VISION_INPUTS_KEY]
+    raises = [False]
+
+    def fail(*_):
+        if raises[0]:
+            raise _Raise
+
+    hidden_state_backbone(model).language_model.register_forward_pre_hook(fail)
+    with torch.no_grad():
+        trainer.compute_loss(trainer.model, batch)
+        raises[0] = True
+        with pytest.raises(_Raise):
+            trainer.compute_loss(trainer.model, batch)
+        raises[0] = False
+        trainer.compute_loss(trainer.model, nothing_repeats)
+
+
+def test_dropout_in_the_image_path_encodes_every_row_while_training(tmp_path):
+    """Each row draws its own dropout over its own images; one encode shared across rows would share one draw. In eval
+    mode the distinct encode resumes."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor)
+    for block in model.model.visual.blocks:
+        assert isinstance(block.attn.attention_dropout, float), "Qwen3-VL's vision attention renamed its dropout rate"
+        block.attn.attention_dropout = 0.5
+    trainer = _trainer(
+        tmp_path, model, processor, [image_group(_A)], peft_config=_LORA, kl_beta=0.0, gradient_checkpointing=False
+    )
+    batch = _interleaved_batch(trainer, processor)
+    images = _count_encoded_images(model)
+    with torch.no_grad():
+        trainer.model.train()
+        for _ in range(2):
+            trainer.compute_loss(trainer.model, batch)
+        trainer.model.eval()
+        trainer.compute_loss(trainer.model, batch)
+    assert images == [4, 4, 2], images
 
 
 def test_the_encoder_takes_only_the_inputs_it_names(tmp_path):

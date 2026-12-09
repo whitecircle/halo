@@ -15,7 +15,7 @@ from peft.utils.other import AuxiliaryTrainingWrapper
 from torch import nn
 from transformers.utils import ModelOutput
 
-from halo.data.vlm_render import IMAGE_SLOTS_KEY
+from halo.data.vlm_render import IMAGE_LIST_SIZES_KEY, IMAGE_SLOTS_KEY
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.runtime.ranks import is_global_main_process
 
@@ -83,6 +83,11 @@ def _image_count(features: ModelOutput) -> int | None:
     return count
 
 
+def _holds_single_images(unique: dict[str, torch.Tensor]) -> bool:
+    """Whether each distinct list holds one image, where an entry per row and an entry per image are the same."""
+    return bool((unique[IMAGE_LIST_SIZES_KEY] == 1).all())
+
+
 def _in_slot_order(features: ModelOutput, slots: list[int]) -> ModelOutput:
     """``features`` of the distinct images, one entry per slot. The other fields are dropped, so a forward reading one
     fails instead of taking the distinct images' order."""
@@ -100,8 +105,10 @@ class ImageEncodes:
     encodes the batch's distinct images once and takes them in slot order. :meth:`recording` keeps each forward's image
     features beside the shape of its ``pixel_values``, and :meth:`replaying` hands them, in order, to the next pass's
     forwards. Order and shape match the forwards, not tensor identity: FSDP2 casts ``pixel_values`` to a new tensor on
-    every forward. The first image forward shows whether the family returns its features, and the first one given
-    distinct images whether they can be indexed; until then the forwards encode every row's images."""
+    every forward. The first image forward shows whether the family returns its features. A forward given distinct
+    images probes whether they can be indexed: lists of one image each show only that the family returns an entry per
+    row or per image, which index alike there, so a batch holding a longer list probes again. Until a probe settles it,
+    and while dropout runs in the image path, the forwards encode every row's images."""
 
     def __init__(self, multimodal_model: nn.Module, image_path: list[nn.Module], *, reuses: bool):
         self._image_path = image_path
@@ -112,13 +119,19 @@ class ImageEncodes:
         self._kept: list[tuple[torch.Size, ModelOutput]] = []
         self._handed: ModelOutput | None = None
         self._pixel_shape: torch.Size | None = None
-        self._probed_slots: int | None = None
+        self._probe: dict[str, torch.Tensor] | None = None
         self._returns_features: bool | None = None
         self._indexes_features: bool | None = None
+        self._indexes_single_images = False
         self._recording = False
         self._replaying = False
         multimodal_model.register_forward_pre_hook(self._swap_pixels_for_features, with_kwargs=True)
         multimodal_model.register_forward_hook(self._keep_features, with_kwargs=True)
+
+    @property
+    def uses_unique_images(self) -> bool:
+        """``False`` once a forward showed the family's features cannot take the distinct images."""
+        return self._indexes_features is not False
 
     @contextmanager
     def encoding(self, unique_images: dict[str, torch.Tensor]) -> Iterator[None]:
@@ -138,11 +151,7 @@ class ImageEncodes:
     def recording(self) -> Iterator[None]:
         """Keeps nothing while dropout runs in the image path, as the next pass's encode would then differ."""
         self._kept = []
-        self._recording = (
-            self._reuses
-            and self._returns_features is not False
-            and not any(module.training and _uses_dropout(module) for module in self._image_path)
-        )
+        self._recording = self._reuses and self._returns_features is not False and not self._drops_in_image_path()
         try:
             yield
         finally:
@@ -167,7 +176,10 @@ class ImageEncodes:
 
     def _swap_pixels_for_features(self, module, args, kwargs):
         pixel_values = kwargs.get("pixel_values")
+        # A forward that raised skipped its post-hook, so its state is cleared here, not there.
         self._pixel_shape = None if pixel_values is None else pixel_values.shape
+        self._handed = None
+        self._probe = None
         replays = self._replaying and bool(self._kept)
         if not replays and self._unique is None:
             return None
@@ -187,15 +199,23 @@ class ImageEncodes:
                     f"features of a policy forward over {tuple(shape)}: the two passes split the batch differently. "
                     "Score both passes through the same scorer with the same batch."
                 )
-        elif self._indexes_features:
+        elif self._indexes(unique) and not self._drops_in_image_path():
             features = self._encode_unique(module, unique, pixel_values.dtype)
         else:
             if self._indexes_features is None and self._returns_features is not False:
-                self._probed_slots = unique[IMAGE_SLOTS_KEY].numel()
+                self._probe = unique
             return None
         self._handed = features
         kwargs = {key: value for key, value in kwargs.items() if key != "pixel_values"}
         return args, {**kwargs, "mm_encoder_outputs": {"image": features}}
+
+    def _drops_in_image_path(self) -> bool:
+        return any(module.training and _uses_dropout(module) for module in self._image_path)
+
+    def _indexes(self, unique: dict[str, torch.Tensor]) -> bool:
+        if self._indexes_features is not None:
+            return self._indexes_features
+        return self._indexes_single_images and _holds_single_images(unique)
 
     def _encode_unique(self, module, unique: dict[str, torch.Tensor], dtype: torch.dtype) -> ModelOutput:
         """``unique``'s floating tensors take the dtype the forward's own ``pixel_values`` were cast to."""
@@ -217,7 +237,7 @@ class ImageEncodes:
     def _keep_features(self, module, args, kwargs, output):
         shape, self._pixel_shape = self._pixel_shape, None
         handed, self._handed = self._handed, None
-        probed, self._probed_slots = self._probed_slots, None
+        probe, self._probe = self._probe, None
         if shape is None:
             return
         features = getattr(output, "image_outputs", None)
@@ -238,12 +258,16 @@ class ImageEncodes:
                 )
         if features is None:
             return
-        if probed is not None:
-            self._indexes_features = _image_count(features) == probed
-            if not self._indexes_features:
+        if probe is not None:
+            if _image_count(features) != probe[IMAGE_SLOTS_KEY].numel():
+                self._indexes_features = False
                 _log(
                     f"Every row's images are encoded: {type(module).__name__}'s image_outputs hold no entry per image."
                 )
+            elif _holds_single_images(probe):
+                self._indexes_single_images = True
+            else:
+                self._indexes_features = True
         if self._recording:
             self._kept.append((shape, features))
 

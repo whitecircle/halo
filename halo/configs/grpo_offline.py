@@ -101,9 +101,9 @@ class OfflineGRPOConfig(
     group_contiguous_batches: bool = field(
         default=False,
         metadata={
-            "help": "Shuffle each rank's groups instead of its rows, so a micro-batch holds rows of one group, or of "
-            "two where it crosses a group's end. An image run then encodes a group's images once per micro-batch. A "
-            "step holds fewer groups: 16 rows from groups of 8 come from 2 or 3 groups, not up to 16."
+            "help": "Shuffle each rank's groups instead of its rows, so each group's rows stay together and a "
+            "micro-batch holds as few groups as its size allows. An image run then encodes a group's images once per "
+            "micro-batch. A step holds fewer groups: 16 rows from groups of 8 come from 2 or 3 groups, not up to 16."
         },
     )
     loss_type: Literal["grpo", "dapo", "dr_grpo"] = field(
