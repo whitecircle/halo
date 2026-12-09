@@ -3,7 +3,9 @@
 ``residual`` is merge(user) − merge(parent), then the energy gate.
 ``gd`` continues LoRA SFT from the parent (TreeLoRA ``train_one_task`` style).
 ``editor`` runs the small HF LoRA hypernetwork (same AdapterPatch slot).
-``theta`` runs Weight Space Labs Theta encode/decode on a seed LoRA (same slot).
+``theta`` runs Weight Space Labs Theta on a seed LoRA (same slot): ``latent_edit``
+optimizes Theta latents on the preference loss, ``roundtrip`` decodes the seed and
+polishes it with SFT.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from typing import Any
 
 from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
 from halo_pers.tree.gd import train_gd_leaf
+from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE, export_theta_latent_edit
 from halo_pers.tree.theta_lora import (
     DEFAULT_PREFERRED_LR,
     DEFAULT_PREFERRED_PASSES,
@@ -28,6 +31,8 @@ RESIDUAL = "residual"
 EDITOR = "editor"
 THETA = "theta"
 GD = "gd"
+THETA_LATENT_EDIT = "latent_edit"
+THETA_ROUNDTRIP = "roundtrip"
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,9 @@ class LeafContext:
     theta_embed_model: str | None = None
     theta_description: str | None = None
     theta_device: str = "cuda"
+    theta_recipe: str = THETA_LATENT_EDIT
+    theta_prescale: float = DEFAULT_PRESCALE
+    theta_edit_lr: float = DEFAULT_EDIT_LR
     theta_condition_on_description: bool = True
     theta_refine_steps: int = DEFAULT_REFINE_STEPS
     theta_preferred_steps: int = DEFAULT_PREFERRED_STEPS
@@ -151,36 +159,51 @@ def editor_writer(ctx: LeafContext) -> dict[str, Any]:
 
 
 def theta_writer(ctx: LeafContext) -> dict[str, Any]:
-    """Encode/decode a seed LoRA through Theta into the AdapterPatch slot."""
+    """Write a Theta leaf from a seed LoRA with the ``theta_recipe`` the context names."""
     if ctx.work_dir is None:
         raise ValueError("theta update_leaf needs work_dir")
     if ctx.user_adapter is None:
         raise ValueError("theta update_leaf needs user_adapter (seed LoRA dir)")
+    train_data = ctx.theta_train_data or ctx.train_data
+    if train_data is None and isinstance(ctx.task_batch, (str, Path)):
+        train_data = str(ctx.task_batch)
     kwargs: dict[str, Any] = {
         "work_dir": ctx.work_dir,
         "seed_adapter": ctx.user_adapter,
         "base_model": ctx.base_model,
         "user": ctx.user,
-        "description": ctx.theta_description,
         "device": ctx.theta_device,
-        "condition_on_description": ctx.theta_condition_on_description,
-        "refine_steps": ctx.theta_refine_steps,
-        "preferred_steps": ctx.theta_preferred_steps,
-        "preferred_passes": ctx.theta_preferred_passes,
-        "preferred_lr": ctx.theta_preferred_lr,
     }
     if ctx.theta_repo:
         kwargs["theta_repo"] = ctx.theta_repo
     if ctx.theta_embed_model:
         kwargs["embed_model"] = ctx.theta_embed_model
-    train_data = ctx.theta_train_data or ctx.train_data
-    if train_data is None and isinstance(ctx.task_batch, (str, Path)):
-        train_data = str(ctx.task_batch)
     if ctx.theta_merged_shared:
         kwargs["merged_shared"] = ctx.theta_merged_shared
     if train_data:
         kwargs["train_data"] = train_data
-    payload = export_theta_lora(**kwargs)
+    if ctx.theta_recipe == THETA_LATENT_EDIT:
+        payload = export_theta_latent_edit(
+            **kwargs,
+            prescale=ctx.theta_prescale,
+            steps=ctx.theta_preferred_steps,
+            lr=ctx.theta_edit_lr,
+            seed=ctx.seed,
+        )
+    elif ctx.theta_recipe == THETA_ROUNDTRIP:
+        payload = export_theta_lora(
+            **kwargs,
+            description=ctx.theta_description,
+            condition_on_description=ctx.theta_condition_on_description,
+            refine_steps=ctx.theta_refine_steps,
+            preferred_steps=ctx.theta_preferred_steps,
+            preferred_passes=ctx.theta_preferred_passes,
+            preferred_lr=ctx.theta_preferred_lr,
+        )
+    else:
+        raise ValueError(
+            f"unknown theta_recipe {ctx.theta_recipe!r}; expected {THETA_LATENT_EDIT!r} or {THETA_ROUNDTRIP!r}"
+        )
     return {
         "delta_lora": payload.get("adapter_out"),
         "energy": payload.get("energy"),

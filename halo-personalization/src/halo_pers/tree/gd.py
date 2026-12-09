@@ -6,6 +6,29 @@ import json
 from pathlib import Path
 from typing import Any
 
+GD_MAX_STEPS = 320
+GD_WARMUP_STEPS = 8
+GD_MAX_LENGTH = 512
+GD_LR = 1e-4
+GD_SEED = 31
+
+
+def sft_texts(train_data: Path | str, tokenizer: Any) -> list[str]:
+    """Chat-templated training texts, one per JSONL row, as the GD leaf trains on them."""
+    texts = []
+    for line in Path(train_data).read_text().splitlines():
+        if not line.strip():
+            continue
+        texts.append(
+            tokenizer.apply_chat_template(
+                json.loads(line)["messages"],
+                tokenize=False,
+                add_generation_prompt=False,
+                enable_thinking=False,
+            )
+        )
+    return texts
+
 
 def train_gd_leaf(
     *,
@@ -13,11 +36,11 @@ def train_gd_leaf(
     parent_adapter: Path | str,
     train_data: Path | str,
     out_dir: Path | str,
-    max_steps: int = 320,
-    warmup_steps: int = 8,
-    max_length: int = 512,
-    lr: float = 1e-4,
-    seed: int = 31,
+    max_steps: int = GD_MAX_STEPS,
+    warmup_steps: int = GD_WARMUP_STEPS,
+    max_length: int = GD_MAX_LENGTH,
+    lr: float = GD_LR,
+    seed: int = GD_SEED,
 ) -> Path:
     """Continue PEFT LoRA from ``parent_adapter`` on ``train_data``; save under ``out_dir``."""
     import torch  # noqa: PLC0415
@@ -27,22 +50,15 @@ def train_gd_leaf(
     from trl import SFTConfig, SFTTrainer  # noqa: PLC0415
 
     parent = Path(parent_adapter)
-    data_path = Path(train_data)
     out = Path(out_dir)
     if out.exists() and (out / "adapter_config.json").is_file():
         return out
     out.mkdir(parents=True, exist_ok=True)
 
-    rows = []
-    for line in data_path.read_text().splitlines():
-        if not line.strip():
-            continue
-        rows.append({"messages": json.loads(line)["messages"]})
-    dataset = Dataset.from_list(rows)
-
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    dataset = Dataset.from_list([{"text": text} for text in sft_texts(train_data, tokenizer)])
 
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
@@ -53,16 +69,6 @@ def train_gd_leaf(
     model = PeftModel.from_pretrained(model, str(parent), is_trainable=True)
     model.train()
 
-    def to_text(example: dict[str, Any]) -> dict[str, str]:
-        text = tokenizer.apply_chat_template(
-            example["messages"],
-            tokenize=False,
-            add_generation_prompt=False,
-            enable_thinking=False,
-        )
-        return {"text": text}
-
-    dataset = dataset.map(to_text, remove_columns=dataset.column_names)
     work = out / "_train"
     config = SFTConfig(
         output_dir=str(work),

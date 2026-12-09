@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -100,6 +101,94 @@ def test_theta_leaf_writer():
     assert patch.accepted is True
     assert patch.delta_lora == "runs/theta_leaf"
     assert patch.energy["verdict"] == "theta"
+
+
+def test_theta_writer_routes_recipe():
+    from halo_pers.tree import update  # noqa: PLC0415
+    from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE  # noqa: PLC0415
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake(name):
+        def export(**kwargs):
+            calls.append((name, kwargs))
+            return {"adapter_out": f"runs/{name}", "energy": {"verdict": "theta"}, "gate": {"ok": True}}
+
+        return export
+
+    saved = update.export_theta_latent_edit, update.export_theta_lora
+    update.export_theta_latent_edit, update.export_theta_lora = fake("edit"), fake("roundtrip")
+    try:
+        ctx = _ctx(THETA)
+        assert ctx.theta_recipe == update.THETA_LATENT_EDIT
+        patch = update_leaf(ctx)
+        name, kwargs = calls[-1]
+        assert (name, patch.delta_lora) == ("edit", "runs/edit")
+        assert kwargs["prescale"] == DEFAULT_PRESCALE and kwargs["lr"] == DEFAULT_EDIT_LR
+        assert kwargs["steps"] == ctx.theta_preferred_steps
+        assert kwargs["train_data"] == "data/train_u1.jsonl"
+        assert "description" not in kwargs and "condition_on_description" not in kwargs
+
+        update_leaf(replace(ctx, theta_recipe=update.THETA_ROUNDTRIP, theta_preferred_steps=0))
+        name, kwargs = calls[-1]
+        assert name == "roundtrip" and kwargs["preferred_steps"] == 0
+        assert kwargs["condition_on_description"] is True
+        try:
+            update_leaf(replace(ctx, theta_recipe="decode"))
+            raise AssertionError("expected ValueError for an unknown theta_recipe")
+        except ValueError:
+            pass
+    finally:
+        update.export_theta_latent_edit, update.export_theta_lora = saved
+
+
+def test_lora_products_and_seed_similarity():
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.editor import lora_products  # noqa: PLC0415
+    from halo_pers.tree.theta_edit import _peft_param_name, seed_similarity  # noqa: PLC0415
+
+    torch.manual_seed(0)
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    lora_a, lora_b = torch.randn(8, 64), torch.randn(32, 8)
+    state = {f"{prefix}.lora_A.weight": lora_a, f"{prefix}.lora_B.weight": lora_b}
+    products = lora_products(state, {"r": 8, "lora_alpha": 16})
+    assert set(products) == {prefix}
+    assert torch.allclose(products[prefix], 2 * lora_b @ lora_a)
+    rs = lora_products(state, {"r": 8, "lora_alpha": 8, "use_rslora": True})[prefix]
+    assert torch.allclose(rs, 8**0.5 * (lora_b @ lora_a), atol=1e-5)
+
+    cfg = {"r": 8, "lora_alpha": 8}
+    resplit = {f"{prefix}.lora_A.weight": 10 * lora_a, f"{prefix}.lora_B.weight": lora_b / 10}
+    sim = seed_similarity(state, resplit, cfg)
+    assert abs(sim["product_cosine"] - 1.0) < 1e-5 and abs(sim["product_norm_ratio"] - 1.0) < 1e-5
+    assert sim["factor_cosine"] < 0.9
+    flipped = seed_similarity(state, {k: -v if "lora_B" in k else v for k, v in state.items()}, cfg)
+    assert abs(flipped["product_cosine"] + 1.0) < 1e-5
+
+    assert _peft_param_name(f"{prefix}.lora_B.weight") == f"{prefix}.lora_B.default.weight"
+    try:
+        _peft_param_name(f"{prefix}.base_layer.weight")
+        raise AssertionError("expected ValueError for a non-LoRA key")
+    except ValueError:
+        pass
+
+
+def test_sft_texts_skips_blank_rows():
+    import json  # noqa: PLC0415
+    from tempfile import TemporaryDirectory  # noqa: PLC0415
+
+    from halo_pers.tree.gd import sft_texts  # noqa: PLC0415
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking):
+            assert (tokenize, add_generation_prompt, enable_thinking) == (False, False, False)
+            return "|".join(m["content"] for m in messages)
+
+    rows = [{"messages": [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]}]
+    with TemporaryDirectory() as td:
+        path = Path(td) / "train.jsonl"
+        path.write_text(json.dumps(rows[0]) + "\n\n" + json.dumps(rows[0]) + "\n")
+        assert sft_texts(path, Tokenizer()) == ["q1|a1", "q1|a1"]
 
 
 def test_theta_adapter_module_roundtrip_keys():
@@ -313,5 +402,8 @@ if __name__ == "__main__":
     test_gd_leaf_writer()
     test_editor_leaf_writer()
     test_theta_leaf_writer()
+    test_theta_writer_routes_recipe()
+    test_lora_products_and_seed_similarity()
+    test_sft_texts_skips_blank_rows()
     test_theta_adapter_module_roundtrip_keys()
     test_editor_module_imports()

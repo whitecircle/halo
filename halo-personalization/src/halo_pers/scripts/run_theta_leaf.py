@@ -1,4 +1,4 @@
-"""CLI: Theta encode/decode of a seed LoRA → AdapterPatch (+ optional four-way)."""
+"""CLI: Theta leaf from a seed LoRA → AdapterPatch (+ optional four-way)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from halo_pers.eval.four_way import run_residual_candidate_four_way, summarize_four_way  # noqa: E402
 from halo_pers.io import read_jsonl  # noqa: E402
 from halo_pers.store.db import RunStore  # noqa: E402
+from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE  # noqa: E402
 from halo_pers.tree.theta_lora import (  # noqa: E402
     DEFAULT_BASE_MODEL,
     DEFAULT_PREFERRED_PASSES,
@@ -20,7 +21,7 @@ from halo_pers.tree.theta_lora import (  # noqa: E402
     DEFAULT_REFINE_STEPS,
     DEFAULT_THETA_REPO,
 )
-from halo_pers.tree.update import THETA, LeafContext, update_leaf  # noqa: E402
+from halo_pers.tree.update import THETA, THETA_LATENT_EDIT, THETA_ROUNDTRIP, LeafContext, update_leaf  # noqa: E402
 from halo_pers.wsp.residual import write_matched_random_lora  # noqa: E402
 
 
@@ -36,38 +37,51 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--merged-shared", type=Path, help="Merged shared weights for residual-style four-way / preferred GD"
     )
-    p.add_argument("--train-data", type=Path, help="Preference JSONL for preferred-loss GD polish")
+    p.add_argument("--train-data", type=Path, help="Preference JSONL for the preferred-loss steps")
+    p.add_argument(
+        "--recipe",
+        choices=(THETA_LATENT_EDIT, THETA_ROUNDTRIP),
+        default=THETA_LATENT_EDIT,
+        help="latent_edit: Adam on Theta latents, seed kept exact; roundtrip: decode seed then SFT",
+    )
+    p.add_argument("--prescale", type=float, default=DEFAULT_PRESCALE, help="latent_edit: factor scale before encode")
+    p.add_argument("--edit-lr", type=float, default=DEFAULT_EDIT_LR, help="latent_edit: Adam lr on the latents")
     p.add_argument(
         "--preferred-steps",
         type=int,
         default=DEFAULT_PREFERRED_STEPS,
-        help="Preference SFT steps (0 disables)",
+        help="Preference-loss steps (latent edit or SFT; 0 disables)",
     )
     p.add_argument(
         "--preferred-passes",
         type=int,
         default=DEFAULT_PREFERRED_PASSES,
-        help="Theta re-encode passes over the SFT budget",
+        help="roundtrip: Theta re-encode passes over the SFT budget",
     )
     p.add_argument(
         "--refine-steps",
         type=int,
         default=DEFAULT_REFINE_STEPS,
-        help="Recon MSE latent refine before preferred GD",
+        help="roundtrip: recon MSE latent refine before preferred GD",
     )
     p.add_argument(
         "--condition-on-description",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Pass preference description into Theta AdaLN (default on)",
+        help="roundtrip: pass preference description into Theta AdaLN (default on)",
     )
     p.add_argument("--shared-adapter", type=Path, help="Shared PEFT adapter for placebo arm")
     p.add_argument("--cases", type=Path, help="JSONL cases for four-way")
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
     args = p.parse_args(argv)
 
-    if args.user is None and args.description is None:
-        raise SystemExit("need --user or --description")
+    if (
+        args.recipe == THETA_ROUNDTRIP
+        and args.condition_on_description
+        and args.user is None
+        and args.description is None
+    ):
+        raise SystemExit("roundtrip with description conditioning needs --user or --description")
     if args.preferred_steps > 0 and (args.merged_shared is None or args.train_data is None):
         raise SystemExit("preferred-steps>0 needs --merged-shared and --train-data (or pass --preferred-steps 0)")
 
@@ -86,6 +100,9 @@ def main(argv: list[str] | None = None) -> int:
         theta_description=args.description,
         theta_repo=args.theta_repo,
         theta_device=args.device,
+        theta_recipe=args.recipe,
+        theta_prescale=args.prescale,
+        theta_edit_lr=args.edit_lr,
         theta_condition_on_description=args.condition_on_description,
         theta_refine_steps=args.refine_steps,
         theta_preferred_steps=args.preferred_steps,

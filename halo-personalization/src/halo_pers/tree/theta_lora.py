@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,12 @@ from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm
 from halo_pers.tree.gd import train_gd_leaf
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
-# Same family as WSL's Qwen3-Embedding-8B LAPE producer; 0.6B fits beside Theta on A10G.
-DEFAULT_LAPE_EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+# Theta's ``lape_config.json`` pins the 8B producer; the 0.6B model is a different
+# embedding space, not a prefix of it. The 8B model is served remotely.
+DEFAULT_LAPE_EMBED_MODEL = "Qwen/Qwen3-Embedding-8B"
+NEBIUS_EMBED_MODELS = frozenset({"Qwen/Qwen3-Embedding-8B"})
+NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
+NEBIUS_EMBED_BATCH = 32
 LAPE_DIM = 512
 # Mirror ``theta.tokenizer`` (wsl-theta 1.0.1) so packing tests run without CUDA Theta.
 THETA_TOKEN_SIZE = 256
@@ -219,12 +224,29 @@ def packing_report(
     }
 
 
-def embed_texts(texts: list[str], *, model_id: str = DEFAULT_LAPE_EMBED_MODEL) -> list[torch.Tensor]:
-    """Embed strings to ≥512-d vectors (Theta normalizes the first 512)."""
-    from sentence_transformers import SentenceTransformer  # noqa: PLC0415
+def _embed_nebius(texts: list[str], model_id: str) -> list[list[float]]:
+    from openai import OpenAI  # noqa: PLC0415
 
-    encoder = SentenceTransformer(model_id)
-    vectors = encoder.encode(texts, normalize_embeddings=False)
+    api_key = os.environ.get("NEBIUS_API_KEY")
+    if not api_key:
+        raise RuntimeError(f"{model_id} LAPE is served by Nebius; set NEBIUS_API_KEY")
+    client = OpenAI(base_url=NEBIUS_BASE_URL, api_key=api_key)
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), NEBIUS_EMBED_BATCH):
+        chunk = texts[start : start + NEBIUS_EMBED_BATCH]
+        response = client.embeddings.create(model=model_id, input=chunk)
+        vectors.extend(item.embedding for item in sorted(response.data, key=lambda item: item.index))
+    return vectors
+
+
+def embed_texts(texts: list[str], *, model_id: str = DEFAULT_LAPE_EMBED_MODEL) -> list[torch.Tensor]:
+    """Embed strings to ≥512-d vectors (Theta normalizes the first 512), unnormalized."""
+    if model_id in NEBIUS_EMBED_MODELS:
+        vectors = _embed_nebius(texts, model_id)
+    else:
+        from sentence_transformers import SentenceTransformer  # noqa: PLC0415
+
+        vectors = SentenceTransformer(model_id).encode(texts, normalize_embeddings=False)
     out: list[torch.Tensor] = []
     for row in vectors:
         tensor = torch.as_tensor(row, dtype=torch.float32).reshape(-1)
@@ -629,10 +651,7 @@ def export_theta_lora(
         "base_model": base_model,
         "theta_repo": theta_repo,
         "embed_model": embed_model,
-        "lape_note": (
-            "Qwen3-Embedding family (0.6B local); WSL trains LAPE with Qwen3-Embedding-8B. "
-            "LAPE strings use packed shapes."
-        ),
+        "lape_note": "LAPE strings use packed shapes.",
         "condition_on_description": condition_on_description,
         "refine_steps": refine_steps,
         "preferred_steps": preferred_steps,
@@ -661,7 +680,7 @@ def export_theta_lora(
             "Prior spike fed PEFT lora_B (out, r=8) straight into Theta wide-row packing: "
             "~3% token density, ~18x more tokens than packed layout, rel_frobenius_vs_seed "
             "~0.96-0.99. Fixed by transpose-before-encode; LAPE now uses packed shapes and "
-            "Qwen3-Embedding-0.6B; decode defaults unconditional + latent refine + per-tensor "
+            f"{embed_model}; decode defaults unconditional + latent refine + per-tensor "
             "Frobenius scale match to the seed. Preferred-loss GD (leaf YAML ~320 steps) then "
             "polishes the decoded residual on preference SFT with multi-pass Theta re-encode."
         ),
