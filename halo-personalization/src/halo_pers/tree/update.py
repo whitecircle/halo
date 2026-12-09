@@ -49,8 +49,13 @@ class LeafContext:
     theta_embed_model: str | None = None
     theta_description: str | None = None
     theta_device: str = "cuda"
-    theta_condition_on_description: bool = False
+    theta_condition_on_description: bool = True
     theta_refine_steps: int = 50
+    theta_preferred_steps: int = 320
+    theta_preferred_passes: int = 4
+    theta_preferred_lr: float = 1e-4
+    theta_merged_shared: str | None = None
+    theta_train_data: str | None = None
 
 
 @dataclass(frozen=True)
@@ -154,11 +159,21 @@ def theta_writer(ctx: LeafContext) -> dict[str, Any]:
         "device": ctx.theta_device,
         "condition_on_description": ctx.theta_condition_on_description,
         "refine_steps": ctx.theta_refine_steps,
+        "preferred_steps": ctx.theta_preferred_steps,
+        "preferred_passes": ctx.theta_preferred_passes,
+        "preferred_lr": ctx.theta_preferred_lr,
     }
     if ctx.theta_repo:
         kwargs["theta_repo"] = ctx.theta_repo
     if ctx.theta_embed_model:
         kwargs["embed_model"] = ctx.theta_embed_model
+    train_data = ctx.theta_train_data or ctx.train_data
+    if train_data is None and isinstance(ctx.task_batch, (str, Path)):
+        train_data = str(ctx.task_batch)
+    if ctx.theta_merged_shared:
+        kwargs["merged_shared"] = ctx.theta_merged_shared
+    if train_data:
+        kwargs["train_data"] = train_data
     payload = export_theta_lora(**kwargs)
     return {
         "delta_lora": payload.get("adapter_out"),

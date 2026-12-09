@@ -31,6 +31,11 @@ THETA_TOKEN_SIZE = 256
 THETA_PACK_MAX_ROW_WIDTH = 2
 DEFAULT_REFINE_STEPS = 50
 DEFAULT_REFINE_LR = 0.05
+# Match ``configs/cw-stb-u-leaf-halo-modal.yaml`` leaf GD budget.
+DEFAULT_PREFERRED_STEPS = 320
+DEFAULT_PREFERRED_PASSES = 4
+DEFAULT_PREFERRED_LR = 1e-4
+DEFAULT_PREFERRED_SEED = 31
 
 
 class AdapterWeightModule(nn.Module):
@@ -254,18 +259,208 @@ def write_theta_adapter(
     *,
     out_dir: Path | str,
     adapter_config: dict[str, Any],
+    overwrite: bool = False,
 ) -> Path:
     from safetensors.torch import save_file  # noqa: PLC0415
 
     out = Path(out_dir)
     if out.exists():
-        raise FileExistsError(out)
-    out.mkdir(parents=True)
+        if not overwrite:
+            raise FileExistsError(out)
+        for name in ("adapter_model.safetensors", "adapter_model.bin", "adapter_config.json"):
+            path = out / name
+            if path.is_file():
+                path.unlink()
+    else:
+        out.mkdir(parents=True)
     (out / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2) + "\n")
     # Match seed dtypes when possible (bf16/fp16 adapters stay compact).
     packed = {k: v.contiguous() for k, v in state.items()}
     save_file(packed, str(out / "adapter_model.safetensors"))
     return out
+
+
+def _release_cuda() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def encode_decode_state(
+    pipeline: Any,
+    state: dict[str, torch.Tensor],
+    *,
+    lape: dict[str, torch.Tensor],
+    description: torch.Tensor | None,
+    transposed: dict[str, bool],
+    shape_reference: dict[str, torch.Tensor],
+    scale_reference: dict[str, torch.Tensor] | None = None,
+    batch_size: int,
+    refine_steps: int = 0,
+    refine_lr: float = DEFAULT_REFINE_LR,
+) -> dict[str, torch.Tensor]:
+    """Pack → encode → optional recon refine → decode → unpack → scale-match.
+
+    ``lape`` must match the packed layout (same keys/shapes as ``pack_state_for_theta``).
+    ``transposed`` is the flag map from that pack of the seed / current PEFT state.
+    Scale-match uses ``scale_reference`` when set (preference-polished norms on
+    feedback passes); otherwise ``shape_reference``.
+    """
+    packed_state, flags = pack_state_for_theta(state)
+    if flags != transposed:
+        # Feedback passes must keep the seed's transpose map so LAPE keys/shapes stay valid.
+        packed_state = {}
+        for key, tensor in state.items():
+            flip = bool(transposed.get(key))
+            packed_state[key] = tensor.transpose(0, 1).contiguous() if flip else tensor.contiguous()
+    module = AdapterWeightModule(packed_state)
+    encoded = pipeline.encode(module, lape=lape, batch_size=batch_size)
+    if refine_steps > 0:
+        encoded = refine_latents(
+            pipeline,
+            encoded,
+            lape=lape,
+            description=description,
+            steps=refine_steps,
+            lr=refine_lr,
+            windows_per_batch=batch_size,
+        )
+    decoded = pipeline.decode(encoded, lape=lape, description=description, batch_size=batch_size)
+    decoded_packed = {k: v.detach().cpu().contiguous() for k, v in decoded.state_dict.items()}
+    decoded_state = unpack_state_from_theta(decoded_packed, transposed)
+    for key, tensor in decoded_state.items():
+        ref = shape_reference[key]
+        if tuple(tensor.shape) != tuple(ref.shape):
+            raise RuntimeError(f"decoded shape mismatch for {key}: got {tuple(tensor.shape)} want {tuple(ref.shape)}")
+    scale_src = scale_reference if scale_reference is not None else shape_reference
+    scaled = match_tensor_scales(scale_src, decoded_state)
+    return {key: scaled[key].to(dtype=shape_reference[key].dtype) for key in scaled}
+
+
+def preferred_gd_on_adapter(
+    *,
+    base_model: str,
+    adapter_dir: Path | str,
+    train_data: Path | str,
+    out_dir: Path | str,
+    max_steps: int,
+    lr: float = DEFAULT_PREFERRED_LR,
+    seed: int = DEFAULT_PREFERRED_SEED,
+) -> Path:
+    """Continue residual LoRA SFT on preference data (same objective as GD leaf)."""
+    from halo_pers.tree.gd import train_gd_leaf  # noqa: PLC0415
+
+    return train_gd_leaf(
+        base_model=base_model,
+        parent_adapter=adapter_dir,
+        train_data=train_data,
+        out_dir=out_dir,
+        max_steps=max_steps,
+        lr=lr,
+        seed=seed,
+    )
+
+
+def preferred_multipass_through_theta(
+    *,
+    pipeline: Any,
+    initial_state: dict[str, torch.Tensor],
+    adapter_config: dict[str, Any],
+    work_dir: Path,
+    merged_shared: Path | str,
+    train_data: Path | str,
+    lape: dict[str, torch.Tensor],
+    description: torch.Tensor | None,
+    transposed: dict[str, bool],
+    seed_state: dict[str, torch.Tensor],
+    preferred_steps: int,
+    preferred_passes: int,
+    preferred_lr: float,
+    preferred_seed: int,
+    batch_size: int,
+    device: str,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Preference SFT on the decoded residual, re-encoded through Theta between passes.
+
+    Total SFT steps match the GD leaf budget. Each non-final pass projects the
+    polished adapter back through the frozen hypernet (encode/decode).
+    """
+    if preferred_steps <= 0:
+        raise ValueError("preferred_multipass_through_theta needs preferred_steps > 0")
+    if preferred_passes <= 0:
+        raise ValueError("preferred_multipass_through_theta needs preferred_passes > 0")
+
+    steps_base, rem = divmod(preferred_steps, preferred_passes)
+    if steps_base <= 0 and rem <= 0:
+        raise ValueError("preferred_steps too small for the requested pass count")
+
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    current = work / "theta_init"
+    write_theta_adapter(initial_state, out_dir=current, adapter_config=adapter_config, overwrite=True)
+
+    pass_logs: list[dict[str, Any]] = []
+    for pass_i in range(preferred_passes):
+        n_steps = steps_base + (rem if pass_i == preferred_passes - 1 else 0)
+        if n_steps <= 0:
+            continue
+        # Free Theta activations before loading the LM + residual for SFT.
+        pipeline.model.to("cpu")
+        _release_cuda()
+        polished = preferred_gd_on_adapter(
+            base_model=str(merged_shared),
+            adapter_dir=current,
+            train_data=train_data,
+            out_dir=work / f"pref_gd_pass_{pass_i}",
+            max_steps=n_steps,
+            lr=preferred_lr,
+            seed=preferred_seed + pass_i,
+        )
+        polished_state = load_adapter_state(polished)
+        rel_vs_seed = relative_frobenius_error(seed_state, polished_state)
+        cos_vs_seed = state_cosine(seed_state, polished_state)
+        entry = {
+            "pass": pass_i,
+            "sft_steps": n_steps,
+            "adapter": str(polished),
+            "rel_frobenius_vs_seed": rel_vs_seed,
+            "cosine_vs_seed": cos_vs_seed,
+            "hypernet_feedback": pass_i < preferred_passes - 1,
+        }
+        if pass_i < preferred_passes - 1:
+            pipeline.model.to(device)
+            _release_cuda()
+            # No recon refine on feedback passes: preference GD already moved weights.
+            roundtripped = encode_decode_state(
+                pipeline,
+                polished_state,
+                lape=lape,
+                description=description,
+                transposed=transposed,
+                shape_reference=seed_state,
+                scale_reference=polished_state,
+                batch_size=batch_size,
+                refine_steps=0,
+            )
+            current = work / f"theta_feedback_{pass_i}"
+            write_theta_adapter(roundtripped, out_dir=current, adapter_config=adapter_config, overwrite=True)
+            entry["feedback_adapter"] = str(current)
+            entry["rel_frobenius_after_feedback"] = relative_frobenius_error(seed_state, roundtripped)
+            entry["cosine_after_feedback"] = state_cosine(seed_state, roundtripped)
+        else:
+            current = polished
+        pass_logs.append(entry)
+
+    final_state = load_adapter_state(current)
+    meta = {
+        "preferred_steps": preferred_steps,
+        "preferred_passes": preferred_passes,
+        "preferred_lr": preferred_lr,
+        "merged_shared": str(merged_shared),
+        "train_data": str(train_data),
+        "final_adapter": str(current),
+        "passes": pass_logs,
+    }
+    return final_state, meta
 
 
 def refine_latents(
@@ -326,16 +521,25 @@ def export_theta_lora(
     embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
     device: str = "cuda",
     batch_size: int = 8,
-    condition_on_description: bool = False,
+    condition_on_description: bool = True,
     refine_steps: int = DEFAULT_REFINE_STEPS,
     refine_lr: float = DEFAULT_REFINE_LR,
+    preferred_steps: int = DEFAULT_PREFERRED_STEPS,
+    preferred_passes: int = DEFAULT_PREFERRED_PASSES,
+    preferred_lr: float = DEFAULT_PREFERRED_LR,
+    preferred_seed: int = DEFAULT_PREFERRED_SEED,
+    merged_shared: Path | str | None = None,
+    train_data: Path | str | None = None,
 ) -> dict[str, Any]:
     """Encode seed LoRA with Theta-200M and decode back to a PEFT leaf.
 
     Packs skinny ``lora_B`` for dense tokens, builds LAPE on the packed shapes,
-    optionally Adam-refines latents, then unpacks to PEFT layout. Description
-    conditioning defaults off: the residual seed already carries the preference,
-    and AdaLN text shifts destroy an otherwise faithful roundtrip.
+    optionally Adam-refines latents (recon MSE), then unpacks to PEFT layout.
+    When ``preferred_steps > 0``, refines the decoded residual against the GD
+    leaf preference SFT objective (~320 steps) with multi-pass Theta re-encode
+    feedback. Description conditioning defaults on for the clean full-stack path
+    (preference text via LAPE AdaLN); set ``condition_on_description=False`` for
+    an unconditional roundtrip of a seed that already carries the preference.
     """
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
@@ -348,6 +552,8 @@ def export_theta_lora(
     if description is None and user is None:
         # Identity roundtrip still needs a stable work label in meta.
         description = ""
+    if preferred_steps > 0 and (merged_shared is None or train_data is None):
+        raise ValueError("export_theta_lora preferred polish needs merged_shared= and train_data=")
 
     seed = Path(seed_adapter)
     work = Path(work_dir)
@@ -396,7 +602,28 @@ def export_theta_lora(
     scaled = match_tensor_scales(seed_state, decoded_state)
     typed: dict[str, torch.Tensor] = {key: scaled[key].to(dtype=seed_state[key].dtype) for key in scaled}
 
-    write_theta_adapter(typed, out_dir=out, adapter_config=adapter_config)
+    preferred_meta: dict[str, Any] | None = None
+    if preferred_steps > 0:
+        typed, preferred_meta = preferred_multipass_through_theta(
+            pipeline=pipeline,
+            initial_state=typed,
+            adapter_config=adapter_config,
+            work_dir=work / "preferred",
+            merged_shared=merged_shared,  # type: ignore[arg-type]
+            train_data=train_data,  # type: ignore[arg-type]
+            lape=lape,
+            description=desc_vec,
+            transposed=transposed,
+            seed_state=seed_state,
+            preferred_steps=preferred_steps,
+            preferred_passes=preferred_passes,
+            preferred_lr=preferred_lr,
+            preferred_seed=preferred_seed,
+            batch_size=batch_size,
+            device=device,
+        )
+
+    write_theta_adapter(typed, out_dir=out, adapter_config=adapter_config, overwrite=True)
     rel_err = relative_frobenius_error(seed_state, typed)
     cos_err = state_cosine(seed_state, typed)
     delta_norm = frobenius_norm_state(typed)
@@ -413,7 +640,7 @@ def export_theta_lora(
         "rank": adapter_config.get("r"),
         "min_kept": None,
         "kept": None,
-        "reason": "theta_decoded",
+        "reason": "theta_preferred" if preferred_steps > 0 else "theta_decoded",
     }
     payload = {
         "kind": "theta",
@@ -427,8 +654,14 @@ def export_theta_lora(
         ),
         "condition_on_description": condition_on_description,
         "refine_steps": refine_steps,
+        "preferred_steps": preferred_steps,
+        "preferred_passes": preferred_passes,
+        "preferred_lr": preferred_lr,
+        "preferred": preferred_meta,
         "packing": pack_meta,
         "seed_adapter": str(seed),
+        "merged_shared": str(merged_shared) if merged_shared else None,
+        "train_data": str(train_data) if train_data else None,
         "user": user,
         "description": description,
         "adapter_out": str(out),
@@ -447,7 +680,8 @@ def export_theta_lora(
             "~3% token density, ~18x more tokens than packed layout, rel_frobenius_vs_seed "
             "~0.96-0.99. Fixed by transpose-before-encode; LAPE now uses packed shapes and "
             "Qwen3-Embedding-0.6B; decode defaults unconditional + latent refine + per-tensor "
-            "Frobenius scale match to the seed."
+            "Frobenius scale match to the seed. Preferred-loss GD (leaf YAML ~320 steps) then "
+            "polishes the decoded residual on preference SFT with multi-pass Theta re-encode."
         ),
     }
     (work / "theta_meta.json").write_text(json.dumps(payload, indent=2) + "\n")

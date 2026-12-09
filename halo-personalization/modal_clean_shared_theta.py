@@ -1,10 +1,10 @@
-"""Theta LoRA leaf (packed encode/decode of seed residual) four-way on v5.
+"""Theta LoRA leaf with preferred-loss GD polish — hard-holdout-v5 four-way.
 
-Seeds from ``export/cw-stb-{u1,u2}-residual-r8`` on the Modal volume, writes
-``export/cw-stb-{u}-theta``, then residual-style preferred-rate arms.
-
-Uses transpose packing for skinny ``lora_B``, Qwen3-Embedding-0.6B LAPE, latent
-refine, and unconditional decode (seed already carries the preference).
+Seeds from ``export/cw-stb-{u1,u2}-residual-r8`` on the Modal volume, encode/decode
+through Theta-200M (packed), LAPE preference description ON, optional recon latent
+refine, then preference SFT on the decoded residual (~320 steps, multi-pass Theta
+re-encode). Writes ``export/cw-stb-{u}-theta``, then residual-style preferred-rate
+arms.
 
   modal run modal_clean_shared_theta.py
 """
@@ -23,10 +23,19 @@ APP_NAME = "halo-clean-shared-theta"
 LOCAL_ROOT = Path(__file__).resolve().parent
 SRC = LOCAL_ROOT / "src"
 CASES = LOCAL_ROOT / "data" / "holdout_hard.jsonl"
+TRAIN_U1 = LOCAL_ROOT / "data" / "train_u1.jsonl"
+TRAIN_U2 = LOCAL_ROOT / "data" / "train_u2.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
 SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
 MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
+
+# Match configs/cw-stb-u-leaf-halo-modal.yaml.
+PREFERRED_STEPS = 320
+PREFERRED_PASSES = 4
+RECON_REFINE_STEPS = 50
+# Clean full-stack: preference text into Theta AdaLN (Qwen3-Embedding LAPE).
+CONDITION_ON_DESCRIPTION = True
 
 volume = native_runs_volume()
 
@@ -39,7 +48,11 @@ image = debian_wsp_image(
         "wsl-theta==1.0.1",
         "diffusers>=0.30",
     ),
-    local_files=((CASES, "/pkg/data/test.jsonl"),),
+    local_files=(
+        (CASES, "/pkg/data/test.jsonl"),
+        (TRAIN_U1, "/pkg/data/train_u1.jsonl"),
+        (TRAIN_U2, "/pkg/data/train_u2.jsonl"),
+    ),
 )
 
 app = modal.App(APP_NAME, image=image)
@@ -55,10 +68,14 @@ def _copy_dir(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
-@app.function(gpu="A10G", timeout=120 * 60, memory=32768, volumes={"/mnt/halo": volume})
+@app.function(gpu="A10G", timeout=180 * 60, memory=32768, volumes={"/mnt/halo": volume})
 def theta_both(
     base_model: str = "Qwen/Qwen3-0.6B",
     theta_repo: str | None = None,
+    preferred_steps: int = PREFERRED_STEPS,
+    preferred_passes: int = PREFERRED_PASSES,
+    refine_steps: int = RECON_REFINE_STEPS,
+    condition_on_description: bool = CONDITION_ON_DESCRIPTION,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
     from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415
@@ -77,6 +94,10 @@ def theta_both(
     out: dict = {
         "base_model": base_model,
         "theta_repo": repo,
+        "preferred_steps": preferred_steps,
+        "preferred_passes": preferred_passes,
+        "refine_steps": refine_steps,
+        "condition_on_description": condition_on_description,
         "users": {},
         "blocker": None,
     }
@@ -87,6 +108,9 @@ def theta_both(
             raise FileNotFoundError(
                 f"missing residual seed at {residual_dir}; Theta spike needs residual-r8 on volume"
             )
+        train_path = Path(f"/pkg/data/train_{user}.jsonl")
+        if not train_path.is_file():
+            raise FileNotFoundError(f"missing preference train data at {train_path}")
 
         work = Path(f"/tmp/theta_{user}")
         if work.exists():
@@ -105,8 +129,12 @@ def theta_both(
                 user=user,
                 theta_repo=repo,
                 theta_device="cuda",
-                theta_condition_on_description=False,
-                theta_refine_steps=50,
+                theta_condition_on_description=condition_on_description,
+                theta_refine_steps=refine_steps,
+                theta_preferred_steps=preferred_steps,
+                theta_preferred_passes=preferred_passes,
+                theta_merged_shared=str(MERGED_EXPORT),
+                theta_train_data=str(train_path),
             )
         )
         if not patch.accepted or not patch.delta_lora:
@@ -122,6 +150,8 @@ def theta_both(
             "energy": patch.energy,
             "gate": patch.gate,
             "export": "export_theta_lora",
+            "preferred_steps": preferred_steps,
+            "preferred_passes": preferred_passes,
         }
         meta_path = work / "theta_meta.json"
         if meta_path.is_file():
@@ -155,8 +185,9 @@ def theta_both(
 
 @app.local_entrypoint()
 def main() -> None:
-    if not CASES.exists():
-        raise SystemExit(f"missing {CASES}")
+    for path in (CASES, TRAIN_U1, TRAIN_U2):
+        if not path.exists():
+            raise SystemExit(f"missing {path}")
     result = theta_both.remote()
     LOCAL_REPORT.mkdir(parents=True, exist_ok=True)
 
@@ -193,6 +224,9 @@ def main() -> None:
             "rel_frobenius_vs_seed_raw": (payload.get("theta") or {}).get("rel_frobenius_vs_seed_raw"),
             "cosine_vs_seed": (payload.get("theta") or {}).get("cosine_vs_seed"),
             "cosine_vs_seed_raw": (payload.get("theta") or {}).get("cosine_vs_seed_raw"),
+            "preferred_steps": (payload.get("theta") or {}).get("preferred_steps"),
+            "preferred_passes": (payload.get("theta") or {}).get("preferred_passes"),
+            "preferred_meta": (payload.get("theta") or {}).get("preferred"),
             "packing": (payload.get("theta") or {}).get("packing"),
             "gd_preferred": gd_p,
             "residual_preferred": res_p,

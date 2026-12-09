@@ -27,7 +27,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     p.add_argument("--theta-repo", default=DEFAULT_THETA_REPO)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--merged-shared", type=Path, help="Merged shared weights for residual-style four-way")
+    p.add_argument(
+        "--merged-shared", type=Path, help="Merged shared weights for residual-style four-way / preferred GD"
+    )
+    p.add_argument("--train-data", type=Path, help="Preference JSONL for preferred-loss GD polish")
+    p.add_argument("--preferred-steps", type=int, default=320, help="Preference SFT steps (0 disables)")
+    p.add_argument("--preferred-passes", type=int, default=4, help="Theta re-encode passes over the SFT budget")
+    p.add_argument("--refine-steps", type=int, default=50, help="Recon MSE latent refine before preferred GD")
+    p.add_argument(
+        "--condition-on-description",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pass preference description into Theta AdaLN (default on)",
+    )
     p.add_argument("--shared-adapter", type=Path, help="Shared PEFT adapter for placebo arm")
     p.add_argument("--cases", type=Path, help="JSONL cases for four-way")
     p.add_argument("--store", type=Path, default=ROOT / "store" / "wse" / "runs.sqlite")
@@ -35,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.user is None and args.description is None:
         raise SystemExit("need --user or --description")
+    if args.preferred_steps > 0 and (args.merged_shared is None or args.train_data is None):
+        raise SystemExit("preferred-steps>0 needs --merged-shared and --train-data (or pass --preferred-steps 0)")
 
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=True)
@@ -47,9 +61,16 @@ def main(argv: list[str] | None = None) -> int:
         user_adapter=str(args.seed_adapter),
         work_dir=str(work),
         user=args.user,
+        train_data=str(args.train_data) if args.train_data else None,
         theta_description=args.description,
         theta_repo=args.theta_repo,
         theta_device=args.device,
+        theta_condition_on_description=args.condition_on_description,
+        theta_refine_steps=args.refine_steps,
+        theta_preferred_steps=args.preferred_steps,
+        theta_preferred_passes=args.preferred_passes,
+        theta_merged_shared=str(args.merged_shared) if args.merged_shared else None,
+        theta_train_data=str(args.train_data) if args.train_data else None,
     )
     store = RunStore(args.store)
     run = store.start_run("theta_leaf", meta={"user": args.user, "theta_repo": args.theta_repo})

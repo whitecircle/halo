@@ -100,6 +100,8 @@ def test_theta_adapter_module_roundtrip_keys():
     from halo_pers.tree.theta_lora import (  # noqa: PLC0415
         DEFAULT_BASE_MODEL,
         DEFAULT_LAPE_EMBED_MODEL,
+        DEFAULT_PREFERRED_PASSES,
+        DEFAULT_PREFERRED_STEPS,
         DEFAULT_THETA_REPO,
         AdapterWeightModule,
         frobenius_norm_state,
@@ -113,10 +115,13 @@ def test_theta_adapter_module_roundtrip_keys():
         should_transpose_for_theta,
         state_cosine,
         unpack_state_from_theta,
+        write_theta_adapter,
     )
 
     assert "theta-200M" in DEFAULT_THETA_REPO
     assert "Qwen3-Embedding" in DEFAULT_LAPE_EMBED_MODEL
+    assert DEFAULT_PREFERRED_STEPS == 320
+    assert DEFAULT_PREFERRED_PASSES == 4
     assert DEFAULT_BASE_MODEL is EDITOR_BASE_MODEL
     assert frobenius_norm_state is editor_frobenius
     state = {
@@ -163,6 +168,11 @@ def test_theta_adapter_module_roundtrip_keys():
     scaled = match_tensor_scales(full, {k: 3.0 * v for k, v in full.items()})
     assert abs(relative_frobenius_error(full, scaled)) < 1e-5
     assert abs(state_cosine(full, scaled) - 1.0) < 1e-5
+    with TemporaryDirectory() as td:
+        cfg = {"r": 8, "lora_alpha": 16}
+        first = write_theta_adapter(full, out_dir=Path(td) / "leaf", adapter_config=cfg)
+        assert (first / "adapter_model.safetensors").is_file()
+        write_theta_adapter(full, out_dir=first, adapter_config=cfg, overwrite=True)
 
 
 def test_editor_module_imports():
