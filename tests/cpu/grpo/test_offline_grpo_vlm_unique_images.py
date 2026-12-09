@@ -6,6 +6,7 @@ and off; a family whose image features hold no entry per image keeps encoding ev
 
 import logging
 from dataclasses import replace
+from itertools import accumulate
 
 import pytest
 import torch
@@ -301,19 +302,25 @@ def test_features_with_no_entry_per_image_keep_every_rows_encode(tmp_path, caplo
     assert caplog.text.count("hold no entry per image") == 1, caplog.text
 
 
-def _rows_of(per_row: list[int]):
-    """Wraps ``get_image_features`` to return one entry per row, as Idefics3's does, while ``per_row[0]`` images make a
-    row; ``0`` keeps the entry per image."""
+def _rows_of(rows: dict[str, list[int]]):
+    """Wraps ``get_image_features`` to return one entry per row, as Idefics3's does, a text-only row's empty:
+    ``rows["batch"]`` holds the image count of each row of the batch's forward, ``rows["distinct"]`` of each distinct
+    list. An empty ``rows`` keeps the entry per image."""
 
-    def merged(entries, size):
-        return type(entries)(torch.cat(entries[i : i + size]) for i in range(0, len(entries), size))
+    def merged(entries, sizes):
+        starts = [0, *accumulate(sizes)]
+        return type(entries)(
+            torch.cat(entries[start : start + size]) if size else entries[0][:0]
+            for start, size in zip(starts, sizes, strict=False)
+        )
 
     def wrap(encode):
         def per_row_features(pixel_values, image_grid_thw=None, **kwargs):
             features = encode(pixel_values, image_grid_thw, **kwargs)
-            if per_row[0]:
-                features.pooler_output = merged(features.pooler_output, per_row[0])
-                features.deepstack_features = [merged(layer, per_row[0]) for layer in features.deepstack_features]
+            if rows:
+                sizes = rows["batch"] if len(image_grid_thw) == sum(rows["batch"]) else rows["distinct"]
+                features.pooler_output = merged(features.pooler_output, sizes)
+                features.deepstack_features = [merged(layer, sizes) for layer in features.deepstack_features]
             return features
 
         return per_row_features
@@ -329,7 +336,7 @@ def test_a_longer_list_probes_again_after_single_image_lists(tmp_path, caplog, l
     processor = tiny_processor(VLM_PROCESSOR)
     model = qwen3_vl_policy(processor)
     backbone = hidden_state_backbone(model)
-    per_row = [0]
+    per_row = {}
     backbone.get_image_features = _rows_of(per_row)(backbone.get_image_features)
     trainer = _trainer(
         tmp_path, model, processor, [image_group(_A)], peft_config=_LORA, kl_beta=0.0, gradient_checkpointing=False
@@ -341,7 +348,8 @@ def test_a_longer_list_probes_again_after_single_image_lists(tmp_path, caplog, l
     with caplog.at_level(logging.INFO, logger=_LOG), torch.no_grad():
         for _ in range(2):
             trainer.compute_loss(trainer.model, single)
-        per_row[0] = 2 if layout == "per_row" else 0
+        if layout == "per_row":
+            per_row.update(batch=[2, 2, 2, 2], distinct=[2, 2])
         for _ in range(2):
             trainer.compute_loss(trainer.model, two)
     if layout == "per_image":
@@ -353,6 +361,42 @@ def test_a_longer_list_probes_again_after_single_image_lists(tmp_path, caplog, l
         assert caplog.text.count("hold no entry per image") == 1, caplog.text
         assert not trainer.data_collator.encode_unique_images
         assert UNIQUE_IMAGES_KEY not in trainer.data_collator([rows[0], rows[2]])[VISION_INPUTS_KEY]
+
+
+@pytest.mark.parametrize("layout", ["per_image", "per_row"])
+def test_as_many_rows_as_images_probes_again(tmp_path, caplog, layout):
+    """Two rows repeating a two-image list beside two text-only rows: an entry per row, the text-only rows' empty,
+    counts as many entries as an entry per image, so the batch settles nothing and a batch with fewer rows than images
+    decides."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    model = qwen3_vl_policy(processor)
+    backbone = hidden_state_backbone(model)
+    per_row = {"batch": [2, 2, 0, 0], "distinct": [2]} if layout == "per_row" else {}
+    backbone.get_image_features = _rows_of(per_row)(backbone.get_image_features)
+    trainer = _trainer(
+        tmp_path, model, processor, [image_group(_A)], peft_config=_LORA, kl_beta=0.0, gradient_checkpointing=False
+    )
+    mixed = trainer._prepare_inputs(
+        trainer.data_collator(list(vlm_rows(processor, [_two_image_group(_A, _B), image_group()])))
+    )
+    assert mixed[VISION_INPUTS_KEY][UNIQUE_IMAGES_KEY][IMAGE_SLOTS_KEY].numel() == mixed["prompt_input_ids"].size(0)
+    rows = vlm_rows(processor, [_two_image_group(_A, _B), _two_image_group(_B, _A)])
+    two = trainer._prepare_inputs(trainer.data_collator([rows[0], rows[2], rows[1], rows[3]]))
+    images = _count_encoded_images(model)
+    with caplog.at_level(logging.INFO, logger=_LOG), torch.no_grad():
+        for _ in range(2):
+            trainer.compute_loss(trainer.model, mixed)
+        if layout == "per_row":
+            per_row.update(batch=[2, 2, 2, 2], distinct=[2, 2])
+        for _ in range(2):
+            trainer.compute_loss(trainer.model, two)
+    if layout == "per_image":
+        assert images == [4, 4, 8, 4], images
+        assert trainer.data_collator.encode_unique_images
+    else:
+        assert images == [4, 4, 8, 8], images
+        assert caplog.text.count("hold no entry per image") == 1, caplog.text
+        assert not trainer.data_collator.encode_unique_images
 
 
 class _Raise(Exception):
