@@ -32,6 +32,7 @@ from halo_pers.tree.theta_lora import (
     write_theta_adapter,
 )
 
+THETA_LATENT_EDIT = "latent_edit"
 DEFAULT_PRESCALE = 10.0
 # ``LATENT_LR`` in WSL's train.ipynb for theta-200M.
 DEFAULT_EDIT_LR = 0.03
@@ -300,7 +301,7 @@ def export_theta_latent_edit(
     payload = {
         "kind": "theta",
         "method": "theta",
-        "recipe": "latent_edit",
+        "recipe": THETA_LATENT_EDIT,
         "base_model": base_model,
         "theta_repo": theta_repo,
         "embed_model": embed_model,

@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state, lora_delta_norm
-from halo_pers.tree.gd import train_gd_leaf
+from halo_pers.tree.gd import GD_LR, GD_MAX_STEPS, GD_SEED, train_gd_leaf
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
 # Theta's ``lape_config.json`` pins the 8B producer; the 0.6B model is a different
@@ -37,11 +37,11 @@ THETA_TOKEN_SIZE = 256
 THETA_PACK_MAX_ROW_WIDTH = 2
 DEFAULT_REFINE_STEPS = 50
 DEFAULT_REFINE_LR = 0.05
-# Match ``configs/cw-stb-u-leaf-halo-modal.yaml`` leaf GD budget.
-DEFAULT_PREFERRED_STEPS = 320
+# The roundtrip SFT polish runs the GD leaf's budget.
+DEFAULT_PREFERRED_STEPS = GD_MAX_STEPS
 DEFAULT_PREFERRED_PASSES = 4
-DEFAULT_PREFERRED_LR = 1e-4
-DEFAULT_PREFERRED_SEED = 31
+DEFAULT_PREFERRED_LR = GD_LR
+DEFAULT_PREFERRED_SEED = GD_SEED
 
 
 class AdapterWeightModule(nn.Module):
