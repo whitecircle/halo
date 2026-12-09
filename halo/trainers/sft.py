@@ -25,7 +25,7 @@ from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config,
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
-from halo.trainers.parallelism.adapter_rules import validate_tp_lora_request
+from halo.trainers.parallelism.adapter_rules import reject_tp_lora_request
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         kwargs = self._init_distributed_config(kwargs, ctor_args=args, ctor_positions=_CTOR_POSITIONS)
         collator = get_ctor_arg(args, kwargs, "data_collator", _CTOR_POSITIONS)
         reject_cp_packed_collator(collator, is_cp_mode=self.parallelism_config.is_cp_mode)
-        validate_tp_lora_request(
+        reject_tp_lora_request(
             get_ctor_arg(args, kwargs, "model", _CTOR_POSITIONS),
             get_ctor_arg(args, kwargs, "peft_config", _CTOR_POSITIONS),
             self.parallelism_config,

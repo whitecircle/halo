@@ -61,7 +61,6 @@ def native_model(
     path: str,
     world_size: int,
     *,
-    initialization: bool | str = True,
     targets: Sequence[str] = TARGETS,
     adapter_seed: int = ADAPTER_SEED,
     checkpointing: bool = False,
@@ -99,13 +98,12 @@ def native_model(
             lora_alpha=8,
             lora_dropout=0.0,
             target_modules=list(targets),
-            init_lora_weights=initialization,
             bias="none",
             task_type="CAUSAL_LM",
         ),
         autocast_adapter_dtype=autocast_adapter_dtype,
     )
-    if parallel and initialization is True:
+    if parallel:
         assert_native_factors(model)
     if checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})

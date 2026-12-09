@@ -177,8 +177,8 @@ def reject_unrealized_expert_lora(model, expert_lora) -> None:
         )
 
 
-def validate_tp_lora_scope(model, config, *, supports_tp_lora: bool) -> None:
-    """Admit only native dense SFT adapters on an unquantized, pure TP layout with DP=1."""
+def reject_tp_lora_scope(model, config, *, supports_tp_lora: bool) -> None:
+    """Refuse TP LoRA outside dense SFT on an unquantized, pure TP layout with DP=1."""
     if not isinstance(model, nn.Module):
         raise ValueError("Native TP LoRA needs a preloaded HF-native TP model, not a model ID.")
     if (
@@ -200,11 +200,11 @@ def validate_tp_lora_scope(model, config, *, supports_tp_lora: bool) -> None:
         raise ValueError("Native TP LoRA requires an ordinary floating-point base model, not a quantized base.")
 
 
-def validate_tp_lora_request(model, peft_config, config, *, supports_tp_lora: bool) -> None:
-    """Check a trainer-supplied adapter before TRL injects it into a TP model."""
+def reject_tp_lora_request(model, peft_config, config, *, supports_tp_lora: bool) -> None:
+    """Refuse unsupported trainer-supplied adapters before TRL injects them into a TP model."""
     if peft_config is None or not config.is_tp_mode:
         return
-    validate_tp_lora_scope(model, config, supports_tp_lora=supports_tp_lora)
+    reject_tp_lora_scope(model, config, supports_tp_lora=supports_tp_lora)
     if isinstance(model, PeftModel):
         raise ValueError("Pass either a PEFT-wrapped TP model or peft_config, not both.")
     validate_native_tp_lora_config(model, peft_config, tp_size=config.tp_size)
@@ -227,7 +227,7 @@ def reject_lora_under_tp(model, config=None, *, supports_tp_lora: bool = False) 
     if not isinstance(model, PeftModel) and not tuner_adapter_param_ids(model):
         return
     if config is not None and supports_tp_lora:
-        validate_tp_lora_scope(model, config, supports_tp_lora=True)
+        reject_tp_lora_scope(model, config, supports_tp_lora=True)
         verify_native_tp_lora_model(model, tp_size=config.tp_size)
         return
     raise ValueError(

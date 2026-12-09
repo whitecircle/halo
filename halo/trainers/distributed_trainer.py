@@ -202,6 +202,7 @@ class DistributedTrainerMixin(
     SUPPORTS_CP: ClassVar[bool] = False
     SUPPORTS_HYBRID_CP: ClassVar[bool] = False
     SUPPORTS_TP_LORA: ClassVar[bool] = False
+    _native_tp_lora: ClassVar[bool] = False
     # Why this trainer refuses PP; None admits it.
     PP_REFUSAL: ClassVar[str | None] = (
         "a pipeline stage holds only a contiguous subset of the layers, so this trainer's "
