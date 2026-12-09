@@ -3,9 +3,11 @@
 Two editors share the same ``update_leaf(editor)`` export path:
 
 - Hub ``RuleLoRAHypernetwork`` (``broadfield-dev/hypernetwork-qwen3-0.6b-r16-n180``):
-  module-id slots, layer-broadcast tiles (try 1).
+  four attn module-id slots, layer-broadcast tiles (try 1). Hub layout cannot emit
+  MLP gate/up/down, so MLP-complete leaves use LeafPatch instead.
 - Task-trained ``LeafPatchHypernetwork``: MiniLM rule embed → per-(layer, module)
-  full-shape ΔA/ΔB on attn q/k/v/o, distilled onto residual AdapterPatch targets.
+  full-shape ΔA/ΔB on attn q/k/v/o **and** MLP gate/up/down (GD/residual leaf shape),
+  distilled onto residual AdapterPatch targets.
 """
 
 from __future__ import annotations
@@ -36,8 +38,27 @@ RULE_TYPE_IDS = {
     "Knowledge": 5,
 }
 
-# Hypernet module slots → attention module (target_modules order).
-MODULE_IDS = {"q_proj": 0, "k_proj": 1, "v_proj": 2, "o_proj": 3}
+# Hub hypernet tile slots (attn only; cannot emit MLP).
+HUB_MODULE_IDS = {"q_proj": 0, "k_proj": 1, "v_proj": 2, "o_proj": 3}
+# LeafPatch / GD / residual AdapterPatch: attn + MLP, all decoder layers.
+MODULE_IDS = {
+    "q_proj": 0,
+    "k_proj": 1,
+    "v_proj": 2,
+    "o_proj": 3,
+    "gate_proj": 4,
+    "up_proj": 5,
+    "down_proj": 6,
+}
+MODULE_BLOCK = {
+    "q_proj": "self_attn",
+    "k_proj": "self_attn",
+    "v_proj": "self_attn",
+    "o_proj": "self_attn",
+    "gate_proj": "mlp",
+    "up_proj": "mlp",
+    "down_proj": "mlp",
+}
 
 USER_RULES = {
     "u1": {
@@ -67,9 +88,10 @@ RULE_PARAPHRASES = {
 }
 
 QWEN3_06B_NUM_LAYERS = 28
-# q_proj out / o_proj in are 2048; k/v and q-in / o-out are 1024.
+# q_proj out / o_proj in are 2048; k/v and q-in / o-out are 1024; MLP intermediate is 3072.
 ATTN_WIDE = 2048
 ATTN_HIDDEN = 1024
+MLP_INTERMEDIATE = 3072
 
 # module → (A_in_features / lora_A cols, B_out_features / lora_B rows)
 MODULE_SHAPES = {
@@ -77,6 +99,9 @@ MODULE_SHAPES = {
     "k_proj": (ATTN_HIDDEN, ATTN_HIDDEN),
     "v_proj": (ATTN_HIDDEN, ATTN_HIDDEN),
     "o_proj": (ATTN_WIDE, ATTN_HIDDEN),
+    "gate_proj": (ATTN_HIDDEN, MLP_INTERMEDIATE),
+    "up_proj": (ATTN_HIDDEN, MLP_INTERMEDIATE),
+    "down_proj": (MLP_INTERMEDIATE, ATTN_HIDDEN),
 }
 
 
@@ -130,7 +155,7 @@ class RuleLoRAHypernetwork(nn.Module):
 
 
 class LeafPatchHypernetwork(nn.Module):
-    """Rule embed → per-(layer, module) full-shape LoRA A/B for attn q/k/v/o."""
+    """Rule embed → per-(layer, module) full-shape LoRA A/B for attn+MLP (7 modules)."""
 
     def __init__(self, config: dict[str, Any]):
         super().__init__()
@@ -193,7 +218,7 @@ class LeafPatchHypernetwork(nn.Module):
         weight: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if module not in MODULE_IDS:
-            raise ValueError(f"unsupported editor module {module!r}")
+            raise ValueError(f"unsupported leaf-patch module {module!r}; expected one of {sorted(MODULE_IDS)}")
         mid = MODULE_IDS[module]
         module_id = torch.full_like(layer_id, mid)
         h = self.encode(embedding, rule_type_id, layer_id, module_id, weight)
@@ -318,10 +343,16 @@ def _place_tile(
         a = torch.zeros(rank, ATTN_WIDE, dtype=a_tile.dtype)
         a[:, :cols] = a_tile
         return a, b_tile
-    raise ValueError(f"unsupported editor module {module!r}")
+    raise ValueError(f"unsupported Hub editor module {module!r}; Hub tiles are attn-only")
 
 
-def _adapter_config(*, base_model: str, rank: int, lora_alpha: int) -> dict[str, Any]:
+def _adapter_config(
+    *,
+    base_model: str,
+    rank: int,
+    lora_alpha: int,
+    target_modules: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     return {
         "peft_type": "LORA",
         "base_model_name_or_path": base_model,
@@ -333,7 +364,7 @@ def _adapter_config(*, base_model: str, rank: int, lora_alpha: int) -> dict[str,
         "lora_dropout": 0.0,
         "fan_in_fan_out": False,
         "bias": "none",
-        "target_modules": list(MODULE_IDS),
+        "target_modules": list(target_modules if target_modules is not None else MODULE_IDS),
         "init_lora_weights": True,
         "layers_to_transform": None,
         "layers_pattern": None,
@@ -351,9 +382,10 @@ def _find_lora_pair(
     layer: int,
     module: str,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    block = MODULE_BLOCK[module]
     suffixes = (
-        f"layers.{layer}.self_attn.{module}.lora_A.weight",
-        f"layers.{layer}.self_attn.{module}.lora_A.default.weight",
+        f"layers.{layer}.{block}.{module}.lora_A.weight",
+        f"layers.{layer}.{block}.{module}.lora_A.default.weight",
     )
     for a_key in state:
         if not a_key.endswith(suffixes[0]) and not a_key.endswith(suffixes[1]):
@@ -365,15 +397,17 @@ def _find_lora_pair(
     return None
 
 
-def extract_attn_targets(
+def extract_lora_targets(
     adapter_dir: Path | str,
     *,
     rank: int | None = None,
     num_layers: int = QWEN3_06B_NUM_LAYERS,
+    modules: dict[str, int] | None = None,
 ) -> dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]]:
-    """Load per-layer attn A/B targets from a PEFT adapter directory."""
+    """Load per-layer A/B targets for the requested modules from a PEFT adapter dir."""
     from safetensors.torch import load_file  # noqa: PLC0415
 
+    module_ids = modules if modules is not None else MODULE_IDS
     target = Path(adapter_dir)
     state = load_file(str(target / "adapter_model.safetensors"))
     cfg_path = target / "adapter_config.json"
@@ -382,9 +416,10 @@ def extract_attn_targets(
         cfg_rank = int(json.loads(cfg_path.read_text()).get("r") or 0) or None
     use_rank = int(rank if rank is not None else (cfg_rank or 8))
 
-    out: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {m: {} for m in MODULE_IDS}
+    out: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {m: {} for m in module_ids}
     for layer in range(num_layers):
-        for module, (a_cols, b_rows) in MODULE_SHAPES.items():
+        for module in module_ids:
+            a_cols, b_rows = MODULE_SHAPES[module]
             pair = _find_lora_pair(state, layer=layer, module=module)
             if pair is None:
                 continue
@@ -398,12 +433,29 @@ def extract_attn_targets(
             b_pad[:row_use, :r_use] = b[:row_use, :r_use]
             out[module][str(layer)] = (a_pad, b_pad)
     if not any(out[m] for m in out):
-        raise ValueError(f"no attn q/k/v/o tensors found in {target}")
+        raise ValueError(f"no LoRA tensors for {sorted(module_ids)} found in {target}")
     return out
 
 
-def _attn_lora_keys(layer: int, module: str) -> tuple[str, str]:
-    prefix = f"base_model.model.model.layers.{layer}.self_attn.{module}"
+def extract_attn_targets(
+    adapter_dir: Path | str,
+    *,
+    rank: int | None = None,
+    num_layers: int = QWEN3_06B_NUM_LAYERS,
+) -> dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]]:
+    """Load per-layer attn A/B targets (Hub distill path; no MLP)."""
+    return extract_lora_targets(
+        adapter_dir,
+        rank=rank,
+        num_layers=num_layers,
+        modules=HUB_MODULE_IDS,
+    )
+
+
+def _lora_keys(layer: int, module: str) -> tuple[str, str]:
+    if module not in MODULE_BLOCK:
+        raise ValueError(f"unknown module {module!r}; expected one of {sorted(MODULE_BLOCK)}")
+    prefix = f"base_model.model.model.layers.{layer}.{MODULE_BLOCK[module]}.{module}"
     return f"{prefix}.lora_A.weight", f"{prefix}.lora_B.weight"
 
 
@@ -416,7 +468,7 @@ def predict_lora_state(
     num_layers: int = QWEN3_06B_NUM_LAYERS,
     device: str | torch.device = "cpu",
 ) -> dict[str, torch.Tensor]:
-    """Predict PEFT state_dict tensors for all decoder layers × attn modules."""
+    """Predict PEFT state_dict tensors for all decoder layers × editor modules."""
     if rule_type not in RULE_TYPE_IDS:
         raise ValueError(f"unknown rule_type {rule_type!r}; expected one of {sorted(RULE_TYPE_IDS)}")
     if embedding.ndim != 1:
@@ -435,19 +487,19 @@ def predict_lora_state(
                 w_b = w.expand(num_layers)
                 a_b, b_b = editor.forward_module(emb_b, type_b, layer_ids, module, w_b)
                 for layer in range(num_layers):
-                    a_key, b_key = _attn_lora_keys(layer, module)
+                    a_key, b_key = _lora_keys(layer, module)
                     state[a_key] = a_b[layer].detach().cpu().contiguous().clone()
                     state[b_key] = b_b[layer].detach().cpu().contiguous().clone()
             return state
 
         tiles: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        for module, mid in MODULE_IDS.items():
+        for module, mid in HUB_MODULE_IDS.items():
             a, b = editor(emb, type_id, torch.tensor([mid], device=device), w)
             tiles[module] = (a[0].cpu(), b[0].cpu())
         for layer in range(num_layers):
             for module, (a_tile, b_tile) in tiles.items():
                 a, b = _place_tile(module=module, a_tile=a_tile, b_tile=b_tile)
-                a_key, b_key = _attn_lora_keys(layer, module)
+                a_key, b_key = _lora_keys(layer, module)
                 # Clone so safetensors does not see cross-layer shared storage.
                 state[a_key] = a.contiguous().clone()
                 state[b_key] = b.contiguous().clone()
@@ -461,6 +513,7 @@ def write_editor_adapter(
     base_model: str = DEFAULT_BASE_MODEL,
     rank: int,
     lora_alpha: int | None = None,
+    target_modules: list[str] | tuple[str, ...] | None = None,
 ) -> Path:
     """Write PEFT adapter_config.json + adapter_model.safetensors."""
     from safetensors.torch import save_file  # noqa: PLC0415
@@ -470,8 +523,13 @@ def write_editor_adapter(
         raise FileExistsError(out)
     out.mkdir(parents=True)
     alpha = int(lora_alpha if lora_alpha is not None else 2 * rank)
+    modules = list(target_modules if target_modules is not None else MODULE_IDS)
     (out / "adapter_config.json").write_text(
-        json.dumps(_adapter_config(base_model=base_model, rank=rank, lora_alpha=alpha), indent=2) + "\n"
+        json.dumps(
+            _adapter_config(base_model=base_model, rank=rank, lora_alpha=alpha, target_modules=modules),
+            indent=2,
+        )
+        + "\n"
     )
     save_file(state, str(out / "adapter_model.safetensors"))
     return out
@@ -522,7 +580,15 @@ def export_editor_lora(
         device=device,
     )
     rank = int(model.config["lora_rank"])
-    write_editor_adapter(state, out_dir=out, base_model=base_model, rank=rank)
+    editor_kind = model.config.get("kind") or "hub_rule_lora"
+    target_modules = list(MODULE_IDS if editor_kind == LEAF_PATCH_KIND else HUB_MODULE_IDS)
+    write_editor_adapter(
+        state,
+        out_dir=out,
+        base_model=base_model,
+        rank=rank,
+        target_modules=target_modules,
+    )
     delta_norm = frobenius_norm_state(state)
     energy = {
         "delta_norm": delta_norm,
@@ -537,7 +603,6 @@ def export_editor_lora(
         "kept": None,
         "reason": "editor_inferred",
     }
-    editor_kind = model.config.get("kind") or "hub_rule_lora"
     # Leaf-patch ckpts are local; do not claim the Hub try-1 repo as their source.
     hub_repo = None if editor_kind == LEAF_PATCH_KIND else editor_repo
     hub_file = None if editor_kind == LEAF_PATCH_KIND else editor_file
@@ -555,6 +620,7 @@ def export_editor_lora(
         "description": description,
         "adapter_out": str(out),
         "rank": rank,
+        "target_modules": target_modules,
         "energy": energy,
         "gate": gate,
         "delta_norm": delta_norm,
@@ -587,7 +653,7 @@ def train_editor(
     w = torch.tensor([float(rule_weight)], dtype=torch.float32, device=device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
 
-    # Average k/v targets across layers (Hub hypernet is layer-shared).
+    # Average k/v targets across layers (Hub hypernet is layer-shared; attn-only).
     rank = int(model.config["lora_rank"])
     attn = extract_attn_targets(target, rank=rank)
     targets: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -608,7 +674,7 @@ def train_editor(
         opt.zero_grad(set_to_none=True)
         loss = emb.new_zeros(())
         for module, (a_t, b_t) in targets.items():
-            mid = MODULE_IDS[module]
+            mid = HUB_MODULE_IDS[module]
             a_p, b_p = model(emb.unsqueeze(0), type_id, torch.tensor([mid], device=device), w)
             loss = loss + ((a_p[0] - a_t) ** 2).mean() + ((b_p[0] - b_t) ** 2).mean()
         loss.backward()
@@ -642,10 +708,10 @@ def train_leaf_patch_editor(
     device: str = "cpu",
     seed: int = 0,
 ) -> dict[str, Any]:
-    """Joint MSE distill of ``LeafPatchHypernetwork`` onto residual/GD attn adapters.
+    """Joint MSE distill of ``LeafPatchHypernetwork`` onto residual/GD attn+MLP adapters.
 
     Each example needs ``target_adapter``, ``description`` (or ``descriptions``),
-    ``rule_type``, and ``rule_weight``.
+    ``rule_type``, and ``rule_weight``. Targets cover all seven MODULE_IDS.
     """
     if not examples:
         raise ValueError("train_leaf_patch_editor needs at least one example")
@@ -669,7 +735,7 @@ def train_leaf_patch_editor(
             {
                 "rule_type": ex.get("rule_type") or "Persona",
                 "rule_weight": float(ex.get("rule_weight") if ex.get("rule_weight") is not None else 0.9),
-                "targets": extract_attn_targets(ex["target_adapter"], rank=rank),
+                "targets": extract_lora_targets(ex["target_adapter"], rank=rank, modules=MODULE_IDS),
                 "target_adapter": str(ex["target_adapter"]),
             }
         )
@@ -703,7 +769,7 @@ def train_leaf_patch_editor(
             loss = loss + ((a_p - a_t) ** 2).mean() + ((b_p - b_t) ** 2).mean()
             n_terms += 1
         if n_terms == 0:
-            raise ValueError("no attn targets available for leaf-patch train step")
+            raise ValueError("no attn+MLP targets available for leaf-patch train step")
         loss = loss / n_terms
         loss.backward()
         opt.step()
@@ -720,6 +786,8 @@ def train_leaf_patch_editor(
         "loss_curve": losses[:: max(1, len(losses) // 16)],
         "rank": rank,
         "n_layers": int(model.config["num_layers"]),
+        "n_modules": len(MODULE_IDS),
+        "modules": sorted(MODULE_IDS),
         "n_examples": len(examples),
         "n_text_rows": len(all_texts),
         "targets": [p["target_adapter"] for p in packed],

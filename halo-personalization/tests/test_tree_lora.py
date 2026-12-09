@@ -136,8 +136,10 @@ def test_editor_module_imports():
     from halo_pers.tree.editor import (  # noqa: PLC0415
         DEFAULT_EDITOR_REPO,
         DEFAULT_LEAF_PATCH_STEPS,
+        HUB_MODULE_IDS,
         LEAF_PATCH_KIND,
         MODULE_IDS,
+        MODULE_SHAPES,
         RULE_PARAPHRASES,
         RULE_TYPE_IDS,
         USER_RULES,
@@ -152,7 +154,17 @@ def test_editor_module_imports():
     assert "hypernetwork-qwen3-0.6b" in DEFAULT_EDITOR_REPO
     assert DEFAULT_LEAF_PATCH_STEPS == 400
     assert RULE_TYPE_IDS["Persona"] == 4
-    assert set(MODULE_IDS) == {"q_proj", "k_proj", "v_proj", "o_proj"}
+    assert set(HUB_MODULE_IDS) == {"q_proj", "k_proj", "v_proj", "o_proj"}
+    assert set(MODULE_IDS) == {
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    }
+    assert set(MODULE_SHAPES) == set(MODULE_IDS)
     assert set(USER_RULES) == {"u1", "u2"}
     examples = leaf_patch_examples({"u1": "adapters/u1-residual", "u2": "adapters/u2-residual"})
     assert [ex["user"] for ex in examples] == ["u1", "u2"]
@@ -178,14 +190,21 @@ def test_editor_module_imports():
 
         leaf = LeafPatchHypernetwork(default_leaf_patch_config(rank=8))
         assert leaf.config["kind"] == LEAF_PATCH_KIND
+        assert leaf.config["num_modules"] == 7
+        assert set(leaf.heads_A) == set(MODULE_IDS)
         leaf_path = Path(td) / "leaf.pt"
         torch.save({"state_dict": leaf.state_dict(), "config": leaf.config}, leaf_path)
         loaded_leaf = load_editor_checkpoint(leaf_path)
         assert isinstance(loaded_leaf, LeafPatchHypernetwork)
         emb = torch.zeros(384)
         state = predict_lora_state(loaded_leaf, embedding=emb, rule_type="Persona", weight=0.9, num_layers=2)
-        assert len(state) == 2 * 4 * 2  # layers × modules × (A,B)
+        assert len(state) == 2 * 7 * 2  # layers × modules × (A,B)
         assert "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight" in state
+        assert "base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight" in state
+        assert "base_model.model.model.layers.1.mlp.down_proj.lora_B.weight" in state
+        assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight"].shape == (8, 1024)
+        assert state["base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight"].shape == (3072, 8)
+        assert state["base_model.model.model.layers.0.mlp.down_proj.lora_A.weight"].shape == (8, 3072)
 
 
 if __name__ == "__main__":

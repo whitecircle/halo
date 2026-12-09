@@ -1,9 +1,11 @@
-"""Editor leaf four-way on hard-holdout-v5 (try 2: leaf-patch residual distill).
+"""Editor leaf four-way on hard-holdout-v5 (LeafPatch attn+MLP residual distill).
 
-Trains a joint ``LeafPatchHypernetwork`` on ``cw-stb-{u1,u2}-residual-r8``,
-writes ``export/cw-stb-{u1,u2}-editor`` on the Modal volume, then preferred-rate
-arms baseline / placebo(shared) / candidate(merged+editor) / matched-random —
-same residual-style slot as ``modal_clean_shared_residual.py``.
+Trains a joint ``LeafPatchHypernetwork`` (q/k/v/o + gate/up/down, all 28 layers)
+on ``cw-stb-{u1,u2}-residual-r8``, writes ``export/cw-stb-{u1,u2}-editor`` on the
+Modal volume, then preferred-rate arms baseline / placebo(shared) /
+candidate(merged+editor) / matched-random — same residual-style slot as
+``modal_clean_shared_residual.py``. Hub four-slot editors stay attn-only; this
+path is the MLP-capable LeafPatch distill.
 
   modal run modal_clean_shared_editor.py
 """
@@ -98,6 +100,7 @@ def editor_both(
     out: dict = {
         "base_model": base_model,
         "editor_kind": LEAF_PATCH_KIND,
+        "coverage": "attn_mlp_7",
         "distill_steps": steps,
         "distill_rank": distill_rank,
         "train": train_report,
@@ -201,6 +204,9 @@ def main() -> None:
             "gate": payload.get("gate"),
             "train_final_loss": (result.get("train") or {}).get("final_loss"),
             "editor_kind": result.get("editor_kind"),
+            "coverage": result.get("coverage"),
+            "n_modules": (result.get("train") or {}).get("n_modules"),
+            "modules": (result.get("train") or {}).get("modules"),
             "gd_preferred": gd_p,
             "residual_preferred": res_p,
             "gd_minus_editor": (None if gd_p is None else gd_p - editor_p),
