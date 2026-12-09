@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
+from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 
 import halo.model_loading.liger.cross_entropy as ce_module
@@ -19,14 +20,15 @@ from halo.model_loading.liger.cross_entropy import (
 )
 from halo.model_loading.liger.dispatch import _run_resolved_applier
 from tests.common.repo import probe_findings
+from tests.common.tiny_models import TINY_DENSE_FAMILY, tiny_family_model
 
 
 @pytest.fixture
 def patched():
-    original = loss_utils.nn
+    original, loss_function = loss_utils.nn, PreTrainedModel.loss_function
     patch_loss_utils_cross_entropy()
     yield
-    loss_utils.nn = original
+    loss_utils.nn, PreTrainedModel.loss_function = original, loss_function
 
 
 def test_process_wide_cross_entropy_is_untouched(patched):
@@ -76,9 +78,61 @@ def test_a_later_writer_cannot_shadow_the_override(patched):
 
 def test_patch_is_idempotent(patched):
     """The appliers may both run in one process."""
-    before = loss_utils.nn
+    before = loss_utils.nn, PreTrainedModel.loss_function
     patch_loss_utils_cross_entropy()
-    assert loss_utils.nn is before
+    assert (loss_utils.nn, PreTrainedModel.loss_function) == before
+
+
+def test_the_loss_mapping_keeps_transformers_functions():
+    """HF Trainer counts a causal LM's targets off ``LOSS_MAPPING[loss_type] is ForCausalLMLoss``: a wrapped entry
+    would make it count each row's first label too, dividing the loss of a batch that supervises one by too many."""
+    before = dict(loss_utils.LOSS_MAPPING)
+    original, loss_function = loss_utils.nn, PreTrainedModel.loss_function
+    patch_loss_utils_cross_entropy()
+    try:
+        assert before == loss_utils.LOSS_MAPPING
+        assert loss_utils.LOSS_MAPPING["ForCausalLM"] is loss_utils.ForCausalLMLoss
+    finally:
+        loss_utils.nn, PreTrainedModel.loss_function = original, loss_function
+
+
+def test_a_model_loss_holds_the_tensors_it_is_handed_only_while_it_runs(patched):
+    """The patched cross-entropy compares its plane with them; held past the loss, they would also keep a logits plane
+    alive for the rest of the step."""
+    seen = []
+
+    def _sentinel(*args, **kwargs):
+        seen.append(ce_module._loss_arguments.get())
+        return _TORCH_CROSS_ENTROPY(*args, **kwargs)
+
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_DENSE_FAMILY, overrides={"num_hidden_layers": 1})
+    loss_utils.nn = ce_module._AttributeOverride(
+        torch.nn, functional=ce_module._AttributeOverride(torch.nn.functional, cross_entropy=_sentinel)
+    )
+    input_ids = torch.randint(3, 100, (2, 8))
+    out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+    storage = out.logits.untyped_storage().data_ptr()
+    assert len(seen) == 1 and [t.untyped_storage().data_ptr() for t in seen[0]] == [storage]
+    assert ce_module._loss_arguments.get() == ()
+
+
+def test_a_loss_set_on_a_model_runs_under_the_patch_and_is_tracked(patched):
+    """``model.loss_function = fn`` is how transformers swaps one model's loss, so the patched property keeps the
+    setter."""
+    seen = []
+
+    def loss(logits, labels, **kwargs):
+        seen.append(ce_module._loss_arguments.get())
+        return logits.float().mean()
+
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_DENSE_FAMILY, overrides={"num_hidden_layers": 1})
+    model.loss_function = loss
+    input_ids = torch.randint(3, 100, (2, 8))
+    out = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+    storage = out.logits.untyped_storage().data_ptr()
+    assert [[t.untyped_storage().data_ptr() for t in held] for held in seen] == [[storage]]
 
 
 @pytest.mark.parametrize(

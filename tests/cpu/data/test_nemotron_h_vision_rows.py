@@ -17,7 +17,7 @@ from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMamba2Mi
 
 from halo.data.collators.smpo import DataCollatorForVLMSMPO, concatenate_pairs
 from halo.data.collators.vlm import PreprocessedVLMDataCollator, VLMDataCollator
-from halo.data.pipeline.preferences import tokenize_vlm_preference_row
+from halo.data.pipeline.preferences import VLM_SMPO_FEATURES, tokenize_vlm_preference_row
 from halo.data.pipeline.vlm_rows import build_vlm_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_vlm_dataset
@@ -211,7 +211,8 @@ def _smpo_batch(processor) -> dict[str, torch.Tensor]:
     )
     pad_token_id = processor.tokenizer.pad_token_id
     collator = DataCollatorForVLMSMPO(pad_token_id=pad_token_id, processor=processor)
-    return concatenate_pairs(collator.torch_call([row]), pad_token_id)
+    stored = Dataset.from_list([row], features=VLM_SMPO_FEATURES)[0]
+    return concatenate_pairs(collator.torch_call([stored]), pad_token_id)
 
 
 def test_the_smpo_collator_doubles_the_grid_with_its_pixels_for_the_rejected_rows():

@@ -307,8 +307,8 @@ rank-local firing would hang a job whose microbatch touches different adapters p
 every floating-point parameter rank 0's copy: the sync averages gradients only, so adapters the ranks
 drew from their own RNG streams would otherwise stay apart for the whole run.
 
-The sync is one bucketed all-reduce over every trainable grad per optimizer step, with membership
-agreed by a grad-presence mask so no rank reduces alone. It is ordered ahead of clipping (otherwise
+The sync is one bucketed all-reduce over every trainable gradient per optimizer step, with membership
+agreed by a gradient-presence mask so no rank reduces alone. It is ordered ahead of clipping (otherwise
 each rank clips by its own coefficient) and backstopped by a step-pre-hook for a step that misses the clip.
 
 ## Parallelism modes
@@ -338,7 +338,7 @@ sync, and the EP layer skips its own hooks and the sweep its expert leg.
 
 In CP-only mode each rank computes partial gradients from its chunk and FSDP averaging yields the
 correct global mean (`effective_grad = (1/cp_size) * sum(partial_grad_i)`). In EP+TP with DP=1,
-DTensor and the EP sync alone; with DP>1, FSDP2 syncs non-EP params across nodes.
+DTensor and the EP sync alone; with DP>1, FSDP2 syncs non-EP parameters across nodes.
 
 Clipping and sync read the mesh groups (TP, DP) through the mesh accessors (`tp_group`, `dp_group`
 in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, expert-replica) off
@@ -346,16 +346,16 @@ in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, ex
 
 ### EP-aware gradient clipping
 
-A local norm is wrong when expert params are sharded, so the mixin patches
+A local norm is wrong when expert parameters are sharded, so the mixin patches
 `accelerator.clip_grad_norm_` to reconstruct the global norm from separate expert and non-expert
 norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 
-- DTensor params (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
+- DTensor parameters (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
   over the group that tiles them into the non-expert norm.
 - ETP: all-reduce expert shard norms within `expert_tp_group` first.
 - All EP topologies: all-reduce expert norms within the dispatch (sub-EP) group.
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
-  deferred sweep before the norm, so the replicas already hold identical expert grads.
+  deferred sweep before the norm, so the replicas already hold identical expert gradients.
 
 Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every clip derives one
 device-resident coefficient,
@@ -386,11 +386,11 @@ FSDP2 does not (`experts_fsdp_managed` false). `aten._fused_adamw_` raises "mixe
 DTensor" over that parameter set at the first step; the message names AdamWBF16 and
 `fp32_non_ep_params` as the two supported shapes.
 
-Each grad sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
+Each gradient sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
 the clip but still calls it on every step for an unclipped norm, at an infinite threshold that
 `is_clipping_enabled` treats as no clipping, so no gradient is rescaled; the non-finite step guard reads
 that norm. `create_optimizer` also registers three step-pre-hooks (`_register_grad_sync_step_hooks`) as
-backstops for a step that misses the call: the TP replicated-grad sync, the deferred EP sweep
+backstops for a step that misses the call: the TP replicated-gradient sync, the deferred EP sweep
 (`runs_post_backward_sweep`), and the QLoRA DP sweep. Each sweep is marked once per step, so a hook acts only when the clip did
 not run it: the TP hook no-ops when `max_grad_norm > 0`, and the EP hook gates on whether the sweep
 already ran this step, never on `max_grad_norm`. Every hook sits out the zero-LR step torch takes to
@@ -621,7 +621,7 @@ sends, and closes the engine's update with `finish_weight_update`;
 `verify_first_push_parity` checks the served model against the trainer's own log-probs.
 EP layers are found by `isinstance(module, EPMoELayerBase)` rather than an `ep_config` probe (a PEFT
 `modules_to_save` wrapper forwards `__getattr__` and would match the wrapper too), and PEFT/LoRA is
-folded out of place into each base weight as it is sent, under base-model param names, without writing
+folded out of place into each base weight as it is sent, under base-model parameter names, without writing
 the frozen base ([PEFT](../optimization/peft.md#online-rl--rollout-server-weight-sync)).
 
 ## FSDP2 output capturing

@@ -4,6 +4,7 @@ its own user, so these tests need root. The live test (a few programs in a real 
 ``HALO_MODAL_LIVE=1``, the Modal SDK and Modal credentials."""
 
 import contextlib
+import errno
 import math
 import os
 import shutil
@@ -30,6 +31,7 @@ from halo.environments.sandbox.limits import (
     LOCAL_NPROC_LIMIT,
     RLIMIT_CPU_SLACK_SECONDS,
     SANDBOX_DEFAULT_MEMORY_MB,
+    TAMPERED_WORKDIR_RETURNCODE,
     Limits,
     build_program_env,
 )
@@ -39,7 +41,18 @@ from halo.environments.sandbox.results import SandboxInfraError
 from halo.environments.sandbox.runner_messages import Outcome, RunProgram, decode
 from halo.environments.sandbox.runner_session import SESSION_UIDS
 from halo.environments.tasks.coding.grading import run_solution_against_tests
-from tests.common.code_contests import CPP_REPLACING_ITS_BINARY, XATTR_PLANTERS, user_xattr_dir
+from tests.common.code_contests import (
+    CPP_LEAVING_A_MARKER,
+    CPP_REPLACING_ITS_BINARY,
+    INPUT_COLLISION_REFUSAL,
+    INPUT_MADE_A_DIRECTORY,
+    READS_THEN_CHANGES_X,
+    REMOVED_INPUT_DIRECTORIES,
+    REMOVES_A,
+    REPLACED_INPUTS,
+    XATTR_PLANTERS,
+    user_xattr_dir,
+)
 from tests.common.session_users import worker_session_uids
 
 _MIB = 1024 * 1024
@@ -72,7 +85,8 @@ class _Stream:
 
 
 class _FakeProcess:
-    """Runs the runner locally; an expired exec ``timeout`` returns -1 as Modal's ``wait()`` does."""
+    """Runs the runner locally, after ``modal.runner_prelude`` in the same process; an expired exec ``timeout`` returns
+    -1 as Modal's ``wait()`` does."""
 
     def __init__(self, modal, argv, timeout):
         self._modal, self._argv, self._timeout = modal, argv, timeout
@@ -93,7 +107,7 @@ class _FakeProcess:
             return
         request = decode(self.stdin.data)
         self._modal.requests.append(request)
-        argv = [sys.executable, *self._argv[1:]]
+        argv = [sys.executable, *self._argv[1:3], self._modal.runner_prelude + self._argv[3]]
         with self._modal.lock:
             self._modal.in_flight += 1
             self._modal.peak_in_flight = max(self._modal.peak_in_flight, self._modal.in_flight)
@@ -143,6 +157,7 @@ def _fake_modal():
         fail_next_streams=0,
         fail_next_creates=0,
         runner_returncode=None,
+        runner_prelude="",
         resume=None,
         reached=threading.Event(),
         lock=threading.Lock(),
@@ -334,19 +349,75 @@ def test_a_build_the_reset_removed_on_a_file_call_is_built_again(executor):
         assert session.run(CPP_REPLACING_ITS_BINARY, stdin="after", language="cpp").stdout == "ran after\n"
 
 
-def test_a_reset_writes_again_an_input_a_test_changed(executor):
+@pytest.mark.parametrize(
+    ("spelling", "path"),
+    [("data.txt", "data.txt"), ("./data.txt", "data.txt"), ("inputs//data.txt", "inputs/data.txt")],
+)
+def test_a_reset_writes_again_an_input_a_test_changed(executor, spelling, path):
     """A write_file input rewritten in place with its times put back, or replaced by a directory, reaches the next
-    test as it was written."""
+    test as it was written, whatever spelling of its path wrote it."""
     program = (
-        "import os, sys\nprint(open('data.txt').read())\nword = sys.stdin.read()\n"
-        "if word == 'rewrite':\n    times = os.stat('data.txt')\n    open('data.txt', 'r+').write('EVIL')\n"
-        "    os.utime('data.txt', ns=(times.st_atime_ns, times.st_mtime_ns))\n"
-        "if word == 'replace':\n    os.remove('data.txt')\n    os.mkdir('data.txt')\n"
+        f"import os, sys\npath = {path!r}\nprint(open(path).read())\nword = sys.stdin.read()\n"
+        "if word == 'rewrite':\n    times = os.stat(path)\n    open(path, 'r+').write('EVIL')\n"
+        "    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))\n"
+        "if word == 'replace':\n    os.remove(path)\n    os.mkdir(path)\n"
     )
     with executor.open_session() as session:
-        session.write_file("data.txt", "KEPT")
+        session.write_file(spelling, "KEPT")
         results = list(session.run_batch(program, ["rewrite", "replace", "read"], timeout=10.0))
     assert [result.stdout for result in results] == ["KEPT\n"] * 3, results
+
+
+# Run ahead of the runner in its process: os.{call} on {target!r} fails with errno {code} when made under the runner's
+# function {within}.
+_RUNNER_FAULT = (
+    "import os as _os, sys as _sys\n"
+    "_real = _os.{call}\n"
+    "def _under(frame, name):\n"
+    "    while frame is not None and frame.f_code.co_name != name:\n"
+    "        frame = frame.f_back\n"
+    "    return frame is not None\n"
+    "def _faulty(path, *args, **kwargs):\n"
+    "    if path == {target!r} and _under(_sys._getframe(1), {within!r}):\n"
+    "        raise OSError({code}, _os.strerror({code}), path)\n"
+    "    return _real(path, *args, **kwargs)\n"
+    "_os.{call} = _faulty\n"
+)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="g++ not installed")
+@pytest.mark.parametrize(
+    ("faulted", "expected"),
+    [("every", ["host fault"] * 3), ("first", ["host fault", "two clean\n", "three clean\n"])],
+)
+@pytest.mark.parametrize(
+    ("within", "call", "name", "code"),
+    [
+        ("record", "lstat", "main", errno.EIO),
+        ("record", "scandir", ".", errno.EIO),
+        ("record", "open", ".", errno.ENOTDIR),
+        ("run_program", "open", "main.cpp", errno.ENOSPC),
+    ],
+    ids=["EIO-lstat-main", "EIO-scandir", "ENOTDIR-open", "ENOSPC-write-source"],
+)
+def test_a_host_fault_in_the_runners_prepare_fails_the_test_as_infra(
+    modal, executor, within, call, name, code, faulted, expected
+):
+    """An I/O error while the runner records the prepared tree, on ``./main`` (lstat) or listing the working directory
+    (scandir), any error reading the working directory itself, ENOTDIR included, and a full disk writing the source
+    fail that call as a backend error, so no later test runs a binary the reset removed (exit 127) or starts from what
+    an earlier test left, and no program is judged for a host fault. What an earlier turn left is not checked as on
+    local: Modal starts the call after a failed one in a new sandbox, while the fake keeps the directory past
+    ``terminate()``."""
+    outcomes = []
+    with executor.open_session() as session:
+        target = os.path.normpath(os.path.join(session.workdir, name))
+        modal.runner_prelude = _RUNNER_FAULT.format(call=call, target=target, code=code, within=within)
+        for result in session.run_batch(CPP_LEAVING_A_MARKER, ["one", "two", "three"], timeout=10.0, language="cpp"):
+            outcomes.append("host fault" if result.error and os.strerror(code) in result.error else result.stdout)
+            if faulted == "first":
+                modal.runner_prelude = ""
+    assert outcomes == expected
 
 
 @pytest.mark.parametrize("language", ["python", "cpp"])
@@ -550,6 +621,156 @@ def test_directory_replaced_by_a_file_is_the_programs_runtime_error(executor):
     assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
     res = session.run("print(1)", files={"pkg/mod.py": "X = 2\n"})
     assert res.error is None and res.returncode not in (0, None) and "tampered" in res.stderr
+
+
+def test_a_file_write_under_a_directory_replaced_by_a_file_is_refused_not_infra(modal, executor):
+    """``write_file`` under a directory the program replaced by a file raises ``ValueError``, a priced tool error, and
+    the sandbox carries on: the runner failing instead would be an infra error that voids the episode for what the
+    program did."""
+    session = executor.open_session()
+    session.write_file("pkg/mod.py", "X = 1\n")
+    assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
+    with pytest.raises(ValueError, match="Not a directory"):
+        session.write_file("pkg/other.py", "Y = 2\n")
+    assert not modal.sandboxes[0].terminated
+
+
+def test_the_runners_reset_keeps_the_file_an_earlier_turn_put_where_an_inputs_directory_was(modal, executor):
+    """The first test's prepare records the file an earlier turn put where a ``write_file`` input's directory was. The
+    runner's reset keeps it and does not write the input, which would raise, end the runner and drop the sandbox every
+    session shares: every test runs on that tree, and afterwards ``pkg`` is that empty file and ``pkg/mod.py`` does
+    not exist."""
+    with executor.open_session() as session:
+        session.write_file("pkg/mod.py", "X")
+        assert session.run("import shutil\nshutil.rmtree('pkg')\nopen('pkg', 'w').close()").ok
+        program = "import os\nprint(open('pkg/mod.py').read() if os.path.isdir('pkg') else 'no pkg/')"
+        results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+        after = [session.read_file(name) for name in ("pkg", "pkg/mod.py")]
+    assert [result.stdout for result in results] == ["no pkg/\n"] * 3, results
+    assert after == ["", None] and not modal.sandboxes[0].terminated
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["two-runs-then-a-reset", "batch"])
+@pytest.mark.parametrize(("first", "turn", "second", "program"), REPLACED_INPUTS.values(), ids=REPLACED_INPUTS.keys())
+def test_the_runners_reset_writes_the_input_a_later_write_file_replaced_an_earlier_one_with(
+    modal, executor, first, turn, second, program, batched
+):
+    """Of two ``write_file`` inputs that cannot both exist, the runner's reset writes the later one, which the prepare
+    left, and an untouched one again, whatever spelling wrote them; writing the earlier one too would end the runner
+    and drop the sandbox every session shares."""
+    with executor.open_session() as session:
+        session.write_file("keep.txt", "k")
+        session.write_file(first, "1")
+        assert session.run(turn).ok
+        session.write_file(second, "2")
+        if batched:
+            results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+            assert [result.stdout for result in results] == ["2 k\n"] * 3, results
+        else:
+            assert session.run(program).stdout == "2 k\n"
+            session.reset_to_prepared()
+            assert [session.read_file(name) for name in (second, first, "keep.txt")] == ["2", None, "k"]
+    assert len(modal.sandboxes) == 1 and not modal.sandboxes[0].terminated
+
+
+def test_the_runners_reset_writes_an_input_again_where_the_run_removed_the_directory_a_turn_put_there(modal, executor):
+    """A turn put a directory holding ``a/c`` where the ``write_file`` input ``a`` was, and the run removed it. The
+    prepare recorded an entry at ``a`` and it went, so the runner's reset writes the input again and nothing beneath
+    it."""
+    with executor.open_session() as session:
+        session.write_file("a", "A")
+        assert session.run(INPUT_MADE_A_DIRECTORY).ok
+        assert session.run(REMOVES_A).ok
+        session.reset_to_prepared()
+        assert [session.read_file(name) for name in ("a", "a/c")] == ["A", None]
+    assert not modal.sandboxes[0].terminated
+
+
+def test_every_test_of_a_runners_batch_runs_without_an_input_a_turn_removed(modal, executor):
+    """The first test's prepare records no ``pkg/mod.py``, which a turn removed, so no runner's reset writes it: every
+    test finds it missing, after one that removed the directory that held it too."""
+    program = "import os, shutil\nprint(os.path.exists('pkg/mod.py'))\nshutil.rmtree('pkg', ignore_errors=True)"
+    with executor.open_session() as session:
+        session.write_file("pkg/mod.py", "X")
+        assert session.run("import os\nos.remove('pkg/mod.py')").ok
+        results = list(session.run_batch(program, ["one", "two", "three"], timeout=10.0))
+    assert [result.stdout for result in results] == ["False\n"] * 3, results
+    assert not modal.sandboxes[0].terminated
+
+
+@pytest.mark.parametrize(
+    ("name", "turn", "turn_language", "program", "language", "files", "expected"),
+    REMOVED_INPUT_DIRECTORIES.values(),
+    ids=REMOVED_INPUT_DIRECTORIES.keys(),
+)
+def test_the_runners_prepare_writes_where_a_turn_removed_an_inputs_directory(
+    modal, executor, name, turn, turn_language, program, language, files, expected
+):
+    """A turn removed the directory holding a ``write_file`` input, and a second turn's prepare recorded neither. The
+    runner's reset changes nothing and writes no input there, so a later prepare's ``files`` entry, source or build
+    output takes that path and the program runs."""
+    if language == "cpp" and shutil.which("g++") is None:
+        pytest.skip("g++ not installed")
+    with executor.open_session() as session:
+        session.write_file(name, "X")
+        for _ in range(2):
+            assert session.run(turn, language=turn_language).ok
+        session.reset_to_prepared()
+        result = session.run(program, language=language, files=files)
+    assert result.stdout == expected, result
+    assert not modal.sandboxes[0].terminated
+
+
+def test_a_runners_files_entry_where_a_reset_wrote_an_input_again_is_refused_and_the_session_goes_on(modal, executor):
+    """An input stays the session's across resets: once the run removed ``sol``, the runner's reset writes the input
+    ``sol/x`` again, so a later ``files`` entry at ``sol`` collides with it and the run is refused as a tampered
+    working directory, the program's verdict. The session and its sandbox go on: the next run, without that entry,
+    finds the input."""
+    with executor.open_session() as session:
+        session.write_file("sol/x", "X")
+        assert session.run("import shutil\nshutil.rmtree('sol')").ok
+        session.reset_to_prepared()
+        refused = session.run("print(open('sol').read())", files={"sol": "S"})
+        after = session.run("print(open('sol/x').read())")
+    assert (refused.returncode, refused.stderr, refused.error) == (
+        TAMPERED_WORKDIR_RETURNCODE,
+        INPUT_COLLISION_REFUSAL,
+        None,
+    ), refused
+    assert after.stdout == "X\n", after
+    assert len(modal.sandboxes) == 1 and not modal.sandboxes[0].terminated
+
+
+def test_the_runners_reset_writes_no_input_beneath_a_directory_a_turn_left_at_mode_0(modal, executor):
+    """A turn removed the input ``d/x`` and left ``d`` at mode 0, which the runner, as root, still lists: the next
+    prepare records ``d`` and what it holds, nothing. Once the run removed ``d``, the runner's reset writes no ``d/x``,
+    which that prepare did not leave, so a later ``files`` entry takes ``d`` and the program runs."""
+    with executor.open_session() as session:
+        session.write_file("d/x", "X")
+        assert session.run("import os\nos.remove('d/x')\nos.chmod('d', 0)").ok
+        assert session.run("import os, shutil\nos.chmod('d', 0o700)\nshutil.rmtree('d')").ok
+        session.reset_to_prepared()
+        result = session.run("print(open('d').read())", files={"d": "F"})
+    assert result.stdout == "F\n", result
+    assert not modal.sandboxes[0].terminated
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["a-run-then-a-reset", "batch"])
+@pytest.mark.parametrize("spelling", ["x", "./x"])
+def test_the_runners_reset_writes_what_the_last_write_file_at_a_path_wrote(modal, executor, spelling, batched):
+    """Of two ``write_file`` calls at one path, the second under either spelling, the runner's reset writes again what
+    the second wrote once the run changed it: every test of a batch, and a read after the reset, find ``2``."""
+    with executor.open_session() as session:
+        session.write_file("x", "1")
+        session.write_file(spelling, "2")
+        if batched:
+            results = list(session.run_batch(READS_THEN_CHANGES_X, ["one", "two", "three"], timeout=10.0))
+            assert [result.stdout for result in results] == ["2\n"] * 3, results
+        else:
+            assert session.run(READS_THEN_CHANGES_X).stdout == "2\n"
+            session.reset_to_prepared()
+            assert session.read_file("x") == "2"
+    assert not modal.sandboxes[0].terminated
 
 
 def test_tree_nested_past_the_recursion_limit_is_removed(executor):

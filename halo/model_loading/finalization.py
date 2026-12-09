@@ -13,6 +13,7 @@ from halo.log import warn_once
 from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_attention
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
+from halo.model_loading.quantization_routes import get_quant_method
 from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
@@ -96,14 +97,6 @@ def _warn_on_torch_gated_backward(model: nn.Module) -> None:
             f"Triton {triton.__version__} miscompiles fla's gated chunk backward (chunk_bwd_kernel_dqkwg) "
             f"on SM90 (fla #640), so fla refuses it: {outcome} An image with Triton >= 3.7.1 restores the fused kernel.",
         )
-
-
-def get_quant_method(quantization_config) -> str | None:
-    """The ``quant_method`` a config's ``quantization_config`` names, as a ``config.json`` dict or a transformers
-    quantization config."""
-    if isinstance(quantization_config, dict):
-        return quantization_config.get("quant_method")
-    return getattr(quantization_config, "quant_method", None)
 
 
 def drop_dequantized_quantization_config(model: nn.Module) -> None:

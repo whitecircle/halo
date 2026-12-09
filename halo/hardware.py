@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # One `<id>:<controllers>:<path>` line per hierarchy (v2's has no controllers).
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
+PEAK_KEY_BY_DTYPE = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 
 
 def current_device() -> torch.device:
@@ -136,7 +137,6 @@ GPU_PEAK_FLOPS = {
         flops={"bf16": 366.5e12, "fp16": 366.5e12, "tf32": 183.0e12, "fp32": 91.6e12},
     ),
 }
-PEAK_KEY_BY_DTYPE = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 
 
 def _name_tokens(name_upper: str) -> tuple[str, ...]:

@@ -15,6 +15,7 @@ import halo.weight_sync.clients.sglang as sglang_module
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.transport import c10d_group
 from halo.weight_sync.transport.rendezvous import RendezvousListener
+from tests.common.fake_engines import SGLANG_NO_GROUP, SGLANG_NO_SESSION, engine_reply
 from tests.common.ports import free_port
 from tests.common.weight_sync import offline_client
 
@@ -295,7 +296,7 @@ def test_a_join_to_a_scheduler_parked_in_a_destroy_fails_within_the_cleanup_boun
         if path == client.SESSION_CLOSE_ENDPOINT:
             timeouts.append(timeout)
             raise requests.exceptions.ReadTimeout(path)
-        return SimpleNamespace(status_code=400)
+        return engine_reply(400, {"success": False, "message": SGLANG_NO_GROUP})
 
     monkeypatch.setattr(client, "request", request)
 
@@ -379,7 +380,11 @@ def test_init_registers_the_no_destroy_close_at_atexit(monkeypatch):
     monkeypatch.setattr(atexit, "register", lambda fn, *args, **kwargs: registered.append((fn, args, kwargs)))
     monkeypatch.setattr(client, "require_engine_world_size", lambda: 0)
     monkeypatch.setattr(client, "destroy_remote_group", lambda: None)
-    monkeypatch.setattr(client, "request", lambda method, path, **kwargs: None)
+    monkeypatch.setattr(
+        client,
+        "request",
+        lambda method, path, **kwargs: engine_reply(400, {"message": f"{SGLANG_NO_GROUP} {SGLANG_NO_SESSION}"}),
+    )
     monkeypatch.setattr(sglang_module, "build_weight_update_group", lambda **kwargs: (object(), None))
 
     client.init_communicator(device="cpu")

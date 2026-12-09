@@ -102,6 +102,11 @@ class _Tolerances:
     # A router's own pick: selecting on fp32 softmax probabilities rounds logits ~3e-8 apart to one probability and
     # breaks the tie by index, while a selection on anything but those logits misses by a top-k gap.
     router_own_pick_logit_abs: float = 1e-6
+    # How far a pinned PLE gate logit may sit from the bf16 reference's own, on the tiny Qwen4 and Flash-Next rows whose
+    # logits spread ~1. The expert-TP policy's land at most 0.016 from the bf16 reference's and 0.034 from the fp32
+    # one's (ep1: bitwise the bf16 reference's); a bf16 run re-rounded by one ulp per residual element, at most 0.039
+    # and 0.042 on CPU. A gate computed off another row or hidden state misses by the spread.
+    ple_gate_logit_abs: float = 0.1
 
     # EP layers vs stock MoE blocks pinned on the picks they dispatched (tests.common.routed_first_step), tiny bf16
     # Qwen3-MoE. CPU twin: outputs within 1.2e-2 rel L2, router and expert cos >= 0.9998, norm ratio within 0.6%. Two

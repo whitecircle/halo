@@ -96,11 +96,13 @@ def warn_unparallelized_reference(parallelism_config: ParallelismConfig, avoid: 
 
 
 def estimate_reference_bytes(model_config: ModelArguments, training_config) -> int:
-    """Bytes of the frozen reference at the run dtype, from a config-only meta shell: no weight is read."""
+    """Bytes of the frozen reference at the run dtype, from a config-only meta shell: no weight is read. The shell
+    takes the family patches the load applies, so an external table, which stays in host memory, counts nothing."""
     dtype = resolve_training_dtype(training_config)
     name = model_config.model_name_or_path
     revision = getattr(model_config, "model_revision", None)
     config = resolve_build_config(name, revision=revision, trust_remote_code=model_config.trust_remote_code)
+    apply_family_patches(config, None)
     return config_only_parameter_bytes(
         resolve_auto_model_class(config),
         config,

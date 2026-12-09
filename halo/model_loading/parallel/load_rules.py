@@ -19,14 +19,12 @@ from halo.distributed.tensor_parallel.parallelize_attention import (
     validate_tp_head_divisibility,
 )
 from halo.env import is_accelerate_launch
+from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
-from halo.model_loading.parallel.frozen_experts import (
-    reject_frozen_expert_lora,
-    reject_frozen_experts_family,
-    reject_packed_release_without_frozen_experts,
-)
+from halo.model_loading.parallel.frozen_experts import reject_frozen_expert_lora, reject_frozen_experts_family
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.tp import uses_attention_only_tp
+from halo.model_loading.quantization_routes import reject_undecodable_quantization
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, reject_trainable_sinks_without_sinks, uses_gpt_oss_sinks
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.introspection.config_access import text_config
@@ -38,6 +36,16 @@ from halo.models.moe.config_fields import (
     resolve_expert_ffn_width,
 )
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
+
+# A config.json transformers' own save wrote for a remote-code class that declares no model_type carries none.
+_UNTYPED_CONFIG_REMEDY = (
+    "If it was saved from a family Halo supports, write that release's model_type into its config.json (Halo's own "
+    "saves write it)"
+)
+
+
+def _untyped_config_cause(model_config) -> str:
+    return f"this {type(model_config).__name__}'s config.json names no model_type, so no Halo family spec claims it"
 
 
 def _divisors_up_to(value: int, ceiling: int) -> list[int]:
@@ -111,7 +119,7 @@ def reject_unsupported_model(
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
-        reject_packed_release_without_frozen_experts(model_config)
+        reject_undecodable_quantization(None, config=model_config)
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:
@@ -201,6 +209,11 @@ def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_exper
     axes = f"expert_parallel_size={pc.ep_size}, expert_tensor_parallel_size={pc.expert_tp_size}"
     model_type = model_config.model_type
     if not wraps_experts:
+        if has_routed_experts(model_config) and not model_type:
+            raise ValueError(
+                f"Expert Parallelism ({axes}) needs a family EP layer, and {_untyped_config_cause(model_config)}, "
+                f"so its stock experts would stay replicated. {_UNTYPED_CONFIG_REMEDY}; else set both sizes to 1."
+            )
         if has_routed_experts(model_config):
             raise ValueError(
                 f"Expert Parallelism ({axes}) needs a family EP layer, and {model_type!r} is a MoE with no Halo family "
@@ -208,8 +221,8 @@ def reject_ep_without_family(pc: ParallelismConfig, model_config, *, wraps_exper
                 f"(agent-docs/models/adding-a-model.md)."
             )
         raise ValueError(
-            f"Expert Parallelism ({axes}) needs routed experts, and {model_type!r} is a dense model. Set both sizes "
-            f"to 1; a dense model scales with data, tensor or context parallelism."
+            f"Expert Parallelism ({axes}) needs routed experts, and {model_type or type(model_config).__name__!r} is "
+            f"a dense model. Set both sizes to 1; a dense model scales with data, tensor or context parallelism."
         )
     spec = find_moe_family_spec_for_config(model_config)
     if spec.ep_layer_needs_remote_code and not is_remote_code_class(type(model_config)):
@@ -230,6 +243,31 @@ def reject_remote_composite(model_config) -> None:
         f"trust_remote_code loaded {model_config.model_type!r} through the release's own modeling file, which cannot "
         f"train here: {spec.remote_composite_refusal}. Set trust_remote_code: false to load transformers' classes, "
         f"which read the same checkpoint, or text_only_model: true."
+    )
+
+
+def _reject_lowp_experts_without_ep_layers(lowp: LowpSpec, model_config, *, wraps_experts: bool) -> None:
+    """Refuse ``lowp_apply_moe_experts`` on a MoE no EP layer wraps, as only an EP layer quantizes routed experts: they
+    would train in bf16 under a low ``lowp_precision`` with nothing to tell."""
+    if not (lowp.apply_moe_experts and has_routed_experts(model_config)) or wraps_experts:
+        return
+    dense_alone = "lowp_apply_moe_experts: false to take low precision on the dense MLP and shared-expert projections"
+    model_type = model_config.model_type
+    if find_moe_family_spec_for_config(model_config) is not None:
+        cause = (
+            f"with expert_parallel_size and expert_tensor_parallel_size both 1 and use_grouped_gemm: false, this run "
+            f"builds none for {model_type!r}"
+        )
+        remedy = f"Set use_grouped_gemm: true (under torchrun) to quantize the experts, or {dense_alone} alone"
+    elif model_type:
+        cause = f"no Halo family spec gives {model_type!r} one"
+        remedy = f"Set lowp_precision: bf16, or {dense_alone} where the model holds them outside its experts"
+    else:
+        cause = f"{_untyped_config_cause(model_config)} and none gives it one"
+        remedy = f"{_UNTYPED_CONFIG_REMEDY}; else set lowp_precision: bf16"
+    raise ValueError(
+        f"lowp_apply_moe_experts runs lowp_precision={lowp.precision!r} inside the EP layers that wrap a MoE's routed "
+        f"experts, and {cause}: the experts would train in bf16. {remedy}."
     )
 
 
@@ -278,6 +316,7 @@ def reject_unsupported_load(
                 "lowp_precision requires bf16/fp32 master weights, but dtype=float16. "
                 "Set bf16 (the toolkit default) — low precision affects only the GEMM operands."
             )
+        _reject_lowp_experts_without_ep_layers(pc.lowp, model_config, wraps_experts=wraps_experts)
     if init_from_scratch and pc.is_cp_mode and uses_gpt_oss_sinks(model_config):
         # Reached only with reset_sinks: true: reject_unsupported_model refuses live sinks under CP.
         raise ValueError(

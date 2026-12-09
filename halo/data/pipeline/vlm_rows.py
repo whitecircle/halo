@@ -6,8 +6,8 @@ from typing import Any
 
 import datasets
 from datasets.features import Json
-from PIL import Image
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -23,6 +23,8 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    ConversationImage,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_training_text,
     vlm_row_template_kwargs,
@@ -92,13 +94,15 @@ def build_vlm_history(
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
-    non-JSON string raises as a malformed column."""
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
+    """The history and images :func:`extract_conversation_images` makes of the conversation, its placeholders filled
+    from ``images`` (:func:`normalize_vlm_conversation`). An empty conversation passes through; ``None`` or a non-JSON
+    string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
     if conversation is None or isinstance(conversation, str):
         raise ValueError(
-            f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
+            f"The conversation column holds {conversation!r}, which is no message list and no JSON text of one. Store "
+            f"each row's conversation as a list of role/content messages, or as the JSON text of such a list."
         )
 
     return extract_conversation_images(
@@ -116,8 +120,8 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
-    ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
+    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         history, images = build_vlm_history(
@@ -135,7 +139,7 @@ def build_vlm_row_processor(
 
         return {
             "history": history,
-            "images": images,
+            "images": encode_conversation_images(images),
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -173,8 +177,9 @@ def _filter_vlm_over_length(
     measured_history: _MeasuredHistory | None,
     eos_token_ids: frozenset[int],
 ):
-    """Drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the collator being the
-    exact backstop. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
+    """COLLECTIVE: drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the
+    collator being the exact backstop. Raises on every rank where any rank's rows were all dropped, since a presharded
+    corpus counts per rank."""
 
     def fits(row) -> bool:
         # The collator's own render, template variables and the closed last turn included, so the filter measures the
@@ -225,6 +230,7 @@ def prepare_vlm_dataset(
         )
     # The processor's own template renders these rows, which may not be the one its tokenizer was probed on.
     reject_unrendered_reasoning_effort(processor, args.reasoning_effort_field)
+    warn_if_reply_misses_generation_prompt(processor)
     # Here, not per script: every consumer would otherwise train text-only on a mistyped column in silence.
     if args.images_field:
         reject_missing_render_column(ds, str(args.dataset), "images_field", args.images_field)
@@ -252,6 +258,7 @@ def prepare_vlm_dataset(
             desc=desc,
             cache_key_extras=cache_key_extras,
             features=datasets.Features({**passed, **vlm_map_features()}),
+            decode_images=False,
         )[name]
     return _filter_vlm_over_length(
         datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids

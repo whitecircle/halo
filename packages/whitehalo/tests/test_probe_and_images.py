@@ -112,14 +112,17 @@ def test_parse_findmnt_selects_largest_qualifying_local_volume() -> None:
 
 
 def test_discover_scratch_policies(tmp_path: Path) -> None:
-    assert discover_scratch_volume(NoScratch()) is None
-    explicit = discover_scratch_volume(ExplicitScratch(path=tmp_path))
+    assert discover_scratch_volume(NoScratch(), cwd=tmp_path) is None
+    explicit = discover_scratch_volume(ExplicitScratch(path=tmp_path), cwd=Path("/"))
     assert explicit is not None and explicit.mount_point == tmp_path.resolve()
+    (tmp_path / "scratch").mkdir()
+    relative = discover_scratch_volume(ExplicitScratch(path=Path("scratch")), cwd=tmp_path)
+    assert relative is not None and relative.mount_point == (tmp_path / "scratch").resolve()
 
     with pytest.raises(ScratchUnavailableError):
-        discover_scratch_volume(ExplicitScratch(path=tmp_path / "does-not-exist"))
+        discover_scratch_volume(ExplicitScratch(path=tmp_path / "does-not-exist"), cwd=tmp_path)
 
-    from_env = discover_scratch_volume(AutoScratch(), env={"HALO_SCRATCH": str(tmp_path)})
+    from_env = discover_scratch_volume(AutoScratch(), cwd=tmp_path, env={"HALO_SCRATCH": str(tmp_path)})
     assert from_env is not None and from_env.mount_point == tmp_path.resolve()
 
 

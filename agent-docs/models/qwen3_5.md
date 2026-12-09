@@ -28,9 +28,9 @@ A gated delta-rule recurrent attention with a sequence-axis causal Conv1d on the
 
 The imports reach the layer through transformers' hub-kernel funnel, whose package resolution attribute-walks a bare package import. `fla` exports nothing at root, so upstream alone silently captures the torch scan, far slower than the kernel.
 
-`halo/kernels/hub_kernel_dispatch.py` imports the mapped submodule chain before decoration so the real kernel is captured, and warns when a capture still lands on the torch body with its package installed. That warning in a training log means the layer runs the slow torch scan. It sends a CPU call to the torch body, and the `halo` package init re-decorates through it whatever a modeling module imported before `halo` already bound. So import order does not decide which path a forward takes. GLM-5-Next's fla-backed KDA ops go through the same funnel and repair.
+`halo/kernels/hub_kernel_dispatch.py` imports the mapped submodule chain before decoration so the real kernel is captured, and warns when a capture still lands on the torch body with its package installed. That warning in a training log means the layer runs the slow torch scan. transformers sends a CPU call to the torch body but refuses one that carries packed documents (`seq_idx`, `cu_seqlens`), so the dispatch runs such a call of the causal conv and of fla's chunked scans per document, and the `halo` package init re-decorates through it whatever a modeling module imported before `halo` already bound. So import order does not decide which path a forward takes. GLM-5-Next's fla-backed KDA ops go through the same funnel and repair. With `USE_HUB_KERNELS` off, as the image sets it, the same init gives the modeling modules imported after it plain decorators, and a module imported before it keeps `kernels`' own. Those turn each decorated function into a module and wrap each listed layer's forward, so every layer forward does extra host work. Only `kernelize` reads the wrappers, and that setting refuses it.
 
-transformers 5.24 passes the gated delta rule the model's `linear_num_key_heads` query/key heads for `linear_num_value_heads` value heads and leaves the grouping to the kernel, which fla does from 0.5.0. fla 0.4 indexes key and decay by the value head and reads past them (a forward off by orders of magnitude, NaN gradients on key, decay and beta), so the pin's floor is 0.6.0.
+transformers 5.26 passes the gated delta rule the model's `linear_num_key_heads` query/key heads for `linear_num_value_heads` value heads and leaves the grouping to the kernel, which fla does from 0.5.0. fla 0.4 indexes key and decay by the value head and reads past them (a forward off by orders of magnitude, NaN gradients on key, decay and beta), so the pin's floor is 0.6.0.
 
 On Blackwell fla autotunes the delta rule's state kernel (`chunk_gated_delta_rule_fwd_kernel_h_blockdim64`, shared by the gated delta rule and KDA) only over its `num_warps=2` configs. That holds whether the kernel is reached through this funnel or through a remote-code module's own `fla` import. Under the image's Triton 3.6 its `num_warps=4` configs give run-to-run different, at some positions wrong, outputs and gradients on packed (`cu_seqlens`) rows, and on B300 also on larger unpacked batches. `tests/gpu/kernels/test_fla_blackwell_autotune.py` pins the restriction, with a `num_warps=4` control that must still miss.
 
@@ -113,7 +113,7 @@ The validator refuses MoE GatedDeltaNet and unclaimed linear-attention layers. D
 
 Attention-only TP covers the MoE: `Qwen3_5MoeAttention` is in the TP accept-list, and the MoE block is skipped because EP owns it. The double-width `q_proj` shards colwise: the split is per head, so each head keeps its full `head_dim * 2` (query + gate) on one rank.
 
-Only the full-attention layers shard there: the linear-attention layers stay replicated on every rank, so the per-rank footprint falls by far less than `1/tp_size` (the TP path warns). A dense checkpoint takes HF-native `tp_plan="auto"`, whose plan also shards the MLP ([Tensor Parallelism](../parallelism/tensor-parallelism.md#supported-models)). Its five linear-attention projections are `colwise_gather_output` (transformers 5.24.1): their matmuls shard, but every rank all-gathers each output, so on the linear-attention layers (3 of every 4) the causal conv and the delta rule, with their activations, run full-width on every rank, behind five all-gathers per layer. Where a dense Qwen3.5/3.6 model fits under FSDP2, prefer FSDP2 to TP.
+Only the full-attention layers shard there: the linear-attention layers stay replicated on every rank, so the per-rank footprint falls by far less than `1/tp_size` (the TP path warns). A dense checkpoint takes HF-native `tp_plan="auto"`, whose plan also shards the MLP ([Tensor Parallelism](../parallelism/tensor-parallelism.md#supported-models)). Its five linear-attention projections are `colwise_gather_output` (transformers 5.26.0): their matmuls shard, but every rank all-gathers each output, so on the linear-attention layers (3 of every 4) the causal conv and the delta rule, with their activations, run full-width on every rank, behind five all-gathers per layer. Where a dense Qwen3.5/3.6 model fits under FSDP2, prefer FSDP2 to TP.
 
 ETP is supported: the routed experts use the fused-GLU contiguous-halves layout, so `_init_fused_glu_params` splits the halves before sharding and stores `gate_proj` / `up_proj` / `down_proj` separately when `expert_tp_size > 1`. The sigmoid-gated shared expert stays replicated. See the [ETP guide](../parallelism/expert-tensor-parallelism.md#limitations).
 
@@ -141,14 +141,14 @@ The family also carries the per-method canonical examples: Qwen3.5-9B (dense) fo
 
 ## Qwen3.8-27B
 
-`Qwen/Qwen3.8-27B` is a dense `qwen3_5` checkpoint (`Qwen3_5ForConditionalGeneration`: 64 layers, hidden 5120, one MTP layer) and loads through the dense Qwen3.5 path unchanged; its `output_gate_type: swish` is the SiLU gate the Qwen3.5 classes hard-code. No recipe ships for it, and no GPU run has trained it.
+`Qwen/Qwen3.8-27B` is a dense `qwen3_5` checkpoint (`Qwen3_5ForConditionalGeneration`: 64 layers, hidden 5120, one MTP layer) and loads through the dense Qwen3.5 path unchanged; its `output_gate_type: swish` is the SiLU gate the Qwen3.5 classes hard-code. No SFT recipe ships for it; env GRPO runs `examples/grpo/environmental/qwen3_5/vllm/qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml`, six trainer GPUs against two MTP-drafting servers, since the dense 27B's update, not its generation, bounds the step.
 
 Its hub chat template, which Qwen3.8-Flash-Next shares:
 
 - With thinking on (the default), `reasoning_effort` must be `xhigh` (the default), `medium` or `low`; any other value raises `TemplateError`, so online GRPO's `reasoning_effort: high`, or `random`, which can draw it, fails the render. `xhigh` and `low` add a reasoning-effort system turn.
 - `preserve_thinking` defaults to true: every assistant turn renders a `<think>` block, empty when the message carries no `reasoning_content`.
 
-Pin a Halo template with `force_chat_template` where those renders are not the training target, as the shipped SFT configs do.
+Pin a Halo template with `force_chat_template` where those renders are not the training target, as the Qwen3.8-27B env GRPO recipe does.
 
 ## Qwen3.8-2.4T-A95B
 
@@ -182,10 +182,9 @@ Qwen3.5-2B included, whose hub template thinks only when it is true: vLLM derive
 
 A Qwen3.8-27B run pins `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`: its hub template cut to text-only tool use,
 with the hub's own effort lines and levels ([Qwen3.8-27B](#qwen38-27b)), `enable_thinking` and `preserve_thinking`,
-except that under `preserve_thinking: false` a turn carrying no reasoning renders no block, where the hub renders an
-empty one after the last user query. An environment level of `low` or `medium` runs, and no level reads as `xhigh`;
-`high` fails the render, so `random`, which can draw it, is refused at startup. With thinking off the template states
-no level, so a thinking-off run takes a single one.
+except that `high` renders as the hub's `xhigh`, and under `preserve_thinking: false` a turn carrying no reasoning
+renders no block, where the hub renders an empty one after the last user query. Every environment level runs,
+`random` included. With thinking off the template states no level, so a thinking-off run takes a single one.
 
 Both serve like the Qwen3.6 file, with the family's tool parser
 ([Rollout Servers](../infrastructure/rollout-servers.md#running-it)).

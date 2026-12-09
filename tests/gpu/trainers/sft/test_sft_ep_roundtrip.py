@@ -5,6 +5,7 @@ The reloaded plain HF model's loss must match the EP model's post-training loss 
 """
 
 import argparse
+import json
 import os
 
 import torch
@@ -34,6 +35,7 @@ from tests.common.models import (
     TINY_STEP3P7_CONFIG,
 )
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_QWEN4_MOE_TEXT_CONFIG
 
 _STEP3P7_SPARSE_LAYERS = [i for i, kind in enumerate(TINY_STEP3P7_CONFIG["mlp_layer_types"]) if kind == "sparse"]
 _STEP3P7_HUB_MOE_KEYS = {
@@ -225,10 +227,8 @@ class Qwen3NextRoundTrip(EPSftRoundTrip):
         }
 
 
-class Qwen4ExpRoundTrip(EPSftRoundTrip):
-    family = "qwen4_exp_text"
+class _FlashNextChecks:
     ep_layer_cls = EPQwen4ExpMoELayer
-    num_ep_layers = TINY_QWEN4_EXP_CONFIG["num_hidden_layers"]
 
     def after_load(self, model, ep_layers):
         tables = [table for _, table in named_external_tables(model)]
@@ -252,6 +252,26 @@ class Qwen4ExpRoundTrip(EPSftRoundTrip):
                 f"model.layers.{i}.mlp.experts.gate_up_proj" in written for i in range(self.num_ep_layers)
             ),
             "no_run_stamp_in_config": EXTERNAL_TABLES_STAMP not in config,
+        }
+
+
+class Qwen4ExpRoundTrip(_FlashNextChecks, EPSftRoundTrip):
+    family = "qwen4_exp_text"
+    num_ep_layers = TINY_QWEN4_EXP_CONFIG["num_hidden_layers"]
+
+
+class Qwen4MoeRoundTrip(_FlashNextChecks, EPSftRoundTrip):
+    """Qwen4's spelling of the same classes, whose export keeps the released text schema."""
+
+    family = "qwen4_moe_text"
+    num_ep_layers = TINY_QWEN4_MOE_TEXT_CONFIG["num_hidden_layers"]
+
+    def after_save(self, ep_layers, base_dir, save_dir):
+        with open(os.path.join(save_dir, "config.json")) as handle:
+            config = json.load(handle)
+        return super().after_save(ep_layers, base_dir, save_dir) | {
+            "export_spells_the_released_text_schema": (config.get("model_type"), config.get("architectures"))
+            == ("qwen4_moe_text", ["Qwen4MoeForCausalLM"]),
         }
 
 

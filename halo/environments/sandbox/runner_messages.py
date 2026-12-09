@@ -7,6 +7,10 @@ from dataclasses import dataclass, fields, is_dataclass
 from halo.environments.sandbox.limits import Limits
 from halo.environments.sandbox.workspace import PreparedEntry
 
+# The key that marks a JSON object as a message. `env` and a prepared directory's `xattrs`, whose names all carry a
+# namespace prefix, are the only plain mappings a message carries.
+MESSAGE = "message"
+
 
 @dataclass(frozen=True)
 class Command:
@@ -48,8 +52,8 @@ class ListFiles:
 
 @dataclass(frozen=True)
 class Reset:
-    """Return the working directory to ``prepared`` before the operation, writing again each of ``inputs`` that a
-    run changed."""
+    """Return the working directory to ``prepared`` before the operation, with ``inputs`` (named by normalized path)
+    the ``write_file`` inputs :meth:`~halo.environments.sandbox.workspace.Workspace.reset_to` may write again."""
 
     prepared: list[PreparedEntry]
     inputs: list[SourceFile]
@@ -133,10 +137,6 @@ MESSAGES = {
         Reply,
     )
 }
-
-# The key that marks a JSON object as a message. `env` and a prepared directory's `xattrs`, whose names all carry a
-# namespace prefix, are the only plain mappings a message carries.
-MESSAGE = "message"
 
 
 def encode(message) -> str:

@@ -1,6 +1,6 @@
 [project]
 name = "halo"
-version = "1.3.0"
+version = "1.3.1"
 description = "Halo is an open-source framework built by White Circle for training large language and multimodal models."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -30,7 +30,8 @@ dependencies = [
     "flash-linear-attention>=0.6.0,<0.7.0",  # DeltaNet kernels for Qwen3.5 hybrid attention
     "gradio>=6.15.1,<7.0.0",
     "gram-newton-schulz",
-    "huggingface-hub>=1.0.0,<2.0.0",
+    "huggingface-hub>=2.5.0,<3.0.0",
+    "kernels>=0.19.1,<0.20.0",  # halo/kernels/hub_kernel_dispatch.py reads its wrappers' closures (pre-1.0 API)
     "liger-kernel>=0.8.4,<0.9.0",
     "mcp>=1.30.0,<2.0.0",
     "multiprocess>=0.70.19,<0.71.0",  # datasets' pool pickler; coordinated_map pickles a map callable once with it
@@ -47,7 +48,7 @@ dependencies = [
     "tokenizers>=0.23.1,<0.24.0",
     "torch>=2.11.0,<2.12.0",
     "torchvision>=0.26.0,<0.27.0",  # transformers fast image processors (VLM training); the Dockerfile drops the NGC copy and reinstalls the locked one
-    "transformers>=5.24.1,<5.25.0",
+    "transformers>=5.26.0,<5.27.0",
     "trl>=1.14.2,<1.15.0",
     "typer>=0.25.1,<0.26.0",
     "wandb>=0.25.0,<0.26.0",

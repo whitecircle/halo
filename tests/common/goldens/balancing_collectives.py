@@ -10,6 +10,7 @@ import logging
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import torch
 from transformers import TrainerCallback
@@ -26,7 +27,7 @@ from tests.common.parallelism import make_parallelism_config
 
 GOLDEN_PATH = Path(__file__).with_suffix(".json")
 WORLD_SIZE = 2
-MODES = ("auto", "aux_loss", "bias_update", "bias_update_transient", "none")
+MODES = tuple(sorted(get_args(moe_balancing.BalancingMode)))
 # So the trace shows the period reaching MoE load callbacks.
 LOGGING_STEPS = 5
 _CALLBACK_SETTINGS = ("topk", "enable_router_logits", "update_rate", "exclude_last_slot", "log_every_n_steps")

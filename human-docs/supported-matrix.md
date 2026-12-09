@@ -1,7 +1,7 @@
 # Supported matrix
 
-What runs, what does not, and what has been validated. The code is the source of
-truth; where a recipe disagrees with this page, this page wins.
+The code is the source of truth; where a recipe disagrees with this page, this
+page wins.
 
 ## Runtime
 
@@ -9,11 +9,14 @@ truth; where a recipe disagrees with this page, this page wins.
 | --- | --- |
 | Python | 3.12, installed with uv into the system interpreter |
 | PyTorch | 2.11.0, `cu130` wheel (CUDA 13.2 toolkit) |
-| Transformers | 5.24.1 |
+| Transformers | 5.26.0 |
 | TRL | 1.14.2 |
 | Accelerate | 1.11.0 |
 | PEFT | 0.22.0 |
-| sentence-transformers | 6.1.0 |
+| sentence-transformers | 6.3.0 |
+| huggingface-hub | 2.5.0 |
+| datasets | 5.2.0 |
+| kernels | 0.19.1; the image sets `USE_HUB_KERNELS=NO`, so a stock `from_pretrained` does not kernelize the model ([Docker](../agent-docs/infrastructure/docker.md#baked-in-environment-variables) ↗) |
 | Liger Kernel | 0.8.4 |
 | Flash Attention 4 | 4.0.0b37 (beta), Blackwell image only |
 | flash-linear-attention | 0.6.0 |
@@ -46,7 +49,7 @@ which no FlashAttention build runs on), except:
 | Gemma 4 | SDPA, with FlexAttention on sliding-window layers; no flash path |
 | PaliGemma / PaliGemma 2 | SDPA / `flex_attention`; a pinned flash label falls back with a warning |
 | GLM-5 Next, Step-3.7 Flash, Inkling | SDPA, chosen automatically |
-| Qwen3.8-Flash-Next | SDPA, with Halo's block-sparse kernel on the sparse layers where it can run; `full_determinism` or `HALO_QSA_KERNEL=off` takes the tiled path |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | SDPA, with Halo's block-sparse kernel on the sparse layers where it can run; `full_determinism` or `HALO_QSA_KERNEL=off` takes the tiled path |
 | DeepSeek-V4 | eager only |
 | Inkling 2 | `inkling2_relative_flex` on CUDA, chosen automatically; eager on CPU or when you pin `attn_implementation: eager` |
 | Laguna with `trust_remote_code: true` | SDPA, and a flash pin is refused |
@@ -98,13 +101,13 @@ uses vLLM by default; `rollout_backend: sglang` switches engines. The engines
 differ in which families they can take an online weight update for. The scripts
 refuse an unsupported pair at startup, naming the family and the reason.
 
-The last column is what passed on Halo 1.2.0 (1.3.0rc2 where a row says so): async GRPO, full fine-tuning on
-a real checkpoint, on one 8× B300 node with a TP=1 server, unless it says
-otherwise. `ep1` is `expert_parallel_size: 1` on the EP layers, `tp2` is
+The last column is what passed on Halo 1.2.0, or on the later version or image a
+row names: async GRPO, full fine-tuning on a real checkpoint, on one 8× B300 node
+with a TP=1 server, unless it says otherwise. `ep1` is `expert_parallel_size: 1` on the EP layers, `tp2` is
 `tensor_parallel_size: 2`, ETP2 is `expert_tensor_parallel_size: 2`, DP2 is two
 data-parallel replicas, and replay is `routing_replay: rollout`.
 
-| Family | vLLM 0.32.0 | SGLang 0.5.22 | Replay | Ran on 1.2.0 |
+| Family | vLLM 0.32.0 | SGLang 0.5.22 | Replay | What ran |
 | --- | :---: | :---: | :---: | --- |
 | Dense families | Yes | Yes | No, MoE only | vLLM: online GRPO, SDPG and async GRPO on Qwen3-0.6B. SGLang: a weight push on Qwen3-0.6B, no training loop |
 | GPT-OSS | Yes | Yes | Yes | `unsloth/gpt-oss-20b-BF16`. SGLang: every SGLang mode marked Ran below. vLLM: `ep4`, `ep2` with `tp2` or ETP2, `tp2` and `ep2` at DP2, HSDP, online GRPO at `ep2` |
@@ -119,6 +122,7 @@ data-parallel replicas, and replay is `routing_replay: rollout`.
 | Mistral4, Zaya, DeepSeek-V4, Ling 3.0 and Ring's linear checkpoints | No | No | No | |
 | GLM-5 Next | Yes | Yes | Not run | Not run: the weight-push test has rows for a tiny GLM-5 Next checkpoint on both engines, and none has run against a live server |
 | Qwen3.8-Flash-Next | Yes | Yes, from this repo's image only | Not run | On 1.3.0rc2, tiny composite checkpoints on both engines at two ranks: an exact weight push. No GRPO run on the release checkpoint |
+| Qwen4-35B-A3B | Online and environment GRPO on the text tower only, from this repo's image, experimental | Environment GRPO on the text tower only, from this repo's image, experimental | vLLM | On the 1.3.1 candidate, LoRA on the release with one server at TP=1. vLLM: environment GRPO at `ep1` and under both replay modes at `ep1` and `ep2`, the shipped recipe for 24 steps (15 with a gradient) and under a thinking budget for 8 steps; online GRPO at `ep2` and its recipe with a resume. SGLang: environment GRPO at `ep1` and its recipe with a resume. Both: an exact weight push of a tiny composite at two ranks. SGLang refuses replay and an answer cap; adapter sync and a server on more than one GPU are refused on both engines ([vLLM](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗, [SGLang](../agent-docs/models/qwen4_exp.md#environment-grpo-on-sglang) ↗) |
 | Inkling 2 | Adapter sync only, from `halo:vllm-0.34.0rc1.dev1133` | No | No | Inkling-2-Small on this image, 4× B300, two GPUs training at `ep2` and two serving at TP=2: async GRPO through `rollout_adapter_sync`, attention LoRA and LoRA on `o_proj` with the routed experts, 16 rounds each; 5 steps per run carried gradients ([Inkling 2](../agent-docs/models/inkling2.md#measured) ↗). No weight push and no online GRPO |
 | Inkling-2-Mini | No: its spec lists no adapter-sync backend, as no engine run has served it | No | No | |
 | Inkling, Qwen3-Next, Cohere2 MoE, Nemotron-H | No | No (no online RL at all) | No | |
@@ -133,8 +137,12 @@ ports, weight sync and adapter sync: [Rollout Servers](rollout-servers.md). `rou
 
 A push of unchanged weights leaves the served log-probs bit-identical on every
 family that syncs except GLM-5 Next, on each engine that takes it (MoE at `ep1`
-and `ep2`, Qwen3.8-Flash-Next at `ep2`). Trainer
-and engine still disagree on identical weights. bf16 routing flips carry part of that
+and `ep2`, Qwen3.8-Flash-Next at `ep2`). On SGLang, Qwen4-35B-A3B's release is the exception
+past its 2,048-key sparse-attention budget: there the server does not repeat its own
+log-probs, so an unchanged push moves them about as much as a plain repeat does. This repo's
+vLLM image sorts that selection, so on vLLM the push is exact.
+
+Trainer and engine still disagree on identical weights. bf16 routing flips carry part of that
 gap, and how much varies by family. On vLLM at `ep1`, before any update, one run per
 arm, `routing_replay: rollout` lowers the mean gap about 1.9× on gpt-oss-20b, 2.5× on
 Qwen3.6-35B-A3B and 1.2× on GLM-4.7-Flash, and `recompute` stays level with no replay.
@@ -231,6 +239,7 @@ advanced parallelism. What each family is for:
 | Qwen3.5 / Qwen3.6 MoE | Yes | Yes | No | Yes | Yes | TP up to 2; the MoE-VL checkpoints train with EP; PP takes the text tower, with `moe_balancing: none` |
 | Qwen3-Next | Yes | Yes | No | No | No | tiny models only |
 | Qwen3.8-Flash-Next | Yes | Yes | No | No | Yes | experimental, text rows: EP8 ran the LoRA and full fine-tuning recipes on the whole text tower (14 steps each), PP ran the whole text tower for 13 steps with checkpointing on, the rest runs on tiny models; full fine-tuning or LoRA; PP takes the text tower, full fine-tuning with `moe_balancing: none`; the 95 GiB n-gram table stays in host memory; `expert_parallel_size: 1` loads about 235 GiB on every GPU ([details](../agent-docs/models/qwen4_exp.md) ↗) |
+| Qwen4-35B-A3B | Yes | Yes | No | No | Yes | experimental; text rows set `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`, and image rows train the whole model, with no PP ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗); EP8 ran the LoRA and full fine-tuning recipes on one node (30 steps each, with a resume) and the one-GPU LoRA recipe ran 10 steps, the rest runs on tiny models; ETP has run on tiny models only; PP takes the text tower, full fine-tuning with `moe_balancing: none`, on tiny models only; the 38 GiB n-gram table stays in host memory; a DPO or KTO reference, a distillation teacher and a KL reference load the whole model beside the policy, run on tiny models and, for DPO, at EP8 on the release; environment and online GRPO run against this repo's vLLM image, and environment GRPO against its SGLang image ([details](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗) |
 | GPT-OSS | Yes | Yes | Yes | Yes | Yes | trainable attention sinks |
 | GLM-4 MoE Lite | Yes | Yes | Yes | Yes | Yes | PP on tiny models only |
 | Laguna S / XS 2.1 | Yes | Yes | No | No | Yes | ETP and PP on tiny models only; on SDPA, so use `packing`, not `padding_free` |
@@ -260,10 +269,10 @@ mode: the [model pages](../agent-docs/models/README.md) ↗.
 
 | Feature | Status |
 | --- | --- |
-| LoRA | supported under FSDP/DP, EP, CP and pure ETP; pure TP with DP=1 supports native PEFT LoRA for dense SFT only. EP+TP, PP and hybrid CP reject adapters; expert-projection adapters are also refused when `expert_tensor_parallel_size > 1`. LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash and Inkling-2-Small (over its frozen quantized experts) and, for a few steps or one, Qwen3.8-Flash-Next and Step-3.7 Flash's experts. The other families' LoRA ran on tiny models. |
+| LoRA | supported under FSDP/DP, EP, CP and pure ETP; pure TP with DP=1 supports native PEFT LoRA for dense SFT only. EP+TP, PP and hybrid CP reject adapters; expert-projection adapters are also refused when `expert_tensor_parallel_size > 1`. LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Qwen4-35B-A3B and Inkling-2-Small (over its frozen quantized experts) and, for a few steps or one, Qwen3.8-Flash-Next and Step-3.7 Flash's experts. The other families' LoRA ran on tiny models. |
 | QLoRA | DDP, FSDP and non-hybrid CP only, with the 4-bit base replicated; ran on dense Qwen3 and on gpt-oss-20b with stock experts; rejected by both online RL methods and by offline GRPO under CP |
 | Adapter merge | `halo run merge-peft-adapters` writes a standalone checkpoint, native EP expert LoRA included (on GPT-OSS: a BF16 base); `merge_expert_lora_on_save: true` merges at save time instead. An adapter on Inkling 2's packed experts has no merged export; `halo run export-engine-adapter` writes a saved adapter as the directory a rollout server loads ([Checkpoints](checkpoints.md#serving-the-result)) |
-| FP8 / FP4 MoE QAT and export | experimental: simulated backend for QAT, `quantize-to-lowp` for export; `--export_format compressed-tensors` writes the layout vLLM 0.32.0 serves, per-expert MoE layouts only; `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, SFT only, no expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗) |
+| FP8 / FP4 MoE QAT and export | experimental: simulated backend for QAT, `quantize-to-lowp` for export; `--export_format compressed-tensors` writes the layout vLLM 0.32.0's compressed-tensors loader reads, for dense models and MoE checkpoints that store one tensor per gated expert (fused-expert families and Nemotron-H's gateless experts are refused); `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, SFT only, no expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗) |
 | FP8 rollouts (`rollout_weight_precision: fp8_block`) | online GRPO on vLLM and async GRPO on either engine, on Qwen3.5/3.6 MoE only; ran on Qwen3.5-35B-A3B; refused beside adapter sync and QLoRA ([FP8 rollouts](../agent-docs/infrastructure/rollout-servers.md#fp8-rollouts) ↗) |
 | Muon, FlashAdamW | supported optimizer options, except under PP |
 | HuggingFace, local and `s3://` datasets | supported; offline tokenize, pack and shard with `halo run prepare-dataset` |

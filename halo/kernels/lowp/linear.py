@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from halo.kernels.fp32_matmul import to_autocast_dtype
 from halo.kernels.lowp.quantization import fake_quant
 from halo.kernels.lowp.spec import QuantFormat
 
@@ -16,8 +17,10 @@ DENSE_CONTRACTION_AXIS = -1
 
 
 def _fake_quant_contraction_axis(t: torch.Tensor, quant_format: QuantFormat) -> torch.Tensor:
-    """Shard-local for a DTensor, as a TP placement leaves the axis whole or splits it on block boundaries, so
-    quantizing the shard is bit-identical and skips DTensor dispatch, which has no rule for fp4's ``bucketize``."""
+    """Shard-local for a DTensor, as a TP placement leaves the axis whole or splits it on block boundaries: the MX
+    formats quantize a shard bit-identically, and nvfp4, whose global scale is the shard's, while each block keeps the
+    bound :func:`~halo.kernels.lowp.quantization.nvfp4_global_scale` states. It skips DTensor dispatch, which has no
+    rule for fp4's ``bucketize``."""
     if isinstance(t, DTensor):
         local = fake_quant(t.to_local(), quant_format, axis=DENSE_CONTRACTION_AXIS)
         return DTensor.from_local(local, t.device_mesh, t.placements, run_check=False)
@@ -27,7 +30,10 @@ def _fake_quant_contraction_axis(t: torch.Tensor, quant_format: QuantFormat) -> 
 def lowp_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, quant_format: QuantFormat
 ) -> torch.Tensor:
-    """Fake-quantized every call, as a dense FSDP2 weight's ``_version`` does not track the sharded update."""
+    """Fake-quantized every call, as a dense FSDP2 weight's ``_version`` does not track the sharded update. Under
+    autocast the weight is quantized from its autocast-dtype copy, the copy FSDP2's ``param_dtype`` and the expert GEMMs
+    quantize, so ``quantize_to_lowp`` reproduces every path from one compute dtype."""
+    (weight,) = to_autocast_dtype(weight)
     return F.linear(
         _fake_quant_contraction_axis(x, quant_format), _fake_quant_contraction_axis(weight, quant_format), bias
     )

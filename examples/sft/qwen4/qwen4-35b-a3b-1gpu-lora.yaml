@@ -1,0 +1,81 @@
+# Qwen4-35B-A3B (qwen4_moe, on transformers' own Qwen4 classes): LoRA SFT on UltraChat 200K on
+# one GPU, which holds the whole 35.0B-parameter text tower in bf16. The n-gram table (160,003,584 x 128, 38 GiB in
+# bf16) stays in host memory outside the module state. The routed experts stay frozen, so the adapter merges with
+# `halo run merge-peft-adapters` (in memory: the streaming merge refuses a text_only_model adapter over the composite
+# base), which has not run at this size. See agent-docs/models/qwen4_exp.md#qwen4-35b-a3b.
+# Launch: CUDA_VISIBLE_DEVICES=0 python scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen4-35B-A3B
+text_only_model: true                 # Qwen4MoeForCausalLM on text rows; image rows train the composite
+tokenizer_subfolder: tokenizer-compat # the root tokenizer is remote code; this one is transformers' own
+# The class declares no flash support; the sparse (QSA) layers run the toolkit's block-sparse kernel on SDPA where it
+# can (HALO_QSA_KERNEL=auto), the tiled kernel elsewhere.
+attn_implementation: sdpa
+moe_balancing: none                   # the router is frozen, so there is no routing to balance
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- LoRA: attention and GatedDeltaNet via PEFT ---
+use_peft: true
+lora_r: 32
+lora_alpha: 64                        # scaling = alpha/r = 2
+lora_target_modules:
+# Sparse attention (10/40 layers). The indexer's index_qk_proj is left out: its top-k selection passes no
+# gradient, so an adapter there never trains.
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+# GatedDeltaNet (30/40 layers)
+- in_proj_qkv
+- in_proj_z
+- in_proj_a
+- in_proj_b
+- out_proj
+
+# --- Attention & sequence ---
+# Packed rows keep their documents apart in every mixer: QSA and the PLE n-gram history and conv read seq_idx, the
+# GatedDeltaNet kernels cu_seq_lens; the packing collator emits both for this family.
+packing: true
+max_length: 8192                      # a starting point; raise after measuring free memory on the card
+liger_kernel_config:
+  fused_linear_cross_entropy: true    # no [tokens x 248k] logits; refuses output_router_logits on this head
+
+# --- Training schedule ---
+per_device_train_batch_size: 1        # batch>1 flattens into one wider row; scale with GA
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 1.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.0e-04                # the generic LoRA SFT start (agent-docs/optimization/peft.md)
+lr_scheduler_type: cosine
+warmup_steps: 16
+
+# --- Checkpointing & evaluation ---
+save_steps: 1000
+eval_strategy: steps
+eval_steps: 300
+save_total_limit: 1
+save_only_model: true                 # adapters only, so a resume restarts the optimizer; false adds the optimizer
+                                      #   and RNG state an exact resume reads (no resume has run on this recipe)
+output_dir: checkpoints/qwen4-35b-a3b-1gpu-lora
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Tokens & chat template ---
+# The tokenizer ships <|im_end|> as eos and <|endoftext|> as pad. eos_token stays unset: the run would record it on
+# the model config, whose eos_token_id (<|endoftext|>) the PLE n-gram history resets at, and every export would carry
+# the change. The tokenizer's own template renders a "Reasoning effort is set to high." system turn and a think block
+# before every reply, empty on ultrachat's, as the release's encoder does; the export carries it.
+assistant_message_template: "<|im_start|>assistant\n"

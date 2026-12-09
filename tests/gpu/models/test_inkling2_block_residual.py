@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
 residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+transformers 5.26 runs as the eager attention, and peaks no higher in its forward and backward."""
 
 import time
 from types import SimpleNamespace

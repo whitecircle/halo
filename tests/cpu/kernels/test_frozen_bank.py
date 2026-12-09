@@ -10,10 +10,9 @@ import torch.nn.functional as F
 from halo.kernels.lowp import dequant_triton, frozen_bank
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from tests.common.block_scaled_decoding import unpack_e2m1
 from tests.common.repo import probe_findings
 
-# e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 _NVFP4_DENOMINATOR = 448.0 * 6.0
 
 
@@ -37,9 +36,7 @@ def _random_mxfp8_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExp
 def _reference_nvfp4(bank: FrozenExpertBank) -> torch.Tensor:
     """The release arithmetic written out: code x e4m3 block scale x the global scale of the row's expert and group
     (group ``n // (N / G)``), rounded once to bf16."""
-    lut = torch.tensor(_E2M1)
-    codes = torch.stack([bank.data & 15, bank.data >> 4], dim=-1).long().flatten(-2)
-    values = lut[codes]
+    values = unpack_e2m1(bank.data)
     block = bank.scales.float().repeat_interleave(16, dim=-1)
     per_expert = bank.global_scale.reshape(bank.num_experts, -1)
     rows = torch.arange(bank.out_features)
@@ -167,6 +164,12 @@ class _CudaTensor(torch.Tensor):
     is_cuda = property(lambda self: True)
 
 
+@pytest.fixture(autouse=True)
+def blackwell_host(monkeypatch):
+    """The compute capability a fake CUDA bank's device reports: a B200's, which runs the fused kernels."""
+    monkeypatch.setattr(dequant_triton, "device_capability", lambda _index: (10, 0))
+
+
 def _on_fake_cuda(bank: FrozenExpertBank) -> FrozenExpertBank:
     return FrozenExpertBank(bank.quant_format, bank.data.as_subclass(_CudaTensor), bank.scales, bank.global_scale)
 
@@ -198,6 +201,17 @@ def fused_launches(monkeypatch):
 def test_the_fused_dequant_takes_cuda_banks_at_a_multiple_of_its_block(on_cuda, in_features, expected):
     data = torch.zeros((1, 1, in_features // 2), dtype=torch.uint8)
     assert supports_fused_dequant(data.as_subclass(_CudaTensor) if on_cuda else data, in_features) is expected
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"), [((8, 0), False), ((8, 6), False), ((8, 9), True), ((9, 0), True)]
+)
+def test_the_fused_dequant_needs_a_gpu_whose_triton_lowers_fp8(monkeypatch, capability, expected):
+    """Both kernels load e4m3 (MXFP8 elements, NVFP4 block scales), which Triton does not lower below SM 8.9, so an
+    A100 takes the eager path instead of failing to compile in the warm-up."""
+    monkeypatch.setattr(dequant_triton, "device_capability", lambda _index: capability)
+    data = torch.zeros((1, 1, FUSED_DEQUANT_BLOCK), dtype=torch.uint8).as_subclass(_CudaTensor)
+    assert supports_fused_dequant(data, FUSED_DEQUANT_BLOCK) is expected
 
 
 @pytest.mark.parametrize("in_features", [FUSED_DEQUANT_BLOCK, FUSED_DEQUANT_BLOCK // 2])

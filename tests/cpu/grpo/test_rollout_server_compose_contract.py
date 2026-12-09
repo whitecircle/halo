@@ -152,6 +152,13 @@ def test_sglang_compose_matches_the_trainers_cumem_and_leaves_the_transports_to_
         assert forced not in env, f"docker-compose.sglang.yml sets {forced}"
 
 
+def test_the_sglang_image_presets_the_trainers_cumem_for_a_server_started_without_compose():
+    """A server started from the image any other way (``docker run``, an image built on it) gets the value compose
+    passes; SGLang reads a set value as the launch's choice and keeps it."""
+    dockerfile = (REPO_ROOT / "Dockerfile.sglang").read_text(encoding="utf-8")
+    assert re.search(r"^ENV NCCL_CUMEM_ENABLE=1$", dockerfile, re.M), "Dockerfile.sglang no longer presets cuMem on"
+
+
 def test_efa_overlays_put_every_service_of_their_base_on_the_fabric():
     """An overlay service the base lacks makes compose reject the project; a base service the overlay skips stays on
     sockets, and a trainer on the fabric hangs against it. The net is named so a missing plugin fails formation
