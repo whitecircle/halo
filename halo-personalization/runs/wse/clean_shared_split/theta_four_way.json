@@ -1,0 +1,519 @@
+{
+  "base_model": "Qwen/Qwen3-0.6B",
+  "theta_repo": "weightspacelabs/theta-200M",
+  "users": {
+    "u1": {
+      "adapter_out": "/mnt/halo/export/cw-stb-u1-theta",
+      "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
+      "seed_adapter": "/mnt/halo/export/cw-stb-u1-residual-r8",
+      "energy": {
+        "delta_norm": 8.702150793271093,
+        "verdict": "theta",
+        "kept_weighted": null,
+        "kept_weighted_at": {},
+        "rel_frobenius_vs_seed": 0.9621553502174398
+      },
+      "gate": {
+        "ok": true,
+        "rank": 8,
+        "min_kept": null,
+        "kept": null,
+        "reason": "theta_decoded"
+      },
+      "theta": {
+        "kind": "theta",
+        "method": "theta",
+        "base_model": "Qwen/Qwen3-0.6B",
+        "theta_repo": "weightspacelabs/theta-200M",
+        "embed_model": "sentence-transformers/all-mpnet-base-v2",
+        "lape_note": "local embedder; WSL LAPE trained with Qwen3-Embedding-8B",
+        "seed_adapter": "/mnt/halo/export/cw-stb-u1-residual-r8",
+        "user": "u1",
+        "description": "Prefer before-work morning workout slots when both morning and evening are free.",
+        "adapter_out": "/tmp/theta_u1/theta_leaf",
+        "n_tensors": 392,
+        "n_params": 5046272,
+        "rel_frobenius_vs_seed": 0.9621553502174398,
+        "energy": {
+          "delta_norm": 8.702150793271093,
+          "verdict": "theta",
+          "kept_weighted": null,
+          "kept_weighted_at": {},
+          "rel_frobenius_vs_seed": 0.9621553502174398
+        },
+        "gate": {
+          "ok": true,
+          "rank": 8,
+          "min_kept": null,
+          "kept": null,
+          "reason": "theta_decoded"
+        },
+        "delta_norm": 8.702150793271093
+      },
+      "n_cases": 256,
+      "arms": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 256,
+          "preferred": 0.44921875,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.62890625,
+          "invalid": 0.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 256,
+          "preferred": 0.453125,
+          "feasible": 0.7890625,
+          "mean_lora_score": 0.62109375,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 256,
+          "preferred": 0.453125,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.630859375,
+          "invalid": 0.0
+        }
+      },
+      "four_way": {
+        "summaries": {
+          "baseline": {
+            "arm": "baseline",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          },
+          "candidate": {
+            "arm": "candidate",
+            "n": 256,
+            "preferred": 0.453125,
+            "feasible": 0.7890625,
+            "mean_lora_score": 0.62109375,
+            "invalid": 0.0
+          },
+          "placebo": {
+            "arm": "placebo",
+            "n": 256,
+            "preferred": 0.44921875,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.62890625,
+            "invalid": 0.0
+          },
+          "random": {
+            "arm": "random",
+            "n": 256,
+            "preferred": 0.453125,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.630859375,
+            "invalid": 0.0
+          }
+        },
+        "verdict": {
+          "beats_baseline": true,
+          "beats_placebo": true,
+          "beats_random": false,
+          "ok": false
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5625,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.325,
+              "feasible": 0.325,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.08333333333333333,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5104166666666666,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0625,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5104166666666666,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.08333333333333333,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          }
+        }
+      }
+    },
+    "u2": {
+      "adapter_out": "/mnt/halo/export/cw-stb-u2-theta",
+      "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
+      "seed_adapter": "/mnt/halo/export/cw-stb-u2-residual-r8",
+      "energy": {
+        "delta_norm": 8.487282326435887,
+        "verdict": "theta",
+        "kept_weighted": null,
+        "kept_weighted_at": {},
+        "rel_frobenius_vs_seed": 0.9903747141208089
+      },
+      "gate": {
+        "ok": true,
+        "rank": 8,
+        "min_kept": null,
+        "kept": null,
+        "reason": "theta_decoded"
+      },
+      "theta": {
+        "kind": "theta",
+        "method": "theta",
+        "base_model": "Qwen/Qwen3-0.6B",
+        "theta_repo": "weightspacelabs/theta-200M",
+        "embed_model": "sentence-transformers/all-mpnet-base-v2",
+        "lape_note": "local embedder; WSL LAPE trained with Qwen3-Embedding-8B",
+        "seed_adapter": "/mnt/halo/export/cw-stb-u2-residual-r8",
+        "user": "u2",
+        "description": "Prefer after-work evening workout slots when both morning and evening are free.",
+        "adapter_out": "/tmp/theta_u2/theta_leaf",
+        "n_tensors": 392,
+        "n_params": 5046272,
+        "rel_frobenius_vs_seed": 0.9903747141208089,
+        "energy": {
+          "delta_norm": 8.487282326435887,
+          "verdict": "theta",
+          "kept_weighted": null,
+          "kept_weighted_at": {},
+          "rel_frobenius_vs_seed": 0.9903747141208089
+        },
+        "gate": {
+          "ok": true,
+          "rank": 8,
+          "min_kept": null,
+          "kept": null,
+          "reason": "theta_decoded"
+        },
+        "delta_norm": 8.487282326435887
+      },
+      "n_cases": 256,
+      "arms": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 256,
+          "preferred": 0.5234375,
+          "feasible": 0.8984375,
+          "mean_lora_score": 0.7109375,
+          "invalid": 0.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 256,
+          "preferred": 0.51953125,
+          "feasible": 0.8984375,
+          "mean_lora_score": 0.708984375,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 256,
+          "preferred": 0.52734375,
+          "feasible": 0.90234375,
+          "mean_lora_score": 0.71484375,
+          "invalid": 0.0
+        }
+      },
+      "four_way": {
+        "summaries": {
+          "baseline": {
+            "arm": "baseline",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          },
+          "candidate": {
+            "arm": "candidate",
+            "n": 256,
+            "preferred": 0.51953125,
+            "feasible": 0.8984375,
+            "mean_lora_score": 0.708984375,
+            "invalid": 0.0
+          },
+          "placebo": {
+            "arm": "placebo",
+            "n": 256,
+            "preferred": 0.5234375,
+            "feasible": 0.8984375,
+            "mean_lora_score": 0.7109375,
+            "invalid": 0.0
+          },
+          "random": {
+            "arm": "random",
+            "n": 256,
+            "preferred": 0.52734375,
+            "feasible": 0.90234375,
+            "mean_lora_score": 0.71484375,
+            "invalid": 0.0
+          }
+        },
+        "verdict": {
+          "beats_baseline": true,
+          "beats_placebo": false,
+          "beats_random": false,
+          "ok": false
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4791666666666667,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.6875,
+              "feasible": 0.6875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4895833333333333,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.6875,
+              "feasible": 0.6875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4895833333333333,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.7,
+              "feasible": 0.7,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "blocker": null
+}

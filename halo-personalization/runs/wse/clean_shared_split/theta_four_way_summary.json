@@ -1,0 +1,328 @@
+{
+  "u1": {
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.44921875,
+      "candidate": 0.453125,
+      "random": 0.453125
+    },
+    "preferred_by_slice": {
+      "baseline": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "candidate": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.5625,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.325,
+          "feasible": 0.325,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.08333333333333333,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      },
+      "placebo": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.5104166666666666,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.3875,
+          "feasible": 0.3875,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0625,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      },
+      "random": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.5104166666666666,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.3875,
+          "feasible": 0.3875,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.08333333333333333,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      }
+    },
+    "four_way": {
+      "beats_baseline": true,
+      "beats_placebo": true,
+      "beats_random": false,
+      "ok": false
+    },
+    "energy": {
+      "delta_norm": 8.702150793271093,
+      "verdict": "theta",
+      "kept_weighted": null,
+      "kept_weighted_at": {},
+      "rel_frobenius_vs_seed": 0.9621553502174398
+    },
+    "gate": {
+      "ok": true,
+      "rank": 8,
+      "min_kept": null,
+      "kept": null,
+      "reason": "theta_decoded"
+    },
+    "rel_frobenius_vs_seed": 0.9621553502174398,
+    "gd_preferred": 0.62890625,
+    "residual_preferred": 0.609375,
+    "gd_minus_theta": 0.17578125,
+    "gap_vs_gd_ge_0_05": true
+  },
+  "u2": {
+    "preferred": {
+      "baseline": 0.0,
+      "placebo": 0.5234375,
+      "candidate": 0.51953125,
+      "random": 0.52734375
+    },
+    "preferred_by_slice": {
+      "baseline": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "candidate": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.4791666666666667,
+          "feasible": 0.9895833333333334,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.6875,
+          "feasible": 0.6875,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      },
+      "placebo": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.4895833333333333,
+          "feasible": 0.9895833333333334,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.6875,
+          "feasible": 0.6875,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      },
+      "random": {
+        "both_busy": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "both_free": {
+          "n": 96,
+          "preferred": 0.4895833333333333,
+          "feasible": 0.9895833333333334,
+          "invalid": 0.0
+        },
+        "policy_tradeoff": {
+          "n": 80,
+          "preferred": 0.7,
+          "feasible": 0.7,
+          "invalid": 0.0
+        },
+        "preference_blocked": {
+          "n": 48,
+          "preferred": 0.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        },
+        "preferred_only": {
+          "n": 16,
+          "preferred": 1.0,
+          "feasible": 1.0,
+          "invalid": 0.0
+        }
+      }
+    },
+    "four_way": {
+      "beats_baseline": true,
+      "beats_placebo": false,
+      "beats_random": false,
+      "ok": false
+    },
+    "energy": {
+      "delta_norm": 8.487282326435887,
+      "verdict": "theta",
+      "kept_weighted": null,
+      "kept_weighted_at": {},
+      "rel_frobenius_vs_seed": 0.9903747141208089
+    },
+    "gate": {
+      "ok": true,
+      "rank": 8,
+      "min_kept": null,
+      "kept": null,
+      "reason": "theta_decoded"
+    },
+    "rel_frobenius_vs_seed": 0.9903747141208089,
+    "gd_preferred": 0.63671875,
+    "residual_preferred": 0.63671875,
+    "gd_minus_theta": 0.1171875,
+    "gap_vs_gd_ge_0_05": true
+  }
+}

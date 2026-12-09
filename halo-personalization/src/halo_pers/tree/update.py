@@ -3,6 +3,7 @@
 ``residual`` is merge(user) − merge(parent), then the energy gate.
 ``gd`` continues LoRA SFT from the parent (TreeLoRA ``train_one_task`` style).
 ``editor`` runs the small HF LoRA hypernetwork (same AdapterPatch slot).
+``theta`` runs Weight Space Labs Theta encode/decode on a seed LoRA (same slot).
 """
 
 from __future__ import annotations
@@ -14,10 +15,12 @@ from typing import Any
 
 from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
 from halo_pers.tree.gd import train_gd_leaf
+from halo_pers.tree.theta_lora import export_theta_lora
 from halo_pers.wsp.residual import energy_gate, export_residual_lora
 
 RESIDUAL = "residual"
 EDITOR = "editor"
+THETA = "theta"
 GD = "gd"
 
 
@@ -42,6 +45,10 @@ class LeafContext:
     editor_description: str | None = None
     editor_repo: str | None = None
     editor_ckpt: str | None = None
+    theta_repo: str | None = None
+    theta_embed_model: str | None = None
+    theta_description: str | None = None
+    theta_device: str = "cuda"
 
 
 @dataclass(frozen=True)
@@ -130,6 +137,32 @@ def editor_writer(ctx: LeafContext) -> dict[str, Any]:
     }
 
 
+def theta_writer(ctx: LeafContext) -> dict[str, Any]:
+    """Encode/decode a seed LoRA through Theta into the AdapterPatch slot."""
+    if ctx.work_dir is None:
+        raise ValueError("theta update_leaf needs work_dir")
+    if ctx.user_adapter is None:
+        raise ValueError("theta update_leaf needs user_adapter (seed LoRA dir)")
+    kwargs: dict[str, Any] = {
+        "work_dir": ctx.work_dir,
+        "seed_adapter": ctx.user_adapter,
+        "base_model": ctx.base_model,
+        "user": ctx.user,
+        "description": ctx.theta_description,
+        "device": ctx.theta_device,
+    }
+    if ctx.theta_repo:
+        kwargs["theta_repo"] = ctx.theta_repo
+    if ctx.theta_embed_model:
+        kwargs["embed_model"] = ctx.theta_embed_model
+    payload = export_theta_lora(**kwargs)
+    return {
+        "delta_lora": payload.get("adapter_out"),
+        "energy": payload.get("energy"),
+        "gate": payload.get("gate"),
+    }
+
+
 def _accepted_patch(method: str, raw: dict[str, Any], *, default_reason: str) -> AdapterPatch:
     gate = raw.get("gate") or {"ok": True, "reason": default_reason}
     return AdapterPatch(
@@ -142,9 +175,11 @@ def _accepted_patch(method: str, raw: dict[str, Any], *, default_reason: str) ->
 
 
 def update_leaf(ctx: LeafContext, writer: LeafWriter | None = None) -> AdapterPatch:
-    """Write one leaf. Residual uses the energy gate; GD/editor accept their adapters."""
+    """Write one leaf. Residual uses the energy gate; GD/editor/theta accept their adapters."""
     if ctx.method == EDITOR:
         return _accepted_patch(EDITOR, (writer or editor_writer)(ctx), default_reason="editor_inferred")
+    if ctx.method == THETA:
+        return _accepted_patch(THETA, (writer or theta_writer)(ctx), default_reason="theta_decoded")
     if ctx.method == GD:
         return _accepted_patch(GD, (writer or gd_writer)(ctx), default_reason="gd_trained")
     if ctx.method != RESIDUAL:

@@ -6,10 +6,12 @@ from halo_pers.tree.editor import (
     load_editor_checkpoint,
     train_editor,
 )
+from halo_pers.tree.theta_lora import DEFAULT_THETA_REPO, export_theta_lora
 from halo_pers.tree.update import (
     EDITOR,
     GD,
     RESIDUAL,
+    THETA,
     AdapterPatch,
     LeafContext,
     update_leaf,
@@ -17,12 +19,15 @@ from halo_pers.tree.update import (
 
 __all__ = [
     "DEFAULT_EDITOR_REPO",
+    "DEFAULT_THETA_REPO",
     "EDITOR",
     "GD",
     "RESIDUAL",
+    "THETA",
     "AdapterPatch",
     "LeafContext",
     "export_editor_lora",
+    "export_theta_lora",
     "load_editor_checkpoint",
     "train_editor",
     "update_leaf",
