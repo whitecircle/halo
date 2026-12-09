@@ -111,10 +111,10 @@ def test_normalized_output_feeds_extract_conversation_images():
     img = _image()
     conv = normalize_vlm_conversation([{"user": "read the page", "assistant": "the page text"}], [img])
     history, images = extract_conversation_images(conv)
-    assert images == [img]
+    assert [image.pixels for image in images] == [img]
     assert history[0]["content"][0] == {"type": "image"}, "processor placeholder must replace inline image data"
-    # Uniform parts-form: string contents become text parts so the Arrow column schema is stable.
-    assert history[1] == {"role": "assistant", "content": [{"type": "text", "text": "the page text"}]}
+    # A string content stays as written: a template may write it apart from a text part.
+    assert history[1] == {"role": "assistant", "content": "the page text"}
 
 
 @pytest.mark.parametrize("payload", [b"", ""], ids=["empty-bytes", "empty-path"])
@@ -191,12 +191,12 @@ def test_the_chat_format_spellings_are_payloads_that_decode_to_the_pixels(image_
     conversation = [{"role": "user", "content": [{"type": "image", **spell(image_file)}]}]
     history, images = extract_conversation_images(conversation)
     assert history[0]["content"] == [{"type": "image"}]
-    assert np.array_equal(np.asarray(images[0].convert("RGB")), np.asarray(_image(77)))
+    assert np.array_equal(np.asarray(images[0].pixels.convert("RGB")), np.asarray(_image(77)))
 
 
 @pytest.mark.parametrize("url", ["https://x/y.png", "http://x/y.png"])
-def test_a_remote_url_is_refused_since_training_fetches_nothing(url):
-    with pytest.raises(ValueError, match="training fetches nothing"):
+def test_a_remote_url_is_refused_rather_than_downloaded(url):
+    with pytest.raises(ValueError, match="which the map does not download"):
         extract_conversation_images([{"role": "user", "content": [{"type": "image", "url": url}]}])
 
 

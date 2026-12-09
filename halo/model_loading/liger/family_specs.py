@@ -234,6 +234,13 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         causal_lm=("Qwen4ExpForCausalLM",),
         router_aux_loss_in_head=True,
     ),
+    # Qwen4: transformers' renamed copy of the Flash-Next classes, so the same coverage.
+    LigerFamilySpec(
+        model_types=("qwen4_moe_text",),
+        modeling_module="transformers.models.qwen4_moe.modeling_qwen4_moe",
+        causal_lm=("Qwen4MoeForCausalLM",),
+        router_aux_loss_in_head=True,
+    ),
     # Qwen3 MoE: upstream owns every role but the norms, which take torch's fused kernel in the llama mode
     # (a launch-bound kernel at these shapes, cheaper per call than LigerRMSNorm).
     LigerFamilySpec(

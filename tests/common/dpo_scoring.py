@@ -190,10 +190,6 @@ def _fp32_head_logits(module, hidden, *, backward_dtype=None):
         return logits
 
 
-def _fp32_head(module, hidden):
-    return _fp32_head_logits(module, hidden)
-
-
 def _native_backward_fp32_head(module, hidden):
     dtype = hidden.dtype if hidden.is_cuda and hidden.dtype == torch.bfloat16 else None
     return _fp32_head_logits(module, hidden, backward_dtype=dtype)
@@ -270,16 +266,6 @@ def same_state_dpo_oracle(oracle, policy):
             oracle.optimizer.zero_grad(set_to_none=True)
 
 
-def _batch(rank: int, device):
-    rows = [
-        {"prompt_ids": [2, 4 + rank], "chosen_ids": [6, 7, 8, 9, 1], "rejected_ids": [10, 1]},
-        {"prompt_ids": [2, 5, 6], "chosen_ids": [], "rejected_ids": [11, 12, 13, 1]},
-    ]
-    batch = DataCollatorForPreference(pad_token_id=1)(rows)
-    _assert_fixture_tokens(batch)
-    return {key: value.to(device) for key, value in batch.items()}
-
-
 def _assert_fixture_tokens(batch):
     """Pin the scored IDs and both masks; parity alone cannot detect an extra EOS in both paths."""
     completion = torch.tensor(
@@ -313,6 +299,16 @@ def _assert_fixture_tokens(batch):
             raise AssertionError(f"DPO fixture scored IDs changed on row {row}: {actual} != {wanted}")
 
 
+def _batch(rank: int, device):
+    rows = [
+        {"prompt_ids": [2, 4 + rank], "chosen_ids": [6, 7, 8, 9, 1], "rejected_ids": [10, 1]},
+        {"prompt_ids": [2, 5, 6], "chosen_ids": [], "rejected_ids": [11, 12, 13, 1]},
+    ]
+    batch = DataCollatorForPreference(pad_token_id=1)(rows)
+    _assert_fixture_tokens(batch)
+    return {key: value.to(device) for key, value in batch.items()}
+
+
 def _full_scores(trainer, batch):
     logits = trainer.model(
         input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False
@@ -344,7 +340,7 @@ def _build_trainer(ctx, checkpoint: str, *, family: str, dtype: torch.dtype, bou
     )
     if not bounded and oracle_head:
         head = base_transformers_model(model).get_output_embeddings()
-        head.forward = MethodType(_fp32_head, head)
+        head.forward = MethodType(_fp32_head_logits, head)
     hidden_dtypes = []
     observer = hidden_state_backbone(model).register_forward_hook(
         lambda module, inputs, output: hidden_dtypes.append(output.last_hidden_state.dtype)

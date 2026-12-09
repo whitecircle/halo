@@ -59,7 +59,10 @@ split that wrote it: a changed fingerprint or a failed restore raises, even with
 A save is safe to interrupt: `save_total_limit` never deletes a checkpoint
 before its successor is complete. LoRA runs restore the adapters onto the base,
 and MoE router-balancing state is restored automatically. Checkpoints from Halo
-1.1.0 and later resume on this release; merge a sharded EP save first.
+1.1.0 and later resume on this release; merge a sharded EP save first. A PP
+checkpoint that Halo 1.3.0 or earlier saved at a `pipeline_parallel_size` of 3
+or more can hold a layer split other than the default's: resume it with the
+`pipeline_split` the error prints.
 `load_best_model_at_end` is refused on a full fine-tune under CP, on an MoE with
 EP layers, and under TP with several replicas
 ([full mechanics](../agent-docs/reference/checkpoints.md#resuming-training) ↗).
@@ -94,10 +97,10 @@ flags.
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a vLLM or SGLang server loads by path, as adapter sync publishes it |
 | `merge-models` | combine models in weight space (linear, SLERP, task arithmetic, TIES) |
 | `convert-to-bf16` | cast an fp32 or mixed checkpoint to bf16 for serving |
-| `quantize-to-lowp` | write block-scaled mxfp8 / mxfp4 / nvfp4 weights under Halo's manifest, which serving engines do not load, or with `--export_format compressed-tensors` in the layout vLLM loads |
+| `quantize-to-lowp` | write block-scaled mxfp8 / mxfp4 / nvfp4 weights under Halo's manifest, which serving engines do not load, or with `--export_format compressed-tensors` in the layout vLLM loads, for dense models and MoE checkpoints that store one tensor per gated expert |
 | `unfuse-moe-experts` | rewrite fused expert weights to the family's per-expert layout, for a serving loader that reads only that layout |
 | `reset-sinks` | disable the attention sinks in a GPT-OSS checkpoint |
-| `reattach-vision-tower` | restore the vision tower, the base's untrained MTP head (or keep the one the export trained) and processor files to a `text_only_model` export; SGLang needs it for a Qwen3.8-Flash-Next export |
+| `reattach-vision-tower` | restore the vision tower, the base's untrained MTP head (or keep the one the export trained) and processor files to a `text_only_model` export; SGLang needs it for a Qwen3.8-Flash-Next export, and both engines for a Qwen4-35B-A3B export |
 
 The tools write to a new directory (only `reset-sinks` takes `--in_place`) and
 reject a sharded EP save until `merge-ep-shards` has run. Only `merge-ep-shards`
@@ -109,9 +112,16 @@ and `merge-pp-stages` carry the optimizer shards. Flags and input guards:
 A gathered checkpoint loads with `from_pretrained`. vLLM and SGLang serve it
 only where the pinned engine reads that family's layout:
 
-- **No serving path:** Mistral4 and Ring on either engine (neither registers
-  their architecture), and Zaya on SGLang, whose loader reads a layout the export
-  does not carry.
+- **No serving path:** Mistral4, Ring and Muse Spark on either engine (neither
+  registers their architecture), and on SGLang Zaya, whose loader reads a layout
+  the export does not carry.
+- **This repo's images only:** Qwen4-35B-A3B. Each image serves the composite
+  release, so run `reattach-vision-tower` on a text export first
+  ([Qwen4](../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗).
+  `merge-peft-adapters` folds a LoRA adapter at a higher precision than the
+  push to the rollout server did, so on Qwen4 the merged export's served
+  log-probs sit about 0.06 nats per token from that server's
+  ([details](../agent-docs/optimization/peft.md#online-rl--rollout-server-weight-sync) ↗).
 - **Adapters only:** an Inkling 2 run over the packed release saves adapters and
   has no gathered export. `export-engine-adapter` writes a saved adapter
   (attention, or attention and experts) as the directory vLLM's Inkling 2 image

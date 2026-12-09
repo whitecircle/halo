@@ -1,4 +1,5 @@
-"""Gradient all-reduce primitives for every post-backward sync path."""
+"""The autograd collectives of tensor and expert parallelism, and the gradient all-reduce primitives of every
+post-backward sync path."""
 
 from __future__ import annotations
 
@@ -64,6 +65,22 @@ class SumAcrossGroup(torch.autograd.Function):
         dist.all_reduce(x, group=group)
         ctx.mark_dirty(x)
         return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+class AgreeAcrossGroup(torch.autograd.Function):
+    """Broadcast from ``group``'s first rank into a fresh tensor in forward, identity backward, for a value every rank of
+    ``group`` computes as a copy of one replicated function (expert-TP partners' MoE input): every rank then decides on
+    the same bits, and each rank's graph, standing for that one function, takes its full gradient."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group):
+        agreed = x.detach().clone(memory_format=torch.contiguous_format)
+        dist.broadcast(agreed, group=group, group_src=0)
+        return agreed
 
     @staticmethod
     def backward(ctx, grad):

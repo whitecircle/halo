@@ -11,7 +11,7 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_chat_template
+from halo.data.chat_render import render_chat_template, warn_if_reply_misses_generation_prompt
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.prompt_completion import render_prompt_completions
@@ -229,6 +229,7 @@ def main():
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
 
+    warn_if_reply_misses_generation_prompt(processing_class)
     # An image run's rows reach the trainer untemplated: its map renders them through the processor.
     ds_processed = (
         ds

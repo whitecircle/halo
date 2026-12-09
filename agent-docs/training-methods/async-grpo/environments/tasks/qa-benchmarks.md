@@ -70,7 +70,8 @@ forms (`square root of 2`). An exponent belongs to its number under either sign 
 
 A row with `choices` switches `exam_qa` to letter grading and appends the choices to the prompt, each led by its letter. A choice already labeled with its own letter (`"B: Jupiter"`) is shown as written; more than ten choices are refused.
 
-- The response's letter (A–J) is extracted ("A", "(A)", "The answer is A") and compared to the expected one. In prose only an uppercase letter standing alone counts ("the answer is a tie" and "the answer is definitely C" name no choice); a bracketed or bare letter may be lowercase.
+- The response's letter (A–J) is extracted and compared to the expected one. The forms are tried in this order and the first one present decides: "The answer is A", "Answer: A" ending its line (also "**Answer:** A"), `\boxed{A}`, "(A)", "A.", "Option A", a bare "A".
+- In prose only an uppercase letter standing alone counts ("the answer is a tie" and "the answer is definitely C" name no choice), and after "Answer:" only a letter that ends its line ("Answer: A close look…", "Answer: I, II and III" and "Answer: H2O" name no choice, and "Answer: B - Jupiter" is not read). A boxed, bracketed or bare letter may be lowercase.
 - `answer` may be that letter or a 0-based int index into `choices` (MMLU ships the index).
 - A digit string raises: convert ARC's numeric `answerKey` labels (`"1"`–`"5"`, 1-based) to letters when preparing the data.
 - Anything else, an out-of-range index included, raises at episode start.

@@ -11,12 +11,13 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc, run_load_rank_first
@@ -641,16 +642,23 @@ def verify_token_sources_fit_model(
         )
 
 
-def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
+def prepare_chat_text_split(
+    ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str, teacher_tokenizer=None
+):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache."""
+    and generation configs name. ``desc`` keys the map's cache. A ``teacher_tokenizer`` adds its tokens of each row and
+    their alignment to the student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`)."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     ds = coordinated_map_and_filter(
         ds,
         build_chat_row_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
+            tokenizer=tokenizer,
+            max_length=training_config.max_length,
+            eos_token_ids=eos_token_ids,
+            teacher_tokenizer=teacher_tokenizer,
+            **render_kwargs,
         ),
         # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
         remove_columns=sorted(set(ds["train"].column_names)),
@@ -696,13 +704,16 @@ def prepare_script_preference_data(
     ds,
     tokenizer: PreTrainedTokenizer,
     *,
+    processing_class: PreTrainedTokenizer | ProcessorMixin,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
-    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
+    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves, through
+    ``processing_class``."""
     generate_dataset = None
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
+    warn_if_reply_misses_generation_prompt(processing_class if is_vlm_data else tokenizer)
     # Before every template, the trainers' image renders included, and the generation prompts are the eval rows.
     train_split, test_split = drop_empty_reply_pairs_from_splits(ds, num_proc)
     if is_vlm_data:

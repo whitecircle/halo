@@ -1,10 +1,10 @@
 # Teacher Distillation
 
-Fit a student to a separate, frozen teacher's token-level distribution over a fixed dataset. Use it when a stronger model of the same tokenizer family is available; without one, distill the model against its own hinted forward with [self-distillation](self-distillation.md).
+Fit a student to a separate, frozen teacher's token-level distribution over a fixed dataset. Use it when a stronger model is available, of the student's tokenizer or of another one ([Cross-tokenizer](#cross-tokenizer)); without one, distill the model against its own hinted forward with [self-distillation](self-distillation.md).
 
 Trainer `DistributedTeacherDistillationTrainer`, script `scripts/training/distillation/teacher_distill.py` (text or VLM). EP, TP and ETP apply to the student. CP and PP are rejected, since every loss needs a second whole-model forward through the teacher, which no stage or sequence shard holds ([matrix](../../reference/trainer-architecture.md#trainer-compatibility)).
 
-Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`). It raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
+Both models sit on every rank: the student with its optimizer states, the teacher weights-only under `torch.no_grad()` in `eval()` mode. Before any teacher weight loads, the script reads the teacher repo's tokenizer and config (at `teacher_model_revision`; the tokenizer from `teacher_tokenizer_subfolder` where set, as a Qwen4 teacher needs). Every loss but `uld` compares logits token id by token id, so it raises unless the two tokenizers map every token to the same id, and tokens added to the student only (`added_special_tokens`) count as a mismatch; the raise names `uld`. The two `vocab_size`s may differ only in embedding padding past the tokenizer; both logit rows are then compared over the tokenizer's ids. The trainer repeats the check at construction.
 
 ## Configuration
 
@@ -32,15 +32,15 @@ lora_alpha: 16
 output_dir: checkpoints/distill-qwen3.5-9b-from-qwen3.6-35b-a3b
 ```
 
-`distill_alpha` weighs the distillation term and `1 − distill_alpha` the CLM term. `1.0` drops CLM; below it both terms share one chunked pass over the student logits, so the backward builds one gradient plane for both. `distill_temperature` reaches only the five losses that declare it. `distill_jsd_beta` sets the β of `jensen_shannon` ([Generalized JSD](#generalized-jsd)), and `distill_topk` scores the loss on the teacher's top-k tokens plus a tail bin ([Top-k](#top-k)). Each is refused off its default beside a loss that does not read it.
+`distill_alpha` weighs the distillation term and `1 − distill_alpha` the CLM term. `1.0` drops CLM; below it both terms share one chunked pass over the student logits, so the backward builds one gradient plane for both. `distill_temperature` reaches only the losses that declare it ([Loss types](#loss-types)). `distill_jsd_beta` sets the β of `jensen_shannon` ([Generalized JSD](#generalized-jsd)), and `distill_topk` scores the loss on the teacher's top-k tokens plus a tail bin ([Top-k](#top-k)). Each is refused off its default beside a loss that does not read it.
 
 `apply_hard_labels` scales the distillation term per token by `(1 − student_prob[label]) · teacher_prob[label]`, a detached weight that carries no gradient of its own; `slim`, which weights by its own gold-token rule, refuses it. `teacher_model_revision` pins the teacher repo, since the student's `model_revision` names a commit elsewhere. Over-length conversations are dropped, not truncated. Types and defaults: [TeacherDistillationConfig](../../reference/configuration-reference.md#teacherdistillationconfig) and [TeacherDistillScriptArguments](../../reference/configuration-reference.md#teacherdistillscriptarguments).
 
-The teacher loads in the run's own dtype (an fp32 run scored against a bf16 teacher fits rounded targets) and under the run's `trust_remote_code`. Student and teacher load on one padded-workload attention request, decided on both checkpoints, so the two compared forwards take the same backend wherever both models accept it. On Blackwell that request is FA2 for a softcapped student, and SDPA where either model is remote code or only the teacher carries a softcap, which lands the teacher on FA2. Each model resolves the request against its own config, so the teacher's per-family kernel limits apply to the teacher (DeepSeek-V4 eager-only, Gemma 4 head_dim 512). A pinned `flash_attention_4` that the load keeps for a softcapped student (Gemma 2 27B) is refused before any weight loads at more than one row per batch, in training or evaluation. Those padded batches reach FA4's varlen kernels, which a softcap stays off ([Flash Attention](../../optimization/flash-attention.md#model-specific-handling)).
+The teacher loads in the run's own dtype (an fp32 run scored against a bf16 teacher fits rounded targets) and under the run's `trust_remote_code`. Student and teacher load on one padded-workload attention request, decided on both checkpoints, so the two compared forwards take the same backend wherever both models accept it. On Blackwell that request is FA2 for a softcapped student, and SDPA where either model is remote code or only the teacher carries a softcap, which lands the teacher on FA2. Each model resolves the request against its own config, so the teacher's per-family kernel limits apply to the teacher (DeepSeek-V4 eager-only, Gemma 4 head_dim 512). A pinned `flash_attention_4` that either load keeps for a softcapped model (Gemma 2 27B as student or teacher) is refused before any weight loads at more than one row per batch, in training or evaluation. Those padded batches reach FA4's varlen kernels, which a softcap stays off ([Flash Attention](../../optimization/flash-attention.md#model-specific-handling)).
 
 `reset_sinks` applies to both models, and a GptOss teacher is refused under `reset_sinks: true` before any weight loads. A frozen teacher never trains back from neutralized sinks, and gpt-oss-20b without them predicts about 6 nats/token (KL) away from its pretrained self. Set `reset_sinks: false` so both keep their sinks live and frozen ([GPT-OSS → Attention sinks](../../models/gpt-oss.md#attention-sinks)). The trainer also refuses a teacher whose load stamped neutralized sinks, for a teacher built outside the script.
 
-Each term is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do.
+Each term of a token-level loss is one mean over the micro-batch's supervised tokens, so a short row's tokens weigh what a long row's do. `uld` takes its distillation term over compared groups instead ([Cross-tokenizer](#cross-tokenizer)).
 
 ### Loss types
 
@@ -53,10 +53,11 @@ Each term is one mean over the micro-batch's supervised tokens, so a short row's
 | `cosine_similarity` | `1 - cos(teacher_logits, student_logits)`; tolerant of logit-scale differences |
 | `jensen_shannon` | Generalized JSD at `distill_jsd_beta` ([below](#generalized-jsd)); symmetric at the default `0.5` |
 | `slim` | `KL(teacher ‖ student)` weighted per token by `1 - exp(-teacher_prob[label] / student_prob[label])`, a detached weight |
+| `uld` | Teacher of another tokenizer: L1 between the two sides' sorted probabilities per aligned token group ([below](#cross-tokenizer)) |
 
 `slim` takes the weighting that [SLIM](https://openreview.net/forum?id=2fc5GOPYip)'s text describes, larger where the teacher is more confident in the gold token than the student. It does not take the paper's loss. The paper's Eq. 4 prints the inverse ratio, `1 − exp(−s/t)`, and adds the weighted soft cross-entropy over a top-5% teacher to a unit-weight CE term. Here the full teacher distribution is used, and CLM keeps its `1 − distill_alpha` weight.
 
-`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon` and `slim`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
+`distill_temperature` reaches `kl_divergence`, `reverse_kl`, `soft_cross_entropy`, `jensen_shannon`, `slim` and `uld`; `mse` and `cosine_similarity` take no temperature, so setting it there raises. Every softened divergence but `uld` is scaled by `distill_temperature²` (Hinton's convention), which holds the distillation term's pull, and its weight against CLM, fixed as the temperature moves.
 
 Both KL directions are per-token divergences at the dataset's prefixes. Sequence-level reverse KL is an expectation over prefixes the student samples itself, the on-policy objective [online SDPG](online-sdpg.md) trains; off-policy `reverse_kl` applies the mode-seeking pull per token only. Likewise, `kl_divergence` equals the sequence-level forward KL only when the dataset completions were sampled from the teacher.
 
@@ -72,6 +73,20 @@ The loss shrinks toward the endpoints, to about `β·KL(q ‖ p)` near 0 and `(1
 
 It approximates the full-vocabulary objective. Merging tokens into one bin never increases a divergence, so the top-k loss is a lower bound on the full-vocabulary loss. The teacher's top k are picked from its full-vocabulary logits, so it saves no memory. The tail bin sums the off-support probabilities instead of taking one minus the support mass, which keeps its gradient where a student's support mass rounds to 1 in fp32. The sum builds an extra fp32 copy of each side's log-probs, one token chunk at a time.
 
+### Cross-tokenizer
+
+`uld` distills from a teacher whose tokenizer differs from the student's ([ULD](https://arxiv.org/abs/2402.12030); TRL GOLD's `ULDLoss` with `uld_token_merge_strategy: bayesian`, whose values on one row a test pins at TRL 1.19.0). A teacher of the student's tokenizer is refused: the token-level losses compare it exactly.
+
+The data map renders each conversation with the student's chat template and hands the teacher the text the student's ids spell, the token that closes an open last turn included (GLM's `<|user|>`). The teacher reads the student's chat markup as plain text: a marker its vocabulary also holds as a special token, as `<|im_end|>` with two ChatML models, tokenizes to that one token. Each side's tokens get byte spans from the fast tokenizer's offsets (the span rules of TRL's `trl.experimental.utils`), and a group closes wherever both sides end a token on the same byte.
+
+A tokenizer that normalizes Unicode reads bytes the raw text lacks (Qwen's NFC composes `u` and a combining accent into `ú`), so where either side's normalizer applies NFC or NFD the render is normalized to that form before either side tokenizes it, and the student trains on that text, canonically the same as the raw one. Before the teacher's weights load, the script refuses two tokenizers of different forms, and a compatibility form (NFKC, NFKD), which folds characters into others (`x²` into `x2`) so the student would train on the folded text and a special token holding such a character would no longer match. A normalizer that changes bytes beyond a Unicode form (lowercase) is refused at the first row, since each token must spell the bytes of its span; the offsets cannot show that, as they map the changed text back to the raw one. A byte-fallback token (Gemma 4) may spell its span with each space written as `▁`, as its normalizer writes it, so a `▁` the text holds maps. A row over `max_length` on either side is dropped.
+
+Per group, each side's distribution merges by the chain rule: the softened log-probs at the group's last token plus the log-probs of its earlier tokens, so a one-token group keeps its plain distribution. A group is compared when every student token in it is supervised and neither side holds the row's first token, which no logit predicts. `distillation_loss` is one mean over the micro-batch's compared groups, and `sft_loss` stays the mean over its supervised tokens.
+
+`uld` sums `|p_s − p_t|` over the two sides' probabilities sorted in descending order, the narrower vocabulary padded with zeros. It is not scaled by `distill_temperature²`, as in GOLD.
+
+The script refuses, before the teacher's weights load: an image run (the processor renders those rows), `tokenizer_backend: gigatoken` (it returns no offsets), and a tokenizer that is not a fast ByteLevel BPE or a byte-fallback BPE whose decoder keeps the leading space (Llama 2 and Mistral v0.1 strip it). The config refuses `apply_hard_labels`, whose gate is per student token. `use_chunked_distillation_loss` applies: the teacher's backbone runs on its own ids and each side is projected at its own group rows, every chunk of the merge and the sort under a checkpoint.
+
 ### Chunked loss
 
 `use_chunked_distillation_loss: true` computes every term without either model's `[tokens, vocab]` logits. Both models run to their last hidden state and keep only the supervised positions. Each token chunk of those positions (sized as the divergence's own chunks) is projected through both output embeddings, scored and dropped under a checkpoint, so the backward projects the chunk again. The student's backbone and the chunk loop run inside the student's own forward call, as the chunked GRPO scorer's do. FSDP2 therefore gathers the output embedding once for the forward and once for the backward, and a rank with no supervised position still runs its backward. Under TP a dense student's output embedding (a tied one included) is sharded on the vocabulary: the projection reads it whole, and its gradient returns to each rank as that rank's slice.
@@ -86,7 +101,7 @@ A LoRA adapter on `lm_head` trains through it: each chunk adds `lora_B(lora_A(dr
 
 A step raises on an `lm_head` adapter merged into its weight while adapters are disabled, which PEFT's forward would unmerge first.
 
-The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
+The default path holds about three bf16 `[tokens, vocab]` planes beyond the models: both models' logits and the student logits' gradient. That is about 23 GiB at the shipped recipe's 16,384 tokens and 248,320 vocabulary. With the flag off, construction weighs them as `rows × max_length × vocab × 3 planes` in the run's precision (6 B a logit in bf16, 12 B in fp32), at the larger of the two models' vocabularies. `uld` counts 5 planes (10 B in bf16, 20 B in fp32), since it also holds each side's gathered group rows and their gradient. It weighs them against the device memory free once the teacher is placed and warns past half of it, naming the flag. It only warns, because rows are padded only to the longest row in the batch: `max_length` (the context window when unset) is an upper limit the data may never reach.
 
 On one RTX 5070 Ti (Qwen3.5-0.8B from Qwen3.5-2B, LoRA on `lm_head`) the chunked path fit 16,384-token rows where the default path stopped at 4,096. With every position supervised it ran 5–7% fewer tokens/s. With half of each row supervised, as `train_on_completions_only` leaves a prompt, it ran about 35% more, since prompt positions are never projected.
 
@@ -103,7 +118,7 @@ torchrun --nproc_per_node=8 scripts/training/distillation/teacher_distill.py \
 
 One script serves both modalities. The student class follows its checkpoint; the data path follows the run, so a multimodal student distilled on text-only rows takes the text path, a text teacher included. An image run refuses a text teacher, which cannot score its rows. Images ride embedded in messages or in an `images_field` column, as in [VLM SFT](../sft.md#vision-language-models).
 
-An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary.
+An image run maps through the shared `prepare_vlm_dataset` and forces `remove_unused_columns=False` so the `history`/`images` columns reach `VLMDataCollator`. `pixel_values` thread to both forwards, and the two models must share processor geometry as well as vocabulary. A Qwen4 teacher takes no image run ([Qwen4](../../models/qwen4_exp.md#frozen-references-and-teachers)).
 
 `train_on_completions_only` is honored on both paths via `assistant_message_template`: both loss terms mask on `labels`. Without it, the text path's padded collator keeps the turn-ending EOS label where pad and EOS share an id.
 
@@ -126,7 +141,7 @@ With both models on one checkpoint and one attention backend, step 0's `distilla
 
 The teacher is not parallelized, so every rank holds a full copy beside its share of the EP student. `moe_balancing: aux_loss` stays refused, because this trainer adds no router aux loss. A bias update (`bias_update`, `bias_update_transient`, or `auto` where it resolves to one, as on Zaya) moves only the student's router biases after every optimizer step, even at learning rate 0. The student's routing then drifts from the frozen teacher's whatever the loss does. The example sets `moe_balancing: none`, and the script warns when the resolved mode is a bias update and `teacher_model` names the student's checkpoint.
 
-To export the trained student, pass the run's four `lowp_*` scope flags to [`quantize_to_lowp.py`](../../optimization/low-precision-moe-kernels.md#qat--low-precision-inference) (`--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks`, `--lowp_keep_last_blocks`): the weights do not carry them. An adapter run (`use_peft` or native expert LoRA) saves the adapter alone unless it [merges on save](../../reference/checkpoints.md#merge-on-save-checkpoints), so fold it into its base with `scripts/after_training/merge_peft_adapters.py` first and export the merged directory. An adapter on a projection that lowp converted trains as a bf16 delta beside the quantized base. The export quantizes base and delta together, so the rounding can drop part of a small delta; compare the exported model's outputs with the trained student's before serving it.
+To export the trained student, pass the run's four `lowp_*` scope flags and its precision flags to [`quantize_to_lowp.py`](../../optimization/low-precision-moe-kernels.md#qat--low-precision-inference) (`--lowp_apply_dense_mlp`, `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks`, `--lowp_keep_last_blocks`, and `--bf16` or `--no-bf16`): the weights do not carry them, and only a base Trainer save records the precision flags. An adapter run (`use_peft` or native expert LoRA) trains the adapter as a bf16 delta beside the quantized base, so the student that trained is the base exported under the run's scope with the adapter kept beside it in bf16. A merged checkpoint (from `scripts/after_training/merge_peft_adapters.py` or a [merge on save](../../reference/checkpoints.md#merge-on-save-checkpoints)) exports base and delta quantized together, so the rounding can drop part of a small delta; the export warns only where the adapter sits beside the merged weights ([merged adapters](../../optimization/low-precision-moe-kernels.md#qat--low-precision-inference)), and the exported model's outputs are worth comparing with the trained student's before serving it.
 
 ## Testing a setup
 
@@ -135,7 +150,7 @@ torchrun --nproc_per_node=2 scripts/training/distillation/teacher_distill.py <co
     --max_steps=5 --save_strategy=no --report_to=none
 ```
 
-Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`), `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
+Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the default path in `test_teacher_distillation_chunked_loss.py`, the GOLD values in `test_uld_distillation.py`), `tests/cpu/data/test_token_alignment.py`, `tests/gpu/trainers/other/test_distillation.py`, `test_distillation_oss20b.py`, `test_lowp_teacher_distill.py` (QAD), `test_uld_distillation_parallel.py` (`uld` under EP2 and TP2 against one GPU) and `tests/gpu/trainers/lora/test_lora_teacher_distill.py`.
 
 ## What to watch
 
@@ -144,10 +159,11 @@ Covering tests: `pytest tests/cpu/trainers -m cpu` (the chunked loss against the
 | `distillation_loss` | The divergence term; should fall as the student matches the teacher |
 | `sft_loss` | Hard-label CE, logged at every alpha — a metric only when `distill_alpha: 1.0` |
 | `distillation_coef` | The mean gold-token gate; logged with `apply_hard_labels` |
+| `aligned_token_frac` | `uld`: the share of supervised student tokens in a compared group; a low value means most groups straddle the prompt's end |
 
 Failure signatures:
 
-- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer.
+- A tokenizer-mismatch raise before the teacher loads (repeated at construction) means the teacher is from another tokenizer family, or `added_special_tokens` grew the student's tokenizer. Set `distill_loss: uld` for a teacher of another tokenizer.
 - A raise naming fewer logit rows than the tokenizer means one model's embedding is smaller than the tokenizer.
 - An OOM on the first step comes from both models being resident beside the student's and the teacher's `[tokens, vocab]` logits ([memory](README.md)). Set `use_chunked_distillation_loss: true` ([Chunked loss](#chunked-loss)), use PEFT on the student and gradient checkpointing, or lower `max_length`.
 - Most rows dropped at prep means `max_length` is below many conversations, which are dropped, not truncated.

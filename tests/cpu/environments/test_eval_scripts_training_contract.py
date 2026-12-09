@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from huggingface_hub import constants as hub_constants
 from transformers import CONFIG_MAPPING
 
 from halo.entrypoints import eval_contract
@@ -25,6 +26,7 @@ from halo.environments.tasks.coding.code_contests import DEFAULT_REASONING_EFFOR
 from halo.inference.openai_client import REQUEST_TIMEOUT_SECONDS
 from tests.common.code_contests import StubSandbox
 from tests.common.repo import REPO_ROOT
+from tests.common.tiny_models import word_level_tokenizer
 
 _CALL_TOKEN_ID = 200012
 _THINK_END_ID = 151668
@@ -220,6 +222,51 @@ def test_an_answer_room_cap_vllm_cannot_enforce_is_refused_without_a_run_wide_on
     uncapped.write_text(_RUN_CAP_YAML.replace("rollout_max_answer_tokens: 1024\n", ""))
     contract = TrainingContract.load(str(uncapped))
     assert contract.rollout_config(_env(contract)).max_thinking_tokens is None
+
+
+def test_the_reasoning_close_is_read_off_the_tokenizer_the_run_trained_with(tmp_path):
+    """Qwen4's root holds a remote-code tokenizer and its transformers one sits in tokenizer-compat, which the run
+    names; read at the root, a close the trained tokenizer writes would resolve to nothing."""
+    checkpoint = tmp_path / "release"
+    word_level_tokenizer(("Probe",)).save_pretrained(checkpoint)
+    trained = word_level_tokenizer(("Probe",))
+    trained.add_tokens(["</think>"], special_tokens=True)
+    trained.save_pretrained(checkpoint / "tokenizer-compat")
+    path = tmp_path / "train.yaml"
+    path.write_text(_RUN_CAP_YAML.replace("dummy/model", str(checkpoint)) + "tokenizer_subfolder: tokenizer-compat\n")
+    contract = TrainingContract.load(str(path))
+    rollout = contract.rollout_config(_env(contract))
+    assert rollout.reasoning_end_token_id == trained.convert_tokens_to_ids("</think>")
+    assert rollout.capture_token_ids
+
+
+_HUB_REPO = "halo-test/compat-subfolder"
+# The commit a run trained at, and the one the repo's default branch names by the time the eval runs.
+_TRAINED, _MOVED = "a" * 40, "b" * 40
+
+
+def test_the_reasoning_close_is_read_at_the_revision_the_run_trained_at(tmp_path, monkeypatch):
+    """The subfolder tokenizer is read at model_revision, as training reads it: at the moved default branch the close
+    sits at another id."""
+    storage = tmp_path / "hub" / f"models--{_HUB_REPO.replace('/', '--')}"
+    (storage / "refs").mkdir(parents=True)
+    (storage / "refs" / "main").write_text(_MOVED)
+    monkeypatch.setattr(hub_constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    close_ids = {}
+    for commit, words in ((_TRAINED, ("Probe",)), (_MOVED, ("Probe", "moved"))):
+        tokenizer = word_level_tokenizer(words)
+        tokenizer.add_tokens(["</think>"], special_tokens=True)
+        tokenizer.save_pretrained(storage / "snapshots" / commit / "tokenizer-compat")
+        close_ids[commit] = tokenizer.convert_tokens_to_ids("</think>")
+    assert close_ids[_TRAINED] != close_ids[_MOVED]
+    yaml = _RUN_CAP_YAML.replace("dummy/model", _HUB_REPO) + "tokenizer_subfolder: tokenizer-compat\n"
+    for pin, commit in ((f"model_revision: {_TRAINED}\n", _TRAINED), ("", _MOVED)):
+        path = tmp_path / "train.yaml"
+        path.write_text(yaml + pin)
+        contract = TrainingContract.load(str(path))
+        assert contract.rollout_config(_env(contract)).reasoning_end_token_id == close_ids[commit], commit
 
 
 def test_a_thinking_off_contract_closes_the_block_and_refuses_an_env_that_reads_reasoning(tmp_path):

@@ -128,6 +128,14 @@ A batch of several rows or a padded one keeps transformers' mask path, and a mul
 documents. A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
 row's.
 
+### Teacher tokens
+
+`TeacherTokensCollator` (`teacher_tokens.py`) wraps the student's collator for a
+[cross-tokenizer](../training-methods/distillation/teacher-distillation.md#cross-tokenizer) teacher-distillation
+run. The student's collator never sees the teacher's columns. The wrapper right-pads `teacher_input_ids` with a
+`teacher_attention_mask`, and places `student_group_ids` at the student's attended positions, so any padding side
+and `pad_to_multiple_of` keep them beside their tokens; `-1` pads both group columns.
+
 ### Offline GRPO
 
 `OfflineGRPODataCollatorWithPadding` and, under CP, `OfflineGRPOCPDataCollatorWithPadding` are built
@@ -419,7 +427,9 @@ the resolved set, the row takes the tokenizer's eos.
 
 The training renders append it to the token ids (`close_final_assistant_turn`,
 `halo/data/chat_render.py`): the text row maps (flat SFT, teacher-distillation and tree rows, the
-offline text bake), the text self-distillation collator's student and teacher branches. The VLM renders
+offline text bake), the text self-distillation collator's student and teacher branches. A
+cross-tokenizer teacher-distillation row also hands the closer's decoded text to the teacher, which
+tokenizes it with the rest of the row. The VLM renders
 (the runtime collators, their over-length filter and the offline VLM bake) append it to the text
 (`render_vlm_training_text`, `halo/data/vlm_render.py`), probed on the processor's template, since a processor tokenizes and pads in one call. On a prefix LM it lands ahead of the newline the processor appends.
 

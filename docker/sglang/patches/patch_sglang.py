@@ -17,8 +17,11 @@ _SERVER_INFO_FILE = "srt/utils/common.py"
 _HYPERCONNECTION_FILE = "srt/layers/hyperconnection.py"
 _LORA_CONTROL_FILE = "srt/managers/tokenizer_control_mixin.py"
 _LLAVA_PROCESSOR_FILE = "srt/multimodal/processors/llava.py"
+_QWEN4_EXP_CONFIG_FILE = "srt/configs/qwen4_exp.py"
+_CONFIG_REGISTRY_FILE = "srt/utils/hf_transformers/common.py"
+_SERVING_CHAT_FILE = "srt/entrypoints/openai/serving_chat.py"
 
-# Reported on /server_info as ``halo_patches``; the trainer matches a family's required name against it.
+# Reported on /server_info as ``halo_patches``; the trainer matches a family's required names against it.
 PATCH_NAMES = (
     "gemma4_router_scale",
     "prefill_result_skip",
@@ -26,6 +29,7 @@ PATCH_NAMES = (
     "hyperconnection_mix_up",
     "lora_unload_forgets_name",
     "llava_selected_processor",
+    "qwen4_moe_release",
 )
 
 _GLM_WEIGHT_AFTER = """        self.weight = nn.Parameter(
@@ -140,6 +144,86 @@ _LLAVA_WRAPPER_AFTER = """    def __new__(cls, hf_config, server_args, _processo
             )
 """
 
+_QWEN4_EXP_CONFIG_HEAD = """class Qwen4ExpConfig(PretrainedConfig):
+    model_type = "qwen4_exp"
+    sub_configs = {
+        "vision_config": Qwen4ExpVisionConfig,
+        "text_config": Qwen4ExpTextConfig,
+    }
+    keys_to_ignore_at_inference = ["past_key_values"]
+"""
+_QWEN4_EXP_CONFIG_READ = """
+    @classmethod
+    def get_config_dict(cls, *args, **kwargs):
+        config_dict, unused_kwargs = super().get_config_dict(*args, **kwargs)
+        return normalize_qwen4_moe_config(config_dict), unused_kwargs
+"""
+_QWEN4_EXP_CONFIG_TAIL = """        super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+"""
+_QWEN4_MOE_CONFIG = '''
+
+def normalize_qwen4_moe_config(config_dict: dict) -> dict:
+    """A ``qwen4_moe`` config under Flash-Next's types and architecture, ``source_model_type`` naming the release; any
+    other config as it is."""
+    if config_dict.get("model_type") != Qwen4MoeConfig.model_type:
+        return config_dict
+    normalized = {
+        **config_dict,
+        "model_type": Qwen4ExpConfig.model_type,
+        "source_model_type": Qwen4MoeConfig.model_type,
+        "architectures": [
+            name.replace("Qwen4Moe", "Qwen4Exp", 1)
+            for name in config_dict.get("architectures") or ()
+        ],
+    }
+    for key, sub_config in Qwen4ExpConfig.sub_configs.items():
+        if isinstance(normalized.get(key), dict):
+            normalized[key] = {**normalized[key], "model_type": sub_config.model_type}
+    return normalized
+
+
+class Qwen4MoeConfig(PretrainedConfig):
+    """The ``qwen4_moe`` spelling AutoConfig resolves: it builds a Qwen4ExpConfig."""
+
+    model_type = "qwen4_moe"
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        return Qwen4ExpConfig.from_dict(normalize_qwen4_moe_config(config_dict), **kwargs)
+'''
+_INTERNVL_IMPORT_BEFORE = """from sglang.srt.configs.internvl import InternVLChatConfig
+"""
+_REGISTER_LOOP_BEFORE = """for name, cls in _CONFIG_REGISTRY.items():
+    try:
+        AutoConfig.register(name, cls)
+    except ValueError as e:
+        err = str(e).lower()
+        if "already registered" not in err and "already used" not in err:
+            logger.warning("Failed to register config %s: %s", name, e)
+"""
+_GEMMA4_FLAG_BEFORE = """        self.is_gemma4 = (
+            hasattr(self.tokenizer_manager.model_config, "hf_config")
+            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
+            and self.tokenizer_manager.model_config.hf_config.model_type
+            in ("gemma4", "gemma4_unified")
+        )
+"""
+_QWEN4_FLAG = """        self.is_qwen4_moe_release = (
+            getattr(
+                getattr(self.tokenizer_manager.model_config, "hf_config", None),
+                "source_model_type",
+                None,
+            )
+            == "qwen4_moe"
+        )
+"""
+_KEEP_SPECIAL_BEFORE = """        if self.is_gpt_oss or self.is_gemma4:
+            request.skip_special_tokens = False
+"""
+_KEEP_SPECIAL_AFTER = """        if self.is_gpt_oss or self.is_gemma4 or self.is_qwen4_moe_release:
+            request.skip_special_tokens = False
+"""
+
 _LORA_UNLOAD_BEFORE = """            async with self.lora_update_lock:
                 return await self._unload_lora_adapter_locked(obj)
 """
@@ -197,6 +281,35 @@ EDITS = (
     # sgl-project/sglang#45868).
     Edit(_LLAVA_PROCESSOR_FILE, _LLAVA_CLASSMETHOD_BEFORE, _LLAVA_CLASSMETHOD_AFTER, "Llava processor lookup"),
     Edit(_LLAVA_PROCESSOR_FILE, _LLAVA_WRAPPER_BEFORE, _LLAVA_WRAPPER_AFTER, "Llava selected processor"),
+    # Qwen4-35B-A3B (qwen4_moe) is Flash-Next's model under the names transformers 5.26 renames its classes to, which
+    # 0.5.22 neither parses (its transformers 5.19 has no qwen4_moe) nor resolves. Its config loads as Flash-Next's, so
+    # every architecture check and the mix-up loader above reach it unchanged (the config alias of
+    # sgl-project/sglang#55182, without that PR's FP4 rounding of K and V, which the trainer does not apply).
+    # get_config re-reads a registered type's config.json through its own class, so that read normalizes too.
+    Edit(
+        _QWEN4_EXP_CONFIG_FILE,
+        _QWEN4_EXP_CONFIG_HEAD,
+        _QWEN4_EXP_CONFIG_HEAD + _QWEN4_EXP_CONFIG_READ,
+        "Qwen4ExpConfig reads a qwen4_moe config",
+    ),
+    Edit(_QWEN4_EXP_CONFIG_FILE, _QWEN4_EXP_CONFIG_TAIL, _QWEN4_EXP_CONFIG_TAIL + _QWEN4_MOE_CONFIG, "Qwen4MoeConfig"),
+    Edit(
+        _CONFIG_REGISTRY_FILE,
+        _INTERNVL_IMPORT_BEFORE,
+        _INTERNVL_IMPORT_BEFORE + "from sglang.srt.configs.qwen4_exp import Qwen4MoeConfig\n",
+        "Qwen4MoeConfig import",
+    ),
+    Edit(
+        _CONFIG_REGISTRY_FILE,
+        _REGISTER_LOOP_BEFORE,
+        _REGISTER_LOOP_BEFORE + "\nAutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)\n",
+        "Qwen4MoeConfig registration",
+    ),
+    # The release's tokenizer marks <think>, </think>, <tool_call> and </tool_call> special, where Flash-Next's does
+    # not. Upstream keeps special tokens only on a tool-bearing request, so on any other the reasoning parser never sees
+    # the end of the reasoning and serves the whole turn as reasoning.
+    Edit(_SERVING_CHAT_FILE, _GEMMA4_FLAG_BEFORE, _GEMMA4_FLAG_BEFORE + _QWEN4_FLAG, "Qwen4 release flag"),
+    Edit(_SERVING_CHAT_FILE, _KEEP_SPECIAL_BEFORE, _KEEP_SPECIAL_AFTER, "Qwen4 keeps its special markers"),
     # Names this image and its patches on /server_info: upstream 0.5.22 takes the same routes, and the trainer
     # refuses it, since it has none of the edits above.
     Edit(

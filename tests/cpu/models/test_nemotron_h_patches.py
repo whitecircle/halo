@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Nemotron-H's Mamba scan against upstream's and against each document run alone, and the values upstream's trainer
-reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
+"""Nemotron-H's Mamba scan against upstream's and against each document run alone, the time-step limit both engines
+apply, and Radio's layer scale, which neither reads. ``in_proj`` is scaled up where a row must cross: at stock init a
 crossed boundary moves the logits by rounding alone."""
 
 from types import ModuleType, SimpleNamespace
@@ -29,7 +29,6 @@ from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
     UPSTREAM_MAMBA2_CHUNK_SCAN,
     UPSTREAM_MAMBA2_MIXER_FORWARD,
-    UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
@@ -49,7 +48,6 @@ _SCALE = radio_modeling.RadioLayerScale
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): UPSTREAM_MAMBA2_CHUNK_SCAN,
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
-    (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
@@ -303,9 +301,12 @@ def test_without_its_markers_the_row_crosses(patched):
     assert _row_vs_alone(_crossing_model(), row, _LENGTHS) > _CROSSED
 
 
-def test_upstreams_scan_crosses_under_the_same_markers(stock):
-    """The conv keeps the row apart and upstream's scan swallows ``seq_idx``, so only the patch isolates it."""
-    assert _row_vs_alone(_crossing_model(), _packed_row(_LENGTHS), _LENGTHS) > _CROSSED
+def test_upstreams_scan_refuses_the_same_markers_off_cuda(stock):
+    """The conv keeps the row apart, and upstream's torch scan, which cannot, refuses ``seq_idx``: only the patch
+    runs the row."""
+    refusal = "`mamba_chunk_scan_combined` can't keep packed sequences apart"
+    with torch.no_grad(), pytest.raises(ValueError, match=refusal):
+        _crossing_model()(**_packed_row(_LENGTHS), use_cache=False)
 
 
 def test_a_packed_row_under_reentrant_checkpointing_matches_the_plain_row(patched):
@@ -384,13 +385,16 @@ def test_the_mixer_honors_the_configs_limit(patched):
     floor = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG).time_step_min
     assert _rel(_mixer_output(), _mixer_output(limit=(floor, float("inf")))) > _FLOOR_MOVES
     config = NemotronHConfig(**{**TINY_NEMOTRON_H_CONFIG, "time_step_limit": [0.25, 4.0]})
-    assert NemotronHForCausalLM(config).model.layers[0].mixer.time_step_limit == (0.25, 4.0)
+    assert tuple(NemotronHForCausalLM(config).model.layers[0].mixer.time_step_limit) == (0.25, 4.0)
 
 
-def test_upstreams_mixer_clamps_at_the_floor_no_engine_reads(stock):
+def test_upstreams_mixer_takes_the_configs_limit_so_no_patch_sets_it(stock):
+    """The limit both engines apply; the floor run shows this input's time steps reach the clamp."""
     model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG))
-    assert model.model.layers[0].mixer.time_step_limit == (model.config.time_step_min, float("inf"))
-    assert _rel(_mixer_output(), _mixer_output(limit=(0.0, float("inf")))) > _FLOOR_MOVES
+    assert tuple(model.model.layers[0].mixer.time_step_limit) == (0.0, float("inf"))
+    assert _rel(_mixer_output(), _mixer_output(limit=(0.0, float("inf")))) == 0.0
+    floor = model.config.time_step_min
+    assert _rel(_mixer_output(), _mixer_output(limit=(floor, float("inf")))) > _FLOOR_MOVES
 
 
 def _conv_dim(config) -> int:
@@ -585,12 +589,11 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
     "owner_name",
     [
         (nemotron_modeling, "mamba2_chunk_scan"),
-        (_MIXER, "__init__"),
         (_MIXER, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=["chunk_scan", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -616,14 +619,9 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
+    patched = (_MIXER.forward, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
     apply_nemotron_h_patches()
-    assert (
-        _MIXER.forward,
-        _MIXER.__init__,
-        _SCALE.__init__,
-        peft_tuners_utils._check_lora_target_modules_mamba,
-    ) == patched
+    assert (_MIXER.forward, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba) == patched
 
 
 @pytest.mark.parametrize(

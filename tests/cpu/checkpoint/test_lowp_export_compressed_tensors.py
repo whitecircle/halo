@@ -35,16 +35,15 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
     compressed_tensors_config,
 )
 from halo.checkpoint.tools.lowp_export import quantize_checkpoint
-from halo.kernels.lowp.quantization import E2M1_MAX, fake_quant, quantize_nvfp4
+from halo.kernels.lowp.quantization import E2M1_MAX, E4M3_MAX, fake_quant, quantize_nvfp4
 from halo.kernels.lowp.spec import QuantFormat
+from tests.common.block_scaled_decoding import e8m0_scales, unpack_e2m1
 from tests.common.fake_engines import FakeVLLMServer
 from tests.common.repo import REPO_ROOT, load_script_module
 
 _BLOCKS = 3
 _EXPERTS = 2
 _PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
-# compressed_tensors.compressors.nvfp4.helpers.kE2M1ToFloat
-_E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 _RECORD = json.loads((REPO_ROOT / "tests/common/compressed_tensors_presets.json").read_text(encoding="utf-8"))
 # The weights one stored scale covers, as each format's preset declares it.
 _GROUP_SIZE = {
@@ -76,7 +75,7 @@ def _write(directory, ckpt: dict[str, torch.Tensor]) -> str:
     os.makedirs(directory, exist_ok=True)
     save_file(ckpt, os.path.join(directory, "model.safetensors"), metadata={"format": "pt"})
     with open(os.path.join(directory, "config.json"), "w") as f:
-        json.dump({"model_type": "qwen3_moe"}, f)
+        json.dump({"model_type": "qwen3_moe", "num_hidden_layers": _BLOCKS}, f)
     return str(directory)
 
 
@@ -98,26 +97,15 @@ def _quantized_modules(first_block: int = 0) -> list[str]:
     return [f"model.layers.{b}.{owner}.{proj}" for b in blocks for owner in owners for proj in _PROJECTIONS]
 
 
-def _unpack_fp4(packed: torch.Tensor) -> torch.Tensor:
-    """``unpack_fp4_from_uint8``: the even element in the low nibble, a sign bit over a three-bit level index."""
-    codes = torch.stack([packed & 0x0F, packed >> 4], dim=-1).flatten(-2).long()
-    return _E2M1[codes & 0x7] * torch.where((codes & 0x8).bool(), -1.0, 1.0)
-
-
-def _mx_scale(scale: torch.Tensor) -> torch.Tensor:
-    """``decompress_mx_scale``: a biased power-of-two exponent."""
-    return torch.exp2((scale.to(torch.int32) - 127).float())
-
-
 def _compressed_tensors_dequant(saved: dict, module: str, fmt: str) -> torch.Tensor:
     """The weight compressed-tensors' ``decompress`` rebuilds: MXFP8's naive ``weight x scale``, the packed
     compressors' unpack, and NVFP4's ``scale / global_scale``."""
     if fmt == "mxfp8":
-        values, scale = saved[f"{module}.weight"].float(), _mx_scale(saved[f"{module}.weight_scale"])
+        values, scale = saved[f"{module}.weight"].float(), e8m0_scales(saved[f"{module}.weight_scale"])
     elif fmt == "mxfp4":
-        values, scale = _unpack_fp4(saved[f"{module}.weight_packed"]), _mx_scale(saved[f"{module}.weight_scale"])
+        values, scale = unpack_e2m1(saved[f"{module}.weight_packed"]), e8m0_scales(saved[f"{module}.weight_scale"])
     else:
-        values = _unpack_fp4(saved[f"{module}.weight_packed"])
+        values = unpack_e2m1(saved[f"{module}.weight_packed"])
         scale = saved[f"{module}.weight_scale"].float() / saved[f"{module}.weight_global_scale"]
     return (values * scale.repeat_interleave(_GROUP_SIZE[fmt], dim=-1)).to(torch.bfloat16)
 
@@ -205,6 +193,35 @@ def test_nvfp4_gate_and_up_decode_under_the_merged_layers_one_global_scale(tmp_p
                 atol=0,
                 msg=f"{module} decodes under its merged layer's global scale to another weight than QAT used",
             )
+
+
+def test_an_fp32_master_pair_exports_what_its_bf16_copies_export(tmp_path):
+    """The forward quantizes the bf16 copies, so a merged pair's shared nvfp4 global scale comes from their amaxes. The
+    gate's fp32 amax sits just past a power of two of the global scale and its bf16 copy on it, so a scale read off the
+    master would be twice the copy's."""
+    gate, up = "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight"
+    boundary = E4M3_MAX * E2M1_MAX * 2.0**-12
+    masters = {name: tensor.float() for name, tensor in _weights(blocks=1).items()}
+    masters[up] = masters[up] * 0.1
+    masters[gate][0, 0] = boundary * (1 + 2.0**-12)
+    copies = {name: tensor.to(torch.bfloat16) for name, tensor in masters.items()}
+    assert copies[gate].float().abs().amax().item() == boundary, "premise: the gate's bf16 copy rounds onto the bound"
+    assert masters[gate].abs().amax().item() > boundary, "premise: the gate's master sits past it"
+
+    quantize_checkpoint(
+        _write(tmp_path / "fp32", masters),
+        str(tmp_path / "out32"),
+        "nvfp4",
+        export_format=COMPRESSED_TENSORS,
+        compute_dtype=torch.bfloat16,
+    )
+    quantize_checkpoint(
+        _write(tmp_path / "bf16", copies), str(tmp_path / "out16"), "nvfp4", export_format=COMPRESSED_TENSORS
+    )
+    from32, from16 = (load_file(str(tmp_path / out / "model.safetensors")) for out in ("out32", "out16"))
+    quantized = [key for key in from16 if key.endswith(("weight_packed", "weight_scale", "weight_global_scale"))]
+    assert quantized
+    assert [key for key in quantized if not torch.equal(from32[key], from16[key])] == []
 
 
 def _pair_whose_shared_scale_rounds() -> dict[str, torch.Tensor]:
@@ -402,8 +419,10 @@ def _dequantized(tmp_path, fmt: str, **kwargs) -> dict[str, torch.Tensor]:
     """The ``dequantized`` twin of the export ``_export`` wrote from ``tmp_path / "src"``."""
     twin = str(tmp_path / "twin")
     quantize_checkpoint(str(tmp_path / "src"), twin, fmt, dequantized=True, **kwargs)
+    with open(tmp_path / "src" / "config.json") as f:
+        source_config = json.load(f)
     with open(os.path.join(twin, "config.json")) as f:
-        assert json.load(f) == {"model_type": "qwen3_moe"}, "the twin is a plain checkpoint: no quantization stamp"
+        assert json.load(f) == source_config, "the twin is a plain checkpoint: no quantization stamp"
     assert not os.path.exists(os.path.join(twin, "quantization_config.json"))
     return load_file(os.path.join(twin, "model.safetensors"))
 
@@ -456,12 +475,20 @@ def test_a_dequantized_export_over_an_earlier_export_drops_its_manifest(tmp_path
     _dequantized(tmp_path, "nvfp4")
 
 
-def test_a_source_dtype_that_cannot_hold_the_dequantized_weights_is_refused(tmp_path):
+def test_a_dtype_that_cannot_hold_the_dequantized_weight_is_refused():
     """Half precision runs out of exponent under 2^-14, where a block-scaled value keeps its bits."""
-    tiny = {name: (tensor.float() * 1e-6).to(torch.float16) for name, tensor in _weights(blocks=1).items()}
-    _write(tmp_path / "src", tiny)
+    name = "model.layers.0.mlp.gate_proj.weight"
+    tiny = (_weights(blocks=1)[name].float() * 1e-6).to(torch.float16)
     with pytest.raises(ValueError, match="cannot hold its dequantized values exactly"):
+        lowp_export._dequantized_weight(name, tiny, quantize_nvfp4(tiny.float(), axis=-1))
+
+
+def test_an_fp16_source_is_refused_before_the_twin_is_written(tmp_path):
+    """Every export refuses a weight stored narrower than the compute dtype the QAT forward quantized from."""
+    _write(tmp_path / "src", {name: tensor.to(torch.float16) for name, tensor in _weights(blocks=1).items()})
+    with pytest.raises(ValueError, match="does not hold the torch.bfloat16 copy"):
         quantize_checkpoint(str(tmp_path / "src"), str(tmp_path / "twin"), "nvfp4", dequantized=True)
+    assert not os.path.exists(tmp_path / "twin")
 
 
 def test_the_script_passes_dequantized_through(tmp_path):

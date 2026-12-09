@@ -1,0 +1,5 @@
+ministral-3.jinja is chat_template.jinja of mistralai/Ministral-3-3B-Instruct-2512-BF16 by Mistral AI, at revision
+ef287ce8b4b5f858eaf679e9d6402265beb8624f, unmodified.
+
+Licensed under the Apache License, Version 2.0, as the model card states. A copy of the license is in APACHE-2.0.txt
+at the repository root and at http://www.apache.org/licenses/LICENSE-2.0.

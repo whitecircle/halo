@@ -50,6 +50,11 @@ to choose the volume yourself: `make` does not read `.env`, so a value set only 
   `modal` code sandbox
   ([Modal](../agent-docs/training-methods/async-grpo/environments/sandbox.md#modal) ↗).
 - `BASETEN_API_KEY`: the `baseten` code sandbox.
+- `DAYTONA_API_KEY`: the `daytona` code sandbox, with the optional `DAYTONA_API_URL`
+  and `DAYTONA_TARGET` (region).
+- `GITHUB_PERSONAL_ACCESS_TOKEN`, or `SLACK_BOT_TOKEN` and `SLACK_TEAM_ID`: the
+  `github` or `slack` MCP server
+  ([MCP](../agent-docs/training-methods/async-grpo/environments/protocols/mcp.md) ↗).
 - `VLLM_API_KEY`: a keyed OpenAI-compatible endpoint.
 
 ## When to set the others
@@ -86,9 +91,10 @@ the default.
   - `HALO_FUSED_GLU=0`: the GLU kernels.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
-  - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
-    to tiled SDPA.
-  - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
+  - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next and Qwen4-35B-A3B,
+    which go back to tiled SDPA.
+  - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next and
+    Qwen4-35B-A3B.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.

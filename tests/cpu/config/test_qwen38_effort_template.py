@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """``jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`` renders the Qwen3.8 hub template token-for-token, its own
-reasoning-effort wording and levels included, except that under ``preserve_thinking: false`` a turn carrying no
-reasoning renders no block, where the hub renders an empty one on every turn after the last user query."""
+reasoning-effort wording and levels included, except that ``high`` renders as the hub's ``xhigh`` and under
+``preserve_thinking: false`` a turn carrying no reasoning renders no block, where the hub renders an empty one on every
+turn after the last user query."""
 
 import pytest
 from jinja2 import TemplateError
@@ -81,22 +82,25 @@ def test_medium_and_thinking_off_state_no_level(template):
     assert off.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-def test_high_is_refused_with_thinking_on(template):
-    with pytest.raises(TemplateError, match="Unexpected reasoning effort high"):
-        render_template(template, CONVERSATION, reasoning_effort="high")
+def test_high_renders_the_hubs_xhigh_and_an_unknown_level_raises(template, stock):
+    for tools in (FLAGGED_RUN_CODE_TOOLS, None):
+        assert render_template(
+            template, CONVERSATION, tools=tools, add_generation_prompt=True, reasoning_effort="high"
+        ) == render_template(stock, CONVERSATION, tools=tools, add_generation_prompt=True, reasoning_effort="xhigh")
+    with pytest.raises(TemplateError, match="Unexpected reasoning effort max"):
+        render_template(template, CONVERSATION, reasoning_effort="max")
     assert "Reasoning effort" not in render_template(
         template, CONVERSATION, reasoning_effort="high", enable_thinking=False
     )
 
 
-def test_the_run_takes_low_and_medium_and_refuses_a_draw_reaching_high(template):
-    """`random` draws among low, medium and high; with thinking off the hub states no level, so a draw is refused."""
+def test_a_thinking_run_takes_every_level_and_a_thinking_off_run_one(template):
+    """`random` draws among low, medium and high, which render three prompts with thinking on; with thinking off the
+    hub states no level, so a draw is refused."""
     tokenizer = load_cached_tokenizer(STOCK_TEMPLATE_REPO)
     tokenizer.chat_template = template
     verify_template_closes_thinking(tokenizer, {})
-    verify_template_states_effort(tokenizer, {}, ("low", "medium"))
-    with pytest.raises(ValueError, match="refuses reasoning_effort='high'"):
-        verify_template_states_effort(tokenizer, {}, VALID_REASONING_EFFORTS)
+    verify_template_states_effort(tokenizer, {}, VALID_REASONING_EFFORTS)
     with pytest.raises(ValueError, match="renders the same generation prompt at two of them"):
         verify_template_states_effort(tokenizer, {"enable_thinking": False}, ("low", "medium"))
 

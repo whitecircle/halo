@@ -102,6 +102,8 @@ ALLOWED_EXCEPTIONS: dict[tuple[str, str], str] = {
     ("nccl", "2.28.9"): "torch's own wheel-metadata pin — the value the uv override exists to replace",
     ("cutlass_dsl", "4.4.2"): "gram-newton-schulz's own hard pin — the value the force-reinstall exists to replace",
     ("trl", "1.17.1"): "the TRL release the framework comparison benchmarked as a competitor",
+    ("trl", "1.17"): "the first TRL release whose GOLD aligns tokens by byte offsets, the span rules uld follows",
+    ("trl", "1.19.0"): "the TRL release whose GOLD ULDLoss values the uld parity test stores",
     ("liger", "0.8.2"): "the Liger release the TRL arm of the framework comparison ran",
     ("transformers", "5.18.0"): "the transformers release NeMo AutoModel ran in the framework comparison",
 }
@@ -397,6 +399,24 @@ def test_historical_exemption_orders_prerelease_builds(version, accepted):
     line = f"Measured on halo:vllm-{version}."
     statement = Statement("vllm", version, Path("benchmark.md"), 1, line, line, line.index(version))
     assert bool(_exemption(statement, {"0.34.0rc1.dev1133"})) is accepted
+
+
+@pytest.mark.parametrize(
+    ("constant", "dockerfile"),
+    [
+        ("VLLM_VERSION", "Dockerfile.vllm"),
+        ("VLLM_INKLING2_VERSION", "Dockerfile.vllm"),
+        ("SGLANG_VERSION", "Dockerfile.sglang"),
+    ],
+)
+def test_whitehalo_pulls_the_engine_builds_the_dockerfiles_pin(constant, dockerfile):
+    """``whitehalo`` pulls the engine tags its catalog names. One off the Dockerfile ``ARG`` is a tag no release
+    publishes, or an image the trainer's preflight refuses."""
+    catalog = (REPO_ROOT / "packages/whitehalo/src/whitehalo/_catalog.py").read_text(encoding="utf-8")
+    stated = re.findall(rf'^{constant} = "([^"]+)"$', catalog, flags=re.MULTILINE)
+    assert stated == [_dockerfile_value(dockerfile, rf"^ARG {constant}=(\S+)$")], (
+        f"whitehalo's {constant} is {stated}, off the build {dockerfile} pins"
+    )
 
 
 def test_ruff_is_pinned_once_in_the_lock():

@@ -8,6 +8,7 @@ import copy
 import logging
 import os
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,7 @@ from halo.model_loading.parallel.lazy_plan import WeightPlanner
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from halo.models.gradient_checkpointing import install_recompute_scopes
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
@@ -81,7 +83,7 @@ def test_a_stamped_meta_shell_holds_no_table_and_runs_no_concatenation(checkpoin
     original = Concatenate.convert
     monkeypatch.setattr(Concatenate, "convert", lambda self, *a, **k: calls.append(self) or original(self, *a, **k))
     shell, info = AutoModelForCausalLM.from_pretrained(
-        checkpoint, config=stamped_config(checkpoint), device_map="meta", output_loading_info=True
+        checkpoint, config=stamped_config(checkpoint), device_map="meta", output_loading_info=True, use_kernels=False
     )
 
     assert isinstance(shell.get_submodule(NGRAM_TABLE_PATH), HostNGramTable)
@@ -97,7 +99,9 @@ def test_the_lazy_planner_plans_everything_but_the_table(tmp_path, caplog):
     weight_map = dict(resolve_checkpoint_weights(directory).weight_map)
     table_keys = {key for key in weight_map if ".ngram_embedding.shard_" in key}
     assert len(table_keys) == 128
-    shell = AutoModelForCausalLM.from_pretrained(directory, config=stamped_config(directory), device_map="meta")
+    shell = AutoModelForCausalLM.from_pretrained(
+        directory, config=stamped_config(directory), device_map="meta", use_kernels=False
+    )
     weight_map["model.layers.0.unclaimed.weight"] = next(iter(weight_map.values()))
 
     disk_to_model, fanout = family_key_mapping(shell, list(weight_map))
@@ -119,7 +123,7 @@ def test_the_lazy_planner_plans_everything_but_the_table(tmp_path, caplog):
 
 def test_the_stock_lazy_mapping_cannot_read_the_table(checkpoint):
     """Premise for the patch: the lazy loaders have no ranged read for transformers' table concatenation."""
-    shell = AutoModelForCausalLM.from_pretrained(checkpoint, device_map="meta")
+    shell = AutoModelForCausalLM.from_pretrained(checkpoint, device_map="meta", use_kernels=False)
     with pytest.raises(Exception, match="concat"):
         family_key_mapping(shell, list(resolve_checkpoint_weights(checkpoint).weight_map))
 
@@ -377,9 +381,8 @@ def test_an_upstream_signature_change_fails_the_patch(monkeypatch):
         def forward(self, input_ids, cache_params):
             """The forward of a release that renamed its cache argument."""
 
-    monkeypatch.setattr(qwen4_exp_forwards.qwen4_exp_modeling, "Qwen4ExpTextNGramEmbedding", _Renamed)
     with pytest.raises(RuntimeError, match="re-derive it"):
-        qwen4_exp_forwards.patch_qwen4_exp_ngram_embedding()
+        qwen4_exp_forwards.patch_qwen4_exp_ngram_embedding(replace(QWEN4_EXP_CLASSES, ngram_embedding=_Renamed))
 
 
 def test_the_lazy_ep_load_attaches_the_table_and_matches_from_pretrained(checkpoint, monkeypatch, caplog):

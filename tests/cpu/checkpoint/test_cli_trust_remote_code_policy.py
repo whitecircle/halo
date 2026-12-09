@@ -42,6 +42,7 @@ _TOOLS = (
     ("scripts/after_training/export_engine_adapter.py", None),
     ("scripts/after_training/merge_models.py", True),
     ("scripts/after_training/merge_peft_adapters.py", None),
+    ("scripts/after_training/quantize_to_lowp.py", True),
     ("scripts/after_training/reattach_vision_tower.py", False),
     ("scripts/before_training/convert_deepseek_v4_bf16.py", False),
     ("scripts/before_training/deduplicate_dataset.py", False),

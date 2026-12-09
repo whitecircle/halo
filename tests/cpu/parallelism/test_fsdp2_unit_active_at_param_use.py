@@ -59,6 +59,7 @@ from halo.model_loading.parallel.peft_setup import build_peft_config
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
     TINY_DSV4_CONFIG,
+    TINY_GEMMA4_AUDIO_CONFIG,
     TINY_GEMMA4_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_GLM5_CONFIG,
@@ -138,15 +139,6 @@ _GEMMA4_VISION = {
     "patch_size": 4,
     "position_embedding_size": 16,
     "pooling_kernel_size": 1,
-}
-_GEMMA4_AUDIO = {
-    "hidden_size": 32,
-    "num_hidden_layers": 1,
-    "num_attention_heads": 2,
-    "subsampling_conv_channels": [8, 8],
-    "conv_kernel_size": 3,
-    "attention_chunk_size": 4,
-    "attention_context_left": 3,
 }
 _MODULES_TO_SAVE = ["embed_tokens", "lm_head"]
 
@@ -274,7 +266,7 @@ _FAMILIES = {
         Gemma4Config(
             text_config=_tie(TINY_GEMMA4_MOE_CONFIG, tied),
             vision_config=dict(_GEMMA4_VISION),
-            audio_config=dict(_GEMMA4_AUDIO),
+            audio_config=dict(TINY_GEMMA4_AUDIO_CONFIG),
             tie_word_embeddings=tied,
         )
     ),

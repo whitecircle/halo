@@ -57,8 +57,9 @@ entry, or an `answer_field` renamed away from `answer`, that names no column rai
   and `tools_field` and `reasoning_effort_field` are rejected. An override, where accepted, is
   `environment_kwargs.system_prompt`; the ReAct presets refuse it. A row's own level goes through `context_fields`
   ([Effort levels](reasoning.md#effort-levels)).
-- `text_only_model` is rejected: the sync forwards names verbatim, and the text-only sibling's `model.layers.*` would
-  miss a multimodal server's `model.language_model.layers.*`.
+- `text_only_model` is rejected, except for a tower its engine serves only inside the composite (Qwen4's, on either engine),
+  whose push spells each name as the composite does: elsewhere the text-only sibling's `model.layers.*` would miss a
+  multimodal server's `model.language_model.layers.*` ([Construction gates](../../infrastructure/rollout-servers.md#construction-gates)).
 
 ## Quickstart
 

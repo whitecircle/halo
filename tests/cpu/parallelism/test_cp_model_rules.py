@@ -6,13 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import DeepseekV4Config, DeepseekV4ForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import (
     SUPPORTED_ATTN_IMPLEMENTATIONS,
     reject_unsupported_ulysses_model,
 )
+from tests.common.models import TINY_DSV4_CONFIG
 
 Q_HEADS, KV_HEADS = 4, 2
 
@@ -84,6 +85,31 @@ def test_every_flash_label_with_dividing_head_counts_passes(label):
 def test_each_refusal_names_its_mechanism(model, cp_size, match):
     with pytest.raises(CPConfigError, match=match):
         reject_unsupported_ulysses_model(model(), cp_size)
+
+
+@pytest.mark.parametrize(
+    "layer_types",
+    [
+        ["sliding_attention", "compressed_sparse_attention", "heavily_compressed_attention"],
+        ["sliding_attention", "heavily_compressed_attention"],
+    ],
+    ids=["csa-and-hca", "hca-only"],
+)
+def test_a_deepseek_v4_compressor_is_refused_for_its_window_pooling(layer_types):
+    """Every compressed layer holds one compressor, the CSA indexer below it; without one in the roster an HCA-only
+    model reaches the attention gate, whose message names no sequence-axis layer."""
+    config = DeepseekV4Config(
+        **{
+            **TINY_DSV4_CONFIG,
+            "num_hidden_layers": len(layer_types),
+            "layer_types": layer_types,
+            "mlp_layer_types": ["moe"] * len(layer_types),
+        }
+    )
+    model = DeepseekV4ForCausalLM(config)
+    model.config._attn_implementation = SUPPORTED_ATTN_IMPLEMENTATIONS[0]
+    with pytest.raises(CPConfigError, match=r"instantiates 'DeepseekV4Compressor': this DeepSeek-V4 compressor"):
+        reject_unsupported_ulysses_model(model, cp_size=1)
 
 
 if __name__ == "__main__":
