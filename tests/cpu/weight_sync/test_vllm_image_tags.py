@@ -112,6 +112,18 @@ def test_the_mini_targets_reuse_the_shared_image_and_adapter_directory(port):
     assert "hf download thinkingmachines/Inkling-2-Small --local-dir /scratch/models/Inkling-2-Small" in small
 
 
+@pytest.mark.parametrize(("command_line", "server", "trainer"), [(False, "5", "4"), (True, "7", "6")])
+def test_the_mini_targets_honor_device_overrides(command_line, server, trainer):
+    env = {"INKLING2_SERVER_DEVICES": "5", "INKLING2_TRAINER_DEVICES": "4"}
+    overrides = (f"INKLING2_SERVER_DEVICES={server}", f"INKLING2_TRAINER_DEVICES={trainer}") if command_line else ()
+    serve, train = (
+        _make_dry_run(target, *overrides, env=env).stdout
+        for target in ("up-vllm-inkling2-mini", "train-inkling2-mini")
+    )
+    assert re.findall(r"VLLM_CUDA_DEVICES=(\S+)", serve) == [server]
+    assert re.findall(r"-e CUDA_VISIBLE_DEVICES=(\S+)", train) == [trainer]
+
+
 def _make_dry_run(
     target: str, *overrides: str, check: bool = True, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:

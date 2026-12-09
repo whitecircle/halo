@@ -360,6 +360,9 @@ INKLING2_MODEL           ?= thinkingmachines/Inkling-2-Small
 INKLING2_DIR             ?= $(scratch_dir)/models/$(notdir $(INKLING2_MODEL))
 INKLING2_ADAPTER_DIR     ?= $(scratch_dir)/adapters-vllm-$(VLLM_PORT)
 INKLING2_LORA            ?= attention
+# Set Mini's target defaults before the shared defaults so both honor device overrides.
+up-vllm-inkling2-mini train-inkling2-mini: INKLING2_SERVER_DEVICES ?= 1
+up-vllm-inkling2-mini train-inkling2-mini: INKLING2_TRAINER_DEVICES ?= 0
 INKLING2_SERVER_DEVICES  ?= 2,3
 INKLING2_TRAINER_DEVICES ?= 0,1
 # The server's tensor-parallel size and the trainer's process count are the lengths of their device lists.
@@ -395,8 +398,6 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 	  --rollout_server_url=$(VLLM_SERVER_URL) $(EXTRA)"
 
 up-vllm-inkling2-mini train-inkling2-mini: INKLING2_MODEL = thinkingmachines/Inkling-2-Mini
-up-vllm-inkling2-mini train-inkling2-mini: INKLING2_SERVER_DEVICES = 1
-up-vllm-inkling2-mini train-inkling2-mini: INKLING2_TRAINER_DEVICES = 0
 up-vllm-inkling2-mini train-inkling2-mini: INKLING2_LORA_ARGS = --enable-lora --max-loras 2 --max-cpu-loras 4 \
   --max-lora-rank 16 --lora-target-modules qkvr wo_ud
 train-inkling2-mini: INKLING2_CONFIG = examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora.yaml
