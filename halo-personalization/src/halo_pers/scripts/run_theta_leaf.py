@@ -13,7 +13,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from halo_pers.eval.four_way import run_residual_candidate_four_way, summarize_four_way  # noqa: E402
 from halo_pers.io import read_jsonl  # noqa: E402
 from halo_pers.store.db import RunStore  # noqa: E402
-from halo_pers.tree.theta_lora import DEFAULT_BASE_MODEL, DEFAULT_THETA_REPO  # noqa: E402
+from halo_pers.tree.theta_lora import (  # noqa: E402
+    DEFAULT_BASE_MODEL,
+    DEFAULT_PREFERRED_PASSES,
+    DEFAULT_PREFERRED_STEPS,
+    DEFAULT_REFINE_STEPS,
+    DEFAULT_THETA_REPO,
+)
 from halo_pers.tree.update import THETA, LeafContext, update_leaf  # noqa: E402
 from halo_pers.wsp.residual import write_matched_random_lora  # noqa: E402
 
@@ -31,9 +37,24 @@ def main(argv: list[str] | None = None) -> int:
         "--merged-shared", type=Path, help="Merged shared weights for residual-style four-way / preferred GD"
     )
     p.add_argument("--train-data", type=Path, help="Preference JSONL for preferred-loss GD polish")
-    p.add_argument("--preferred-steps", type=int, default=320, help="Preference SFT steps (0 disables)")
-    p.add_argument("--preferred-passes", type=int, default=4, help="Theta re-encode passes over the SFT budget")
-    p.add_argument("--refine-steps", type=int, default=50, help="Recon MSE latent refine before preferred GD")
+    p.add_argument(
+        "--preferred-steps",
+        type=int,
+        default=DEFAULT_PREFERRED_STEPS,
+        help="Preference SFT steps (0 disables)",
+    )
+    p.add_argument(
+        "--preferred-passes",
+        type=int,
+        default=DEFAULT_PREFERRED_PASSES,
+        help="Theta re-encode passes over the SFT budget",
+    )
+    p.add_argument(
+        "--refine-steps",
+        type=int,
+        default=DEFAULT_REFINE_STEPS,
+        help="Recon MSE latent refine before preferred GD",
+    )
     p.add_argument(
         "--condition-on-description",
         action=argparse.BooleanOptionalAction,

@@ -15,7 +15,13 @@ from typing import Any
 
 from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
 from halo_pers.tree.gd import train_gd_leaf
-from halo_pers.tree.theta_lora import export_theta_lora
+from halo_pers.tree.theta_lora import (
+    DEFAULT_PREFERRED_LR,
+    DEFAULT_PREFERRED_PASSES,
+    DEFAULT_PREFERRED_STEPS,
+    DEFAULT_REFINE_STEPS,
+    export_theta_lora,
+)
 from halo_pers.wsp.residual import energy_gate, export_residual_lora
 
 RESIDUAL = "residual"
@@ -50,10 +56,10 @@ class LeafContext:
     theta_description: str | None = None
     theta_device: str = "cuda"
     theta_condition_on_description: bool = True
-    theta_refine_steps: int = 50
-    theta_preferred_steps: int = 320
-    theta_preferred_passes: int = 4
-    theta_preferred_lr: float = 1e-4
+    theta_refine_steps: int = DEFAULT_REFINE_STEPS
+    theta_preferred_steps: int = DEFAULT_PREFERRED_STEPS
+    theta_preferred_passes: int = DEFAULT_PREFERRED_PASSES
+    theta_preferred_lr: float = DEFAULT_PREFERRED_LR
     theta_merged_shared: str | None = None
     theta_train_data: str | None = None
 

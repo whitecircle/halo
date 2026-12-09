@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state
+from halo_pers.tree.gd import train_gd_leaf
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
 # Same family as WSL's Qwen3-Embedding-8B LAPE producer; 0.6B fits beside Theta on A10G.
@@ -336,30 +337,6 @@ def encode_decode_state(
     return {key: scaled[key].to(dtype=shape_reference[key].dtype) for key in scaled}
 
 
-def preferred_gd_on_adapter(
-    *,
-    base_model: str,
-    adapter_dir: Path | str,
-    train_data: Path | str,
-    out_dir: Path | str,
-    max_steps: int,
-    lr: float = DEFAULT_PREFERRED_LR,
-    seed: int = DEFAULT_PREFERRED_SEED,
-) -> Path:
-    """Continue residual LoRA SFT on preference data (same objective as GD leaf)."""
-    from halo_pers.tree.gd import train_gd_leaf  # noqa: PLC0415
-
-    return train_gd_leaf(
-        base_model=base_model,
-        parent_adapter=adapter_dir,
-        train_data=train_data,
-        out_dir=out_dir,
-        max_steps=max_steps,
-        lr=lr,
-        seed=seed,
-    )
-
-
 def preferred_multipass_through_theta(
     *,
     pipeline: Any,
@@ -406,9 +383,9 @@ def preferred_multipass_through_theta(
         # Free Theta activations before loading the LM + residual for SFT.
         pipeline.model.to("cpu")
         _release_cuda()
-        polished = preferred_gd_on_adapter(
+        polished = train_gd_leaf(
             base_model=str(merged_shared),
-            adapter_dir=current,
+            parent_adapter=current,
             train_data=train_data,
             out_dir=work / f"pref_gd_pass_{pass_i}",
             max_steps=n_steps,
@@ -554,6 +531,8 @@ def export_theta_lora(
         description = ""
     if preferred_steps > 0 and (merged_shared is None or train_data is None):
         raise ValueError("export_theta_lora preferred polish needs merged_shared= and train_data=")
+    if preferred_steps > 0:
+        assert merged_shared is not None and train_data is not None
 
     seed = Path(seed_adapter)
     work = Path(work_dir)
@@ -609,8 +588,8 @@ def export_theta_lora(
             initial_state=typed,
             adapter_config=adapter_config,
             work_dir=work / "preferred",
-            merged_shared=merged_shared,  # type: ignore[arg-type]
-            train_data=train_data,  # type: ignore[arg-type]
+            merged_shared=merged_shared,
+            train_data=train_data,
             lape=lape,
             description=desc_vec,
             transposed=transposed,

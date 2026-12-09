@@ -76,9 +76,21 @@ def test_editor_leaf_writer():
 
 
 def test_theta_leaf_writer():
+    from halo_pers.tree.theta_lora import (  # noqa: PLC0415
+        DEFAULT_PREFERRED_LR,
+        DEFAULT_PREFERRED_PASSES,
+        DEFAULT_PREFERRED_STEPS,
+        DEFAULT_REFINE_STEPS,
+    )
+
+    ctx = _ctx(THETA)
+    assert ctx.theta_preferred_steps == DEFAULT_PREFERRED_STEPS
+    assert ctx.theta_preferred_passes == DEFAULT_PREFERRED_PASSES
+    assert ctx.theta_preferred_lr == DEFAULT_PREFERRED_LR
+    assert ctx.theta_refine_steps == DEFAULT_REFINE_STEPS
     patch = update_leaf(
-        _ctx(THETA),
-        writer=lambda ctx: {
+        ctx,
+        writer=lambda c: {
             "delta_lora": "runs/theta_leaf",
             "energy": {"delta_norm": 2.0, "verdict": "theta", "rel_frobenius_vs_seed": 0.1},
             "gate": {"ok": True, "reason": "theta_decoded"},
