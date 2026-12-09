@@ -7,6 +7,13 @@ Adam on the latents against the GD leaf's preference SFT loss with
 seed. Writes ``export/cw-stb-{u}-theta``, then residual-style preferred-rate arms.
 
   modal run --detach modal_clean_shared_theta.py
+
+A client that is suspended (a paused VM) gets the run cancelled even when detached; then
+deploy and spawn ``theta_both``, and summarize with ``--from-volume`` when it is done:
+
+  modal deploy modal_clean_shared_theta.py
+  python -c "import modal; modal.Function.from_name('halo-clean-shared-theta', 'theta_both').spawn()"
+  modal run modal_clean_shared_theta.py --from-volume
 """
 
 from __future__ import annotations
@@ -51,8 +58,12 @@ image = debian_wsp_image(
 app = modal.App(APP_NAME, image=image)
 
 
-def _theta_volume_dir(user: str) -> Path:
-    return Path(f"/mnt/halo/export/cw-stb-{user}-theta")
+def _theta_volume_dir(user: str, tag: str) -> Path:
+    return Path(f"/mnt/halo/export/cw-stb-{user}-theta{'-' + tag if tag else ''}")
+
+
+def _volume_report(tag: str) -> Path:
+    return VOLUME_REPORT.with_name(f"{VOLUME_REPORT.stem}{'-' + tag if tag else ''}.json")
 
 
 def _copy_dir(src: Path, dst: Path) -> None:
@@ -63,42 +74,30 @@ def _copy_dir(src: Path, dst: Path) -> None:
 
 @app.function(
     gpu="A100-80GB",
-    timeout=180 * 60,
+    timeout=90 * 60,
+    retries=2,
     memory=65536,
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_local_environ(["NEBIUS_API_KEY"])],
 )
-def theta_both(
-    base_model: str = "Qwen/Qwen3-0.6B",
-    edit_steps: int | None = None,
-    edit_lr: float | None = None,
-    prescale: float | None = None,
-) -> dict:
+def theta_leaf(user: str, base_model: str, steps: int, lr: float, scale: float, tag: str) -> dict:
+    """0-step check plus the latent-edit leaf for one user; reuses a finished leaf with the same knobs."""
     sys.path.insert(0, "/pkg/src")
-    from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415
-    from halo_pers.io import read_jsonl  # noqa: PLC0415
-    from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_EDIT_STEPS, DEFAULT_PRESCALE  # noqa: PLC0415
     from halo_pers.tree.update import THETA, THETA_LATENT_EDIT, LeafContext, update_leaf  # noqa: PLC0415
 
-    steps = DEFAULT_EDIT_STEPS if edit_steps is None else edit_steps
-    lr = DEFAULT_EDIT_LR if edit_lr is None else edit_lr
-    scale = DEFAULT_PRESCALE if prescale is None else prescale
-    if not (SHARED_EXPORT / "adapter_config.json").is_file():
-        raise FileNotFoundError(f"missing shared export at {SHARED_EXPORT}")
+    vol_theta = _theta_volume_dir(user, tag)
+    meta_path = vol_theta / "theta_meta.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text())
+        if "zero_step" in meta and (meta["steps"], meta["lr"], meta["prescale"]) == (steps, lr, scale):
+            return meta
+    residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
+    if not (residual_dir / "adapter_model.safetensors").is_file():
+        raise FileNotFoundError(f"missing residual seed at {residual_dir}")
     if not (MERGED_EXPORT / "config.json").is_file():
         raise FileNotFoundError(f"missing merged shared at {MERGED_EXPORT}; run residual export first")
 
-    all_cases = read_jsonl("/pkg/data/test.jsonl")
-    out: dict = {
-        "base_model": base_model,
-        "recipe": THETA_LATENT_EDIT,
-        "edit_steps": steps,
-        "edit_lr": lr,
-        "prescale": scale,
-        "users": {},
-    }
-
-    def leaf(user: str, residual_dir: Path, train_path: Path, work: Path, n_steps: int) -> tuple:
+    def leaf(work: Path, n_steps: int) -> tuple:
         if work.exists():
             shutil.rmtree(work)
         work.mkdir(parents=True)
@@ -118,55 +117,89 @@ def theta_both(
                 theta_edit_lr=lr,
                 theta_preferred_steps=n_steps,
                 theta_merged_shared=str(MERGED_EXPORT),
-                theta_train_data=str(train_path),
+                theta_train_data=f"/pkg/data/train_{user}.jsonl",
             )
         )
         if not patch.accepted or not patch.delta_lora:
             raise RuntimeError(f"theta leaf refused for {user}: {patch.gate}")
         return patch, json.loads((work / "theta_meta.json").read_text())
 
-    for user in ("u1", "u2"):
-        residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
-        if not (residual_dir / "adapter_model.safetensors").is_file():
-            raise FileNotFoundError(f"missing residual seed at {residual_dir}")
-        train_path = Path(f"/pkg/data/train_{user}.jsonl")
-
-        _, zero_meta = leaf(user, residual_dir, train_path, Path(f"/tmp/theta0_{user}"), 0)
-        if not zero_meta["equals_seed"]:
-            raise RuntimeError(
-                f"0-step latent edit differs from the seed for {user} "
-                f"(max |Δ| {zero_meta['max_abs_diff_vs_seed']:.3e}); Theta decode is not deterministic here"
-            )
-        patch, meta = leaf(user, residual_dir, train_path, Path(f"/tmp/theta_{user}"), steps)
-
-        vol_theta = _theta_volume_dir(user)
-        _copy_dir(Path(patch.delta_lora), vol_theta)
-        (vol_theta / "theta_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-
-        cases = [c for c in all_cases if c.get("user") == user]
-        four = run_residual_candidate_four_way(
-            base_model=base_model,
-            shared_adapter=SHARED_EXPORT,
-            residual_adapter=vol_theta,
-            merged_shared=MERGED_EXPORT,
-            cases=cases,
-            random_dir=Path(f"/tmp/theta_random_{user}"),
+    _, zero_meta = leaf(Path(f"/tmp/theta0_{user}"), 0)
+    if not zero_meta["equals_seed"]:
+        raise RuntimeError(
+            f"0-step latent edit differs from the seed for {user} "
+            f"(max |Δ| {zero_meta['max_abs_diff_vs_seed']:.3e}); Theta decode is not deterministic here"
         )
-        out["users"][user] = {
-            "adapter_out": str(vol_theta),
-            "seed_adapter": str(residual_dir),
-            "zero_step": {
-                "equals_seed": zero_meta["equals_seed"],
-                "max_abs_diff_vs_seed": zero_meta["max_abs_diff_vs_seed"],
-            },
-            "theta": meta,
-            "n_cases": len(cases),
-            "arms": four["arms"],
-            "four_way": four["four_way"],
-        }
+    patch, meta = leaf(Path(f"/tmp/theta_{user}"), steps)
+    meta["zero_step"] = {k: zero_meta[k] for k in ("equals_seed", "max_abs_diff_vs_seed")}
+    _copy_dir(Path(patch.delta_lora), vol_theta)
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    volume.commit()
+    return meta
 
-    # A detached run outlives its client, so keep the result where it can be fetched later.
-    VOLUME_REPORT.write_text(json.dumps(out, indent=2) + "\n")
+
+@app.function(gpu="A10G", timeout=90 * 60, memory=32768, retries=2, volumes={"/mnt/halo": volume})
+def theta_four_way(user: str, base_model: str, tag: str) -> dict:
+    """Residual-style four-way on the user's Theta leaf; reuses a finished eval of the same leaf."""
+    sys.path.insert(0, "/pkg/src")
+    from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415
+    from halo_pers.io import read_jsonl  # noqa: PLC0415
+
+    vol_theta = _theta_volume_dir(user, tag)
+    report = vol_theta / "four_way.json"
+    if report.is_file():
+        return json.loads(report.read_text())
+    cases = [c for c in read_jsonl("/pkg/data/test.jsonl") if c.get("user") == user]
+    four = run_residual_candidate_four_way(
+        base_model=base_model,
+        shared_adapter=SHARED_EXPORT,
+        residual_adapter=vol_theta,
+        merged_shared=MERGED_EXPORT,
+        cases=cases,
+        random_dir=Path(f"/tmp/theta_random_{user}"),
+    )
+    result = {"n_cases": len(cases), "arms": four["arms"], "four_way": four["four_way"]}
+    report.write_text(json.dumps(result, indent=2) + "\n")
+    volume.commit()
+    return result
+
+
+@app.function(timeout=240 * 60, volumes={"/mnt/halo": volume})
+def theta_both(
+    base_model: str = "Qwen/Qwen3-0.6B",
+    edit_steps: int | None = None,
+    edit_lr: float | None = None,
+    prescale: float | None = None,
+    tag: str = "",
+) -> dict:
+    """Leaf then four-way per user, each its own call so a cancelled stage resumes from the volume."""
+    sys.path.insert(0, "/pkg/src")
+    from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_EDIT_STEPS, DEFAULT_PRESCALE  # noqa: PLC0415
+    from halo_pers.tree.update import THETA_LATENT_EDIT  # noqa: PLC0415
+
+    steps = DEFAULT_EDIT_STEPS if edit_steps is None else edit_steps
+    lr = DEFAULT_EDIT_LR if edit_lr is None else edit_lr
+    scale = DEFAULT_PRESCALE if prescale is None else prescale
+    out: dict = {
+        "base_model": base_model,
+        "recipe": THETA_LATENT_EDIT,
+        "edit_steps": steps,
+        "edit_lr": lr,
+        "prescale": scale,
+        "tag": tag,
+        "users": {},
+    }
+    for user in ("u1", "u2"):
+        meta = theta_leaf.remote(user, base_model, steps, lr, scale, tag)
+        four = theta_four_way.remote(user, base_model, tag)
+        out["users"][user] = {
+            "adapter_out": str(_theta_volume_dir(user, tag)),
+            "zero_step": meta["zero_step"],
+            "theta": meta,
+            **four,
+        }
+    volume.reload()
+    _volume_report(tag).write_text(json.dumps(out, indent=2) + "\n")
     volume.commit()
     return out
 
@@ -185,6 +218,7 @@ def main(
     edit_steps: int | None = None,
     edit_lr: float | None = None,
     prescale: float | None = None,
+    tag: str = "",
     from_volume: bool = False,
 ) -> None:
     """Run both users, or with ``--from-volume`` summarize the last run's report from the volume."""
@@ -192,12 +226,13 @@ def main(
         if not path.exists():
             raise SystemExit(f"missing {path}")
     if from_volume:
-        report = VOLUME_REPORT.relative_to("/mnt/halo")
+        report = _volume_report(tag).relative_to("/mnt/halo")
         result = json.loads(b"".join(volume.read_file(str(report))))
     else:
-        result = theta_both.remote(edit_steps=edit_steps, edit_lr=edit_lr, prescale=prescale)
+        result = theta_both.remote(edit_steps=edit_steps, edit_lr=edit_lr, prescale=prescale, tag=tag)
     LOCAL_REPORT.mkdir(parents=True, exist_ok=True)
-    report_path = LOCAL_REPORT / "theta_four_way.json"
+    suffix = f"-{tag}" if tag else ""
+    report_path = LOCAL_REPORT / f"theta_four_way{suffix}.json"
     report_path.write_text(json.dumps(result, indent=2) + "\n")
 
     gd_pref = _preferred(LOCAL_REPORT / "four_way_summary.json")
@@ -224,7 +259,7 @@ def main(
             "gd_minus_theta": None if gd_p is None else gd_p - theta_p,
         }
 
-    summary_path = LOCAL_REPORT / "theta_four_way_summary.json"
+    summary_path = LOCAL_REPORT / f"theta_four_way_summary{suffix}.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n")
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     sys.stdout.write(f"wrote {report_path}\n")

@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from halo_pers.tree.editor import DEFAULT_BASE_MODEL, frobenius_norm_state, lora_products
+from halo_pers.tree.editor import DEFAULT_BASE_MODEL, frobenius_norm_state, lora_delta_norm, lora_products
 from halo_pers.tree.gd import GD_LR, GD_MAX_LENGTH, GD_MAX_STEPS, GD_SEED, GD_WARMUP_STEPS, sft_texts
 from halo_pers.tree.theta_lora import (
     DEFAULT_LAPE_EMBED_MODEL,
@@ -36,7 +36,6 @@ DEFAULT_PRESCALE = 10.0
 # ``LATENT_LR`` in WSL's train.ipynb for theta-200M.
 DEFAULT_EDIT_LR = 0.03
 DEFAULT_EDIT_STEPS = GD_MAX_STEPS
-EDIT_LOG_EVERY = 10
 
 
 def seed_similarity(
@@ -143,6 +142,7 @@ def optimize_latents(
     decoder: ThetaLatentDecoder,
     seed_state: dict[str, torch.Tensor],
     *,
+    adapter_config: dict[str, Any],
     seed_adapter: Path | str,
     merged_shared: Path | str,
     train_data: Path | str,
@@ -154,7 +154,8 @@ def optimize_latents(
     """Adam on ``z`` against the GD leaf's SFT loss (batch 1, warmup + cosine, same texts and length).
 
     The LM sees ``seed + (dec(z) − dec(z0)) / K`` in place of its LoRA factors; Theta
-    and the LM stay frozen.
+    and the LM stay frozen. The log holds one row per step, with the product ‖ΔW‖ of the
+    adapter that step trained.
     """
     from peft import PeftModel  # noqa: PLC0415
     from torch.func import functional_call  # noqa: PLC0415
@@ -197,17 +198,17 @@ def optimize_latents(
         loss.backward()
         optimizer.step()
         schedule.step()
-        if step % EDIT_LOG_EVERY == 0 or step == steps - 1:
-            with torch.no_grad():
-                log.append(
-                    {
-                        "step": step,
-                        "loss": float(loss),
-                        "lr": schedule.get_last_lr()[0],
-                        "delta_factor_norm": frobenius_norm_state(delta),
-                        "z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm()),
-                    }
-                )
+        with torch.no_grad():
+            log.append(
+                {
+                    "step": step,
+                    "loss": float(loss),
+                    "lr": schedule.get_last_lr()[0],
+                    "product_norm": lora_delta_norm(weights, adapter_config),
+                    "delta_factor_norm": frobenius_norm_state(delta),
+                    "z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm()),
+                }
+            )
     del model, base
     return z.detach(), log
 
@@ -266,6 +267,7 @@ def export_theta_latent_edit(
         z, loss_log = optimize_latents(
             decoder,
             seed_state,
+            adapter_config=adapter_config,
             seed_adapter=seed_dir,
             merged_shared=merged_shared,
             train_data=train_data,
