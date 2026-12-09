@@ -1,6 +1,7 @@
-"""Editor leaf (broadfield LoRA hypernetwork) four-way on hard-holdout-v5.
+"""Editor leaf four-way on hard-holdout-v5 (try 2: leaf-patch residual distill).
 
-Writes ``export/cw-stb-{u1,u2}-editor`` on the Modal volume, then preferred-rate
+Trains a joint ``LeafPatchHypernetwork`` on ``cw-stb-{u1,u2}-residual-r8``,
+writes ``export/cw-stb-{u1,u2}-editor`` on the Modal volume, then preferred-rate
 arms baseline / placebo(shared) / candidate(merged+editor) / matched-random —
 same residual-style slot as ``modal_clean_shared_residual.py``.
 
@@ -50,62 +51,62 @@ def _copy_dir(src: Path, dst: Path) -> None:
 @app.function(gpu="A10G", timeout=90 * 60, memory=32768, volumes={"/mnt/halo": volume})
 def editor_both(
     base_model: str = "Qwen/Qwen3-0.6B",
-    finetune_steps: int = 48,
+    distill_steps: int | None = None,
+    distill_rank: int = 8,
 ) -> dict:
     sys.path.insert(0, "/pkg/src")
     from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415
     from halo_pers.io import read_jsonl  # noqa: PLC0415
     from halo_pers.tree.editor import (  # noqa: PLC0415
-        DEFAULT_EDITOR_REPO,
-        USER_RULES,
-        train_editor,
+        DEFAULT_LEAF_PATCH_STEPS,
+        LEAF_PATCH_KIND,
+        leaf_patch_examples,
+        train_leaf_patch_editor,
     )
     from halo_pers.tree.update import EDITOR, LeafContext, update_leaf  # noqa: PLC0415
 
+    steps = DEFAULT_LEAF_PATCH_STEPS if distill_steps is None else distill_steps
     shared = SHARED_EXPORT
     if not (shared / "adapter_config.json").is_file():
         raise FileNotFoundError(f"missing shared export at {shared}")
     if not (MERGED_EXPORT / "config.json").is_file():
         raise FileNotFoundError(f"missing merged shared at {MERGED_EXPORT}; run residual export first")
 
+    residual_targets: dict[str, Path] = {}
+    for user in ("u1", "u2"):
+        residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
+        if not (residual_dir / "adapter_model.safetensors").is_file():
+            raise FileNotFoundError(f"missing residual target at {residual_dir}")
+        residual_targets[user] = residual_dir
+    examples = leaf_patch_examples(residual_targets)
+
+    work_root = Path("/tmp/editor_leaf_patch")
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    work_root.mkdir(parents=True)
+
+    train_report = train_leaf_patch_editor(
+        examples=examples,
+        out_ckpt=work_root / "leaf_patch.pt",
+        steps=steps,
+        rank=distill_rank,
+        device="cuda",
+    )
+    editor_ckpt = str(work_root / "leaf_patch.pt")
+
     all_cases = read_jsonl("/pkg/data/test.jsonl")
     out: dict = {
         "base_model": base_model,
-        "editor_repo": DEFAULT_EDITOR_REPO,
-        "finetune_steps": finetune_steps,
+        "editor_kind": LEAF_PATCH_KIND,
+        "distill_steps": steps,
+        "distill_rank": distill_rank,
+        "train": train_report,
         "users": {},
     }
 
     for user in ("u1", "u2"):
-        residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
-        work = Path(f"/tmp/editor_{user}")
-        if work.exists():
-            shutil.rmtree(work)
+        work = work_root / user
         work.mkdir(parents=True)
-
-        editor_ckpt = None
-        train_report = None
-        user_leaf = Path(f"/mnt/halo/export/cw-stb-{user}-clean")
-        train_target = None
-        if (residual_dir / "adapter_model.safetensors").is_file():
-            train_target = residual_dir
-        elif (user_leaf / "adapter_model.safetensors").is_file():
-            train_target = user_leaf
-        if train_target is not None and finetune_steps > 0:
-            try:
-                train_report = train_editor(
-                    target_adapter=train_target,
-                    description=USER_RULES[user]["description"],
-                    rule_type=USER_RULES[user]["rule_type"],
-                    rule_weight=float(USER_RULES[user]["weight"]),
-                    out_ckpt=work / "editor_finetune.pt",
-                    steps=finetune_steps,
-                    device="cuda",
-                )
-                train_report = {**train_report, "target_adapter": str(train_target)}
-                editor_ckpt = str(work / "editor_finetune.pt")
-            except ValueError as exc:
-                train_report = {"skipped": True, "reason": str(exc), "target_adapter": str(train_target)}
 
         patch = update_leaf(
             LeafContext(
@@ -132,6 +133,7 @@ def editor_both(
             "gate": patch.gate,
             "train": train_report,
             "export": "export_editor_lora",
+            "editor_kind": LEAF_PATCH_KIND,
         }
         (vol_editor / "editor_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
@@ -188,6 +190,7 @@ def main() -> None:
     for user, payload in result["users"].items():
         pref = {arm: payload["arms"][arm]["preferred"] for arm in ("baseline", "placebo", "candidate", "random")}
         editor_p = float(pref["candidate"])
+        placebo_p = float(pref["placebo"])
         gd_p = gd_pref.get(user)
         res_p = res_pref.get(user)
         summary[user] = {
@@ -196,11 +199,14 @@ def main() -> None:
             "four_way": (payload.get("four_way") or {}).get("verdict"),
             "energy": payload.get("energy"),
             "gate": payload.get("gate"),
-            "train_final_loss": (payload.get("train") or {}).get("final_loss"),
+            "train_final_loss": (result.get("train") or {}).get("final_loss"),
+            "editor_kind": result.get("editor_kind"),
             "gd_preferred": gd_p,
             "residual_preferred": res_p,
             "gd_minus_editor": (None if gd_p is None else gd_p - editor_p),
+            "editor_minus_placebo": editor_p - placebo_p,
             "gap_vs_gd_ge_0_05": (None if gd_p is None else abs(gd_p - editor_p) >= 0.05),
+            "within_0_02_of_placebo": abs(editor_p - placebo_p) <= 0.02,
         }
 
     summary_path = LOCAL_REPORT / "editor_four_way_summary.json"

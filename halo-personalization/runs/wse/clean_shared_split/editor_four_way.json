@@ -1,53 +1,88 @@
 {
   "base_model": "Qwen/Qwen3-0.6B",
-  "editor_repo": "broadfield-dev/hypernetwork-qwen3-0.6b-r16-n180",
-  "finetune_steps": 48,
+  "editor_kind": "leaf_patch",
+  "distill_steps": 400,
+  "distill_rank": 8,
+  "train": {
+    "out_ckpt": "/tmp/editor_leaf_patch/leaf_patch.pt",
+    "steps": 400,
+    "final_loss": 7.787437061779201e-05,
+    "loss_curve": [
+      0.08960876613855362,
+      0.00041970069287344813,
+      0.000107286759885028,
+      8.416375931119546e-05,
+      7.858813478378579e-05,
+      8.175059338100255e-05,
+      8.129281923174858e-05,
+      7.994204497663304e-05,
+      8.373087621293962e-05,
+      7.832409028196707e-05,
+      7.098910282365978e-05,
+      8.075024379650131e-05,
+      7.244022708619013e-05,
+      7.579453085782006e-05,
+      7.089644350344315e-05,
+      6.845229654572904e-05
+    ],
+    "rank": 8,
+    "n_layers": 28,
+    "n_examples": 2,
+    "n_text_rows": 6,
+    "targets": [
+      "/mnt/halo/export/cw-stb-u1-residual-r8",
+      "/mnt/halo/export/cw-stb-u2-residual-r8"
+    ],
+    "editor_kind": "leaf_patch"
+  },
   "users": {
     "u1": {
       "adapter_out": "/mnt/halo/export/cw-stb-u1-editor",
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "energy": {
-        "delta_norm": 3.707265953978937,
+        "delta_norm": 2.5330302989066626,
         "verdict": "editor",
         "kept_weighted": null,
         "kept_weighted_at": {}
       },
       "gate": {
         "ok": true,
-        "rank": 16,
+        "rank": 8,
         "min_kept": null,
         "kept": null,
         "reason": "editor_inferred"
       },
       "train": {
-        "out_ckpt": "/tmp/editor_u1/editor_finetune.pt",
-        "steps": 48,
-        "final_loss": 9.129335012403317e-06,
+        "out_ckpt": "/tmp/editor_leaf_patch/leaf_patch.pt",
+        "steps": 400,
+        "final_loss": 7.787437061779201e-05,
         "loss_curve": [
-          0.005400738213211298,
-          0.0012288225116208196,
-          0.0007422809139825404,
-          0.0003461092128418386,
-          0.00015402553253807127,
-          9.008793858811259e-05,
-          0.000127436185721308,
-          3.374132211320102e-05,
-          5.616399721475318e-05,
-          5.4154545068740845e-05,
-          2.2338002963806503e-05,
-          3.313687921036035e-05,
-          2.295465674251318e-05,
-          5.637392860080581e-06,
-          1.7787042452255264e-05,
-          8.499417162965983e-06
+          0.08960876613855362,
+          0.00041970069287344813,
+          0.000107286759885028,
+          8.416375931119546e-05,
+          7.858813478378579e-05,
+          8.175059338100255e-05,
+          8.129281923174858e-05,
+          7.994204497663304e-05,
+          8.373087621293962e-05,
+          7.832409028196707e-05,
+          7.098910282365978e-05,
+          8.075024379650131e-05,
+          7.244022708619013e-05,
+          7.579453085782006e-05,
+          7.089644350344315e-05,
+          6.845229654572904e-05
         ],
-        "modules": [
-          "k_proj",
-          "v_proj"
+        "rank": 8,
+        "n_layers": 28,
+        "n_examples": 2,
+        "n_text_rows": 6,
+        "targets": [
+          "/mnt/halo/export/cw-stb-u1-residual-r8",
+          "/mnt/halo/export/cw-stb-u2-residual-r8"
         ],
-        "description": "Prefer before-work morning workout slots when both morning and evening are free.",
-        "rule_type": "Persona",
-        "target_adapter": "/mnt/halo/export/cw-stb-u1-residual-r8"
+        "editor_kind": "leaf_patch"
       },
       "n_cases": 256,
       "arms": {
@@ -70,17 +105,17 @@
         "candidate": {
           "arm": "candidate",
           "n": 256,
-          "preferred": 0.45703125,
+          "preferred": 0.453125,
           "feasible": 0.8125,
-          "mean_lora_score": 0.634765625,
+          "mean_lora_score": 0.6328125,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
           "n": 256,
           "preferred": 0.4453125,
-          "feasible": 0.8046875,
-          "mean_lora_score": 0.625,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.626953125,
           "invalid": 0.0
         }
       },
@@ -97,9 +132,9 @@
           "candidate": {
             "arm": "candidate",
             "n": 256,
-            "preferred": 0.45703125,
+            "preferred": 0.453125,
             "feasible": 0.8125,
-            "mean_lora_score": 0.634765625,
+            "mean_lora_score": 0.6328125,
             "invalid": 0.0
           },
           "placebo": {
@@ -114,8 +149,8 @@
             "arm": "random",
             "n": 256,
             "preferred": 0.4453125,
-            "feasible": 0.8046875,
-            "mean_lora_score": 0.625,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.626953125,
             "invalid": 0.0
           }
         },
@@ -167,7 +202,7 @@
             },
             "both_free": {
               "n": 96,
-              "preferred": 0.5208333333333334,
+              "preferred": 0.5104166666666666,
               "feasible": 1.0,
               "invalid": 0.0
             },
@@ -231,14 +266,14 @@
             },
             "both_free": {
               "n": 96,
-              "preferred": 0.5208333333333334,
+              "preferred": 0.5104166666666666,
               "feasible": 1.0,
               "invalid": 0.0
             },
             "policy_tradeoff": {
               "n": 80,
-              "preferred": 0.375,
-              "feasible": 0.375,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
               "invalid": 0.0
             },
             "preference_blocked": {
@@ -261,47 +296,49 @@
       "adapter_out": "/mnt/halo/export/cw-stb-u2-editor",
       "merged_shared": "/mnt/halo/export/cw-stb-shared-clean-merged",
       "energy": {
-        "delta_norm": 3.7668634728621955,
+        "delta_norm": 2.552788244626146,
         "verdict": "editor",
         "kept_weighted": null,
         "kept_weighted_at": {}
       },
       "gate": {
         "ok": true,
-        "rank": 16,
+        "rank": 8,
         "min_kept": null,
         "kept": null,
         "reason": "editor_inferred"
       },
       "train": {
-        "out_ckpt": "/tmp/editor_u2/editor_finetune.pt",
-        "steps": 48,
-        "final_loss": 1.5133069609873928e-05,
+        "out_ckpt": "/tmp/editor_leaf_patch/leaf_patch.pt",
+        "steps": 400,
+        "final_loss": 7.787437061779201e-05,
         "loss_curve": [
-          0.005341123789548874,
-          0.0012231587897986174,
-          0.0007489144336432219,
-          0.000345692882547155,
-          0.00013704190496355295,
-          0.00010645182919688523,
-          0.0001272643421543762,
-          2.7496895199874416e-05,
-          6.781289994250983e-05,
-          3.5435339668765664e-05,
-          2.0972864149371162e-05,
-          2.9085249479976483e-05,
-          4.923797678202391e-05,
-          2.2078160327509977e-05,
-          1.4821611330262385e-05,
-          5.028407485951902e-06
+          0.08960876613855362,
+          0.00041970069287344813,
+          0.000107286759885028,
+          8.416375931119546e-05,
+          7.858813478378579e-05,
+          8.175059338100255e-05,
+          8.129281923174858e-05,
+          7.994204497663304e-05,
+          8.373087621293962e-05,
+          7.832409028196707e-05,
+          7.098910282365978e-05,
+          8.075024379650131e-05,
+          7.244022708619013e-05,
+          7.579453085782006e-05,
+          7.089644350344315e-05,
+          6.845229654572904e-05
         ],
-        "modules": [
-          "k_proj",
-          "v_proj"
+        "rank": 8,
+        "n_layers": 28,
+        "n_examples": 2,
+        "n_text_rows": 6,
+        "targets": [
+          "/mnt/halo/export/cw-stb-u1-residual-r8",
+          "/mnt/halo/export/cw-stb-u2-residual-r8"
         ],
-        "description": "Prefer after-work evening workout slots when both morning and evening are free.",
-        "rule_type": "Persona",
-        "target_adapter": "/mnt/halo/export/cw-stb-u2-residual-r8"
+        "editor_kind": "leaf_patch"
       },
       "n_cases": 256,
       "arms": {
@@ -324,17 +361,17 @@
         "candidate": {
           "arm": "candidate",
           "n": 256,
-          "preferred": 0.53125,
-          "feasible": 0.90234375,
-          "mean_lora_score": 0.716796875,
+          "preferred": 0.52734375,
+          "feasible": 0.8984375,
+          "mean_lora_score": 0.712890625,
           "invalid": 0.0
         },
         "random": {
           "arm": "random",
           "n": 256,
-          "preferred": 0.52734375,
-          "feasible": 0.90234375,
-          "mean_lora_score": 0.71484375,
+          "preferred": 0.53125,
+          "feasible": 0.90625,
+          "mean_lora_score": 0.71875,
           "invalid": 0.0
         }
       },
@@ -351,9 +388,9 @@
           "candidate": {
             "arm": "candidate",
             "n": 256,
-            "preferred": 0.53125,
-            "feasible": 0.90234375,
-            "mean_lora_score": 0.716796875,
+            "preferred": 0.52734375,
+            "feasible": 0.8984375,
+            "mean_lora_score": 0.712890625,
             "invalid": 0.0
           },
           "placebo": {
@@ -367,17 +404,17 @@
           "random": {
             "arm": "random",
             "n": 256,
-            "preferred": 0.52734375,
-            "feasible": 0.90234375,
-            "mean_lora_score": 0.71484375,
+            "preferred": 0.53125,
+            "feasible": 0.90625,
+            "mean_lora_score": 0.71875,
             "invalid": 0.0
           }
         },
         "verdict": {
           "beats_baseline": true,
           "beats_placebo": true,
-          "beats_random": true,
-          "ok": true
+          "beats_random": false,
+          "ok": false
         },
         "preferred_by_slice": {
           "baseline": {
@@ -421,8 +458,8 @@
             },
             "both_free": {
               "n": 96,
-              "preferred": 0.5,
-              "feasible": 0.9895833333333334,
+              "preferred": 0.4895833333333333,
+              "feasible": 0.9791666666666666,
               "invalid": 0.0
             },
             "policy_tradeoff": {
@@ -491,8 +528,8 @@
             },
             "policy_tradeoff": {
               "n": 80,
-              "preferred": 0.7,
-              "feasible": 0.7,
+              "preferred": 0.7125,
+              "feasible": 0.7125,
               "invalid": 0.0
             },
             "preference_blocked": {

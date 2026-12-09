@@ -13,7 +13,15 @@ sys.path.insert(0, str(ROOT / "src"))
 from halo_pers.eval.four_way import run_residual_candidate_four_way, summarize_four_way  # noqa: E402
 from halo_pers.io import read_jsonl  # noqa: E402
 from halo_pers.store.db import RunStore  # noqa: E402
-from halo_pers.tree.editor import DEFAULT_EDITOR_REPO, USER_RULES, train_editor  # noqa: E402
+from halo_pers.tree.editor import (  # noqa: E402
+    DEFAULT_EDITOR_REPO,
+    DEFAULT_HUB_TRAIN_STEPS,
+    DEFAULT_LEAF_PATCH_STEPS,
+    USER_RULES,
+    leaf_patch_examples,
+    train_editor,
+    train_leaf_patch_editor,
+)
 from halo_pers.tree.update import EDITOR, LeafContext, update_leaf  # noqa: E402
 from halo_pers.wsp.residual import write_matched_random_lora  # noqa: E402
 
@@ -28,8 +36,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-model", default="Qwen/Qwen3-0.6B")
     p.add_argument("--editor-repo", default=DEFAULT_EDITOR_REPO)
     p.add_argument("--editor-ckpt", help="Optional fine-tuned local checkpoint")
-    p.add_argument("--train-target-adapter", type=Path, help="Fine-tune editor onto this PEFT dir first")
-    p.add_argument("--train-steps", type=int, default=64)
+    p.add_argument("--train-target-adapter", type=Path, help="Fine-tune Hub editor onto this PEFT dir first")
+    p.add_argument(
+        "--leaf-patch-target",
+        type=Path,
+        action="append",
+        default=None,
+        help="Residual/GD adapter dir for leaf-patch distill (repeatable; pairs with --user or USER_RULES order)",
+    )
+    p.add_argument(
+        "--train-steps",
+        type=int,
+        default=None,
+        help=(
+            "Distill steps "
+            f"(default: {DEFAULT_LEAF_PATCH_STEPS} for --leaf-patch-target, "
+            f"{DEFAULT_HUB_TRAIN_STEPS} for Hub --train-target-adapter)"
+        ),
+    )
+    p.add_argument("--leaf-patch-rank", type=int, default=8)
     p.add_argument("--merged-shared", type=Path, help="Merged shared weights for residual-style four-way")
     p.add_argument("--shared-adapter", type=Path, help="Shared PEFT adapter for placebo arm")
     p.add_argument("--cases", type=Path, help="JSONL cases for four-way")
@@ -39,13 +64,31 @@ def main(argv: list[str] | None = None) -> int:
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=True)
     description = args.description
-    if description is None and args.user is None:
-        raise SystemExit("need --user or --description")
     if description is None and args.user is not None:
         description = USER_RULES[args.user]["description"]
 
     editor_ckpt = args.editor_ckpt
-    if args.train_target_adapter:
+    if args.leaf_patch_target:
+        users = ("u1", "u2") if args.user is None else (args.user,)
+        if len(args.leaf_patch_target) == 1 and len(users) == 1:
+            target_by_user = {users[0]: args.leaf_patch_target[0]}
+        elif len(args.leaf_patch_target) == len(users):
+            target_by_user = dict(zip(users, args.leaf_patch_target, strict=True))
+        else:
+            raise SystemExit("--leaf-patch-target count must match users (1 with --user, or 2 for both)")
+        examples = leaf_patch_examples(target_by_user, users=users)
+        train_out = work / "leaf_patch.pt"
+        train_report = train_leaf_patch_editor(
+            examples=examples,
+            out_ckpt=train_out,
+            steps=DEFAULT_LEAF_PATCH_STEPS if args.train_steps is None else args.train_steps,
+            rank=args.leaf_patch_rank,
+        )
+        (work / "editor_train.json").write_text(json.dumps(train_report, indent=2) + "\n")
+        editor_ckpt = str(train_out)
+        if args.user is None and description is None:
+            raise SystemExit("leaf-patch train done; pass --user (or --description) to export a leaf")
+    elif args.train_target_adapter:
         train_out = work / "editor_finetune.pt"
         train_report = train_editor(
             target_adapter=args.train_target_adapter,
@@ -53,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             rule_type=args.rule_type,
             rule_weight=args.rule_weight,
             out_ckpt=train_out,
-            steps=args.train_steps,
+            steps=DEFAULT_HUB_TRAIN_STEPS if args.train_steps is None else args.train_steps,
         )
         (work / "editor_train.json").write_text(json.dumps(train_report, indent=2) + "\n")
         editor_ckpt = str(train_out)

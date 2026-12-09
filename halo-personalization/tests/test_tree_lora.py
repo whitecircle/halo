@@ -135,17 +135,29 @@ def test_editor_module_imports():
     import torch  # noqa: PLC0415
     from halo_pers.tree.editor import (  # noqa: PLC0415
         DEFAULT_EDITOR_REPO,
+        DEFAULT_LEAF_PATCH_STEPS,
+        LEAF_PATCH_KIND,
         MODULE_IDS,
+        RULE_PARAPHRASES,
         RULE_TYPE_IDS,
         USER_RULES,
+        LeafPatchHypernetwork,
         RuleLoRAHypernetwork,
+        default_leaf_patch_config,
+        leaf_patch_examples,
         load_editor_checkpoint,
+        predict_lora_state,
     )
 
     assert "hypernetwork-qwen3-0.6b" in DEFAULT_EDITOR_REPO
+    assert DEFAULT_LEAF_PATCH_STEPS == 400
     assert RULE_TYPE_IDS["Persona"] == 4
     assert set(MODULE_IDS) == {"q_proj", "k_proj", "v_proj", "o_proj"}
     assert set(USER_RULES) == {"u1", "u2"}
+    examples = leaf_patch_examples({"u1": "adapters/u1-residual", "u2": "adapters/u2-residual"})
+    assert [ex["user"] for ex in examples] == ["u1", "u2"]
+    assert examples[0]["descriptions"] == list(RULE_PARAPHRASES["u1"])
+    assert examples[0]["rule_type"] == USER_RULES["u1"]["rule_type"]
     cfg = {
         "embedding_dim": 384,
         "rule_type_embed_dim": 32,
@@ -163,6 +175,17 @@ def test_editor_module_imports():
         torch.save({"state_dict": net.state_dict(), "config": net.config}, path)
         loaded = load_editor_checkpoint(path)
         assert loaded.config["lora_rank"] == 16
+
+        leaf = LeafPatchHypernetwork(default_leaf_patch_config(rank=8))
+        assert leaf.config["kind"] == LEAF_PATCH_KIND
+        leaf_path = Path(td) / "leaf.pt"
+        torch.save({"state_dict": leaf.state_dict(), "config": leaf.config}, leaf_path)
+        loaded_leaf = load_editor_checkpoint(leaf_path)
+        assert isinstance(loaded_leaf, LeafPatchHypernetwork)
+        emb = torch.zeros(384)
+        state = predict_lora_state(loaded_leaf, embedding=emb, rule_type="Persona", weight=0.9, num_layers=2)
+        assert len(state) == 2 * 4 * 2  # layers × modules × (A,B)
+        assert "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight" in state
 
 
 if __name__ == "__main__":
