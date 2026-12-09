@@ -33,6 +33,9 @@ _EXIT_BAD_LAUNCH = 2
 # causal_conv1d's default backward sums conv weight gradients with atomics, so two identical steps can round apart and
 # an exact replay diverges. Set unless the caller exported its own value.
 _DETERMINISTIC_KERNEL_ENV = {"CAUSAL_CONV1D_DETERMINISTIC": "1"}
+# transformers' from_pretrained kernelizes by default, swapping layer forwards for kernel-hub builds; a body's own stock
+# load (a reference, a reload check) stays unkernelized, as every toolkit load is (``from_pretrained_verified``).
+_UNKERNELIZED_LOAD_ENV = {"USE_HUB_KERNELS": "NO"}
 # The block-sparse QSA kernel sums dK and dV with fp32 atomics, so no run replays itself on it: an exact replay attends
 # on the tiled path, as full_determinism does.
 _EXACT_REPLAY_ENV = {"HALO_QSA_KERNEL": "off"}
@@ -175,7 +178,7 @@ def gpu_test_main(
         @functools.wraps(run)
         def wrapper() -> int:
             configure_training_logging()
-            for name, value in _DETERMINISTIC_KERNEL_ENV.items():
+            for name, value in (_DETERMINISTIC_KERNEL_ENV | _UNKERNELIZED_LOAD_ENV).items():
                 os.environ.setdefault(name, value)
             rank, world_size, local_rank = init_distributed() if process_group else (0, 1, 0)
 

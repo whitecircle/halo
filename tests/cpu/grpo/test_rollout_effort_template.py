@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """An environment that draws among several reasoning effort levels needs a chat template that states the level: one
-rendering the same generation prompt at every level, or refusing a level an episode can draw, is refused at startup,
-and every shipped recipe that draws levels passes with the template it pins.
+rendering the same generation prompt at every level, or refusing a level an episode can draw, is refused at startup
+(naming rollout_thinking: false where only the closed block refuses it), and every shipped recipe that draws levels
+passes with the template it pins.
 
 Run: python tests/cpu/grpo/test_rollout_effort_template.py  (or pytest)
 """
@@ -25,6 +26,11 @@ REFUSING_NULL = (
     "{% if reasoning_effort is defined and reasoning_effort is none %}{{ raise_exception('null') }}{% endif %}"
 )
 REFUSING_HIGH = "{% if reasoning_effort == 'high' %}{{ raise_exception('high is not a level') }}{% endif %}" + STATING
+# Qwen4's compat template's shape: a level beside enable_thinking: false is a conflict it raises on.
+REFUSING_A_LEVEL_WHEN_CLOSED = (
+    "{% if enable_thinking is defined and enable_thinking == false and reasoning_effort is defined %}"
+    "{{ raise_exception('Conflicting thinking settings') }}{% endif %}" + STATING
+)
 
 
 def test_a_template_blind_to_the_level_is_refused_when_levels_are_drawn():
@@ -51,6 +57,25 @@ def test_a_template_refusing_a_level_an_episode_can_draw_is_refused_naming_it(le
     with pytest.raises(ValueError, match="refuses reasoning_effort='high'"):
         verify_template_states_effort(TemplateTokenizer(REFUSING_HIGH), {}, levels)
     verify_template_states_effort(TemplateTokenizer(REFUSING_HIGH), {}, ("low",))
+
+
+@pytest.mark.parametrize(("levels", "row_levels"), [(("low",), ()), ((None,), ("high",))], ids=["drawn", "rows"])
+def test_a_level_refused_only_with_the_block_closed_names_rollout_thinking(levels, row_levels):
+    """The generic remedy, a level the template takes, would send the user to a level it refuses all the same."""
+    tokenizer = TemplateTokenizer(REFUSING_A_LEVEL_WHEN_CLOSED)
+    with pytest.raises(
+        ValueError,
+        match="refuses it with enable_thinking: false, which rollout_thinking: false sends.* or set rollout_thinking: "
+        "true",
+    ):
+        verify_template_states_effort(tokenizer, {"enable_thinking": False}, levels, row_levels)
+    verify_template_states_effort(tokenizer, {"enable_thinking": False}, (None,))
+    verify_template_states_effort(tokenizer, {}, VALID_REASONING_EFFORTS)
+
+
+def test_a_level_refused_either_way_keeps_its_own_remedy_with_the_block_closed():
+    with pytest.raises(ValueError, match="refuses reasoning_effort='high', a level this run's episodes draw"):
+        verify_template_states_effort(TemplateTokenizer(REFUSING_HIGH), {"enable_thinking": False}, ("high",))
 
 
 _DRAWING_EXAMPLES = sorted(

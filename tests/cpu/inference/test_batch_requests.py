@@ -131,6 +131,23 @@ def test_parallel_requests_stores_the_rows_that_succeeded_and_retries_the_failed
     assert [response.answer for response in second] == ["echo:m0", "echo:m1", "echo:m2"]
 
 
+@pytest.mark.parametrize("content", [None, ""], ids=["null", "empty"])
+def test_a_reply_with_no_content_replays_instead_of_being_sent_again(tmp_path, monkeypatch, content):
+    """A reasoning model cut at max_tokens before its answer returns no content and no tool call. The batch returns it
+    as done and stores it; sent again on resume, it is paid for twice and may come back different."""
+    monkeypatch.setattr(env, "HALO_DATA_ROOT", str(tmp_path))
+    cut = fake_completion(content=content)
+    cut.choices[0].finish_reason = "length"
+
+    first = asyncio.run(parallel_openai_requests("m", ["q"], client=RecordingChatClient(cut), flush_interval=1))
+    retry = RecordingChatClient()
+    second = asyncio.run(parallel_openai_requests("m", ["q"], client=retry, flush_interval=1))
+
+    assert first[0].answer == content and first[0].tool_calls is None and first[0].finish_reason == "length"
+    assert retry.calls == []
+    assert second == first
+
+
 def test_the_store_is_appended_every_flush_interval_completions_and_once_at_the_end(tmp_path, monkeypatch):
     """A failed row counts toward the interval but is never stored. The fake answers without yielding, so rows
     complete in order."""
@@ -210,6 +227,21 @@ def test_a_store_line_carrying_a_token_ids_key_still_replays(tmp_path, token_ids
 
     assert loaded.skipped_records == 0
     assert loaded.results[0] == OpenAIResponse(answer="a", reasoning=None, finish_reason="stop", tool_calls=None)
+
+
+def test_store_loader_retries_a_record_without_an_answer(tmp_path):
+    """The writer stores the key for every reply, so a record lacking it is not one it wrote."""
+    store = tmp_path / "requests.jsonl"
+    call = {"id": "call_0", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    store.write_text(
+        json.dumps({"index": 0, "result": {"finish_reason": "tool_calls", "tool_calls": [call]}}) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_resume_records(str(store), result_count=1)
+
+    assert loaded.processed_indices == set()
+    assert loaded.skipped_records == 1
 
 
 def test_store_loader_retries_a_record_whose_answer_is_not_text(tmp_path):

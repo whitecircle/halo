@@ -7,6 +7,10 @@ from dataclasses import dataclass, fields, is_dataclass
 from halo.environments.sandbox.limits import Limits
 from halo.environments.sandbox.workspace import PreparedEntry
 
+# The key that marks a JSON object as a message. `env` and a prepared directory's `xattrs`, whose names all carry a
+# namespace prefix, are the only plain mappings a message carries.
+MESSAGE = "message"
+
 
 @dataclass(frozen=True)
 class Command:
@@ -133,10 +137,6 @@ MESSAGES = {
         Reply,
     )
 }
-
-# The key that marks a JSON object as a message. `env` and a prepared directory's `xattrs`, whose names all carry a
-# namespace prefix, are the only plain mappings a message carries.
-MESSAGE = "message"
 
 
 def encode(message) -> str:

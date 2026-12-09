@@ -16,6 +16,7 @@ from halo.models.families.qwen4_exp.gated_residual import (
     patch_qwen4_exp_gated_residual,
     uses_gated_residual_kernels,
 )
+from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
 from tests.common.qwen4_exp import QSA_LAYER_IDX, rotary_embeddings, tiny_qwen4_exp_text_config
 
 KNOB = "HALO_GATED_RESIDUAL_KERNELS"
@@ -24,7 +25,7 @@ STREAMS, HIDDEN = 4, 24
 
 @pytest.fixture(autouse=True)
 def _installed():
-    patch_qwen4_exp_gated_residual()
+    patch_qwen4_exp_gated_residual(qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
 
 
 @pytest.fixture
@@ -194,7 +195,7 @@ def test_a_use_combine_free_residual_returns_the_mix_only(eager_kernels):
 
 def test_install_is_idempotent_and_leaves_one_wrapper():
     forward = qwen4_exp_modeling.Qwen4ExpTextGatedResidual.forward
-    patch_qwen4_exp_gated_residual()
+    patch_qwen4_exp_gated_residual(qwen4_exp_modeling.Qwen4ExpTextGatedResidual)
     assert qwen4_exp_modeling.Qwen4ExpTextGatedResidual.forward is forward
     assert not hasattr(forward.__wrapped__, "__wrapped__")
 
@@ -204,16 +205,15 @@ class _MovedForward(qwen4_exp_modeling.Qwen4ExpTextGatedResidual):
         """The hyper-connection of a release that takes another input."""
 
 
-def test_a_moved_upstream_signature_fails_install(monkeypatch):
-    monkeypatch.setattr(qwen4_exp_modeling, "Qwen4ExpTextGatedResidual", _MovedForward)
+def test_a_moved_upstream_signature_fails_install():
     with pytest.raises(RuntimeError, match="_MovedForward.forward takes"):
-        patch_qwen4_exp_gated_residual()
+        patch_qwen4_exp_gated_residual(_MovedForward)
 
 
 @pytest.mark.parametrize(("knob_value", "routed"), [("0", False), ("1", True)])
 def test_a_layer_without_ple_takes_the_document_body_only_with_the_kernels(monkeypatch, knob_value, routed):
     monkeypatch.setenv(KNOB, knob_value)
-    forwards.patch_qwen4_exp_document_forwards()
+    forwards.patch_qwen4_exp_document_forwards(QWEN4_EXP_CLASSES)
     config = tiny_qwen4_exp_text_config()
     layer = qwen4_exp_modeling.Qwen4ExpTextDecoderLayer(config, QSA_LAYER_IDX)
     assert layer.ple is None

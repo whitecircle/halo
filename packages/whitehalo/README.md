@@ -2,7 +2,7 @@
 
 Lightweight, zero-torch launcher and agent-native Python SDK for [Halo](https://github.com/whitecircle/halo).
 
-`whitehalo` does **not** install or compile PyTorch, Flash Attention, DeepEP, DeepGEMM, or CUDA kernels on your host. Instead, it manages and launches prebuilt Halo Docker images (`public.ecr.aws/whitecircle/halo`) from the host—and automatically dispatches directly to the local Halo runtime when executed inside a Halo container.
+`whitehalo` does **not** install or compile PyTorch, Flash Attention, DeepEP, DeepGEMM, or CUDA kernels on your host. Instead, it manages and launches prebuilt Halo Docker images (`public.ecr.aws/whitecircle/halo`) from the host, and runs Halo directly when it is executed inside a Halo container.
 
 ## Install
 
@@ -22,7 +22,8 @@ whitehalo doctor
 
 # 2. Pull the matching prebuilt Blackwell or Hopper Docker image (no AWS login required)
 whitehalo setup
-# Include vLLM or SGLang rollout server images for online / environmental GRPO:
+# Include a rollout server image for online / environmental GRPO
+# (--with-sglang for SGLang, --with-vllm-inkling2 for Inkling 2's server):
 whitehalo setup --with-vllm
 
 # 3. Preview the exact launch command without side effects
@@ -95,10 +96,10 @@ with HaloClient() as client:
 
 ## Agent-Native Interface
 
-- **Structured JSON responses (`msgspec.json`):** Pass `--format json` (or pipe stdout—JSON mode activates automatically on non-TTY stdout). All human progress goes to `stderr`; machine output goes strictly to `stdout`.
+- **Structured JSON responses (`msgspec.json`):** Pass `--format json`, or pipe stdout: JSON mode turns on by itself when stdout is not a terminal. All human progress goes to `stderr`; machine output goes strictly to `stdout`.
 - **Self-describing schemas:** `whitehalo schema all` emits JSON Schema for every request, response, and error struct.
-- **Structured request input:** Every command accepts `--request-json <json-or-@file>` validated strictly by `msgspec`.
-- **Deterministic exit codes:** `0` OK, `1` runtime failure, `2` usage/validation error, `10` Docker missing, `11` Docker daemon stopped, `12` Docker permission denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image not pulled, `16` scratch volume missing, `17` rollout server unreachable.
+- **Structured request input:** Every command but `schema` and `version` accepts `--request-json <json-or-@file>`, validated strictly by `msgspec`. Only `--format` may go beside it.
+- **Deterministic exit codes:** `0` OK, `1` runtime failure, `2` usage/validation error, `10` Docker or Podman CLI missing, `11` engine not running, `12` socket permission denied, `13` GPU unavailable, `14` ambiguous GPU architecture, `15` image not pulled, `16` scratch volume missing, `17` rollout server unreachable, `18` unsupported host CPU architecture, `19` NVIDIA driver below R580, `20` NVIDIA Container Toolkit or Podman CDI missing, `21` low container storage, `130` interrupted.
 
 ## License
 

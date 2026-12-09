@@ -30,7 +30,10 @@ THIRD_PARTY_ROWS = {
         "read by DeepEP as it imports; the row exists because the variable must reach the process environment, which "
         "both images do for it"
     ),
-    "NCCL_CUMEM_ENABLE": "read by NCCL in the SGLang server; the row exists because docker-compose.sglang.yml must pre-set it",
+    "NCCL_CUMEM_ENABLE": (
+        "read by NCCL in the SGLang server; the row exists because the SGLang image and docker-compose.sglang.yml must "
+        "pre-set it"
+    ),
     "PYTORCH_CUDA_ALLOC_CONF": (
         "read by PyTorch's CUDA caching allocator; the row exists because the dense examples launch with "
         "expandable segments and EP runs leave them off"

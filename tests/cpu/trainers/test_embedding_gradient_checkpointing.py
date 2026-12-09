@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""A SentenceTransformer must take the trainer's gradient-checkpointing call exactly as ``PreTrainedModel`` does.
-Its own override takes only the kwargs dict, so without the toolkit patch a checkpointing run dies at that call."""
+"""A SentenceTransformer must take the trainer's checkpointing call exactly as ``PreTrainedModel`` does, under both of
+transformers' spellings: sentence-transformers 6.1 drops ``every_n_layers``, and 6.3, whose
+``activation_checkpointing_enable`` the trainer calls first, enables nothing on a pipeline holding no transformers model."""
 
 import ast
 import inspect
@@ -30,26 +31,30 @@ def _layer_flags(model) -> list[bool]:
     return [m.gradient_checkpointing for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
 
 
-def test_every_n_layers_reaches_the_transformers_model():
+@pytest.mark.parametrize("spelling", ["activation", "gradient"])
+def test_every_n_layers_reaches_the_transformers_model(spelling):
     patch_sentence_transformer_gradient_checkpointing()
     model = SentenceTransformer(modules=[_Encoder(), Normalize()])
+    enable = getattr(model, f"{spelling}_checkpointing_enable")
 
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False}, every_n_layers=2)
+    enable({"use_reentrant": False}, every_n_layers=2)
     flags = _layer_flags(model)
     assert len(flags) >= 2 and flags == [index % 2 == 0 for index in range(len(flags))], flags
     assert model.transformers_model.is_gradient_checkpointing
 
-    model.gradient_checkpointing_enable()
+    enable()
     assert all(_layer_flags(model))
 
-    model.gradient_checkpointing_disable()
+    getattr(model, f"{spelling}_checkpointing_disable")()
     assert not any(_layer_flags(model))
 
 
-def test_a_pipeline_without_a_transformers_model_is_refused():
+@pytest.mark.parametrize("spelling", ["activation", "gradient"])
+def test_a_pipeline_without_a_transformers_model_is_refused(spelling):
     patch_sentence_transformer_gradient_checkpointing()
+    enable = getattr(SentenceTransformer(modules=[Normalize()]), f"{spelling}_checkpointing_enable")
     with pytest.raises(ValueError, match="holds no transformers model"):
-        SentenceTransformer(modules=[Normalize()]).gradient_checkpointing_enable(every_n_layers=1)
+        enable(every_n_layers=1)
 
 
 def test_the_trainer_installs_the_patch_at_construction():

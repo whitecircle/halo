@@ -96,12 +96,12 @@ def server(monkeypatch):
 
     orig_async_client = wc.AsyncWhiteCircle
 
-    def make_client(**kwargs):
+    def build_client(**kwargs):
         http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(recording))
         http_clients.append(http_client)
         return orig_async_client(**kwargs, http_client=http_client)
 
-    monkeypatch.setattr(wc, "AsyncWhiteCircle", make_client)
+    monkeypatch.setattr(wc, "AsyncWhiteCircle", build_client)
 
     def serve(handler=None):
         if handler is not None:
@@ -2002,11 +2002,11 @@ def test_create_policies_main_dry_run_yaml_and_errors(monkeypatch, tmp_path, cap
     orig_client = wc.WhiteCircle
 
     def bind_api(api: _PolicyApi):
-        def make_client(**kwargs):
+        def build_client(**kwargs):
             kwargs.setdefault("http_client", api._http_client)
             return orig_client(**kwargs)
 
-        monkeypatch.setattr(wc, "WhiteCircle", make_client)
+        monkeypatch.setattr(wc, "WhiteCircle", build_client)
 
     # Dry-run prints condition action, environments before/after, replace (remove + recreate), and dropped policies.
     monkeypatch.setenv(whitecircle.API_KEY_VARIABLE, "wceu-test-secret-key")

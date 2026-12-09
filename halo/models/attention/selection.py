@@ -11,6 +11,8 @@ import sys
 
 import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
+from transformers.integrations.hub_kernels import is_kernel
+from transformers.modeling_flash_attention_utils import FLASH_ATTN_KERNEL_FALLBACK
 from transformers.utils import is_flash_attn_2_available
 
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
@@ -68,6 +70,18 @@ _ATTENTION_CLASS_TABLE_SUFFIX = "_ATTENTION_CLASSES"
 _TOOLKIT_ATTENTION_REGISTRARS = {INKLING2_RELATIVE_FLEX: register_inkling2_relative_flex}
 # Beside the varlen flash kernels, the implementations that read a packed row's documents off its position_ids.
 DOCUMENT_ISOLATING_ATTN_IMPLEMENTATIONS = (*VARLEN_ATTN_IMPLEMENTATIONS, INKLING2_RELATIVE_FLEX)
+
+
+def ensure_local_flash_builds() -> None:
+    """transformers swaps a flash label whose package does not import for a kernel-hub build, which the ``kernels``
+    package fetches and runs at the model build. Each label maps to itself, so the build raises naming the missing
+    package instead."""
+    for label in FLASH_ATTN_KERNEL_FALLBACK:
+        FLASH_ATTN_KERNEL_FALLBACK[label] = label
+
+
+# At import, as transformers decides the swap in each model's __init__, so a build no validator ran for would take it.
+ensure_local_flash_builds()
 
 
 def is_flash_attn_implementation(attn_impl: str | None) -> bool:
@@ -429,6 +443,18 @@ def _reject_unbuildable_attention(model_config, attn_implementation: str) -> Non
     )
 
 
+def _reject_hub_kernel_attention(attn_implementation: str | None) -> None:
+    """An ``org/repo`` label names a kernel-hub build, which transformers fetches and runs through ``kernels``."""
+    if not is_kernel(attn_implementation):
+        return
+    raise ValueError(
+        f"attn_implementation={attn_implementation!r} names a kernel-hub build, which transformers would fetch from "
+        f"the Hub and run at the model build; the toolkit runs the attention builds its image installs. Set "
+        f"attn_implementation to a flash label this image builds (flash_attention_4 on Blackwell, flash_attention_3 "
+        f"on Hopper, flash_attention_2), sdpa or eager."
+    )
+
+
 def _reject_dropped_attention_dropout(model_config, attn_implementation: str) -> None:
     """transformers hands only FA2 ``dropout_p``, so the others would train without the dropout the config asks for.
     GPT-J's config names it ``attn_pdrop``."""
@@ -456,6 +482,7 @@ def resolve_attn_implementation(
     """Auto-detected when None, narrowed by the per-family kernel limits, then validated. ``fa4_fallback`` is taken in
     place of FA4 where :func:`supports_fa4_backward` refuses it. FA4's varlen limit and the kernel taken in place of a
     deterministic FA4 on multi-document rows depend on the rows, so the scripts' requests apply them."""
+    _reject_hub_kernel_attention(attn_implementation)
     pinned = attn_implementation
     attn_implementation = attn_implementation or _detect_attention_impl()
 

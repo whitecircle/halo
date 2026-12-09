@@ -9,6 +9,7 @@ from typing import NoReturn
 
 import requests
 import torch
+from transformers import Qwen4MoeTextConfig
 
 from halo.env import parse_flag
 from halo.models.moe.family_specs import INKLING2, INKLING2_ATTENTION_LINEARS, MUSE_SPARK
@@ -102,7 +103,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "answer with this refusal"
     )
     # The adapted names the engine's packed LoRA layers take. Inkling 2's attention projections are the linears of its
-    # projection modules (transformers 5.24), and the engine packs q/k/v/r into qkvr itself.
+    # projection modules since transformers 5.24, and the engine packs q/k/v/r into qkvr itself.
     ADAPTER_SERVABLE_MODULES = (
         "q_proj",
         "k_proj",
@@ -132,6 +133,9 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             "train it with offline GRPO, which needs no server (agent-docs/models/muse-spark.md#serving)",
         ),
     }
+    # The image's source edit serves Qwen4's composite release, never a text export, on Qwen3.8-Flash-Next's model
+    # (docker/vllm/patches/patch_vllm_qwen4.py).
+    COMPOSITE_SERVED_TOWERS = frozenset({Qwen4MoeTextConfig.model_type})
     # The Laguna loader registers the bias under an internal name and skips the exported hub key.
     DROPPED_BALANCING_BIAS_MODEL_TYPES = frozenset({"laguna"})
     UNENFORCEABLE_THINKING_BUDGET_MODEL_TYPES = {
@@ -144,6 +148,7 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         "a model that is part old weights and part new, with any layer that straddled the last chunk "
         "boundary materialized from UNINITIALIZED storage by the layerwise reload"
     )
+    MODEL_RANK_FACTS = ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size")
     LAUNCH_FACTS = {
         "tensor_parallel_size": ("parallel_config", "tensor_parallel_size"),
         "data_parallel_size": ("parallel_config", "data_parallel_size"),
@@ -338,11 +343,22 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._require_communicator()
 
     def destroy_remote_group(self) -> None:
+        """Never masks the caller's failure: a server that does not answer is logged by the wait, and a refusal is
+        logged with its reply."""
         try:
             with announced_wait(self.base_url, "its weight-transfer engine to shut down", CLEANUP_TIMEOUT_S):
-                self.request("POST", "/shutdown_weight_transfer_engine", retry=False, timeout=CLEANUP_TIMEOUT_S)
+                reply = self.request(
+                    "POST", "/shutdown_weight_transfer_engine", retry=False, timeout=CLEANUP_TIMEOUT_S, check=False
+                )
         except Exception as e:
             logger.debug(f"Could not shut down the weight-transfer engine of {self.base_url}: {e}")
+            return
+        if not reply.ok:
+            logger.warning(
+                f"vLLM server {self.base_url} failed to shut down its weight-transfer engine: HTTP "
+                f"{reply.status_code}, {reply.text[:300]}. Restart the server if a later join or update to it is "
+                f"refused."
+            )
 
     def abort_transport(self) -> None:
         if self._transport is not None:
