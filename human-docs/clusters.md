@@ -166,9 +166,10 @@ it the cross-node gradient sync runs over TCP with no error
 
 ## RunPod
 
-No automation, but a manual runbook: pods in one datacenter on the same
-InfiniBand fabric, `DIST_SHARED_FILESYSTEM=0`, and gathered (not sharded)
-checkpoint saves. [RunPod](../agent-docs/infrastructure/runpod.md) ↗.
+Halo ships no RunPod automation, only a manual runbook
+([RunPod](../agent-docs/infrastructure/runpod.md) ↗): pods in one datacenter on
+the same InfiniBand fabric, `DIST_SHARED_FILESYSTEM=0`, and gathered (not
+sharded) checkpoint saves.
 
 ## Nomad
 
@@ -185,7 +186,7 @@ nomad job run  -var 'scratch_host_path=/path/to/large/volume' launcher-configs/n
 
 Nomad has no gang scheduling, so a two-node job can half-place: rank 0 holds 8
 GPUs while rank 1 waits. The spec bounds that with a rendezvous timeout but
-cannot prevent it. [Nomad](../agent-docs/infrastructure/nomad.md) ↗.
+cannot prevent it ([Nomad](../agent-docs/infrastructure/nomad.md) ↗).
 
 ## Hugging Face Jobs
 
@@ -198,6 +199,13 @@ see [Running Halo on Hugging Face Jobs](huggingface-jobs.md).
 For serverless single-GPU, 8-GPU, and multi-node RDMA training (`B200`, `H200`,
 `H100`) using Halo's prebuilt Amazon ECR Public images, `whitehalo`, and Modal
 Volumes v2, see [Running Halo on Modal](modal.md).
+
+## Daytona
+
+For one Daytona GPU sandbox of up to 8 GPUs (`B300`, `B200`, `H200`, `H100`)
+started from Halo's prebuilt images, with checkpoints on a Daytona volume, see
+[Running Halo on Daytona](daytona.md). Halo has no multi-node recipe for
+Daytona.
 
 ## When it hangs
 

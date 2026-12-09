@@ -76,7 +76,7 @@ Not refusals:
   slice.
 - With one language, the tools declare no `language` argument and refuse a call naming one.
 - The tool descriptions name the toolchain (compile flags, Python version) on `local` and `bubblewrap`; `remote`,
-  `modal` and `baseten` state none.
+  `modal`, `baseten` and `daytona` state none.
 
 ### Evident language
 

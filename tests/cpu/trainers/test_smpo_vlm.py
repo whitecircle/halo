@@ -15,7 +15,7 @@ from datasets import Dataset
 from PIL import Image
 
 from halo.data.collators.smpo import DataCollatorForSMPO, DataCollatorForVLMSMPO, concatenate_pairs
-from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN, tokenize_vlm_preference_row
+from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN, VLM_SMPO_FEATURES, tokenize_vlm_preference_row
 from halo.data.vlm_render import run_vlm_processor
 from halo.trainers.preference.preference_rules import reject_smpo_vlm_options
 from tests.common.models import QWEN3_5_9B
@@ -147,15 +147,21 @@ def make_features(width=7, prompt_text="Describe the picture", n_images=1):
 
 
 def prep_row(trainer, features, processor):
-    """Run the VLM row prep with the trainer's attributes, as ``_prepare_dataset`` threads them through ``fn_kwargs``.
-    The row fn is module-level, since a method would pickle the trainer and its EP groups into each map worker."""
-    return tokenize_vlm_preference_row(
+    """Run the VLM row prep with the trainer's attributes, as ``_prepare_dataset`` threads them through ``fn_kwargs``,
+    and read the row back as the mapped dataset hands it to the collator. The row fn is module-level, since a method
+    would pickle the trainer and its EP groups into each map worker."""
+    row = tokenize_vlm_preference_row(
         features,
         processor,
         max_prompt_length=trainer.max_prompt_length,
         max_completion_length=trainer.max_completion_length,
         truncation_mode=trainer.args.truncation_mode,
     )
+    return Dataset.from_list([row], features=VLM_SMPO_FEATURES)[0]
+
+
+def _pixels(image: Image.Image) -> tuple:
+    return image.mode, image.size, image.tobytes()
 
 
 def test_vlm_row_prep_basic():
@@ -168,7 +174,7 @@ def test_vlm_row_prep_basic():
 
     assert IMAGE_TOKEN in row["prompt_text"]
     assert row["prompt_text"] == f"[user] {IMAGE_TOKEN} Describe the picture [end]\n"
-    assert row["images"] == features["images"]
+    assert [_pixels(image) for image in row["images"]] == [_pixels(image) for image in features["images"]]
     assert "prompt_input_ids" not in row  # tokenized at collation, not in the dataset
     assert "pixel_values" not in row  # pixels never land in the Arrow rows
 
@@ -215,7 +221,7 @@ def test_vlm_row_prep_images_embedded_in_prompt():
 
     row = prep_row(trainer, features, processor)
 
-    assert row["images"] == [img]
+    assert [_pixels(image) for image in row["images"]] == [_pixels(img)]
     assert IMAGE_TOKEN in row["prompt_text"]
 
 

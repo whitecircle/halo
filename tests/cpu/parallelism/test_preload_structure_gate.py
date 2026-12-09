@@ -72,7 +72,7 @@ def _host(host: str):
         patch.object(selection, "_detect_attention_impl", lambda: detected),
         patch.object(selection, "is_blackwell_gpu", lambda: blackwell),
         patch.object(selection, "is_hopper_gpu", lambda: hopper),
-        patch.object(PreTrainedModel, "_check_and_adjust_attn_implementation", lambda _self, label, **_: label),
+        patch.object(PreTrainedModel, "_check_and_adjust_attn_implementation", lambda _self, label, *_a, **_k: label),
     ):
         yield
 

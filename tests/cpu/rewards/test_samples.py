@@ -102,7 +102,7 @@ def test_render_transcript_shows_tool_calls_with_their_id_and_results_under_the_
         "[3] assistant\nThe answer is 1."
     )
     raw = [{"role": "assistant", "tool_calls": [{"function": {"name": "sh", "arguments": "ls -la"}}]}]
-    assert render_transcript(raw, include_reasoning=False) == "[1] assistant\n→ sh: ls -la"
+    assert render_transcript(raw, include_reasoning=False) == "[1] assistant\n→ sh\nls -la"
     # A multi-line argument stands verbatim on its own lines, so a quote from a program matches it as written.
     code = 'import sys\nprint("hi")'
     submit = [
@@ -221,10 +221,10 @@ def test_the_digest_cuts_a_cut_calls_arguments_like_every_other_argument():
     ]
     torn_digest = render_digest(ScoringSample(prompt=PROMPT, completion=torn), include_reasoning=False)
     assert (
-        f"→ run_code ({CUT_CALL_NOTE}): {raw[:DIGEST_INLINE_CHARS]}…[{len(raw) - DIGEST_INLINE_CHARS} more chars]"
+        f"→ run_code ({CUT_CALL_NOTE})\n{raw[:DIGEST_INLINE_CHARS]}…[{len(raw) - DIGEST_INLINE_CHARS} more chars]"
         in (torn_digest)
     )
-    assert render_transcript(torn, include_reasoning=False) == f"[1] assistant\n→ run_code ({CUT_CALL_NOTE}): {raw}"
+    assert render_transcript(torn, include_reasoning=False) == f"[1] assistant\n→ run_code ({CUT_CALL_NOTE})\n{raw}"
 
 
 @pytest.mark.parametrize(
@@ -235,10 +235,10 @@ def test_the_digest_cuts_a_cut_calls_arguments_like_every_other_argument():
 def test_the_digest_cuts_arguments_that_are_not_an_object_to_the_inline_head(arguments, shown):
     turn = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "sh", "arguments": arguments}}]}]
     assert len(shown) > DIGEST_INLINE_CHARS
-    assert render_transcript(turn, include_reasoning=False) == f"[1] assistant\n→ sh: {shown}"
+    assert render_transcript(turn, include_reasoning=False) == f"[1] assistant\n→ sh\n{shown}"
     digest = render_digest(ScoringSample(prompt=PROMPT, completion=turn), include_reasoning=False)
     cut = f"{shown[:DIGEST_INLINE_CHARS]}…[{len(shown) - DIGEST_INLINE_CHARS} more chars]"
-    assert digest.startswith(f"[1] assistant\n→ sh: {cut}\n\n"), digest
+    assert digest.startswith(f"[1] assistant\n→ sh\n{cut}\n\n"), digest
 
 
 def test_a_cut_turns_calls_reach_neither_the_final_view_nor_the_chat_wire():
@@ -412,6 +412,19 @@ def test_samples_from_completions_sets_the_final_answer_to_the_last_assistant_te
     assert second.reference is None and second.tools is None
     with pytest.raises(ValueError):
         samples_from_completions(["a", "b"], ["x"])
+
+
+def test_a_completion_with_no_visible_assistant_text_delivers_no_final_answer():
+    """The judge's final and digest views then read the no-answer note, not a blank answer."""
+    calls_only = {"role": "assistant", "content": "", "tool_calls": [CALL]}
+    for completion in ([], [calls_only], [TURNS[2], calls_only], [{"role": "assistant", "content": " \n"}], ""):
+        (sample,) = samples_from_completions(["q"], [completion])
+        assert sample.final_answer is None, completion
+        assert view_text(sample, View.FINAL, include_reasoning=False, max_chars=1000).startswith(NO_FINAL_ANSWER)
+        digest = view_text(sample, View.DIGEST, include_reasoning=False, max_chars=1000)
+        assert digest.endswith(f"Final answer:\n{NO_FINAL_ANSWER}"), completion
+    (answered,) = samples_from_completions(["q"], [" A \n"])
+    assert answered.final_answer == " A \n", "an answer keeps its own whitespace"
 
 
 def test_task_text_and_final_text_read_user_turns_and_content_parts():

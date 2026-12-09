@@ -57,6 +57,7 @@ A message-list `prompt` reaches the environment as its last `user` turn, as in t
 
 `--training_config <yaml>` parses the YAML with the training script's config classes (`TrainingContract` in `halo/entrypoints/eval_contract.py`). The eval adopts the run's `RolloutConfig` (backend, template variables, stop tokens, reasoning cap and episode output budget, sampling, request timeout) and its environment config: rewards, `max_turns`, `environment_kwargs` and `environment_type`. An explicit flag beats the YAML; the YAML beats the default.
 
+- It reads stop tokens and the reasoning close with the run's own tokenizer: `tokenizer_subfolder` of `model_name_or_path` at `model_revision` (Qwen4's `tokenizer-compat`).
 - It refuses what the trainer refuses, through the same resolvers, before any episode: a `rollout_stop_tokens` entry the config's tokenizer does not know (`resolve_rollout_stop_token_ids`), under vLLM a reasoning cap the served model type cannot enforce (Mistral 4; `reject_unenforceable_thinking_budget`), and under `rollout_thinking: false` an environment setting that needs reasoning (`reject_settings_without_thinking`; [Thinking off](reasoning.md#thinking-off)).
 - The YAML's dataset keys (`dataset`, `prompt_field`, `answer_field`, `context_fields`) are not read: pass the matching flags.
 - A relative path in the YAML, a judge's `context_file` included, resolves against the cwd: run from the repo root, where `halo launch` runs training.

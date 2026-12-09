@@ -76,6 +76,7 @@ def main():
         dpo_config,
         ds,
         tokenizer,
+        processing_class=models.processing_class,
         is_vlm_data=is_vlm_data,
         generation_max_prompt_length=args.generation_max_prompt_length,
     )

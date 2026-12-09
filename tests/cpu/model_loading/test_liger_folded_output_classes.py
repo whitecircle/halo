@@ -42,8 +42,8 @@ def _output_constructions(module) -> list[tuple[type, set[str]]]:
 
 
 def _accepted(output_class: type, keyword: str) -> bool:
-    """Whether the class takes ``keyword`` though no field carries it: transformers 5.24 renamed ``past_key_values`` to
-    ``cache`` and still takes the old name, with a deprecation warning, as liger-kernel's forwards pass it."""
+    """Whether the class takes ``keyword`` though no field carries it: the field is ``cache`` since transformers 5.24,
+    and the class still takes ``past_key_values``, with a deprecation warning, as liger-kernel's forwards pass it."""
     try:
         output_class(**{keyword: None})
     except TypeError:

@@ -47,7 +47,7 @@ from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import (
     NEUTRALIZED_TEACHER_SINKS_COST,
     SINK_CARRYING_ATTN_HINT,
@@ -117,7 +117,8 @@ def _reject_neutralized_teacher_sinks(teacher_config: PretrainedConfig, *, reset
 
 
 def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBase, PretrainedConfig]:
-    """The teacher repo's own tokenizer and config, at the teacher's pin."""
+    """The teacher repo's own tokenizer, from ``teacher_tokenizer_subfolder`` where set, and config, at the teacher's
+    pin."""
 
     def fetch(local_files_only: bool):
         kwargs = {
@@ -126,7 +127,9 @@ def _load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBa
             "local_files_only": local_files_only,
         }
         return (
-            AutoTokenizer.from_pretrained(args.teacher_model, **kwargs),
+            AutoTokenizer.from_pretrained(
+                args.teacher_model, **kwargs, **resolve_tokenizer_subfolder_kwargs(args.teacher_tokenizer_subfolder)
+            ),
             AutoConfig.from_pretrained(args.teacher_model, **kwargs),
         )
 
@@ -196,18 +199,29 @@ def main():
     attn_default = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)
     )
-    # More than one padded row per batch reaches the varlen call.
+    # More than one padded row per batch reaches the varlen call, in both models' forwards.
+    varlen_rows = rows_reach_varlen_kernel(
+        packing=False,
+        padding_free=False,
+        per_device_train_batch_size=training_config.per_device_train_batch_size,
+        per_device_eval_batch_size=evaluation_batch_size(training_config),
+    )
+    dtype = resolve_training_dtype(training_config)
     reject_fa4_varlen_request(
         model_config,
         attn_default,
-        varlen_rows=rows_reach_varlen_kernel(
-            packing=False,
-            padding_free=False,
-            per_device_train_batch_size=training_config.per_device_train_batch_size,
-            per_device_eval_batch_size=evaluation_batch_size(training_config),
-        ),
-        dtype=resolve_training_dtype(training_config),
+        varlen_rows=varlen_rows,
+        dtype=dtype,
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
+    )
+    # The teacher resolves the same request against its own config, under the sinks policy its load takes.
+    reject_fa4_varlen_request(
+        model_config,
+        attn_default,
+        varlen_rows=varlen_rows,
+        dtype=dtype,
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+        checkpoint_config=teacher_config,
     )
     policy = load_policy_model(context, training_config, model_config, args, vlm_run=is_vlm, attn_default=attn_default)
     student_model = policy.model

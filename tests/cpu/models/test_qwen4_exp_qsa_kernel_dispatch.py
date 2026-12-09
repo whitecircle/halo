@@ -30,6 +30,8 @@ from tests.common.qwen4_exp_qsa import (
     gather_reference,
     key_set_from_spans,
     layout_config,
+    transformers_attention,
+    transformers_keys,
 )
 
 SEED = 77
@@ -78,12 +80,13 @@ def _selection(config, rows):
 
 
 def _expected_spans(selection):
-    """Per query its document's first key and the keys it sees, by plain loops over the documents."""
+    """Per query its document's first key and the keys it sees, none for a padding query, by plain loops over the
+    documents."""
     spans = torch.zeros_like(selection.spans)
     for doc in selection.documents:
         for query in range(doc.start, doc.stop):
             spans[doc.row, query, 0] = doc.key_start
-            spans[doc.row, query, 1] = min(max(query - doc.key_start + 1, 0), doc.key_stop - doc.key_start)
+            spans[doc.row, query, 1] = query - doc.key_start + 1 if doc.key_start <= query < doc.key_stop else 0
     return spans
 
 
@@ -93,13 +96,15 @@ def test_spans_hold_each_queries_document_start_and_visible_keys(rows):
     assert torch.equal(selection.spans, _expected_spans(selection))
 
 
-def test_padding_leaves_the_tiled_paths_visibility():
-    """A left-padded query sees no key, and a right-padded one sees its whole document, as the tiled path attends it."""
+def test_padding_queries_see_no_key():
+    """A padding query on either side sees no key, as transformers' indexer selects none for it, and the first and last
+    real queries see their own prefix."""
     _, _, left = _selection(tiny_qwen4_exp_text_config(), ROWS["left-padded"])
     assert (left.spans[0, :80, 1] == 0).all()
     assert left.spans[0, 80, 1] == 1
     _, _, right = _selection(tiny_qwen4_exp_text_config(), ROWS["right-padded"])
-    assert (right.spans[0, 220:, 1] == 220).all()
+    assert right.spans[0, 219, 1] == 220
+    assert (right.spans[0, 220:, 1] == 0).all()
 
 
 @pytest.mark.parametrize(("regime", "row_set"), KEY_SET_CELLS, ids=["-".join(cell) for cell in KEY_SET_CELLS])
@@ -116,15 +121,10 @@ def test_kernel_key_set_equals_the_tiled_mask_and_transformers(regime, row_set):
             hi = min(lo + QUERY_TILE, doc.stop)
             keys = doc.tile_keys(hi)
             if keys:
-                visible = doc.visible_keys(lo, hi, torch.device("cpu"))
+                visible = sparse_attention._visible_keys(doc, lo, hi, torch.device("cpu"))
                 tiled = sparse_attention._tile_mask(selection.blocks[doc.row, lo:hi], visible, keys, ratio)
                 assert torch.equal(from_spans[doc.row, lo:hi, doc.key_start : doc.key_start + keys], tiled)
-    with torch.no_grad():
-        dense = attention.indexer(inputs.hidden, inputs.position_embeddings, inputs.dense_mask, None)
-    transformers_keys = (dense & inputs.dense_mask)[:, 0]
-    # transformers attends nothing for a padded query row it masks entirely; compare the rows it does select.
-    attended = inputs.dense_mask[:, 0].any(-1)
-    assert torch.equal(from_spans[attended], transformers_keys[attended])
+    assert torch.equal(from_spans, transformers_keys(attention, inputs))
 
 
 @pytest.mark.parametrize(
@@ -295,7 +295,7 @@ def test_shapes_come_from_the_config_not_the_release():
     config = layout_config(6, 2, 32, indexer_compress_ratio=2, indexer_budget=16)
     attention = _attention(config)
     inputs = build_inputs(config, ROWS["packed"])
-    dense, _ = attention(inputs.hidden, inputs.position_embeddings, inputs.dense_mask)
+    dense = transformers_attention(attention, inputs)
     tiled, _ = qsa_attention_forward(
         attention, inputs.hidden, inputs.position_embeddings, inputs.padding_mask, seq_idx=inputs.seq_idx
     )

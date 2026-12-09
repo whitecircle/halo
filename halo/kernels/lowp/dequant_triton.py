@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
-from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
+from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN, TRITON_FP8_MIN_CAPABILITY, device_capability
 
 # Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
 FUSED_DEQUANT_BLOCK = 256
@@ -61,8 +61,13 @@ def _mxfp8_bank_kernel(data_ptr, scales_ptr, out_ptr, K: tl.constexpr, BLOCK_K: 
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     """Whether :func:`dequantize_bank_triton` takes a bank of packed ``data`` and ``in_features`` (``K``) columns:
-    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_BLOCK`."""
-    return data.is_cuda and in_features % FUSED_DEQUANT_BLOCK == 0
+    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_BLOCK`, on a GPU whose Triton lowers the e4m3 loads both
+    kernels make."""
+    return (
+        data.is_cuda
+        and in_features % FUSED_DEQUANT_BLOCK == 0
+        and device_capability(data.device.index) >= TRITON_FP8_MIN_CAPABILITY
+    )
 
 
 def dequantize_bank_triton(
@@ -74,9 +79,10 @@ def dequantize_bank_triton(
     num_experts, rows_per_expert = data.shape[:2]
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
+        major, minor = TRITON_FP8_MIN_CAPABILITY
         raise ValueError(
-            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK}, got K={in_features} on "
-            f"{data.device}"
+            f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK} on SM {major}.{minor} or "
+            f"newer, got K={in_features} on {data.device}"
         )
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
     grid = (num_experts * rows_per_expert, in_features // FUSED_DEQUANT_BLOCK)

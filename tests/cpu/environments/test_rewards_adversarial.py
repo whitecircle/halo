@@ -363,6 +363,75 @@ def test_multiple_choice_reads_a_marked_up_or_bracketed_letter():
     assert multiple_choice_match("c", "C") is True
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        "Answer: B",
+        "answer: B",
+        "Final answer: B",
+        "Jupiter is the largest planet.\n\nAnswer: B",
+        "**Answer:** B",
+        "**Final Answer**: B",
+        "Answer: **B**",
+        "Answer: (B)",
+        "Answer: B\nJupiter is the largest planet.",
+        "The final answer is $\\boxed{B}$",
+        "\\boxed{\\text{B}}",
+        "\\boxed{b}",
+    ],
+)
+def test_multiple_choice_reads_an_answer_label_and_a_boxed_letter(response):
+    """The final-answer forms the open-ended grader reads, read by the letter grader too."""
+    assert multiple_choice_match(response, "B") is True
+    assert multiple_choice_match(response, "C") is False
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("Answer: Jupiter", "J"),
+        ("Answer: a", "A"),
+        ("Answer: a tie", "A"),
+        ("Answer: A tie", "A"),
+        ("Answer: I think it is C", "I"),
+        ("Answer: I\u2019m fairly sure it is C", "I"),
+        ("Answers: B and C are both wrong", "B"),
+        ("Answer: A. Rereading it, the answer is B", "A"),
+        ("Answer: A/B", "A"),
+        ("Answer: **A** or **B**", "A"),
+        ("Answer: H2O", "H"),
+        ("Answer: B - Jupiter", "B"),
+    ],
+)
+def test_multiple_choice_answer_label_reads_no_choice_out_of_prose(response, expected):
+    """A lowercase letter, a word, an article or a pronoun after the label, a hedge, a number, a letter the line goes
+    on past, a plural label, and a label "the answer is" overrules name no choice."""
+    assert multiple_choice_match(response, expected) is False
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ("Answer: I, II and III are all true, so (D)", "D"),
+        ("Answer: A, B and C are all incorrect; the right one is (D).", "D"),
+        ("Answer: A NASA probe measured it, so (B).", "B"),
+        ("Answer: B12 deficiency, choice (C)", "C"),
+        ("Answer: E. coli, which is choice (B)", "B"),
+        ("Step 1: \\boxed{A} for part one.\nAnswer: (B)", "B"),
+    ],
+)
+def test_multiple_choice_answer_label_keeps_the_letter_a_reply_names_after_it(response, expected):
+    """A label leading a list, a word or a number takes no place from the letter named after it, and a label ending its
+    line outranks a boxed letter earlier in the reply."""
+    assert multiple_choice_match(response, expected) is True
+
+
+def test_multiple_choice_reads_past_an_answer_label_that_opens_a_sentence():
+    """An "Answer:" heading over a sentence must not take the place of the letter the sentence names."""
+    assert multiple_choice_match("Answer: A close look at the options shows C.", "C") is True
+    assert multiple_choice_match("Answer: I would pick (D)", "D") is True
+
+
 def test_multiple_choice_rejects_an_index_expected_answer():
     """Coercing an index here would guess at a choice ordering the matcher cannot see; the conversion is
     ``ExamQAEnvironment._expected_choice_letter``'s."""

@@ -1,10 +1,27 @@
-"""A CPU tensor reporting ``is_cuda``, for tests of code branching to a CUDA-only path on that attribute alone, and
-stand-ins for the ``out_dtype`` matmuls and the attention kernels that path calls, which CPU lacks."""
+"""A CPU tensor reporting ``is_cuda``, for tests of code branching to a CUDA-only path on that attribute alone, stand-ins
+for the ``out_dtype`` matmuls and the attention kernels that path calls, which CPU lacks, and a device reporting a given
+compute capability and shared memory."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 _KERNEL_ALIGNMENT = 8
 _LSE_QUERY_PADDING = 128
+
+
+@contextmanager
+def fake_gpu(capability: tuple[int, int], shared_memory: int):
+    """This process's CUDA device: its compute capability and opt-in shared memory per block."""
+    properties = SimpleNamespace(shared_memory_per_block_optin=shared_memory)
+    with (
+        patch.object(torch.cuda, "is_available", lambda: True),
+        patch.object(torch.cuda, "get_device_capability", lambda device=None: capability),
+        patch.object(torch.cuda, "get_device_properties", lambda device=None: properties),
+    ):
+        yield
 
 
 class CudaLike(torch.Tensor):

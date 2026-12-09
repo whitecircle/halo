@@ -228,6 +228,12 @@ class BasetenApi:
         except requests.HTTPError as error:
             detail = error.response.text[:200]
             raise SandboxInfraError(f"baseten sandbox: HTTP {error.response.status_code}: {detail}") from error
+        except requests.exceptions.InvalidHeader:
+            # Its message quotes the header value, which holds the key.
+            raise SandboxInfraError(
+                f"baseten sandbox: {self.api_key_env} holds a line break, which no HTTP header takes; export it "
+                f"without one"
+            ) from None
         except requests.RequestException as error:
             raise SandboxInfraError(f"baseten sandbox error: {error}") from error
 
@@ -276,8 +282,12 @@ class BasetenSandbox(SandboxExecutor):
         compile_memory_limit_mb: int = SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
         session: requests.Session | None = None,
     ):
-        if not os.environ.get(api_key_env):
+        key = os.environ.get(api_key_env, "")
+        if not key:
             raise ValueError(f"the baseten sandbox backend needs the {api_key_env} environment variable")
+        if "\r" in key or "\n" in key:
+            # requests would refuse the header with a message quoting it, the key included.
+            raise ValueError(f"{api_key_env} holds a line break, which no HTTP header takes: export it without one")
         if is_registry_reference(image):
             raise ValueError(
                 f"image={image!r} is a registry reference, which Baseten imports again for every sandbox. Import it "

@@ -322,7 +322,7 @@ INKLING2_LOOP = replace(
     adapter_sync_backends=(),
     supports_routing_replay=False,
 )
-# Inkling 2's attention linears, each inside a projection module of its own (transformers 5.24), so LoRA targets the
+# Inkling 2's attention linears, each in a projection module of its own since transformers 5.24, so LoRA targets the
 # ``linear`` under it: a recipe's attention targets and what vLLM serves.
 INKLING2_ATTENTION_LINEARS = (
     "q_proj.linear",
@@ -342,8 +342,7 @@ INKLING2_PRE_524_ATTENTION_NAMES = {
     "gate_proj": "o_proj.gate_proj",
 }
 # A whole decoder-layer attention path (PEFT's ``base_model.model.`` prefix optional), under the composite's
-# ``language_model`` or the text class's ``model``: the vision tower's ``self_attn.{q,k,v}_proj`` stay plain linears
-# on 5.24.
+# ``language_model`` or the text class's ``model``: the vision tower's ``self_attn.{q,k,v}_proj`` stay plain linears.
 _INKLING2_DECODER_ATTENTION = re.compile(
     r"(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?layers\.\d+\.self_attn\.(\w+)"
 )
@@ -364,8 +363,8 @@ def inkling2_pre_524_adapter_reason(model_type: str | None, module_paths: Iterab
     renames = ", ".join(f"{name} to {path}" for name, path in INKLING2_PRE_524_ATTENTION_NAMES.items())
     return (
         f"it was saved on Halo 1.3.0rc2, which shipped transformers 5.23 and kept Inkling 2's attention projections as "
-        f"plain linears (e.g. {old[0]}). transformers 5.24 moved each inside a projection module ({renames}), so "
-        f"its keys name no linear on this release. Load, merge or export it on the 1.3.0rc2 image "
+        f"plain linears (e.g. {old[0]}). Since transformers 5.24 each is inside a projection module ({renames}), "
+        f"so its keys name no linear on this release. Load, merge or export it on the 1.3.0rc2 image "
         f"(public.ecr.aws/whitecircle/halo:hopper-1.3.0rc2 or public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2), "
         f"or train it again here with the attention targets {', '.join(INKLING2_ATTENTION_LINEARS)}"
     )
@@ -475,9 +474,10 @@ QWEN3_NEXT = MoEFamilySpec(
         "but no online update into either has been validated end to end"
     ),
 )
-# Qwen3.8-Flash-Next: Qwen3-Next's router over Qwen3.5-MoE's block, its experts fused on the hub too.
+# Qwen3.8-Flash-Next: Qwen3-Next's router over Qwen3.5-MoE's block, its experts fused on the hub too. Qwen4
+# (qwen4_moe), whose classes transformers generates as renamed copies of Flash-Next's, ships the same block and layout.
 QWEN4_EXP = MoEFamilySpec(
-    model_types=("qwen4_exp", "qwen4_exp_text"),
+    model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
     expert_layout=ExpertLayout(per_expert_keys=SEPARATE_GLU_PROJECTIONS),
     shared_expert_attrs=("shared_expert",),
 )

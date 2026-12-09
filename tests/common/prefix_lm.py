@@ -72,7 +72,7 @@ def digit_row(digit: int = 3) -> dict:
         {"role": "assistant", "content": [{"type": "text", "text": f"The digit is {digit} ."}]},
     ]
     history, images = extract_conversation_images(conversation)
-    return {"history": history, "images": images}
+    return {"history": history, "images": [image.pixels for image in images]}
 
 
 def text_row(digit: int = 3) -> dict:
@@ -82,7 +82,7 @@ def text_row(digit: int = 3) -> dict:
             {"role": "assistant", "content": f"The digit is {digit} ."},
         ]
     )
-    return {"history": history, "images": images}
+    return {"history": history, "images": [image.pixels for image in images]}
 
 
 def paligemma_collator(processor, model_config, *, completions_only: bool, cls=VLMDataCollator, **kwargs):

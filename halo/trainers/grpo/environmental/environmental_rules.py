@@ -4,6 +4,7 @@ import dataclasses
 import logging
 from collections.abc import Mapping
 
+from halo.config_validation import differs_from_default
 from halo.configs.grpo_environmental import ReasoningCostArguments
 from halo.environments.episodes.episode_keys import ANSWER_KEY
 from halo.environments.episodes.reasoning_effort import REASONING_BUDGET_KEY, REASONING_PRICE_KEY
@@ -13,9 +14,12 @@ from halo.environments.rollout_config import (
     SGLANG_BACKEND,
     VLLM_BACKEND,
 )
+from halo.models.introspection.config_access import config_model_types
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.grpo.rollout.weight_push import is_composite_served
+from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 
 logger = logging.getLogger(__name__)
 
@@ -418,3 +422,29 @@ def reject_unsupported_routing_replay(
             "off, beta=0). Enable the IS correction (or beta/num_iterations>1) or set "
             "routing_replay='none'."
         )
+
+
+def reject_unvalidated_composite_served_modes(config, async_config) -> None:
+    """Refuses, for a text tower its engine serves only inside its composite (:func:`is_composite_served`), each field
+    of ``async_config`` set off its default that the engine's client lists in ``COMPOSITE_SERVED_UNVALIDATED_FIELDS``,
+    naming the engines whose client admits them."""
+    backend = async_config.rollout_backend
+    if not is_composite_served(config, backend):
+        return
+    unvalidated = resolve_weight_sync_client(backend).COMPOSITE_SERVED_UNVALIDATED_FIELDS
+    requested = sorted(name for name in unvalidated if differs_from_default(async_config, name))
+    if not requested:
+        return
+    admitting = [
+        other
+        for other in rollout_backends()
+        if is_composite_served(config, other)
+        and not set(requested) & resolve_weight_sync_client(other).COMPOSITE_SERVED_UNVALIDATED_FIELDS
+    ]
+    elsewhere = f", or train against rollout_backend: {' or '.join(admitting)} instead" if admitting else ""
+    raise ValueError(
+        f"model_type {sorted(config_model_types(config))} trains a text tower its rollout_backend={backend!r} server "
+        f"holds only inside the composite checkpoint, and no run has trained such a tower against that engine under "
+        f"{' or '.join(requested)}, so the run would take a path no run has checked. Remove {' and '.join(requested)} "
+        f"from the config{elsewhere}."
+    )

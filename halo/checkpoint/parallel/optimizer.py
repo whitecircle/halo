@@ -267,7 +267,7 @@ class OptimizerShardStore:
         self._apply_restored_state(checkpoint, osd, pp_strict=pp_strict)
 
     def _resume_unsharded(self, checkpoint: str | None) -> None:
-        """Hand a non-sharded resume to the base Trainer, refusing per-rank shards it cannot read."""
+        """COLLECTIVE: hand a non-sharded resume to the base Trainer, refusing per-rank shards it cannot read."""
         _reject_unsharded_resume_over_optimizer_shards(checkpoint)
         self.ctx.super_load_optimizer_and_scheduler(checkpoint)
         # The base Trainer restores scheduler.pt only alongside an optimizer file. Rank 0's verdict, since

@@ -4,7 +4,7 @@ This is the multi-turn arm of GRPO. The model works inside an environment (calli
 searching, editing a workspace) until the episode ends. The environment grades the whole trajectory, and
 GRPO trains on the group of episodes that shared a prompt.
 
-Pick it when the reward comes from what the model *did*. Single-turn verifiable rewards are cheaper on
+Pick it when the reward comes from what the model did. Single-turn verifiable rewards are cheaper on
 [Online GRPO (RLVR)](online-grpo.md), and pre-scored data belongs on [Offline GRPO](offline-grpo.md).
 
 Rollouts run on a separate vLLM or SGLang container, driven by Ray actors that hold the
@@ -34,10 +34,16 @@ their hosts need those terms' keys, a route to their services and a reward model
 joined with `ray_address`, export the keys before `ray start` on each node: actors take that daemon's
 environment, not the trainer's.
 
+Export `RAY_prestart_worker_first_driver=0` before `ray start` too, or for the trainer when `ray_address` is
+unset. Without it each node starts one idle Ray worker per CPU when the first trainer rank joins, and on a many-core node those workers can use up the
+container's thread limit
+([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗).
+
 > [!WARNING]
 > The default `local` sandbox does not confine the program it runs. Policy-written code can read the
 > trainer's environment, `--env-file` secrets included. For RL on untrusted code, set
-> `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`. `bubblewrap` needs extra
+> `sandbox_backend: bubblewrap` (or `remote`) under `environment_kwargs`, or launch with
+> `--halo-rollout-backend modal` or `daytona` ([Daytona](../daytona.md)). `bubblewrap` needs extra
 > container rights
 > ([Sandboxes](../../agent-docs/training-methods/async-grpo/environments/sandbox.md#choosing-a-backend) ↗).
 
@@ -104,9 +110,15 @@ learning_rate: 1.0e-06
 ```
 
 `examples/grpo/environmental/environmental-grpo-template.yaml` is the annotated starting point. GPT-OSS,
-Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next and Inkling 2 ship recipes under
-`examples/grpo/environmental/<family>/{vllm,sglang}/`; the SGLang ones are `ep1` only, and Qwen3.8-Flash-Next
-and Inkling 2 have vLLM recipes only. Inkling 2 trains LoRA that its own vLLM tag loads as an adapter, with
+Qwen3.5/3.6, Gemma 4, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer ship recipes under
+`examples/grpo/environmental/<family>/{vllm,sglang}/`; the MoE recipes on SGLang are `ep1` only, and
+Qwen3.8-Flash-Next and Inkling 2 have vLLM recipes only. Qwen4-35B-A3B's SGLang recipe has run four steps and a resume.
+
+Qwen4's recipe is experimental. Qwen4 writes out its working, and the exam grader scores such a reply as
+wrong, so the recipe asks for the final answer alone in `\boxed{}`. It ran for 24 steps: every step had
+some right answers, and 15 of them carried a gradient
+([Qwen4 → Environment GRPO on vLLM](../../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). Muse
+Glimmer's are not validated: on exam QA every reward was 0. Inkling 2 trains LoRA that its own vLLM tag loads as an adapter, with
 no weight push, so it starts with `make build-vllm-inkling2`, `make up-vllm-inkling2` and `make train-inkling2`
 instead of the commands under Run ([Inkling 2 → Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗).
 

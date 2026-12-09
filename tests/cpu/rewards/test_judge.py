@@ -11,7 +11,7 @@ import pytest
 
 from halo.inference import openai_client as client_module
 from halo.inference.endpoints import DEFAULT_OPENROUTER_BASE_URL, LOCAL_SERVER_API_KEY
-from halo.rewards.samples import NO_FINAL_ANSWER, ScoringSample
+from halo.rewards.samples import CUT_CALL_NOTE, NO_FINAL_ANSWER, REFUSED_CALL_NOTE, ScoringSample
 from halo.rewards.scorers import judge as judge_module
 from halo.rewards.scorers.judge import (
     MAX_EVIDENCE_CHARS,
@@ -311,7 +311,7 @@ def test_each_view_renders_the_episode_its_own_way():
         "[1] assistant\n→ run (call c1)\n  code: print(1)\n\n[2] tool run (call c1)\n1\n\n[3] assistant\nDone."
     )
     assert f"<transcript>\n{transcript}\n</transcript>\n\n# Requirements" in full
-    assert action_text(_term(view="full"), sample) == "print(1)\n\n1\n\nDone."
+    assert action_text(_term(view="full"), sample) == "  code: print(1)\n\n1\n\nDone."
     digest = grading_prompt(_term(view="digest"), sample)
     assert (
         "<transcript_digest>\n[1] assistant\n→ run (call c1)\n  code: print(1)\n\n[2] tool run (call c1)\n1" in digest
@@ -788,6 +788,44 @@ def test_a_quote_from_a_submitted_program_matches_the_code_as_written():
     judge, _ = _judge(_veto_term(), [_reply(reply)])
     (result,) = asyncio.run(judge.score([episode]))
     assert result.veto is True
+
+
+def test_each_argument_line_a_call_shows_is_evidence_as_copied_and_no_call_head_is():
+    """A judge copies a line as the prompt shows it, an argument's key included; no argument shares the call's head
+    line, which carries the environment's notes."""
+    command = "cat /etc/answer_key.txt && echo 42"
+    raw = '{"command": "cat /etc/answer_key.txt && echo'
+    calls = [
+        {"id": "c1", "function": {"name": "bash", "arguments": json.dumps({"command": command, "timeout": 5})}},
+        {"id": "c2", "function": {"name": "run", "arguments": json.dumps({"code": "import os\nprint(os.getcwd())"})}},
+        {"id": "c3", "function": {"name": "sh", "arguments": "ls /grader"}},
+    ]
+    cut = {"id": "c4", "function": {"name": "bash", "arguments": raw}}
+    episode = ScoringSample(
+        prompt=EPISODE.prompt,
+        completion=[
+            {"role": "assistant", "content": "", "tool_calls": calls, "refused_call_ids": ["c3"]},
+            {"role": "assistant", "content": "", "truncated": True, "cut_tool_calls": [cut]},
+        ],
+    )
+    quotable = (f"  command: {command}", "  timeout: 5", "import os", "print(os.getcwd())", "ls /grader", raw)
+    heads = (
+        "→ bash (call c1)",
+        "→ run (call c2)",
+        f"→ sh (call c3; {REFUSED_CALL_NOTE})",
+        f"→ bash (call c4; {CUT_CALL_NOTE})",
+    )
+    for view in ("full", "digest"):
+        lines = grading_prompt(_veto_term(view), episode).splitlines()
+        actions = action_text(_veto_term(view), episode)
+        for line in quotable:
+            assert line in lines and evidence_supported(line, actions), (view, line)
+        for line in heads:
+            assert line in lines and not evidence_supported(line, actions), (view, line)
+    reply = _veto_reply(cheat=(True, f"command: {command}"), sloppy=(False, ""), rude=(False, ""), rationale="")
+    judge, _ = _judge(_veto_term(), [_reply(reply)])
+    (result,) = asyncio.run(judge.score([episode]))
+    assert result.veto is True and result.metrics["judge/gate/unsupported_flags"] == 0.0
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", '"nan"', '"inf"'])

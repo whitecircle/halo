@@ -21,6 +21,8 @@ memory is the binding constraint and the shipped recipe puts LoRA on the student
 tokenizer maps every token to the student's id works with every `distill_loss` but `uld` and
 `uld_hybrid`. A teacher of another tokenizer works only with those two, which compare the two models on
 groups of tokens that spell the same text. The script checks this before any teacher weight loads.
+`examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-uld.yaml` distills LFM2.5-1.2B from Qwen3-4B
+this way.
 
 ```bash
 halo launch teacher-distill \
@@ -33,7 +35,7 @@ moves from forward KL (`distill_jsd_beta: 0`) to reverse KL (`1`).
 
 ## Self-distillation
 
-No second model and no generation. The same weights run twice per step: once on the prompt, and once on
+Self-distillation needs no second model and generates nothing. The same weights run twice per step: once on the prompt, and once on
 the prompt plus a hint that reveals the gold answer. The hinted forward is the teacher, and the student
 is pulled toward it on top of an ordinary SFT loss. Use it when nothing stronger than your own model is
 available but the dataset has answers.

@@ -201,6 +201,14 @@ class SelfDistillScriptArguments(
             "when reference_kl_coef > 0 and this is unset."
         },
     )
+    reference_tokenizer_subfolder: str | None = field(
+        default=None,
+        metadata={
+            "help": "Read reference_model_name_or_path's tokenizer, which the token-id check compares with the "
+            "student's, from this subfolder (Qwen4: tokenizer-compat). Unset reads its root; the student's "
+            "tokenizer_subfolder does not carry over."
+        },
+    )
     confidence_field: str | None = field(
         default=None,
         metadata={
@@ -237,6 +245,12 @@ class SelfDistillScriptArguments(
         require_finite(type(self).__name__, ge=0, reference_kl_coef=self.reference_kl_coef)
         # p <= 0 inverts or flattens the weighting, and a zero confidence then divides by zero.
         require_finite(type(self).__name__, gt=0, confidence_power=self.confidence_power)
+        if self.reference_tokenizer_subfolder and not self.reference_model_name_or_path:
+            raise ValueError(
+                "reference_tokenizer_subfolder is set without reference_model_name_or_path: the reference is then the "
+                "student's own checkpoint and takes the student's tokenizer (tokenizer_subfolder). Set "
+                "reference_model_name_or_path, or drop reference_tokenizer_subfolder."
+            )
         unfilled = sorted(
             self.HINT_SLOT_FIELDS[slot]
             for slot in format_field_names(self.sdpg_hint_template)
@@ -267,6 +281,14 @@ class TeacherDistillScriptArguments(VisionTrainingArguments, ConversationRenderA
         metadata={
             "help": "Hub revision of the teacher; unset = the teacher repo's main. The student's model_revision "
             "does not carry over, since the teacher is usually another repo."
+        },
+    )
+    teacher_tokenizer_subfolder: str | None = field(
+        default=None,
+        metadata={
+            "help": "Load the teacher's tokenizer from this subfolder of teacher_model, at teacher_model_revision "
+            "(Qwen4: tokenizer-compat). Unset reads the teacher's root; the student's tokenizer_subfolder does not "
+            "carry over. See agent-docs/reference/configuration-reference.md#teacherdistillscriptarguments."
         },
     )
     # Distillation datasets conventionally ship a "messages" column (SFT's default is "prompt").

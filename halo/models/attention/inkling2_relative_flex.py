@@ -15,6 +15,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.models.attention.flex_tiles import FlexTiles, resolve_flex_tiles
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -32,8 +34,23 @@ _ATTENTION_CLASSES = (
 )
 
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
-# SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
+# SM100's 227 KiB of shared memory per block.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# At 99 KiB of shared memory per block the forward's defaults on 8.6 and 8.9 (three stages) do not fit; the tile 12.x
+# defaults to (two stages) does.
+_COMPACT_KERNEL_OPTIONS = {
+    "fwd_BLOCK_M": 128,
+    "fwd_BLOCK_N": 64,
+    "fwd_num_warps": 8,
+    "fwd_num_stages": 2,
+    **_KERNEL_OPTIONS,
+}
+# fp32 inputs keep the backward's defaults, whose fp32 accumulation the 16-bit tiles drop.
+_FP32_KERNEL_OPTIONS = {"fwd_BLOCK_M": 64, "fwd_BLOCK_N": 32, "fwd_num_warps": 4, "fwd_num_stages": 2}
+_TILES = FlexTiles(sm100=_KERNEL_OPTIONS, above_compact=_KERNEL_OPTIONS, compact=_COMPACT_KERNEL_OPTIONS)
+# With this score_mod the fp32 forward's defaults need up to 180,992 B of shared memory per block (SM8x's tile;
+# 172,672 B on 9.0 and 10.x), more than SM80 and the 99 KiB GPUs allow; the 64x32 tile needs 82,304 B.
+_FP32_TILES = FlexTiles(sm100=None, above_compact=None, compact=_FP32_KERNEL_OPTIONS, above_compact_needs=180_992)
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -127,6 +144,16 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def _resolve_kernel_options(query: torch.Tensor) -> dict | None:
+    """The tiles of a call on this process's GPU, ``None`` for FlexAttention's defaults. Raises ``RuntimeError`` on a
+    GPU with less than 99 KiB of shared memory per block."""
+    return resolve_flex_tiles(
+        _FP32_TILES if query.dtype == torch.float32 else _TILES,
+        kernel=INKLING2_RELATIVE_FLEX,
+        remedy="Set attn_implementation: eager to run Inkling 2's attention on the eager path.",
+    )
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -210,6 +237,7 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
+    kernel_options = _resolve_kernel_options(query)
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         for row, block_mask in enumerate(block_masks):
@@ -222,7 +250,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options,
             )
             outputs.append(out)
             normalizers.append(aux.lse)

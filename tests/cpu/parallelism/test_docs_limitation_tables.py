@@ -262,7 +262,7 @@ def _derived_family_verdicts(model_type: str) -> dict[str, str]:
     # CP needs a wrapped attention class and no layer carrying state along the sequence axis.
     cp = bool(classes & ULYSSES_ATTENTION_MAP.keys()) and not classes & _UNSUPPORTED_SEQUENCE_AXIS_LAYERS.keys()
     # A MoE takes the selective attention-only path; a dense model shards off its config's own HF plan, which must
-    # reach past the embedding (Qwen3-VL's names only ``embed_tokens`` from transformers 5.24, and the load refuses it).
+    # reach past the embedding (Qwen3-VL's names only ``embed_tokens`` since transformers 5.24, and the load refuses it).
     tp = (
         bool(classes & TP_SHARDABLE_ATTENTION_CLASSES)
         if is_moe
