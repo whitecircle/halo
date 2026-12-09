@@ -176,9 +176,15 @@ class EpisodeScoringMixin:
             metrics["episode/reward_scored"] = 0.0 if trajectory.info.get(REWARD_ERRORS_KEY) else 1.0
         return metrics
 
+    @staticmethod
+    def _grading_context(trajectory: Trajectory, context: dict[str, Any] | None) -> dict[str, Any]:
+        """Episode context from reset layered with any explicit step-level overrides."""
+        episode_ctx = trajectory.info.get(CONTEXT_KEY) or {}
+        return {**episode_ctx, **context} if context else dict(episode_ctx)
+
     def _settle_grade(self, trajectory: Trajectory, context: dict[str, Any] | None) -> None:
         """Price the environment's side of the reward into ``reward_components``."""
-        grade = self._grade_episode(trajectory, context)
+        grade = self._grade_episode(trajectory, self._grading_context(trajectory, context))
         if not isinstance(grade, EpisodeGrade):
             raise TypeError(
                 f"{type(self).__name__}._grade_episode must return an EpisodeGrade, got {type(grade).__name__}"

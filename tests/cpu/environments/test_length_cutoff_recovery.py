@@ -5,13 +5,15 @@ within ``max_turns``, and the turn exhausting the cap pays the overflow price.""
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
+import jinja2
 import pytest
 
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import REWARD_COMPONENTS_KEY
-from halo.environments.episodes.messages import Message, Trajectory, engine_view
+from halo.environments.episodes.messages import Message, Trajectory, engine_view, is_void_assistant
 from halo.environments.episodes.turn_recovery import TurnRecoveryMixin
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.protocols.react import ReActEnvironment
@@ -874,6 +876,146 @@ def test_every_nudge_that_names_the_reasoning_declares_its_no_reasoning_wording(
         and f"{name}_NO_REASONING" not in vars(cls)
     )
     assert not missing, f"nudges naming the reasoning without a _NO_REASONING sibling: {missing}"
+
+
+@pytest.mark.parametrize(
+    ("action", "ctx"),
+    [
+        ("", {"finish_reason": "length", "token_ids": [11, 12], "prompt_token_ids": [1, 2]}),
+        ("", {"finish_reason": "stop", "token_ids": [13], "prompt_token_ids": [1, 2]}),
+        ("  \n", {"finish_reason": "stop", "token_ids": [14], "prompt_token_ids": [1, 2]}),
+        ("", {"finish_reason": "length", "reasoning": "plan", "token_ids": [15], "prompt_token_ids": [1, 2]}),
+    ],
+    ids=["cut-empty", "stop-empty", "stop-whitespace", "cut-reasoned-no-carry"],
+)
+def test_void_unproductive_turn_is_omitted_from_engine_view_and_folds_user_nudge(action, ctx):
+    env = _make_env(carry_reasoning=False)
+    eid = _reset(env)
+    step = env.step([eid], [action], [ctx])[0]
+
+    assert not step.done
+    assert [m["role"] for m in step.observation] == ["user"]
+    assert step.observation[0]["content"].startswith("task\n\n")
+    assert "nothing was recorded" in step.observation[0]["content"]
+
+    traj = env.get_trajectories([eid])[0]
+    assert traj.num_turns == 1
+    void_turn = traj.messages[-2]
+    assert void_turn.role == "assistant" and void_turn.untrainable and void_turn.token_ids == ctx["token_ids"]
+    rows = _turns_trainer()._tokenize_trajectory_turns(type("R", (), {"trajectory": traj})())
+    assert len(rows) == 1 and rows[0].negative_only and rows[0].completion_ids.tolist() == ctx["token_ids"]
+
+
+def test_void_unproductive_turn_after_tool_keeps_tool_to_user_and_folds_repeat_cuts():
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    _echo_call_step(env, eid)
+    first_cut = env.step([eid], [""], [{"finish_reason": "length"}])[0]
+    assert [m["role"] for m in first_cut.observation] == ["user", "assistant", "tool", "user"]
+    assert first_cut.observation[-1]["content"] == NativeToolUseEnvironment.LENGTH_CUTOFF_NUDGE
+
+    second_cut = env.step([eid], [""], [{"finish_reason": "stop"}])[0]
+    assert [m["role"] for m in second_cut.observation] == ["user", "assistant", "tool", "user"]
+    assert NativeToolUseEnvironment.LENGTH_CUTOFF_NUDGE in second_cut.observation[-1]["content"]
+    assert NativeToolUseEnvironment.EMPTY_TURN_NUDGE_NO_REASONING in second_cut.observation[-1]["content"]
+
+
+def test_carried_reasoning_keeps_thought_on_retry_then_omits_void_turn_once_stripped():
+    env = _make_env(carry_reasoning=True, max_turns=6)
+    eid = _reset(env)
+    retry = env.step([eid], [""], [{"finish_reason": "length", "reasoning": "half a thought"}])[0]
+    assert [m["role"] for m in retry.observation] == ["user", "assistant", "user"]
+    assert retry.observation[1]["reasoning_content"] == "half a thought"
+    assert not is_void_assistant(engine_view(retry.trajectory.messages, carry_reasoning=True)[1])
+
+    call = {"id": "c0", "function": {"name": "echo", "arguments": '{"text": "ok"}'}}
+    after_tool = env.step([eid], ["calling"], [{"finish_reason": "stop", "tool_calls": [call], "reasoning": "next"}])[
+        0
+    ]
+    assert [m["role"] for m in after_tool.observation] == ["user", "assistant", "tool"]
+    assert after_tool.observation[0]["content"].startswith("task\n\n")
+    assert after_tool.observation[1]["reasoning_content"] == "next"
+
+
+def test_void_recovery_observations_render_on_strict_mistral_and_shipped_templates():
+    # Exact strictness Mistral's chat_template.jinja enforces: non-empty content or tool_calls, alternating user turns.
+    strict_mistral = jinja2.Environment().from_string(
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'assistant' and not m.get('content') and not m.get('tool_calls') -%}"
+        "{{ raise_exception('Assistant message must have a string or a list of chunks in content or a list of tool calls.') }}"
+        "{%- endif -%}"
+        "{%- if not loop.first and m['role'] == 'user' and messages[loop.index0 - 1]['role'] == 'user' -%}"
+        "{{ raise_exception('Conversation roles must alternate user/assistant') }}"
+        "{%- endif -%}"
+        "{{ m['role'] }}:{{ m.get('content', '') }}\n"
+        "{%- endfor -%}"
+    )
+
+    def _raise(msg: str) -> None:
+        raise jinja2.TemplateError(msg)
+
+    strict_mistral.globals["raise_exception"] = _raise
+
+    env = _make_env(max_turns=6)
+    eid_a = _reset(env)
+    obs_after_user = env.step([eid_a], [""], [{"finish_reason": "length"}])[0].observation
+
+    eid_b = _reset(env)
+    _echo_call_step(env, eid_b)
+    obs_after_tool = env.step([eid_b], [""], [{"finish_reason": "stop"}])[0].observation
+
+    for obs in (obs_after_user, obs_after_tool):
+        assert strict_mistral.render(messages=obs)
+
+    def _with_parsed_call_args(conversation: list[dict]) -> list[dict]:
+        parsed = []
+        for msg in conversation:
+            calls = msg.get("tool_calls")
+            if not calls:
+                parsed.append(msg)
+                continue
+            parsed_calls = [
+                {
+                    **call,
+                    "function": {
+                        **call["function"],
+                        "arguments": json.loads(call["function"]["arguments"])
+                        if isinstance(call["function"].get("arguments"), str)
+                        else call["function"].get("arguments", {}),
+                    },
+                }
+                for call in calls
+            ]
+            parsed.append({**msg, "tool_calls": parsed_calls})
+        return parsed
+
+    parsed_obs = tuple(_with_parsed_call_args(obs) for obs in (obs_after_user, obs_after_tool))
+    jinja_env = jinja2.Environment(extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
+    jinja_env.globals["raise_exception"] = _raise
+    jinja_env.globals["strftime_now"] = lambda _fmt: "2026-12-08"
+    jinja_env.filters["tojson"] = lambda value, **_kw: json.dumps(value)
+    tools = env.get_tools_schema()
+    templates_root = Path(__file__).resolve().parents[3] / "jinja-templates"
+    rendered_count = 0
+    for path in sorted(templates_root.rglob("*.jinja")):
+        if path.name.endswith("-instruct.jinja") or path.name == "glm5-chat.jinja":
+            continue
+        source = path.read_text(encoding="utf-8")
+        if "{% generation" in source or "{%- generation" in source:
+            continue
+        tmpl = jinja_env.from_string(source)
+        for obs in parsed_obs:
+            assert tmpl.render(
+                messages=obs,
+                tools=tools,
+                add_generation_prompt=True,
+                bos_token="<s>",
+                eos_token="</s>",
+                reasoning_effort="medium",
+                enable_thinking=True,
+            )
+        rendered_count += 1
+    assert rendered_count >= 15
 
 
 if __name__ == "__main__":

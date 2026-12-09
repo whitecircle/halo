@@ -93,6 +93,9 @@ What follows:
   the cap.
 - A nudge names the reasoning (a call written inside it is not run) only when the turn it answers carried some; a
   turn with none gets the same fact without it.
+- In `engine_view`, a cut or empty assistant turn carrying no visible text, tool calls or carried reasoning is omitted
+  so strict chat templates never receive an empty assistant message; when omitting it places the recovery nudge
+  directly after a user turn, the nudge folds into that user turn while `trajectory.messages` keeps the full ledger.
 - Every cut turn counts under `episode/length_cutoff_turns` and every empty one under `episode/empty_turns`, the one
   that ends the episode included. Under the native protocol, a turn cut at its token cap with a tool call the
   server's parser salvaged also counts under `episode/length_cutoff_in_call_turns`.

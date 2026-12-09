@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from halo.config_validation import present, require_callable, require_finite
-from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, CONTEXT_KEY
+from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
@@ -134,10 +134,10 @@ Tips:
                 logger.warning("SWE test_function raised; scoring the episode invalid", exc_info=True)
                 return self._invalid_grade(trajectory, f"test_function raised {type(exc).__name__}: {exc}")
 
-        ctx = context or trajectory.info.get(CONTEXT_KEY) or {}
+        ctx = self._grading_context(trajectory, context)
         # Key presence, not value: the protocol marks a null ``answer`` cell invalid instead of paying it.
         if callable(ctx.get("validator")) or ANSWER_KEY in ctx:
-            return super()._grade_episode(trajectory, context)
+            return super()._grade_episode(trajectory, ctx)
         raise ValueError(
             f"{type(self).__name__} has nothing to grade this episode against: no test_function, and the "
             f"row carries no {ANSWER_KEY!r} or 'validator' (the trainer refuses such a dataset under "

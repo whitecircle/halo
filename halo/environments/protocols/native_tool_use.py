@@ -11,7 +11,6 @@ from halo.environments.environment_base import AsyncEnvironmentBase, Environment
 from halo.environments.episodes.episode_keys import (
     ANSWER_KEY,
     COMPLETED_KEY,
-    CONTEXT_KEY,
     EPISODE_ERROR_KEY,
     LAST_TURN_KEY,
 )
@@ -271,7 +270,7 @@ class NativeToolUseEnvironment(EnvironmentBase):
         if not trajectory.info.get(COMPLETED_KEY):
             return EpisodeGrade(0.0)
 
-        ctx = context or trajectory.info.get(CONTEXT_KEY) or {}
+        ctx = self._grading_context(trajectory, context)
 
         validator = ctx.get("validator")
         if callable(validator):

@@ -11,7 +11,7 @@ from typing import Any
 
 from halo.config_validation import present, require_callable, require_finite
 from halo.environments.environment_base import EnvironmentBase
-from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, CONTEXT_KEY, LAST_TURN_KEY
+from halo.environments.episodes.episode_keys import ANSWER_KEY, COMPLETED_KEY, LAST_TURN_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
 from halo.environments.episodes.messages import Message, StepOutcome, Trajectory
 from halo.environments.tools.accounting import (
@@ -367,7 +367,7 @@ Always think before acting, and provide a Final Answer when you're done."""
             return EpisodeGrade(0.0)
 
         final_answer = trajectory.info.get("final_answer")
-        ctx = context or trajectory.info.get(CONTEXT_KEY) or {}
+        ctx = self._grading_context(trajectory, context)
         expected = ctx.get(ANSWER_KEY)
 
         if final_answer is None:

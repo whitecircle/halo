@@ -137,14 +137,38 @@ class Message:
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
 
+def is_void_assistant(message: Message) -> bool:
+    """Whether ``message`` is an assistant turn carrying no visible text, tool calls or reasoning."""
+    return (
+        message.role == "assistant"
+        and not message.content.strip()
+        and not message.tool_calls
+        and not (message.thinking and message.thinking.strip())
+    )
+
+
 def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
     """Every message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a request
-    grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this."""
+    grows by at most one turn's reasoning. Void unproductive assistant turns are omitted so strict chat templates
+    never see an empty assistant message; a following recovery user turn that would then sit directly after a user
+    turn is folded into it to preserve role alternation."""
     last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=None)
-    return [
-        m if m.thinking is None or (carry_reasoning and i == last) else replace(m, thinking=None)
-        for i, m in enumerate(messages)
-    ]
+    view: list[Message] = []
+    dropped_void = False
+    for i, message in enumerate(messages):
+        rendered = (
+            message if message.thinking is None or (carry_reasoning and i == last) else replace(message, thinking=None)
+        )
+        if (rendered.truncated or rendered.empty) and is_void_assistant(rendered):
+            dropped_void = True
+            continue
+        if dropped_void and rendered.role == "user" and view and view[-1].role == "user":
+            view[-1] = replace(view[-1], content=f"{view[-1].content}\n\n{rendered.content}")
+            dropped_void = False
+            continue
+        dropped_void = False
+        view.append(rendered)
+    return view
 
 
 @dataclass
