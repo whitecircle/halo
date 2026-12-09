@@ -1,0 +1,444 @@
+{
+  "kind": "gd",
+  "tag": "lr1e-3",
+  "users": {
+    "u1": {
+      "kind": "gd",
+      "user": "u1",
+      "lr": 0.001,
+      "base": "Qwen/Qwen3-0.6B",
+      "parent": "/mnt/halo/export/cw-stb-shared-clean",
+      "product_norm": 26.428133716741943,
+      "parent_product_norm": 2.4041952089217142,
+      "loss_first": 2.7168991565704346,
+      "loss_last": 0.12555626034736633,
+      "adapter": "/mnt/halo/export/cw-stb-u1-gd-lr0.001",
+      "n_cases": 256,
+      "arms": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 256,
+          "preferred": 0.44921875,
+          "feasible": 0.80859375,
+          "mean_lora_score": 0.62890625,
+          "invalid": 0.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 256,
+          "preferred": 0.44921875,
+          "feasible": 0.53125,
+          "mean_lora_score": 0.490234375,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "four_way": {
+        "summaries": {
+          "baseline": {
+            "arm": "baseline",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          },
+          "candidate": {
+            "arm": "candidate",
+            "n": 256,
+            "preferred": 0.44921875,
+            "feasible": 0.53125,
+            "mean_lora_score": 0.490234375,
+            "invalid": 0.0
+          },
+          "placebo": {
+            "arm": "placebo",
+            "n": 256,
+            "preferred": 0.44921875,
+            "feasible": 0.80859375,
+            "mean_lora_score": 0.62890625,
+            "invalid": 0.0
+          },
+          "random": {
+            "arm": "random",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          }
+        },
+        "verdict": {
+          "beats_baseline": true,
+          "beats_placebo": false,
+          "beats_random": true,
+          "ok": false
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.1875,
+              "feasible": 0.1875,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.9583333333333334,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0375,
+              "feasible": 0.0375,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.020833333333333332,
+              "feasible": 0.375,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.5104166666666666,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3875,
+              "feasible": 0.3875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0625,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          }
+        }
+      }
+    },
+    "u2": {
+      "kind": "gd",
+      "user": "u2",
+      "lr": 0.001,
+      "base": "Qwen/Qwen3-0.6B",
+      "parent": "/mnt/halo/export/cw-stb-shared-clean",
+      "product_norm": 25.746078125421235,
+      "parent_product_norm": 2.4041952089217142,
+      "loss_first": 2.529188632965088,
+      "loss_last": 0.1340658813714981,
+      "adapter": "/mnt/halo/export/cw-stb-u2-gd-lr0.001",
+      "n_cases": 256,
+      "arms": {
+        "baseline": {
+          "arm": "baseline",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        },
+        "placebo": {
+          "arm": "placebo",
+          "n": 256,
+          "preferred": 0.5234375,
+          "feasible": 0.8984375,
+          "mean_lora_score": 0.7109375,
+          "invalid": 0.0
+        },
+        "candidate": {
+          "arm": "candidate",
+          "n": 256,
+          "preferred": 0.359375,
+          "feasible": 0.55078125,
+          "mean_lora_score": 0.455078125,
+          "invalid": 0.0
+        },
+        "random": {
+          "arm": "random",
+          "n": 256,
+          "preferred": 0.0,
+          "feasible": 0.0,
+          "mean_lora_score": 0.0,
+          "invalid": 1.0
+        }
+      },
+      "four_way": {
+        "summaries": {
+          "baseline": {
+            "arm": "baseline",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          },
+          "candidate": {
+            "arm": "candidate",
+            "n": 256,
+            "preferred": 0.359375,
+            "feasible": 0.55078125,
+            "mean_lora_score": 0.455078125,
+            "invalid": 0.0
+          },
+          "placebo": {
+            "arm": "placebo",
+            "n": 256,
+            "preferred": 0.5234375,
+            "feasible": 0.8984375,
+            "mean_lora_score": 0.7109375,
+            "invalid": 0.0
+          },
+          "random": {
+            "arm": "random",
+            "n": 256,
+            "preferred": 0.0,
+            "feasible": 0.0,
+            "mean_lora_score": 0.0,
+            "invalid": 1.0
+          }
+        },
+        "verdict": {
+          "beats_baseline": true,
+          "beats_placebo": false,
+          "beats_random": true,
+          "ok": false
+        },
+        "preferred_by_slice": {
+          "baseline": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          },
+          "candidate": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.375,
+              "feasible": 0.375,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4375,
+              "feasible": 0.78125,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.3,
+              "feasible": 0.3,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.2708333333333333,
+              "feasible": 0.6041666666666666,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.4375,
+              "feasible": 0.4375,
+              "invalid": 0.0
+            }
+          },
+          "placebo": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.4895833333333333,
+              "feasible": 0.9895833333333334,
+              "invalid": 0.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.6875,
+              "feasible": 0.6875,
+              "invalid": 0.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 1.0,
+              "feasible": 1.0,
+              "invalid": 0.0
+            }
+          },
+          "random": {
+            "both_busy": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "both_free": {
+              "n": 96,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "policy_tradeoff": {
+              "n": 80,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preference_blocked": {
+              "n": 48,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            },
+            "preferred_only": {
+              "n": 16,
+              "preferred": 0.0,
+              "feasible": 0.0,
+              "invalid": 1.0
+            }
+          }
+        }
+      }
+    }
+  }
+}
