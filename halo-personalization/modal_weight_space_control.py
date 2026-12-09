@@ -19,7 +19,14 @@ import sys
 from pathlib import Path
 
 import modal
-from modal_support import debian_wsp_image, native_runs_volume
+from modal_support import (
+    EXPORT_ROOT,
+    MERGED_EXPORT,
+    SHARED_EXPORT,
+    debian_wsp_image,
+    native_runs_volume,
+    residual_seed_dir,
+)
 
 APP_NAME = "halo-weight-space-control"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -30,9 +37,6 @@ TRAIN_U2 = LOCAL_ROOT / "data" / "train_u2.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
 BASE_MODEL = "Qwen/Qwen3-0.6B"
-SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
-MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
-EXPORT_ROOT = Path("/mnt/halo/export")
 KINDS = ("ws_edit", "ws_sft", "gd")
 RESIDUAL_KINDS = ("ws_edit", "ws_sft")
 USERS = ("u1", "u2")
@@ -69,14 +73,14 @@ def train_leaf(kind: str, user: str, lr: float) -> dict:
     from halo_pers.tree.editor import lora_delta_norm  # noqa: PLC0415
     from halo_pers.tree.gd import train_gd_leaf  # noqa: PLC0415
     from halo_pers.tree.sft_edit import export_factor_edit  # noqa: PLC0415
-    from safetensors.torch import load_file  # noqa: PLC0415
+    from halo_pers.tree.theta_lora import load_adapter_config, load_adapter_state  # noqa: PLC0415
 
     out = _leaf_dir(kind, user, lr)
     meta_path = out / "control_meta.json"
     if meta_path.is_file():
         return json.loads(meta_path.read_text())
     if kind in RESIDUAL_KINDS:
-        base, parent = MERGED_EXPORT, EXPORT_ROOT / f"cw-stb-{user}-residual-r8"
+        base, parent = MERGED_EXPORT, residual_seed_dir(user)
     else:
         base, parent = BASE_MODEL, SHARED_EXPORT
     work = Path(f"/tmp/{out.name}")
@@ -94,8 +98,7 @@ def train_leaf(kind: str, user: str, lr: float) -> dict:
     losses = [row["loss"] for row in logs if "loss" in row]
 
     def product_norm(adapter: Path) -> float:
-        config = json.loads((adapter / "adapter_config.json").read_text())
-        return lora_delta_norm(load_file(str(adapter / "adapter_model.safetensors")), config)
+        return lora_delta_norm(load_adapter_state(adapter), load_adapter_config(adapter))
 
     meta = {
         "kind": kind,

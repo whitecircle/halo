@@ -19,7 +19,14 @@ import sys
 from pathlib import Path
 
 import modal
-from modal_support import debian_wsp_image, native_runs_volume
+from modal_support import (
+    EXPORT_ROOT,
+    MERGED_EXPORT,
+    SHARED_EXPORT,
+    debian_wsp_image,
+    native_runs_volume,
+    residual_seed_dir,
+)
 
 APP_NAME = "halo-clean-shared-residual"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -27,8 +34,6 @@ SRC = LOCAL_ROOT / "src"
 CASES = LOCAL_ROOT / "data" / "holdout_hard.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
-SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
-MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
 
 volume = native_runs_volume()
 
@@ -39,10 +44,6 @@ image = debian_wsp_image(
 )
 
 app = modal.App(APP_NAME, image=image)
-
-
-def _residual_volume_dir(user: str, rank: int) -> Path:
-    return Path(f"/mnt/halo/export/cw-stb-{user}-residual-r{rank}")
 
 
 def _copy_dir(src: Path, dst: Path) -> None:
@@ -64,7 +65,7 @@ def _ensure_residual(
     residual_gate_fields,
 ) -> dict:
     """Return residual_gate_fields payload with adapter_out + merged_shared paths."""
-    vol_residual = _residual_volume_dir(user, rank)
+    vol_residual = residual_seed_dir(user, rank)
     meta_path = vol_residual / "residual_meta.json"
     if (
         (vol_residual / "adapter_config.json").is_file()
@@ -125,7 +126,7 @@ def residual_both(
     out: dict = {"base_model": base_model, "users": {}}
 
     for user in ("u1", "u2"):
-        user_dir = Path(f"/mnt/halo/export/cw-stb-{user}-clean")
+        user_dir = EXPORT_ROOT / f"cw-stb-{user}-clean"
         if not (user_dir / "adapter_config.json").is_file():
             raise FileNotFoundError(f"missing {user} export at {user_dir}")
 

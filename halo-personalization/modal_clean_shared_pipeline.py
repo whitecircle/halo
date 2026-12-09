@@ -18,7 +18,7 @@ from pathlib import Path
 
 import modal
 import yaml
-from modal_support import HALO_ECR_IMAGE, halo_ecr_image, native_runs_volume
+from modal_support import EXPORT_ROOT, HALO_ECR_IMAGE, SHARED_EXPORT, halo_ecr_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-pipeline"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -118,7 +118,7 @@ def run_pipeline() -> dict:
     if proc.returncode != 0:
         raise RuntimeError(f"shared train failed rc={proc.returncode}")
     shared_adapter = _latest_adapter(shared_out)
-    export_shared = Path("/mnt/halo/export/cw-stb-shared-clean")
+    export_shared = SHARED_EXPORT
     if export_shared.exists():
         shutil.rmtree(export_shared)
     shutil.copytree(shared_adapter, export_shared)
@@ -148,7 +148,7 @@ def run_pipeline() -> dict:
         if proc.returncode != 0:
             raise RuntimeError(f"{user} leaf failed rc={proc.returncode}")
         adapter = _latest_adapter(out)
-        export = Path(f"/mnt/halo/export/cw-stb-{user}-clean")
+        export = EXPORT_ROOT / f"cw-stb-{user}-clean"
         if export.exists():
             shutil.rmtree(export)
         shutil.copytree(adapter, export)

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import modal
-from modal_support import debian_wsp_image, native_runs_volume
+from modal_support import EXPORT_ROOT, SHARED_EXPORT, debian_wsp_image, native_runs_volume
 
 APP_NAME = "halo-clean-shared-four-way"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -42,7 +42,7 @@ def four_way(
     from halo_pers.eval.four_way import run_leaf_four_way  # noqa: PLC0415
     from halo_pers.io import read_jsonl  # noqa: PLC0415
 
-    shared = Path("/mnt/halo/export/cw-stb-shared-clean")
+    shared = SHARED_EXPORT
     if not (shared / "adapter_config.json").is_file():
         raise FileNotFoundError(f"missing shared export at {shared}")
 
@@ -50,7 +50,7 @@ def four_way(
     out: dict = {"base_model": base_model, "users": {}}
 
     for user in ("u1", "u2"):
-        adapter = Path(f"/mnt/halo/export/cw-stb-{user}-clean")
+        adapter = EXPORT_ROOT / f"cw-stb-{user}-clean"
         if not (adapter / "adapter_config.json").is_file():
             raise FileNotFoundError(f"missing {user} export at {adapter}")
         cases = [c for c in all_cases if c.get("user") == user]

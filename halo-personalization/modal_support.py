@@ -9,6 +9,10 @@ import modal
 
 HALO_ECR_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 NATIVE_VOLUME_NAME = "halo-native-runs"
+EXPORT_ROOT = Path("/mnt/halo/export")
+SHARED_EXPORT = EXPORT_ROOT / "cw-stb-shared-clean"
+MERGED_EXPORT = EXPORT_ROOT / "cw-stb-shared-clean-merged"
+RESIDUAL_SEED_RANK = 8
 
 _WSP_PIP = (
     "torch",
@@ -91,3 +95,8 @@ def halo_ecr_image(
 
 def native_runs_volume() -> modal.Volume:
     return modal.Volume.from_name(NATIVE_VOLUME_NAME, create_if_missing=True, version=2)
+
+
+def residual_seed_dir(user: str, rank: int = RESIDUAL_SEED_RANK) -> Path:
+    """Volume dir of ``user``'s residual LoRA over the merged clean shared model."""
+    return EXPORT_ROOT / f"cw-stb-{user}-residual-r{rank}"

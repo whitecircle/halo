@@ -18,7 +18,14 @@ import sys
 from pathlib import Path
 
 import modal
-from modal_support import debian_wsp_image, native_runs_volume
+from modal_support import (
+    EXPORT_ROOT,
+    MERGED_EXPORT,
+    SHARED_EXPORT,
+    debian_wsp_image,
+    native_runs_volume,
+    residual_seed_dir,
+)
 
 APP_NAME = "halo-clean-shared-editor"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -26,8 +33,6 @@ SRC = LOCAL_ROOT / "src"
 CASES = LOCAL_ROOT / "data" / "holdout_hard.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
-SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
-MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
 
 volume = native_runs_volume()
 
@@ -41,7 +46,7 @@ app = modal.App(APP_NAME, image=image)
 
 
 def _editor_volume_dir(user: str) -> Path:
-    return Path(f"/mnt/halo/export/cw-stb-{user}-editor")
+    return EXPORT_ROOT / f"cw-stb-{user}-editor"
 
 
 def _copy_dir(src: Path, dst: Path) -> None:
@@ -76,7 +81,7 @@ def editor_both(
 
     residual_targets: dict[str, Path] = {}
     for user in ("u1", "u2"):
-        residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
+        residual_dir = residual_seed_dir(user)
         if not (residual_dir / "adapter_model.safetensors").is_file():
             raise FileNotFoundError(f"missing residual target at {residual_dir}")
         residual_targets[user] = residual_dir
