@@ -1,8 +1,13 @@
 """Theta weight-space autoencoder → PEFT AdapterPatch leaf (LoRA A/B).
 
 Uses ``weightspacelabs/theta-200M`` (``wsl-theta``) to encode a seed LoRA
-adapter, then decode with optional preference ``description`` conditioning.
-Custom PEFT keys need explicit LAPE vectors (name+shape embeddings).
+adapter, then decode it back. Custom PEFT keys need explicit LAPE vectors.
+
+Theta tokenizes each floating tensor as rows of width ``tokensize`` (256). Rows
+narrower than that are zero-padded per row when width > ``PACK_MAX_ROW_WIDTH``
+(2). PEFT ``lora_B`` is ``(out, r)`` with ``r=8``, so naive packing yields ~3%
+dense tokens and destroys reconstruction. This module transposes skinny
+matrices before encode and transposes back after decode.
 """
 
 from __future__ import annotations
@@ -18,9 +23,14 @@ import torch.nn as nn
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
-# Local ≥512-d producer; WSL trains LAPE with Qwen3-Embedding-8B (OOD noted in meta).
-DEFAULT_LAPE_EMBED_MODEL = "sentence-transformers/all-mpnet-base-v2"
+# Same family as WSL's Qwen3-Embedding-8B LAPE producer; 0.6B fits beside Theta on A10G.
+DEFAULT_LAPE_EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 LAPE_DIM = 512
+# Mirror ``theta.tokenizer`` (wsl-theta 1.0.1) so packing tests run without CUDA Theta.
+THETA_TOKEN_SIZE = 256
+THETA_PACK_MAX_ROW_WIDTH = 2
+DEFAULT_REFINE_STEPS = 50
+DEFAULT_REFINE_LR = 0.05
 
 
 class AdapterWeightModule(nn.Module):
@@ -84,6 +94,125 @@ def relative_frobenius_error(
     return math.sqrt(num / den)
 
 
+def should_transpose_for_theta(tensor: torch.Tensor) -> bool:
+    """True when Theta's wide-row pack would pad almost every token.
+
+    ``lora_B`` is ``(out, r)`` with ``r`` in (2, 256): wide mode emits one
+    near-empty token per output row. Transposing to ``(r, out)`` matches
+    ``lora_A`` density. Width ≤ ``THETA_PACK_MAX_ROW_WIDTH`` already uses
+    Theta's dense flatten path; width ≥ token size is already dense per row.
+    """
+    if tensor.ndim != 2:
+        return False
+    rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
+    if cols <= THETA_PACK_MAX_ROW_WIDTH:
+        return False
+    if cols >= THETA_TOKEN_SIZE:
+        return False
+    return rows > cols
+
+
+def packing_token_count(tensor: torch.Tensor) -> int:
+    """Token count Theta would emit for one floating tensor (CPU, no model)."""
+    flat = tensor.reshape(1 if tensor.ndim <= 1 else tensor.shape[0], -1)
+    rows, cols = int(flat.shape[0]), int(flat.shape[1])
+    if cols <= THETA_PACK_MAX_ROW_WIDTH:
+        return math.ceil(flat.numel() / THETA_TOKEN_SIZE)
+    tokens_per_row = math.ceil(cols / THETA_TOKEN_SIZE)
+    return rows * tokens_per_row
+
+
+def packing_density(tensor: torch.Tensor) -> float:
+    tokens = packing_token_count(tensor)
+    if tokens <= 0:
+        return 0.0
+    return float(tensor.numel()) / float(tokens * THETA_TOKEN_SIZE)
+
+
+def pack_state_for_theta(
+    state: dict[str, torch.Tensor],
+) -> tuple[dict[str, torch.Tensor], dict[str, bool]]:
+    """Transpose skinny LoRA matrices so Theta's wide-row pack stays dense."""
+    packed: dict[str, torch.Tensor] = {}
+    transposed: dict[str, bool] = {}
+    for key, tensor in state.items():
+        flip = should_transpose_for_theta(tensor)
+        transposed[key] = flip
+        value = tensor.transpose(0, 1).contiguous() if flip else tensor.contiguous()
+        packed[key] = value
+    return packed, transposed
+
+
+def unpack_state_from_theta(
+    packed: dict[str, torch.Tensor],
+    transposed: dict[str, bool],
+) -> dict[str, torch.Tensor]:
+    """Undo ``pack_state_for_theta`` after decode."""
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in packed.items():
+        if transposed.get(key):
+            out[key] = tensor.transpose(0, 1).contiguous()
+        else:
+            out[key] = tensor.contiguous()
+    return out
+
+
+def match_tensor_scales(
+    reference: dict[str, torch.Tensor],
+    candidate: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Rescale each decoded tensor to the seed's Frobenius norm (keep direction)."""
+    out: dict[str, torch.Tensor] = {}
+    for key, ref in reference.items():
+        if key not in candidate:
+            raise KeyError(f"decoded state missing key {key!r}")
+        tensor = candidate[key].float()
+        ref_f = ref.float()
+        ref_norm = float(ref_f.norm())
+        ten_norm = float(tensor.norm())
+        if ref_norm > 0 and ten_norm > 0:
+            tensor = tensor * (ref_norm / ten_norm)
+        out[key] = tensor.contiguous()
+    return out
+
+
+def state_cosine(
+    reference: dict[str, torch.Tensor],
+    candidate: dict[str, torch.Tensor],
+) -> float:
+    dot = 0.0
+    for key, ref in reference.items():
+        if key not in candidate:
+            raise KeyError(f"decoded state missing key {key!r}")
+        dot += float((candidate[key].float() * ref.float()).sum())
+    ref_n = frobenius_norm_state(reference)
+    cand_n = frobenius_norm_state(candidate)
+    if ref_n <= 0 or cand_n <= 0:
+        return 0.0
+    return dot / (ref_n * cand_n)
+
+
+def packing_report(
+    seed: dict[str, torch.Tensor],
+    packed: dict[str, torch.Tensor],
+    transposed: dict[str, bool],
+) -> dict[str, Any]:
+    before = sum(packing_token_count(t) for t in seed.values() if t.is_floating_point() and t.numel())
+    after = sum(packing_token_count(t) for t in packed.values() if t.is_floating_point() and t.numel())
+    n_flip = sum(1 for v in transposed.values() if v)
+    dens_before = [packing_density(t) for t in seed.values() if t.is_floating_point() and t.numel()]
+    dens_after = [packing_density(t) for t in packed.values() if t.is_floating_point() and t.numel()]
+    return {
+        "token_size": THETA_TOKEN_SIZE,
+        "pack_max_row_width": THETA_PACK_MAX_ROW_WIDTH,
+        "n_transposed": n_flip,
+        "tokens_before": before,
+        "tokens_after": after,
+        "density_before_mean": (sum(dens_before) / len(dens_before)) if dens_before else 0.0,
+        "density_after_mean": (sum(dens_after) / len(dens_after)) if dens_after else 0.0,
+    }
+
+
 def embed_texts(texts: list[str], *, model_id: str = DEFAULT_LAPE_EMBED_MODEL) -> list[torch.Tensor]:
     """Embed strings to ≥512-d vectors (Theta normalizes the first 512)."""
     from sentence_transformers import SentenceTransformer  # noqa: PLC0415
@@ -106,7 +235,10 @@ def build_lape(
     *,
     embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
 ) -> dict[str, torch.Tensor]:
-    """LAPE dict: embed ``LAYER_PROMPT + name/shape`` per floating tensor."""
+    """LAPE dict: embed ``LAYER_PROMPT + name/shape`` per floating tensor.
+
+    ``state`` must already be in the layout Theta will tokenize (post-pack).
+    """
     from theta.lape import LAYER_PROMPT, layer_string  # noqa: PLC0415
 
     keys = [k for k, v in state.items() if v.is_floating_point() and v.numel()]
@@ -136,6 +268,53 @@ def write_theta_adapter(
     return out
 
 
+def refine_latents(
+    pipeline: Any,
+    encoded: Any,
+    *,
+    lape: dict[str, torch.Tensor],
+    description: torch.Tensor | None,
+    steps: int,
+    lr: float = DEFAULT_REFINE_LR,
+    windows_per_batch: int = 8,
+) -> Any:
+    """Adam-refine encoder latents toward the packed seed tokens (Theta frozen)."""
+    from theta import EncodedModel  # noqa: PLC0415
+
+    if steps <= 0:
+        return encoded
+
+    device = next(pipeline.model.parameters()).device
+    windows = pipeline.prepare_state(encoded.state_dict, lape, description)
+    refined: list[torch.Tensor] = []
+    pipeline.model.requires_grad_(False)
+
+    for start in range(0, len(windows), windows_per_batch):
+        batch = windows[start : start + windows_per_batch]
+        # batch_decode returns CPU weights; keep targets on CPU (WSL refine notebook).
+        tokens = torch.stack([window.tokens for window in batch]).float()
+        mask = torch.stack([window.mask for window in batch])
+        positions = torch.stack([window.pos for window in batch])
+        signals = {name: torch.stack([window.signals[name] for window in batch]) for name in batch[0].signals}
+        z = (
+            torch.stack([latent.float() for latent in encoded.latents[start : start + windows_per_batch]])
+            .to(device)
+            .requires_grad_()
+        )
+        optimizer = torch.optim.Adam([z], lr=lr)
+        for _ in range(steps):
+            decoded = pipeline.model.decode(z, positions, signals=signals)
+            denom = ((tokens**2) * mask).sum((1, 2)).clamp_min(1e-8)
+            errors = ((decoded - tokens) ** 2 * mask).sum((1, 2)) / denom
+            loss = errors.sum()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+        refined.extend(z.detach().cpu().unbind(0))
+
+    return EncodedModel(latents=refined, state_dict=encoded.state_dict)
+
+
 def export_theta_lora(
     *,
     work_dir: Path | str,
@@ -147,16 +326,28 @@ def export_theta_lora(
     embed_model: str = DEFAULT_LAPE_EMBED_MODEL,
     device: str = "cuda",
     batch_size: int = 8,
+    condition_on_description: bool = False,
+    refine_steps: int = DEFAULT_REFINE_STEPS,
+    refine_lr: float = DEFAULT_REFINE_LR,
 ) -> dict[str, Any]:
-    """Encode seed LoRA with Theta-200M, decode with preference description → PEFT leaf."""
+    """Encode seed LoRA with Theta-200M and decode back to a PEFT leaf.
+
+    Packs skinny ``lora_B`` for dense tokens, builds LAPE on the packed shapes,
+    optionally Adam-refines latents, then unpacks to PEFT layout. Description
+    conditioning defaults off: the residual seed already carries the preference,
+    and AdaLN text shifts destroy an otherwise faithful roundtrip.
+    """
     from theta import WeightSpacePipeline  # noqa: PLC0415
 
     if user is not None:
         if user not in USER_RULES:
             raise ValueError(f"unknown user {user!r}; expected one of {sorted(USER_RULES)}")
         description = description or USER_RULES[user]["description"]
-    if description is None:
-        raise ValueError("export_theta_lora needs user= or description=")
+    if description is None and condition_on_description:
+        raise ValueError("export_theta_lora needs user= or description= when conditioning")
+    if description is None and user is None:
+        # Identity roundtrip still needs a stable work label in meta.
+        description = ""
 
     seed = Path(seed_adapter)
     work = Path(work_dir)
@@ -168,26 +359,46 @@ def export_theta_lora(
     if base_model:
         adapter_config = {**adapter_config, "base_model_name_or_path": base_model}
 
-    lape = build_lape(seed_state, embed_model=embed_model)
-    desc_vec = embed_texts([description], model_id=embed_model)[0]
+    packed_state, transposed = pack_state_for_theta(seed_state)
+    pack_meta = packing_report(seed_state, packed_state, transposed)
+    lape = build_lape(packed_state, embed_model=embed_model)
+    desc_vec = None
+    if condition_on_description:
+        desc_vec = embed_texts([description], model_id=embed_model)[0]
 
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("Theta spike requires CUDA (no local GPU); run on Modal")
 
     pipeline = WeightSpacePipeline.from_pretrained(theta_repo).to(device)
-    module = AdapterWeightModule(seed_state)
+    module = AdapterWeightModule(packed_state)
     encoded = pipeline.encode(module, lape=lape, batch_size=batch_size)
+    if refine_steps > 0:
+        encoded = refine_latents(
+            pipeline,
+            encoded,
+            lape=lape,
+            description=desc_vec,
+            steps=refine_steps,
+            lr=refine_lr,
+            windows_per_batch=batch_size,
+        )
     decoded = pipeline.decode(encoded, lape=lape, description=desc_vec, batch_size=batch_size)
-    decoded_state = {k: v.detach().cpu().contiguous() for k, v in decoded.state_dict.items()}
+    decoded_packed = {k: v.detach().cpu().contiguous() for k, v in decoded.state_dict.items()}
+    decoded_state = unpack_state_from_theta(decoded_packed, transposed)
 
-    # Cast back toward seed dtype for PEFT loaders.
-    typed: dict[str, torch.Tensor] = {}
     for key, tensor in decoded_state.items():
         ref = seed_state[key]
-        typed[key] = tensor.to(dtype=ref.dtype)
+        if tuple(tensor.shape) != tuple(ref.shape):
+            raise RuntimeError(f"decoded shape mismatch for {key}: got {tuple(tensor.shape)} want {tuple(ref.shape)}")
+
+    rel_raw = relative_frobenius_error(seed_state, decoded_state)
+    cos_raw = state_cosine(seed_state, decoded_state)
+    scaled = match_tensor_scales(seed_state, decoded_state)
+    typed: dict[str, torch.Tensor] = {key: scaled[key].to(dtype=seed_state[key].dtype) for key in scaled}
 
     write_theta_adapter(typed, out_dir=out, adapter_config=adapter_config)
     rel_err = relative_frobenius_error(seed_state, typed)
+    cos_err = state_cosine(seed_state, typed)
     delta_norm = frobenius_norm_state(typed)
     energy = {
         "delta_norm": delta_norm,
@@ -195,6 +406,7 @@ def export_theta_lora(
         "kept_weighted": None,
         "kept_weighted_at": {},
         "rel_frobenius_vs_seed": rel_err,
+        "cosine_vs_seed": cos_err,
     }
     gate = {
         "ok": True,
@@ -209,7 +421,13 @@ def export_theta_lora(
         "base_model": base_model,
         "theta_repo": theta_repo,
         "embed_model": embed_model,
-        "lape_note": "local embedder; WSL LAPE trained with Qwen3-Embedding-8B",
+        "lape_note": (
+            "Qwen3-Embedding family (0.6B local); WSL trains LAPE with Qwen3-Embedding-8B. "
+            "LAPE strings use packed shapes."
+        ),
+        "condition_on_description": condition_on_description,
+        "refine_steps": refine_steps,
+        "packing": pack_meta,
         "seed_adapter": str(seed),
         "user": user,
         "description": description,
@@ -217,9 +435,20 @@ def export_theta_lora(
         "n_tensors": len(typed),
         "n_params": int(sum(t.numel() for t in typed.values())),
         "rel_frobenius_vs_seed": rel_err,
+        "rel_frobenius_vs_seed_raw": rel_raw,
+        "cosine_vs_seed": cos_err,
+        "cosine_vs_seed_raw": cos_raw,
+        "scale_matched": True,
         "energy": energy,
         "gate": gate,
         "delta_norm": delta_norm,
+        "broke": (
+            "Prior spike fed PEFT lora_B (out, r=8) straight into Theta wide-row packing: "
+            "~3% token density, ~18x more tokens than packed layout, rel_frobenius_vs_seed "
+            "~0.96-0.99. Fixed by transpose-before-encode; LAPE now uses packed shapes and "
+            "Qwen3-Embedding-0.6B; decode defaults unconditional + latent refine + per-tensor "
+            "Frobenius scale match to the seed."
+        ),
     }
     (work / "theta_meta.json").write_text(json.dumps(payload, indent=2) + "\n")
     return payload

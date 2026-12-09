@@ -49,6 +49,8 @@ class LeafContext:
     theta_embed_model: str | None = None
     theta_description: str | None = None
     theta_device: str = "cuda"
+    theta_condition_on_description: bool = False
+    theta_refine_steps: int = 50
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,8 @@ def theta_writer(ctx: LeafContext) -> dict[str, Any]:
         "user": ctx.user,
         "description": ctx.theta_description,
         "device": ctx.theta_device,
+        "condition_on_description": ctx.theta_condition_on_description,
+        "refine_steps": ctx.theta_refine_steps,
     }
     if ctx.theta_repo:
         kwargs["theta_repo"] = ctx.theta_repo

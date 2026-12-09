@@ -99,14 +99,24 @@ def test_theta_adapter_module_roundtrip_keys():
     from halo_pers.tree.editor import frobenius_norm_state as editor_frobenius  # noqa: PLC0415
     from halo_pers.tree.theta_lora import (  # noqa: PLC0415
         DEFAULT_BASE_MODEL,
+        DEFAULT_LAPE_EMBED_MODEL,
         DEFAULT_THETA_REPO,
         AdapterWeightModule,
         frobenius_norm_state,
         load_adapter_config,
+        match_tensor_scales,
+        pack_state_for_theta,
+        packing_density,
+        packing_report,
+        packing_token_count,
         relative_frobenius_error,
+        should_transpose_for_theta,
+        state_cosine,
+        unpack_state_from_theta,
     )
 
     assert "theta-200M" in DEFAULT_THETA_REPO
+    assert "Qwen3-Embedding" in DEFAULT_LAPE_EMBED_MODEL
     assert DEFAULT_BASE_MODEL is EDITOR_BASE_MODEL
     assert frobenius_norm_state is editor_frobenius
     state = {
@@ -127,6 +137,32 @@ def test_theta_adapter_module_roundtrip_keys():
         (seed / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}) + "\n")
         cfg = load_adapter_config(seed)
         assert cfg["r"] == 8
+
+    # Skinny lora_B must transpose; wide lora_A must not. Pack/unpack is lossless.
+    lora_a = torch.randn(8, 1024)
+    lora_b = torch.randn(1024, 8)
+    assert should_transpose_for_theta(lora_a) is False
+    assert should_transpose_for_theta(lora_b) is True
+    assert packing_density(lora_b) < 0.05
+    packed_one = lora_b.T.contiguous()
+    assert packing_density(packed_one) == 1.0
+    assert packing_token_count(lora_b) > packing_token_count(packed_one) * 10
+    full = {
+        "a": lora_a,
+        "b": lora_b,
+    }
+    packed, flags = pack_state_for_theta(full)
+    assert flags["a"] is False and flags["b"] is True
+    assert tuple(packed["b"].shape) == (8, 1024)
+    restored = unpack_state_from_theta(packed, flags)
+    assert torch.equal(restored["a"], lora_a)
+    assert torch.equal(restored["b"], lora_b)
+    report = packing_report(full, packed, flags)
+    assert report["n_transposed"] == 1
+    assert report["tokens_after"] < report["tokens_before"]
+    scaled = match_tensor_scales(full, {k: 3.0 * v for k, v in full.items()})
+    assert abs(relative_frobenius_error(full, scaled)) < 1e-5
+    assert abs(state_cosine(full, scaled) - 1.0) < 1e-5
 
 
 def test_editor_module_imports():

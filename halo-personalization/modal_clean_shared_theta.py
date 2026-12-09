@@ -1,7 +1,10 @@
-"""Theta LoRA leaf (encode/decode seed residual) four-way on hard-holdout-v5.
+"""Theta LoRA leaf (packed encode/decode of seed residual) four-way on v5.
 
 Seeds from ``export/cw-stb-{u1,u2}-residual-r8`` on the Modal volume, writes
 ``export/cw-stb-{u}-theta``, then residual-style preferred-rate arms.
+
+Uses transpose packing for skinny ``lora_B``, Qwen3-Embedding-0.6B LAPE, latent
+refine, and unconditional decode (seed already carries the preference).
 
   modal run modal_clean_shared_theta.py
 """
@@ -102,6 +105,8 @@ def theta_both(
                 user=user,
                 theta_repo=repo,
                 theta_device="cuda",
+                theta_condition_on_description=False,
+                theta_refine_steps=50,
             )
         )
         if not patch.accepted or not patch.delta_lora:
@@ -185,6 +190,10 @@ def main() -> None:
             "energy": payload.get("energy"),
             "gate": payload.get("gate"),
             "rel_frobenius_vs_seed": (payload.get("theta") or {}).get("rel_frobenius_vs_seed"),
+            "rel_frobenius_vs_seed_raw": (payload.get("theta") or {}).get("rel_frobenius_vs_seed_raw"),
+            "cosine_vs_seed": (payload.get("theta") or {}).get("cosine_vs_seed"),
+            "cosine_vs_seed_raw": (payload.get("theta") or {}).get("cosine_vs_seed_raw"),
+            "packing": (payload.get("theta") or {}).get("packing"),
             "gd_preferred": gd_p,
             "residual_preferred": res_p,
             "gd_minus_theta": (None if gd_p is None else gd_p - theta_p),
