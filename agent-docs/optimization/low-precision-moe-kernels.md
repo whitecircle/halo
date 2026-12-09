@@ -103,6 +103,55 @@ Whole step, simulated mxfp4 as a ratio to bf16 on 8× H200 (ep8, 4,096-token row
 
 The simulated path is a convergence-validation tool, not a production run: run a few hundred steps to confirm the loss tracks bf16. For bf16 throughput leave low precision off (`lowp_precision: bf16`).
 
+## Activation precision
+
+`lowp_activation_precision` picks the simulated GEMMs' activation operand, beside the weight format `lowp_precision`
+picks. The weight path, its cache and the export do not change with it.
+
+| `lowp_activation_precision` | Activations | `fp8` | `fp4` | `mxfp4` |
+|---|---|---|---|---|
+| `match` (default) | the weight's own format | W8A8 | W4A4 | W4A4 |
+| `bf16` | unquantized | W8A16 | W4A16 | W4A16 |
+| `fp8` | e4m3, one power-of-two scale per 1×128 block along K | refused | W4A8 | W4A8 |
+
+Train the numerics the model is served with. On Hopper, vLLM serves both fp4 compressed-tensors exports weight-only
+(nvfp4 as `NVFP4A16`, mxfp4 through Marlin), so `bf16` trains exactly the served forward, while `match` spends capacity
+on activation noise the server never applies. `fp8` trains what native DeepGEMM's mxfp4 kernel computes, an fp8
+activation against the fp4 weight.
+
+Measured on LFM2.5-8B-A1B: SFT at EP2 to 16.5M tokens (504 steps), three seeds per arm, 8× H200, each run exported as
+compressed-tensors and scored through vLLM 0.32.0 (weight-only on Hopper) on 256 held-out UltraChat rows. The served
+gap to the same seed's bf16 run, in mnat per assistant token, mean of the three seeds:
+
+| Training | nvfp4 | mxfp4 |
+|---|---|---|
+| bf16, then the export (PTQ) | +5.26 | +8.31 |
+| `match` (W4A4) | +4.25 | +7.08 |
+| `bf16` (W4A16) | +3.85 | +5.51 |
+| `fp8` (W4A8), served weight-only | | +5.65 |
+
+`bf16` serves better than `match` on every seed, by 0.1 to 0.7 mnat in nvfp4 and 1.4 to 1.8 mnat in mxfp4, with a paired
+standard error of about 0.3 mnat per gap. The bf16 runs themselves spread 1.4 mnat across seeds, and only the mxfp4 gain
+reaches that, on two seeds of three. In each run's own forward the `bf16` runs sit 3.7 (nvfp4) and 5.7 (mxfp4) mnat above
+bf16, against 9.3 and 21.1 for `match`: the served gap of a `bf16` run is the gap it trained at.
+
+The `fp8` cast is DeepGEMM's: each 1×128 block scales by `2^ceil(log2(max(amax, 1e-4) / 448))`, built from the exponent
+bits of the rounded quotient as the native path's `cast_rows_to_fp8` builds it (`halo/kernels/lowp/activation.py`). It
+is not mxfp8's cast: mxfp8 blocks by 32 and floors a block's amax at the smallest fp32 normal, so the two differ on
+every near-zero block. `tests/gpu/kernels/test_lowp_activation_precision.py` holds it bit for bit to
+`cast_rows_to_fp8`, and to DeepGEMM's own `per_token_cast_to_fp8` where `deep_gemm` imports. Under `fp8` every
+converted contraction must split into 128s, checked at config time beside the weight's own block check.
+
+`fp8` beside `lowp_precision: fp8` is refused, since it would only move mxfp8's activation blocks from 1×32 to 1×128.
+`bf16` under `lowp_backend: native` is refused, since DeepGEMM casts the activations inside its kernel. The native
+path takes `match` or `fp8` and runs the same cast for both.
+
+Every save of a low-precision run writes `lowp_training.json` with its `lowp_precision` and
+`lowp_activation_precision`. A resume under other values is refused before any weight loads, since it would go on
+training a different function under the restored optimizer state. A checkpoint without the file (a bf16 run, or one
+saved before the record existed) resumes as it is. `quantize_to_lowp.py` copies the record into its manifest's
+`scope` as `activation_precision`.
+
 ## DeepGEMM: the native fp8/fp4 path
 
 Native fp8/mxfp4 calls **DeepGEMM** ([deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)), DeepSeek's GEMM library, here its Blackwell grouped block-scaled kernels, via `halo/kernels/lowp/deepgemm.py`. A fixed-layout grouped kernel rebuilds its per-expert layout on the host every call. DeepGEMM instead resolves each row's expert on device via a single int32 `m_indices[M]` in the tile scheduler and launches one JIT-compiled kernel (cached to disk).
@@ -261,7 +310,7 @@ The export writes these per quantized weight `<name>`:
 - `<name>.weight_packed` (`float8_e4m3fn` for mxfp8, `uint8` with two `e2m1` nibbles per byte for fp4), `<name>.weight_scale` (one per block), `<name>.weight_shape` (the original shape, since packed fp4 data halves the contraction axis).
 - `<name>.weight_global_scale`, for nvfp4 only, follows compressed-tensors' convention: shape `[1]`, `E4M3_MAX × E2M1_MAX / amax` (rounded to a power of two), and an element is `code × weight_scale / weight_global_scale`. A loader that drops it reads the tensor rescaled by up to `E4M3_MAX × E2M1_MAX`. An all-zero weight stores `1.0`, compressed-tensors' own value for it, never the `+inf` its amax implies, which vLLM's max over a fused layer's partitions would spread to every partition; a nonzero weight too small for the scale's fp32 range is refused.
 - The contraction axis is per weight, from `quantization_config.json`'s `weight_axes` map, since fused 3-D experts differ by family: gpt-oss contracts on axis 1, the rest on the last. The manifest's single `contraction_axis` is only the fallback for names absent from that map.
-- `quantization_config.json` also carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks`, `keep_last_blocks` (the flags, minus the `lowp_` prefix) plus the resolved `kept_blocks` indices, beside `compute_dtype` and `merged_adapter`. Under `block_scaled` the whole manifest is also stamped into the output `config.json` under `quantization_config`. Under compressed-tensors `config.json` carries compressed-tensors' own config instead, and the manifest is only in the sidecar.
+- `quantization_config.json` also carries a `scope` block recording what this export reproduced: `apply_dense_mlp`, `apply_moe_experts`, `keep_first_blocks`, `keep_last_blocks` (the flags, minus the `lowp_` prefix) plus the resolved `kept_blocks` indices and `activation_precision`, the run's `lowp_activation_precision` read from its `lowp_training.json` (`null` without one), beside `compute_dtype` and `merged_adapter`. Under `block_scaled` the whole manifest is also stamped into the output `config.json` under `quantization_config`. Under compressed-tensors `config.json` carries compressed-tensors' own config instead, and the manifest is only in the sidecar.
 
 The dequantized weight is the simulated QAT forward's weight bit for bit; `halo.kernels.lowp.quantization.dequantize` is the reference reader (its nvfp4 `global_scale` is the reciprocal of the stored one). The CPU tier decodes the export with readers written from the format definitions instead, on every family of the tiny roster and each scope, and holds it to the converted model: the tensors the export quantizes are exactly those its conversion quantizes, and each decodes to that quantization (`tests/cpu/checkpoint/test_lowp_export_roster.py`). Serving engines do not load this manifest as-is.
 
@@ -278,7 +327,7 @@ A merged LoRA adapter is the exception. Training computes `Q(W)x + BAx`, the ada
 - vLLM takes one scheme per fused layer, a dense MLP's `gate_proj` with its `up_proj` and all three projections of an expert, so an `--include` or `--exclude` that quantizes only part of one is refused before any write. A dense `down_proj` stands alone.
 - vLLM loads `gate_proj` and `up_proj` (an expert's `w1` and `w3`) into one merged layer and can decode nvfp4 under one global scale for it: a dense `gate_up_proj` takes the largest stored divisor, and most MoE backends take the gate's. QAT quantizes each projection with its own power-of-two global scale, so the two can differ. The export writes each pair under the larger of its two global scales and steps the other projection's `e4m3` block scales down by the same power of two. That is exact unless a stepped-down scale falls below `e4m3`'s smallest normal (2^-6) and rounds to a subnormal, which moves a served weight by at most half a subnormal step times the `e2m1` max, about 2e-6 of the layer's largest weight, far inside nvfp4's own error. Those scales are written rounded, the largest change is logged before the write, and the export refuses only if it passes the `--verify` tolerance.
 
-The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its kernels for these formats run weight-only, so served logprobs track the quantized weights, not the QAT forward, whose activations are fake-quantized too. The CPU tier holds the written `quantization_config` to what that release's compressed-tensors serializes for each preset, recorded by `tests/common/compressed_tensors_presets.py` in the upstream image `Dockerfile.vllm` builds on. Once `Dockerfile.vllm` builds another vLLM release, that check fails until the record is taken again in that release's upstream image.
+The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its kernels for these formats run weight-only, so served logprobs track the quantized weights, not the QAT forward, whose activations are fake-quantized too, unless the run trained with `lowp_activation_precision: bf16` ([Activation precision](#activation-precision)). The CPU tier holds the written `quantization_config` to what that release's compressed-tensors serializes for each preset, recorded by `tests/common/compressed_tensors_presets.py` in the upstream image `Dockerfile.vllm` builds on. Once `Dockerfile.vllm` builds another vLLM release, that check fails until the record is taken again in that release's upstream image.
 
 ## Usage
 
@@ -287,6 +336,7 @@ The layout targets vLLM 0.32.0, the release in `halo:vllm-0.32.0`. On Hopper its
 lowp_precision: fp8            # bf16 (off) | fp8 (mxfp8) | fp4 (nvfp4, accurate) | mxfp4 (fast fp4)
 lowp_apply_dense_mlp: true     # dense MLP and shared-expert gate/up/down (attention, routers, embeds, norms stay bf16)
 lowp_apply_moe_experts: true   # MoE expert grouped GEMMs; needs EP layers (use_grouped_gemm: true)
+lowp_activation_precision: match  # match (W8A8/W4A4) | bf16 (weight-only, as a W4A16 server runs) | fp8 (W4A8, fp4 modes)
 lowp_keep_first_blocks: 0      # keep the first/last N blocks bf16 (NVFP4 recipe — precision-sensitive ends)
 lowp_keep_last_blocks: 0
 ```

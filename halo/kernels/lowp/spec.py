@@ -11,8 +11,15 @@ LowpPrecision = Literal["bf16", "fp8", "fp4", "mxfp4"]
 # Simulated is the fake-quant QAT oracle; native runs the MoE experts on real low-precision tensor-core kernels.
 LowpBackend = Literal["simulated", "native"]
 LowpBackwardPrecision = Literal["bf16", "fp8"]
+# The simulated GEMMs' activation operand: the weight's own format (W8A8, W4A4), none (W8A16, W4A16), or e4m3 cast per
+# 1x128 block as native DeepGEMM casts its activations (W4A8).
+LowpActivationPrecision = Literal["match", "bf16", "fp8"]
 # Block-scaled: mxfp8 = e4m3 + e8m0/32, mxfp4 = e2m1 + e8m0/32, nvfp4 = e2m1 + e4m3/16 (two-level).
 QuantFormat = Literal["mxfp8", "mxfp4", "nvfp4"]
+# What an activation operand is fake-quantized to: a weight format, or the cast native DeepGEMM gives its activations,
+# e4m3 with a power-of-two scale per 1x128 block along K. No checkpoint stores that cast, so it is no QuantFormat.
+FP8_ACTIVATION_QUANT = "e4m3_1x128"
+ActivationQuant = Literal["mxfp8", "mxfp4", "nvfp4", "e4m3_1x128"]
 
 # Attention q/k/v/o stay bf16 in training, as small GEMMs are FA4's domain.
 MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
@@ -48,6 +55,7 @@ class LowpSpec:
     precision: LowpPrecision = "bf16"
     backend: LowpBackend = "simulated"
     backward_precision: LowpBackwardPrecision = "bf16"
+    activation_precision: LowpActivationPrecision = "match"
     apply_dense_mlp: bool = True
     apply_moe_experts: bool = True
     keep_first_blocks: int = 0
@@ -61,11 +69,22 @@ class LowpSpec:
     def native(self) -> bool:
         return self.enabled and self.backend == "native"
 
+    @property
+    def activation_quant(self) -> ActivationQuant | None:
+        """The simulated GEMMs' activation format: the weight's under ``match``, None (bf16) under ``bf16``, and the
+        1x128 fp8 cast under ``fp8``. The native kernels cast their activations themselves and never read it."""
+        if not self.enabled or self.activation_precision == "bf16":
+            return None
+        if self.activation_precision == "fp8":
+            return FP8_ACTIVATION_QUANT
+        return LOWP_RECIPES[self.precision].quant_format
+
     def validate(self) -> None:
         for name, value, choices in (
             ("lowp_precision", self.precision, LowpPrecision),
             ("lowp_backend", self.backend, LowpBackend),
             ("lowp_backward_precision", self.backward_precision, LowpBackwardPrecision),
+            ("lowp_activation_precision", self.activation_precision, LowpActivationPrecision),
         ):
             if value not in get_args(choices):
                 raise ValueError(f"{name} must be one of {', '.join(map(repr, get_args(choices)))}, got {value!r}")
@@ -86,6 +105,18 @@ class LowpSpec:
                     "lowp_backend='native' runs the MoE expert GEMMs only, and dense MLP projections have no native "
                     "kernel: set lowp_apply_dense_mlp: false and keep lowp_apply_moe_experts: true."
                 )
+        if self.enabled and self.precision == "fp8" and self.activation_precision == "fp8":
+            raise ValueError(
+                "lowp_activation_precision='fp8' beside lowp_precision='fp8' would only move the activations' mxfp8 "
+                "blocks from 1x32 to 1x128, as 'fp8' already trains W8A8. Leave it at 'match', or set 'bf16' for "
+                "W8A16."
+            )
+        if self.native and self.activation_precision == "bf16":
+            raise ValueError(
+                "lowp_backend='native' casts the expert activations to fp8 (1x128) inside DeepGEMM's kernel, so "
+                "lowp_activation_precision='bf16' cannot hold there. Use 'match' or 'fp8', or lowp_backend='simulated' "
+                "for weight-only QAT."
+            )
         if self.backward_precision == "fp8" and not self.native:
             raise ValueError(
                 "lowp_backward_precision='fp8' needs lowp_backend='native' and a low lowp_precision: the simulated "

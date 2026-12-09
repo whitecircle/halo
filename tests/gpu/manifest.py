@@ -661,6 +661,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_fla_simple_gla.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "bailing"), timeout=600),
     "kernels/test_fake_quant_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_deepgemm_cast_triton.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_lowp_activation_precision.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_expert_lora.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "lora", "moe"), timeout=600),
     "kernels/test_packed_broadcast_memory.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_lowp_ep_trainer.py": TestSpec(
@@ -670,6 +671,9 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision fp8",
             "--precision fp4",
             "--precision mxfp4",
+            "--precision fp4 --activation bf16",
+            "--precision mxfp4 --activation bf16",
+            "--precision mxfp4 --activation fp8",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
             "--precision mxfp4 --native --checkpointing",

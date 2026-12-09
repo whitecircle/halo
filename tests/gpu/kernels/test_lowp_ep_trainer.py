@@ -57,6 +57,9 @@ parser.add_argument(
     "--backward", choices=("bf16", "fp8"), default="bf16", help="lowp_backward_precision under --native"
 )
 parser.add_argument("--ep-size", type=int, choices=(1, 2), default=2, help="1 trains FSDP2-managed experts")
+parser.add_argument(
+    "--activation", choices=("match", "bf16", "fp8"), default="match", help="lowp_activation_precision of the run"
+)
 parser.add_argument("--checkpointing", action="store_true", help="Train under gradient checkpointing")
 parser.add_argument(
     "--optimizer", choices=tuple(OPTIMIZER_KNOBS), default="adamw_bf16", help="The optimizer that steps"
@@ -167,7 +170,9 @@ def _train(
     """The run's losses, the expert version counters and weight-cache checks it saw, and whether the --optimizer
     stepped it."""
     pc = ParallelismConfig(
-        ep_size=ARGS.ep_size, lowp=lowp or LowpSpec(precision=ARGS.precision), **OPTIMIZER_KNOBS[ARGS.optimizer]
+        ep_size=ARGS.ep_size,
+        lowp=lowp or LowpSpec(precision=ARGS.precision, activation_precision=ARGS.activation),
+        **OPTIMIZER_KNOBS[ARGS.optimizer],
     )
     model, _ = load_distributed_model(
         checkpoint, pc, torch.bfloat16, trust_remote_code=False, attn_implementation="eager", use_liger_kernel=False
@@ -322,7 +327,8 @@ def _run_native(ctx, checkpoint: str, tokenizer) -> dict:
 @gpu_test_main(
     exact_world_size=2,
     prefix=f"lowp_ep_trainer_{ARGS.precision}{f'_native_{ARGS.backward}' if ARGS.native else ''}_ep{ARGS.ep_size}"
-    f"{'_checkpointed' if ARGS.checkpointing else ''}{'' if ARGS.optimizer == 'adamw_bf16' else f'_{ARGS.optimizer}'}",
+    f"{'_checkpointed' if ARGS.checkpointing else ''}{'' if ARGS.optimizer == 'adamw_bf16' else f'_{ARGS.optimizer}'}"
+    f"{'' if ARGS.activation == 'match' else f'_act_{ARGS.activation}'}",
 )
 def run(ctx):
     torch.cuda.set_device(ctx.device)

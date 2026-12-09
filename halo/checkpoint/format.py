@@ -58,6 +58,8 @@ OPTIMIZER_SHARD_GLOB = "optimizer_shard_*.pt"
 ROUTER_BALANCING_BIASES_FILE = "router_balancing_biases.pt"
 # Per-layer, per-expert routed token slots over the run, beside each checkpoint (MoELoadMetricsBase).
 MOE_EXPERT_TOKEN_COUNTS_FILE = "moe_expert_token_counts.json"
+# The low-precision numerics a run trained under, beside every save of one (lowp_record.py).
+LOWP_TRAINING_FILE = "lowp_training.json"
 REFERENCE_LOGPS_FILE = "reference_logps.pt"
 # NVIDIA ModelOpt's manifest, where an older export keeps the scheme its config.json does not declare.
 HF_QUANT_CONFIG_FILE = "hf_quant_config.json"
