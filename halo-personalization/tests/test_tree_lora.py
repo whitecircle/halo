@@ -165,7 +165,7 @@ def test_theta_writer_routes_recipe():
 def test_lora_products_and_seed_similarity():
     import torch  # noqa: PLC0415
     from halo_pers.tree.editor import lora_products  # noqa: PLC0415
-    from halo_pers.tree.theta_edit import _peft_param_name, seed_similarity  # noqa: PLC0415
+    from halo_pers.tree.sft_edit import peft_param_name, seed_similarity  # noqa: PLC0415
 
     torch.manual_seed(0)
     prefix = "base_model.model.model.layers.0.self_attn.q_proj"
@@ -185,9 +185,9 @@ def test_lora_products_and_seed_similarity():
     flipped = seed_similarity(state, {k: -v if "lora_B" in k else v for k, v in state.items()}, cfg)
     assert abs(flipped["product_cosine"] + 1.0) < 1e-5
 
-    assert _peft_param_name(f"{prefix}.lora_B.weight") == f"{prefix}.lora_B.default.weight"
+    assert peft_param_name(f"{prefix}.lora_B.weight") == f"{prefix}.lora_B.default.weight"
     try:
-        _peft_param_name(f"{prefix}.base_layer.weight")
+        peft_param_name(f"{prefix}.base_layer.weight")
         raise AssertionError("expected ValueError for a non-LoRA key")
     except ValueError:
         pass
@@ -209,6 +209,111 @@ def test_sft_texts_skips_blank_rows():
         path = Path(td) / "train.jsonl"
         path.write_text(json.dumps(rows[0]) + "\n\n" + json.dumps(rows[0]) + "\n")
         assert sft_texts(path, Tokenizer()) == ["q1|a1", "q1|a1"]
+
+
+def test_factor_edit_matches_adam_on_peft_factors():
+    """The factor edit is plain Adam on the LoRA factors: eval mode, loss on every token, GD schedule."""
+    import json  # noqa: PLC0415
+    from tempfile import TemporaryDirectory  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.gd import GD_SEED, GD_WARMUP_STEPS  # noqa: PLC0415
+    from halo_pers.tree.sft_edit import export_factor_edit  # noqa: PLC0415
+    from halo_pers.tree.theta_lora import load_adapter_state  # noqa: PLC0415
+    from peft import LoraConfig, PeftModel, get_peft_model  # noqa: PLC0415
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers  # noqa: PLC0415
+    from transformers import (  # noqa: PLC0415
+        PreTrainedTokenizerFast,
+        Qwen3Config,
+        Qwen3ForCausalLM,
+        get_cosine_schedule_with_warmup,
+    )
+
+    steps, lr = 10, 3e-3
+    rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"question {i} about tea"},
+                {"role": "assistant", "content": f"answer {i}"},
+            ]
+        }
+        for i in range(3)
+    ]
+    with TemporaryDirectory() as td:
+        root = Path(td)
+        data = root / "train.jsonl"
+        data.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        bpe = Tokenizer(models.BPE())
+        bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        bpe.decoder = decoders.ByteLevel()
+        bpe.train_from_iterator(
+            [m["content"] for r in rows for m in r["messages"]],
+            trainers.BpeTrainer(vocab_size=300, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()),
+        )
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=bpe, eos_token="answer")
+        tokenizer.chat_template = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}"
+        merged = root / "merged"
+        torch.manual_seed(0)
+        lm = Qwen3ForCausalLM(
+            Qwen3Config(
+                vocab_size=len(tokenizer),
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+            )
+        )
+        lm.save_pretrained(merged)
+        tokenizer.save_pretrained(merged)
+        peft_lm = get_peft_model(
+            lm, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.5, target_modules=["q_proj", "down_proj"])
+        )
+        for name, param in peft_lm.named_parameters():
+            if "lora_B" in name:
+                torch.nn.init.normal_(param, std=0.05)
+        seed_dir = root / "seed"
+        peft_lm.save_pretrained(seed_dir)
+
+        meta = export_factor_edit(
+            work_dir=root / "edit",
+            seed_adapter=seed_dir,
+            merged_shared=merged,
+            train_data=data,
+            steps=steps,
+            lr=lr,
+            device="cpu",
+        )
+        edited = load_adapter_state(Path(meta["adapter_out"]))
+
+        ref = PeftModel.from_pretrained(
+            Qwen3ForCausalLM.from_pretrained(merged, torch_dtype=torch.bfloat16), str(seed_dir), is_trainable=True
+        )
+        ref.eval()
+        factors = [p for n, p in ref.named_parameters() if "lora_" in n]
+        optimizer = torch.optim.Adam(factors, lr=lr)
+        schedule = get_cosine_schedule_with_warmup(optimizer, GD_WARMUP_STEPS, steps)
+        texts = [tokenizer.apply_chat_template(r["messages"], tokenize=False) for r in rows]
+        generator = torch.Generator().manual_seed(GD_SEED)
+        order: list[int] = []
+        for _ in range(steps):
+            if not order:
+                order = torch.randperm(len(texts), generator=generator).tolist()
+            ids = tokenizer(texts[order.pop()], return_tensors="pt").input_ids
+            loss = ref(input_ids=ids, labels=ids).loss
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            schedule.step()
+        live = dict(ref.named_parameters())
+        seed = load_adapter_state(seed_dir)
+
+    assert meta["loss_log"][0]["product_norm"] > 0
+    for key, value in edited.items():
+        reference = live[key.replace(".lora_A.", ".lora_A.default.").replace(".lora_B.", ".lora_B.default.")]
+        assert not torch.equal(value, seed[key])
+        torch.testing.assert_close(value.float(), reference.detach().float(), atol=1e-5, rtol=1e-4)
 
 
 def test_theta_adapter_module_roundtrip_keys():
@@ -426,5 +531,6 @@ if __name__ == "__main__":
     test_theta_writer_routes_recipe()
     test_lora_products_and_seed_similarity()
     test_sft_texts_skips_blank_rows()
+    test_factor_edit_matches_adam_on_peft_factors()
     test_theta_adapter_module_roundtrip_keys()
     test_editor_module_imports()
