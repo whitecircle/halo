@@ -208,6 +208,28 @@ def test_lora_delta_norm_is_product_space():
     assert frobenius_norm_state(resplit) > 5 * frobenius_norm_state(state)
 
 
+def test_lora_delta_norm_rejects_unpaired_factors():
+    import pytest  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.editor import lora_delta_norm  # noqa: PLC0415
+
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    cfg = {"r": 8, "lora_alpha": 8}
+    with pytest.raises(ValueError, match="matched lora_A/lora_B"):
+        lora_delta_norm({}, cfg)
+    with pytest.raises(ValueError, match="matched lora_A/lora_B"):
+        lora_delta_norm({f"{prefix}.lora_A.weight": torch.randn(8, 64)}, cfg)
+    with pytest.raises(ValueError, match="matched lora_A/lora_B"):
+        lora_delta_norm(
+            {
+                f"{prefix}.lora_A.weight": torch.randn(8, 64),
+                f"{prefix}.lora_B.weight": torch.randn(32, 8),
+                f"{prefix.replace('q_proj', 'k_proj')}.lora_B.weight": torch.randn(32, 8),
+            },
+            cfg,
+        )
+
+
 def test_editor_module_imports():
     from tempfile import TemporaryDirectory  # noqa: PLC0415
 
