@@ -539,6 +539,24 @@ def frobenius_norm_state(state: dict[str, torch.Tensor]) -> float:
     return math.sqrt(sum(float(t.float().pow(2).sum()) for t in state.values()))
 
 
+def lora_delta_norm(state: dict[str, torch.Tensor], adapter_config: dict[str, Any]) -> float:
+    """‖ΔW‖_F over every ``scaling · B @ A`` pair, the units a residual export reports as ``delta_norm``.
+
+    The stacked A/B factor norm depends on how the product is split between the factors,
+    so it is not comparable with a residual's ΔW norm.
+    """
+    rank = int(adapter_config["r"])
+    alpha = float(adapter_config.get("lora_alpha", rank))
+    scaling = alpha / math.sqrt(rank) if adapter_config.get("use_rslora") else alpha / rank
+    total = 0.0
+    for key, lora_a in state.items():
+        if ".lora_A." not in key:
+            continue
+        lora_b = state[key.replace(".lora_A.", ".lora_B.")]
+        total += float((lora_b.float() @ lora_a.float()).pow(2).sum()) * scaling**2
+    return math.sqrt(total)
+
+
 def export_editor_lora(
     *,
     work_dir: Path | str,
@@ -582,16 +600,19 @@ def export_editor_lora(
     rank = int(model.config["lora_rank"])
     editor_kind = model.config.get("kind") or "hub_rule_lora"
     target_modules = list(MODULE_IDS if editor_kind == LEAF_PATCH_KIND else HUB_MODULE_IDS)
-    write_editor_adapter(
+    adapter_dir = write_editor_adapter(
         state,
         out_dir=out,
         base_model=base_model,
         rank=rank,
         target_modules=target_modules,
     )
-    delta_norm = frobenius_norm_state(state)
+    adapter_config = json.loads((adapter_dir / "adapter_config.json").read_text())
+    delta_norm = lora_delta_norm(state, adapter_config)
+    factor_norm = frobenius_norm_state(state)
     energy = {
         "delta_norm": delta_norm,
+        "factor_norm": factor_norm,
         "verdict": "editor",
         "kept_weighted": None,
         "kept_weighted_at": {},
@@ -624,6 +645,7 @@ def export_editor_lora(
         "energy": energy,
         "gate": gate,
         "delta_norm": delta_norm,
+        "factor_norm": factor_norm,
         "n_tensors": len(state),
     }
     (work / "editor_meta.json").write_text(json.dumps(payload, indent=2) + "\n")

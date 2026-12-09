@@ -20,7 +20,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state
+from halo_pers.tree.editor import DEFAULT_BASE_MODEL, USER_RULES, frobenius_norm_state, lora_delta_norm
 from halo_pers.tree.gd import train_gd_leaf
 
 DEFAULT_THETA_REPO = "weightspacelabs/theta-200M"
@@ -605,9 +605,11 @@ def export_theta_lora(
     write_theta_adapter(typed, out_dir=out, adapter_config=adapter_config, overwrite=True)
     rel_err = relative_frobenius_error(seed_state, typed)
     cos_err = state_cosine(seed_state, typed)
-    delta_norm = frobenius_norm_state(typed)
+    delta_norm = lora_delta_norm(typed, adapter_config)
+    factor_norm = frobenius_norm_state(typed)
     energy = {
         "delta_norm": delta_norm,
+        "factor_norm": factor_norm,
         "verdict": "theta",
         "kept_weighted": None,
         "kept_weighted_at": {},
@@ -654,6 +656,7 @@ def export_theta_lora(
         "energy": energy,
         "gate": gate,
         "delta_norm": delta_norm,
+        "factor_norm": factor_norm,
         "broke": (
             "Prior spike fed PEFT lora_B (out, r=8) straight into Theta wide-row packing: "
             "~3% token density, ~18x more tokens than packed layout, rel_frobenius_vs_seed "

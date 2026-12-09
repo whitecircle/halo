@@ -187,6 +187,27 @@ def test_theta_adapter_module_roundtrip_keys():
         write_theta_adapter(full, out_dir=first, adapter_config=cfg, overwrite=True)
 
 
+def test_lora_delta_norm_is_product_space():
+    import torch  # noqa: PLC0415
+    from halo_pers.tree.editor import frobenius_norm_state, lora_delta_norm  # noqa: PLC0415
+
+    torch.manual_seed(0)
+    prefix = "base_model.model.model.layers.0.self_attn.q_proj"
+    lora_a = torch.randn(8, 64)
+    lora_b = torch.randn(32, 8)
+    state = {f"{prefix}.lora_A.weight": lora_a, f"{prefix}.lora_B.weight": lora_b}
+    want = float((lora_b @ lora_a).norm())
+    assert abs(lora_delta_norm(state, {"r": 8, "lora_alpha": 8}) - want) < 1e-3 * want
+    assert abs(lora_delta_norm(state, {"r": 8, "lora_alpha": 16}) - 2 * want) < 2e-3 * want
+    rs = lora_delta_norm(state, {"r": 8, "lora_alpha": 8, "use_rslora": True})
+    assert abs(rs - want * 8**0.5) < 1e-3 * rs
+    # Re-splitting the same product between the factors moves the factor norm, not ΔW.
+    resplit = {f"{prefix}.lora_A.weight": 10 * lora_a, f"{prefix}.lora_B.weight": lora_b / 10}
+    cfg = {"r": 8, "lora_alpha": 8}
+    assert abs(lora_delta_norm(resplit, cfg) - want) < 1e-3 * want
+    assert frobenius_norm_state(resplit) > 5 * frobenius_norm_state(state)
+
+
 def test_editor_module_imports():
     from tempfile import TemporaryDirectory  # noqa: PLC0415
 
