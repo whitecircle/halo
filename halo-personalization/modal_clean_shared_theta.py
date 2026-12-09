@@ -6,7 +6,7 @@ Adam on the latents against the GD leaf's preference SFT loss with
 ``w = seed + (dec(z) − dec(z0)) / K``. Also writes a 0-step leaf, which must equal the
 seed. Writes ``export/cw-stb-{u}-theta``, then residual-style preferred-rate arms.
 
-  modal run modal_clean_shared_theta.py
+  modal run --detach modal_clean_shared_theta.py
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
 SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
 MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
+VOLUME_REPORT = Path("/mnt/halo/export/theta_four_way.json")
 
 volume = native_runs_volume()
 
@@ -164,6 +165,8 @@ def theta_both(
             "four_way": four["four_way"],
         }
 
+    # A detached run outlives its client, so keep the result where it can be fetched later.
+    VOLUME_REPORT.write_text(json.dumps(out, indent=2) + "\n")
     volume.commit()
     return out
 
@@ -178,11 +181,21 @@ def _preferred(path: Path) -> dict[str, float]:
 
 
 @app.local_entrypoint()
-def main(edit_steps: int | None = None, edit_lr: float | None = None, prescale: float | None = None) -> None:
+def main(
+    edit_steps: int | None = None,
+    edit_lr: float | None = None,
+    prescale: float | None = None,
+    from_volume: bool = False,
+) -> None:
+    """Run both users, or with ``--from-volume`` summarize the last run's report from the volume."""
     for path in (CASES, TRAIN_U1, TRAIN_U2):
         if not path.exists():
             raise SystemExit(f"missing {path}")
-    result = theta_both.remote(edit_steps=edit_steps, edit_lr=edit_lr, prescale=prescale)
+    if from_volume:
+        report = VOLUME_REPORT.relative_to("/mnt/halo")
+        result = json.loads(b"".join(volume.read_file(str(report))))
+    else:
+        result = theta_both.remote(edit_steps=edit_steps, edit_lr=edit_lr, prescale=prescale)
     LOCAL_REPORT.mkdir(parents=True, exist_ok=True)
     report_path = LOCAL_REPORT / "theta_four_way.json"
     report_path.write_text(json.dumps(result, indent=2) + "\n")
