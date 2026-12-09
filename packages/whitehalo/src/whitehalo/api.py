@@ -195,7 +195,8 @@ def export_schemas(target: SchemaTarget = SchemaTarget.ALL) -> bytes:
 
 def _resolve_env_file_for_lint(policy: EnvFilePolicy, cwd: Path) -> Path | None:
     if isinstance(policy, ExplicitEnvFile):
-        return policy.path.expanduser().resolve()
+        expanded = policy.path.expanduser()
+        return expanded.resolve() if expanded.is_absolute() else (cwd / expanded).resolve()
     if isinstance(policy, AutoEnvFile):
         candidate = cwd / ".env"
         return candidate.resolve() if candidate.is_file() else None

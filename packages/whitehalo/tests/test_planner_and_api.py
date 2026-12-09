@@ -35,6 +35,7 @@ from whitehalo.types import (
     EnvEntry,
     ExecutionMode,
     ExplicitAwsMount,
+    ExplicitEnvFile,
     GpuArch,
     GpuDevice,
     ImageRef,
@@ -925,3 +926,43 @@ def test_config_siblings_left_out_of_the_mount_are_named_and_dry_run_without_eng
         f"halo:blackwell-{client.catalog.halo_version}"
     }
     assert all(any(w.startswith("Dry run without a container engine") for w in plan.warnings) for plan in plans)
+
+
+def test_explicit_relative_env_file_resolves_against_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    project_env = (project / ".env").resolve()
+    project_env.write_text("HALO_TEST_VAR=project\n")
+    (other / ".env").write_text("HALO_TEST_VAR=other\n")
+    monkeypatch.chdir(other)
+
+    req = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        container=ContainerOptions(
+            arch=GpuArch.BLACKWELL,
+            repo=ImageWorkspace(),
+            env_file=ExplicitEnvFile(path=Path(".env")),
+            aws=NoAwsMount(),
+            scratch=NoScratch(),
+        ),
+    )
+    plan = plan_launch(
+        req,
+        mode=ExecutionMode.DOCKER,
+        image=ImageRef.parse("halo:blackwell-1.3.0rc2"),
+        scratch=None,
+        cwd=project,
+        host_env={},
+    )
+    assert str(project_env) in plan.argv
+    assert str((other / ".env").resolve()) not in plan.argv
+
+    with HaloClient(
+        mode=ExecutionMode.DOCKER,
+        cwd=project,
+        docker_endpoint=UnixSocketEndpoint(socket_path=tmp_path / "absent.sock"),
+    ) as client:
+        assert str(project_env) in client.plan_launch(req).argv

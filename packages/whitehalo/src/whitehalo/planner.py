@@ -97,11 +97,16 @@ def _dedupe_paths(paths: list[Path]) -> tuple[Path, ...]:
     return tuple(ordered)
 
 
+def _resolve_against_cwd(path: Path, cwd: Path) -> Path:
+    expanded = path.expanduser()
+    return expanded.resolve() if expanded.is_absolute() else (cwd / expanded).resolve()
+
+
 def _resolve_repo_root(options: ContainerOptions, cwd: Path) -> Path | None:
     if isinstance(options.repo, ImageWorkspace):
         return None
     if isinstance(options.repo, LocalRepo):
-        resolved = options.repo.path.expanduser().resolve()
+        resolved = _resolve_against_cwd(options.repo.path, cwd)
         if not is_halo_repo(resolved):
             raise InvalidRequestError(
                 f"LocalRepo path is not a Halo checkout: {resolved}",
@@ -116,7 +121,7 @@ def _resolve_env_file(options: ContainerOptions, cwd: Path) -> Path | None:
     if isinstance(options.env_file, NoEnvFile):
         return None
     if isinstance(options.env_file, ExplicitEnvFile):
-        resolved = options.env_file.path.expanduser().resolve()
+        resolved = _resolve_against_cwd(options.env_file.path, cwd)
         if not resolved.is_file():
             raise InvalidConfigError(f"Environment file not found: {resolved}")
         return resolved
