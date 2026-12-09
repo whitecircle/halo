@@ -543,17 +543,26 @@ def lora_delta_norm(state: dict[str, torch.Tensor], adapter_config: dict[str, An
     """‖ΔW‖_F over every ``scaling · B @ A`` pair, the units a residual export reports as ``delta_norm``.
 
     The stacked A/B factor norm depends on how the product is split between the factors,
-    so it is not comparable with a residual's ΔW norm.
+    so it is not comparable with a residual's ΔW norm. Raises ``ValueError`` when the state
+    holds no A/B pair or a factor without its partner, rather than reporting a partial norm.
     """
     rank = int(adapter_config["r"])
     alpha = float(adapter_config.get("lora_alpha", rank))
     scaling = alpha / math.sqrt(rank) if adapter_config.get("use_rslora") else alpha / rank
+    a_keys = {key for key in state if ".lora_A." in key}
+    b_keys = {key for key in state if ".lora_B." in key}
+    paired_b = {key.replace(".lora_A.", ".lora_B.") for key in a_keys}
+    if not a_keys or paired_b != b_keys:
+        unpaired = sorted(paired_b ^ b_keys)
+        raise ValueError(
+            f"lora_delta_norm needs matched lora_A/lora_B factors; found {len(a_keys)} A and "
+            f"{len(b_keys)} B keys, unpaired: {unpaired[:4]}. Pass the full adapter state dict."
+        )
     total = 0.0
-    for key, lora_a in state.items():
-        if ".lora_A." not in key:
-            continue
-        lora_b = state[key.replace(".lora_A.", ".lora_B.")]
-        total += float((lora_b.float() @ lora_a.float()).pow(2).sum()) * scaling**2
+    for key in sorted(a_keys):
+        lora_a = state[key].float()
+        lora_b = state[key.replace(".lora_A.", ".lora_B.")].float()
+        total += float((lora_b @ lora_a).pow(2).sum()) * scaling**2
     return math.sqrt(total)
 
 
