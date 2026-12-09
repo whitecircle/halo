@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Qwen3.8-Flash-Next PP checkpoint save, export and resume through the real trainer, at pp2 x ep2 or pp2 x etp2.
+"""Qwen3.8-Flash-Next PP checkpoint save, export and resume through the real trainer, at pp2 x ep2 or pp2 x etp2;
+``--family qwen4_moe_text`` runs Qwen4's spelling of the same classes at its own tiny shape.
 
 Its n-gram tables are host tables: each stage's writer puts its own under the unsplit names beside its parts, and the
 stage-aware loader attaches it from those files.
@@ -38,6 +39,7 @@ from tests.common.pp_trainers import (
 )
 from tests.common.qwen4_exp import EOS_TOKEN_ID, build_tiny_qwen4_exp_checkpoint, load_host_table_model, stamped_config
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES
 
 PP_SIZE = 2
 PP_SPLIT = [3, 5]
@@ -49,11 +51,15 @@ OVERRIDES = {
     "num_hidden_layers": 8,
     "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 2,
     "ple_layer_ids": [2, 6],
+    "vocab_size": TINY_QWEN4_EXP_CONFIG["vocab_size"],
 }
 # The global layer holding each stage's table.
 TABLE_LAYERS = {0: 1, 1: 5}
 MODES = {"ep2": {"ep_size": 2}, "etp2": {"expert_tp_size": 2}}
 MODE = "ep2"
+# The families on the Flash-Next classes: its own and Qwen4's spelling.
+FAMILIES = ("qwen4_exp_text", "qwen4_moe_text")
+FAMILY = "qwen4_exp_text"
 
 
 def _table_keys(weight_map: dict, layer: int) -> dict[str, str]:
@@ -77,7 +83,7 @@ def run(ctx):
     root = shared_output_dir(ctx)
     base_dir = os.path.join(root, "base")
     if rank == 0:
-        build_tiny_qwen4_exp_checkpoint(base_dir, overrides=OVERRIDES)
+        build_tiny_qwen4_exp_checkpoint(base_dir, overrides=OVERRIDES, family=TINY_MOE_FAMILIES[FAMILY])
     dist.barrier()
     rows = build_sft_rows(TINY_QWEN4_EXP_CONFIG["vocab_size"])
 
@@ -198,6 +204,12 @@ if __name__ == "__main__":
         i = sys.argv.index("--mode")
         MODE = sys.argv[i + 1]
         del sys.argv[i : i + 2]
+    if "--family" in sys.argv:
+        i = sys.argv.index("--family")
+        FAMILY = sys.argv[i + 1]
+        del sys.argv[i : i + 2]
     if MODE not in MODES:
         raise SystemExit(f"--mode must be one of {sorted(MODES)}, got {MODE!r}")
+    if FAMILY not in FAMILIES:
+        raise SystemExit(f"--family must be one of {FAMILIES}, got {FAMILY!r}")
     sys.exit(run())

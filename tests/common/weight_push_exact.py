@@ -19,15 +19,22 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
+from halo.checkpoint.tools.vision_reattach import reattach_vision_tower
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag, env_str
 from halo.models.introspection.config_access import config_model_types
 from halo.models.moe.balancing import is_balancing_state_key
+from halo.models.upstream.qwen4_processor import RELEASE_TOKENIZER_SUBFOLDER
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_model, sync_weights_to_client
+from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
+from halo.trainers.grpo.rollout.weight_push import (
+    reject_unsyncable_model,
+    resolve_served_spelling,
+    sync_weights_to_client,
+)
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from tests.common.harness import Ctx
 from tests.common.models import (
@@ -39,6 +46,7 @@ from tests.common.models import (
     LAGUNA_XS_2_1,
     LFM2_24B_A2B,
     MINISTRAL_3_3B,
+    MUSE_GLIMMER_30B,
     QWEN3_0_6B,
     QWEN3_5_MOE_35B,
     QWEN3_6_MOE_35B,
@@ -46,6 +54,7 @@ from tests.common.models import (
     QWEN3_30B_A3B,
 )
 from tests.common.on_policy_e2e import PolicyLayout, load_policy
+from tests.common.qwen4_moe_release import RELEASE_REPO as QWEN4_RELEASE
 from tests.common.rank_log import log
 from tests.common.resume_export import save_gathered_ep
 from tests.common.tiny_models import (
@@ -63,6 +72,7 @@ WORLD_SIZE = 2
 TINY_CHECKPOINT_KNOBS = {
     "glm5_next": "HALO_TEST_GLM5_NEXT_MODEL",
     "qwen4_exp_text": "HALO_TEST_QWEN4_EXP_MODEL",
+    "qwen4_moe_text": "HALO_TEST_QWEN4_MOE_MODEL",
     "step3p7": "HALO_TEST_STEP3P7_MODEL",
 }
 # Where a written tiny checkpoint takes its tokenizer, chat template and image-processor files: the served architecture
@@ -77,10 +87,15 @@ _GATHERED_TINY_CHECKPOINTS = {
     "qwen4_exp_text": (
         TINY_MOE_VLM_FAMILIES["qwen4_exp"],
         {"output_gate_type": "sigmoid", "indexer_budget": 2048, "hidden_size": 512},
-    )
+    ),
+    "qwen4_moe_text": (TINY_MOE_VLM_FAMILIES["qwen4_moe"], {"indexer_budget": 2048, "hidden_size": 512}),
 }
-# Every serving family plus Qwen3.6, a second release of Qwen3.5's block, and the dense towers a MoE family's composite
-# spelling wraps that a sync is validated for (Ministral 3 under ``mistral3``).
+# The families that train through the text tower alone (``text_only_model``): their served checkpoint is the composite
+# that reattach_vision_tower.py rebuilds around the gathered text export, read under the release's own tokenizer.
+_TEXT_ONLY_TINY_CHECKPOINTS = {"qwen4_moe_text": (QWEN4_RELEASE, RELEASE_TOKENIZER_SUBFOLDER)}
+# Every serving family plus Qwen3.6, a second release of Qwen3.5's block, the dense towers a MoE family's composite
+# spelling wraps that a sync is validated for (Ministral 3 under ``mistral3``), and Muse Glimmer's release, whose layer
+# layout the engines derive by a stride rule no hub tiny checkpoint meets.
 CHECKPOINTS: dict[str, str | None] = {
     "bailing_moe": BAILING_MOE_LING_MINI,
     "gemma4_text": GEMMA4_26B_A4B,
@@ -89,6 +104,7 @@ CHECKPOINTS: dict[str, str | None] = {
     "laguna": LAGUNA_XS_2_1,
     "lfm2_moe": LFM2_24B_A2B,
     "mistral3": MINISTRAL_3_3B,
+    "muse_glimmer": MUSE_GLIMMER_30B,
     "qwen3": QWEN3_0_6B,
     "qwen3_5_moe_text": QWEN3_5_MOE_35B,
     "qwen3_6_moe_text": QWEN3_6_MOE_35B,
@@ -98,6 +114,7 @@ CHECKPOINTS: dict[str, str | None] = {
 # That checkpoint's auto_map exists for the server's config parse; the trainer takes the native class, as its suite does.
 _TRAINER_LOAD_OVERRIDES = {
     "qwen4_exp_text": {"trust_remote_code": False, "attn_implementation": "sdpa"},
+    "qwen4_moe_text": {"trust_remote_code": False, "attn_implementation": "sdpa", "text_only_model": True},
     "step3p7": {"trust_remote_code": False, "attn_implementation": "sdpa"},
 }
 # Prose, code and a second language, so the rows reach many experts.
@@ -131,7 +148,7 @@ _LAYER_INDEX = re.compile(r"\.\d+(?=\.)")
 _LEAVING_THEM_OUT_MOVES_THE_SERVER = {"vllm": True, "sglang": False}
 _REAL_STEP_LEARNING_RATE = 2e-4
 # Flash-Next's router flips make its trainer-to-server floor large, so its step has to move the trainer past twice that.
-_REAL_STEP_LEARNING_RATES = {"qwen4_exp_text": 1e-3}
+_REAL_STEP_LEARNING_RATES = {"qwen4_exp_text": 1e-3, "qwen4_moe_text": 1e-3}
 _REAL_STEP_ROW = 4  # 256 tokens, inside every server window
 # The clone and Adam's two moments of every parameter do not fit beside ep1's copies on a 60 GB checkpoint.
 _REAL_STEP_STRIDE = 4
@@ -181,21 +198,32 @@ def write_tiny_checkpoint_if_asked(row: argparse.Namespace) -> None:
 
 def write_gathered_tiny_checkpoint(ctx: Ctx, row: argparse.Namespace) -> dict:
     """COLLECTIVE. The row's seeded tiny model, written by the trainer's own gathered save under the release's tokenizer
-    and processor files: the layout the release's server reads (fused experts, the n-gram table in table-only files)."""
+    and processor files: the layout the release's server reads (fused experts, the n-gram table in table-only files).
+    A text-only family's export goes through reattach_vision_tower.py onto the tiny composite it was loaded from."""
     family, overrides = _GATHERED_TINY_CHECKPOINTS[row.family]
     target = str(row.write_checkpoint)
-    if ctx.rank == 0:
-        snapshot_download(
-            _TINY_CHECKPOINT_HUB[row.family], allow_patterns=list(_TINY_CHECKPOINT_HUB_FILES), local_dir=target
-        )
-    ctx.barrier()
-    tokenizer = AutoTokenizer.from_pretrained(target)
+    text_only = row.family in _TEXT_ONLY_TINY_CHECKPOINTS
+    export = f"{target}.text" if text_only else target
+    if text_only:
+        # The release's own compat tokenizer, from the Hub cache; the gathered save writes it at the export's root.
+        repo, subfolder = _TEXT_ONLY_TINY_CHECKPOINTS[row.family]
+        hub = snapshot_download(repo, allow_patterns=[f"{subfolder}/*"])
+        tokenizer = AutoTokenizer.from_pretrained(hub, subfolder=subfolder)
+    else:
+        if ctx.rank == 0:
+            snapshot_download(
+                _TINY_CHECKPOINT_HUB[row.family], allow_patterns=list(_TINY_CHECKPOINT_HUB_FILES), local_dir=target
+            )
+        ctx.barrier()
+        tokenizer = AutoTokenizer.from_pretrained(target)
     source = shared_tiny_family_checkpoint(
         ctx, family, f"{row.family}_push_exact", tokenizer, 0, edit=randomized_weights(), overrides=overrides
     )
     parallelism = ParallelismConfig(ep_size=ctx.world_size)
     model, _ = load_policy(source, parallelism, None, **_TRAINER_LOAD_OVERRIDES[row.family])
-    save_gathered_ep(ctx, model, parallelism, tokenizer, target)
+    save_gathered_ep(ctx, model, parallelism, tokenizer, export)
+    if text_only and ctx.rank == 0:
+        reattach_vision_tower(export, source, target, trust_remote_code=False)
     ctx.barrier()
     return {"checks": {"checkpoint_written": True}, "metrics": {}}
 
@@ -357,7 +385,10 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
         None,
         **_TRAINER_LOAD_OVERRIDES.get(row.family, {}),
     )
-    reject_unsyncable_model(model, row.backend)
+    reject_unsyncable_model(
+        model, row.backend, validated_composite_push=DistributedAsyncEnvironmentalGRPOTrainer.VALIDATED_COMPOSITE_PUSH
+    )
+    spelling = resolve_served_spelling(model.config, row.backend)
     group_port = weight_transfer_port(f"HALO_TEST_{row.backend.upper()}_GROUP_PORT")
     declared = tuple(
         sorted(
@@ -392,7 +423,7 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
     def pushed(label: str, **sender_args) -> tuple[dict[str, float], _RoundSender | None]:
         """One full push and, on rank 0, how far it left the served log-probs from the baseline."""
         sender = _RoundSender(client, **sender_args) if ctx.rank == 0 else None
-        sync_weights_to_client(model, sender, ctx.rank == 0, True)
+        sync_weights_to_client(model, sender, ctx.rank == 0, True, spelling=spelling)
         ctx.barrier()
         if ctx.rank != 0:
             return {}, None

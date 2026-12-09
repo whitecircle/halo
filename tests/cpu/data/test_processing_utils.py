@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, Json, List, Value
 
 from halo.data.conversation import resolve_json_value
 from halo.data.pipeline import vlm_rows
@@ -144,6 +144,15 @@ def test_kwargs_fingerprint_opaque_object_uses_type_name():
     fp_b = kwargs_fingerprint({"obj": _OpaqueB()})
     assert fp_a1 == fp_a2, "Same opaque type → same fingerprint (only type name captured)"
     assert fp_a1 != fp_b, "Different opaque type → different fingerprint"
+
+
+def test_kwargs_fingerprint_keys_a_features_schema_by_its_content():
+    """A map's ``features=`` decides the type each column is written at: a key that saw only the type name would serve
+    one schema's cached rows to a map that pins another."""
+    messages = List({"role": Value("string"), "content": Value("string")})
+    as_struct = kwargs_fingerprint({"features": Features({"prompt": messages})})
+    assert as_struct != kwargs_fingerprint({"features": Features({"prompt": List(Json())})})
+    assert as_struct == kwargs_fingerprint({"features": Features({"prompt": messages})})
 
 
 def test_kwargs_fingerprint_sorted_keys():

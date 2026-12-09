@@ -184,7 +184,7 @@ def test_preference_methods_refuse_an_audios_column_before_probing_the_checkpoin
 def test_a_text_checkpoint_refuses_an_audios_column_it_would_drop():
     model_config = SimpleNamespace(model_name_or_path="org/ckpt", model_revision=None, trust_remote_code=False)
     with pytest.raises(ValueError, match="is a text checkpoint, but this run declares media data"):
-        resolve_vlm_run(_args(), model_config, _audio_dataset(), text_only_model=False, vlm_checkpoint=False)
+        resolve_vlm_run(_args(), model_config, _audio_dataset(), text_only_model=False, checkpoint_probe=(None, False))
 
 
 def test_the_sft_dispatch_checks_audio_support_on_the_probed_config(monkeypatch):
@@ -205,8 +205,7 @@ def test_sfts_pre_probed_config_still_checks_audio_support():
             model_config,
             _audio_dataset(),
             text_only_model=False,
-            vlm_checkpoint=True,
-            checkpoint_config=CONFIG_MAPPING["gemma4_unified"](),
+            checkpoint_probe=(CONFIG_MAPPING["gemma4_unified"](), True),
         )
 
 

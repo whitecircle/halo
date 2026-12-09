@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """An adapter on one half of a tied embedding pair trains a policy whose input embedding and output head differ. The
 in-memory merge writes it untied and the EP gathered save writes it untied or refuses it; the streaming merge, which
-keeps the base's keys and config, refuses it where the load ties the pair, and any rewrite of a tied base it cannot
-build a shell for. An adapter elsewhere leaves the pair tied."""
+keeps the base's keys and config, refuses it where the load ties the pair, any rewrite of a tied base it cannot build a
+shell for, and one copy both halves share. An adapter elsewhere, or that one copy, leaves the pair tied."""
 
 import json
 import os
@@ -228,6 +228,18 @@ def test_the_streaming_merge_refuses_an_adapter_splitting_a_tied_pair(tied_base_
     assert not os.path.exists(merged_dir), "a refusal must leave no output"
 
 
+def test_the_streaming_merge_refuses_one_copy_both_halves_share(tied_base_dir, tmp_path):
+    """Both halves' keys hold the copy, and the merge refuses a rewrite of either half whatever the values."""
+    adapter_dir, merged_dir = str(tmp_path / "adapter"), str(tmp_path / "merged")
+    _saved_adapter(tied_base_dir, TIED_COPY, adapter_dir)
+
+    with pytest.raises(ValueError, match="ties to another tensor") as refusal:
+        merge_peft_adapter(adapter_dir, merged_dir, streaming=True, verbose=False)
+    assert "one copy both share (ensure_weight_tying)" in str(refusal.value), refusal.value
+    assert "without --streaming" in str(refusal.value), refusal.value
+    assert not os.path.exists(merged_dir), "a refusal must leave no output"
+
+
 def test_the_streaming_merge_keeps_an_adapter_off_the_pair_tied(tied_base_dir, tmp_path):
     adapter_dir, merged_dir = str(tmp_path / "adapter"), str(tmp_path / "merged")
     _saved_adapter(tied_base_dir, ATTENTION_ONLY, adapter_dir)
@@ -406,6 +418,17 @@ def test_the_gathered_save_keeps_an_adapter_off_the_pair_tied(tied_base_dir, tmp
 
     assert _ties(str(tmp_path)) and _embedding_keys(str(tmp_path)) == {EMBEDDING_KEY}
     reloaded = AutoModelForCausalLM.from_pretrained(str(tmp_path), dtype=torch.float32)
+    torch.testing.assert_close(_logits(reloaded), _logits(trained), rtol=1e-5, atol=1e-4)
+
+
+def test_the_gathered_save_writes_one_copy_both_halves_share_tied(tied_base_dir, tmp_path):
+    trained = _trained(tied_base_dir, TIED_COPY)
+
+    save_ep_gathered_checkpoint(save_context(trained, training_checkpoint=True), str(tmp_path))
+
+    assert _ties(str(tmp_path)) and _embedding_keys(str(tmp_path)) == {EMBEDDING_KEY}
+    reloaded = AutoModelForCausalLM.from_pretrained(str(tmp_path), dtype=torch.float32)
+    assert reloaded.get_input_embeddings().weight is reloaded.get_output_embeddings().weight
     torch.testing.assert_close(_logits(reloaded), _logits(trained), rtol=1e-5, atol=1e-4)
 
 

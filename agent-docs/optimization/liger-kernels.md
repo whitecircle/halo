@@ -27,15 +27,16 @@ Upstream Liger 0.8 covers Llama, Qwen2/3, Qwen3 MoE, Qwen3.5/3.6, Mistral, Mixtr
 `qwen3_next`, `gpt_oss` and `gemma4_text` are extended or corrected by a
 [delegating spec](#upstream-covered-families-the-toolkit-extends).
 
-Halo covers the families below. Upstream has none of them except DeepSeek-V4, whose entry Halo's spec replaces
-outright, since upstream's applier swaps the RMSNorm the spec leaves eager. In the table a check mark is patched and a dash is
-left unfused, with the reason.
+Halo covers the families below. Upstream has none of them except DeepSeek-V4 and Muse Glimmer, whose entries Halo's
+specs replace outright, since upstream's appliers swap roles the specs leave eager. In the table a check mark is patched
+and a dash is left unfused, with the reason.
 
 | Model | model_type | RMSNorm | GLU MLP | RoPE | CE | FLCE |
 |---|---|:--:|:--:|:--:|:--:|:--:|
 | Mistral 4 | `mistral4` (a `mistral3` wrapper resolves through its text tower: `mistral4` here, `mistral` upstream) | ✅ | ✅ | — interleaved YARN; the llama-4 log scale follows it | ✅ | ✅ text-only checkpoints; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
 | Zaya | `zaya` | ✅ | — EP layer owns the experts | — partial rotary | ✅ | ✅ **default** |
 | DeepSeek-V4 | `deepseek_v4` | — no parity test covers the swap; the loaders cast the fp32-pinned weights to the run dtype, where the eager norm matches the kernel's output dtype | — clamped SwiGLU | — interleaved partial | ✅ | ✅ **default** |
+| Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | — no GPU row has compared upstream's swap of the `1 + w` norms with the eager forward | — not compared either | — not compared either | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
 | GLM-4.7-Flash | `glm4_moe_lite` | ✅ torch's fused `F.rms_norm` in the llama casting mode (`rms_norm_kernel="native"`) | ✅ | — dual interleave/plain MLA | ✅ | ✅ **default** |
 | Laguna | `laguna` | ✅ | ✅ | — half-width on full-attention layers, full on sliding | ✅ | ✅ |
 | Qwen3.8-Flash-Next | `qwen4_exp_text` (the `qwen4_exp` wrapper resolves here) | — one class also runs the hyper-connection norms grouped per stream | — the EP layer owns the experts; the shared expert stays eager | — interleaved mrope | ✅ | ✅ text-only; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
@@ -46,6 +47,7 @@ left unfused, with the reason.
 | LFM-2 / LFM-2 MoE | `lfm2`, `lfm2_moe` | ✅ | — `w1`/`w3`/`w2`, no `act_fn` | ✅ **the only family whose rotary is Liger's** | ✅ | ✅ text-only; [forced off under `lfm2_vl`](#fused-loss-under-a-multimodal-wrapper) |
 | Cohere 2 / Cohere 2 MoE | `cohere2`, `cohere2_moe` | — dense: a mean-subtracting `LayerNorm` with no bias parameter; ✅ MoE `Cohere2MoeRMSNorm`, the live class when `rms_norm_eps` is set (`null` builds the LayerNorm) | ✅ | — GPT-J interleaved, on the sliding and `force_rope` layers | ✅ | ✅ text-only (`logit_scale` folded onto the hidden states); [forced off under `cohere2_vision`](#fused-loss-under-a-multimodal-wrapper) |
 | Step-3.7 Flash | `step3p7`, `step3p5` | ✅ Gemma-style (`offset=1.0`, fp32 weight) | — clamps the activated gate | — partial rotary + llama3 scaling | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head is the only one |
+| Muse Spark | `muse_spark`, `muse_spark_text` | ✅ `MuseSparkRMSNorm` on torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`), weightless instances included; not the centered norm, which adds `1 + w` in the weight's dtype, nor the post-FFN and post-expert norms, which scale before normalizing | — no released dense layer; the EP layer owns the experts | — RoPE on the sliding layers only | ✅ | — no `*ForCausalLM`; the head scales the logits before its softcap |
 | Ling / Ring 2.0 | `bailing_moe`, `bailing_moe_linear` | ✅ | ✅ dense and shared expert, and the [routed experts](#routed-experts) wherever no EP layer replaces them | — partial rotary | ✅ | — the head computes an MTP term whenever `num_nextn_predict_layers > 0`, weighted by `mtp_loss_scaling_factor`, which a spec cannot gate on |
 | Ling 3.0 | `bailing_hybrid` | ✅ | ✅ dense and shared expert, and the [routed experts](#routed-experts) wherever no EP layer replaces them | — interleaved MLA + YARN | ✅ | — same MTP term |
 
@@ -118,7 +120,7 @@ reach the output as they do unfused.
 
 A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForConditionalGeneration` class, whose own
 forward runs `lm_head` and the loss. The wrappers are `gemma4`, `lfm2_vl`, `cohere2_vision`, `mistral3` (every
-Mistral Small 3.x / 4 checkpoint) and `qwen4_exp`. The applier resolved through `text_config.model_type` patches the text tower's
+Mistral Small 3.x / 4 checkpoint), `qwen4_exp` and `qwen4_moe`. The applier resolved through `text_config.model_type` patches the text tower's
 `*ForCausalLM`, which that model never instantiates. `nemotron_h_omni` does instantiate it, but calls it with no labels
 and scores the loss itself, so the fused path never runs there either.
 
@@ -129,7 +131,7 @@ on.
 
 RMSNorm, the fused GLU, RoPE and CE all reach the decoder as usual. For the fused head, train a text-only
 checkpoint (`model_type` = the text tower's), or load a wrapper checkpoint that admits it text-only
-(`text_only_model: true`, as `qwen4_exp` does): `AutoModelForCausalLM` then builds the text tower's `*ForCausalLM`
+(`text_only_model: true`, as `qwen4_exp` and `qwen4_moe` do): `AutoModelForCausalLM` then builds the text tower's `*ForCausalLM`
 on the text sub-config, which is the config Liger is applied to, so the fused loss engages.
 
 A prefix LM (PaliGemma, PaliGemma 2) resolves upstream's own `paligemma` applier, whose fused loss replaces
@@ -305,17 +307,25 @@ In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labe
 unless something still needs real logits: CP mode, a subclass loss that reads `outputs.logits`, or a forward
 with no `skip_logits` parameter.
 
-### Known issue: metrics on fp32 logits
+### fp32 logits under the CE kernel
 
 Liger's cross-entropy kernel writes into its input: the gradient on a training step
 ([Liger-Kernel#272](https://github.com/linkedin/Liger-Kernel/issues/272)), and zeros over the rows labeled -100 when
 no gradient is needed ([Liger-Kernel#1594](https://github.com/linkedin/Liger-Kernel/issues/1594)). transformers' loss
 calls `logits.float()` first, so bf16 logits hand the kernel a copy and fp32 logits hand it the model's own tensor.
+The CE patch therefore also wraps `PreTrainedModel.loss_function`, and on a training step the scoped CE scores a copy
+of any input that shares storage with a tensor the model handed its loss, so SFT's `mean_token_accuracy` and `entropy`
+read the model's logits. An eval forward takes no copy: the rows labeled -100 of its fp32 logits come back zeroed,
+which SFT's eval metrics mask, while a `compute_metrics` that reads those rows sees zeros.
 
-So on a training step under Liger with a forward that returns fp32 logits, such as the
-[Nemotron-H composite](../models/nemotron-h.md#images), the logged `mean_token_accuracy` and `entropy` are not
-meaningful. Eval metrics that mask label -100, the loss and the gradients are right, while a `compute_metrics` reading
-logits at ignored positions sees zeros in eval too.
+The copy is one fp32 `[tokens, vocab]` plane, 6.1 GiB at 8,192 tokens of Inkling-2-Mini's 200,058-token vocabulary
+(computed). Training forwards that return fp32 logits take it: Inkling 2, Inkling-2-Mini, the Ling and Ring families,
+the [Nemotron-H composite](../models/nemotron-h.md#images) and Nemotron-H with the fused loss off. So does every family
+in an fp32 run, while bf16 logits take none. The copy sits beside the logits until the trainer drops the outputs, then
+replaces them until the backward. On one B300, tiny configs ran one row of 8,192 tokens of a 200,058-token vocabulary,
+twice on each side with equal values. The step's peak stayed at 54.93 GiB on Inkling-2-Mini, whose softcap already holds
+three planes. It rose from 9.58 to 12.63 GiB on Ling 2.0 (half a plane) and from 14.88 to 20.88 GiB on Qwen3 in fp32
+(one plane).
 
 ## EP / CP / TP / PP behavior
 

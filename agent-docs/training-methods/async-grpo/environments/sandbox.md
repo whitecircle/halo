@@ -6,7 +6,7 @@
 - the `swe` environment's `run_code`, `run_bash_command` and file tools;
 - checker verification in `scripts/environments/preparation/prepare_code_dataset.py`.
 
-`calculate`, and a standalone `python` / `python_repl` tool with no `sandbox=` executor while `HALO_SANDBOX_REPL` is off, run instead in the in-process restricted REPL (`inprocess.py`): restricted builtins, no imports, no OS isolation.
+`calculate`, and a standalone `python` / `python_repl` tool with no `sandbox=` executor while `HALO_SANDBOX_REPL` is off, run instead in the in-process restricted REPL (`inprocess.py`): restricted builtins, no imports, no OS isolation. A call past its timeout returns the timeout error, and its program stops at its next loop iteration or function call, whatever its `try` blocks catch. A C call in flight runs to its end first, holding the GIL, so the reply waits for it too. Size guards bound big-int arithmetic, sequence repetition and `range`; a builtin draining a list the same call grows (`x = [1]; any(map(x.append, x))`) has no bound and runs until memory runs out. `HALO_SANDBOX_REPL=1` runs the `python` tool in a subprocess its timeout kills.
 
 ## Choosing a backend
 
@@ -17,12 +17,13 @@
 | `remote` | In the service, behind a SandboxFusion-compatible `/run_code` endpoint | Whatever it exposes | Network to it |
 | `modal` | In a [Modal Sandbox](https://modal.com/docs/guide/sandbox) (gVisor, network blocked) under `local`'s rlimits, each session as its own user | python, bash, cpp, c (default image) | The `modal` extra (`pip install 'halo[modal]'`) and Modal credentials ([Modal](#modal)) |
 | `baseten` | A Baseten Sandboxes microVM per session, created on first use and deleted on close, under `local`'s rlimits | python, bash, plus cpp and c when the image has `gcc` / `g++` | `BASETEN_API_KEY`, network to `api.baseten.co` ([Baseten Sandboxes](#baseten-sandboxes)) |
+| `daytona` | A Daytona sandbox per session (network blocked by default), created on first use and deleted on close, under `local`'s rlimits | python, bash, plus cpp and c when the snapshot has `gcc` / `g++` | `DAYTONA_API_KEY`, network to `app.daytona.io` ([Daytona Sandboxes](#daytona-sandboxes)) |
 
 Coding environments select it in `environment_kwargs`:
 
 ```yaml
 environment_kwargs:
-  sandbox_backend: remote                 # local (default) | bubblewrap | remote | modal | baseten
+  sandbox_backend: remote                 # local (default) | bubblewrap | remote | modal | baseten | daytona
   sandbox_url: http://sandbox-host:8080   # remote only
   # sandbox_options: {cpu: 8, memory_mb: 16384}   # the backend's constructor arguments
 ```
@@ -33,11 +34,11 @@ Precedence is explicit argument, then `HALO_SANDBOX_BACKEND` / `HALO_SANDBOX_URL
 
 A confined program cannot write the host filesystem or reach the network, but can read what the backend exposes (`bubblewrap`'s read-only system paths and `extra_ro_binds`).
 
-- `remote` and `modal` confine; `bubblewrap` confines unless `allow_network`; `local` and `baseten` do not (`SandboxExecutor.isolated`).
+- `remote` and `modal` confine; `bubblewrap` confines unless `allow_network`, and `daytona` unless `network_block_all: false`; `local` and `baseten` do not (`SandboxExecutor.isolated`).
 - On `local` the program can rewrite what grades it, fetch a solution, and read the trainer's `--env-file` secrets from `/proc/<pid>/environ`.
 - `swe` and `code_contests` log a warning when built on an executor that does not confine.
 
-Use `bubblewrap` without network, `remote` or `modal` for RL on untrusted code and whenever the trainer's environment carries secrets.
+Use `bubblewrap` without network, `remote`, `modal` or `daytona` with `network_block_all` on for RL on untrusted code and whenever the trainer's environment carries secrets.
 
 Only `bubblewrap` lets a compile error show under code contests' `verdict_detail: outcome` (`COMPILES_WITHOUT_TEST_INPUT`): its build runs before any test and its program cannot force a rebuild ([Grading rules](tasks/code-contests/grading.md#grading-rules)).
 
@@ -181,7 +182,7 @@ BASETEN_API_KEY=... halo launch grpo/environmental <config>.yaml -n 4 --halo-rol
 
 The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=baseten`. An explicit `sandbox_backend` in `environment_kwargs` takes precedence.
 
-- `BASETEN_API_KEY` is the only credential: a personal or full-access team key. A missing key raises at construction.
+- `BASETEN_API_KEY` is the only credential: a personal or full-access team key. A missing key, or one holding a line break, raises at construction.
 - `HALO_SANDBOX_URL` must be unset: a URL belongs to `remote` only.
 - On a shared Ray cluster (`ray_address`) the backend selection travels to the actors with the job. The key does not: put it on every cluster node.
 
@@ -259,6 +260,71 @@ Closing a session deletes its sandbox, and an `atexit` hook deletes the ones sti
 
 The code is in `halo/environments/sandbox/baseten.py`; what runs inside the sandbox is the runner `modal` uses. `HALO_BASETEN_LIVE=1 pytest tests/cpu/environments/test_sandbox_baseten.py -k live` runs a create, run and delete against the service with your `BASETEN_API_KEY`; the other tests use a local fake of Baseten's API.
 
+### Daytona Sandboxes
+
+One flag sends code-contests grading, its test tool and the `swe` tools to [Daytona](https://www.daytona.io/docs/en/sandboxes):
+
+```bash
+DAYTONA_API_KEY=... halo launch grpo/environmental <config>.yaml -n 4 --halo-rollout-backend daytona
+```
+
+The flag works on `halo launch` and `halo run` and sets `HALO_SANDBOX_BACKEND=daytona`. An explicit `sandbox_backend` in `environment_kwargs` takes precedence.
+
+- `DAYTONA_API_KEY` authenticates every call; a missing key, or one holding a line break, raises at construction. `DAYTONA_API_URL` (default `https://app.daytona.io/api`) and `DAYTONA_TARGET` (the region) are read when `api_url` / `target` are not set.
+- `HALO_SANDBOX_URL` must be unset: a URL belongs to `remote` only.
+- On a shared Ray cluster (`ray_address`) the backend selection travels to the actors with the job. The key, `DAYTONA_API_URL` and `DAYTONA_TARGET` do not: put them on every cluster node, or set `target` in `sandbox_options`, which travels with the config.
+
+**How it runs**
+
+- Each session gets its own sandbox, created from `snapshot` on first use and deleted on close. `run()` creates and deletes one per call.
+- The backend uploads the runner and each request through the sandbox's toolbox and runs the runner with one `process/execute` call. Limits and verdicts are `local`'s, and the program runs as a different user from the runner, so it cannot signal it or replace its files.
+- The runner needs root. Where the toolbox runs as another user (`daytona` in the default snapshots), it starts through `sudo -n env PATH="$PATH"`, keeping the snapshot's `PATH`. A snapshot with neither root nor passwordless `sudo` fails every call.
+- As on [Baseten](#baseten-sandboxes), the Python REPL tools stay in the environment's process unless `HALO_SANDBOX_REPL=1`, since each of their calls would create a sandbox.
+
+**Quota and lifetime**
+
+Daytona bounds an organization by vCPU, memory and disk, not by a sandbox count. `max_concurrency` (default 10) caps live sandboxes per process; a session past it waits, and after `slot_timeout` its call is an `error` naming the cap. Across Ray actors, size the sum to the organization's quota divided by the snapshot's size.
+
+A sandbox is created with `autoStopInterval: auto_stop_minutes` and `autoDeleteInterval: 0`, so Daytona deletes it after that many minutes without a toolbox call, which also reclaims one a killed trainer left. Closing a session deletes its sandbox, and an `atexit` hook deletes the ones the process created and still holds, each with one request that waits at most 5 s, so a forked child's exit leaves its parent's sandboxes alone. A delete that fails, for example with a key that lacks the delete permission, logs a warning, and the sandbox runs until its auto-stop.
+
+**Snapshots**
+
+`snapshot` names a Daytona snapshot that has `python3`. The default, `daytona-medium` (2 vCPU, 4 GiB), has `python3`, `gcc` and `g++`, passwordless `sudo`, and room for the 2 GiB compile limit.
+
+**Network**
+
+`network_block_all: true` (the default) blocks all of the sandbox's outbound network, GitHub and PyPI included, and the backend counts as confining. With `network_block_all: false` the organization's policy applies ([Daytona network limits](https://www.daytona.io/docs/en/network-limits.md)), which can leave the internet reachable. The backend then does not confine, and coding environments log the warning.
+
+**When something fails**
+
+| What happened | What the caller sees |
+|---|---|
+| A connection error before the request was sent, or 429 / 5xx on a GET, a DELETE or an upload | Nothing if a retry succeeds (`max_retries` 4, exponential backoff), otherwise `error` |
+| 429 or 5xx on a create or the program call | `error`; neither is sent again, so a program never runs twice |
+| The sandbox leaves the starting states for any state but `started`, or is not `started` within `create_timeout` | `error`; the sandbox is deleted by the name the backend gave it |
+| The service does not answer within the deadline (run timeout + 30 s + `request_overhead`, plus the compile timeout for a compiled language) | `error`; the call is not sent again |
+| The service reports the sandbox's network open although `network_block_all` is on | `error`; the sandbox is deleted |
+| Daytona deleted the sandbox (auto-stop) | `error` once; the next call creates a new sandbox. A session that had written a file with `write_file` raises `SandboxInfraError` on every later call |
+
+After any other `error` the sandbox is deleted and the next call creates a new one.
+
+**Options** (`sandbox_options`)
+
+| Option | Default | Meaning |
+|---|---|---|
+| `snapshot` | `daytona-medium` | The snapshot each sandbox starts from |
+| `network_block_all` | true | Block the sandbox's outbound network |
+| `auto_stop_minutes` | 10 | Minutes without a toolbox call after which Daytona stops, and so deletes, a sandbox; at least 1 |
+| `target` | `DAYTONA_TARGET` | Region |
+| `interpreter` | `python3` | The Python the sandbox runs programs with |
+| `max_concurrency` | 10 | Live sandboxes in this process |
+| `slot_timeout` | 600 s | How long a session waits for a free sandbox |
+| `request_timeout`, `request_overhead`, `create_timeout` | 60 s, 30 s, 600 s | HTTP timeouts and the wait for `started` |
+| `max_retries`, `backoff_factor` | 4, 1.0 | Retry policy |
+| `memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb` | `local`'s | [Limits](#limits) |
+
+The code is in `halo/environments/sandbox/daytona.py`. `HALO_DAYTONA_LIVE=1 pytest tests/cpu/environments/test_sandbox_daytona.py -k live` runs a create, run, batch and delete against the service with your `DAYTONA_API_KEY`; the other tests use a local fake of Daytona's API and toolbox.
+
 ## Using it from Python
 
 ```python
@@ -268,7 +334,7 @@ sandbox = build_sandbox(backend="bubblewrap")   # args beat HALO_SANDBOX_*
 result = sandbox.run("print(input())", stdin="hi\n", language="python", timeout=15.0)
 ```
 
-`run()` is one-shot: a throwaway working directory, so a compiled program rebuilds every call. On `local` / `bubblewrap` a session keeps the directory across calls, and on `modal` / `baseten` it keeps it while its sandbox lives. A `remote` session resends only what `write_file` wrote and rebuilds every call:
+`run()` is one-shot: a throwaway working directory, so a compiled program rebuilds every call. On `local` / `bubblewrap` a session keeps the directory across calls, and on `modal` / `baseten` / `daytona` it keeps it while its sandbox lives. A `remote` session resends only what `write_file` wrote and rebuilds every call:
 
 ```python
 with sandbox.open_session() as session:
@@ -282,14 +348,18 @@ with sandbox.open_session() as session:
 
 `session.run_batch(code, stdins, timeout=, language=)` runs one program once per stdin, each from the session's prepared state, and yields each result as its run finishes; closing the iterator starts no further run, and a host-side exception becomes that run's `error`. By default each stdin is a `run()` followed by `reset_to_prepared()`; `bubblewrap` runs them all in one jail ([Batch jails](#batch-jails)). After a failed `reset_to_prepared()` no further run of the batch starts: each takes the reset's error.
 
-On `local`, `bubblewrap`, `modal` and `baseten`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal` and `baseten` apply it in the sandbox before the next call):
+On `local`, `bubblewrap`, `modal`, `baseten` and `daytona`, `reset_to_prepared()` returns the working directory to what the last prepare left (`Workspace.reset_to`; `modal`, `baseten` and `daytona` apply it in the sandbox before the next call):
 
 - what the run added goes, at any depth of the prepared tree;
-- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input it changed is written again by the reset from what was written;
+- a prepared entry it changed in any way (type, inode or change time, which an extended attribute changes too) goes and drops the build, so the next run writes the source and `files` and builds afresh; a `write_file` input is written again by the reset, from what was written and whatever spelling of its path wrote it, when the prepare recorded an entry at its path and that entry went, or when it lies beneath a directory the prepare could not list. Any other input stays as the run found it, such as one a turn removed before the prepare, or one beneath a directory a turn replaced by a file or a link. Of two inputs to write where one sits at a directory above the other, the reset writes only the lower one, since both cannot exist;
 - an unchanged entry stays, and each prepared directory, the working one included, gets its mode, extended attributes and times back;
-- an entry that cannot be examined counts as changed, and nothing under a changed entry is looked at, so nothing a run leaves makes the reset fail.
+- an entry the prepare cannot read, or a directory below the working one that it cannot list, for a reason a program can cause, is recorded as changed: the reset removes it and drops the build, and writes again a `write_file` input at that entry or beneath that directory. Those reasons are an entry removed, replaced, or changed in mode or extended attributes while the prepare reads it, one nested past `PATH_MAX`, and one holding more extended attribute names than `listxattr` returns. A host fault that returns the same error, such as `ESTALE` on NFS or `EACCES` from a host security policy, counts as a change too;
+- nothing under a changed entry is looked at, so nothing a run leaves makes the prepare or the reset fail, short of a prepared directory given more extended attribute names than `listxattr` returns: the reset cannot give it its attributes back, nor the next prepare record it when it is the working directory, so the run fails as a host fault;
+- any other error while the prepare reads an entry or lists a directory, such as an I/O error, and any error reading or listing the working directory itself, counts as a host fault and fails the run. A batch, and every run on `modal`, `baseten` and `daytona`, reports it as the run's `error`; a lone `run()` on `local` or `bubblewrap` raises it.
 
-`environment_kwargs` carries `sandbox_backend`, `sandbox_url` and `sandbox_options`, the executor's constructor arguments (`memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb`, bubblewrap's `allow_network` / `extra_ro_binds`, Modal's and Baseten's options). From Python they also go through `sandbox=`:
+A `write_file` input stays the session's across resets, under whatever spelling of its path wrote it. A later `files` entry or source at a path above or below it is refused as a tampered working directory, and a build fails when its output path lies above it: write the new content with `write_file`, or keep such paths apart.
+
+`environment_kwargs` carries `sandbox_backend`, `sandbox_url` and `sandbox_options`, the executor's constructor arguments (`memory_limit_mb`, `compile_timeout`, `compile_memory_limit_mb`, bubblewrap's `allow_network` / `extra_ro_binds`, Modal's, Baseten's and Daytona's options). From Python they also go through `sandbox=`:
 
 ```python
 env = SweEnvironment(sandbox=build_sandbox("bubblewrap", memory_limit_mb=2048, allow_network=True))
@@ -339,7 +409,7 @@ A grader of your own that calls `sandbox.run()` must handle its host-side except
 A program that drives its own run into an `error` voids its episode. The routes left:
 
 - `remote`: a response the service fails to produce (huge output, service OOM), or one past the client deadline (run timeout + 30 s).
-- `modal` / `baseten`: output too large to return before the call's deadline.
+- `modal` / `baseten` / `daytona`: output too large to return before the call's deadline.
 - `local` / `bubblewrap` grading: a host-side exception during a test, such as a `TMPDIR` the program filled.
 - `local` only: a `setsid()` child that outlives the run fills the process table, or, under a root grader, the program deletes the compiler (`compiler not found` for every later build on that host).
 
@@ -349,7 +419,7 @@ Frequent faults bias the batch: the episodes that call the sandbox most drop mos
 
 ## Languages
 
-`LANGUAGES` (`halo/environments/sandbox/languages.py`) is the registry `local`, `bubblewrap`, `modal` and `baseten` run and constructors validate against; an unknown name returns an `error` result. `remote` forwards the name to the service.
+`LANGUAGES` (`halo/environments/sandbox/languages.py`) is the registry `local`, `bubblewrap`, `modal`, `baseten` and `daytona` run and constructors validate against; an unknown name returns an `error` result. `remote` forwards the name to the service.
 
 | Language | Aliases | Compile | Run |
 |---|---|---|---|
@@ -358,11 +428,11 @@ Frequent faults bias the batch: the episodes that call the sandbox most drop mos
 | `cpp` | `c++`, `cxx`, `cc` | `g++ -O2 -pipe -std=c++17` | `./main` |
 | `c` | — | `gcc -O2 -pipe -std=c11` | `./main` |
 
-`SandboxExecutor.toolchain(language)` describes how a backend builds or runs a language (compile flags, `CPython 3.12`) for a tool description to name; `remote`, `modal` and `baseten` return nothing.
+`SandboxExecutor.toolchain(language)` describes how a backend builds or runs a language (compile flags, `CPython 3.12`) for a tool description to name; `remote`, `modal`, `baseten` and `daytona` return nothing.
 
 ## Limits
 
-Rlimits bound each `local` / `bubblewrap` / `modal` / `baseten` run; `remote` enforces its own.
+Rlimits bound each `local` / `bubblewrap` / `modal` / `baseten` / `daytona` run; `remote` enforces its own.
 
 | Resource | Run step | Compile step | Set by |
 |---|---|---|---|

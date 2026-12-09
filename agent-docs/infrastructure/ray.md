@@ -71,6 +71,11 @@ exit hangs.
   request, so a node without it books outages instead
   ([Outages](../training-methods/grpo/rewards/README.md#outages)).
 
+    A build that raises, a timeout of its own included, fails the start with the actor's error as Ray returns
+    it: a `RayTaskError` that names `EnvironmentActor.build_scorers` and ends with the line of the error the
+    actor raised. The placement error in the [Monitoring](#monitoring) table comes only from the start's own
+    `episode_timeout` deadline.
+
 The actor and the offline eval driver (`run_episode` in `halo/environments/rollouts/eval_runner.py`) play one
 episode loop, `play_episode` in `halo/environments/rollouts/episode_loop.py`: reset, the per-turn caps, the step
 context, the truncated close, the effort stamp and the cleanup. Both read replies with
@@ -146,7 +151,7 @@ Ray does not bound it; the environment class does:
 
 - **Sandbox-backed** (`code_contests`, `codeforces`, `swe`, any env with a `python`/code tool): a
   gate of `HALO_SANDBOX_MAX_CONCURRENCY` slots (default: the CPUs the process may use), per
-  process. It gates `local` and `bubblewrap` only, not `remote`, `modal` or `baseten`.
+  process. It gates `local` and `bubblewrap` only, not `remote`, `modal`, `baseten` or `daytona`.
 
     Each actor is its own process, so N actors on a node can run N × that many concurrent sandbox
     subprocesses unless the var is set so the slots sum to the core budget. Per-run rlimits and
@@ -166,6 +171,7 @@ and inference nodes for the rollout servers; the two deployment scenarios are dr
 Start the cluster manually; there are no helper scripts:
 
 ```bash
+export RAY_prestart_worker_first_driver=0                # on every node, before ray start
 ray start --head --port=6379 --include-dashboard=false   # head node
 ray start --address="head-node:6379"                     # each worker node
 ```
@@ -173,6 +179,12 @@ ray start --address="head-node:6379"                     # each worker node
 then set `ray_address: "head-node:6379"`. Pass `--include-dashboard=false` on the head: `ray start` turns the
 dashboard on wherever the `ray[default]` dashboard dependencies are installed, as the pin installs them, and a
 `ray.init` that joins the head cannot turn it off, so the head would serve the jobs API on 8265.
+
+Export `RAY_prestart_worker_first_driver=0` before each `ray start` as well, since the raylet reads it from its own
+environment. Without it the raylet starts one idle worker per CPU it counts when the first trainer rank joins. A worker
+holds about 50 threads whatever the core count. The pool's actors take only a few of those workers, so on a 192-core
+node the prestart adds about 9,600 threads, most of them in workers that stay idle. That can exhaust a container's
+process limit ([Monitoring](#monitoring)).
 
 Halo configures no other Ray ports; upstream defaults apply. Across nodes these must hold:
 
@@ -228,6 +240,7 @@ stack-dump helpers find torchrun PIDs only, and actor processes are children of 
 |---|---|
 | Pool start raises: the actors `did not build their environments within episode_timeout` | Ray could not place every actor (no free CPU anywhere in the cluster; a saturated local node spills, it does not pin) or an environment constructor hangs → `ray status` for PENDING actors; free cores or lower `rollout_actor_budget`, or raise `episode_timeout` for a slow constructor |
 | `ray.exceptions.RayActorError` in logs | Actor process died (OOM, native crash); the episode is masked and the actor restarts — check `ray logs`, reduce per-node concurrency if OOM |
+| `(raylet) … pthread_create failed: Resource temporarily unavailable` and `Some workers of the worker process(…) have not registered within the timeout`; a rank then stops inside `ray.init` (`CoreWorker` construction in a stack dump) while its peers wait in the next collective | The container ran out of processes or threads while a raylet started workers, typically a raylet prestarting one idle worker per CPU it counts, one raylet per rank with `ray_address: null` → export `RAY_prestart_worker_first_driver=0` before `ray start` ([Multi-node](#multi-node)), or in the trainer's environment with `ray_address: null`, or raise the limit: `pids.max` of the container's cgroup and of every cgroup above it |
 | Rollouts fail with connection refused on some ranks only | Loopback/unresolvable server URL from an actor node → use routable hostnames in `rollout_server_configs` |
 | Search/MCP env scores all zero on a shared cluster | Backend key or `npx`/`uvx` missing from the actor node's env → export before `ray start` |
 | Sandbox runs queue far beyond core count | Per-process gate × many actors → set `HALO_SANDBOX_MAX_CONCURRENCY` so slots sum to cores |

@@ -1,6 +1,6 @@
 """Completion spans: the marker-to-terminator search within one turn, its restart after a block the template writes
-into the model's own turn, the named span policies, the labels built over them, and the refusal of a setup that would
-train nothing."""
+into the model's own turn, its run through a turn written in segments, the named span policies, the labels built over
+them, and the refusal of a setup that would train nothing."""
 
 import warnings
 from collections.abc import Callable, Sequence
@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 import torch
 from transformers import PreTrainedTokenizerBase
 
-from halo.data.chat_render import render_tool_round_probe
+from halo.data.chat_render import render_reasoning_probe, render_tool_round_probe
 from halo.data.turn_markers import (
     TEXT_PROBE_CONVERSATIONS,
     reject_missing_response_marker,
@@ -55,11 +55,15 @@ class SpanBounds(NamedTuple):
     before a turn of another role, which opens at ``turn_opener`` (the marker's first token where special and no
     terminator) with no marker following, so a final answer gpt-oss closes with ``<|end|>`` never runs on through the
     next user turn to a call's ``<|call|>``; without an opener only the span policy's marker bound applies, as a plain
-    first token (``###``) also opens markdown. A span ending at ``injected_block``'s opener restarts after it. Scalars and an
-    :class:`InjectedBlock`, so a dataset map's cache key reads it by value."""
+    first token (``###``) also opens markdown. A span ending at ``injected_block``'s opener restarts after it. Under the
+    marker bound, a span no terminator closes runs on through the next marker of its own turn where ``segment_closer``
+    immediately precedes it, so a turn the template writes in segments trains whole (Muse Glimmer closes the reasoning
+    and every tool call but a turn's last with ``<|eom|>``). Scalars and an :class:`InjectedBlock`, so a dataset map's
+    cache key reads it by value."""
 
     turn_opener: int | None = None
     injected_block: InjectedBlock | None = None
+    segment_closer: int | None = None
 
 
 def find_terminator_positions(
@@ -145,6 +149,31 @@ def _resumed_spans(
     return spans
 
 
+def _opens_a_message(
+    sequence: list[int], marker: int, eos_token_ids: frozenset[int], segment_closer: int | None
+) -> bool:
+    """Whether the marker at ``marker`` opens a message: at the row's start, or right after a terminator or the segment
+    closer. A marker a message's own text spells stands after neither."""
+    return marker == 0 or sequence[marker - 1] in eos_token_ids or sequence[marker - 1] == segment_closer
+
+
+def _continues_at_next_marker(
+    sequence: list[int], content_start: int, end: int, upper: int, next_start: int, segment_closer: int | None
+) -> bool:
+    """Whether a span no terminator closes (``end`` is ``-1``) is bounded by the next marker of its own turn, which
+    ``segment_closer`` immediately precedes: a segment of the turn the template closes, the next one opening there.
+    The span holds no earlier closer: where the marker is the turn opener itself, a second one closed another role's
+    message in between."""
+    return (
+        end == -1
+        and segment_closer is not None
+        and upper == next_start < len(sequence)
+        and upper - 1 >= content_start
+        and sequence[upper - 1] == segment_closer
+        and segment_closer not in sequence[content_start : upper - 1]
+    )
+
+
 def _scan_completion_spans_sequential(
     sequence: list[int],
     response_token_ids: list[int],
@@ -194,7 +223,8 @@ def resolve_completion_spans(
     ``span_bounds`` reads. ``bound_by_next_start`` requires the terminator before the next marker too, and its
     ``eos_fallback_to_end`` applies only to a sequence with no terminator at all; without it one sequential scan falls
     back per span. A span ending at the injected block's opener restarts after the block's closer, as a span of its
-    own. ``train_on_last_assistant_only`` keeps only the final span."""
+    own, and one closed by the segment closer runs on into its turn's next segment. ``train_on_last_assistant_only``
+    keeps only the final span."""
     if span_bounds is None:
         span_bounds = SpanBounds()
     if not bound_by_next_start:
@@ -215,13 +245,24 @@ def resolve_completion_spans(
         # Shift after pairing so the bounds stay anchored on marker positions.
         offset = 0 if include_marker else len(response_token_ids)
         response_starts, eos_ends = [], []
-        for marker, end, upper in zip(marker_starts, marker_ends, uppers, strict=True):
-            for span_start, span_end in [
+        continues = False
+        for marker, end, upper, next_start in zip(marker_starts, marker_ends, uppers, next_starts, strict=True):
+            spans = [
                 (marker + offset, end),
                 *_resumed_spans(sequence, end, upper, eos_token_ids, span_bounds.injected_block, -1),
-            ]:
+            ]
+            if continues:
+                # The turn's previous segment runs on through this marker, so a turn trains as one span.
+                eos_ends[-1] = end
+                spans = spans[1:]
+            for span_start, span_end in spans:
                 response_starts.append(span_start)
                 eos_ends.append(span_end)
+            continues = _opens_a_message(
+                sequence, marker, eos_token_ids, span_bounds.segment_closer
+            ) and _continues_at_next_marker(
+                sequence, marker + len(response_token_ids), end, upper, next_start, span_bounds.segment_closer
+            )
     if train_on_last_assistant_only and response_starts:
         response_starts = [response_starts[-1]]
         eos_ends = [eos_ends[-1]]
@@ -526,6 +567,38 @@ def find_injected_block(
     return InjectedBlock(opener=first[stop], head=head, closer=block[closer_at])
 
 
+def find_segment_closer(
+    tokenizer: PreTrainedTokenizerBase,
+    response_prompt_template: str | list[int],
+    eos_token_ids: frozenset[int],
+    *,
+    template_owner: Any = None,
+) -> int | None:
+    """The special token the chat template of ``template_owner`` (the tokenizer by default; a VLM run's processor) ends
+    a segment of the model's turn with where the same turn goes on at the marker: probed on one reply rendered with its
+    reasoning, the token right before a second marker that no terminator and no other role's turn precede. ``None``
+    where the reply opens at the marker once, or that token is plain."""
+    owner = tokenizer if template_owner is None else template_owner
+    text = render_reasoning_probe(owner)
+    if not isinstance(text, str):
+        return None
+    response_token_ids = tokenize_response_template(response_prompt_template, tokenizer)
+    turn_opener = find_turn_opener(tokenizer, response_token_ids, eos_token_ids)
+    sequence = tokenizer(text, add_special_tokens=False)["input_ids"]
+    markers = _find_response_starts(sequence, response_token_ids)
+    special = _special_token_ids(tokenizer)
+    for marker, following in zip(markers, markers[1:], strict=False):
+        content = marker + len(response_token_ids)
+        if (
+            following - 1 >= content
+            and sequence[following - 1] in special
+            and _first_terminator(sequence, content, following, eos_token_ids, -1) == -1
+            and _next_turn(sequence, content, following, turn_opener, response_token_ids) == following
+        ):
+            return sequence[following - 1]
+    return None
+
+
 def resolve_span_bounds(
     tokenizer: PreTrainedTokenizerBase,
     response_prompt_template: str | list[int],
@@ -539,6 +612,9 @@ def resolve_span_bounds(
     return SpanBounds(
         turn_opener=find_turn_opener(tokenizer, response_token_ids, eos_token_ids),
         injected_block=find_injected_block(
+            tokenizer, response_token_ids, eos_token_ids, template_owner=template_owner
+        ),
+        segment_closer=find_segment_closer(
             tokenizer, response_token_ids, eos_token_ids, template_owner=template_owner
         ),
     )

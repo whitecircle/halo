@@ -77,7 +77,7 @@ def test_raw_vlm_map_keeps_mixed_modality_rows_intact():
         image_row, text_row = split[0], split[-1]
         assert image_row["history"][0]["content"][0] == {"type": "image"}, "the image part gained a text slot"
         assert isinstance(image_row["images"][0], Image.Image)
-        assert text_row["history"][0]["content"] == [{"type": "text", "text": f"question {len(split) - 1}"}]
+        assert text_row["history"][0]["content"] == f"question {len(split) - 1}", "a string reads back as written"
         assert text_row["images"] == []
 
 

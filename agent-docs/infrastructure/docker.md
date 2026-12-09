@@ -6,14 +6,17 @@ everything but the host-runnable gates ([Contributing → Ground rules](../contr
 - `halo:hopper` runs on H100/H200 (SM90) with FA2, FA3 and DeepEP.
 - `halo:blackwell` runs on B200 (SM100) and B300 (SM103) with FA2, FA4 and DeepEP, and has no FA3.
 - `halo:vllm-0.32.0` is the vLLM rollout server, a separate container.
-- `halo:vllm-0.1.dev25249` is the vLLM rollout server for Inkling 2, the only family it serves.
+- `halo:vllm-0.34.0rc1.dev1133` is the vLLM rollout server for Inkling 2, the only family it serves.
 - `halo:sglang-0.5.22` is the SGLang rollout server, a separate container.
 
-All five are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
+Release images are published to Amazon ECR Public under `public.ecr.aws/whitecircle/halo` with the same tags
 (anonymous pulls, no AWS account; [Registry](#registry)), or build credential-free from source
 ([Building](#building)) under these local names. A published image holds its release's dependencies, so it runs
-the checkout of its own release tag, and a checkout of `main` needs an image built from it. The images are
-x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does not provide.
+the checkout of its own release tag, and a checkout of `main` needs an image built from it.
+Across the move to transformers 5.26.0 the two fail at `import halo` when mixed: a checkout on that pin fails on
+the 1.3.0 images, which shipped transformers 5.24.1, and a checkout from before the pin fails on an image built on
+it. The images are x86_64-only: Grace-based GB200/GB300 hosts (aarch64) need an arm64 build the Dockerfile does
+not provide.
 
 The host needs an NVIDIA driver R580 or newer, the CUDA 13 floor the images' CUDA 13.2 runs on (the GPU
 tiers run on 580.159.03), and the NVIDIA Container Toolkit.
@@ -108,7 +111,8 @@ docker run -d --rm --name <job> \
 |-----------|--------|-----------|
 | Base NGC `nvcr.io/nvidia/pytorch:26.03-py3` (Ubuntu 24.04, Python 3.12, CUDA 13.2) | Yes | Yes |
 | PyTorch 2.11.0+cu130 (reinstalled from the cu130 index over the base's build) | Yes | Yes |
-| Transformers 5.24.1 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.22.0 · sentence-transformers 6.1.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
+| Transformers 5.26.0 · TRL 1.14.2 · Accelerate 1.11.0 · PEFT 0.22.0 · sentence-transformers 6.3.0 · Liger 0.8.4 (`uv.lock`) | Yes | Yes |
+| huggingface-hub 2.5.0 · tokenizers 0.23.3 · datasets 5.2.0 · `kernels` 0.19.1 (`uv.lock`) | Yes | Yes |
 | Flash Attention 2 | Built from tag `v2.8.3.post1`, split-K kernels stubbed | Inherited from `BASE_IMAGE`, which is the pin; the build asserts it imports |
 | Flash Attention 3 (SM90) | Yes | No |
 | Flash Attention 4 (`flash-attn-4[cu13]==4.0.0b37`, `flash_attn.cute`) | No | Yes |
@@ -125,9 +129,10 @@ docker run -d --rm --name <job> \
 | uv 0.10.x, AWS CLI v2, bubblewrap (Claude Code via `INSTALL_CLAUDE_CODE=1`, off by default) | Yes | Yes |
 
 `TARGET_GPU` writes the build's CUDA arch list to `/etc/cuda_arch`: `9.0` for Hopper, `10.0+PTX` for
-Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`;
-it is not an image `ENV`, and only the login shell re-exports it (`.bashrc`), so a bare
-`docker run ... python` sees it unset. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
+Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`.
+The image's `ENV` keeps the base's `TORCH_CUDA_ARCH_LIST=7.5 8.0 8.6 9.0 10.0 12.0+PTX`, which a bare
+`docker run ... python` and a `bash -lc` job see: `.bashrc` re-exports `/etc/cuda_arch` only in an
+interactive shell. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
 does not bound the kernels Halo runs). `transformer_engine` is uninstalled.
 
 On Blackwell FA4 is the auto-selected attention and FA2 stays available
@@ -142,7 +147,7 @@ The build needs no GPU (it cross-compiles via `TORCH_CUDA_ARCH_LIST`) and no cre
 make build-hopper
 make build-blackwell
 make build-vllm      # halo:vllm-0.32.0
-make build-vllm-inkling2   # halo:vllm-0.1.dev25249, Dockerfile.vllm with --build-arg VLLM_ENGINE=inkling2
+make build-vllm-inkling2   # halo:vllm-0.34.0rc1.dev1133, Dockerfile.vllm with --build-arg VLLM_ENGINE=inkling2
 make build-sglang    # halo:sglang-0.5.22
 make build-all       # all five
 
@@ -187,7 +192,7 @@ release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `A
   to keep SASS (`CUTE_DSL_KEEP=sass`).
 - **Build-time checks.** `docker/training/verify_image.py` imports the stack, the target GPU's
   attention kernels, the cutlass-dsl the locked install re-pins and the extras; the build then runs
-  `halo --help` and checks the bubblewrap jail's subordinate id maps. DeepEP needs `libcuda.so.1`, so
+  `halo --help` and checks the bubblewrap jail's subordinate id maps. DeepEP's kernels need a GPU, so
   it is checked at runtime ([Verifying](#verifying-and-debugging)).
 - **License.** The images are labeled `LicenseRef-Halo` and carry `LICENSE` + `APACHE-2.0.txt`.
 
@@ -200,6 +205,7 @@ DeepEP or the base image.
 |----------|-------|--------|
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `1` | Latched by the driver at `cuInit` (DeepEP import), so it must be set from PID 1. The setting EP is validated with ([DeepEP](deepep.md#environment-variables)); it does not make racy single-domain multi-group EP safe, which `ParallelismConfig` rejects. |
 | `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` | `0` | The NGC base defaults fp32 matmuls to TF32, whose 10-bit mantissa collapses adjacent RoPE positions past 2048 in remote code that computes RoPE with a matmul. |
+| `USE_HUB_KERNELS` | `NO` | With `kernels` installed, a stock `from_pretrained` kernelizes the model by default, swapping layer forwards for kernel-hub builds it fetches from the Hub at the load. `NO` turns that off for every load, an explicit `use_kernels=True` included. Halo's own loads pass `use_kernels=False` either way. Set `YES` to let your own stock loads in the image kernelize, which fetches the builds from the Hub. `NO` also leaves `kernels`' per-call wrappers off every modeling module imported after `halo`, which saves host time on each layer forward ([Qwen3.5 → Linear attention](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). Outside the image the variable is unset, which transformers reads as `YES`, so set `NO` there too. |
 | `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` | Persist the FA4 CuTe DSL kernel cache. FA4 compiles each kernel on its first use: the first call of one forward kernel at 4,096 tokens and 16 heads took 2.4 s on one B300, and 2.9 ms from a filled cache ([GPU Training Theory → The first call is slow](../reference/gpu-training-theory.md#the-first-call-is-slow)). |
 | `CUTE_DSL_ENABLE_TVM_FFI` | `1` | TVM-FFI direct-invocation ABI for CuTe DSL kernels. Liger's CuTe DSL RoPE returns wrong results under it, so Halo pins Liger's RoPE to Triton ([Liger → Kernel implementation](../optimization/liger-kernels.md#kernel-implementation)). |
 | `EP_SUPPRESS_NCCL_CHECK` | `1` | Silences DeepEP's duplicate-NCCL-runtime check, which flags the NGC base's HPC-X NCCL transport plugin beside the pip `libnccl.so.2`. |
@@ -262,11 +268,11 @@ job, so there is no separate `-efa` tag. The launch env per fabric:
 
 `halo:vllm-0.32.0` is upstream `vllm/vllm-openai:v0.32.0` and `halo:sglang-0.5.22` upstream
 `lmsysorg/sglang:v0.5.22`, each with the `uv.lock` NCCL, the EFA userspace and the weight-sync patches
-asserted at build. `halo:vllm-0.1.dev25249` is the same `Dockerfile.vllm` over vLLM's Inkling 2 build, vLLM main
-with the Inkling 2 model ([vllm-project/vllm#67325](https://github.com/vllm-project/vllm/pull/67325)); it serves
+asserted at build. `halo:vllm-0.34.0rc1.dev1133` is the same `Dockerfile.vllm` over vLLM's Inkling 2 build, vLLM main
+at commit `647a76866b4559a74e27d1c6b55fbffe85c07ce4`; it serves
 Inkling 2 and no other family ([Inkling 2](../models/inkling2.md#rollouts)). Its base is upstream's
-`vllm/vllm-openai:inkling-2-small`, a moving tag, pinned by digest, and the build asserts the engine reports
-`0.1.dev25249+gb974b306f`. Each image pins its own torch and transformers, so the trainer never imports
+`vllm/vllm-openai` pinned by digest, and the build asserts the engine reports
+`0.34.0rc1.dev1133+g647a76866`. Each image pins its own torch and transformers, so the trainer never imports
 either engine.
 
 The compose files require one host path each, with no fallback: `HALO_SCRATCH` for
@@ -281,19 +287,19 @@ Prebuilt images live on Amazon ECR Public:
 ```bash
 docker pull public.ecr.aws/whitecircle/halo:blackwell     # or :hopper
 docker pull public.ecr.aws/whitecircle/halo:vllm-0.32.0
-docker pull public.ecr.aws/whitecircle/halo:vllm-0.1.dev25249   # Inkling 2 only
+docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133   # Inkling 2
 docker pull public.ecr.aws/whitecircle/halo:sglang-0.5.22
 ```
 
-Each moving tag has an immutable release pin: `blackwell-1.3.0`, `hopper-1.3.0`, `vllm-0.32.0-1.3.0`,
-`vllm-0.1.dev25249-1.3.0`, `sglang-0.5.22-1.3.0`. There is deliberately no `latest`, which would let a Hopper host pull a
-Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
+Each moving tag has an immutable release pin: `blackwell-1.3.1`, `hopper-1.3.1`, `vllm-0.32.0-1.3.1`,
+`vllm-0.34.0rc1.dev1133-1.3.1`, `sglang-0.5.22-1.3.1`. There is deliberately no `latest`, which would let a Hopper
+host pull a Blackwell image. Pair a trainer with the server images of the same release: the vLLM image unpickles
 the trainer's `ncclUniqueId` through a shim at the trainer's module path. Pin a release by pulling its
 tag and retagging it under the local name the `make` targets use:
 
 ```bash
-docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.0
-docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.0 halo:hopper
+docker pull public.ecr.aws/whitecircle/halo:hopper-1.3.1
+docker tag  public.ecr.aws/whitecircle/halo:hopper-1.3.1 halo:hopper
 ```
 
 The compose files take the server images from `VLLM_IMAGE` / `SGLANG_IMAGE` (default: the local
@@ -322,8 +328,8 @@ docker logs <container_id>                 # view job logs
 docker system prune -a                     # free disk on "no space left"
 ```
 
-The FA3 line is Hopper-only. DeepEP imports only with `--gpus`: a runtime DeepEP import error usually
-means the container ran without `--gpus all`. Containers carry no AWS credentials; mount
+The FA3 line is Hopper-only. `import deep_ep` loads its extension without a GPU as well, so the line proves
+the build, not the device; DeepEP's kernels run only with `--gpus`. Containers carry no AWS credentials; mount
 `-v ~/.aws:/root/.aws` for S3 and re-run `aws sso login` on the host after an `SSOTokenLoadError`
 ([AWS Auth](aws-auth.md)).
 
@@ -377,3 +383,6 @@ def train():
     )
     volume.commit()
 ```
+
+On Modal's Image Builder `2025.06`, a function on a vLLM server image fails at startup until the Modal client is
+installed into the image ([Modal → Serving with vLLM](../../human-docs/modal.md#serving-with-vllm)).

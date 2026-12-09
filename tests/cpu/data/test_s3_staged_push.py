@@ -3,6 +3,7 @@
 destination or in a sealed staging tree at every instant, an interrupted promote leaves the destination loudly
 unreadable, and ``load_s3_dataset`` recovers from the newest sealed tree."""
 
+import os
 import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -445,6 +446,120 @@ def test_a_folder_larger_than_the_free_space_is_refused_before_any_download(tmp_
         client.download_folder(KEY, str(tmp_path / "local"))
     assert not [op for op, _ in fake.ops if op == "download"]
     assert not (tmp_path / "local").exists(), "a retry without overwrite would be refused on the directory left"
+
+
+def _local_copy(tmp_path: Path, size: int = 1000) -> Path:
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "old.bin").write_bytes(b"o" * size)
+    return local
+
+
+def _refuse_listing(name):
+    raise ClientError(
+        {"Error": {"Code": "InternalError", "Message": "We encountered an internal error"}}, "ListObjectsV2"
+    )
+
+
+def _too_large(fake, monkeypatch):
+    fake._write(f"{KEY}/a.bin", b"n" * 5000)
+    monkeypatch.setattr(s3_client, "free_disk_bytes", lambda path: 1)
+
+
+def _single_object(fake, monkeypatch):
+    fake._write(KEY, b"one object, not a folder")
+
+
+def _folder_markers_only(fake, monkeypatch):
+    fake._write(f"{KEY}/", b"")
+    fake._write(f"{KEY}/train/", b"")
+
+
+def _listing_fails(fake, monkeypatch):
+    fake._write(f"{KEY}/a.bin", b"n")
+    monkeypatch.setattr(fake, "get_paginator", _refuse_listing)
+
+
+@pytest.mark.parametrize(
+    ("source", "refusal", "match"),
+    [
+        (_too_large, OSError, r"GB free, counting the copy it would replace"),
+        (_single_object, FileNotFoundError, r"No file under s3://test-bucket/datasets/results/"),
+        (_folder_markers_only, FileNotFoundError, r"single object or an empty folder"),
+        (_listing_fails, ClientError, r"InternalError"),
+    ],
+    ids=["too_large", "single_object", "folder_markers_only", "listing_fails"],
+)
+def test_an_overwrite_the_source_refuses_keeps_the_copy_it_would_replace(
+    tmp_path, monkeypatch, source, refusal, match
+):
+    """The local copy goes only once the source is listed, holds a file and fits, so a refused download keeps it and
+    no empty folder is reported as downloaded."""
+    client, fake = _client()
+    local = _local_copy(tmp_path)
+    source(fake, monkeypatch)
+    with pytest.raises(refusal, match=match):
+        client.download_folder(KEY, str(local), overwrite=True)
+    assert (local / "old.bin").read_bytes() == b"o" * 1000
+    assert not [op for op, _ in fake.ops if op == "download"]
+
+
+def _volume(tmp_path: Path, capacity: int):
+    """``free_disk_bytes`` of a volume of ``capacity`` bytes holding what is under ``tmp_path``."""
+
+    def free(_path) -> int:
+        return capacity - sum(entry.stat().st_size for entry in tmp_path.rglob("*") if entry.is_file())
+
+    return free
+
+
+def test_an_overwrite_counts_the_space_the_replaced_copy_frees(tmp_path, monkeypatch):
+    """A new copy that fits only once the old one is gone still replaces it."""
+    client, fake = _client()
+    local = _local_copy(tmp_path, size=1000)
+    fake._write(f"{KEY}/a.bin", b"n" * 600)
+    fake._write(f"{KEY}/b.bin", b"m" * 600)
+    monkeypatch.setattr(s3_client, "free_disk_bytes", _volume(tmp_path, capacity=1500))
+    client.download_folder(KEY, str(local), overwrite=True)
+    assert sorted(path.name for path in local.iterdir()) == ["a.bin", "b.bin"]
+
+
+def test_a_key_with_no_file_under_it_is_refused_before_its_target_exists(tmp_path):
+    """No old copy to keep: a single object downloaded to a new path used to come back as an empty folder."""
+    client, fake = _client()
+    fake._write(KEY, b"one object, not a folder")
+    target = tmp_path / "fresh"
+    with pytest.raises(FileNotFoundError, match=r"No file under s3://test-bucket/datasets/results/"):
+        client.download_folder(KEY, str(target))
+    assert not target.exists()
+
+
+def test_a_sparse_old_copy_is_credited_only_the_blocks_it_holds(tmp_path, monkeypatch):
+    """Removing a file frees its blocks, not its length, so a sparse copy counted at its length would be removed and
+    the transfer then fail."""
+    client, fake = _client()
+    local = tmp_path / "local"
+    local.mkdir()
+    with open(local / "sparse.bin", "wb") as handle:
+        handle.truncate(10**6)
+    assert (local / "sparse.bin").stat().st_blocks * 512 < 5000, "the volume under tmp_path writes no sparse file"
+    fake._write(f"{KEY}/a.bin", b"n" * 5000)
+    monkeypatch.setattr(s3_client, "free_disk_bytes", lambda path: 1000)
+    with pytest.raises(OSError, match=r"GB free, counting the copy it would replace"):
+        client.download_folder(KEY, str(local), overwrite=True)
+    assert (local / "sparse.bin").stat().st_size == 10**6
+
+
+def test_an_old_copy_another_hard_link_keeps_frees_nothing(tmp_path, monkeypatch):
+    """Removing a file another link keeps returns no space, so counting it would remove the copy and then fail."""
+    client, fake = _client()
+    local = _local_copy(tmp_path, size=1000)
+    os.link(local / "old.bin", tmp_path / "elsewhere.bin")
+    fake._write(f"{KEY}/a.bin", b"n" * 1200)
+    monkeypatch.setattr(s3_client, "free_disk_bytes", lambda path: 500)
+    with pytest.raises(OSError, match=r"0\.0 GB free, counting the copy"):
+        client.download_folder(KEY, str(local), overwrite=True)
+    assert (local / "old.bin").read_bytes() == b"o" * 1000
 
 
 def test_a_torn_destination_is_never_published_and_recovers_from_the_sealed_push(tmp_path):

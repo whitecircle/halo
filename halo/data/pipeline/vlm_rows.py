@@ -9,9 +9,9 @@ from typing import Any
 import datasets
 from datasets.features import Json
 from datasets.utils.file_utils import xopen
-from PIL import Image
 
 from halo.data.audio_storage import cast_audio_to_storage
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -27,6 +27,8 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_AUDIO_COLUMN, VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    ConversationImage,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_training_text,
     resolve_audio_clip_limits,
@@ -99,14 +101,16 @@ def build_vlm_history(
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
     audio_count: int = 0,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
-    non-JSON string raises as a malformed column. ``audio_count`` is the row's audio clips, which its bare audio
-    parts pair with by order."""
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
+    """The history and images :func:`extract_conversation_images` makes of the conversation, its placeholders filled
+    from ``images`` (:func:`normalize_vlm_conversation`). An empty conversation passes through; ``None`` or a non-JSON
+    string raises as a malformed column. ``audio_count`` is the row's audio clips, which its bare audio parts pair
+    with by order."""
     conversation = resolve_json_value(raw_conversation)
     if conversation is None or isinstance(conversation, str):
         raise ValueError(
-            f"The conversation column holds a string that is not a valid JSON conversation: {conversation}"
+            f"The conversation column holds {conversation!r}, which is no message list and no JSON text of one. Store "
+            f"each row's conversation as a list of role/content messages, or as the JSON text of such a list."
         )
 
     return extract_conversation_images(
@@ -170,7 +174,9 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Extract images, reshape the conversation into history, and validate and retain the WAV clips without a processor."""
+    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history, and
+    the WAV clips validated and retained. No tokenizer: the render runs later in ``VLMDataCollator``, so output and
+    cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         audios = [_audio_clip_bytes(clip) for clip in _audio_clips(row.get(VLM_AUDIO_COLUMN))]
@@ -192,7 +198,7 @@ def build_vlm_row_processor(
 
         return {
             "history": history,
-            "images": images,
+            "images": encode_conversation_images(images),
             VLM_AUDIO_COLUMN: audios,
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
@@ -202,8 +208,8 @@ def build_vlm_row_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
-    ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
+    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
+    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
     multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
     (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(
@@ -232,9 +238,10 @@ def _filter_vlm_over_length(
     measured_history: _MeasuredHistory | None,
     eos_token_ids: frozenset[int],
 ):
-    """Drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the collator being the
-    exact backstop. Raises on an audio clip at another rate than the processor reads or too long for its audio
-    placeholders. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
+    """COLLECTIVE: drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the
+    collator being the exact backstop. Raises on an audio clip at another rate than the processor reads or too long
+    for its audio placeholders, and on every rank where any rank's rows were all dropped, since a presharded corpus
+    counts per rank."""
     # The cache's processor signature sees the chat template and tokenizer, not the audio settings.
     audio_limits = resolve_audio_clip_limits(processor, required=False)
 
@@ -291,6 +298,7 @@ def prepare_vlm_dataset(
         )
     # The processor's own template renders these rows, which may not be the one its tokenizer was probed on.
     reject_unrendered_reasoning_effort(processor, args.reasoning_effort_field)
+    warn_if_reply_misses_generation_prompt(processor)
     # Here, not per script: every consumer would otherwise train text-only on a mistyped column in silence.
     if args.images_field:
         reject_missing_render_column(ds, str(args.dataset), "images_field", args.images_field)
@@ -326,6 +334,7 @@ def prepare_vlm_dataset(
             desc=desc,
             cache_key_extras={**cache_key_extras, "audio_path_digest": audio_digests[name]},
             features=datasets.Features({**passed, **vlm_map_features()}),
+            decode_images=False,
         )[name]
     return _filter_vlm_over_length(
         datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids

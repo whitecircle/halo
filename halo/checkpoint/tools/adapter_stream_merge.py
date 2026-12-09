@@ -39,6 +39,7 @@ from halo.checkpoint.format import (
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
 from halo.checkpoint.reading import (
+    SAFETENSORS_FLOAT_DTYPES,
     StreamingCheckpointReader,
     checkpoint_shard_files,
     detect_model_type,
@@ -88,9 +89,10 @@ _LORA_WEIGHT_KEY = re.compile(r"^(?P<module>.+)\.lora_(?P<half>[AB])\.(?P<param>
 _MAGNITUDE_KEY = re.compile(r"^(?P<module>.+)\.lora_magnitude_vector$")
 _EXPERT_KEY = re.compile(r"^(?P<layer>.+)\.experts\.(?P<attr>[^.]+)\.lora_(?P<half>[AB])$")
 _DELTA_BYTES_PER_ELEMENT = 4
-# Stored dtypes (safetensors names) whose values are the weight itself, so a delta adds to them.
-_FOLDABLE_DTYPES = frozenset({"F16", "BF16", "F32", "F64"})
 _LAYER_COPIES_IN_FLIGHT = 3
+_FUSED_GATE_UP_KINDS = frozenset(
+    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
+)
 
 # A key's fold: the merged tensor from the base's.
 Fold = Callable[[torch.Tensor], torch.Tensor]
@@ -150,11 +152,6 @@ class _ExpertLayer:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
         return (base.float() + delta).to(base.dtype)
-
-
-_FUSED_GATE_UP_KINDS = frozenset(
-    {ExpertLayoutKind.FUSED, ExpertLayoutKind.FUSED_SPLIT_PER_EXPERT, ExpertLayoutKind.INTERLEAVED_GLU}
-)
 
 
 def _required_attrs(kind: ExpertLayoutKind, present: set[str]) -> set[str]:
@@ -276,15 +273,16 @@ class _MergePlan:
 
 
 def _unmergeable_remedy(holds_expert_lora: bool) -> str:
-    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a tied embedding pair
-    untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
+    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a split tied embedding
+    pair untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
     pair."""
     if holds_expert_lora:
         return (
             "an adapter holding native expert LoRA has no in-memory merge, which would drop its expert deltas: train "
-            "with merge_expert_lora_on_save: true, whose gathered save folds both halves and writes a tied embedding "
-            "pair untied. That flag refuses a LoRA on either half of a tied pair, so list such a half in "
-            "lora_modules_to_save instead of lora_target_modules, or leave it out"
+            "with merge_expert_lora_on_save: true, whose gathered save folds both halves, writing a copy of one half "
+            "of a tied embedding pair untied and one copy both halves share tied. That flag refuses a LoRA on either "
+            "half of a tied pair, so list such a half in lora_modules_to_save instead of lora_target_modules, or "
+            "leave it out"
         )
     return "a dense adapter merges in memory with merge_peft_adapters.py without --streaming"
 
@@ -557,8 +555,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     if tied_rewrites:
         raise ValueError(
             f"The adapter at {adapter_dir} rewrites {tied_rewrites}, which the base at {base_dir} ties to another "
-            f"tensor (tie_word_embeddings): the run computed the two with different weights, and the streaming merge, "
-            f"which keeps the base's keys and config, would write one weight for both; {remedy}."
+            f"tensor (tie_word_embeddings). The streaming merge keeps the base's keys and config, which hold one "
+            f"tensor for both halves, so it refuses a rewrite of either half, whether the run computed the two with "
+            f"different weights or from one copy both share (ensure_weight_tying); {remedy}."
         )
     neutralizes_sinks = _has_neutralized_sinks(adapter_dir)
     sinks = {key for key in base if is_sink_key(key)} if neutralizes_sinks else set()
@@ -624,7 +623,7 @@ def _reject_packed_tensors(base_dir: str, adapter_dir: str, rewritten: dict[str,
     """``rewritten`` maps each base tensor the merge would rewrite to its stored dtype. A packed tensor (NVFP4
     nibbles, MXFP8 or fp8 bytes with their scales apart) is no weight, and a fold adds its delta to the stored
     values at the stored dtype. A quantized base whose rewritten tensors are all stored as floats merges."""
-    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in _FOLDABLE_DTYPES)
+    packed = sorted(f"{key} ({dtype})" for key, dtype in rewritten.items() if dtype not in SAFETENSORS_FLOAT_DTYPES)
     if not packed:
         return
     raise ValueError(

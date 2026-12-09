@@ -1,6 +1,7 @@
 """The trainer's side of the program runner: a session that sends Requests through a backend's sandbox and reads the
 Replies as verdicts. A backend supplies :meth:`RunnerSession.exchange`."""
 
+import os
 import signal
 from abc import abstractmethod
 from dataclasses import dataclass
@@ -77,7 +78,8 @@ class RunnerSession(SandboxSession):
         self.interpreter = interpreter
         self._build: Build | None = None
         self._prepared: list[PreparedEntry] | None = None
-        # write_file's inputs by path, which a reset writes again: no prepare does.
+        # write_file's inputs by normalized path, as the prepared tree keys them, which a reset writes again: no
+        # prepare does.
         self._inputs: dict[str, str] = {}
         self._reset_pending = False
         self._wrote_files = False
@@ -145,7 +147,7 @@ class RunnerSession(SandboxSession):
         self._prepared = None
         if isinstance(result, Tampered):
             raise SessionPathError(result.reason)
-        self._inputs[path] = content
+        self._inputs[os.path.normpath(path)] = content
         self._wrote_files = True
 
     def read_file(self, path: str) -> str | None:

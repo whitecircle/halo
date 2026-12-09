@@ -85,7 +85,7 @@ precision each split was scored in (`LOGPROB_PRECISION_KEY`;
 [DPO](../training-methods/preference/dpo.md#resuming-a-precompute-run),
 [offline GRPO](../training-methods/grpo/offline.md#reference-model)).
 
-DPO and KTO share one `TRLPreferenceMixin` (`preference/trl_preference.py`), first in their bases: it
+DPO and KTO share one `TRLPreferenceMixin` (`preference/trl_preference.py`), ahead of their distributed and TRL bases: it
 runs their construction (TRL's Liger path off, reference resume, distributed config, reference gates,
 TRL's construction-time reference hash skipped), rebinds TRL's log-prob functions to fp32 ones, and runs
 the reference sweep on the DP axis. Ahead of `DistributedTrainerMixin` its sidecar hook wins over the
@@ -93,6 +93,7 @@ checkpointing default; ahead of the TRL base its rebinds wrap TRL's loss and ref
 declares `REFERENCE_COLUMNS` and its Liger reason; `CTOR_POSITIONS` is derived from the TRL base's
 signature per subclass. SMPO, DPO and KTO construction refusals are pure functions in
 `preference/preference_rules.py`.
+DPO's opt-in `ChunkedDPOScoringMixin` precedes it and replaces policy and reference scoring inside the wrapped root forward; the shared reference lifecycle stays unchanged ([bounded head scoring](../training-methods/preference/dpo.md#bounded-head-scoring)).
 Offline GRPO's `reference_cache.py` streams current-batch scores to filesystem-aware writers and
 maps the ordered ragged token values; its reference mixin attaches those buffers without repacking
 them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
@@ -184,7 +185,7 @@ and aux-loss MoE balancing are rejected later, at the model split
 
 ## Modality support
 
-Modality routing differs by method. SFT, SMPO, DPO, reward modeling and the distillation scripts key
+Modality routing differs by method. SFT, SMPO, DPO, reward modeling, offline GRPO and the distillation scripts key
 on the **run** (`is_vlm_run_across_ranks`): the VLM data path needs a multimodal checkpoint *and* declared image
 data, so text-only rows on a natively-multimodal model (Qwen3.5/3.6, Gemma 4, Inkling) train through
 the text pipeline with packing available ([declaration rules](../data/dataset-formats.md#sft-vlm)).
@@ -192,7 +193,7 @@ the text pipeline with packing available ([declaration rules](../data/dataset-fo
 KTO routes its data path off the **dataset** (TRL's own column probe), as
 `scripts/training/preference/kto.py` states. The model class always follows the checkpoint. SFT,
 DPO, KTO, SMPO and distillation load the processing class by the rule in
-[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling loads the processor
+[SFT — VLMs](../training-methods/sft.md#vision-language-models); reward modeling and offline GRPO load the processor
 for an image run only.
 
 | Method | Vision | Notes |
@@ -204,7 +205,8 @@ for an image run only.
 | Self-distillation (SDPG offline) | Yes | Privileged hint appended to the last user turn; teacher branch fails loud on overflow |
 | Reward | Yes, on score-headed families | `DataCollatorForVLMPreference` expands images into the shared prompt at collation. Refused before the load on a multimodal family with no sequence-classification head. See [Reward — VLMs](../training-methods/reward-modeling.md#vision-language) |
 | Classification | No | Same head roster as reward modeling, but the classification script has no vision data path; multimodal architectures still train on text |
-| GRPO (offline / online / async) | No | Text rollouts |
+| Offline GRPO | Yes | Images in the prompt only; each group's prompt is expanded at map time and an over-budget group dropped. CP, PP and a prefix-LM checkpoint (PaliGemma) are refused before the model load. See [Offline GRPO — Images](../training-methods/grpo/offline.md#images) |
+| GRPO (online / async) | No | Text rollouts |
 | Embedding | No | Text towers only |
 
 The data contract is the same across methods: conversations carry typed content parts
@@ -304,8 +306,8 @@ rank-local firing would hang a job whose microbatch touches different adapters p
 every floating-point parameter rank 0's copy: the sync averages gradients only, so adapters the ranks
 drew from their own RNG streams would otherwise stay apart for the whole run.
 
-The sync is one bucketed all-reduce over every trainable grad per optimizer step, with membership
-agreed by a grad-presence mask so no rank reduces alone. It is ordered ahead of clipping (otherwise
+The sync is one bucketed all-reduce over every trainable gradient per optimizer step, with membership
+agreed by a gradient-presence mask so no rank reduces alone. It is ordered ahead of clipping (otherwise
 each rank clips by its own coefficient) and backstopped by a step-pre-hook for a step that misses the clip.
 
 ## Parallelism modes
@@ -335,7 +337,7 @@ sync, and the EP layer skips its own hooks and the sweep its expert leg.
 
 In CP-only mode each rank computes partial gradients from its chunk and FSDP averaging yields the
 correct global mean (`effective_grad = (1/cp_size) * sum(partial_grad_i)`). In EP+TP with DP=1,
-DTensor and the EP sync alone; with DP>1, FSDP2 syncs non-EP params across nodes.
+DTensor and the EP sync alone; with DP>1, FSDP2 syncs non-EP parameters across nodes.
 
 Clipping and sync read the mesh groups (TP, DP) through the mesh accessors (`tp_group`, `dp_group`
 in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, expert-replica) off
@@ -343,16 +345,16 @@ in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, ex
 
 ### EP-aware gradient clipping
 
-A local norm is wrong when expert params are sharded, so the mixin patches
+A local norm is wrong when expert parameters are sharded, so the mixin patches
 `accelerator.clip_grad_norm_` to reconstruct the global norm from separate expert and non-expert
 norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 
-- DTensor params (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
+- DTensor parameters (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
   over the group that tiles them into the non-expert norm.
 - ETP: all-reduce expert shard norms within `expert_tp_group` first.
 - All EP topologies: all-reduce expert norms within the dispatch (sub-EP) group.
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
-  deferred sweep before the norm, so the replicas already hold identical expert grads.
+  deferred sweep before the norm, so the replicas already hold identical expert gradients.
 
 Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every clip derives one
 device-resident coefficient,
@@ -383,11 +385,11 @@ FSDP2 does not (`experts_fsdp_managed` false). `aten._fused_adamw_` raises "mixe
 DTensor" over that parameter set at the first step; the message names AdamWBF16 and
 `fp32_non_ep_params` as the two supported shapes.
 
-Each grad sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
+Each gradient sweep runs inside the patched `clip_grad_norm_`. At `max_grad_norm <= 0` transformers skips
 the clip but still calls it on every step for an unclipped norm, at an infinite threshold that
 `is_clipping_enabled` treats as no clipping, so no gradient is rescaled; the non-finite step guard reads
 that norm. `create_optimizer` also registers three step-pre-hooks (`_register_grad_sync_step_hooks`) as
-backstops for a step that misses the call: the TP replicated-grad sync, the deferred EP sweep
+backstops for a step that misses the call: the TP replicated-gradient sync, the deferred EP sweep
 (`runs_post_backward_sweep`), and the QLoRA DP sweep. Each sweep is marked once per step, so a hook acts only when the clip did
 not run it: the TP hook no-ops when `max_grad_norm > 0`, and the EP hook gates on whether the sweep
 already ran this step, never on `max_grad_norm`. Every hook sits out the zero-LR step torch takes to
@@ -618,7 +620,7 @@ sends, and closes the engine's update with `finish_weight_update`;
 `verify_first_push_parity` checks the served model against the trainer's own log-probs.
 EP layers are found by `isinstance(module, EPMoELayerBase)` rather than an `ep_config` probe (a PEFT
 `modules_to_save` wrapper forwards `__getattr__` and would match the wrapper too), and PEFT/LoRA is
-folded out of place into each base weight as it is sent, under base-model param names, without writing
+folded out of place into each base weight as it is sent, under base-model parameter names, without writing
 the frozen base ([PEFT](../optimization/peft.md#online-rl--rollout-server-weight-sync)).
 
 ## FSDP2 output capturing

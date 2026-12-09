@@ -24,15 +24,15 @@ no image build.
 
 ## Modal GPUs and Halo images
 
-Pin a release tag such as `1.3.0` so Modal caches the 45 GB image once and
+Pin a release tag such as `1.3.1` so Modal caches the 45 GB image once and
 later runs start in seconds. The tags Halo publishes are listed in
 [Installation](installation.md#2-get-the-image).
 
 | Modal `gpu=` | Architecture and memory | Halo image |
 | --- | --- | --- |
-| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` |
-| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
-| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.0` |
+| `"B200"` / `"B200:8"` | Datacenter Blackwell SM100 (180 GB / GPU) | `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` |
+| `"H200"` / `"H200:8"` | Hopper SM90 (141 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
+| `"H100"` / `"H100:8"` | Hopper SM90 (80 GB / GPU) | `public.ecr.aws/whitecircle/halo:hopper-1.3.1` |
 
 Use Modal Image Builder `2025.06` or newer, or set
 `MODAL_IMAGE_BUILDER_VERSION=2025.06`, so Modal keeps its runtime apart from
@@ -58,11 +58,11 @@ import modal
 app = modal.App("halo-sft-b200")
 
 image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.0")
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:blackwell-1.3.1")
     .entrypoint([])
     # The typing_extensions and aiohttp pins matter only on the legacy Image Builder.
     .run_commands(
-        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'"
+        "pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.1'"
     )
     .env(
         {
@@ -127,6 +127,11 @@ Run it from your machine:
 ```bash
 modal run train_halo_modal.py --hub-model-id <YOUR_USER>/qwen3-4b-ultrachat-lora
 ```
+
+This job, like every job on this page, runs the Halo 1.3.1 that the image
+holds at `/workspace`, not your checkout, so changes you made to Halo do not
+reach it. `halo launch` and `whitehalo launch` run that copy even when you
+start them from another directory.
 
 ## Your own dataset with InlineConfig
 
@@ -195,7 +200,7 @@ Request eight GPUs and pass `nproc=8`, and `whitehalo` starts
 ```python
 @app.function(
     image=image,
-    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.0
+    gpu="B200:8",  # or "H200:8" with public.ecr.aws/whitecircle/halo:hopper-1.3.1
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=12 * 3600,
@@ -293,6 +298,14 @@ Run it with the command below. To log to W&B, add
 modal run train_halo_modal.py::train_multinode
 ```
 
+## Online and environmental GRPO
+
+These methods need a rollout server beside the trainer, in its own container
+from the vLLM or SGLang image, and this page has no Modal recipe for one. Run
+them on your own machine. Hugging Face Jobs has a recipe for online GRPO that
+starts the server and the trainer as two jobs
+([Online GRPO in a network group](huggingface-jobs.md#online-grpo-in-a-network-group)).
+
 ## Checkpoints on the Volume
 
 List and download them with:
@@ -301,6 +314,50 @@ List and download them with:
 modal volume ls halo-runs /checkpoints
 modal volume get halo-runs /checkpoints/qwen3-4b-lora ./local-qwen3-4b-lora
 ```
+
+## Serving with vLLM
+
+To serve a trained model or a LoRA adapter, for example to score it, use the
+vLLM image of your Halo release, `public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1`.
+Inkling 2 is served from its own vLLM image ([Installation](installation.md)).
+
+```python
+import modal
+
+vllm_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1")
+    .entrypoint([])
+    # Off for a server other people can reach; see below.
+    .env({"VLLM_SERVER_DEV_MODE": "0"})
+)
+```
+
+Keep the image's `PYTHONPATH`. It puts Halo's `sitecustomize` first, which loads
+the vLLM patches and then runs Modal's own, which puts Modal's dependencies on
+the path. With Modal's path first or alone, Modal starts, but none of Halo's
+vLLM patches load
+([vLLM server patches](../agent-docs/infrastructure/rollout-servers.md#vllm-server-patches) ↗).
+
+The vLLM images before 1.3.1 never run Modal's `sitecustomize`, so on Image
+Builder `2025.06` a function on them fails in Modal's own startup with
+`No module named 'grpclib'`, before your code runs. On those images, add
+`.run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")`
+to the image. For Modal 1.7.0 it adds Modal and eight packages it needs, and
+changes no version already in the image.
+
+The image turns on vLLM's development routes, which RL weight sync drives. They
+let any caller sleep or pause the engine, load weights into it and call methods
+on its workers, so turn them off with `VLLM_SERVER_DEV_MODE=0` on a server that
+only answers requests
+([the routes](../agent-docs/infrastructure/rollout-servers.md#vllm) ↗).
+
+In the function, start `vllm serve` with the flags in
+[A LoRA adapter on vLLM](checkpoints.md#a-lora-adapter-on-vllm) and your
+adapter's path on the Volume. Until the model has loaded, the port refuses
+connections, so poll `http://localhost:8000/health` until it answers 200
+before you send the first request. For clients outside Modal, expose the port
+as a web endpoint. Modal's
+[vLLM example](https://modal.com/docs/examples/vllm_inference) shows how.
 
 ## Volume and image settings
 

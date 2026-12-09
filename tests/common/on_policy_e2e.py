@@ -169,9 +169,12 @@ def load_policy(
     attn_implementation: str | None = None,
     lora_target_modules: list[str] | None = None,
     trust_remote_code: bool = True,
+    text_only_model: bool = False,
+    tokenizer_subfolder: str | None = None,
 ):
     """Load the policy and adapters through the production path; returns ``(model, peft_config)``. ``weights_source``
-    is the base checkpoint, or the resume checkpoint where the EP/CP loader constructs from it."""
+    is the base checkpoint, or the resume checkpoint where the EP/CP loader constructs from it. ``text_only_model``
+    loads a composite checkpoint's text tower, and ``tokenizer_subfolder`` reads the tokenizer from that subfolder."""
     if peft is None:
         model, _ = load_distributed_model(
             model_name_or_path=weights_source,
@@ -179,6 +182,8 @@ def load_policy(
             dtype=torch.bfloat16,
             trust_remote_code=trust_remote_code,
             attn_implementation=attn_implementation,
+            text_only_model=text_only_model,
+            tokenizer_subfolder=tokenizer_subfolder,
             # The engine serves pretrained sinks; the fine-tuning reset would train a different model and sync
             # neutralized sinks.
             reset_sinks=False,
@@ -191,6 +196,8 @@ def load_policy(
         reset_sinks=False,
         attn_implementation=attn_implementation,
         lora_target_modules=lora_target_modules,
+        text_only_model=text_only_model,
+        tokenizer_subfolder=tokenizer_subfolder,
     )
     return model, peft_config
 

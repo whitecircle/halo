@@ -10,13 +10,14 @@ pre-tokenized dataset is not usable here."""
 import logging
 from functools import partial
 
-from transformers import AutoTokenizer, PreTrainedModel
+from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrainedModel
 from trl import SFTConfig
 
 from halo.config_validation import reject_non_default_args
 from halo.configs.distillation import SelfDistillScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
     SelfDistillVLMDataCollator,
@@ -42,12 +43,14 @@ from halo.entrypoints.data_setup import (
     resolve_vlm_run,
 )
 from halo.entrypoints.model_setup import (
+    RowAttentionPlan,
     apply_max_length,
     apply_text_path_padding_side,
     install_resolved_tokenizer,
     load_policy_model,
     log_model_info,
     plan_row_attention,
+    reject_fa4_varlen_request,
 )
 from halo.entrypoints.script import (
     configure_balancing_and_build_callbacks,
@@ -57,10 +60,11 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
-from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows, resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import hub_metadata_main_first
@@ -141,6 +145,7 @@ def _build_text_dataset_and_collator(
     ds, args, tokenizer, max_length, model_config, generation_config, num_proc, hint_template
 ):
     """Text path: the splits encoded once at prep, the confidence column kept for the collator's weights."""
+    warn_if_reply_misses_generation_prompt(tokenizer)
     train_dataset = ds["train"]
     eval_dataset = ds.get("test")
     collator = SelfDistillTextCollator(
@@ -211,23 +216,72 @@ def _reference_path(args, model_config) -> str:
     return args.reference_model_name_or_path or model_config.model_name_or_path
 
 
-def _require_reference_token_ids(args, model_config) -> None:
-    """A weighted anchor from another repo must tokenize as the policy's does. Reads only the tokenizer files, so main
-    runs it before the dataset prep and policy load."""
+def _find_separate_reference(args, model_config) -> str | None:
+    """The anchor's repo where it is weighted and is not the policy's own, else ``None``."""
     ref_path = _reference_path(args, model_config)
     if args.reference_kl_coef <= 0 or ref_path == model_config.model_name_or_path:
+        return None
+    return ref_path
+
+
+def _require_reference_token_ids(args, model_config) -> None:
+    """A weighted anchor from another repo must tokenize as the policy's does, and only such an anchor reads
+    ``reference_tokenizer_subfolder``. Reads only the tokenizer files, so main runs it before the dataset prep and
+    policy load."""
+    ref_path = _find_separate_reference(args, model_config)
+    if ref_path is None:
+        # reference_kl_coef <= 0 with a reference named is refused before this, so the anchor is the student's own.
+        if args.reference_tokenizer_subfolder:
+            raise ValueError(
+                f"reference_tokenizer_subfolder={args.reference_tokenizer_subfolder!r} is set, but "
+                f"reference_model_name_or_path names the student's own checkpoint, which takes the student's tokenizer "
+                f"(tokenizer_subfolder). Drop reference_tokenizer_subfolder."
+            )
         return
 
     def fetch(local_files_only: bool):
         options = {"trust_remote_code": model_config.trust_remote_code, "local_files_only": local_files_only}
         return (
             AutoTokenizer.from_pretrained(
-                model_config.model_name_or_path, revision=model_config.model_revision, **options
+                model_config.model_name_or_path,
+                revision=model_config.model_revision,
+                **options,
+                **resolve_tokenizer_subfolder_kwargs(model_config.tokenizer_subfolder),
             ),
-            AutoTokenizer.from_pretrained(ref_path, **options),
+            AutoTokenizer.from_pretrained(
+                ref_path, **options, **resolve_tokenizer_subfolder_kwargs(args.reference_tokenizer_subfolder)
+            ),
         )
 
     verify_same_token_ids(*hub_metadata_main_first("reference_tokenizers", fetch))
+
+
+def _fetch_reference_config(ref_path: str, model_config) -> PretrainedConfig:
+    """COLLECTIVE. The separate reference's config at its main, where its load reads it."""
+
+    def fetch(local_files_only: bool):
+        return AutoConfig.from_pretrained(
+            ref_path, trust_remote_code=model_config.trust_remote_code, local_files_only=local_files_only
+        )
+
+    return hub_metadata_main_first("reference_config", fetch)
+
+
+def _reject_fa4_reference_request(args, model_config, sft_config, plan: RowAttentionPlan) -> None:
+    """COLLECTIVE where a separate reference is weighted. It resolves the policy's request against its own config and
+    scores the same padded rows, so a pinned FA4 its load keeps on attention FA4's varlen kernels refuse (Gemma 2 27B
+    beside a head_dim-256 Gemma 2 policy, whose own load moves the pin to FA2) is refused before any weight loads."""
+    ref_path = _find_separate_reference(args, model_config)
+    if ref_path is None:
+        return
+    reject_fa4_varlen_request(
+        model_config,
+        plan.attn_default,
+        varlen_rows=plan.varlen_rows,
+        dtype=resolve_training_dtype(sft_config),
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+        checkpoint_config=_fetch_reference_config(ref_path, model_config),
+    )
 
 
 def _load_sdpg_reference(
@@ -336,11 +390,13 @@ def main():
     is_vlm = resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model)
 
     # One padded row per conversation in each branch: more than one per batch reaches the varlen kernel.
-    attn_default = plan_row_attention(
+    plan = plan_row_attention(
         model_config,
         sft_config,
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
-    ).attn_default
+    )
+    attn_default = plan.attn_default
+    _reject_fa4_reference_request(args, model_config, sft_config, plan)
     policy = load_policy_model(context, sft_config, model_config, args, vlm_run=is_vlm, attn_default=attn_default)
     model = policy.model
     if is_vlm:

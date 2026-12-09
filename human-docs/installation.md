@@ -44,6 +44,7 @@ Pick the image that matches your GPUs:
 | B200 / B300 | `halo:blackwell` | Flash Attention 4 + 2 |
 | H100 / H200 | `halo:hopper` | Flash Attention 3 + 2 |
 | A100, RTX 3090 / 4090 (single GPU, LoRA/QLoRA) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP; not validated |
+| RTX PRO 6000, RTX 50-series (no expert parallelism) | `halo:blackwell` | Flash Attention 2 / SDPA; no DeepEP, which needs NVLink between the GPUs; not validated |
 
 Pull a prebuilt image from Amazon ECR Public (no login or AWS account needed) and
 give it the local name:
@@ -62,17 +63,18 @@ Don't skip the retag: this guide, the `make` targets and the compose files use
 the local name. They default to `halo:blackwell`. On Hopper, pass
 `IMAGE=halo:hopper` to `make` and set `TRAIN_IMAGE=halo:hopper` for compose.
 
-- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.0` and
-  `:hopper-1.3.0` pin it.
+- `:blackwell` and `:hopper` track the latest release. `:blackwell-1.3.1` and
+  `:hopper-1.3.1` pin it.
 - There is no `latest` tag, so a Hopper host can't pull a Blackwell image by
   mistake.
 - The RL rollout servers are in the same repository, as `:vllm-0.32.0` and
-  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.0` and `:sglang-0.5.22-1.3.0`.
-  Inkling 2 is served from its own vLLM tag, `:vllm-0.1.dev25249`, pinned as
-  `:vllm-0.1.dev25249-1.3.0`.
+  `:sglang-0.5.22`, pinned as `:vllm-0.32.0-1.3.1` and `:sglang-0.5.22-1.3.1`.
+  Inkling 2's server is `:vllm-0.34.0rc1.dev1133`, pinned as `:vllm-0.34.0rc1.dev1133-1.3.1`.
 
 A published image holds its release's dependencies. Run it with the checkout of that release's tag. `main`
 moves ahead of the published images between releases, so a checkout of `main` needs an image built from it.
+If you mix them across the move to transformers 5.26.0, `import halo` fails in both directions: a checkout
+on that pin fails on a 1.3.0 image, and an older checkout fails on an image built on the pin.
 
 To build from source (no token or registry login):
 

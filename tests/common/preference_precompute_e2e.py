@@ -18,7 +18,9 @@ from halo.checkpoint.format import REFERENCE_LOGPS_FILE
 from halo.checkpoint.parallel.resume_source import resolve_resume_weights_source
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
+from halo.runtime.consensus import barrier_on_exit
 from tests.common.adapters import load_peft_model
+from tests.common.checkpoint_io import loading_problems, model_save_checks, safetensors_state_dict
 from tests.common.distributed import shared_scratch_dir
 from tests.common.dp_layout import dp_layout_checks, probe_forward
 from tests.common.memory import cleanup_memory, finish_phase
@@ -169,10 +171,14 @@ def _columns_equal(actual: dict, reference: dict) -> bool:
 
 
 @patch.dict(os.environ, PLAIN_SDPA_ENV)
-def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bool, kto_loss: str) -> dict:
+def run_precompute_resume(
+    ctx, *, trainer: str, family: str, mode: str, peft: bool, kto_loss: str, chunked_dpo: bool = False
+) -> dict:
     """The phases for one trainer, family and layout on plain SDPA; ``peft`` trains attention LoRA over a frozen base,
     whose disabled adapters are the reference."""
     kind = trainer
+    if chunked_dpo and (kind != "dpo" or peft or (family, mode) not in ((DENSE, "dp2"), ("qwen3_moe", "ep2"))):
+        raise ValueError("The bounded DPO lifecycle rows cover dense DP2 and Qwen3-MoE EP2, without adapters.")
     tiny = TINY_DENSE_FAMILY if family == DENSE else TINY_MOE_FAMILIES[family]
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
@@ -200,7 +206,7 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
     log(f"  {label}: {pc.mode_string or 'dp'}, data_parallel_size={pc.data_parallel_size}")
     first_resumed_step = SAVE_AT_STEP + 1
 
-    def make_trainer(weights_dir: str, output_dir: str, *, save_at=None, **resume_context):
+    def build_trainer(weights_dir: str, output_dir: str, *, save_at=None, **resume_context):
         """The trainer over a policy loaded from ``weights_dir`` the way the entry scripts load it."""
         if peft:
             model, tokenizer, peft_config = load_peft_model(
@@ -230,6 +236,7 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
             processing_class=tokenizer,
             parallelism_config=pc,
             peft_config=peft_config,
+            **({"use_chunked_dpo_logprobs": True} if chunked_dpo else {}),
             **resume_context,
         )
         ctx.on_teardown(built.cleanup_ep)
@@ -241,13 +248,43 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
         return source, {"resume_checkpoint": checkpoint, "policy_from_checkpoint": source == checkpoint}
 
     log(f"\n--- Phase 1 ({label}): continuous {TOTAL_STEPS} steps, checkpoint at {SAVE_AT_STEP} ---")
-    built = make_trainer(tiny_dir, train_out, save_at=SAVE_AT_STEP)
+    built = build_trainer(tiny_dir, train_out, save_at=SAVE_AT_STEP)
     base_columns = _reference_columns(built)
     checks["every_split_was_precomputed"] = set(base_columns) == {"train", *EVAL_SPLITS} and _precomputed(
         built, base_columns
     )
     built.train()
     continuous = _losses_by_step(built)
+    if chunked_dpo:
+        evaluation = built.evaluate()
+        checks["bounded_eval_loss_is_finite"] = all(
+            math.isfinite(evaluation[f"eval_{name}_loss"]) for name in EVAL_SPLITS
+        )
+        exported = os.path.join(shared, "export")
+        built.save_model(exported)
+        ctx.barrier()
+        with barrier_on_exit("DPO exported-model artifact and stock HF checks"):
+            export_checks = model_save_checks(exported, ctx.rank)
+            if ctx.rank == 0:
+                stock, info = tiny.load_class.from_pretrained(
+                    exported, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+                )
+                base = tiny.load_class.from_pretrained(tiny_dir, dtype=torch.bfloat16).state_dict()
+                export_checks["bounded_export_loads_with_stock_hf"] = not loading_problems(info)
+                weights = safetensors_state_dict(exported)
+                trained = safetensors_state_dict(os.path.join(train_out, f"checkpoint-{TOTAL_STEPS}"))
+                export_checks["bounded_export_contains_trained_weights"] = bool(weights) and any(
+                    not torch.equal(value, base[name].to(value.dtype)) for name, value in weights.items()
+                )
+                export_checks["bounded_export_matches_final_checkpoint"] = weights.keys() == trained.keys() and all(
+                    torch.equal(value, trained[name].to(value.dtype)) for name, value in weights.items()
+                )
+                with torch.no_grad():
+                    export_checks["bounded_export_forward_is_finite"] = bool(
+                        stock(input_ids=torch.ones(1, 4, dtype=torch.long), use_cache=False).logits.isfinite().all()
+                    )
+                del stock, base, weights, trained
+        checks |= ctx.broadcast_checks(export_checks)
     checks |= dp_layout_checks(
         built.model,
         config_fields(mode),
@@ -267,7 +304,7 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
     from_checkpoint = told["policy_from_checkpoint"]
     checks["policy_source_matches_the_layout"] = from_checkpoint is not peft
     log(f"\n--- Phase 2 ({label}): resume from checkpoint-{SAVE_AT_STEP}, policy from {source} ---")
-    built = make_trainer(source, os.path.join(shared, "resume_out"), **told)
+    built = build_trainer(source, os.path.join(shared, "resume_out"), **told)
     resumed_columns = _reference_columns(built)
     built.train(resume_from_checkpoint=ckpt_dir)
     resumed = _losses_by_step(built)
@@ -280,7 +317,7 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
     checks["resumed_first_step_loss_matches_continuous"] = resumed_delta < TOL.replayed_resume_loss_abs
 
     log(f"\n--- Phase 3 ({label}): the same resume, trainer NOT told (control) ---")
-    built = make_trainer(source, os.path.join(shared, "control_out"))
+    built = build_trainer(source, os.path.join(shared, "control_out"))
     control_columns = _reference_columns(built)
     built.train(resume_from_checkpoint=ckpt_dir)
     control = _losses_by_step(built)
@@ -310,7 +347,7 @@ def run_precompute_resume(ctx, *, trainer: str, family: str, mode: str, peft: bo
     ctx.barrier()
     bare_source, bare_told = resume_context(bare_ckpt_dir)
     try:
-        built = make_trainer(bare_source, os.path.join(shared, "refusal_out"), **bare_told)
+        built = build_trainer(bare_source, os.path.join(shared, "refusal_out"), **bare_told)
         refusal = None
     except RuntimeError as exc:
         built, refusal = None, str(exc)

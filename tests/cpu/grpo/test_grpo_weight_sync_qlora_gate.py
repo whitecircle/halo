@@ -83,6 +83,7 @@ def _spine_host(model, backend: str, ran: list[str]):
         _rollout_backend=backend,
         _rollout_weight_precision="bf16",
         _rollout_adapter_sync=False,
+        VALIDATED_COMPOSITE_PUSH=False,
         _loss_logits_width=lambda: 7,
         _verify_full_logits_fit=lambda width: ran.append(f"_verify_full_logits_fit({width})"),
     )

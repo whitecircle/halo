@@ -179,6 +179,7 @@ subclasses. Both read `HF_MODULE_NAMES` from registered wrappers; duplicate HF n
 | `Qwen3_5GatedDeltaNet` (dense sequence layer) | `Qwen3_5UlyssesGatedDelta` | full-row head redistribution before convolution and recurrence; CP2 only | [qwen3_5.md](../models/qwen3_5.md#cp-wrapper) |
 | `BailingMoeV2Attention` / `…FlashAttention2` / `…SdpaAttention` (Ling 2.0) | `BailingMoeV2UlyssesAttention` | fused `query_key_value`, `dense` output projection, Q/K norm before partial RoPE | [bailing.md](../models/bailing.md#cp-wrapper) |
 | `Cohere2MoeAttention` | `Cohere2MoeUlyssesAttention` | interleaved fp32 rotary on sliding layers only; full-attention layers are NoPE | [cohere2-moe.md](../models/cohere2-moe.md) |
+| `MuseGlimmerTextAttention` | `MuseGlimmerUlyssesAttention` | weightless Q/K RMSNorm, Q scaled by `qk_scale_factor`, sigmoid output gate; RoPE only where the decoder hands position embeddings (`ROTATES_ONLY_GIVEN_POSITIONS`); `cp_size` ≤ 2 | [muse-glimmer.md](../models/muse-glimmer.md#parallelism) |
 
 Every other attention class raises `CPConfigError`, and a model carrying state along the sequence
 axis (linear attention, sequence-axis convolutions, window pooling) is refused by class name unless
@@ -310,7 +311,7 @@ alone shards experts and not activations, so it runs out of memory at the long s
 | `accelerate launch` | rejected — CP requires `torchrun` | `reject_unsupported_run` and `reject_custom_parallelism_under_accelerate` |
 | `gradient_checkpointing` | supported; `use_reentrant` is forced to `True` (warned when the config sets `false`; [rule](../optimization/flash-attention.md#usage)) | `DistributedTrainerMixin._apply_training_args_overrides` |
 | `use_liger_kernel` | supported; the model's own `cross_entropy` and `fused_linear_cross_entropy` patches are off (an explicit `cross_entropy` is warned), and a resolved `fused_linear_cross_entropy` runs in the CP wrapper ([fused head loss](#fused-head-loss)) | `halo/model_loading/liger/dispatch.py`, `context_parallel/ulysses_model.py` |
-| `use_peft` / LoRA | supported for SFT and SMPO with attention-only CP — attention stays unsharded, so adapters stay replicated. Dense Qwen3.5/3.6 hybrid CP2 SFT and offline GRPO under CP reject adapters | `reject_hybrid_cp_training`, `reject_offline_cp_options` |
+| `use_peft` / LoRA | supported for SFT and SMPO with attention-only CP — attention stays unsharded, so adapters stay replicated. Dense Qwen3.5/3.6 hybrid CP2 SFT and offline GRPO under CP reject adapters. The wrapper holds q/k/v/o one `original_attention` level down, where PEFT matches a target: a `lora_target_modules` pattern written for the hub's paths alone, which would adapt no attention projection, is refused at the PEFT build, after the weights load; let it take the level (`self_attn\.(original_attention\.)?q_proj`) | `reject_hybrid_cp_training`, `reject_offline_cp_options`, `reject_lora_targets_hidden_by_cp` |
 | QLoRA (`load_in_4bit`) | supported for SFT and SMPO with attention-only CP on a **dense** model — CP keeps the standard loader and preserves `Params4bit`. Dense Qwen3.5/3.6 hybrid CP2 SFT rejects quantized weights and adapters. On an MoE the grouped-GEMM loader takes over and rejects a quantized base (`use_grouped_gemm` is on by default); offline GRPO rejects adapters | `reject_hybrid_cp_training`, `model_loading/parallel/load_rules.py`, `reject_offline_cp_options` |
 | `use_hsdp`, `fsdp_reshard_after_forward` | supported — CP is one of HSDP's two accepted paths (pure DP, CP) and one of ZeRO-3's EP-free shapes | `_reject_hsdp`, `_reject_fsdp_settings` |
 | `torch_compile` | not gated ([Optimizations](#optimizations)) | — |
@@ -322,7 +323,8 @@ alone shards experts and not activations, so it runs out of memory at the long s
    `q_proj`/`k_proj`/`v_proj` into `[B, S, H, D]`, the default `_apply_rotary` is rotate-half
    (`apply_rope`) and the output projection is `OUTPUT_PROJECTION = "o_proj"`; override only what the
    family does differently (GptOss split-halves rotary, Cohere2 interleaved fp32, Bailing's fused
-   projection and `dense`).
+   projection and `dense`). A layer handed `position_embeddings=None` raises, unless the wrapper declares
+   `ROTATES_ONLY_GIVEN_POSITIONS = True` for a decoder that runs a NoPE layer that way (Muse Glimmer).
 
     For an MLA family subclass `MLAUlyssesAttention` instead: it owns the geometry, the rope-half
     `_apply_rotary` and the V-padding `_attend`.

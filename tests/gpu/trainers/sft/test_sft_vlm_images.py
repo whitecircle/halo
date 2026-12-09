@@ -11,6 +11,7 @@ reentrant checkpointing whatever the family's default.
     torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_sft_vlm_images.py --family qwen3_5 --data all
     torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_sft_vlm_images.py --family gemma4 --data mixed --freeze-tower
     torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_sft_vlm_images.py --family qwen3_5 --data mixed --zero3
+    torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_sft_vlm_images.py --family qwen4_moe --data mixed --ep-size 1
 """
 
 import argparse
@@ -37,20 +38,28 @@ from halo.models.introspection.module_tree import embedding_module, media_module
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.distributed import shared_output_dir
 from tests.common.harness import gpu_test_main
-from tests.common.models import GEMMA4_26B_A4B_PATCHED, QWEN3_5_2B, QWEN3_6_MOE_35B, QWEN3_VL_2B
+from tests.common.models import GEMMA4_26B_A4B_PATCHED, MUSE_GLIMMER_30B, QWEN3_5_2B, QWEN3_6_MOE_35B, QWEN3_VL_2B
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_VLM_FAMILIES, build_tiny_family_checkpoint
 from tests.common.tiny_processors import tiny_processor
 from tests.common.training_checks import training_run_checks
 
-# Each family's checkpoint and the expert parallelism it trains at. Nemotron-H's is written here at its tiny shape.
+# Each family's checkpoint and the expert parallelism it trains at unless --ep-size says otherwise. Nemotron-H's, Muse
+# Glimmer's and the Qwen3.8-Flash-Next class set's tiny ones are written here.
 FAMILIES = {
     "qwen3_vl": (QWEN3_VL_2B, 1),
     "qwen3_5": (QWEN3_5_2B, 1),
     "qwen3_5_moe": (QWEN3_6_MOE_35B, 2),
     "gemma4": (GEMMA4_26B_A4B_PATCHED, 2),
     "nemotron_h_omni": (None, 2),
+    "muse_glimmer": (None, 1),
+    "muse_glimmer_30b": (MUSE_GLIMMER_30B, 1),
+    "qwen4_exp": (None, 2),
+    "qwen4_moe": (None, 2),
 }
+# The tiny composites written here, by family.
+WRITTEN_FAMILIES = {**TINY_DENSE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 STEPS = 12
 IMAGE_SIDE = 64
 MAX_LENGTH = 1024
@@ -63,6 +72,7 @@ parser.add_argument("--freeze-tower", action="store_true")
 parser.add_argument("--freeze-embedding", action="store_true")
 parser.add_argument("--zero3", action="store_true")
 parser.add_argument("--tower-adapters", action="store_true")
+parser.add_argument("--ep-size", type=int, help="Overrides the family's expert parallelism.")
 ARGS = parser.parse_args()
 
 
@@ -87,7 +97,17 @@ def _rows(count: int) -> Dataset:
 def _written_checkpoint(ctx) -> str:
     directory = Path(shared_output_dir(ctx)) / "checkpoint"
     if ctx.rank == 0:
-        write_tiny_hub_checkpoint(directory, weights_dtype=torch.bfloat16, processor=tiny_processor(ARGS.family))
+        processor = tiny_processor(ARGS.family)
+        if ARGS.family == "nemotron_h_omni":
+            write_tiny_hub_checkpoint(directory, weights_dtype=torch.bfloat16, processor=processor)
+        else:
+            build_tiny_family_checkpoint(
+                WRITTEN_FAMILIES[ARGS.family],
+                str(directory),
+                processor.tokenizer,
+                edit=lambda model: setattr(model.config, "image_token_id", processor.image_token_id),
+            )
+            processor.save_pretrained(directory)
     dist.barrier()
     return str(directory)
 
@@ -111,7 +131,8 @@ def _adapter_weights(model) -> dict[str, torch.Tensor]:
 @gpu_test_main(exact_world_size=2, prefix="sft_vlm_images")
 def run(ctx):
     torch.cuda.set_device(ctx.device)
-    model_name, ep_size = FAMILIES[ARGS.family]
+    model_name, family_ep_size = FAMILIES[ARGS.family]
+    ep_size = ARGS.ep_size or family_ep_size
     model_name = model_name or _written_checkpoint(ctx)
     config = SFTConfig(
         output_dir=ctx.output_dir,

@@ -1,0 +1,55 @@
+# Bradley-Terry reward model — Muse Glimmer 30B on Skywork-Reward-Preference-80K-v0.2, FSDP2 on one 8-GPU node
+# (MuseGlimmerForSequenceClassification: a scalar score head on the composite backbone).
+# Ran 20 steps on 4x B300 (one run), with an unexplained collapse: agent-docs/models/muse-glimmer.md#known-limits.
+# Launch: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True torchrun --nproc_per_node=8 scripts/training/reward/reward_model.py <this config>
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset ---
+dataset: Skywork/Skywork-Reward-Preference-80K-v0.2
+test_size: 0.05
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Sequence Length ---
+max_length: 4096
+
+# --- Output ---
+output_dir: checkpoints/rm-muse-glimmer-30b-skywork-pref80k
+eval_strategy: steps
+eval_steps: 500
+save_total_limit: 3
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+
+# --- Data ---
+dataloader_num_workers: 2
+
+# --- PEFT (optional) ---
+use_peft: false
+lora_task_type: SEQ_CLS   # read once use_peft is on: PEFT then trains and saves the score head
+# lora_r: 64
+# lora_alpha: 128
+# lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(original_attention\.)?(q_proj|k_proj|v_proj|o_proj)'   # a name list also adapts the vision tower
+# lora_modules_to_save: [score]   # the freshly-initialized BT head must train and be saved with the adapter
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true

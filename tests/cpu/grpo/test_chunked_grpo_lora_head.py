@@ -6,6 +6,7 @@ mask is the one PEFT's own head draws over the scored rows, shared by an armed c
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
+from peft.utils.other import ModulesToSaveWrapper
 
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.trainers.grpo.logprob_scoring import CompletionTerm
@@ -234,6 +235,43 @@ def test_a_dora_head_is_refused_at_construction():
         _host(model)._reject_unreproducible_chunked_head()
     _host(model, chunked=False)._reject_unreproducible_chunked_head()
     _host(_adapted(["q_proj", "lm_head"]))._reject_unreproducible_chunked_head()
+
+
+def test_modules_to_save_head_follows_both_adapter_states_through_one_host():
+    model = get_peft_model(
+        tiny_llama(_VOCAB, seed=0),
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"], modules_to_save=["lm_head"]),
+    ).eval()
+    head = base_transformers_model(model).get_output_embeddings()
+    assert isinstance(head, ModulesToSaveWrapper)
+    with torch.no_grad():
+        head.modules_to_save[head.active_adapters[0]].weight.add_(
+            torch.randn(head.original_module.weight.shape, generator=torch.Generator().manual_seed(7))
+        )
+    ids, mask, keep = _round()
+    completion = mask[:, -keep:].bool()
+    full, chunked = _host(model, chunked=False), _host(model)
+    assert chunked._resolve_output_embedding(model).linear is head
+    with torch.no_grad():
+        adapted = _logps(full, model, ids, mask, keep)
+        torch.testing.assert_close(_logps(chunked, model, ids, mask, keep)[completion], adapted[completion], **_TOL)
+        with model.disable_adapter():
+            base = _logps(full, model, ids, mask, keep)
+            torch.testing.assert_close(_logps(chunked, model, ids, mask, keep)[completion], base[completion], **_TOL)
+    assert (adapted - base)[completion].abs().max() > 1e-2
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["original", "saved-copy"])
+def test_modules_to_save_head_with_replaced_forward_is_refused(copy):
+    model = get_peft_model(
+        tiny_llama(_VOCAB, seed=0),
+        LoraConfig(r=4, target_modules=["q_proj"], modules_to_save=["lm_head"]),
+    )
+    head = base_transformers_model(model).get_output_embeddings()
+    candidate = head.modules_to_save[head.active_adapters[0]] if copy else head.original_module
+    candidate.forward = lambda hidden: hidden
+    with pytest.raises(ValueError, match="ModulesToSaveWrapper"):
+        _host(model)._reject_unreproducible_chunked_head()
 
 
 if __name__ == "__main__":

@@ -46,8 +46,8 @@ whitehalo setup --engine podman
 ```
 
 By default `setup` pulls the tags of the release the package pins: `whitehalo`
-1.3.0 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or
-`hopper-1.3.0`. It tags each image locally twice, as `halo:blackwell-1.3.0` and
+1.3.1 pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or
+`hopper-1.3.1`. It tags each image locally twice, as `halo:blackwell-1.3.1` and
 `halo:blackwell` for example, unless you pass `--no-retag`. `--version` pulls
 another release and `--moving` the moving tags. `whitehalo images` shows which
 of these images you have, and `whitehalo jobs` lists the Halo containers that
@@ -119,6 +119,16 @@ shows it to anyone who can reach the daemon.
 fails the first command that needs the engine with exit code 2. `probe-server`,
 `version`, `schema` and all commands inside a Halo container never read them.
 
+With `--engine auto`, the default, whitehalo takes `DOCKER_HOST` or the active
+Docker context first, then a Docker socket that accepts a connection. Podman
+comes next: `CONTAINER_HOST`, a Podman socket that accepts a connection or
+refuses your user, or the daemonless `podman` CLI on a host with no `docker`
+CLI. A Docker socket file that nothing listens on, such as one a stopped daemon
+left behind, or one your user may not open, is used only when none of these is
+found, so the error names that daemon or the missing permission.
+`--engine docker` follows the same order without the Podman step, and
+`WHITEHALO_ENGINE=docker` or `podman` turns `auto` into that engine.
+
 A dry run that cannot reach the engine still prints a plan, with a warning. A
 real run asks the engine whether it needs `--runtime nvidia`, whether it is
 rootless and which image tag it holds, so its command may differ.
@@ -133,6 +143,14 @@ Docker or Podman daemon it can reach.
 
 Every request, option, and report is a strictly typed frozen `msgspec.Struct`
 or `StrEnum`.
+
+A relative host path in a request starts from the client's directory,
+`HaloClient(cwd=...)`, which is the process's working directory unless you pass
+one; the CLI always uses the current directory. That holds for the config file,
+`ExplicitEnvFile` (`--env-file`), `LocalRepo` (`--repo`), `ExplicitAwsMount`
+(`--aws`), `ExplicitScratch` (`--scratch`) and the host side of a `BindMount`
+(`--mount`). A relative `--mount` host path is a directory there, never a
+Docker named volume.
 
 ```python
 from pathlib import Path

@@ -11,6 +11,7 @@ from transformers import AutoConfig
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
+from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES
 from halo.models.moe.family_specs import find_moe_family_spec, find_moe_family_spec_for_config
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
@@ -30,13 +31,15 @@ from tests.common.tiny_models import (
 )
 from tests.common.weight_push_exact import CHECKPOINTS as PUSH_EXACT_CHECKPOINTS
 from tests.common.weight_push_exact import parse_row as parse_push_exact_row
-from tests.gpu.manifest import MANIFEST
+from tests.gpu.manifest import _ETP_REFUSED_FAMILIES, MANIFEST
 
 MERGED_RESUME_SUITE = "trainers/lora/test_lora_merged_save_resume.py"
 PRECOMPUTE_RESUME_SUITE = "parallelism/ep/test_ep_preference_precompute_resume.py"
 # What every MoE family runs through the precompute-resume body: DPO on every expert layout, KTO once;
 # and DPO under attention TP, with and without EP, where the family's attention has a TP plan.
 PRECOMPUTE_PER_FAMILY = (("dpo", "ep2"), ("dpo", "ep1"), ("kto", "ep2"), ("dpo", "etp2"), ("dpo", "ep2etp2"))
+# The expert-TP modes, which a family whose spec refuses expert TP does not run.
+_ETP_MODES = frozenset({"etp2", "ep2etp2"})
 PRECOMPUTE_PER_TP_FAMILY = (("dpo", "tp2"), ("dpo", "ep2tp2"))
 SYNC_EXACTNESS_SUITE = "trainers/lora/test_lora_weight_sync_exact.py"
 PUSH_EXACT_SUITE = "trainers/grpo/test_weight_push_exact.py"
@@ -72,13 +75,30 @@ def _rows(suite: str, parse) -> list:
 
 
 def test_every_ep_family_has_one_tiny_model():
+    """Two tiny models share an EP layer only where each builds MoE block classes of its own: a release whose classes
+    transformers generates as a renamed copy of another family's (Qwen4 of Flash-Next's), whose sweeps then run its own
+    config, save schema and engine refusals."""
     registry = ep_layer_class_by_model_type()
     unregistered = sorted(name for name in TINY_MOE_FAMILIES if name not in registry)
     assert not unregistered, f"tiny families no EP layer class claims: {unregistered}"
     covered = [registry[name] for name in TINY_MOE_FAMILIES]
     missing = sorted(cls.__name__ for cls in set(registry.values()) - set(covered))
     assert not missing, f"EP families with no tiny model in TINY_MOE_FAMILIES: {missing}"
-    assert len(set(covered)) == len(covered), "two tiny models stand for one EP family"
+    for layer in {cls for cls in covered if covered.count(cls) > 1}:
+        blocks = {
+            name: frozenset(type(block).__name__ for _, block in ep_claimed_blocks(tiny_family_model(family)))
+            for name, family in TINY_MOE_FAMILIES.items()
+            if registry[name] is layer
+        }
+        assert len(set(blocks.values())) == len(blocks), f"two tiny models stand for one EP family: {blocks}"
+
+
+def test_the_etp_skips_are_the_families_whose_spec_refuses_expert_tp():
+    """A refusal the rows still ran would fail at load, and a skip the spec does not declare would hide a family's ETP
+    path."""
+    registry = ep_layer_class_by_model_type()
+    refusing = {family for family in TINY_MOE_FAMILIES if registry[family].FAMILY.expert_tp_refusal is not None}
+    assert refusing and set(_ETP_REFUSED_FAMILIES) == refusing
 
 
 def test_the_merged_resume_body_reaches_recipes_liger_composites_and_chosen_targets():
@@ -129,10 +149,17 @@ def test_the_precompute_resume_rows_cover_every_family():
     rows = [row for row, _ in launched]
     covered = {(row.trainer, row.family, row.mode) for row in rows if not row.peft}
     tp_families = {family for family in TINY_MOE_FAMILIES if _has_tp_plan(family)}
-    expected = {(trainer, family, mode) for family in TINY_MOE_FAMILIES for trainer, mode in PRECOMPUTE_PER_FAMILY} | {
-        (trainer, family, mode) for family in tp_families for trainer, mode in PRECOMPUTE_PER_TP_FAMILY
-    }
+    expected = {
+        (trainer, family, mode)
+        for family in TINY_MOE_FAMILIES
+        for trainer, mode in PRECOMPUTE_PER_FAMILY
+        if not (mode in _ETP_MODES and family in _ETP_REFUSED_FAMILIES)
+    } | {(trainer, family, mode) for family in tp_families for trainer, mode in PRECOMPUTE_PER_TP_FAMILY}
     assert not sorted(expected - covered), f"precompute-resume shapes no row runs: {sorted(expected - covered)}"
+    refused = sorted(
+        (family, mode) for _, family, mode in covered if mode in _ETP_MODES and family in _ETP_REFUSED_FAMILIES
+    )
+    assert not refused, f"precompute-resume rows run expert TP on a family whose spec refuses it: {refused}"
     tp_modes = {mode for _, mode in PRECOMPUTE_PER_TP_FAMILY}
     off_plan = sorted(
         {(family, mode) for _, family, mode in covered if mode in tp_modes}
@@ -247,22 +274,30 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
     ]
     assert {row.family for row, _ in rows} == set(PUSH_EXACT_CHECKPOINTS)
     # A real step's bar is gross on these, so the name-by-name rounds are what catch a dropped name. Ministral 3's
-    # composite reaches a dense tower under a MoE family's spelling, which no other row covers.
+    # composite reaches a dense tower under a MoE family's spelling, which no other row covers; Muse Glimmer's engines
+    # rename names SGLang skips with a warning when they miss.
     assert {(row.family, row.backend) for row, _ in rows if row.reach} == {
         ("laguna", "vllm"),
         ("gemma4_text", "vllm"),
         ("gemma4_text", "sglang"),
         ("mistral3", "vllm"),
         ("mistral3", "sglang"),
+        ("muse_glimmer", "vllm"),
+        ("muse_glimmer", "sglang"),
         ("qwen4_exp_text", "vllm"),
         ("qwen4_exp_text", "sglang"),
+        ("qwen4_moe_text", "vllm"),
+        ("qwen4_moe_text", "sglang"),
     }
-    registry = ep_layer_class_by_model_type()
     for backend in rollout_backends():
         refused = resolve_weight_sync_client(backend).UNSERVABLE_MODEL_TYPES
         served = {row.family for row, _ in rows if row.backend == backend}
+        # A reach row repeats a family's rounds name by name; it stands in for neither plain EP shape.
+        shapes = {(row.family, row.ep_size) for row, _ in rows if row.backend == backend and not row.reach}
         for family in syncable_moe_families():
-            assert (family in served) == (registry[family].FAMILY.model_types[0] not in refused), (family, backend)
+            assert (family in served) == (family not in refused), (family, backend)
+            if family not in refused:
+                assert {(family, 1), (family, 2)} <= shapes, (family, backend)
     for row, markers in rows:
         assert f"{row.backend}_server" in markers, f"{row} would run with no {row.backend} server gate"
 

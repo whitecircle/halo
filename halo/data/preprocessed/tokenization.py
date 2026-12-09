@@ -12,6 +12,7 @@ from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from transformers import AutoConfig, PreTrainedTokenizer
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
@@ -333,7 +334,9 @@ def tokenize_vlm_row(
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
         text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        result = run_vlm_processor(
+            processor, [text], [[image.pixels for image in images]], padding=False, truncation=False
+        )
         # Text-only rows may drop such extras, being derivable from input_ids alone.
         unsupported = set(result) - set(VLM_OUTPUT_FEATURES)
         if unsupported and images:
@@ -388,6 +391,7 @@ def tokenize_vlm_dataset(
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)
+    warn_if_reply_misses_generation_prompt(processor)
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
     tokenize_row = functools.partial(

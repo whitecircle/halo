@@ -7,7 +7,7 @@ otherwise surface as a hung group, a silently reverted sync or a wrong serve-tim
 the tag it builds and the engine build that tag pins:
 
     python3 verify_image.py release 0.32.0
-    python3 verify_image.py inkling2 0.1.dev25249+gb974b306f
+    python3 verify_image.py inkling2 0.34.0rc1.dev1133+g647a76866
 """
 
 import asyncio
@@ -15,11 +15,18 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
+import json
+import os
+import pathlib
+import shutil
+import subprocess
 import sys
+import tempfile
 import typing
 from importlib.metadata import requires, version
 from unittest.mock import AsyncMock, MagicMock
 
+import torch
 import vllm
 import vllm.envs as envs
 import vllm_image_identity_patch as identity_patch
@@ -28,6 +35,8 @@ import vllm_reasoning_forced_end_patch as forced_end_patch
 import vllm_thinking_budget_completion_patch as completion_patch
 import vllm_weight_transfer_reinit_patch as reinit_patch
 from packaging.requirements import Requirement
+from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+from vllm.config import ModelConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.reasoning import ReasoningConfig
 from vllm.distributed.device_communicators.pynccl_wrapper import ncclUniqueId
@@ -43,8 +52,10 @@ from vllm.entrypoints.serve.dev.server_info.api_router import _get_vllm_env_vars
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.model_loader.reload.meta import SKIP_LOAD_TENSORS, SKIP_TENSORS
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.gemma4 import Gemma4Router
 from vllm.model_executor.models.gpt_oss import OAIAttention
+from vllm.model_executor.models.registry import ModelRegistry
 from vllm.tool_parsers import ToolParser, ToolParserManager
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -61,6 +72,9 @@ RUNNER_SWITCH = "VLLM_USE_V2_MODEL_RUNNER"
 V1_RUNNER_MODULE = "vllm.v1.worker.gpu_model_runner"
 V2_RUNNER_MODULE = "vllm.v1.worker.gpu.model_runner"
 SPLIT_GUARD_PATCH = "vllm_topp_split_guard_patch"
+# Qwen4's release spells its composite so; transformers generates its classes as Flash-Next's renamed.
+QWEN4_RELEASE = {"model_type": "qwen4_moe", "architecture": "Qwen4MoeForConditionalGeneration"}
+FLASH_NEXT_COMPOSITE = "Qwen4ExpForConditionalGeneration"
 
 
 def check_engine_build(engine: str, build: str) -> None:
@@ -132,11 +146,8 @@ def check_weight_transfer_reinit_patch() -> None:
 
 
 def check_weight_transfer_wire_contract(engine: str) -> None:
-    """The wire contract the client speaks: the packed geometry rides the init request (the engine
-    otherwise receives tensor by tensor while the trainer broadcasts packed buffers), an update declares
-    only names, dtypes and shapes, both sides cut chunks at the same byte budget, the consumer reuses its
-    streams (per-call streams strand every sync's receive buffers in the caching allocator), and the
-    routes exist. Any field change fails here, not as a hung group."""
+    """The release's packed wire matches the trainer; the adapter-only Inkling 2 image has its own
+    aligned layout. Both retain the request fields, cached streams and phased routes."""
     init = {f.name: f.default for f in dataclasses.fields(NCCLWeightTransferInitInfo)}
     assert set(init) == {
         "master_address",
@@ -165,7 +176,16 @@ def check_weight_transfer_wire_contract(engine: str) -> None:
     assert "_get_streams(" in consumer and hasattr(packed_tensor._get_streams, "cache_info"), (
         "packed consumer no longer reuses its streams"
     )
-    assert "> target_packed_tensor_size" in consumer, "packed consumer changed its chunk boundary"
+    if engine == RELEASE:
+        assert "> target_packed_tensor_size" in consumer, "packed consumer changed its chunk boundary"
+    else:
+        assert "_Unpacker(" in consumer and "unpacker.layout" in consumer, "packed consumer bypasses its layout"
+        unpacker = packed_tensor._Unpacker(32, views=True)
+        unpacker.feed(["first", "second"], [((3,), torch.float32), ((9,), torch.float32)])
+        assert [(chunk.nbytes, chunk.pieces) for chunk in unpacker.layout] == [
+            (32, [(0, 0, 12, 0), (1, 0, 16, 16)]),
+            (20, [(1, 16, 36, 0)]),
+        ], "Inkling 2 packed layout no longer aligns or splits tensors at the byte budget"
     paths = {getattr(r, "path", None) for r in router.routes}
     required = {
         "/pause",
@@ -242,6 +262,41 @@ def check_image_identity(engine: str) -> None:
         f"/server_info lists {patches!r} on the {engine} tag"
     )
     print(f"image identity on /server_info: OK ({listed})")
+
+
+def check_qwen4_release_resolves(engine: str) -> None:
+    """The release tag reads a Qwen4 checkpoint's config.json as the Flash-Next composite its classes rename, through the
+    engine's own config parse, per-layer attention geometry and model registry: the base's transformers maps no
+    ``qwen4_moe``, so without the source edit the server never starts. The parity gate holds no Qwen4 fixture, as it
+    runs on both tags, and the Inkling 2 tag serves Inkling 2 alone and carries no such edit."""
+    if engine != RELEASE:
+        print(f"Qwen4 release: not served on the {engine} tag")
+        return
+    text = Qwen4ExpTextConfig().to_dict() | {"model_type": f"{QWEN4_RELEASE['model_type']}_text"}
+    release = {
+        "model_type": QWEN4_RELEASE["model_type"],
+        "architectures": [QWEN4_RELEASE["architecture"]],
+        "text_config": text,
+        "vision_config": {"model_type": f"{QWEN4_RELEASE['model_type']}_vision"},
+    }
+    with tempfile.TemporaryDirectory() as checkpoint:
+        pathlib.Path(checkpoint, "config.json").write_text(json.dumps(release))
+        model_config = ModelConfig(checkpoint, skip_tokenizer_init=True)
+        model_class, architecture = get_model_architecture(model_config)
+        layers = model_config.model_arch_config
+        geometry = [(layers[i].head_size, layers[i].total_num_kv_heads) for i in range(layers.total_num_hidden_layers)]
+    assert len(geometry) == text["num_hidden_layers"], f"{len(geometry)} layers resolve of {text['num_hidden_layers']}"
+    assert model_config.hf_config.model_type == Qwen4ExpConfig.model_type, (
+        f"a {QWEN4_RELEASE['model_type']} config parses as {model_config.hf_config.model_type}"
+    )
+    assert model_config.hf_text_config.model_type == Qwen4ExpTextConfig.model_type
+    assert architecture == model_class.__name__ == FLASH_NEXT_COMPOSITE, (
+        f"{QWEN4_RELEASE['architecture']} resolves to {architecture} ({model_class.__name__})"
+    )
+    assert ModelRegistry._try_load_model_cls(QWEN4_RELEASE["architecture"]) is model_class, (
+        f"the registry does not serve {QWEN4_RELEASE['architecture']} on the Flash-Next model"
+    )
+    print(f"Qwen4 release: OK ({QWEN4_RELEASE['architecture']} served as {model_class.__module__}.{architecture})")
 
 
 def check_tool_calling_grammar_off() -> None:
@@ -327,8 +382,33 @@ def check_pause_keep_clears_cache(engine: str) -> None:
     print("/pause mode=keep + clear_cache: OK")
 
 
+def check_python_on_path() -> None:
+    """`python` resolves to the same interpreter as `python3`: upstream vllm/vllm-openai omits the
+    symlink, which breaks callers that invoke `python` directly (e.g. Modal's `Image.pip_install`)."""
+    python = shutil.which("python")
+    assert python is not None, "python is not on PATH"
+    assert os.path.realpath(python) == os.path.realpath(sys.executable), (
+        f"python ({python}) resolves to {os.path.realpath(python)}, expected {os.path.realpath(sys.executable)}"
+    )
+    print(f"python symlink: {python} -> {os.path.realpath(python)}")
+
+
+def check_shadowed_sitecustomize() -> None:
+    """A ``sitecustomize`` later on ``PYTHONPATH`` still runs after the image's: Python imports only the first, and
+    Modal's runtime puts its dependencies on the path through its own."""
+    with tempfile.TemporaryDirectory() as host:
+        pathlib.Path(host, "sitecustomize.py").write_text("import sys\nsys.halo_host_hook_ran = True\n")
+        probe = "import sys; print(sys.modules['sitecustomize'].__file__, getattr(sys, 'halo_host_hook_ran', False))"
+        env = {**os.environ, "PYTHONPATH": f"{os.environ['PYTHONPATH']}{os.pathsep}{host}"}
+        seen = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+    assert seen.stdout.split() == ["/opt/vllm_patches/sitecustomize.py", "True"], f"shadowed hook: {seen.stdout!r}"
+    print("shadowed sitecustomize runs: OK")
+
+
 CHECKS = (
     check_engine_stack,
+    check_python_on_path,
+    check_shadowed_sitecustomize,
     check_unique_id_pickle_shim,
     check_layerwise_reload_patch,
     check_layerwise_skip_coverage,
@@ -343,6 +423,7 @@ ENGINE_CHECKS = (
     check_model_runner_v2,
     check_image_identity,
     check_pause_keep_clears_cache,
+    check_qwen4_release_resolves,
 )
 
 

@@ -382,7 +382,7 @@ def test_canonical_checkpoint_keys_resume_untouched(model_type):
     )
 
     disk_to_model, fanout = family_key_mapping(model, keys)
-    # Inkling 2's lm_head keeps only its unpadded vocab rows (transformers 5.24's Inkling2UnpadVocab). A checkpoint
+    # Inkling 2's lm_head keeps only its unpadded vocab rows (transformers 5.26's Inkling2UnpadVocab). A checkpoint
     # written at the live shape already has exactly those rows, so the slice is an identity and may stay planned.
     live = model.state_dict()
     fanout = {

@@ -47,8 +47,9 @@ Code runs in a `SandboxExecutor` subprocess with imports and the standard librar
 | `remote` | Confined | Not kept: a run sees only what `write_file` wrote |
 | `modal` | Confined | Persist in the workspace while its sandbox lives |
 | `baseten` | rlimits in a microVM; outbound network open | Persist in the workspace while its sandbox lives |
+| `daytona` | Confined unless `network_block_all: false` | Persist in the workspace while its sandbox lives |
 
-`swe` [warns](../sandbox.md#confinement) when built on a backend that does not confine the program: `local`, `baseten`, or `bubblewrap` with `allow_network`. Run untrusted code and shell on `bubblewrap` without network, on `remote` or on `modal`.
+`swe` [warns](../sandbox.md#confinement) when built on a backend that does not confine the program: `local`, `baseten`, `bubblewrap` with `allow_network`, or `daytona` with `network_block_all: false`. Run untrusted code and shell on `bubblewrap` without network, on `remote`, on `modal`, or on `daytona` with its network blocked.
 
 ## Reward
 

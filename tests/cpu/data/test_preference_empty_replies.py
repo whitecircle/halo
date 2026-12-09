@@ -44,6 +44,8 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         ({"role": "assistant", "content": " \n\t"}, True),
         ({"role": "assistant", "content": []}, True),
         ({"role": "assistant", "content": [{"type": "text", "text": "  "}]}, True),
+        ({"role": "assistant", "content": [{"type": "text"}]}, True),
+        ({"role": "assistant", "content": [{"text": " "}]}, True),
         ({"role": "assistant", "content": "", "reasoning_content": "The capital is Paris."}, True),
         ({"role": "assistant", "content": [THINK]}, True),
         ({"role": "assistant", "content": [THINK, {"type": "text", "text": " "}]}, True),
@@ -62,6 +64,8 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         "blank",
         "no_chunks",
         "blank_chunk",
+        "chunk_without_text",
+        "blank_chunk_without_type",
         "reasoning_only",
         "thinking_chunk_only",
         "thinking_and_blank_text_chunks",
@@ -110,7 +114,13 @@ def _prepare(tokenizer, rows, tmp_path, monkeypatch, *, is_vlm_data=False, split
     if splits is None:
         splits = DatasetDict(train=Dataset.from_list(rows), test=Dataset.from_list(rows))
     data_setup.prepare_script_preference_data(
-        args, training_config, splits, tokenizer, is_vlm_data=is_vlm_data, generation_max_prompt_length=None
+        args,
+        training_config,
+        splits,
+        tokenizer,
+        processing_class=tokenizer,
+        is_vlm_data=is_vlm_data,
+        generation_max_prompt_length=None,
     )
     return prepared
 

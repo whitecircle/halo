@@ -12,10 +12,6 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-# A group's chunk waits on its declares and its send, so the poll's period is added to every chunk of every sync.
-_POLL_PERIOD_S = 0.005
-
-
 _TIMEOUTS = (TimeoutError, requests.exceptions.Timeout)
 
 
@@ -61,6 +57,9 @@ class AsyncCall:
         self.error: Exception | None = None
         self.result = None
         self.name = name
+        self._ended = False
+        self._wakers: list[threading.Event] = []
+        self._wakers_lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
         self._thread.start()
 
@@ -69,6 +68,25 @@ class AsyncCall:
             self.result = fn()
         except Exception as e:
             self.error = e
+        finally:
+            with self._wakers_lock:
+                self._ended = True
+                wakers, self._wakers = self._wakers, []
+            for waker in wakers:
+                waker.set()
+
+    @property
+    def ended(self) -> bool:
+        """Whether the call returned or raised; its result and error are set by then."""
+        return self._ended
+
+    def wake_on_end(self, waker: threading.Event) -> None:
+        """Set ``waker`` once the call ends, at once if it has."""
+        with self._wakers_lock:
+            if not self._ended:
+                self._wakers.append(waker)
+                return
+        waker.set()
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -89,16 +107,25 @@ class AsyncCall:
 
 
 def wait_for_calls(calls: list[AsyncCall], timeout: float) -> None:
-    """Block until every call returned, raising as soon as one fails. Polled, as the halves of a group formation
-    complete only together and a serial join would park once the other side failed."""
+    """Block until every call returned, raising as soon as one fails: the halves of a group formation, or a chunk's
+    declare and its send, complete only together, and a serial join would park once the other side failed. Woken by
+    each call's end, so a chunk pays no polling period."""
     deadline = time.monotonic() + timeout
+    ended = threading.Event()
+    for call in calls:
+        call.wake_on_end(ended)
     while True:
+        # Cleared before the reads, so an end between them still wakes the wait below.
+        ended.clear()
+        # Read ahead of the errors: a call sets its error before it ends, so one that fails between the reads raises.
+        done = all(call.ended for call in calls)
         for call in calls:
             if call.error is not None:
                 raise call.error
-        if not any(call.is_alive() for call in calls):
+        if done:
             return
-        if time.monotonic() > deadline:
-            blocked = ", ".join(call.name for call in calls if call.is_alive())
-            raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
-        time.sleep(_POLL_PERIOD_S)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            blocked = ", ".join(call.name for call in calls if not call.ended)
+            raise TimeoutError(f"Weight-sync calls still blocked after {timeout:.0f}s: {blocked}")
+        ended.wait(remaining)

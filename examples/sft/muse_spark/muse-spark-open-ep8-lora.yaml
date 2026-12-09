@@ -1,0 +1,73 @@
+# Muse Spark Open (muse_spark: 822B parameters, 799B of them routed experts, bf16) — EP=8 LoRA SFT of the text tower's
+# attention on UltraChat 200K, one 8x B300 node. EP=8 is the one size whose bf16 experts fit: 186 GiB of experts per
+# GPU, about 229 GiB with the rest of the model read whole at load. Measured on 8x B300 with expandable segments on (one or two runs per figure):
+# the load takes about 61 s with the shards in the page cache, steps run at about 1,020 to 1,030 attended tokens/s per
+# GPU, and the peak is 265,000 to 270,000 MiB of the card's 275,040. With packing: true, 4096-token rows fit with 950 to
+# 2,330 MiB to spare and 8192-token rows run out of memory. A full fine-tune (use_peft: false) is not refused: it loads,
+# then runs out of memory in the first backward. The composite loads whole (no text-only class exists); its vision and
+# audio towers stay frozen and see no row. See agent-docs/models/muse-spark.md.
+# Launch: torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
+
+# --- Model ---
+model_name_or_path: unsloth/Muse-Spark-Open-816B-A42B   # the public mirror of the gated meta-models release
+model_revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220
+# The release's correction bias routes as it ships; adapters on attention leave it alone and no export would carry a
+# trained one.
+moe_balancing: none
+
+# --- Dataset ---
+dataset:
+- HuggingFaceH4/ultrachat_200k@train_sft
+conversation_field: messages
+test_size: 0.01
+
+# --- Parallelism & MoE precision ---
+expert_parallel_size: 8               # 256 routed experts -> 32/rank; one dispatch group on 8 GPUs
+fp32_router: true                     # route from the checkpoint's fp32 router, as transformers does; a bf16 cast rounds it
+
+# --- LoRA on the text tower's attention and its output gate ---
+# A list of bare names would also adapt the vision tower's q/k/v_proj, and pre/post_expert_proj sit inside the EP layer,
+# where a PEFT adapter is refused.
+use_peft: true
+lora_r: 32                            # a multiple of 8
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj|gate_proj)'
+
+# --- Attention & sequence ---
+max_length: 4096                      # with packing: true, 4096 fits and 8192 runs out of memory
+gradient_checkpointing_kwargs:
+  use_reentrant: true                 # EP requires reentrant GC (the trainer force-promotes false)
+
+# --- Training schedule ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8        # 1 x 8 x 8 GPUs = a 64-sequence effective batch
+num_train_epochs: 1.0
+
+# --- Optimizer & LR schedule ---
+learning_rate: 1.0e-04                # the generic LoRA SFT start (agent-docs/optimization/peft.md)
+lr_scheduler_type: cosine
+warmup_steps: 32
+
+# --- Checkpointing & evaluation ---
+save_steps: 1000                      # adapters only
+eval_strategy: steps
+eval_steps: 300
+save_total_limit: 1
+save_only_model: true
+output_dir: checkpoints/muse-spark-open-ep8-lora
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Chat template ---
+# The hub template stamps the day it renders into its system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-spark/muse-spark-fixed-date.jinja
+force_chat_template: true
+# Every assistant message opens <|start|>assistant to=<recipient><|message|>; the generation prompt stops before the
+# recipient, which the model writes.
+assistant_message_template: "<|start|>assistant"

@@ -25,11 +25,12 @@ _EXPECTED_CLAIMS: dict[str, tuple[str, ...]] = {
     "EPLagunaMoELayer": ("laguna",),
     "EPLfm2MoELayer": ("lfm2_moe", "lfm2_vl"),
     "EPMistral4MoELayer": ("mistral4", "mistral3"),
+    "EPMuseSparkMoELayer": ("muse_spark", "muse_spark_text"),
     "EPNemotronHMoELayer": ("nemotron_h", "nemotron_h_omni"),
     "EPQwen3MoELayer": ("qwen3_moe",),
     "EPQwen3_5MoELayer": ("qwen3_5_moe", "qwen3_5_moe_text"),
     "EPQwen3NextMoELayer": ("qwen3_next",),
-    "EPQwen4ExpMoELayer": ("qwen4_exp", "qwen4_exp_text"),
+    "EPQwen4ExpMoELayer": ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
     "EPStep3p7MoELayer": ("step3p7", "step3p5"),
     "EPZayaMoELayer": ("zaya",),
 }

@@ -18,6 +18,9 @@ from transformers import (
     MiniMaxM3VLImageProcessor,
     MiniMaxM3VLProcessor,
     MiniMaxM3VLVideoProcessor,
+    MuseGlimmerImageProcessor,
+    MuseGlimmerProcessor,
+    MuseGlimmerVideoProcessor,
     NemotronH_Omni_Reasoning_V3ImageProcessor,
     NemotronH_Omni_Reasoning_V3Processor,
     NemotronH_Omni_Reasoning_V3VideoProcessor,
@@ -29,7 +32,7 @@ from transformers import (
 
 from tests.common.tiny_models import word_level_tokenizer
 
-_WORDS = "user assistant Describe the image . A square of noise audio".split()
+_WORDS = "user assistant Describe the image . A square of noise".split()
 _IMAGE_SIDE = 56
 
 
@@ -44,6 +47,13 @@ class _Recipe:
     members: dict[str, Callable[[], object]]
 
 
+_QWEN_VL = _Recipe(
+    Qwen3VLProcessor,
+    lambda: Qwen2VLImageProcessor(patch_size=16, merge_size=2, min_pixels=64**2, max_pixels=64**2),
+    ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"),
+    "<|vision_start|><|image_pad|><|vision_end|>",
+    {"video_processor": Qwen3VLVideoProcessor},
+)
 _RECIPES = {
     "gemma4_unified": _Recipe(
         Gemma4UnifiedProcessor,
@@ -67,6 +77,21 @@ _RECIPES = {
         MiniMaxM3VLProcessor.IMAGE_TOKEN,
         {"video_processor": MiniMaxM3VLVideoProcessor},
     ),
+    "muse_glimmer": _Recipe(
+        MuseGlimmerProcessor,
+        MuseGlimmerImageProcessor,
+        (
+            "<|patch|>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<|video|>",
+            "<|vid_start|>",
+            "<|vid_end|>",
+            "<|vid_frame_separator|>",
+        ),
+        "<|patch|>",
+        {"video_processor": MuseGlimmerVideoProcessor},
+    ),
     "nemotron_h_omni": _Recipe(
         NemotronH_Omni_Reasoning_V3Processor,
         lambda: NemotronH_Omni_Reasoning_V3ImageProcessor(min_num_patches=16, max_num_patches=16),
@@ -74,13 +99,10 @@ _RECIPES = {
         "<image>",
         {"video_processor": NemotronH_Omni_Reasoning_V3VideoProcessor, "feature_extractor": FeatureExtractionMixin},
     ),
-    "qwen3_5_moe": _Recipe(
-        Qwen3VLProcessor,
-        lambda: Qwen2VLImageProcessor(patch_size=16, merge_size=2, min_pixels=64**2, max_pixels=64**2),
-        ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"),
-        "<|vision_start|><|image_pad|><|vision_end|>",
-        {"video_processor": Qwen3VLVideoProcessor},
-    ),
+    "qwen3_5_moe": _QWEN_VL,
+    # Qwen3.8-Flash-Next and Qwen4 build transformers' Qwen3VLProcessor at Qwen3.5's patch and merge sizes.
+    "qwen4_exp": _QWEN_VL,
+    "qwen4_moe": _QWEN_VL,
 }
 # Existing consumers sweep image rows; the unified entry has no tiny vision tower.
 TINY_PROCESSOR_MODEL_TYPES = tuple(sorted(name for name in _RECIPES if name != "gemma4_unified"))

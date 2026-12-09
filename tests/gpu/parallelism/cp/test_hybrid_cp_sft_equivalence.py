@@ -21,6 +21,7 @@ from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDel
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.attention.selection import flash_kernel, preferred_flash_impl
@@ -51,6 +52,7 @@ LEARNING_RATE = 0.1
 def _kernel_target(function):
     """Return the native hub-kernel implementation or fail if its dispatch chain cannot be verified."""
     for _ in range(5):
+        function = resolve_kernels_wrapped(function)
         if not inspect.isfunction(function):
             break
         captured = inspect.getclosurevars(function).nonlocals
@@ -58,6 +60,16 @@ def _kernel_target(function):
             return captured["implementation"]
         function = captured.get("dispatched", getattr(function, "__wrapped__", None))
     raise AssertionError("Cannot verify the native hub-kernel dispatch target")
+
+
+def _native_gdn_targets():
+    """The causal conv and chunked delta rule Qwen3.5's dispatch runs on CUDA; raises unless each is its package's own
+    kernel of that name."""
+    convolution = _kernel_target(modeling_qwen3_5.causal_conv1d_fn)
+    delta = _kernel_target(modeling_qwen3_5.torch_chunk_gated_delta_rule)
+    targets = [(f.__module__.split(".")[0], f.__qualname__) for f in (convolution, delta)]
+    assert targets == [("causal_conv1d", "causal_conv1d_fn"), ("fla", "chunk_gated_delta_rule")], targets
+    return convolution, delta
 
 
 def _check_tensor(checks, metrics, name, actual, expected, *, gradient=False):
@@ -323,9 +335,7 @@ def run(ctx):
     parser.add_argument("--gc", action="store_true")
     args = parser.parse_args()
     ctx.broadcast_seed(114)
-    convolution = _kernel_target(modeling_qwen3_5.causal_conv1d_fn)
-    delta = _kernel_target(modeling_qwen3_5.torch_chunk_gated_delta_rule)
-    assert convolution.__module__.startswith("causal_conv1d") and delta.__module__.startswith("fla.")
+    convolution, delta = _native_gdn_targets()
     attention = preferred_flash_impl()
     selected = inspect.unwrap(ulysses_attention._flash_attn_func())
     expected = inspect.unwrap(flash_kernel(attention, varlen=False))

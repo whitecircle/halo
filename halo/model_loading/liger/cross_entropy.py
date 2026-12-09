@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from contextvars import ContextVar
 
 import torch
 import torch.nn as nn
@@ -13,6 +14,7 @@ from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
+from transformers import PreTrainedModel
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
@@ -21,8 +23,12 @@ from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
-# Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
+# Captured before any patch, so neither the CPU / unsupported-kwarg fallback nor the tracked loss property recurses.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_UPSTREAM_LOSS_FUNCTION = PreTrainedModel.loss_function
+
+# The float tensors a model handed the loss now running.
+_loss_arguments: ContextVar[tuple[torch.Tensor, ...]] = ContextVar("halo_loss_arguments", default=())
 
 
 @functools.lru_cache(maxsize=1)
@@ -41,7 +47,8 @@ def liger_cross_entropy(
     label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """Drop-in ``F.cross_entropy`` backed by Liger; CPU tensors and deprecated ``size_average``/``reduce`` stay on
-    torch, as Liger is Triton/CUDA-only."""
+    torch, as Liger is Triton/CUDA-only. Liger writes its gradient into the plane it scores, so a plane that needs one
+    and shares storage with a tensor the model handed its loss is copied first."""
     if not input.is_cuda or size_average is not None or reduce is not None:
         return _TORCH_CROSS_ENTROPY(
             input,
@@ -53,6 +60,11 @@ def liger_cross_entropy(
             reduction=reduction,
             label_smoothing=label_smoothing,
         )
+    storage = input.untyped_storage().data_ptr()
+    if input.requires_grad and any(held.untyped_storage().data_ptr() == storage for held in _loss_arguments.get()):
+        # Logits already fp32 pass transformers' upcast as they are, and the model returns them after the loss. With
+        # no gradient the kernel only zeroes the rows labeled -100, which the loss metrics mask.
+        input = input.clone(memory_format=torch.contiguous_format)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
             weight=weight,
@@ -87,9 +99,31 @@ _LOSS_UTILS_NN = _AttributeOverride(
 )
 
 
+def _tracked_loss_function(model: PreTrainedModel) -> Callable:
+    """``model``'s loss, holding the float tensors it is handed in :data:`_loss_arguments` while it runs."""
+    loss = _UPSTREAM_LOSS_FUNCTION.fget(model)
+
+    @functools.wraps(loss)
+    def tracked(*args, **kwargs):
+        values = (*args, *kwargs.values())
+        token = _loss_arguments.set(tuple(v for v in values if isinstance(v, torch.Tensor) and v.is_floating_point()))
+        try:
+            return loss(*args, **kwargs)
+        finally:
+            _loss_arguments.reset(token)
+
+    return tracked
+
+
+# Not ``LOSS_MAPPING``'s entries: HF Trainer counts a batch's targets by their identity with ``ForCausalLMLoss``.
+_TRACKED_LOSS_FUNCTION = property(_tracked_loss_function, _UPSTREAM_LOSS_FUNCTION.fset)
+
+
 def patch_loss_utils_cross_entropy() -> None:
-    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
+    """Route ``transformers.loss.loss_utils``' cross-entropy through Liger, and let it see what a model hands its loss
+    through ``PreTrainedModel.loss_function``. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+    PreTrainedModel.loss_function = _TRACKED_LOSS_FUNCTION
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
