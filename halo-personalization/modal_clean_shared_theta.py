@@ -24,7 +24,14 @@ import sys
 from pathlib import Path
 
 import modal
-from modal_support import debian_wsp_image, native_runs_volume
+from modal_support import (
+    EXPORT_ROOT,
+    MERGED_EXPORT,
+    SHARED_EXPORT,
+    debian_wsp_image,
+    native_runs_volume,
+    residual_seed_dir,
+)
 
 APP_NAME = "halo-clean-shared-theta"
 LOCAL_ROOT = Path(__file__).resolve().parent
@@ -34,9 +41,7 @@ TRAIN_U1 = LOCAL_ROOT / "data" / "train_u1.jsonl"
 TRAIN_U2 = LOCAL_ROOT / "data" / "train_u2.jsonl"
 LOCAL_REPORT = LOCAL_ROOT / "runs" / "wse" / "clean_shared_split"
 
-SHARED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean")
-MERGED_EXPORT = Path("/mnt/halo/export/cw-stb-shared-clean-merged")
-VOLUME_REPORT = Path("/mnt/halo/export/theta_four_way.json")
+VOLUME_REPORT = EXPORT_ROOT / "theta_four_way.json"
 
 volume = native_runs_volume()
 
@@ -59,7 +64,7 @@ app = modal.App(APP_NAME, image=image)
 
 
 def _theta_volume_dir(user: str, tag: str) -> Path:
-    return Path(f"/mnt/halo/export/cw-stb-{user}-theta{'-' + tag if tag else ''}")
+    return EXPORT_ROOT / f"cw-stb-{user}-theta{'-' + tag if tag else ''}"
 
 
 def _volume_report(tag: str) -> Path:
@@ -91,7 +96,7 @@ def theta_leaf(user: str, base_model: str, steps: int, lr: float, scale: float, 
         meta = json.loads(meta_path.read_text())
         if "zero_step" in meta and (meta["steps"], meta["lr"], meta["prescale"]) == (steps, lr, scale):
             return meta
-    residual_dir = Path(f"/mnt/halo/export/cw-stb-{user}-residual-r8")
+    residual_dir = residual_seed_dir(user)
     if not (residual_dir / "adapter_model.safetensors").is_file():
         raise FileNotFoundError(f"missing residual seed at {residual_dir}")
     if not (MERGED_EXPORT / "config.json").is_file():
