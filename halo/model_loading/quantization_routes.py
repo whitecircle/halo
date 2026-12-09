@@ -39,6 +39,12 @@ _FP8_REMEDY = (
     "<checkpoint> reads any block-wise fp8 release (weight_block_size set), convert_mistral4_bf16.py one with "
     "per-matrix scales and convert_deepseek_v4_bf16.py DeepSeek-V4; or load the release's BF16 sibling."
 )
+_STATIC_FP8_EP_REMEDY = (
+    " Mistral Small 4's static-FP8 release also loads as published under an EP group (expert_parallel_size or "
+    "expert_tensor_parallel_size above 1) outside pipeline parallelism with ep_lazy_loading: true (the default), "
+    "whose lazy loader decodes it. A run with that layout reaches this load only when the lazy loader's gate refused "
+    "the release, with the reason logged before this."
+)
 _BF16_REMEDY = (
     "Load the release's BF16 sibling, or the BF16 checkpoint a quantize_to_lowp export was written from (an export is "
     "a serving artifact)."
@@ -244,18 +250,18 @@ def reject_undecodable_quantization(
     if method == _BITSANDBYTES_QUANT_METHOD:
         return
     if method == _FP8_QUANT_METHOD:
-        if (
-            lazy_ep_load
-            and config is not None
-            and is_native_static_fp8(find_moe_family_spec_for_config(config), claim.settings)
-        ):
+        static_fp8 = config is not None and is_native_static_fp8(
+            find_moe_family_spec_for_config(config), claim.settings
+        )
+        if static_fp8 and lazy_ep_load:
             return
         if not _loads_dequantized(claim, quantization_config):
             raise ValueError(
                 f"{name}: {claim.evidence}, and no load decodes fine-grained FP8 unless its quantization_config sets "
                 f'"dequantize": true: on an SM 8.9+ GPU transformers keeps the weights as FP8Linear modules, whose '
                 f"float8 weights a cast or an optimizer reads by value, and elsewhere it dequantizes them with a block "
-                f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY} "
+                f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY}"
+                f"{_STATIC_FP8_EP_REMEDY if static_fp8 else ''} "
                 f'Or add "dequantize": true to the quantization_config in its config.json, and a whole-model load '
                 f"dequantizes it once this check finds its block grid even. That check reads the grid alone: "
                 f"transformers decodes only an fp8 weight its conversion pairs with a scale and casts any other by "

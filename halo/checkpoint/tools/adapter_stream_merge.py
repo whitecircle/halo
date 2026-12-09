@@ -59,10 +59,10 @@ from halo.checkpoint.tools.offline_export import (
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter
-from halo.kernels.lowp.static_fp8 import is_static_fp8_quantization
 from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError, instantiate_on_meta
 from halo.model_loading.model_preparation import resolve_auto_model_class, resolve_build_config
+from halo.model_loading.quantization_routes import is_native_static_fp8
 from halo.model_loading.tokenizer_setup import load_processing_class
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, is_sink_key, neutralized_sink_value
 from halo.models.introspection.config_access import TIE_WORD_EMBEDDINGS_FLAG, config_sources
@@ -355,10 +355,7 @@ def _static_fp8_decode(base_dir: str) -> DequantizedStream | None:
     base streams through the converter's decode, so the merge folds into the weights the converted copy holds, and
     writes what a merge over that copy writes."""
     config = read_checkpoint_config(base_dir, missing_ok=True) or {}
-    spec = find_moe_family_spec(config.get("model_type"))
-    if spec is None or not spec.lazy_decodes_static_fp8:
-        return None
-    if not is_static_fp8_quantization(config.get("quantization_config")):
+    if not is_native_static_fp8(find_moe_family_spec(config.get("model_type")), config.get("quantization_config")):
         return None
     return DequantizedStream.open(base_dir, static_fp8_rules(base_dir))
 

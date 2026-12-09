@@ -70,6 +70,10 @@ def _sft_config(output_dir: str, max_steps: int, save_at: int | None) -> SFTConf
     )
 
 
+# The quantization guard's refusal of fp8 no load decodes (halo/model_loading/quantization_routes.py).
+UNDECODED_FP8_REFUSAL = 'no load decodes fine-grained FP8 unless its quantization_config sets "dequantize": true'
+
+
 def _load(model_path: str, pc, *, preserve_checkpoint_precision: bool = False):
     model, _ = load_distributed_model(
         model_name_or_path=model_path,
@@ -205,18 +209,20 @@ def run(ctx) -> dict:
 
     log("--- the release with one expert scale dropped: refused lazily, and never EP-patched as fp8 ---")
     checks["lazy_gate_refuses_the_broken_release"] = not is_lazy_loadable(broken)
-    outcome = "loaded"
+    outcome, refusal = "loaded", ""
     try:
         model = _load(broken, pc)
         fp8 = [n for n, p in model.named_parameters() if p.is_floating_point() and p.element_size() == 1]
         outcome = f"loaded with {len(fp8)} fp8 parameter(s)"
         del model
     except Exception as e:  # noqa: BLE001 - the verdict is which refusal fired
-        outcome = f"{type(e).__name__}: {str(e)[:300]}"
+        refusal = str(e)
+        outcome = f"{type(e).__name__}: {refusal[:300]}"
     log(f"broken release under EP2: {outcome}")
-    # Refused on the from_pretrained route (the load's fp8 check or the EP patcher). A load that ends with no fp8 tensor
-    # is no pass: transformers' own dequantize leaves exactly that with every expert bank unscaled.
-    checks["broken_release_is_refused"] = not outcome.startswith("loaded")
+    # The config-time check admits the release under EP2, the lazy gate turns it away, and the whole-model load's
+    # quantization guard in from_pretrained_verified refuses it. Only that refusal passes: an unrelated crash does not,
+    # nor does a load that ends with no fp8 tensor, which transformers' own dequantize leaves with every bank unscaled.
+    checks["broken_release_is_refused"] = UNDECODED_FP8_REFUSAL in refusal
     checks = {name: world_all(ok, ctx.device) for name, ok in checks.items()}
     return {"checks": checks, "metrics": metrics}
 

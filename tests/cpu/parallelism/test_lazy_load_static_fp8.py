@@ -386,12 +386,16 @@ def test_the_config_time_check_admits_the_release_under_an_ep_group(release, lay
 
 
 @pytest.mark.parametrize(
-    "layout", [{}, {"tp_size": 2}, {"pp_size": 2, "ep_size": 2, "gpus_per_node": 2}], ids=["no_ep", "tp2", "pp2_ep2"]
+    "layout",
+    [{}, {"tp_size": 2}, {"pp_size": 2, "ep_size": 2, "gpus_per_node": 2}, {"ep_size": 2, "ep_lazy_loading": False}],
+    ids=["no_ep", "tp2", "pp2_ep2", "ep2_lazy_off"],
 )
 def test_the_config_time_check_refuses_the_release_without_the_lazy_ep_loader(release, layout):
-    """No EP group, or PP, whose stage loader does not decode it: the run never reads it through the lazy EP loader."""
-    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)):
+    """No EP group, PP, whose stage loader does not decode it, or ep_lazy_loading off, which loads the model whole: the
+    run never reads it through the lazy EP loader, and the refusal names the layout that does."""
+    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)) as raised:
         _reject_unsupported_model(release, **layout)
+    assert "ep_lazy_loading: true (the default)" in str(raised.value)
 
 
 def test_the_config_time_check_refuses_the_release_of_a_family_the_lazy_ep_loader_does_not_decode(
@@ -403,8 +407,9 @@ def test_the_config_time_check_refuses_the_release_of_a_family_the_lazy_ep_loade
         "find_moe_family_spec_for_config",
         lambda config: replace(spec, lazy_decodes_static_fp8=False),
     )
-    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)):
+    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)) as raised:
         _reject_unsupported_model(release, ep_size=2)
+    assert "ep_lazy_loading: true (the default)" not in str(raised.value), "named a route this family does not take"
 
 
 def test_the_ep_patcher_refuses_an_fp8_expert_tensor():
