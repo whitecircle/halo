@@ -9,6 +9,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 from peft.tuners.tuners_utils import BaseTunerLayer
 from torch.overrides import TorchFunctionMode
+from transformers.masking_utils import create_compression_mask
 
 from halo.configs.script_arguments import ModelArguments
 from halo.data.tree_layout import DEPTH_COLUMN, POSITION_COLUMN, build_trie, serialize_tree
@@ -285,7 +286,8 @@ def test_the_selection_is_the_stock_indexers_on_every_path(model, monkeypatch):
 
         selecting = 0
         for rows in example_rows(table):
-            solo = indexer(hidden[:, rows], q_resid[:, rows], torch.ones(1, len(rows), dtype=torch.bool), None)[0]
+            counts = create_compression_mask(attention.config, hidden[:, rows], None)
+            solo = indexer(hidden[:, rows], q_resid[:, rows], counts, None)[0]
             for at, row in enumerate(rows):
                 assert key_set(one_call[0, row]) == {int(rows[key]) for key in key_set(solo[at])}
             selecting += max(len(rows) // indexer.index_kpool - indexer.index_topk // indexer.index_kpool, 0)

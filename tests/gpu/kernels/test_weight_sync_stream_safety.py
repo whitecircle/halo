@@ -75,7 +75,7 @@ def test_the_vllm_broadcast_holds_its_staged_buffers_for_the_pack_stream():
 
 
 def _assert_sglang_holds_its_sources(*, through_group: bool) -> None:
-    """The client sends on the caller's thread; a group sends on a worker thread, whose current stream is its own."""
+    """The client and a group each send from a thread of their own, whose current stream is that thread's."""
     device = torch.device("cuda", torch.cuda.current_device())
     client = offline_client(SGLangWeightSyncClient)
     client._sync_device = device

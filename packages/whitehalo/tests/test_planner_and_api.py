@@ -35,6 +35,8 @@ from whitehalo.types import (
     EnvEntry,
     ExecutionMode,
     ExplicitAwsMount,
+    ExplicitEnvFile,
+    ExplicitScratch,
     GpuArch,
     GpuDevice,
     ImageRef,
@@ -263,6 +265,20 @@ def test_plan_run_cpu_mode_uses_host_cwd_and_drops_gpu_flags(tmp_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize("backend", list(RolloutBackend))
+def test_every_rollout_backend_selects_its_sandbox_backend(tmp_path: Path, backend: RolloutBackend) -> None:
+    req = RunRequest(
+        tool=ToolName(value="eval-code-contests"),
+        container=ContainerOptions(gpus=CpuOnly(), repo=ImageWorkspace(), env_file=NoEnvFile(), aws=NoAwsMount()),
+        rollout_backend=backend,
+    )
+    plan = plan_run(
+        req, mode=ExecutionMode.DOCKER, image=ImageRef.parse("halo:blackwell"), scratch=None, cwd=tmp_path, host_env={}
+    )
+    assert f"HALO_SANDBOX_BACKEND={backend.value}" in plan.argv
+    assert plan.argv[plan.argv.index("--halo-rollout-backend") + 1] == backend.value
+
+
 def test_in_container_setup_is_a_clean_noop(tmp_path: Path) -> None:
     with HaloClient(mode=ExecutionMode.CONTAINER, cwd=tmp_path) as client:
         res = client.setup(SetupRequest())
@@ -423,15 +439,15 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         info=info_x86,
         images={
             "halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=()),
-            "halo:blackwell-1.3.0": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.0", repo_tags=()),
+            "halo:blackwell-1.3.1": InspectedImage(image_id="new", size_bytes=1, version_label="1.3.1", repo_tags=()),
         },
         remote=True,
     )
     with HaloClient(mode=ExecutionMode.DOCKER, docker_client=fake_pinned, cwd=tmp_path) as client:
         report = client.doctor(DoctorRequest(arch=GpuArch.BLACKWELL, scratch=NoScratch(), env_file=NoEnvFile()))
         assert report.ok is True
-        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.0"
-        assert report.image_version == "1.3.0"
+        assert report.target_image is not None and report.target_image.tag == "blackwell-1.3.1"
+        assert report.image_version == "1.3.1"
         assert any(c.name == "gpu_hardware" and c.status is CheckStatus.SKIP for c in report.checks)
 
     # 2. ARM64 host fails host_architecture check deterministically
@@ -462,7 +478,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
     fake_arm_custom = _FakeEngineClient(
         info=info_arm,
         images={
-            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.0", repo_tags=())
+            custom_arm_ref.full_name: InspectedImage(image_id="arm", size_bytes=1, version_label="1.3.1", repo_tags=())
         },
         remote=True,
     )
@@ -471,7 +487,7 @@ def test_doctor_prefers_pinned_tag_and_handles_remote_and_arm64(
         assert report_custom.ok is True
         assert any(c.name == "host_architecture" and c.status is CheckStatus.WARN for c in report_custom.checks)
 
-    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.0)
+    # 4. Stale moving alias (1.0.0) does NOT satisfy PinnedRelease(1.3.1)
     fake_stale = _FakeEngineClient(
         info=info_x86,
         images={"halo:blackwell": InspectedImage(image_id="old", size_bytes=1, version_label="1.0.0", repo_tags=())},
@@ -925,3 +941,88 @@ def test_config_siblings_left_out_of_the_mount_are_named_and_dry_run_without_eng
         f"halo:blackwell-{client.catalog.halo_version}"
     }
     assert all(any(w.startswith("Dry run without a container engine") for w in plan.warnings) for plan in plans)
+
+
+def test_relative_request_paths_start_from_the_client_cwd_not_the_process_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, elsewhere = tmp_path.resolve() / "project", tmp_path.resolve() / "elsewhere"
+    for root in (project, elsewhere):
+        _make_fake_halo_repo(root / "halo")
+        for sub in ("aws", "scratch", "data"):
+            (root / sub).mkdir()
+    # Only the project's .env has an inline comment, so doctor WARNs only when it lints that one.
+    (project / ".env").write_text("HF_TOKEN=project # note\n", encoding="utf-8")
+    (elsewhere / ".env").write_text("HF_TOKEN=elsewhere\n", encoding="utf-8")
+    monkeypatch.chdir(elsewhere)
+
+    options = ContainerOptions(
+        image=ImageRef.parse("halo:blackwell"),
+        gpus=CpuOnly(),
+        repo=LocalRepo(path=Path("halo")),
+        scratch=ExplicitScratch(path=Path("scratch")),
+        env_file=ExplicitEnvFile(path=Path(".env")),
+        aws=ExplicitAwsMount(path=Path("aws")),
+        mounts=(BindMount(host_path=Path("data"), container_path=Path("/data"), read_only=True),),
+    )
+    launch = LaunchRequest(
+        method=TrainingMethod.SFT,
+        config=example("examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml"),
+        container=options,
+        dry_run=True,
+    )
+    run = RunRequest(tool=ToolName(value="merge-ep-shards"), container=options, dry_run=True)
+    shell = ShellRequest(container=options, dry_run=True)
+    absent = UnixSocketEndpoint(socket_path=tmp_path / "absent.sock")
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=project, docker_endpoint=absent) as client:
+        plans = [
+            client.plan_launch(launch),
+            client.plan_run(run),
+            client.plan_shell(shell),
+            *(outcome.plan for outcome in (client.launch(launch), client.run(run), client.shell(shell))),
+        ]
+    assert len(plans) == 6
+    for plan in plans:
+        assert plan.argv[plan.argv.index("--env-file") + 1] == str(project / ".env")
+        assert {(m.host_path, m.container_path) for m in plan.mounts} >= {
+            (project / "halo", Path("/workspace")),
+            (project / "aws", Path("/root/.aws")),
+            (project / "data", Path("/data")),
+            (project / "scratch", project / "scratch"),
+        }
+        assert f"{project / 'data'}:/data:ro" in plan.argv
+        assert EnvEntry(name="HALO_DATA_ROOT", value=str(project / "scratch")) in plan.env
+
+    doctor = DoctorRequest(scratch=ExplicitScratch(path=Path("scratch")), env_file=ExplicitEnvFile(path=Path(".env")))
+    with HaloClient(mode=ExecutionMode.CONTAINER, cwd=project) as client:
+        report = client.doctor(doctor)
+    assert report.scratch is not None and report.scratch.mount_point == project / "scratch"
+    assert [check.status for check in report.checks if check.name == "env_file"] == [CheckStatus.WARN]
+
+
+def test_a_mount_from_home_or_an_absolute_link_keeps_its_own_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, real = tmp_path.resolve() / "home", tmp_path.resolve() / "real"
+    (home / "data").mkdir(parents=True)
+    real.mkdir()
+    link = tmp_path.resolve() / "link"
+    link.symlink_to(real)
+    monkeypatch.setenv("HOME", str(home))
+    options = ContainerOptions(
+        image=ImageRef.parse("halo:blackwell"),
+        gpus=CpuOnly(),
+        repo=ImageWorkspace(),
+        scratch=NoScratch(),
+        env_file=NoEnvFile(),
+        aws=NoAwsMount(),
+        mounts=(
+            BindMount(host_path=Path("~/data"), container_path=Path("/data")),
+            BindMount(host_path=link, container_path=Path("/link")),
+        ),
+    )
+    absent = UnixSocketEndpoint(socket_path=tmp_path / "absent.sock")
+    with HaloClient(mode=ExecutionMode.DOCKER, cwd=tmp_path.resolve() / "project", docker_endpoint=absent) as client:
+        plan = client.plan_shell(ShellRequest(container=options, dry_run=True))
+    assert f"{home / 'data'}:/data" in plan.argv
+    assert f"{link}:/link" in plan.argv

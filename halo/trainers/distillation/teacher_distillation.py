@@ -170,11 +170,9 @@ class DistributedTeacherDistillationTrainer(
 
         if isinstance(teacher_model, str):
             raise TypeError(
-                "teacher_model must be an already-loaded module. The frozen teacher is loaded by the "
-                "caller through load_frozen_auxiliary_model (scripts/training/distillation/"
-                "teacher_distill.py::_load_distill_teacher), which is where the run's revision pin, "
-                "dtype, sinks policy and VLM device placement are resolved — a path handed here "
-                "would be fetched with none of them."
+                "teacher_model must be an already-loaded module: a path handed here would be fetched without the "
+                "run's revision pin, dtype, sinks policy and VLM device placement, which load_frozen_auxiliary_model "
+                "resolves. Load the teacher with load_frozen_auxiliary_model and pass the module."
             )
         # Read off the load's stamp, not the tensors: a checkpoint trained without sinks holds them at the
         # neutralized value and is a faithful teacher under a live policy.
@@ -190,8 +188,7 @@ class DistributedTeacherDistillationTrainer(
             raise ValueError(
                 f"student_model is a path ({student_model!r}), and the trainer loads a path without "
                 f"lowp_precision={parallelism_config.lowp.precision!r}, so the student would train unquantized. Load it "
-                f"with load_distributed_model under this parallelism_config, as scripts/training/distillation/"
-                f"teacher_distill.py does, and pass the model."
+                f"with load_distributed_model under this parallelism_config and pass the model."
             )
 
         # The student rides through the seam: the reentrant-checkpointing and Liger gates read its config.

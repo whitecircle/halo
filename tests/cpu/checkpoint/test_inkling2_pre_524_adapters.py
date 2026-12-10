@@ -9,11 +9,11 @@ import json
 import re
 from pathlib import Path
 
-import httpx
 import huggingface_hub
 import pytest
 import torch
 from huggingface_hub.errors import HfHubHTTPError
+from huggingface_hub.utils import httpx
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
 

@@ -25,6 +25,7 @@ from halo.models.attention.selection import is_flash_attn_implementation
 from tests.common.attention_kernels import kernel_calls
 from tests.common.distributed import world_all, world_max, world_min
 from tests.common.harness import gpu_test_main, skip_unless_blackwell
+from tests.common.numerics import nudge_one_ulp
 from tests.common.rank_log import log
 from tests.common.tiny_models import (
     TINY_BAILING_RING_FAMILY,
@@ -51,9 +52,17 @@ LEAK_REL_MIN = 1e-1
 # On a dense label the packed row (masked SDPA) and lone document (causal) take different kernels, whose bf16 rounding
 # moves doc B by ~1e-1, onto the leak's bar; at fp32 they agree to ~1e-6.
 FP32_ISOLATED_REL_MAX = 1e-4
-# Packed and lone doc B run different kernels, and GatedDeltaNet Triton kernels take dots at TF32 even on fp32 inputs,
-# so they part at 1.06e-4 of scale while changing doc A moves doc B by exactly 0 and the control by ~1.5.
-QWEN4_EXP_FP32_ISOLATED_REL_MAX = 5e-4
+# The fp32 bar widens to this multiple of the upper-quartile move of doc B alone when every parameter moves one ULP,
+# over this many draws: GatedDeltaNet's Triton kernels take dots at TF32 even on fp32 inputs, and on a family whose
+# routers sit near ties any other kernel order, the packed row's included, carries doc B by that spread with no second
+# document in reach. Not the largest move: a nudge that flips a near-tied router moves doc B far more than any kernel
+# order does.
+ROUNDOFF_PROBES = 16
+ROUNDOFF_SPREAD_MULTIPLE = 2.0
+# The widest the fp32 bar gets, whatever the nudges move: a packing defect that does not read doc A (positions, a
+# document's own history or block layout) leaves the drift at exactly 0 and shows only against doc B alone, so a nudge
+# that flips an early router must not carry the bar towards the leak control's minimum.
+FP32_ISOLATED_REL_CAP = LEAK_REL_MIN / 10
 FA4 = "flash_attention_4"
 FA2 = "flash_attention_2"
 # Under both documents, so a window a packed row dropped moves doc B against doc B alone.
@@ -81,7 +90,6 @@ class _FamilyRow:
     # row expects the label and packs documents past one FlexAttention tile.
     sdpa_runs_flex: bool = False
     isolates: bool = True
-    fp32_isolated_rel_max: float = FP32_ISOLATED_REL_MAX
     after_randomize: Callable | None = None
 
 
@@ -152,12 +160,11 @@ FAMILIES = {
     "qwen3_5_moe_text": _FamilyRow(TINY_MOE_FAMILIES["qwen3_5_moe_text"], _GATED_DELTA_NET_256, packed_default=FA2),
     "qwen3_moe": _FamilyRow(TINY_MOE_FAMILIES["qwen3_moe"]),
     "qwen3_next": _FamilyRow(TINY_MOE_FAMILIES["qwen3_next"], _GATED_DELTA_NET_256, packed_default=FA2),
-    # Its class declares no flash kernel: SDPA under the tiled QSA.
-    "qwen4_exp_text": _FamilyRow(
-        TINY_MOE_FAMILIES["qwen4_exp_text"],
-        packed_default="sdpa",
-        fp32_isolated_rel_max=QWEN4_EXP_FP32_ISOLATED_REL_MAX,
-    ),
+    # Its class declares no flash kernel: SDPA under the tiled QSA; Qwen4's spelling of the same classes alike.
+    **{
+        family: _FamilyRow(TINY_MOE_FAMILIES[family], packed_default="sdpa")
+        for family in ("qwen4_exp_text", "qwen4_moe_text")
+    },
     "step3p7": _FamilyRow(
         TINY_MOE_FAMILIES["step3p7"], SHORT_WINDOW, packed_default=SDPA_FLEX_SLIDING, documents=FLEX_DOCUMENTS
     ),
@@ -219,11 +226,31 @@ def _one_document_logits(model, doc, device) -> torch.Tensor:
         return model(input_ids=torch.tensor([doc], device=device), use_cache=False).logits[0].float()
 
 
+def _round_off_spread(model, doc_b, alone: torch.Tensor, device) -> float:
+    """The upper-quartile move of doc B alone, relative to its largest |logit|, over :data:`ROUNDOFF_PROBES` one-ULP
+    nudges of every parameter; ``model`` is left as it was."""
+    params = list(model.parameters())
+    saved = [param.detach().clone() for param in params]
+    moves = []
+    for probe in range(ROUNDOFF_PROBES):
+        nudge_one_ulp(model, probe)
+        moves.append(
+            (_one_document_logits(model, doc_b, device) - alone).abs().max().item() / alone.abs().max().item()
+        )
+        with torch.no_grad():
+            for param, value in zip(params, saved, strict=True):
+                param.copy_(value)
+    return sorted(moves)[len(moves) * 3 // 4 - 1]
+
+
 def _fp32_doc_b_versus_alone(
     ckpt: str, label: str, batch, doc_b_start: int, doc_b, device
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Packed doc B and doc B alone at fp32, and the model's own round-off spread of doc B alone."""
     model = _load(ckpt, label, dtype=torch.float32)
-    return _doc_b_logits(model, batch, doc_b_start, device, isolated=True), _one_document_logits(model, doc_b, device)
+    alone = _one_document_logits(model, doc_b, device)
+    packed = _doc_b_logits(model, batch, doc_b_start, device, isolated=True)
+    return packed, alone, _round_off_spread(model, doc_b, alone, device)
 
 
 def _packed_step_is_finite(model, batch, device) -> bool:
@@ -310,14 +337,24 @@ def run(ctx) -> dict:
         if is_flash_attn_implementation(label):
             versus_alone = (isolated[0], alone, ISOLATED_REL_MAX, "bf16")
         elif ARGS.ep == 1:
-            fp32 = _fp32_doc_b_versus_alone(ckpt, label, batches[0], doc_a_length, doc_b, ctx.device)
-            versus_alone = (*fp32, row.fp32_isolated_rel_max, "fp32")
+            packed_b, alone_b, spread = _fp32_doc_b_versus_alone(
+                ckpt, label, batches[0], doc_a_length, doc_b, ctx.device
+            )
+            metrics["fp32_round_off_spread_rel"] = world_max(spread)
+            widened = ROUNDOFF_SPREAD_MULTIPLE * metrics["fp32_round_off_spread_rel"]
+            bar = min(FP32_ISOLATED_REL_CAP, max(FP32_ISOLATED_REL_MAX, widened))
+            log(
+                f"  doc B alone, fp32, moved by one-ULP nudges of every parameter: upper quartile {spread:.3e}; "
+                f"bar {bar:.2e} (widened {widened:.2e}, floor {FP32_ISOLATED_REL_MAX:.0e}, "
+                f"cap {FP32_ISOLATED_REL_CAP:.0e})"
+            )
+            versus_alone = (packed_b, alone_b, bar, "fp32")
         if versus_alone is not None:
             packed_b, alone_b, bar, scored_on = versus_alone
             metrics["versus_alone_rel"] = world_max(
                 (packed_b - alone_b).abs().max().item() / alone_b.abs().max().item()
             )
-            log(f"  packed doc B vs alone {metrics['versus_alone_rel']:.3e} ({scored_on}, bar {bar:.0e})")
+            log(f"  packed doc B vs alone {metrics['versus_alone_rel']:.3e} ({scored_on}, bar {bar:.2e})")
             checks["packed_doc_b_matches_doc_b_alone"] = metrics["versus_alone_rel"] <= bar
 
     checks["packed_backward_is_finite"] = world_all(_packed_step_is_finite(model, batches[0], ctx.device))

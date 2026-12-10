@@ -26,10 +26,16 @@ class _MLPBlock(nn.Module):
             setattr(self, name, nn.Linear(WIDTH, WIDTH))
 
 
+class _Layer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mlp = _MLPBlock()
+
+
 class _Stack(nn.Module):
     def __init__(self, n_layers: int):
         super().__init__()
-        self.layers = nn.ModuleList(_MLPBlock() for _ in range(n_layers))
+        self.layers = nn.ModuleList(_Layer() for _ in range(n_layers))
 
 
 class _EPStub(EPMoELayerBase):
@@ -57,8 +63,8 @@ def test_a_teacher_converted_by_apply_lowp_compute_is_refused(precision):
     teacher = _Stack(2)
     apply_lowp_compute(teacher, LowpSpec(precision=precision), expert_weight_cacheable=True)
     converted = lowp_converted_modules(teacher)
-    assert converted == [f"layers.{i}.{proj}" for i in range(2) for proj in PROJECTIONS]
-    with pytest.raises(ValueError, match=r"6 low-precision module\(s\) \(layers\.0\.gate_proj, .* and 3 more\)"):
+    assert converted == [f"layers.{i}.mlp.{proj}" for i in range(2) for proj in PROJECTIONS]
+    with pytest.raises(ValueError, match=r"6 low-precision module\(s\) \(layers\.0\.mlp\.gate_proj, .* and 3 more\)"):
         reject_lowp_teacher(teacher)
 
 
@@ -66,8 +72,8 @@ def test_one_converted_block_is_enough():
     """The guard refuses any converted module, not only a fully converted teacher."""
     teacher = _Stack(2)
     apply_lowp_compute(teacher, LowpSpec(precision="mxfp4", keep_last_blocks=1), expert_weight_cacheable=True)
-    assert lowp_converted_modules(teacher) == [f"layers.0.{proj}" for proj in PROJECTIONS]
-    with pytest.raises(ValueError, match=r"3 low-precision module\(s\) \(layers\.0\.gate_proj, "):
+    assert lowp_converted_modules(teacher) == [f"layers.0.mlp.{proj}" for proj in PROJECTIONS]
+    with pytest.raises(ValueError, match=r"3 low-precision module\(s\) \(layers\.0\.mlp\.gate_proj, "):
         reject_lowp_teacher(teacher)
 
 

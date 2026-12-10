@@ -18,6 +18,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
 
     # The router is a sibling module in the decoder layer, so only expert grad-sync hooks register.
     _ROUTER_ATTR = None
+    _SIBLING_ROUTER_ATTR = "router"
 
     @classmethod
     def _find_experts_container(cls, layer: nn.Module) -> nn.Module:

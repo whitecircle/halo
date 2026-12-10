@@ -35,7 +35,7 @@ def test_quantized_experts_are_refused_at_patch_time():
         model.mlp.experts.gate_up_proj = nn.Parameter(
             torch.zeros_like(model.mlp.experts.gate_up_proj, dtype=torch.uint8), requires_grad=False
         )
-    with pytest.raises(ValueError, match="de-quantized"):
+    with pytest.raises(ValueError, match=r"floating-point expert weights.*ep_lazy_loading: true \(the default\)"):
         apply_ep_layers(model, single_process_ep_config())
 
 

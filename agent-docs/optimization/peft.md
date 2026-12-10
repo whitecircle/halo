@@ -418,6 +418,19 @@ targets as its dense push ends.
 Both trainers share this path (`gather_and_send_weights` in `halo/trainers/grpo/rollout/weight_push.py`),
 which also folds in the EP / FSDP2 / TP gathers; the fold is a collective on all ranks under FSDP2.
 
+An export merged by `merge_peft_adapters.py` does not hold the pushed values bit for bit. A bf16 run keeps its PEFT
+adapters in bf16 (fp32 only under `fp32_non_ep_params`). The push computes each delta in bf16 and rounds it before
+adding it to the bf16 base, and `merge_expert_lora_on_save` folds its PEFT adapters the same way. `merge_peft_adapters.py`
+loads the saved adapter through PEFT, which upcasts it to fp32, and adds the fp32 delta once, as `--streaming` does.
+That single rounding is the more exact fold. On Qwen4-35B-A3B's 130 attention and GatedDeltaNet tensors under a
+synthetic trained adapter, the two folds land one bf16 step apart on about 2e-4 of the adapted weights (measured on
+CPU). The policy is the same, but Qwen4's bf16 router logits tie at the top-8 cutoff
+([Qwen4](../models/qwen4_exp.md#environment-grpo-on-vllm)), so those steps reach the routing of every row. Served,
+the merged export of a LoRA trained four steps on the release scores prompt log-probs a mean 0.058 to 0.059 nats per
+token from the server the run pushed to. That held on 29 rows of 16 to 8,000 tokens, on vLLM and SGLang alike, two
+runs on each. At learning rate 0 the export and the push both equal the release (vLLM). Native expert LoRA folds at
+fp32 on every path.
+
 ## Tied embedding pairs
 
 Some models tie their output head to their input embedding (`tie_word_embeddings: true`), Qwen3-0.6B and Gemma 4

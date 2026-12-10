@@ -299,14 +299,15 @@ def parse_findmnt_output(raw: str, *, require_existing_dir: bool = False) -> Scr
 def discover_scratch_volume(
     policy: ScratchPolicy,
     *,
+    cwd: Path,
     env: Mapping[str, str] | None = None,
     timeout_seconds: float = 5.0,
 ) -> ScratchVolume | None:
-    """Resolve the host scratch volume according to :type:`ScratchPolicy`."""
+    """Resolve the host scratch volume according to :type:`ScratchPolicy`; a relative explicit path joins ``cwd``."""
     if isinstance(policy, NoScratch):
         return None
     if isinstance(policy, ExplicitScratch):
-        resolved = policy.path.expanduser().resolve()
+        resolved = (cwd / policy.path.expanduser()).resolve()
         if not resolved.is_dir():
             raise ScratchUnavailableError(f"Explicit scratch path is not an existing directory: {resolved}")
         free_bytes = shutil.disk_usage(resolved).free

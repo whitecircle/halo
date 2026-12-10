@@ -10,10 +10,15 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from transformers.cache_utils import Cache, DynamicCache
-from transformers.masking_utils import create_recurrent_attention_mask, create_sliding_window_causal_mask
+from transformers.masking_utils import (
+    create_compression_mask,
+    create_recurrent_attention_mask,
+    create_sliding_window_causal_mask,
+)
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
 from halo.models.families.qwen4_exp.forwards import document_forwards_installed, document_padding_mask
+from halo.models.families.qwen4_exp.releases import FLASH_NEXT_CLASS_SETS
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import find_attr_name
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
@@ -67,19 +72,19 @@ def _stacked_stream_shape(config) -> tuple[int, int]:
     return config.hc_mult, config.hidden_size
 
 
-def _stream_prologue(
-    backbone, inputs_embeds, position_ids, cache, use_cache
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Cache | None]:
-    """``(stream, one-stream [B, S, D] view, position_ids, cache)``. The mask and rotary constructors read only batch,
-    sequence, dtype and device, so the view stands in for ``inputs_embeds``."""
+def _stream_prologue(backbone, inputs_embeds, cache, use_cache) -> tuple[torch.Tensor, torch.Tensor, Cache | None]:
+    """``(stream, one-stream [B, S, D] view, cache)``. The mask and rotary constructors read only batch, sequence, dtype
+    and device, so the view stands in for ``inputs_embeds``."""
     hidden_states = _boundary_stream(backbone, inputs_embeds, _stacked_stream_shape(backbone.config))
-    embeds_ref = hidden_states[:, :, 0]
     if use_cache and cache is None:
         cache = DynamicCache(config=backbone.config)
-    if position_ids is None:
-        past_seen = cache.get_seq_length() if cache is not None else 0
-        position_ids = (torch.arange(embeds_ref.shape[1], device=embeds_ref.device) + past_seen).unsqueeze(0)
-    return hidden_states, embeds_ref, position_ids, cache
+    return hidden_states, hidden_states[:, :, 0], cache
+
+
+def _positions_after_cache(embeds_ref: torch.Tensor, cache: Cache | None) -> torch.Tensor:
+    """Upstream's default ``position_ids``: the row's positions after what the cache holds."""
+    past_seen = cache.get_seq_length() if cache is not None else 0
+    return (torch.arange(embeds_ref.shape[1], device=embeds_ref.device) + past_seen).unsqueeze(0)
 
 
 @takes_legacy_cache_names
@@ -93,20 +98,26 @@ def deepseek_v4_stream_forward(
     use_cache: bool | None = None,
     **kwargs,
 ) -> MoeModelOutputWithPast:
-    """``DeepseekV4Model.forward`` (transformers ~5.24) minus the embedding widen."""
-    hidden_states, embeds_ref, position_ids, cache = _stream_prologue(
-        self, inputs_embeds, position_ids, cache, use_cache
-    )
-    if isinstance(attention_mask, dict):
-        causal_mask = next(iter(attention_mask.values()))
-    else:
-        causal_mask = create_sliding_window_causal_mask(
-            config=self.config,
-            inputs_embeds=embeds_ref,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
+    """``DeepseekV4Model.forward`` (transformers ~5.26) minus the embedding widen."""
+    hidden_states, embeds_ref, cache = _stream_prologue(self, inputs_embeds, cache, use_cache)
+    if not isinstance(causal_mask_mapping := attention_mask, dict):
+        mask_kwargs = {
+            "config": self.config,
+            "inputs_embeds": embeds_ref,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": position_ids,
+        }
+        mask_functions = {"sliding_attention": create_sliding_window_causal_mask}
+        # The whole model's layer types, as stage 0 reads them, so every stage derives the same default positions.
+        if set(self.config.layer_types) - {"sliding_attention"}:
+            mask_functions["compression"] = create_compression_mask
+        causal_mask_mapping = {kind: build(**mask_kwargs) for kind, build in mask_functions.items()}
+    if position_ids is None:
+        if "compression" in causal_mask_mapping:
+            position_ids = (causal_mask_mapping["compression"][:, -embeds_ref.shape[1] :] - 1).clamp_min(0)
+        else:
+            position_ids = _positions_after_cache(embeds_ref, cache)
     position_embeddings = {
         "main": self.rotary_emb(embeds_ref, position_ids=position_ids, layer_type="main"),
         "compress": self.rotary_emb(embeds_ref, position_ids=position_ids, layer_type="compress"),
@@ -118,7 +129,7 @@ def deepseek_v4_stream_forward(
             hidden_states,
             position_embeddings=position_embeddings,
             position_ids=position_ids,
-            attention_mask=causal_mask,
+            attention_mask=causal_mask_mapping,
             input_ids=input_ids,
             cache=cache,
             **kwargs,
@@ -139,27 +150,21 @@ def glm5_next_stream_forward(
     use_cache: bool | None = None,
     **kwargs,
 ) -> MoeModelOutputWithPast:
-    """``Glm5NextTextModel.forward`` (transformers ~5.24) minus the embedding widen. Each layer's mask is keyed by its
+    """``Glm5NextTextModel.forward`` (transformers ~5.26) minus the embedding widen. Each layer's mask is keyed by its
     own ``block_type``, since ``config.layer_types[i]`` at loop position ``i`` re-bases on a sliced list."""
-    hidden_states, embeds_ref, position_ids, cache = _stream_prologue(
-        self, inputs_embeds, position_ids, cache, use_cache
-    )
+    hidden_states, embeds_ref, cache = _stream_prologue(self, inputs_embeds, cache, use_cache)
+    if position_ids is None:
+        position_ids = _positions_after_cache(embeds_ref, cache)
     if not isinstance(causal_mask_mapping := attention_mask, dict):
-        attention_mask = create_recurrent_attention_mask(
-            config=self.config,
-            inputs_embeds=embeds_ref,
-            attention_mask=attention_mask,
-            cache=cache,
-        )
-        # The indexer needs a mask even when none was passed (mirrors the upstream forward).
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                embeds_ref.shape[0], embeds_ref.shape[1], dtype=torch.bool, device=embeds_ref.device
-            )
-        attention_mask = attention_mask.bool()
+        mask_kwargs = {
+            "config": self.config,
+            "inputs_embeds": embeds_ref,
+            "attention_mask": attention_mask,
+            "cache": cache,
+        }
         causal_mask_mapping = {
-            "indexed_attention": attention_mask,
-            "linear_attention": attention_mask,
+            "indexed_attention": create_compression_mask(**mask_kwargs, **kwargs),
+            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
         }
 
     # No stage begins on a "shared" DSA layer, so every indexer chain starts on its own stage.
@@ -192,15 +197,15 @@ def qwen4_exp_stream_forward(
     ple_input_ids: torch.LongTensor | None = None,
     **kwargs,
 ) -> BaseModelOutputWithPast:
-    """``Qwen4ExpTextModel.forward`` (transformers ~5.24) under the toolkit's document forward, minus the embedding
-    widen; ``ple_input_ids`` feed the per-layer embeddings. Uncached rows only."""
+    """``Qwen4ExpTextModel.forward`` (transformers ~5.26; ``Qwen4MoeTextModel`` is its renamed copy) under the toolkit's
+    document forward, minus the embedding widen; ``ple_input_ids`` feed the per-layer embeddings. Uncached rows only."""
     config = self.config
     if cache is not None or use_cache:
         raise RuntimeError(
             f"{type(self).__name__} runs as a non-first pipeline stage on uncached training rows only; it was "
             f"called with a cache (cache={type(cache).__name__}, use_cache={use_cache})."
         )
-    if not document_forwards_installed():
+    if not document_forwards_installed(type(self)):
         raise RuntimeError(
             f"{type(self).__name__} is a non-first pipeline stage, whose layers read the 2-D padding mask of the "
             f"toolkit's document forwards, but those are not installed: load the model through a Halo loader, which "
@@ -350,7 +355,7 @@ GLM5_NEXT_PP = PPFamilySpec(
 # (``layer_type``, ``ple``) and both mask kinds are one padding mask, so any split offset is exact; the PLE layers
 # re-read the token ids, which reach every stage.
 QWEN4_EXP_PP = PPFamilySpec(
-    hf_module_names=("Qwen4ExpTextModel",),
+    hf_module_names=tuple(classes.model.__name__ for classes in FLASH_NEXT_CLASS_SETS),
     final_norm_attrs=("hyper_connection_mixer",),
     layer_types_rebase_safe=True,
     stream_forward=qwen4_exp_stream_forward,

@@ -438,6 +438,15 @@ def test_decode_rollout_routing_roundtrip():
         decode_rollout_routing(npy_routing_payload(np.zeros((5, 3), dtype=np.uint8)), num_layers=3, top_k=K)
 
 
+@pytest.mark.parametrize(("dtype", "experts"), [(np.uint8, 256), (np.uint16, 512)], ids=["uint8", "uint16"])
+def test_decode_rollout_routing_reads_vllms_narrowest_ids(dtype, experts):
+    """vLLM sends each id in the narrowest unsigned type holding the expert count: uint8 up to 256 experts (Qwen4's),
+    uint16 above (Qwen3.8-Flash-Next's 512). The top ids must come back whole."""
+    src = np.arange(experts - 6 * K, experts, dtype=dtype).reshape(2, 3, K)
+    out = decode_rollout_routing(npy_routing_payload(src), num_layers=3, top_k=K)
+    assert torch.equal(out, torch.from_numpy(src.astype(np.int64)).to(torch.int16))
+
+
 def test_decode_rollout_routing_raw_int32():
     """SGLang's wire format is base64 raw int32 rows, the shape implied by the trainer's (L, K)."""
     src = np.random.randint(0, E, size=(5, 3, K), dtype=np.int32)

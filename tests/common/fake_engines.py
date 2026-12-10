@@ -14,6 +14,7 @@ from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
+import requests
 import torch
 from safetensors.torch import load_file
 from torch.distributed import TCPStore
@@ -28,6 +29,18 @@ from tests.common.repo import REPO_ROOT
 GRAPH_CAPTURE_TOKENS = 512
 # Tells a request's retries apart from new requests.
 CALL_ID_HEADER = "X-Halo-Call-Id"
+# SGLang 0.5.22's own refusals on its weight-update group and session routes.
+SGLANG_NO_GROUP = "The group to be destroyed does not exist."
+SGLANG_NO_SESSION = "no weight-update session is open; call begin_weight_update() first"
+SGLANG_SESSION_OPEN = "a weight-update session is already open; call end_weight_update() first"
+
+
+def engine_reply(status: int, body: dict) -> requests.Response:
+    """A reply of ``status`` carrying ``body`` as JSON, for a test that stands in for the client's request."""
+    reply = requests.Response()
+    reply.status_code = status
+    reply.raw = io.BytesIO(json.dumps(body).encode())
+    return reply
 
 
 def candidate_distribution(k: int, sampled: int) -> tuple[list[int], list[float]]:
@@ -53,8 +66,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 class FakeEngineServer:
     """One engine's routes on a loopback port, with failures scripted per path. ``status[path]`` answers every request;
-    ``replies[path]`` answers the next ones first. ``refuse`` answers 503 before the engine acts; ``hold`` keeps the
-    reply until :meth:`release`; ``delay_s[path]`` delays each reply."""
+    ``replies[path]`` answers the next ones first. ``refuse`` answers 503 before the engine acts, and
+    ``refusals[path] = (status, message)`` answers that, worded as the engine words a refusal; ``hold`` keeps the reply
+    until :meth:`release`; ``delay_s[path]`` delays each reply."""
 
     CLIENT_CLASS: type[WeightSyncClientBase]
     # vLLM's raw default, its processed mode (temperature and nucleus renormalization), or SGLang's (temperature only).
@@ -88,6 +102,7 @@ class FakeEngineServer:
         self.status: dict[str, int] = {}
         self.replies: dict[str, deque[int]] = {}
         self.refuse: set[str] = set()
+        self.refusals: dict[str, tuple[int, str]] = {}
         self.hold: set[str] = set()
         self.delay_s: dict[str, float] = {}
         self._released = threading.Event()
@@ -118,6 +133,9 @@ class FakeEngineServer:
                     self.posted.append((path, body))
             if path in self.refuse:
                 code, reply = 503, {}
+            elif path in self.refusals:
+                code, message = self.refusals[path]
+                reply = {"success": False, "message": message}
             else:
                 code, reply = self.answer(method, path, body) or (404, {})
                 scripted = self.replies.get(path)
@@ -218,7 +236,9 @@ class FakeVLLMServer(FakeEngineServer):
         self.identity = f"{VLLMWeightSyncClient.IMAGE.build}|vllm_layerwise_reload_patch"
         self.update_open = False
         self.world_size = 1
+        self.tp_size = 8
         self.pp_size = 1
+        self.dp_size = 1
         # The launch id a restart changes; reported only when set, as an engine whose id the client never read.
         self.instance_id: str | None = None
         self.strict_tool_calling = False
@@ -268,8 +288,8 @@ class FakeVLLMServer(FakeEngineServer):
                     "max_model_len": self.max_model_len,
                 },
                 "parallel_config": {
-                    "tensor_parallel_size": 8,
-                    "data_parallel_size": 1,
+                    "tensor_parallel_size": self.tp_size,
+                    "data_parallel_size": self.dp_size,
                     "enable_expert_parallel": True,
                     "pipeline_parallel_size": self.pp_size,
                 },
@@ -372,8 +392,8 @@ class _TensorUnpickler(pickle.Unpickler):
 
 class FakeSGLangServer(FakeEngineServer):
     """SGLang's weight-update routes: tracks pause state, group names and the open session. Refuses a duplicate group
-    name, an update outside a session, a second begin, an end with no begin, and a parsed route with no JSON body, as
-    the engine does."""
+    name, the destroy of a group it does not hold, an update outside a session, a second begin, an end with no begin,
+    and a parsed route with no JSON body, as the engine does."""
 
     CLIENT_CLASS = SGLangWeightSyncClient
     LOGPROBS_MODE = "sglang_default"
@@ -497,16 +517,19 @@ class FakeSGLangServer(FakeEngineServer):
             self.groups.add(body["group_name"])
             return 200, {}
         if path == "/destroy_weights_update_group":
+            if body["group_name"] not in self.groups:
+                return 400, {"success": False, "message": SGLANG_NO_GROUP}
             self.groups.discard(body["group_name"])
-            return 200, {}
+            return 200, {"success": True, "message": "Succeeded to destroy custom process group."}
         if path in ("/pause_generation", "/continue_generation"):
             self.paused = path == "/pause_generation"
             return 200, {}
         if path in ("/begin_weight_update", "/end_weight_update"):
-            if self.session_open == (path == "/begin_weight_update"):
-                return 400, {"message": "begin_weight_update() and end_weight_update() must alternate"}
-            self.session_open = path == "/begin_weight_update"
-            return 200, {}
+            opening = path == "/begin_weight_update"
+            if self.session_open == opening:
+                return 400, {"success": False, "message": SGLANG_SESSION_OPEN if opening else SGLANG_NO_SESSION}
+            self.session_open = opening
+            return 200, {"success": True, "message": "Success"}
         if path == "/update_weights_from_distributed":
             if not self.session_open:
                 return 400, {"message": "must run between begin_weight_update() and end_weight_update()"}

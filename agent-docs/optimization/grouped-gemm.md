@@ -160,7 +160,7 @@ torchrun --nproc_per_node=8 scripts/training/sft.py \
     --expert_parallel_size=1 --use_grouped_gemm=true --fp32_non_ep_params=false
 ```
 
-The EP layer keeps the packed-3D layout used at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. Requires `torchrun`: a MoE whose family has an EP layer class, with `use_grouped_gemm: true` under any `accelerate launch`, is rejected at load, because the EP layers need the mixin-managed FSDP2 path. Launch with torchrun or set `use_grouped_gemm: false`.
+The EP layer keeps the packed-3D layout used at `ep_size > 1`, so checkpoints stay shape-compatible across `ep_size`. Requires `torchrun`: a MoE whose family has an EP layer class, with `use_grouped_gemm: true` under any `accelerate launch`, is rejected at load, because the EP layers need the mixin-managed FSDP2 path. Launch with torchrun or set `use_grouped_gemm: false`, which leaves no EP layer to run [low precision](low-precision-moe-kernels.md#usage) on the experts, so a low-precision run there sets `lowp_apply_moe_experts: false`.
 
 Liger's fused MoE kernel never runs the routed experts: its `LigerExperts` swap is inert under the EP layer (`ep1` included), which replaces the very module the swap targets, and is kept off wherever no EP layer is installed ([Liger Kernels](liger-kernels.md#routed-experts)). Non-expert Liger kernels (RMSNorm, RoPE, CrossEntropy/FusedLinearCE) still apply, and a family whose toolkit spec also names the dense and shared-expert MLPs keeps its fused GLU: [Liger Kernels](liger-kernels.md#ep--cp--tp--pp-behavior).
 

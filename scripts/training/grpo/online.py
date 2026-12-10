@@ -5,7 +5,7 @@ rollout server takes its own GPUs, so size the launch to the remaining ones."""
 from datasets import DatasetDict, Features, Value
 from trl import GRPOConfig
 
-from halo.config_validation import reject_non_default_args, reject_unsupported_args
+from halo.config_validation import reject_non_default_args
 from halo.configs.grpo import RLRRArguments
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
@@ -62,7 +62,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_sampler_logprob_reference,
     verify_server_flags,
 )
-from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config
+from halo.trainers.grpo.rollout.weight_push import is_composite_served, reject_unsyncable_config
 
 
 def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
@@ -152,9 +152,6 @@ def main():
         OnlineGRPOScriptArguments, GRPOConfig, ModelArguments, ParallelismArguments
     )
 
-    # The weight sync forwards names verbatim, and the text-only sibling's model.layers.* would miss the multimodal
-    # server's model.language_model.layers.* on the first sync.
-    reject_unsupported_args("RLVR Online GRPO", text_only_model=args.text_only_model)
     # Each block's tunables reach the trainer only through its gate, so a value set beside a closed
     # gate is inert (its defaults are truthy, hence the default-comparing form).
     if not args.use_rlrr:
@@ -181,7 +178,13 @@ def main():
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
-    reject_unsyncable_config(checkpoint_config, VLLM_BACKEND, args.rollout_weight_precision)
+    reject_unsyncable_config(
+        checkpoint_config,
+        VLLM_BACKEND,
+        args.rollout_weight_precision,
+        text_only_model=args.text_only_model,
+        validated_composite_push=trainer_cls.VALIDATED_COMPOSITE_PUSH,
+    )
 
     # The trainer gets dataset_presharded so it does not re-shard. The prompt column is the loader's render column: it
     # must exist, and empty-prompt rows drop.
@@ -263,6 +266,7 @@ def main():
             weight_precision=args.rollout_weight_precision,
             model_types=config_model_types(model.config),
             llama_4_scale_start=llama_4_query_scale_start(model.config),
+            composite_served=is_composite_served(model.config, VLLM_BACKEND),
         ),
         backend=VLLM_BACKEND,
         connection_timeout=grpo_config.vllm_server_timeout,

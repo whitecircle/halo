@@ -231,6 +231,8 @@ def test_a_direct_call_without_deep_gemm_raises_import_error(monkeypatch):
 
 def test_only_an_absent_package_reads_unavailable_and_a_broken_install_raises(monkeypatch):
     monkeypatch.setitem(sys.modules, "deep_gemm", types.ModuleType("deep_gemm"))  # imports, and has no ``utils``
+    # ``from deep_gemm import utils`` falls back to a submodule an earlier test in this process imported.
+    monkeypatch.delitem(sys.modules, "deep_gemm.utils", raising=False)
     deepgemm._deep_gemm.cache_clear()
     try:
         with pytest.raises(ImportError, match="utils"):

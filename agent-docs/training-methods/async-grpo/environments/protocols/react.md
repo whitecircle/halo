@@ -43,13 +43,13 @@ The [common knobs](../README.md#common-knobs) apply too. The native protocol's `
 
 ## Reward
 
-The grade is 1 when the final answer matches, 0 otherwise, priced as `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
+The grade is 1 when the final answer matches and 0 otherwise. The `environment` term turns it into `reward/objective` ([Reward Terms](../../../grpo/rewards/README.md#environment-arm)).
 
 - Matching is all-or-nothing: exact match after normalization (`\boxed{}`, bold, answer prefixes), then a numeric compare at 1% relative tolerance, capped at half a unit of the last digit for a gold written as an integer ([`numeric_match`](../tasks/qa-benchmarks.md)).
 - An `answer_validator` `(final_answer, expected) -> bool` grades instead wherever one is passed, and clears `requires_answer` ([From Python](#from-python)). Without one the presets require the `answer` column.
 - A validator that raises marks the episode `episode_invalid` and grades it 0.
 
-Per-turn shaping, logged as `reward/turn_shaping`: `+thought_reward` or `-no_thought_penalty` for the Thought, and `+tool_success_reward` / `-tool_error_penalty` for the call, paid up to `tool_reward_cap`.
+Per-turn shaping, logged as `reward/turn_shaping`: `+thought_reward` or `-no_thought_penalty` for the Thought, and `+tool_success_reward` / `-tool_error_penalty` for the call. An episode's successful calls earn at most `tool_reward_cap` together.
 
 ### Refused and unproductive turns
 
@@ -86,6 +86,6 @@ env = build_react_math_environment(max_turns=10, answer_validator=my_validator)
 
 ## Related pages
 
-- [Environments](../README.md) — registry and common knobs.
-- [Native Tool-Use](native-tool-use.md) — the function-calling protocol.
-- [Async GRPO with Environments](../../README.md) — the trainer.
+- [Environments](../README.md) holds the registry and the common knobs.
+- [Native Tool-Use](native-tool-use.md) covers the function-calling protocol.
+- [Async GRPO with Environments](../../README.md) covers the trainer.

@@ -32,11 +32,12 @@ ROSTER = {
     "DeepseekV4Model": TINY_MOE_FAMILIES["deepseek_v4"],
     "Glm5NextTextModel": TINY_MOE_FAMILIES["glm5_next"],
     "Qwen4ExpTextModel": TINY_MOE_FAMILIES["qwen4_exp_text"],
+    "Qwen4MoeTextModel": TINY_MOE_FAMILIES["qwen4_moe_text"],
     "NemotronHModel": TINY_MOE_FAMILIES["nemotron_h"],
     "MuseGlimmerTextModel": TINY_DENSE_FAMILIES["muse_glimmer"],
 }
 # The kwarg later stages take the token ids under.
-TOKEN_ID_READERS = {"Qwen4ExpTextModel": "ple_input_ids"}
+TOKEN_ID_READERS = {"Qwen4ExpTextModel": "ple_input_ids", "Qwen4MoeTextModel": "ple_input_ids"}
 LENGTH = 32
 BACKENDS = (SWEEP_ATTN_IMPLEMENTATION, "flash_attention_2", "sdpa", "eager")
 

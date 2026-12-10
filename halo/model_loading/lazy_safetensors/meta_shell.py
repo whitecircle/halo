@@ -176,12 +176,14 @@ def instantiate_on_meta(
         )
     if not config_only:
         try:
+            # Unkernelized, as every toolkit load is (``from_pretrained_verified``); kernelizing refuses a meta device.
             model = model_class.from_pretrained(
                 model_name_or_path,
                 device_map="meta",
                 config=config,
                 dtype=dtype,
                 trust_remote_code=trust_remote_code,
+                use_kernels=False,
                 **model_kwargs,
             )
         except (AttributeError, ValueError) as e:

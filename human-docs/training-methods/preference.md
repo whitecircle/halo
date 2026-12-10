@@ -29,6 +29,9 @@ KTO reads one completion and a label, renamed with `completion_field` and `label
 {"prompt": [{"role": "user", "content": "What is 2+2?"}], "completion": [{"role": "assistant", "content": "4"}], "label": true}
 ```
 
+KTO also trains on text `chosen`/`rejected` pairs: it splits each pair into a desirable and an undesirable
+row. Image rows have to be unpaired already.
+
 Only SMPO splits `max_length` into a prompt and a completion share. DPO and KTO truncate prompt plus
 completion together, so filter over-long prompts out of the dataset
 ([Sequence length](../../agent-docs/reference/configuration-reference.md#sequence-length-caps-vs-generation-budgets) ↗).
@@ -49,8 +52,8 @@ parallelism runs only `loss_type: apo_zero_unpaired`, text-only, with a `ref_log
 
 - **SMPO**: `target_margin` is the log-probability gap a pair should reach, and `chosen_sft_ratio` splits
   the anchor between the chosen and rejected sides.
-- **DPO's reference is where the memory goes.** With `use_peft: true` it is the base model with the
-  adapter switched off. Otherwise a second full model stays resident, a whole unsharded copy on every
+- **DPO** holds a reference model beside the policy. With `use_peft: true` the reference is the base
+  model with the adapter switched off. Otherwise a second full model stays resident, a whole unsharded copy on every
   rank. Under expert or tensor parallelism, `precompute_ref_log_probs: true` scores the reference once
   before step 1 instead.
   KTO follows the same rules.

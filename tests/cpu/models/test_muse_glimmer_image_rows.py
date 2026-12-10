@@ -7,14 +7,12 @@ image rows alone, the labels mask the placeholders, and a row too long for its i
 import copy
 import itertools
 
-import numpy as np
 import pytest
 import torch
 import yaml
 from datasets import Dataset, DatasetDict, Sequence
 from datasets import Image as HFImage
 from peft import get_peft_model
-from PIL import Image
 from trl import SFTConfig
 
 from halo.configs.script_arguments import ModelArguments
@@ -25,6 +23,7 @@ from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel.peft_setup import build_peft_config
 from halo.models.introspection.module_tree import media_module_names
+from tests.common.composite_rows import noise_picture, row_losses
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 from tests.common.tiny_processors import tiny_processor
@@ -50,10 +49,6 @@ ROWS = {
 MERGED = [4, 4, 12]
 
 
-def _noise(seed: int, width: int, height: int) -> Image.Image:
-    return Image.fromarray((np.random.RandomState(seed).rand(height, width, 3) * 255).astype("uint8"))
-
-
 def _split(names) -> Dataset:
     rows = []
     for index, name in enumerate(names):
@@ -64,7 +59,7 @@ def _split(names) -> Dataset:
                     {"role": "user", "content": user},
                     {"role": "assistant", "content": [{"type": "text", "text": reply}]},
                 ],
-                "images": [_noise(10 * index + part, *size) for part, size in enumerate(sizes)],
+                "images": [noise_picture(10 * index + part, *size) for part, size in enumerate(sizes)],
             }
         )
     return Dataset.from_list(rows).cast_column("images", Sequence(HFImage()))
@@ -141,14 +136,6 @@ def _placeholder_runs(processor, input_ids: torch.Tensor) -> list[int]:
     return runs
 
 
-def _row_losses(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Each row's mean next-token loss over its trained labels."""
-    per_token = torch.nn.functional.cross_entropy(
-        logits[:, :-1].transpose(1, 2), labels[:, 1:], ignore_index=LABEL_IGNORE_INDEX, reduction="none"
-    )
-    return per_token.sum(-1) / (labels[:, 1:] != LABEL_IGNORE_INDEX).sum(-1)
-
-
 def _media_grads(model) -> dict[str, torch.Tensor | None]:
     return {name: param.grad for name, param in model.named_parameters() if ".vision_" in name}
 
@@ -194,8 +181,8 @@ def test_a_prepared_model_trains_the_stock_function_on_image_rows(processor, sto
     moved = dict(batch, pixel_values=batch["pixel_values"].clone())
     moved["pixel_values"][-int(batch["image_grid_thw"][-1].prod()) :] *= -1
     with torch.no_grad():
-        before = _row_losses(prepared(**batch, use_cache=False).logits, batch["labels"])
-        after = _row_losses(prepared(**moved, use_cache=False).logits, batch["labels"])
+        before = row_losses(prepared(**batch, use_cache=False).logits, batch["labels"])
+        after = row_losses(prepared(**moved, use_cache=False).logits, batch["labels"])
     torch.testing.assert_close(before[0], after[0], atol=1e-6, rtol=1e-6)
     assert abs(before[1] - after[1]) > 1e-3
 
@@ -271,14 +258,12 @@ def test_a_mixed_batch_gives_each_row_its_loss_alone(processor, stock, tmp_path)
     train, collator = _collated(processor, stock, tmp_path, ["two", "text"])
     model = _prepared(stock)
     mixed = collator([train[0], train[1]])
-    losses = _row_losses(model(**mixed, use_cache=False).logits, mixed["labels"])
+    losses = row_losses(model(**mixed, use_cache=False).logits, mixed["labels"])
     losses.sum().backward()
     mixed_media = {name: grad.clone() for name, grad in _media_grads(model).items()}
     model.zero_grad(set_to_none=True)
     alone = [collator([row]) for row in (train[0], train[1])]
-    image_loss, text_loss = (
-        _row_losses(model(**batch, use_cache=False).logits, batch["labels"])[0] for batch in alone
-    )
+    image_loss, text_loss = (row_losses(model(**batch, use_cache=False).logits, batch["labels"])[0] for batch in alone)
     torch.testing.assert_close(losses, torch.stack([image_loss, text_loss]), atol=1e-5, rtol=1e-5)
     image_loss.backward()
     for name, grad in _media_grads(model).items():

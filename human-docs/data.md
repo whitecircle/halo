@@ -103,9 +103,10 @@ chat template. Four rules decide whether the output trains:
   or the load raises: with another vocabulary the ids mean other text. A run that
   adds tokens bakes from a checkpoint that already holds them (`patch_vocab.py`).
 
-`--tokenizer_backend gigatoken` swaps in a faster Rust encoder whose IDs are
-checked against the HF tokenizer at startup; training configs take the same
-choice through `tokenizer_backend`. Every flag and the packing strategies:
+`--tokenizer_backend gigatoken` swaps in a Rust encoder, which tokenized
+UltraChat 200K about 6× faster with Qwen3-0.6B. Its IDs are checked against the
+HF tokenizer at startup, and training configs take the same choice through
+`tokenizer_backend`. Every flag and the packing strategies:
 [Pre-Processing](../agent-docs/data/dataset-preparation.md#parameters) ↗.
 
 ## Train on datatrove token folders

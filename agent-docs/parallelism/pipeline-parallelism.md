@@ -140,7 +140,7 @@ reason first.
 | Step-3.7 Flash text tower (`Step3p7TextModel`) | registered | period-4 `full,s,s,s` list ([split offsets](#split-offset-constraint)). The family ships only the composite `Step3p7ForConditionalGeneration`; a text-only run of it is admitted (tower and projector re-emitted in every checkpoint), image data is refused. The hub's `num_nextn_predict_layers: 3` is metadata and passes. `auto` resolves to `bias_update` on the EP layers |
 | DeepSeek-V4 (`DeepseekV4Model`) | registered | hyper-connection boundary, any split offset. Every `hash_moe` layer (`mlp_layer_types`, the first 3 by default) must sit on stage 0 — its `tid2eid` router reads `input_ids`, which only stage 0 has. `bias_update` or `none` balancing; eager attention only (family); offline GRPO takes one row per batch ([Row positions](../training-methods/grpo/offline.md#row-positions)) |
 | GLM-5 Next text tower (`Glm5NextTextModel`) | registered | hyper-connection boundary, any split offset; a stage may not begin on a `shared` DSA indexer layer (`indexer_types`; GLM-5.3-Flash ships all `full`). The composite `Glm5NextForConditionalGeneration` trains text-only, as Step-3.7's does; packing is refused ([Packing](#packing)). `auto` resolves to `aux_loss` and is refused at a live `router_aux_loss_coef`; `bias_update` balances and exports through `gate.e_score_correction_bias` |
-| Qwen3.8-Flash-Next text tower (`Qwen4ExpTextModel`) | registered | hyper-connection boundary, any split offset; later stages take the token ids their PLE layers read ([Token ids on later stages](#token-ids-on-later-stages)), and each stage saves its own n-gram tables ([Checkpoints and resume](#checkpoints-and-resume)). `text_only_model: true`, or the composite text-only; full fine-tuning with `moe_balancing: none` ([Qwen3.8-Flash-Next](../models/qwen4_exp.md#pipeline-parallelism)) |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B text towers (`Qwen4ExpTextModel`, `Qwen4MoeTextModel`) | registered | hyper-connection boundary, any split offset; later stages take the token ids their PLE layers read ([Token ids on later stages](#token-ids-on-later-stages)), and each stage saves its own n-gram tables ([Checkpoints and resume](#checkpoints-and-resume)). `text_only_model: true`, or the composite text-only, which no test has split on Qwen4's ([Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b)); full fine-tuning with `moe_balancing: none` ([Qwen3.8-Flash-Next](../models/qwen4_exp.md#pipeline-parallelism)) |
 | Nemotron-H text class (`NemotronHModel`) | registered | any split offset, as its blocks follow no period and each reads its mask by its own `block_type`; without a cache every Mamba layer scans from a zero state. `text_only_model: true`, since the composite keeps its head below its root and is refused. `auto` resolves to `bias_update` on the EP layers. The hub's `num_nextn_predict_layers: 1` is metadata and passes |
 | Muse Glimmer text tower (`MuseGlimmerTextModel`) | registered | period 4 over both `layer_types` and `layer_rope_theta`, so `pp_size` ≤ 13 on 52 layers. A text-only run of the composite is admitted and image data refused, and so is a row holding a `<|patch|>` or `<|video|>` id: its forward replaces placeholder ids and embeds id 0's row there, where stage 0 embeds the placeholder's own ([Muse Glimmer](../models/muse-glimmer.md#parallelism)) |
 | Zaya (`ZayaModel`) | refused | two tensors cross every layer boundary — the fp32 residual stream and the accumulating EDA router state (`prev_router_hidden_states`) — a mixed-dtype boundary the single-activation contract does not carry; the loop also selects `layer_types` by list position |
@@ -415,7 +415,7 @@ These rows run with GC off at `max_length` 8192, 524k tokens (64 rows) per step 
 every batch to `max_length`. Each stage rebuilds the segment markers a model's conv / linear-attention layers
 read (`segment_markers_for`: `seq_idx` for GatedDeltaNet, LFM-2 ShortConv and Nemotron-H's Mamba, `cu_seq_lens` for
 the delta rule) from its microbatch's `position_ids`, as the packing collator builds them for a flattened row.
-Qwen3.5 / 3.6, Qwen3.8-Flash-Next and Nemotron-H thus keep each document of a packed row apart, and GatedDeltaNet
+Qwen3.5 / 3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Nemotron-H thus keep each document of a packed row apart, and GatedDeltaNet
 needs its segment-aware kernels for it, as off PP.
 
 Packing is refused, whatever `allow_cross_document_linear_attention` says, where the layers read no
@@ -545,8 +545,8 @@ the `DIST_SHARED_FILESYSTEM` umbrella):
 Because the parts carry the unsplit model's names, the **weights are topology-independent**: a
 complete directory resumes onto a different `pp_size`. The **optimizer** shards are stage-local:
 their restore is gated on the topology fingerprint and `pp_stage_partition` (both in
-`optimizer_meta.pt`), and any drift raises. A checkpoint saved at `pp_size` 3 or more by an earlier release can
-hold a split the default no longer computes; the error prints the saved split as a `pipeline_split` value and its
+`optimizer_meta.pt`), and any drift raises. A checkpoint saved at `pp_size` 3 or more by Halo 1.3.0 or earlier can
+hold a split other than the one the default computes; the error prints the saved split as a `pipeline_split` value and its
 command-line form, and the run resumes with it. PP+EP loads its expert weights only at construction, so
 resume through the training scripts, which repoint the load at the checkpoint
 ([Resume by parallelism mode](../reference/checkpoints.md#resume-by-parallelism-mode)).

@@ -13,6 +13,12 @@ from halo.configs.embedding import EmbeddingConfig
 from halo.configs.script_arguments import ModelArguments
 from halo.model_loading.parallel.model_source import ModelSource
 from tests.common.models import TINY_QWEN3_CONFIG
+from tests.common.quantized_checkpoints import (
+    MODELOPT_FP8_CONFIG,
+    modelopt_fp8,
+    requantize_checkpoint,
+    write_tiny_qwen3,
+)
 from tests.common.tiny_models import word_level_tokenizer
 
 REPO = "org/model"
@@ -94,6 +100,41 @@ def test_the_embedding_backbone_is_warmed_after_its_run_policies(monkeypatch, tm
         SimpleNamespace(reset_sinks=True, train_sinks=False),
     )
     assert order == ["policies", ("warmup", st_model[0].auto_model, torch.bfloat16)]
+
+
+@pytest.mark.parametrize(
+    ("quantization_config", "match"),
+    [
+        (MODELOPT_FP8_CONFIG, "no ModelOpt quantizer"),
+        (None, r"stored as F8_E4M3 and config\.json declares no quantization_config"),
+    ],
+    ids=["modelopt_fp8", "fp8_no_config"],
+)
+def test_a_quantized_backbone_is_refused_before_sentence_transformers_loads_it(
+    monkeypatch, tmp_path, quantization_config, match
+):
+    """sentence-transformers loads through transformers, which casts the codes by value into bf16 parameters."""
+    source = str(tmp_path / "bf16")
+    write_tiny_qwen3(source)
+    checkpoint = requantize_checkpoint(source, str(tmp_path / "quantized"), quantization_config, modelopt_fp8)
+
+    def build(*_args, **_kwargs):
+        raise _BackboneBuilt
+
+    monkeypatch.setattr(embedding_script, "SentenceTransformer", build)
+    runtime = SimpleNamespace(
+        parallelism_config=SimpleNamespace(
+            has_ep_group=False, is_tp_mode=False, needs_ep_layers=False, max_concurrent_loading=None
+        ),
+        model_source=checkpoint,
+    )
+    with pytest.raises(ValueError, match=match):
+        embedding_script.build_sentence_transformer(
+            runtime,
+            EmbeddingConfig(output_dir=str(tmp_path / "run"), bf16=True, use_cpu=True),
+            ModelArguments(model_name_or_path=checkpoint),
+            SimpleNamespace(reset_sinks=True, train_sinks=False),
+        )
 
 
 if __name__ == "__main__":

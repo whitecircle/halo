@@ -27,6 +27,21 @@ SCORE_PASSES = 6.0
 # An indexer ranks keys with one QK^T forward and no backward (GLM-5's runs under ``no_grad``,
 # DeepSeek-V4's yields indices): a single matmul pass.
 INDEX_PASSES = 2.0
+# The layer types that select their keys through a QK-only indexer bounded by ``index_topk``.
+_INDEXED_LAYER_TYPES = frozenset({"indexed_attention", "compressed_sparse_attention"})
+# An indexer's (query heads, head width, keys pooled per scored key) in each config spelling: the ``index_*``
+# token indexers and the ``indexer_*`` block indexer, which scores pooled blocks of ``indexer_compress_ratio``.
+_INDEXER_FIELDS = (
+    ("index_n_heads", "index_head_dim", "index_kpool"),
+    ("indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio"),
+)
+
+# Read before ``config.layer_types``, as a sliced pipeline stage re-bases list positions.
+_LAYER_TYPE_ATTRS = ("layer_type", "attention_type", "block_type")
+
+# Stamped by install_local_forward on ungathered colwise TP projections.
+TP_OUTPUT_SHARD_SIZE_ATTR = "_halo_tp_output_shard_size"
+_QUERY_PROJECTION_ATTRS = ("q_proj", "q_b_proj")
 
 
 class _AttentionKind(enum.StrEnum):
@@ -57,22 +72,6 @@ LAYER_TYPE_KINDS: dict[str, _AttentionKind] = {
 }
 
 _BOUNDED_KINDS = frozenset({_AttentionKind.WINDOW, _AttentionKind.CHUNKED, _AttentionKind.SPARSE})
-
-# The layer types that select their keys through a QK-only indexer bounded by ``index_topk``.
-_INDEXED_LAYER_TYPES = frozenset({"indexed_attention", "compressed_sparse_attention"})
-# An indexer's (query heads, head width, keys pooled per scored key) in each config spelling: the ``index_*``
-# token indexers and the ``indexer_*`` block indexer, which scores pooled blocks of ``indexer_compress_ratio``.
-_INDEXER_FIELDS = (
-    ("index_n_heads", "index_head_dim", "index_kpool"),
-    ("indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio"),
-)
-
-# Read before ``config.layer_types``, as a sliced pipeline stage re-bases list positions.
-_LAYER_TYPE_ATTRS = ("layer_type", "attention_type", "block_type")
-
-# Stamped by install_local_forward on ungathered colwise TP projections.
-TP_OUTPUT_SHARD_SIZE_ATTR = "_halo_tp_output_shard_size"
-_QUERY_PROJECTION_ATTRS = ("q_proj", "q_b_proj")
 
 
 @dataclass(frozen=True)
@@ -410,7 +409,7 @@ def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int]]:
     """``(heads, head_dim)`` of each module running ``attn_implementation`` with no causal mask, a vision tower's, which
     :func:`attention_calls` leaves out as no decoder layer makes that call. A non-causal module with no ``head_dim`` is
-    no head-split call: Inkling 2's block residual (transformers 5.24) mixes block states under one query, and the
+    no head-split call: Inkling 2's block residual mixes block states under one query, and the
     toolkit runs it as two matmuls."""
     return {
         (

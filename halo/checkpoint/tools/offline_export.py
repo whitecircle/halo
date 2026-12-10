@@ -49,6 +49,7 @@ from halo.hardware import available_host_ram_bytes, free_disk_bytes, nearest_exi
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.finalization import drop_dequantized_quantization_config
 from halo.model_loading.model_preparation import auto_load_model, sanitize_generation_config
+from halo.model_loading.quantization_routes import find_quantization_claim
 from halo.models.introspection.param_roles import declared_fp32_pins, fp32_pin_matches, is_normalization_module
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.mtp.head import mtp_head_path
@@ -365,6 +366,17 @@ def reject_source_without_fp8(source: str, *, tool: str) -> None:
         raise ValueError(
             f"{source} stores no fp8 tensor: the checkpoint is not the fp8 release {tool} dequantizes. An "
             f"already-BF16 checkpoint trains directly; point model_name_or_path at it instead."
+        )
+
+
+def reject_quantized_source(source: str, *, remedy: str) -> None:
+    """Refuse a source holding quantized weights, by :func:`find_quantization_claim`: read as values its codes are
+    another model, and its scales ride through as unknown tensors. Headers only."""
+    claim = find_quantization_claim(source)
+    if claim is not None:
+        raise ValueError(
+            f"{source}: {claim.evidence}. Its weights are quantized codes whose scales this tool would not apply. "
+            f"{remedy}"
         )
 
 

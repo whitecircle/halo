@@ -3,6 +3,7 @@ read, so a checkpoint quantizes what its forward quantized."""
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, fields
 from typing import Literal, get_args
 
@@ -19,6 +20,9 @@ GROUP_ROW_ALIGN = 128
 # Attention q/k/v/o stay bf16 in training, as small GEMMs are FA4's domain.
 MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 ATTENTION_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")
+# The attribute a decoder layer holds its feed-forward block at. Nemotron-H holds every block as ``mixer``, and only
+# its feed-forward mixer holds an MLP projection.
+MLP_CONTAINERS = ("mlp", "feed_forward", "ffn", "mixer")
 
 
 @dataclass(frozen=True)
@@ -31,12 +35,12 @@ class LowpRecipe:
     native: bool
 
 
-# nvfp4 is the most accurate fp4, mxfp4 the fast one; both issue the same 4-bit MMA. No native kernel takes nvfp4's
-# e4m3 block scales.
+# nvfp4 is the most accurate fp4, mxfp4 the fast one. No native kernel takes nvfp4's e4m3 block scales. Native mxfp4
+# multiplies an fp8 activation by the mxfp4 weight, an fp8 x fp4 MMA that issues at the fp8 rate.
 LOWP_RECIPES: dict[LowpPrecision, LowpRecipe] = {
     "fp8": LowpRecipe("mxfp8", "fp8", native=True),
     "fp4": LowpRecipe("nvfp4", "fp4", native=False),
-    "mxfp4": LowpRecipe("mxfp4", "fp4", native=True),
+    "mxfp4": LowpRecipe("mxfp4", "fp8", native=True),
 }
 
 
@@ -109,6 +113,18 @@ class LowpSpec:
             for f in fields(self)
             if f.name != "precision" and getattr(self, f.name) != getattr(default, f.name)
         ]
+
+
+def is_dense_mlp_projection(path: str, shared_expert_attrs: Collection[str]) -> bool:
+    """Whether the module at dotted ``path`` is a dense MLP projection: named in :data:`MLP_PROJECTIONS` and held by a
+    module at an :data:`MLP_CONTAINERS` attribute or at one of ``shared_expert_attrs``, the shared-expert spellings the
+    MoE family specs declare. Keyed on the owner, as Muse Spark's attention gate is ``self_attn.gate_proj``, ZAYA's
+    router projection ``mlp.gate.down_proj`` and a per-expert projection ``experts.3.gate_proj``."""
+    owner, _, projection = path.rpartition(".")
+    if projection not in MLP_PROJECTIONS:
+        return False
+    owner_attr = owner.rpartition(".")[2]
+    return owner_attr in MLP_CONTAINERS or owner_attr in shared_expert_attrs
 
 
 def kept_block_indices(n_blocks: int, keep_first: int, keep_last: int) -> set[int]:
