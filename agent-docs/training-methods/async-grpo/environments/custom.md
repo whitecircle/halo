@@ -107,6 +107,7 @@ To log per-episode diagnostics, override `rollout_metrics(trajectory) -> dict[st
 ```
 
 - `answer` and the columns named in the script's `context_fields` reach `reset()` / `step()` in `context`; other columns are dropped. A `context_fields` entry (or a renamed `answer_field`) that names no column raises at startup.
+- `_grade_episode` reads the context from `reset()` with the closing step's keys over it, so a `step()` context holding only turn metadata still grades against the row's `answer`.
 - `requires_answer = True` makes the trainer refuse a dataset without `answer` (default `False`; per-run override in `environment_kwargs`).
 - A list-valued prompt reaches the environment as its last `user` message only, so put framing in the environment's system prompt (`system_prompt` on the protocol classes; `_init_trajectory(system_prompt=...)` on your own).
 
