@@ -78,9 +78,16 @@ def _load_model(model_ref, adapter_path):
     from transformers import AutoModelForImageTextToText, AutoTokenizer  # noqa: PLC0415
 
     tokenizer = AutoTokenizer.from_pretrained(model_ref, trust_remote_code=False)
-    model = AutoModelForImageTextToText.from_pretrained(
-        model_ref, trust_remote_code=False, dtype="auto", device_map="cuda"
-    )
+    try:
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_ref, trust_remote_code=False, dtype="auto", device_map="cuda"
+        )
+    except (ValueError, KeyError):
+        from transformers import Inkling2LoopForConditionalGeneration  # noqa: PLC0415
+
+        model = Inkling2LoopForConditionalGeneration.from_pretrained(
+            model_ref, trust_remote_code=False, dtype="auto", device_map="cuda"
+        )
     if adapter_path:
         from peft import PeftModel  # noqa: PLC0415
 
@@ -138,6 +145,10 @@ def main(argv=None):
             scored.flush()
             pairs.append((record["case"], record["completion"]))
     report = score_completions(pairs)
+    import torch  # noqa: PLC0415
+
+    if torch.cuda.is_available():
+        report["peak_gpu_memory_gib"] = torch.cuda.max_memory_allocated() / 2**30
     report["settings"] = {
         "model": args.model,
         "adapter": args.adapter,
