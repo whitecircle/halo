@@ -73,4 +73,4 @@ validation falls only from 69% to 61%. The benchmark covers single-file backends
 
 ## Acknowledgment
 
-- Rules read and accepted by: <!-- @ArksherX, YYYY-MM-DD: to be filled in by the participant -->
+- Rules read and accepted by: @ArksherX, 2026-12-10
