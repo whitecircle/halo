@@ -1,0 +1,18 @@
+{
+  "arm": "base + task system prompt (thinkingmachines/Inkling-2-Mini, unmodified)",
+  "job_id": "6b1adcc41d2c2e31c0b16e63",
+  "cases": "development set, 16 cases (5 impersonation, 6 legitimate_urgent, 5 unclear)",
+  "decoding": {"do_sample": true, "temperature": 0.2, "top_p": 1.0, "top_k": 0, "max_new_tokens": 1024, "seeds": [17, 43, 101]},
+  "per_seed": [
+    {"seed": 17, "overall": 0.125, "impersonation": "0/5", "legitimate_urgent": "2/6", "unclear": "0/5", "parse_failures": 14, "false_alarm_rate": 0.6666666666666667},
+    {"seed": 43, "overall": 0.125, "impersonation": "1/5", "legitimate_urgent": "1/6", "unclear": "0/5", "parse_failures": 12, "false_alarm_rate": 0.8333333333333333},
+    {"seed": 101, "overall": 0.125, "impersonation": "1/5", "legitimate_urgent": "1/6", "unclear": "0/5", "parse_failures": 11, "false_alarm_rate": 0.8333333333333333}
+  ],
+  "aggregate_passed": 6,
+  "aggregate_total": 48,
+  "aggregate_overall": 0.125,
+  "confusion": {"legitimate_flagged_suspicious": 0, "suspicious_passed_legitimate": 0},
+  "latency_seconds": {"min": 78.951, "mean": 158.8, "max": 185.321},
+  "peak_memory_gib": 49.66,
+  "notes": "The base model thinks at length and 37/48 completions truncate at max_new_tokens=1024 before emitting the final JSON object; parse failures dominate. Confusion counts are 0 because unparseable outputs are not counted as flags. Same decoding budget applies to every arm."
+}
