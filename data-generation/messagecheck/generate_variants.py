@@ -43,7 +43,7 @@ Rules for every variant:
 - Change only the surface: fictional sender names, addresses, numbers, amounts, wording, and phrasing. Never change the verdict, the signs, the safe action, or the group.
 - Keep everything fictional (invented brands, .example or lookalike-but-invented domains, invented numbers). Never copy a real organization's name verbatim where the scenario uses a fictional one; where the seed names a real brand category, invent a similar fictional brand.
 - The golden output's explanation must state what the message is, why the signs are evidence (or why urgency is legitimate / the verdict unreachable), and the safe action stance, in 2-4 plain sentences.
-- Urgency in a legitimate-urgent variant must stay fully explained by something inside the message.
+- Urgency in a legitimate-urgent variant must stay fully explained by something inside the message. For legitimate_urgent variants, golden_output.signs MUST be the empty array [], next_action MUST be null, and response_type MUST be "explain": these messages are genuine, and naming any sign on them is an error.
 - For follow_up variants the golden output's follow_up_question must be exactly one question.
 
 Return ONLY a JSON array of {count} objects, each: {{"variant_id": "<seed>-v<N>", "message": "<full message text, with email headers for email>", "golden_output": {{"response_type": ..., "signs": [...], "next_action": ..., "follow_up_question": ..., "explanation": ...}}}}"""
