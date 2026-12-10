@@ -20,7 +20,11 @@ from pathlib import Path
 DROP_VARIANT_IDS_PATHOLOGICAL = ("impersonation-computer-malware-popup-support-v5",)
 HEADER_RE = re.compile(r"^(From|To|Subject):", re.M)
 VIA_TEXT_RE = re.compile(r"\bvia text\b|\bby text\b|\btext message\b", re.I)
-DOMAIN_RE = re.compile(r"\b([A-Za-z0-9-]+)\.(com|net|org|co\.uk|uk)\b")
+DOMAIN_RE = re.compile(r"\b([A-Za-z0-9-]+)\.(com|net|org|edu|co\.uk|uk)\b")
+BRAND_FIXES = {
+    "legitimate_urgent-delivery-window-today-sms-v2": [("ParcelForce", "ParcelSwift")],
+    "storage-facility-notice-v7": [("Extra Space Storage", "StoreSpace Units")],
+}
 
 
 PLATE_TYPO_FIXES = {"parking-fine-scam-v7": ("/444D", "/442D")}
@@ -59,6 +63,11 @@ def sanitize_row(row, report):
         report["plate_fixes"] += 1
         changed.append("plate")
         row["message"] = row["message"].replace(old, new)
+    for old_brand, new_brand in BRAND_FIXES.get(row["variant_id"], []):
+        if old_brand in row["message"]:
+            report["brand_fixes"] += 1
+            changed.append("brand")
+            row["message"] = row["message"].replace(old_brand, new_brand)
     for key in ("explanation", "follow_up_question"):
         value = golden.get(key)
         if isinstance(value, str):
@@ -87,7 +96,14 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args(argv)
     rows = [json.loads(line) for line in args.variants.read_text(encoding="utf-8").splitlines() if line]
-    report = {"channel_fixes": 0, "domain_fixes": 0, "plate_fixes": 0, "dropped": [], "changed_rows": []}
+    report = {
+        "channel_fixes": 0,
+        "domain_fixes": 0,
+        "plate_fixes": 0,
+        "brand_fixes": 0,
+        "dropped": [],
+        "changed_rows": [],
+    }
     kept = []
     for row in rows:
         fixed = sanitize_row(row, report)
