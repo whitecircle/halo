@@ -11,12 +11,13 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc, run_load_rank_first
@@ -703,13 +704,16 @@ def prepare_script_preference_data(
     ds,
     tokenizer: PreTrainedTokenizer,
     *,
+    processing_class: PreTrainedTokenizer | ProcessorMixin,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
-    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
+    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves, through
+    ``processing_class``."""
     generate_dataset = None
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
+    warn_if_reply_misses_generation_prompt(processing_class if is_vlm_data else tokenizer)
     # Before every template, the trainers' image renders included, and the generation prompts are the eval rows.
     train_split, test_split = drop_empty_reply_pairs_from_splits(ds, num_proc)
     if is_vlm_data:

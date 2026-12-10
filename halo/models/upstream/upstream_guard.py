@@ -4,6 +4,8 @@ moved what it replaces fails at load."""
 import functools
 import inspect
 
+from halo.kernels.hub_kernel_dispatch import resolve_kernels_wrapped
+
 _LEGACY_CACHE_NAMES = ("past_key_values", "cache_params")
 
 
@@ -32,7 +34,9 @@ def resolve_cache_name(forward) -> str:
 
 
 def verify_upstream_parameters(function, expected: tuple[str, ...], patch: str) -> None:
-    """Raise when ``function`` no longer takes ``expected``, in order; ``patch`` names the replacement written for it."""
+    """Raise when ``function`` no longer takes ``expected``, in order; ``patch`` names the replacement written for it.
+    A function kernels wraps is read behind the wrapper, whose own signature is ``(*args, **kwargs)``."""
+    function = resolve_kernels_wrapped(function)
     names = tuple(inspect.signature(function).parameters)
     if names != expected:
         library = function.__module__.partition(".")[0]

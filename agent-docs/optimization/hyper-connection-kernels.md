@@ -35,7 +35,7 @@ Every output and gradient matches upstream's autograd within the rounding of bot
 
 ## Flash-Next gated residual
 
-Qwen3.8-Flash-Next's hyper-connection (`Qwen4ExpTextGatedResidual`, two per decoder layer) is a different block, with no Sinkhorn matrix, projection or collapse. It norms each of the four streams on its own. A low-rank gate (`down`, `silu(·/N)`, `up` and a sigmoid in turn) weights the normed streams, and their mean over streams is the block input. It also returns injection gates `2·sigmoid(inject(normed)/N)`, and the block's output re-enters every stream as `x + out·gate`. Only that injection is the mHC mix at `comb = I`.
+The hyper-connection of Qwen3.8-Flash-Next and Qwen4-35B-A3B (`Qwen4ExpTextGatedResidual`, `Qwen4MoeTextGatedResidual`, two per decoder layer) is a different block, with no Sinkhorn matrix, projection or collapse. It norms each of the four streams on its own. A low-rank gate (`down`, `silu(·/N)`, `up` and a sigmoid in turn) weights the normed streams, and their mean over streams is the block input. It also returns injection gates `2·sigmoid(inject(normed)/N)`, and the block's output re-enters every stream as `x + out·gate`. Only that injection is the mHC mix at `comb = I`.
 
 It runs on four small Triton kernels, with cuBLAS and autograd doing every linear (`halo/kernels/gated_residual.py`, `inject_streams` in `halo/kernels/hyper_connection.py`, patched over upstream's forward by `halo/models/families/qwen4_exp/gated_residual.py`). `HALO_GATED_RESIDUAL_KERNELS` is on by default, and `0` restores upstream's forward; `HALO_HC_KERNELS` covers GLM-5 Next and DeepSeek-V4 only.
 

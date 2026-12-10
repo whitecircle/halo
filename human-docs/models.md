@@ -32,6 +32,7 @@ recipe and GPU-validated coverage, except where a row says otherwise.
 | [Muse Spark Open](../agent-docs/models/muse-spark.md) ↗ | `unsloth/Muse-Spark-Open-816B-A42B` | MoE | bf16 experts fit only at EP8 on one 8× B300 node, so the recipes train LoRA on the text tower's attention there, and both ran twice on the release; the public mirror of the gated `meta-models` release, under the Muse Model License. The NVFP4 release loads only under `frozen_quantized_experts`, attention adapters only; its recipe trains at EP4 as a four-GPU job, which ran once for 10 steps on four B300s |
 | [Qwen3-Next](../agent-docs/models/qwen3-next.md) ↗ | `Qwen/Qwen3-Next-80B-A3B-Instruct` | MoE | hybrid linear attention; tiny-model GPU tests only |
 | [Qwen3.8-Flash-Next](../agent-docs/models/qwen4_exp.md) ↗ | `Qwen/Qwen3.8-Flash-Next` | MoE | experimental: text tower under EP, ETP and PP; 95 GiB n-gram table in host memory |
+| [Qwen4-35B-A3B](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗ | `Qwen/Qwen4-35B-A3B` | MoE | experimental: text rows on the text tower, with `tokenizer_subfolder: tokenizer-compat`, and image rows on the whole model ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗); the EP8 full fine-tuning and LoRA recipes ran 30 steps each on one 8× B300 node; environmental and online GRPO run against this repo's vLLM image, and environmental GRPO against its SGLang image |
 | [Qwen3.8-27B](../agent-docs/models/qwen3_5.md#qwen38-27b) ↗ | `Qwen/Qwen3.8-27B` | dense | the Qwen3.5 dense path; no recipe and no GPU run |
 | [Qwen3 dense](../agent-docs/models/qwen3.md) ↗ | `Qwen/Qwen3-4B-Instruct-2507` | dense | the reference dense family |
 | Any other HF causal LM | Llama, Mistral, Phi, … | dense | FSDP2 by default; TP needs a `tp_plan` |
@@ -59,15 +60,19 @@ dataset, not the checkpoint:
   with packing available.
 
 To load a multimodal checkpoint as text-only, set `text_only_model: true`, as the
-Qwen3.8-Flash-Next and Nemotron 3.5 Super VL recipes do. Qwen3.5/3.6,
-Qwen3.8-Flash-Next, Nemotron 3.5 Super VL and Llama 4 have a text-only variant;
-the others refuse it.
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Nemotron 3.5 Super VL recipes do.
+Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Nemotron 3.5 Super VL and
+Llama 4 have a text-only variant; the others refuse it. With `text_only_model`
+unset, SFT and distillation train Qwen4-35B-A3B's image rows on the whole model,
+which is experimental ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗). Muse Spark Open is
+multimodal as well and refuses both image rows and `text_only_model`: it loads
+whole and trains on text rows, with its vision and audio towers frozen.
 
-Image data works for SFT, DPO, KTO, SMPO and both distillation trainers. PaliGemma
-takes it through SFT and distillation only, and Nemotron-H refuses it on DPO and
-KTO. Reward modeling takes images only on checkpoints with a multimodal
-sequence-classification head, such as Gemma 4 and Qwen3.5/3.6. Classification, the
-GRPO trainers and embedding are text-only.
+Image data works for SFT, DPO, KTO, SMPO, offline GRPO and both distillation
+trainers. PaliGemma takes it through SFT and distillation only, and Nemotron-H
+refuses it on DPO and KTO. Reward modeling takes images only on checkpoints with a
+multimodal sequence-classification head, such as Gemma 4 and Qwen3.5/3.6.
+Classification, online and async GRPO and embedding are text-only.
 
 ## Adding a family
 

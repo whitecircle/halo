@@ -1,7 +1,8 @@
 {#- Gemma 4 for text-only tool-use RL: the hub template cut to what the rollouts use, plus the episode's
     reasoning effort stated in the system turn. Thinking is on unless enable_thinking is false (the hub defaults
     it off); false drops the <|think|> marker and closes the thought channel in the generation prompt as the hub
-    does. A turn renders the reasoning it carries, and no channel when it carries none. Tool spellings are
+    does. A turn renders the reasoning it carries. One carrying none renders no channel, except under false, where
+    every model turn opens with the closed channel the generation prompt wrote before it. Tool spellings are
     the hub's. Variables: reasoning_effort (the request's top-level field, merged in by the server) and
     enable_thinking. The line names the level and what it asks for, never a token count. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
@@ -243,6 +244,8 @@
     {%- set thinking_text = message.get('reasoning') or message.get('reasoning_content') -%}
     {%- if thinking_text -%}
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
+    {%- elif not thinking and not continue_same_model_turn and role == 'model' -%}
+        {{- '<|channel>thought\n<channel|>' -}}
     {%- endif -%}
 
             {%- if message.get('tool_calls') -%}

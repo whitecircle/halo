@@ -21,7 +21,7 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.expert_parallel.mok import MOK_ALIGN, MoKExperts, require_mok
-from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
+from halo.distributed.grad_reduce import AgreeAcrossGroup, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
 from halo.kernels.fused_glu import is_silu_activation
@@ -33,6 +33,15 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _agree_call_inputs(args: tuple, kwargs: dict, group) -> tuple[tuple, dict]:
+    """COLLECTIVE over ``group``: ``args`` and ``kwargs`` with every tensor replaced by the group's first rank's copy."""
+
+    def agreed(value):
+        return AgreeAcrossGroup.apply(value, group) if isinstance(value, torch.Tensor) else value
+
+    return tuple(agreed(value) for value in args), {name: agreed(value) for name, value in kwargs.items()}
 
 
 class EPMoELayerBase(
@@ -70,6 +79,10 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
+    # An external router's attribute on the module holding both it and this layer, whose input expert-TP partners agree
+    # on (:meth:`install_sibling_router_agreement`); ``None`` when the router reads this layer's own input.
+    _SIBLING_ROUTER_ATTR: ClassVar[str | None] = None
+
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
         sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range."""
@@ -84,6 +97,39 @@ class EPMoELayerBase(
         self._adopt_expert_params(experts, weights_already_sharded=weights_already_sharded)
         self._finalize_expert_init()
         self._log_init_summary(*self._init_summary_extras(original_layer))
+
+    def install_sibling_router_agreement(self, parent: nn.Module) -> None:
+        """Under expert TP, hook the router ``_SIBLING_ROUTER_ATTR`` names on ``parent`` so its partners decide on the
+        group's first rank's input, as :meth:`__call__` makes a router inside the layer do; idempotent, and a no-op at
+        ``expert_tp_size == 1`` or for a router inside the layer. Raises if ``parent`` holds no such module."""
+        if self.expert_tp_size <= 1 or self._SIBLING_ROUTER_ATTR is None:
+            return
+        router = getattr(parent, self._SIBLING_ROUTER_ATTR, None)
+        if not isinstance(router, nn.Module):
+            raise AttributeError(
+                f"{type(self).__name__} declares its router as the sibling '{self._SIBLING_ROUTER_ATTR}', but "
+                f"{type(parent).__name__} holds no such module: expert-TP partners would route on their own inputs "
+                f"and sum shares of different experts. Update _SIBLING_ROUTER_ATTR to the family's router attribute."
+            )
+        group = self.expert_tp_group
+        if any(getattr(hook, "agreed_group", None) is group for hook in router._forward_pre_hooks.values()):
+            return
+
+        # A closure over the group, not a method of this layer: PEFT's modules_to_save deep-copies the router with its
+        # hooks, and deepcopy keeps a function whole where it would copy a bound layer and its process groups.
+        def agree_router_input(_router: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+            return _agree_call_inputs(args, kwargs, group)
+
+        agree_router_input.agreed_group = group
+        router.register_forward_pre_hook(agree_router_input, with_kwargs=True)
+
+    def __call__(self, *args, **kwargs):
+        """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: every tensor argument becomes the group's
+        first rank's copy before any hook or the forward runs. Partners sum their shares of the experts each picks, so
+        a near tie rounded apart on one partner would give a token shares of two different experts."""
+        if self.expert_tp_size > 1:
+            args, kwargs = _agree_call_inputs(args, kwargs, self.expert_tp_group)
+        return super().__call__(*args, **kwargs)
 
     @classmethod
     def detect_num_experts(cls, layer: nn.Module) -> int:

@@ -123,7 +123,7 @@ The base (`moe_layer/layer.py`, with its compute, routing, grad-sync, expert-LoR
 | `_adopt_routing(block)` | `self.top_k = self._find_top_k(block)` | every family with more knobs: a selection function, a correction-bias buffer. Group-limited families inherit `EPGroupLimitedMoELayerBase`, whose `_adopt_routing` resolves the DeepSeek-V3 knobs off block → gate → config |
 | `_adopt_shared_experts(block)` | adopt `FAMILY.shared_expert_attrs` | Cohere2 (combination strategy), Qwen3.5/3.6 (a second gate module) |
 | `_adopt_expert_compute(block, experts)` | `_resolve_activation` off the container | families owning their combine: GptOss (`alpha`/`limit`), DeepSeek-V4, GLM-5 Next, Step-3.7 (clamp bounds), Bailing (activation on the per-expert module), Inkling 2 (softcapped SwiGLU); Nemotron-H and Muse Spark add their latent projections |
-| `_adopt_expert_params(experts, weights_already_sharded)` | `_init_fused_glu_params`, which stores a `SEPARATE_GLU` family's halves apart (Qwen3) | Bailing (stack), GptOss (interleave), Nemotron-H (no gate), Inkling 2 (frozen quantized banks) |
+| `_adopt_expert_params(experts, weights_already_sharded)` | `_init_fused_glu_params`, which stores a `SEPARATE_GLU` family's halves apart (Qwen3) | Bailing (stack), GptOss (interleave), Nemotron-H (no gate), `EPFrozenBankMixin` (frozen quantized banks: Inkling 2, Muse Spark) |
 | `_init_summary_extras(block)` | `()`; the group-limited base adds its resolved knobs, and every line already prints `wire_width`, and `top_k` where the layer has one | any family with a field worth printing at construction, extending `super()` |
 
 The forward's seams, each overridden only where the family differs:
@@ -221,7 +221,7 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 
     The expert activation has no such declaration: `_resolve_activation` reads `act_fn` off the expert container, then `hidden_act` off the block, then off its config, and raises when none names one.
 
-    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted, no routing knob is read, and no grad-sync hook registers: FSDP-ignored experts sync in the trainer's post-backward sweep.
+    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted, no routing knob is read, and no grad-sync hook registers: FSDP-ignored experts sync in the trainer's post-backward sweep. Such a family also names the router's attribute on the module holding both in `_SIBLING_ROUTER_ATTR` (Gemma4: `router`), so expert-TP partners route on one copy of its input ([Expert Tensor Parallelism → Forward path](../parallelism/expert-tensor-parallelism.md#forward-path)).
 
 - `_fused_glu_mul`: the single seam for the GLU combine. `_resolve_activation` latches it from the resolved activation.
 
@@ -299,7 +299,7 @@ If a model isn't in transformers yet, or its `trust_remote_code` conflicts with 
 
 3. **Trigger registration** by adding a module-level side-effect import of that module to `halo/model_loading/model_preparation.py`, which every loader imports before it resolves an `Auto*` class (Halo's seq-cls heads in `halo/models/upstream/seq_cls_heads.py` register this way).
 
-    `apply_remote_code_compat_shims()` restores removed transformers APIs (`is_torch_fx_available`, `ROPE_INIT_FUNCTIONS['default']`), binds names remote files call without importing (`DynamicLayer`), and patches every loaded remote module for dispatchless eager attention and legacy list-form tied-weight keys, which convert to the v5 dict form; `reject_untieable_list_ties` refuses a tied config that carried one, since `{}` ties nothing.
+    `apply_remote_code_compat_shims()` restores removed transformers APIs (`is_torch_fx_available`, `ROPE_INIT_FUNCTIONS['default']`), leaves a plain function listed to `use_kernelized_func` unswapped where `kernels` would refuse it at import (Laguna 2.1's `apply_rotary_pos_emb`), binds names remote files call without importing (`DynamicLayer`), and patches every loaded remote module for dispatchless eager attention and legacy list-form tied-weight keys, which convert to the v5 dict form; `reject_untieable_list_ties` refuses a tied config that carried one, since `{}` ties nothing.
 
 4. **Add a CPU test**, `tests/cpu/models/test_<name>_registration.py`, verifying `AutoModelForCausalLM.from_pretrained` resolves to your class.
 5. **Remove the vendoring** once upstream lands. The directory, its registration import and the registration test all go, and the EP layer, Liger spec and any patches re-key to the upstream module. Name the removal trigger (the upstream PR) in the docstring of `halo/models/<name>/__init__.py`.

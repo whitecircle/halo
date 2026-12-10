@@ -6,24 +6,36 @@ from __future__ import annotations
 
 import pytest
 import torch.nn as nn
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
+from transformers import PretrainedConfig
 from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES, _get_parameter_plan
+from transformers.distributed.tensor_parallel import TensorParallelLayer
+from transformers.distributed.utils import TransformersDeviceMesh
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.step3p7.configuration_step3p7 import Step3p7TextConfig
 
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param, reject_plan_sharded_plain_params
 from halo.distributed.tensor_parallel.plain_params import register_hand_sliced
-from tests.common.distributed import fake_process_group_mesh
+from tests.common.distributed import fake_process_group, fake_process_group_mesh
 
 TP_SIZE = 4
 
 
 def _places_a_shard(style_name: str, module: nn.Module, pname: str) -> bool:
-    """``_StridedShard`` is not a ``Shard`` subclass in torch 2.11, so placement ``dim`` is read; a ``Replicate``
-    DTensor is no shard."""
-    with fake_process_group_mesh(rank=0, world_size=TP_SIZE) as mesh:
-        ALL_PARALLEL_STYLES[style_name].shard_param(module, pname, mesh)
+    """Called as its own apply calls it: ``apply_tensor_parallelism`` hands a TP style the text config and the mesh
+    manager, by which the unit styles split whole heads (``head_dim`` 2 here); ``apply_expert_parallelism`` hands an
+    EP style the mesh alone. ``_StridedShard`` is not a ``Shard`` subclass in torch 2.11, so placement ``dim`` is
+    read; a ``Replicate`` DTensor is no shard."""
+    style = ALL_PARALLEL_STYLES[style_name]
+    with fake_process_group(rank=0, world_size=TP_SIZE):
+        mesh = init_device_mesh("cpu", (TP_SIZE,), mesh_dim_names=("tp",))
+        if isinstance(style, TensorParallelLayer):
+            manager = TransformersDeviceMesh(dense_mesh=mesh, expert_mesh=mesh)
+            style.shard_param(module, pname, mesh, config=PretrainedConfig(head_dim=2), mesh_manager=manager)
+        else:
+            style.shard_param(module, pname, mesh)
         param = module._parameters[pname]
         return isinstance(param.data, DTensor) and hasattr(param.data.placements[0], "dim")
 

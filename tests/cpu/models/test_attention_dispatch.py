@@ -29,6 +29,7 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from tests.common.models import TINY_GLM4_MOE_LITE_CONFIG
 from tests.common.parallelism import make_parallelism_config
+from tests.common.repo import probe_findings
 
 # Every spelling of the families on FA4's head_dim-256 kernel. Qwen3.6 ships under the 3.5 types, so it adds none.
 FA4_HEAD_DIM_256_MODEL_TYPES = (
@@ -611,8 +612,10 @@ def test_a_float32_flash_pin_on_remote_sliding_layers_keeps_the_half_precision_f
 
 @pytest.mark.parametrize("requested", [None, "flash_attention_2", "flash_attention_4"])
 def test_a_composite_whose_tower_refuses_flash_takes_sdpa_before_the_build(requested):
-    """LFM2-VL's wrapper declares nothing, while transformers hands its SigLIP2 tower the same label and raises."""
-    config = CONFIG_MAPPING["lfm2_vl"]()
+    """DeepSeek-VL-Hybrid's wrapper declares flash, while transformers hands its SAM high-resolution tower, which
+    declares none, the same label and raises."""
+    config = CONFIG_MAPPING["deepseek_vl_hybrid"]()
+    assert attention_mod.declared_model_class(config)._supports_flash_attn
     assert not attention_mod.declares_flash_attention(config)
     is_avail, capability = _blackwell()
     with (
@@ -636,6 +639,60 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
             config, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
         )
     assert resolved == "flash_attention_4"
+
+
+# Tiny Qwen3 builds in a fresh interpreter after importing ``module`` (empty: transformers alone), one per flash label,
+# none of whose builds transformers finds usable on a CPU host. The flash import is stubbed to record what it would load.
+_FLASH_FALLBACK_PROBE = """
+import importlib
+if {module!r}:
+    importlib.import_module({module!r})
+import transformers.modeling_utils as modeling_utils
+from transformers import Qwen3Config, Qwen3ForCausalLM
+loaded = []
+modeling_utils.lazy_import_flash_attention = lambda implementation, *args, **kwargs: loaded.append(implementation)
+findings = []
+for label in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
+    config = Qwen3Config(**{config!r})
+    config._attn_implementation = label
+    try:
+        findings.append(Qwen3ForCausalLM(config).config._attn_implementation)
+    except ImportError:
+        findings.append("refused")
+print("BUILDS:" + "|".join(findings + ["loaded " + name for name in dict.fromkeys(loaded)]))
+"""
+_TINY_QWEN3 = {
+    "num_hidden_layers": 1,
+    "hidden_size": 64,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "vocab_size": 128,
+}
+
+
+def _flash_builds(module: str) -> list[str]:
+    return probe_findings(_FLASH_FALLBACK_PROBE.format(module=module, config=_TINY_QWEN3), "BUILDS:")
+
+
+def test_a_flash_label_without_its_package_is_refused_rather_than_fetched_from_the_hub():
+    """Importing the toolkit keeps every flash label on its local build, whose absence the build refuses."""
+    assert _flash_builds("halo.models.attention.selection") == ["refused"] * 3
+
+
+def test_transformers_alone_swaps_a_flash_label_without_its_package_for_a_hub_build():
+    hub_builds = [f"kernels-community/{repo}" for repo in ("flash-attn2", "vllm-flash-attn3", "flash-attn4")]
+    assert _flash_builds("") == [*hub_builds, *(f"loaded {build}" for build in hub_builds)]
+
+
+@pytest.mark.parametrize(
+    "label", ["kernels-community/flash-attn2", "kernels-community/flash-attn4", "kernels-community/sage-attention:fwd"]
+)
+def test_a_kernel_hub_label_is_refused_before_the_build(label):
+    with pytest.raises(ValueError, match="names a kernel-hub build"):
+        attention_mod.resolve_attn_implementation(
+            Qwen3Config(**_TINY_QWEN3), label, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+        )
 
 
 if __name__ == "__main__":

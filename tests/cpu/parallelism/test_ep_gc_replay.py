@@ -56,7 +56,9 @@ def _microbatch(model: torch.nn.Module, seed: int) -> torch.Tensor:
 
 
 def _loss(model: torch.nn.Module, input_ids: torch.Tensor) -> torch.Tensor:
-    return model(input_ids=input_ids).logits.float().square().mean()
+    """Uncached, as a checkpointed forward runs: a cache-building reference takes another path, whose gradients
+    differ in rounding where a layer convolves its cached state (Flash-Next's PLE conv)."""
+    return model(input_ids=input_ids, use_cache=False).logits.float().square().mean()
 
 
 def _ops_by_layer(model: torch.nn.Module, log: list) -> dict[str, list[tuple[str, str]]]:

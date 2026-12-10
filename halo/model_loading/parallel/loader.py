@@ -47,6 +47,7 @@ from halo.model_loading.parallel.tp import (
     uses_attention_only_tp,
 )
 from halo.model_loading.parallel.whole_model import load_whole_model, warm_attention_kernels
+from halo.model_loading.tokenizer_setup import resolve_tokenizer_subfolder_kwargs
 from halo.models.attention.backend_setup import patch_flex_attention_compile
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, uses_gpt_oss_sinks
 from halo.models.attention.selection import (
@@ -343,6 +344,7 @@ def load_distributed_model(
     init_seed: int | None = None,
     sinks_drawn: bool = False,
     revision: str | None = None,
+    tokenizer_subfolder: str | None = None,
     text_only_model: bool = False,
     preserve_checkpoint_precision: bool = False,
     check_tokenizer: Callable[[PreTrainedTokenizer], None] | None = None,
@@ -351,7 +353,8 @@ def load_distributed_model(
 ) -> tuple[PreTrainedModel, PreTrainedTokenizer]:
     """COLLECTIVE: load the policy and its tokenizer under ``parallelism_config``. ``text_only_model`` picks a
     multimodal checkpoint's text-only class; ``preserve_checkpoint_precision`` marks a full-finetune resume and
-    requires complete fp32-master coverage; ``check_tokenizer`` refuses the tokenizer before any weight is read;
+    requires complete fp32-master coverage; ``tokenizer_subfolder`` reads the tokenizer from that subfolder of the
+    source; ``check_tokenizer`` refuses the tokenizer before any weight is read;
     ``mtp_head`` attaches the family's released MTP head to the loaded trunk. ``init_from_scratch`` draws the weights
     instead, keyed on ``init_seed`` (the run's seed), so every layout starts from the same ones.
     ``sinks_drawn`` marks a from-scratch run, its resume included: its GptOss sinks were drawn, not pretrained, so they
@@ -411,7 +414,10 @@ def load_distributed_model(
         )
 
     tokenizer = AutoTokenizer.from_pretrained(
-        model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision
+        model_name_or_path,
+        trust_remote_code=trust_remote_code,
+        revision=source.revision,
+        **resolve_tokenizer_subfolder_kwargs(tokenizer_subfolder),
     )
     # Half the collators force their side per call and the others inherit this, so a left-padding tokenizer
     # (GLM-4.7-Flash, Gemma 4) makes the packing collator read leading pads as an attended document and drop the last

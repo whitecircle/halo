@@ -1,0 +1,288 @@
+#!/usr/bin/env python
+"""A frozen Qwen4 model on its tiny release (``tests/common/qwen4_moe_release.json``): the composite a reference or
+teacher loads scores text rows bit for bit as the text-tower policy does, so each entry script holding one logs a
+first-step reward, divergence or KL term of exactly 0; a teacher or separate reference reads its tokenizer from its
+own subfolder."""
+
+import runpy
+import shlex
+import shutil
+import types
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import Qwen4MoeForCausalLM, Qwen4MoeForConditionalGeneration
+
+from halo.configs.distillation import SelfDistillScriptArguments
+from halo.configs.script_arguments import ModelArguments
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.model_loading.parallel.frozen_models import (
+    estimate_reference_bytes,
+    load_frozen_auxiliary_model,
+    load_reference_model_for_on_policy_grpo,
+)
+from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
+from halo.models.upstream.qwen4_processor import RELEASE_TOKENIZER_SUBFOLDER
+from tests.common.entry_scripts import logged_steps, method_scripts
+from tests.common.mtp_heads import run_entry
+from tests.common.qwen4_exp import build_tiny_qwen4_exp_checkpoint, ngram_table
+from tests.common.qwen4_moe import (
+    COMPAT_WORDS,
+    FROZEN_COPY_ROWS,
+    FROZEN_COPY_RUNS,
+    build_tiny_qwen4_release,
+    frozen_copy_logit_mismatches,
+    load_tiny_release_policy,
+    release_row,
+    write_frozen_copy_config,
+)
+from tests.common.repo import REPO_ROOT
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES
+from tests.gpu.manifest import MANIFEST
+
+# Two steps saving the second. The reference runs the model's own MoE forward; so does the policy here, so the two
+# score the same sums.
+_CPU_FIELDS = {"max_steps": 2, "save_steps": 2, "bf16": False, "use_cpu": True, "use_grouped_gemm": False}
+
+
+@pytest.fixture(scope="module")
+def release(tmp_path_factory) -> Path:
+    return build_tiny_qwen4_release(tmp_path_factory.mktemp("qwen4_release"))
+
+
+def _entry(config: Path, method: str):
+    return run_entry(config, script=str(method_scripts()[method].relative_to(REPO_ROOT)))
+
+
+def _logged_steps(config: Path, method: str) -> list[dict]:
+    """``method``'s entry script on ``config``; the logged steps of its second checkpoint."""
+    done = _entry(config, method)
+    assert done.returncode == 0, (done.stderr + done.stdout)[-4000:]
+    return logged_steps(config.parent / "run" / "checkpoint-2")
+
+
+def _composite_policy(release: Path, dtype: torch.dtype):
+    return load_tiny_release_policy(release, dtype)[0].eval()
+
+
+def _frozen(path: Path, dtype: torch.dtype):
+    return load_frozen_auxiliary_model(
+        str(path),
+        dtype=dtype,
+        trust_remote_code=False,
+        attn_implementation="sdpa",
+        download_tag=None,
+    )
+
+
+def _reference_copy(release: Path, tmp_path: Path) -> Path:
+    """The release under another path, so self-distillation weights it as a separate reference."""
+    return Path(shutil.copytree(release, tmp_path / "reference"))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_a_frozen_copy_loads_the_composite_and_scores_text_rows_as_the_text_tower_policy(release, dtype):
+    """``tests/gpu/models/test_qwen4_frozen_copy_logits.py`` runs the same comparison on a GPU's kernels."""
+    policy, frozen = _composite_policy(release, dtype), _frozen(release, dtype)
+    assert type(policy) is Qwen4MoeForCausalLM and type(frozen) is Qwen4MoeForConditionalGeneration
+    assert frozen_copy_logit_mismatches(policy, frozen) == [], "the frozen composite scores another distribution"
+    with torch.no_grad():
+        frozen.lm_head.weight.mul_(1.0625)
+    assert frozen_copy_logit_mismatches(policy, frozen) == list(FROZEN_COPY_ROWS), "premise: a scaled head differs"
+
+
+def test_the_frozen_copy_reads_the_policys_table_files(release):
+    """One page-cache copy per node serves both: each attaches zero-copy views of the same files."""
+    policy, frozen = (
+        _composite_policy(release, torch.float32),
+        _frozen(release, torch.float32),
+    )
+    tables = (
+        ngram_table(policy),
+        next(m for m in frozen.modules() if type(m) is type(ngram_table(policy))),
+    )
+    assert tables[0].files.directory == tables[1].files.directory == str(release)
+    assert tables[0].files.files == tables[1].files.files
+    assert all(torch.equal(a, b) for a, b in zip(tables[0].parts, tables[1].parts, strict=True))
+
+
+@pytest.mark.parametrize("checkpoint", ["qwen4_release", "qwen4_moe_text", "qwen4_exp_text", "qwen4_exp"])
+def test_the_reference_estimate_counts_what_the_load_holds(release, tmp_path, checkpoint):
+    """The n-gram table stays in host memory, so the device estimate leaves it out, on either spelling, Flash-Next's
+    composite included."""
+    if checkpoint == "qwen4_release":
+        path = release
+    else:
+        path = tmp_path / checkpoint
+        family = TINY_MOE_FAMILIES.get(checkpoint) or TINY_MOE_VLM_FAMILIES[checkpoint]
+        build_tiny_qwen4_exp_checkpoint(str(path), family=family)
+    frozen = _frozen(path, torch.bfloat16)
+    held = sum(p.numel() * p.element_size() for p in frozen.parameters())
+    tables = [module for module in frozen.modules() if isinstance(module, HostNGramTable)]
+    model_config = ModelArguments(model_name_or_path=str(path), trust_remote_code=False)
+    estimate = estimate_reference_bytes(model_config, types.SimpleNamespace(bf16=True, fp16=False))
+    assert tables and all(table.is_attached for table in tables), "premise: the checkpoint holds a table"
+    assert estimate == held
+
+
+def _token_setup_args():
+    return types.SimpleNamespace(
+        eos_token=None,
+        bos_token=None,
+        pad_token=None,
+        chat_template=None,
+        force_chat_template=False,
+        added_special_tokens=None,
+        tokenizer_backend="hf",
+        reasoning_effort_field=None,
+    )
+
+
+def test_an_on_policy_kl_reference_loads(release):
+    """Environment GRPO's ``beta > 0`` reference, sized and loaded as online GRPO's would be."""
+    policy, tokenizer = load_tiny_release_policy(release, torch.float32)
+    reference = load_reference_model_for_on_policy_grpo(
+        _token_setup_args(),
+        ModelArguments(
+            model_name_or_path=str(release),
+            trust_remote_code=False,
+            tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER,
+        ),
+        types.SimpleNamespace(beta=0.04, bf16=False, fp16=False),
+        ParallelismConfig(),
+        tokenizer,
+        peft_config=None,
+        reset_sinks=True,
+        attn_default="sdpa",
+    )
+    assert type(reference) is Qwen4MoeForConditionalGeneration
+    row = release_row("right_padded")
+    with torch.no_grad():
+        assert torch.equal(reference(**row).logits, policy.eval()(**row).logits)
+
+
+def test_offline_grpos_live_base_loads(release):
+    """Native expert LoRA alone keeps its unadapted base live; the script's own load, which no CPU run reaches."""
+    load_kl_reference = runpy.run_path(str(REPO_ROOT / "scripts/training/grpo/offline.py"))["_load_kl_reference"]
+    policy, tokenizer = load_tiny_release_policy(release, torch.float32)
+    expert_lora = types.SimpleNamespace(expert_lora=object(), is_pp_mode=False, is_cp_mode=False)
+    reference = load_kl_reference(
+        types.SimpleNamespace(**vars(_token_setup_args()), reset_sinks=True),
+        types.SimpleNamespace(parallelism_config=expert_lora),
+        types.SimpleNamespace(kl_beta=0.1, bf16=False, fp16=False),
+        ModelArguments(model_name_or_path=str(release), trust_remote_code=False),
+        policy=policy,
+        tokenizer=tokenizer,
+        peft_config=None,
+        attn_default="sdpa",
+        is_vlm=False,
+    )
+    assert type(reference) is Qwen4MoeForConditionalGeneration
+    row = release_row("left_padded")
+    with torch.no_grad():
+        assert torch.equal(reference(**row).logits, policy.eval()(**row).logits)
+
+
+@pytest.mark.parametrize("name", sorted(FROZEN_COPY_RUNS))
+def test_each_method_steps_from_a_reference_scoring_what_the_policy_scores(release, tmp_path, name):
+    run = FROZEN_COPY_RUNS[name]
+    logged = _logged_steps(write_frozen_copy_config(run, release, tmp_path, **_CPU_FIELDS), run.method)
+    first = logged[0]
+    missing = [metric for metric in run.zero_metrics if metric not in first]
+    assert not missing, f"the first step logged no {missing}: {sorted(first)}"
+    assert all(first[metric] == 0.0 for metric in run.zero_metrics), {m: first[m] for m in run.zero_metrics}
+    assert logged[-1]["step"] == 2
+
+
+def test_the_gpu_rows_launch_every_run():
+    """``tests/gpu/trainers/other/test_qwen4_frozen_copies.py`` launches each run of the table once."""
+    launched = [shlex.split(args) for args, _ in MANIFEST["trainers/other/test_qwen4_frozen_copies.py"].launches()]
+    assert sorted(args[args.index("--run") + 1] for args in launched) == sorted(FROZEN_COPY_RUNS)
+
+
+def test_a_separate_release_reference_steps_from_what_the_policy_scores(release, tmp_path):
+    """The release as a separate anchor beside a policy at another path: its token-id check reads tokenizer-compat."""
+    run = FROZEN_COPY_RUNS["self_distill_reference"]
+    config = write_frozen_copy_config(
+        run,
+        release,
+        tmp_path,
+        reference_model_name_or_path=str(_reference_copy(release, tmp_path)),
+        reference_tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER,
+        **_CPU_FIELDS,
+    )
+    logged = _logged_steps(config, run.method)
+    assert logged[0]["reference_kl"] == 0.0
+    assert logged[-1]["step"] == 2
+
+
+@pytest.mark.parametrize("subfolder", [RELEASE_TOKENIZER_SUBFOLDER, None], ids=["compat", "root"])
+def test_a_teachers_tokenizer_reads_its_subfolder(release, subfolder):
+    """The release's root holds another tokenizer, as Qwen4's root holds its remote one."""
+    script = runpy.run_path(str(REPO_ROOT / "scripts/training/distillation/teacher_distill.py"))
+    args = types.SimpleNamespace(
+        teacher_model=str(release),
+        teacher_model_revision=None,
+        teacher_tokenizer_subfolder=subfolder,
+    )
+    tokenizer, config = script["_load_teacher_metadata"](
+        args=args, model_config=types.SimpleNamespace(trust_remote_code=False)
+    )
+    compat_ids = list(range(2, 2 + len(COMPAT_WORDS)))
+    assert config.model_type == "qwen4_moe"
+    assert (tokenizer(" ".join(COMPAT_WORDS))["input_ids"] == compat_ids) is (subfolder is not None)
+
+
+@pytest.mark.parametrize("subfolder", [RELEASE_TOKENIZER_SUBFOLDER, None], ids=["compat", "root"])
+def test_a_separate_references_tokenizer_reads_its_subfolder(release, tmp_path, subfolder):
+    """The token-id check compares the student's compat tokenizer with the reference's: its root one differs."""
+    script = runpy.run_path(str(REPO_ROOT / "scripts/training/distillation/self_distill.py"))
+    args = types.SimpleNamespace(
+        reference_kl_coef=0.5,
+        reference_model_name_or_path=str(_reference_copy(release, tmp_path)),
+        reference_tokenizer_subfolder=subfolder,
+    )
+    model_config = types.SimpleNamespace(
+        model_name_or_path=str(release),
+        model_revision=None,
+        trust_remote_code=False,
+        tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER,
+    )
+    if subfolder is None:
+        with pytest.raises(ValueError, match="tokenizer and the policy's disagree"):
+            script["_require_reference_token_ids"](args, model_config)
+    else:
+        script["_require_reference_token_ids"](args, model_config)
+
+
+def test_a_reference_tokenizer_subfolder_needs_a_separate_reference():
+    with pytest.raises(ValueError, match="reference_tokenizer_subfolder is set without reference_model_name_or_path"):
+        SelfDistillScriptArguments(reference_tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER)
+    assert SelfDistillScriptArguments(
+        reference_model_name_or_path="org/reference", reference_tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER
+    )
+
+
+@pytest.mark.parametrize("subfolder", [RELEASE_TOKENIZER_SUBFOLDER, None], ids=["set", "unset"])
+def test_a_reference_tokenizer_subfolder_on_the_students_own_checkpoint_is_refused(release, subfolder):
+    """A reference naming the student's checkpoint is no separate anchor: the field would read nothing."""
+    script = runpy.run_path(str(REPO_ROOT / "scripts/training/distillation/self_distill.py"))
+    args = types.SimpleNamespace(
+        reference_kl_coef=0.5, reference_model_name_or_path=str(release), reference_tokenizer_subfolder=subfolder
+    )
+    model_config = types.SimpleNamespace(
+        model_name_or_path=str(release),
+        model_revision=None,
+        trust_remote_code=False,
+        tokenizer_subfolder=RELEASE_TOKENIZER_SUBFOLDER,
+    )
+    if subfolder is None:
+        script["_require_reference_token_ids"](args, model_config)
+    else:
+        with pytest.raises(ValueError, match="names the student's own checkpoint"):
+            script["_require_reference_token_ids"](args, model_config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

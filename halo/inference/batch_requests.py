@@ -43,15 +43,14 @@ def _optional_int(value: object) -> int:
 
 
 def _response_from_record(result: dict[str, object]) -> OpenAIResponse:
-    answer = result.get("answer")
-    # A null answer is legitimate with tool_calls; only neither-present is genuinely corrupt.
-    if answer is None and not result.get("tool_calls"):
+    # Written for every reply, null where it had no content: a tool-call turn, a reasoning reply cut at max_tokens.
+    if "answer" not in result:
         raise ValueError("resume record is missing answer")
 
     finish_reason = result.get("finish_reason")
     reasoning = result.get("reasoning")
     return OpenAIResponse(
-        answer=answer,
+        answer=result["answer"],
         reasoning=reasoning if isinstance(reasoning, str) else None,
         finish_reason=finish_reason if isinstance(finish_reason, str) else "",
         tool_calls=result.get("tool_calls"),

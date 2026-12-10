@@ -1,5 +1,5 @@
-"""The half of the Modal and Baseten backends that runs inside the sandbox. It is started as root once per call,
-reads one Request, and writes one Reply.
+"""The half of the Modal, Baseten and Daytona backends that runs inside the sandbox. It is started as root once per
+call, reads one Request, and writes one Reply.
 
 Each session has its own directory and its own user. A program runs as that user, so it cannot signal the runner or
 reach another session, and every process of that user is killed when the run ends."""

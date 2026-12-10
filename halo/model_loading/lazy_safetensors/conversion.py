@@ -25,6 +25,9 @@ from transformers.integrations.mxfp4 import Mxfp4Dequantize, convert_moe_packed_
 
 from halo.model_loading.checkpoint_keys import CheckpointKeyPlan, ConversionGroup, is_expert_bank_merge
 
+# The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
+MXFP4_PROJECTIONS = ("gate_up_proj", "down_proj")
+
 
 @dataclass(frozen=True)
 class Deinterleave:
@@ -176,10 +179,6 @@ def dequantizes_loop_experts(entry) -> bool:
     return isinstance(entry, WeightConverter) and any(
         isinstance(op, Inkling2LoopDequantizeExperts) for op in entry.operations
     )
-
-
-# The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
-MXFP4_PROJECTIONS = ("gate_up_proj", "down_proj")
 
 
 @dataclass(frozen=True)
@@ -350,7 +349,7 @@ def _loop_expert_targets(group: ConversionGroup) -> dict[str, ConvertTargets]:
         raise ValueError(
             f"Inkling-2-Mini expert entry {group.converter.source_patterns} carries {[_op_kind(op) for op in ops]} "
             "after its dequantize; the lazy loaders follow it with one Interleave or nothing. The entry is "
-            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers (5.24.1), or "
+            "transformers' conversion mapping for inkling2_loop: run the image's pinned transformers, or "
             "teach _loop_expert_targets the new op."
         )
     weight, scale, amax, denominator = group.converter.source_patterns

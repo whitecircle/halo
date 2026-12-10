@@ -16,6 +16,7 @@ from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     preflight_resource_warning,
     reject_in_place_conversion,
+    reject_quantized_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter
 from halo.kernels.lowp.block_fp8 import block_fp8_quantization_config
@@ -29,8 +30,7 @@ def export_block_fp8_checkpoint(input_dir: str, output_dir: str, max_shard_size:
     listed in ``modules_to_not_convert`` by its exact module path, as vLLM matches the list by exact path. Raises on a
     family no GPU row has validated, or a source already quantized."""
     reject_in_place_conversion(input_dir, output_dir)
-    if "quantization_config" in read_checkpoint_config(input_dir):
-        raise ValueError(f"{input_dir} already declares a quantization_config; export from the bf16 checkpoint.")
+    reject_quantized_source(input_dir, remedy="Export from the bf16 checkpoint.")
     plan = Fp8RolloutPlan.for_config(AutoConfig.from_pretrained(input_dir))
     input_shards = checkpoint_shard_files(input_dir)
     device = "cuda" if torch.cuda.is_available() else "cpu"
