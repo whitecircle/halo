@@ -1,8 +1,7 @@
 # MessageCheck: Inkling-2-Mini LoRA SFT on one GPU, from examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml
 # (the verified one-GPU recipe, measured on one H200; peak 84.23 GiB allocated on 16 packed ultrachat rows).
 # Dataset: the built MessageCheck corpus, messages rendered with the exact serving prompt.
-# Launch: CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-#   python scripts/training/sft.py competition/infra/sft_messagecheck.yaml
+# Launch: CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py competition/infra/sft_messagecheck.yaml
 # agent-docs/models/inkling2.md#inkling-2-mini
 
 # --- Model ---
