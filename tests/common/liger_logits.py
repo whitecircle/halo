@@ -109,31 +109,33 @@ def _case_findings(name: str, family: TinyFamily, dtype: torch.dtype) -> list[st
     norm = math.sqrt(sum((g**2).sum() for g in torch_grads.values()))
     if set(grads) != set(torch_grads) or err > _GRAD_RTOL[dtype] * norm:
         findings.append(f"{name}: gradients {err / norm:.3g} apart from torch's")
-    if len(_scored) != 1:
-        findings.append(f"{name}: Liger's kernel ran {len(_scored)} times")
-    elif clean.dtype == torch.float32 and _scored[0] == logits.untyped_storage().data_ptr():
-        findings.append(f"{name}: Liger scored the model's own fp32 logits")
-    elif clean.dtype != torch.float32 and _scored != _handed:
-        findings.append(f"{name}: Liger scored a copy of the plane the upcast built")
+    findings += _scored_plane_findings(f"{name}: the training forward", logits)
     model.eval()
     with torch.no_grad():
         clean = model(input_ids=rows, use_cache=False).logits
         _handed.clear()
         _scored.clear()
         evaluated = model(input_ids=rows, labels=labels, use_cache=False).logits
-    # The kernel zeroes the rows whose shifted label is ignored, which every loss metric masks.
-    supervised = torch.nn.functional.pad(labels[:, 1:] != -100, (0, 1), value=False)
-    if not torch.equal(evaluated[supervised], clean[supervised]):
-        findings.append(f"{name}: the eval forward with labels changed a supervised row")
-    if _scored != _handed:
-        findings.append(f"{name}: an eval forward scored a copy of the plane it was handed")
-    return findings
+    # Under no gradient the kernel still zeroes the rows whose shifted label is ignored, in the plane it scores.
+    if not torch.equal(evaluated, clean):
+        findings.append(f"{name}: the eval forward's logits are not a forward's without labels")
+    return findings + _scored_plane_findings(f"{name}: the eval forward", evaluated)
+
+
+def _scored_plane_findings(what: str, logits: torch.Tensor) -> list[str]:
+    """Liger ran once, on a copy of fp32 logits the forward returns, and on the upcast's own plane of 16-bit ones."""
+    if len(_scored) != 1:
+        return [f"{what} ran Liger's kernel {len(_scored)} times"]
+    if logits.dtype == torch.float32 and _scored[0] == logits.untyped_storage().data_ptr():
+        return [f"{what}: Liger scored the model's own fp32 logits"]
+    if logits.dtype != torch.float32 and _scored != _handed:
+        return [f"{what}: Liger scored a copy of the plane the upcast built"]
+    return []
 
 
 def forward_findings() -> list[str]:
-    """A training forward with labels returns the logits a forward without labels does, and an eval forward its
-    supervised rows, uncopied; loss and gradients match torch's cross-entropy; Liger scores the upcast's own plane
-    where the logits are not fp32."""
+    """A forward with labels, training or eval, returns the logits a forward without labels does; loss and gradients
+    match torch's cross-entropy; Liger scores the upcast's own plane where the logits are not fp32."""
     return [finding for name, (family, dtype) in CASES.items() for finding in _case_findings(name, family, dtype)]
 
 
