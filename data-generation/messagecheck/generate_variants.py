@@ -49,6 +49,22 @@ Rules for every variant:
 Return ONLY a JSON array of {count} objects, each: {{"variant_id": "<seed>-v<N>", "message": "<full message text, with email headers for email>", "golden_output": {{"response_type": ..., "signs": [...], "next_action": ..., "follow_up_question": ..., "explanation": ...}}}}"""
 
 
+def _extract_json_array(content):
+    text = content.strip()
+    if text.startswith("```"):
+        first_newline = text.find("\n")
+        if first_newline != -1:
+            text = text[first_newline + 1 :]
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+        text = text.strip()
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("no JSON array found in content")
+    return text[start : end + 1]
+
+
 def _request(api_key, model, prompt, temperature):
     body = json.dumps(
         {
@@ -138,8 +154,11 @@ def main(argv=None):
         total_usage["completion_tokens"] += usage["completion_tokens"] or 0
         total_usage["requests"] += 1
         try:
-            variants = json.loads(content, object_pairs_hook=reject_duplicate_keys)
+            variants = json.loads(_extract_json_array(content), object_pairs_hook=reject_duplicate_keys)
         except ValueError as error:
+            raw_dir = args.output.parent / (args.output.name + ".raw")
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            (raw_dir / f"{seed['seed_id']}.txt").write_text(content, encoding="utf-8")
             dropped.append({"seed_id": seed["seed_id"], "reason": f"unparseable generation: {error}"})
             continue
         for variant in variants:
