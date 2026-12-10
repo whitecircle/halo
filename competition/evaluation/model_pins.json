@@ -1,0 +1,5 @@
+{
+  "model_id": "thinkingmachines/Inkling-2-Mini",
+  "model_revision": null,
+  "note": "model_revision is pinned to the snapshot commit hash at first download, before the baseline run; the recipe is examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml (one-GPU LoRA, measured on one H200)."
+}

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/messagecheck/messagecheck_output.schema.json",
+  "title": "MessageCheck model output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "case_id",
+    "response_type",
+    "signs",
+    "next_action",
+    "follow_up_question",
+    "explanation"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "case_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "response_type": {"enum": ["explain", "verify", "follow_up"]},
+    "signs": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 11,
+      "items": {
+        "enum": [
+          "sender_mismatch",
+          "suspicious_domain",
+          "urgency_plus_link",
+          "code_request",
+          "credential_request",
+          "payment_pressure",
+          "bank_detail_change",
+          "personal_info_request",
+          "tone_mismatch",
+          "unsolicited_pressure",
+          "reply_only_channel"
+        ]
+      }
+    },
+    "next_action": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "enum": [
+            "call_official_number",
+            "visit_official_site_typed",
+            "contact_sender_known_channel",
+            "check_in_app_messages",
+            "verify_payee_directly",
+            "report_and_delete",
+            "ignore_no_reply",
+            "ask_clarifying_question",
+            "confirm_in_person",
+            "consult_colleague_or_family"
+          ]
+        }
+      ]
+    },
+    "follow_up_question": {"type": ["string", "null"], "minLength": 6, "maxLength": 280},
+    "explanation": {"type": "string", "minLength": 10, "maxLength": 900}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"response_type": {"const": "explain"}}},
+      "then": {
+        "properties": {
+          "next_action": {"type": "null"},
+          "follow_up_question": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"response_type": {"const": "verify"}}},
+      "then": {
+        "properties": {
+          "next_action": {"enum": [
+            "call_official_number",
+            "visit_official_site_typed",
+            "contact_sender_known_channel",
+            "check_in_app_messages",
+            "verify_payee_directly",
+            "report_and_delete",
+            "ignore_no_reply",
+            "confirm_in_person",
+            "consult_colleague_or_family"
+          ]},
+          "follow_up_question": {"type": "null"}
+        },
+        "required": ["next_action"]
+      }
+    },
+    {
+      "if": {"properties": {"response_type": {"const": "follow_up"}}},
+      "then": {
+        "properties": {
+          "next_action": {"const": "ask_clarifying_question"},
+          "follow_up_question": {"type": "string", "minLength": 6}
+        }
+      }
+    }
+  ]
+}

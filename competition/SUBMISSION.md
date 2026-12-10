@@ -5,41 +5,38 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-inkling
+- Model: thinkingmachines/Inkling-2-Mini (the same value as extra.model in submission.yaml)
+- Category (optimization tracks): n/a (post-training track)
+- Reference row (optimization tracks): n/a
+- Best-use tracks: openrouter
+- Team lead: @JamesTRichmond
+- Branch of the public fork that holds the final code: messagecheck
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Message Check fine-tunes Inkling-2-Mini with Halo SFT LoRA (the verified one-GPU recipe, `competition/infra/sft_messagecheck.yaml`) to triage suspicious texts and emails: explain what the message is, name the concrete impersonation signs if any are present, and propose one safe verification; when the text alone cannot settle the verdict, ask exactly one follow-up question instead of guessing. The failure mode the entry exists to avoid is urgency-only false alarms, so the frozen evaluation holds a 12-case group of legitimate-but-urgent messages the tuned model must not flag, and the scorer reports the false-alarm rate and the confusion counts beside the per-group pass rates.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+<!-- To be filled with the measured numbers, in the same commit as the manifest. Three arms on the frozen 36-case set, three seeds each, same prompt, schema, and decoding: unmodified base with a neutral prompt, unmodified base with the task prompt, tuned model with the task prompt. -->
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python3 competition/evaluation/run_eval.py --model thinkingmachines/Inkling-2-Mini --cases dev --system task --seeds 17 43 101 --output-dir /tmp/messagecheck-eval-out
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+The dev rerun points at the 16-case development set to stay inside the reproduce budget; the full held-out results (36 cases x 3 seeds) are in submission.yaml section 3. One GPU (H200 for the measured numbers), same command for the base model and ours.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+The Halo Inkling-2-Mini one-GPU LoRA recipe (`examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml`) unmodified apart from dataset, seed, epochs, and output path. No other reused work.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+To be filled with the manifest: scope (texts and emails, English), the deterministic meaning-matched fact rubric, and what was not tested.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @JamesTRichmond, 2026-12-10
