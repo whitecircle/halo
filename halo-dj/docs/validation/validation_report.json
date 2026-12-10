@@ -1,0 +1,223 @@
+{
+  "files": {
+    "train": {
+      "sft": 2326,
+      "dpo": 2326,
+      "eval": 2326
+    },
+    "val": {
+      "sft": 300,
+      "dpo": 300,
+      "eval": 300
+    },
+    "test": {
+      "sft": 300,
+      "dpo": 300,
+      "eval": 300
+    }
+  },
+  "input_sha256": {
+    "data/processed/jamendo/training_prepared/sft_train.jsonl": "0e285d1f57eadc182be5aba8378d78e26685fccfbf6ea34432233f551237e510",
+    "data/synthetic/jamendo/sft_val.jsonl": "a911b93e668ff7135ab2a4a5cc3a60afb6950c20e54ceb32c3c76f1e63be569e",
+    "data/synthetic/jamendo/sft_test.jsonl": "8b04771c39148d76b413415856b5d204b07971eb9e6008922193f2bac87b125d",
+    "data/processed/jamendo/training_prepared/dpo_train.jsonl": "5e1cdcd55b2df6cd643cf573ac606c327ca46766c7633a0ad661cc57e2b6f9a6",
+    "data/synthetic/jamendo/dpo_val.jsonl": "889cde90cdb53edfa68f1a59255469a56fd6df32230f79222641656b79b5e8ce",
+    "data/synthetic/jamendo/dpo_test.jsonl": "d3329b2cd12ceb453dfc12540cd9546001f19d1911d5137faf9ca9017e2d624b",
+    "data/processed/jamendo/training_prepared/eval_train.jsonl": "91e533c332ac095fda7a51deb0995f09f84abe9964f3349079421b69745023a7",
+    "data/evaluation/jamendo/eval_val.jsonl": "3e17f83d0ea777c38ced9c96ae06d20a0d09e6eca7b1e68449d9bcf6d7f2d74a",
+    "data/evaluation/jamendo/eval_test.jsonl": "27914a782f25b4c4b69659644a4ef45594e9ea190c51f32564305caf579c985c",
+    "data/processed/jamendo/jamendo_catalogue.jsonl": "5e07a7d9c109d71aa1b10d008af31fd778d0eeae9e7eab6c3172bdcbc36cf10d",
+    "data/raw/jamendo-validation/raw.meta.tsv": "bb1efa2876536cbe1a8b67db5dda15249ca144f0cff69e481b638803cbdc9aca"
+  },
+  "blockers": [],
+  "structure": {
+    "train": {
+      "sft_rows": 2326,
+      "dpo_rows": 2326,
+      "evaluation_rows": 2326,
+      "errors": [],
+      "rejected_rule_failures": {
+        "mood_precision": 1416,
+        "no_hallucination": 357,
+        "no_duplicates": 328,
+        "exact_count": 349,
+        "artist_rule_ok": 314,
+        "genre_rule_ok": 65
+      }
+    },
+    "val": {
+      "sft_rows": 300,
+      "dpo_rows": 300,
+      "evaluation_rows": 300,
+      "errors": [],
+      "rejected_rule_failures": {
+        "artist_rule_ok": 77,
+        "mood_precision": 171,
+        "no_hallucination": 45,
+        "exact_count": 48,
+        "no_duplicates": 39,
+        "genre_rule_ok": 10
+      }
+    },
+    "test": {
+      "sft_rows": 300,
+      "dpo_rows": 300,
+      "evaluation_rows": 300,
+      "errors": [],
+      "rejected_rule_failures": {
+        "genre_rule_ok": 7,
+        "mood_precision": 157,
+        "no_hallucination": 37,
+        "artist_rule_ok": 81,
+        "no_duplicates": 51,
+        "exact_count": 47
+      }
+    }
+  },
+  "dpo_pairs": {
+    "train": {
+      "rows": 2326,
+      "chosen_ok": 2326,
+      "rejected_differs": 2326,
+      "rejected_breaks_rule": 2326,
+      "errors": []
+    },
+    "val": {
+      "rows": 300,
+      "chosen_ok": 300,
+      "rejected_differs": 300,
+      "rejected_breaks_rule": 300,
+      "errors": []
+    },
+    "test": {
+      "rows": 300,
+      "chosen_ok": 300,
+      "rejected_differs": 300,
+      "rejected_breaks_rule": 300,
+      "errors": []
+    }
+  },
+  "leakage": {
+    "train_vs_val": {
+      "shared_requests": 0,
+      "shared_songs": 0,
+      "shared_artists": 0
+    },
+    "train_vs_test": {
+      "shared_requests": 0,
+      "shared_songs": 0,
+      "shared_artists": 0
+    },
+    "val_vs_test": {
+      "shared_requests": 0,
+      "shared_songs": 0,
+      "shared_artists": 0
+    }
+  },
+  "near_duplicates": {
+    "train_vs_val": {
+      "pairs_above_threshold": 18,
+      "of_requests": 285
+    },
+    "train_vs_test": {
+      "pairs_above_threshold": 17,
+      "of_requests": 279
+    },
+    "val_vs_test": {
+      "pairs_above_threshold": 3,
+      "of_requests": 279
+    }
+  },
+  "tokenizer": {
+    "source": "data/raw/qwen3-tokenizer",
+    "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+    "files_sha256": {
+      "config.json": "5beea1a4a34c62782bfb2f911c606741a3bab8f92d80a118fa053c28af12e8ba",
+      "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "tokenizer_config.json": "a62ff0a2472a0fa1b8eaabcb57c59b58afa42a22831dc141400b6e0cf2b65ce3"
+    }
+  },
+  "lengths": {
+    "train": {
+      "unit": "tokens",
+      "min": 1252,
+      "median": 1501,
+      "p95": 1638,
+      "p99": 1708,
+      "max": 1781
+    },
+    "val": {
+      "unit": "tokens",
+      "min": 1286,
+      "median": 1496,
+      "p95": 1634,
+      "p99": 1730,
+      "max": 1762
+    },
+    "test": {
+      "unit": "tokens",
+      "min": 1287,
+      "median": 1498,
+      "p95": 1613,
+      "p99": 1649,
+      "max": 1679
+    }
+  },
+  "dpo_lengths": {
+    "train": {
+      "chosen": {
+        "unit": "tokens",
+        "min": 1252,
+        "median": 1501,
+        "p95": 1638,
+        "p99": 1708,
+        "max": 1781
+      },
+      "rejected": {
+        "unit": "tokens",
+        "min": 1170,
+        "median": 1485,
+        "p95": 1630,
+        "p99": 1700,
+        "max": 1782
+      }
+    },
+    "val": {
+      "chosen": {
+        "unit": "tokens",
+        "min": 1286,
+        "median": 1496,
+        "p95": 1634,
+        "p99": 1730,
+        "max": 1762
+      },
+      "rejected": {
+        "unit": "tokens",
+        "min": 1239,
+        "median": 1481,
+        "p95": 1641,
+        "p99": 1700,
+        "max": 1746
+      }
+    },
+    "test": {
+      "chosen": {
+        "unit": "tokens",
+        "min": 1287,
+        "median": 1498,
+        "p95": 1613,
+        "p99": 1649,
+        "max": 1679
+      },
+      "rejected": {
+        "unit": "tokens",
+        "min": 1196,
+        "median": 1474,
+        "p95": 1605,
+        "p99": 1644,
+        "max": 1693
+      }
+    }
+  },
+  "original_inputs_unchanged": true
+}

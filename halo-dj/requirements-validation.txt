@@ -1,0 +1,7 @@
+# Independent CPU audit tools; these do not replace the official Halo image.
+transformers==5.23.0
+tokenizers==0.23.3
+sentence-transformers==6.3.0
+torch==2.11.0
+numpy==2.4.4
+scikit-learn==1.8.0

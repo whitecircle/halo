@@ -1,0 +1,118 @@
+{
+  "audit_sha256": "eb2667cd75cad1db53856dda36d2dd6f46f9c5a09c0771720d9072bd6d71c10b",
+  "python": "3.12.10",
+  "versions": {
+    "datasets": "5.0.1",
+    "pyarrow": "24.0.0",
+    "numpy": "2.3.5",
+    "pandas": "2.3.3"
+  },
+  "prepared": {
+    "sft": {
+      "train": 2326,
+      "test_from_validation": 300,
+      "final_test_included": false
+    },
+    "dpo": {
+      "train": 2326,
+      "test_from_validation": 300,
+      "final_test_included": false
+    }
+  },
+  "overlap": {
+    "within_split": {
+      "train": {
+        "unique_requests": 2318,
+        "repeated_request_groups": 8,
+        "extra_repeated_rows": 8
+      },
+      "val": {
+        "unique_requests": 300,
+        "repeated_request_groups": 0,
+        "extra_repeated_rows": 0
+      },
+      "test": {
+        "unique_requests": 299,
+        "repeated_request_groups": 1,
+        "extra_repeated_rows": 1
+      }
+    },
+    "cross_split": {
+      "train_vs_val": {
+        "tracks": [],
+        "artists": [],
+        "artist_keys": [],
+        "punctuation_folded_artists": [],
+        "recording_groups": [],
+        "requests": [],
+        "artist_ids": []
+      },
+      "train_vs_test": {
+        "tracks": [],
+        "artists": [],
+        "artist_keys": [],
+        "punctuation_folded_artists": [
+          "dk"
+        ],
+        "recording_groups": [],
+        "requests": [],
+        "artist_ids": []
+      },
+      "val_vs_test": {
+        "tracks": [],
+        "artists": [],
+        "artist_keys": [],
+        "punctuation_folded_artists": [],
+        "recording_groups": [],
+        "requests": [],
+        "artist_ids": []
+      }
+    }
+  },
+  "structural_errors": 0,
+  "configs": {
+    "sft": {
+      "sha256": "0d5462225f459cd8e15a82348ed70681e61a1b96baa28d660b242915a7f82266",
+      "dataset": "./data/processed/jamendo/training_prepared/sft",
+      "max_length": 4096,
+      "test_size": null,
+      "dataset_path_verified": true,
+      "full_halo_parser_verified": false
+    },
+    "dpo": {
+      "sha256": "c68f373b4a6174ec568f0dc7763bd1e8c7b30cbaa343a113cd1ac89739e431ec",
+      "dataset": "./data/processed/jamendo/training_prepared/dpo",
+      "max_length": 4096,
+      "test_size": null,
+      "dataset_path_verified": true,
+      "full_halo_parser_verified": false
+    }
+  },
+  "train_heldout_semantic_pairs_at_threshold": 0,
+  "validation_test_semantic_pairs_at_threshold": 0,
+  "original_inputs_unchanged": true,
+  "output_files_sha256": {
+    "dpo/dataset_dict.json": "65fae6c706b1546da1530d427b62b39df6dd156cce4b92a208091410c52a4362",
+    "dpo/test/data-00000-of-00001.arrow": "dbb31ed026fcb46b441668144464dff48d5b9156065acbae463625dc2dfc70f8",
+    "dpo/test/dataset_info.json": "daab353bb63701710e2b1cf593ba16fc666972a65372191762d409da5dacfa80",
+    "dpo/test/state.json": "65d510c8c98dc93f5140c7df1d579a26a93a45935baef2874188f92bd040b7e3",
+    "dpo/train/data-00000-of-00001.arrow": "1f9e77c7a6ecd48a102bd629a64849dd6acf14db3e6d7c03b9253e037d4dcd54",
+    "dpo/train/dataset_info.json": "daab353bb63701710e2b1cf593ba16fc666972a65372191762d409da5dacfa80",
+    "dpo/train/state.json": "fe698acdcd1d93fa086985d876c54d5c5b2d981ed537e14a850f3fa90d9b301a",
+    "dpo_train.jsonl": "5e1cdcd55b2df6cd643cf573ac606c327ca46766c7633a0ad661cc57e2b6f9a6",
+    "eval_train.jsonl": "91e533c332ac095fda7a51deb0995f09f84abe9964f3349079421b69745023a7",
+    "selection.json": "0c03bc7d7d0c0aa66bdfb4d0f5c631e3f15ce606731935a907d548034e0fd189",
+    "sft/dataset_dict.json": "65fae6c706b1546da1530d427b62b39df6dd156cce4b92a208091410c52a4362",
+    "sft/test/data-00000-of-00001.arrow": "35f5f8e4c701052867b82e0b5541866dfbb1c1d41e79942f1e3a1332483639fe",
+    "sft/test/dataset_info.json": "d1193ba9fe8e63ff00bbb02156542ee260afac30ebe47c624626d89354c69833",
+    "sft/test/state.json": "6cbf07bcd9a4a6184839c0d1d41ce3b458b7e0d90e633f57a3620d154738194c",
+    "sft/train/data-00000-of-00001.arrow": "6fb4a377b4c6ec4e1d9836b34d22f032a590b51c1d5a4dcbdb445f833219a924",
+    "sft/train/dataset_info.json": "d1193ba9fe8e63ff00bbb02156542ee260afac30ebe47c624626d89354c69833",
+    "sft/train/state.json": "2c3b2403e581e1826a105d5049a438bd34b89595ecd895b14ed45173d01f4b09",
+    "sft_train.jsonl": "0e285d1f57eadc182be5aba8378d78e26685fccfbf6ea34432233f551237e510"
+  },
+  "blockers": [
+    "Competition eligibility and combined-source redistribution require written clarification.",
+    "Official Halo full parser, loader, collator and GPU smoke test pending matching Linux image."
+  ]
+}

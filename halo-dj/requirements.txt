@@ -1,0 +1,2 @@
+pyarrow>=19,<24
+scikit-learn==1.8.0

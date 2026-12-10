@@ -1,0 +1,7 @@
+# Tested on Python 3.12. Export only; no tokenizer, encoder or training runtime.
+datasets==5.0.1
+pyarrow==24.0.0
+numpy==2.3.5
+pandas==2.3.3
+PyYAML==6.0.4
+scikit-learn==1.8.0
