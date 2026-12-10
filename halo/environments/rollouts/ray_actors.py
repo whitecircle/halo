@@ -394,7 +394,7 @@ class EnvironmentActor:
         return build_payload(messages, config, reasoning_effort, self._tools_schema)
 
     async def shutdown(self):
-        """Idempotent; called by RolloutManager.shutdown."""
+        """Close the actor's HTTP client and environment, logging an environment that fails to close; idempotent."""
         client = self.__dict__.pop("_http_client", None)
         if client is not None:
             await client.close()

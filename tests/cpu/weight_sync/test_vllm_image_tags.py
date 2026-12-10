@@ -6,6 +6,7 @@ on the other tag is refused before training."""
 import ast
 import dataclasses
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -26,6 +27,7 @@ DOCKERFILE = (REPO_ROOT / "Dockerfile.vllm").read_text(encoding="utf-8")
 MAKEFILE = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
 PATCHES_DIR = REPO_ROOT / "docker/vllm/patches"
 SPLIT_GUARD = "vllm_topp_split_guard_patch"
+QSA_ORDER = "patch_vllm_qsa_order"
 RELEASE, INKLING2_TAG = VLLMWeightSyncClient.IMAGE, VLLMWeightSyncClient.INKLING2_IMAGE
 PATCHES = "vllm_layerwise_reload_patch"
 
@@ -167,15 +169,21 @@ def test_a_trainer_dialing_another_server_than_the_one_on_its_port_names_its_ada
 
 
 def test_each_tag_carries_its_own_engine_specifics():
-    """The release pins Model Runner V2 and ships the split top-p guard; the Inkling 2 build has neither a V1 runner
-    nor the wiped row, and takes Inkling 2's source edits."""
+    """The release pins Model Runner V2, ships the split top-p guard and sorts Flash-Next's QSA block selection, with
+    the GPU check the docs name; the Inkling 2 build has neither a V1 runner nor the wiped row nor that model, and
+    takes Inkling 2's source edits."""
     release, inkling2 = _stage("server-release"), _stage("server-inkling2")
     shared = DOCKERFILE[DOCKERFILE.index("\nFROM server-${VLLM_ENGINE}\n") :]
     assert "ENV VLLM_USE_V2_MODEL_RUNNER=1" in release
     assert f"COPY docker/vllm/patches/{SPLIT_GUARD}.py /opt/vllm_patches/" in release
+    assert (
+        f"COPY docker/vllm/patches/{QSA_ORDER}.py docker/vllm/verify_qsa_selection_order.py /opt/halo/\n"
+        f"RUN python3 /opt/halo/{QSA_ORDER}.py\n"
+    ) in release
+    assert DOCKERFILE.count(f"RUN python3 /opt/halo/{QSA_ORDER}.py") == 1
     assert "RUN cd /opt/halo && python3 patch_vllm_inkling2.py" in inkling2
     for other in (inkling2, shared):
-        assert "VLLM_USE_V2_MODEL_RUNNER" not in other and SPLIT_GUARD not in other
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in other and SPLIT_GUARD not in other and QSA_ORDER not in other
     for other in (release, shared):
         assert "patch_vllm_inkling2" not in other
     assert _arg("VLLM_ENGINE") == "release", "a bare build is not the image every family is served from"
@@ -235,6 +243,43 @@ def test_sitecustomize_applies_the_split_guard_only_where_the_image_ships_it(mon
     assert (SPLIT_GUARD in hooks._PATCHES.values()) is guard_shipped
     assert "vllm_layerwise_reload_patch" in hooks._PATCHES.values()
     assert (PATCHES_DIR / f"{SPLIT_GUARD}.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("alias", "host_raises"),
+    [(False, False), (False, True), (True, False)],
+    ids=["after-the-patches", "host-hook-raises", "patches-again-through-a-symlink"],
+)
+def test_sitecustomize_runs_the_one_it_shadows(tmp_path, alias, host_raises):
+    """Python imports only the first ``sitecustomize`` on the path. A host runtime's later on ``PYTHONPATH`` (Modal's
+    puts its dependencies on the path) still runs, once, beside one patch hook."""
+    host = tmp_path / "host"
+    host.mkdir()
+    hook = "import sys\nsys.halo_test_host_runs = getattr(sys, 'halo_test_host_runs', 0) + 1\n"
+    (host / "sitecustomize.py").write_text(hook + ("raise RuntimeError('host hook failed')\n" if host_raises else ""))
+    entries = [PATCHES_DIR, host]
+    if alias:
+        # site drops a repeated path but not a second spelling of it.
+        (tmp_path / "patches").symlink_to(PATCHES_DIR, target_is_directory=True)
+        entries.insert(1, tmp_path / "patches")
+    probe = (
+        "import json, sys\n"
+        "ours = sys.modules['sitecustomize']\n"
+        "print(json.dumps({'file': ours.__file__, 'table': bool(ours._PATCHES), 'runs': sys.halo_test_host_runs,"
+        " 'hooks': [type(f).__name__ for f in sys.meta_path].count('_PatchOnImport')}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, entries))},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    seen = json.loads(proc.stdout)
+    assert seen == {"file": str(PATCHES_DIR / "sitecustomize.py"), "table": True, "runs": 1, "hooks": 1}
+    assert ("host hook failed" in proc.stderr) is host_raises
 
 
 @pytest.mark.parametrize("image", [RELEASE, INKLING2_TAG], ids=["release", "inkling2"])

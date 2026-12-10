@@ -11,7 +11,7 @@ generation after each optimizer step. Start it first, on GPUs no trainer rank us
 
 ## Data
 
-Two columns: the prompt, and the ground truth the grader checks against.
+The dataset has two columns: the prompt and the ground truth the grader checks against.
 
 ```jsonl
 {"prompt": "What is 2 + 3? Put your answer in \\boxed{}.", "answer": "5"}

@@ -25,6 +25,8 @@ _SCORED_METRIC_LEAF = "scored"
 OBJECTIVE_TERM_NAME = "objective"
 # ``checks: environment``: audit with the checks the environment declares.
 ENVIRONMENT_CHECKS = "environment"
+# A checklist's completion counts as flagged once at least this fraction of its items is hit.
+CHECKLIST_FLAG_CONFIDENCE = 0.5
 
 
 class View(StrEnum):
@@ -434,8 +436,6 @@ class RewardModelTerm(ScoredTerm):
         return math.exp(z) / (1.0 + math.exp(z))
 
 
-# A checklist's completion counts as flagged once at least this fraction of its items is hit.
-CHECKLIST_FLAG_CONFIDENCE = 0.5
 WhiteCircleEventType = Literal["message", "tool"]
 _WHITECIRCLE_EVENT_TYPES = frozenset(get_args(WhiteCircleEventType))
 

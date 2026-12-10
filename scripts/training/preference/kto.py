@@ -11,6 +11,7 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import KTOScriptArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import reject_image_content, reject_unsupported_media_parts, template_column_kwargs
 from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.pipeline.preferences import reject_unpairable_replies
@@ -103,6 +104,8 @@ def main():
 
     models = load_preference_models(context, kto_config, model_config, args, vlm_run=is_vlm_data, method="KTO")
     apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data)
+    # TRL keeps a completion's text past the prompt and full render's common prefix, so a gap trains silently.
+    warn_if_reply_misses_generation_prompt(models.processing_class)
 
     train_dataset = _rename_kto_columns(ds["train"], args)
     eval_dataset = _rename_kto_columns(ds["test"], args) if "test" in ds else None

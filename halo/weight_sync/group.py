@@ -86,11 +86,6 @@ class WeightSyncGroup(UpdateStream):
         return list(zip(self._offsets, self._engine_worlds, strict=True))
 
     @property
-    def is_unusable(self) -> bool:
-        """Whether a mid-update failure left every server paused and refusing syncs."""
-        return self._unusable_reason is not None
-
-    @property
     def leader(self) -> WeightSyncClientBase:
         """The client that owns the transport."""
         return self._members[0]
@@ -327,16 +322,10 @@ class WeightSyncGroup(UpdateStream):
         try:
             for member in self._members:
                 declared.append(member.declare_chunk(chunk, final))
-            sent = AsyncCall(partial(self._send_on_leader, chunk), name="the group's broadcast")
+            sent = AsyncCall(partial(self.leader.send_chunk_on_sync_device, chunk), name="the group's broadcast")
             wait_for_calls([*declared, sent], timeout=CHUNK_SYNC_TIMEOUT_S)
         except BaseException as e:
             self._fail_group(e, declared)
-
-    def _send_on_leader(self, chunk: list[tuple[str, torch.Tensor]]) -> None:
-        device = self.leader.sync_device
-        if device is not None and device.type == "cuda":
-            torch.cuda.set_device(device)
-        self.leader.send_chunk(chunk)
 
     def _fail_group(self, error: BaseException, declared: list[AsyncCall]) -> NoReturn:
         """Abort the trainer's half, which frees its kernels but not the servers parked in a receive, mark every server
@@ -371,7 +360,10 @@ class WeightSyncGroup(UpdateStream):
             f"{remedy}{self.leader.chunk_failure_remedy([call.error for call in declared if call.error is not None])}"
         ) from error
 
-    def _mark_unusable(self, why: str = "a sync failed after its first chunk") -> None:
+    def _mark_unusable(
+        self, why: str = "a sync failed after its first chunk", member_state: str | None = None
+    ) -> None:
+        """``member_state`` is what a server not already marked holds, where the chunk count does not say."""
         if self._unusable_reason is not None:
             return
         logger.error(f"Weight-sync group of {len(self._members)} servers is unusable: {why}")
@@ -381,13 +373,29 @@ class WeightSyncGroup(UpdateStream):
             f"PAUSED. RESTART the servers: {', '.join(self._urls)}."
         )
         for member in self._members:
-            member.mark_unusable_after(self._chunks_sent)
+            member.mark_unusable_after(self._chunks_sent, member_state)
 
     def _finish_engine_update(self, tail: list[tuple[str, torch.Tensor]]) -> None:
+        """A server whose close fails holds a load it never finished, and the group cannot sync it alone, so every
+        server is left paused: those whose close ended are marked as holding the whole update."""
         self._transmit_chunk(tail, final=True)
         self.leader.release_send_buffers()
+        outcomes = self._run_on_members(
+            lambda member: member.end_engine_update(flushed=bool(tail), chunks_landed=self._chunks_sent)
+        )
+        failed = [
+            member.base_url for member, (_, error) in zip(self._members, outcomes, strict=True) if error is not None
+        ]
+        if failed:
+            self._mark_unusable(
+                f"its close failed on {', '.join(failed)}",
+                member_state="every chunk of the update, loaded, in a group another server's failed close leaves "
+                "unable to sync",
+            )
         self._require_all(
-            self._run_on_members(lambda member: member.end_engine_update(flushed=bool(tail))), "close its update"
+            outcomes,
+            "close its update",
+            remedy=f" Every server is left PAUSED: RESTART the {self.BACKEND_NAME} servers: {', '.join(self._urls)}.",
         )
 
     def _run_on_members(
@@ -403,8 +411,8 @@ class WeightSyncGroup(UpdateStream):
 
         return map_concurrently(run, self._members if members is None else members)
 
-    def _require_all(self, outcomes: Sequence[tuple[object, Exception | None]], what: str) -> list:
-        """The results of ``outcomes``, or a raise naming each server that failed to ``what``."""
+    def _require_all(self, outcomes: Sequence[tuple[object, Exception | None]], what: str, remedy: str = "") -> list:
+        """The results of ``outcomes``, or a raise naming each server that failed to ``what``, then ``remedy``."""
         failures = [
             f"{member.base_url}: {type(error).__name__}: {error}"
             for member, (_, error) in zip(self._members, outcomes, strict=True)
@@ -413,6 +421,6 @@ class WeightSyncGroup(UpdateStream):
         if failures:
             raise RuntimeError(
                 f"{self.leader.BACKEND_NAME} weight-sync group: {len(failures)}/{len(self._members)} server(s) "
-                f"failed to {what}. {'; '.join(failures)}"
+                f"failed to {what}. {'; '.join(failures)}{remedy}"
             ) from next(error for _, error in outcomes if error is not None)
         return [result for result, _ in outcomes]

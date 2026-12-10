@@ -259,5 +259,40 @@ def test_the_glm5_next_layer_continues_a_legacy_cache_as_it_does_cache(monkeypat
             torch.testing.assert_close(legacy[0], new[0], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("old_name", ["past_key_values", "cache_params"])
+def test_the_deepseek_v4_layer_continues_a_legacy_cache_as_upstream_does_cache(monkeypatch, old_name):
+    """Each layer call a cached continuation makes, replayed through the replacement under each name against upstream's
+    under ``cache``. The replacement hands ``cache`` to the attention beside its ``**kwargs``, and the attention reads
+    only ``cache``, keeping it over ``past_key_values``, so a legacy name left in ``**kwargs`` would drop the cache."""
+    torch.manual_seed(7)
+    model = tiny_family_model(TINY_MOE_FAMILIES["deepseek_v4"]).eval()
+    ids = torch.randint(0, model.config.vocab_size, (1, 24), generator=torch.Generator().manual_seed(5))
+    layers = [module for module in model.modules() if isinstance(module, deepseek_v4_modeling.DeepseekV4DecoderLayer)]
+    calls = {}
+
+    def capture(module, args, kwargs):
+        calls.setdefault(module.layer_idx, (args, {**kwargs, "cache": copy.deepcopy(kwargs["cache"])}))
+
+    with torch.no_grad():
+        cache = model(input_ids=ids[:, :16], use_cache=True).cache
+        handles = [layer.register_forward_pre_hook(capture, with_kwargs=True) for layer in layers]
+        try:
+            model(input_ids=ids[:, 16:], cache=cache, use_cache=True)
+        finally:
+            for handle in handles:
+                handle.remove()
+        assert calls.keys() == {layer.layer_idx for layer in layers}, f"premise: every layer replayed: {calls}"
+        saved = {index: kwargs.pop("cache") for index, (_, kwargs) in calls.items()}
+        assert all(held.get_seq_length(index) == 16 for index, held in saved.items()), "premise: the prefix is cached"
+        stock = {
+            index: layers[index](*args, **kwargs, cache=copy.deepcopy(saved[index]))
+            for index, (args, kwargs) in calls.items()
+        }
+        _forwards_on_eager_kernels(monkeypatch, "deepseek_v4")
+        for index, (args, kwargs) in calls.items():
+            legacy = layers[index](*args, **kwargs, **{old_name: copy.deepcopy(saved[index])})
+            torch.testing.assert_close(legacy, stock[index], rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

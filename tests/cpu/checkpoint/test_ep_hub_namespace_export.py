@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 from transformers.conversion_mapping import get_model_conversion_mapping
-from transformers.core_model_loading import PrefixChange, WeightConverter, WeightRenaming, rename_source_key
+from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 from transformers.integrations.mxfp4 import Mxfp4Dequantize
 from transformers.models.auto.modeling_auto import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
 
@@ -35,7 +35,13 @@ from tests.common.checkpoint_io import loading_problems, safetensors_state_dict,
 from tests.common.ep_stubs import StubEPLayerBase, bare_ep_layer
 from tests.common.models import TINY_STEP3P7_CONFIG
 from tests.common.parallelism import single_process_ep_config
-from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, TinyFamily, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_MOE_FAMILIES,
+    TINY_MOE_VLM_FAMILIES,
+    TinyFamily,
+    save_tiny_hub_checkpoint,
+    tiny_family_model,
+)
 
 FAMILIES: dict[str, TinyFamily] = {**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}
 
@@ -51,19 +57,6 @@ class _Loaded:
     ep_layers: dict[str, EPMoELayerBase]
 
 
-def _write_hub_checkpoint(family: TinyFamily, directory: str) -> None:
-    """transformers drops every ``PrefixChange`` when it saves a config-built model, so a sub-model's own is kept;
-    DeepSeek-V4's root keys keep the ``model.`` prefix."""
-    torch.manual_seed(0)
-    model = tiny_family_model(family).to(torch.bfloat16)
-    model._weight_conversions = [
-        conversion
-        for conversion in get_model_conversion_mapping(model, add_legacy=False)
-        if not (isinstance(conversion, PrefixChange) and not conversion.scope_prefix)
-    ]
-    model.save_pretrained(directory)
-
-
 def _load(family: TinyFamily, directory: str) -> torch.nn.Module:
     return family.load_class.from_pretrained(
         directory, dtype=torch.bfloat16, trust_remote_code=family.trust_remote_code
@@ -73,7 +66,7 @@ def _load(family: TinyFamily, directory: str) -> torch.nn.Module:
 def _loaded(name: str, tmp_path) -> _Loaded:
     family = FAMILIES[name]
     hub_dir, ep_dir = str(tmp_path / "hub"), str(tmp_path / "ep")
-    _write_hub_checkpoint(family, hub_dir)
+    save_tiny_hub_checkpoint(family, hub_dir)
     model = _load(family, hub_dir)
     source = {key: tensor.clone() for key, tensor in model.state_dict().items()}
     apply_ep_layers(model, single_process_ep_config())
@@ -138,7 +131,7 @@ def test_wrapperless_save_writes_the_hub_checkpoint(name, saver, tmp_path):
     """These writers revert the per-expert merges too."""
     family = FAMILIES[name]
     hub_dir, out_dir = str(tmp_path / "hub"), str(tmp_path / "out")
-    _write_hub_checkpoint(family, hub_dir)
+    save_tiny_hub_checkpoint(family, hub_dir)
     model = _load(family, hub_dir)
 
     _WRAPPERLESS_SAVERS[saver](save_context(model), out_dir)
@@ -152,7 +145,7 @@ def test_a_model_without_a_load_record_writes_the_tower_level(name, tmp_path):
     """A lazily loaded or config-built model carries no record, so its save reverts the family's registry mapping."""
     family = FAMILIES[name]
     hub_dir, out_dir = str(tmp_path / "hub"), str(tmp_path / "out")
-    _write_hub_checkpoint(family, hub_dir)
+    save_tiny_hub_checkpoint(family, hub_dir)
     torch.manual_seed(0)
     model = tiny_family_model(family).to(torch.bfloat16)
     assert getattr(model, "_weight_conversions", None) is None, "premise: no load recorded conversions"
@@ -323,7 +316,7 @@ def test_a_dequantizing_load_record_is_not_reverted_as_a_hub_layout(tmp_path):
     registry mapping."""
     family = FAMILIES["gpt_oss"]
     hub_dir, ep_dir = str(tmp_path / "hub"), str(tmp_path / "ep")
-    _write_hub_checkpoint(family, hub_dir)
+    save_tiny_hub_checkpoint(family, hub_dir)
     model = _load(family, hub_dir)
     model._weight_conversions = [
         *model._weight_conversions,
@@ -347,7 +340,7 @@ def test_a_failing_revert_fails_the_save(tmp_path, monkeypatch):
     """Otherwise the chunk lands in the module spelling beside hub-spelled ones."""
     family = FAMILIES["cohere2_vision"]
     hub_dir, ep_dir = str(tmp_path / "hub"), str(tmp_path / "ep")
-    _write_hub_checkpoint(family, hub_dir)
+    save_tiny_hub_checkpoint(family, hub_dir)
     model = _load(family, hub_dir)
     apply_ep_layers(model, single_process_ep_config())
 

@@ -24,8 +24,8 @@ one import line in the family roster.
 
 - EP layers subclass a shared base. A family whose expert-weight layout matches
   an existing one subclasses that instead: Laguna reuses GLM-4's in 21 lines,
-  Qwen3-Next reuses Qwen3.5-MoE's in 25, and Qwen3.8-Flash-Next reuses
-  Qwen3-Next's in 11.
+  Qwen3-Next reuses Qwen3.5-MoE's in 25, and Qwen3.8-Flash-Next and
+  Qwen4 share one layer over Qwen3-Next's in 12.
 - Every other EP layer file is under 90 lines, except Muse Spark's at 92. Inkling 2
   and Muse Spark keep their frozen quantized expert banks in one shared mixin
   (`halo/distributed/expert_parallel/moe_layer/frozen_banks.py`).

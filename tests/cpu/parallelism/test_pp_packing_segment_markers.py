@@ -41,7 +41,12 @@ from tests.common.models import (
     TINY_STEP3P7_CONFIG,
     TINY_STEP3P7_VISION_CONFIG,
 )
-from tests.common.tiny_models import remote_config, unknown_hybrid_config, word_level_tokenizer
+from tests.common.tiny_models import (
+    TINY_QWEN4_MOE_TEXT_CONFIG,
+    remote_config,
+    unknown_hybrid_config,
+    word_level_tokenizer,
+)
 
 _REFUSAL = "packing under pipeline parallelism is refused"
 
@@ -65,6 +70,7 @@ _PP_ROSTER = {
     "Qwen3_5TextModel": (lambda: CONFIG_MAPPING["qwen3_5_text"](**TINY_QWEN35_CONFIG), False),
     "Qwen3_5MoeTextModel": (lambda: CONFIG_MAPPING["qwen3_5_moe_text"](**TINY_QWEN35_MOE_CONFIG), False),
     "Qwen4ExpTextModel": (lambda: CONFIG_MAPPING["qwen4_exp_text"](**TINY_QWEN4_EXP_CONFIG), False),
+    "Qwen4MoeTextModel": (lambda: CONFIG_MAPPING["qwen4_moe_text"](**TINY_QWEN4_MOE_TEXT_CONFIG), False),
     "Glm5NextTextModel": (
         lambda: Glm5NextConfig(text_config=dict(TINY_GLM5_CONFIG), vision_config=dict(TINY_GLM5_VISION_CONFIG)),
         True,

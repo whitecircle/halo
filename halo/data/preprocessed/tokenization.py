@@ -12,6 +12,7 @@ from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from transformers import AutoConfig, PreTrainedTokenizer
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
@@ -390,6 +391,7 @@ def tokenize_vlm_dataset(
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)
+    warn_if_reply_misses_generation_prompt(processor)
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
     tokenize_row = functools.partial(

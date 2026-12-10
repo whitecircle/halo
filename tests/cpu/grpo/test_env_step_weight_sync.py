@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.tensor import Shard, distribute_tensor, init_device_mesh
+from transformers import Qwen4MoeTextConfig
 
 import halo.trainers.grpo.environmental.async_rollouts as async_mod
 import halo.trainers.grpo.rollout.weight_push as weight_push
@@ -229,6 +230,31 @@ def test_a_push_with_no_group_formed_forms_it_on_every_rank_and_sends(tmp_path):
         {"sent": names * 2, "flushes": 2, "closed": False},
     ]
     assert peer["clients"] == [], "a non-forwarding rank built an engine client"
+
+
+def _composite_served_tower(mesh) -> nn.Module:
+    """A Qwen4 text tower's layout, its decoder under ``model.``: vLLM serves the tower inside its composite."""
+    tower = nn.Module()
+    tower.model = _ShardedPolicy(mesh)
+    tower.config = Qwen4MoeTextConfig()
+    return tower
+
+
+def _spelled_push_worker(rank: int, tmp_dir: str) -> None:
+    async_mod.resolve_weight_sync_client = lambda backend: _EngineClient
+    trainer = _trainer_outside_train(rank)
+    trainer.model = _composite_served_tower(init_device_mesh("cpu", (WORLD_SIZE,)))
+    trainer._rollout_backend = "vllm"
+    trainer._sync_weights_to_engine(force=True)
+    with open(os.path.join(tmp_dir, f"rank_{rank}.json"), "w") as fh:
+        json.dump([client.names for client in _EngineClient.BUILT], fh)
+
+
+def test_the_push_spells_a_tower_its_server_holds_inside_the_composite(tmp_path):
+    """Under the tower's own names the update would land in no module of the composite the server loads."""
+    run_gloo_ranks(_spelled_push_worker, WORLD_SIZE, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    sent = json.loads((tmp_path / "rank_0.json").read_text())
+    assert sent == [["model.language_model.layers.0.weight", "model.language_model.layers.1.weight"]]
 
 
 def _failed_formation_worker(rank: int, tmp_dir: str) -> None:
