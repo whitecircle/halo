@@ -62,9 +62,9 @@ def _generate(model, tokenizer, system_message, cases, seeds, decoding):
             {"role": "user", "content": _user_content(case)},
         ]
         rendered = tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt", return_dict=True
         )
-        input_ids = rendered.to(model.device)
+        input_ids = rendered["input_ids"].to(model.device)
         for seed in seeds:
             set_seed(seed)
             torch.manual_seed(seed)
