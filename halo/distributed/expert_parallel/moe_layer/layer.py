@@ -122,11 +122,12 @@ class EPMoELayerBase(
         router.register_forward_pre_hook(agree_router_input, with_kwargs=True)
 
     def __call__(self, *args, **kwargs):
-        """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: every tensor argument becomes the group's
-        first rank's copy before any hook or the forward runs. Partners sum their shares of the experts each picks, so
-        a near tie rounded apart on one partner would give a token shares of two different experts."""
+        """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: the arguments :meth:`_agreed_call_inputs`
+        agrees become the group's first rank's copy before any hook or the forward runs. Partners sum their shares of
+        the experts each picks, so a near tie rounded apart on one partner would give a token shares of two different
+        experts."""
         if self.expert_tp_size > 1:
-            args, kwargs = _agree_call_inputs(args, kwargs, self.expert_tp_group)
+            args, kwargs = self._agreed_call_inputs(args, kwargs)
         return super().__call__(*args, **kwargs)
 
     @classmethod
@@ -154,6 +155,11 @@ class EPMoELayerBase(
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor, **kwargs): ...
+
+    def _agreed_call_inputs(self, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        """COLLECTIVE over the expert-TP group: ``args`` and ``kwargs`` with every tensor the group's first rank's copy.
+        A family whose call also takes values its sibling router computed from an agreed input narrows it."""
+        return _agree_call_inputs(args, kwargs, self.expert_tp_group)
 
     @classmethod
     def _find_experts_container(cls, layer: nn.Module) -> nn.Module:

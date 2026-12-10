@@ -65,16 +65,20 @@ GRAD_CHECKS = (
     "partners_hold_one_router_grad",
     "world_mean_router_grad_matches_the_blocks_on_the_lead_inputs",
 )
-GEMMA4_CHECKS = ("partner_routers_pick_alike", "each_layer_agrees_its_router_input_and_its_experts_arguments_once")
+GEMMA4_CHECKS = (
+    "partner_routers_pick_alike",
+    "partner_routers_weigh_alike",
+    "each_layer_agrees_its_router_input_and_its_experts_hidden_states_once",
+)
 PEFT_CHECKS = (
     "partner_routers_pick_alike",
     "router_is_a_modules_to_save_copy",
     "router_copy_trains",
     "partner_router_copy_grads_alike",
 )
-# Tensor arguments an EP layer call agrees, per family: Gemma 4's router input, then its experts' hidden states, picks
-# and weights.
-AGREED_PER_LAYER = {"qwen4_moe_text": 1, "gemma4_text": 4}
+# Tensors each decoder layer agrees, per family: Gemma 4's router input, then its experts' hidden states, whose picks
+# and weights come from that router.
+AGREED_PER_LAYER = {"qwen4_moe_text": 1, "gemma4_text": 2}
 # (family, layout, reentrant): the reentrant checkpoint every EP mode runs, and the non-reentrant one of a pipeline stage,
 # which composes with pure expert TP only.
 ORDER_CASES = (
@@ -303,15 +307,18 @@ def _gemma4_worker(rank: int, output_dir: str) -> None:
     for decoder in decoders:
         # A second install of an installed agreement adds none.
         decoder.experts.install_sibling_router_agreement(decoder)
-    picked: list[torch.Tensor] = []
-    decoders[0].router.register_forward_hook(lambda m, args, out: picked.append(out[-1].sort(dim=-1).values))
+    routed: list[tuple[torch.Tensor, torch.Tensor]] = []
+    decoders[0].router.register_forward_hook(lambda m, args, out: routed.append((out[1], out[2])))
     with _CollectiveLog() as log, torch.no_grad():
         log.stage = "eval"
         model.eval()(input_ids=ids)
     agreements = sum(event[5].endswith("AgreeAcrossGroup.forward") for event in log.events)
+    (weights, picks), *_ = routed
     result = {
-        "partner_routers_pick_alike": group_max_abs_diff(picked[0]) == 0.0,
-        "each_layer_agrees_its_router_input_and_its_experts_arguments_once": agreements
+        "partner_routers_pick_alike": group_max_abs_diff(picks) == 0.0,
+        # The experts take these as their router returns them, so they must already hold the same bits.
+        "partner_routers_weigh_alike": group_max_abs_diff(weights) == 0.0,
+        "each_layer_agrees_its_router_input_and_its_experts_hidden_states_once": agreements
         == len(decoders) * AGREED_PER_LAYER["gemma4_text"],
     }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
@@ -336,8 +343,9 @@ def _gemma4_peft_worker(rank: int, output_dir: str) -> None:
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
-def _gemma4_experts_worker(rank: int, output_dir: str) -> None:
-    """Gemma 4's EP layer takes the router's picks and weights as arguments, so every tensor argument must agree."""
+def _gemma4_experts_worker(rank: int, output_dir: str, call: str) -> None:
+    """Gemma 4's EP layer agrees its hidden states, positional or by keyword, and takes the picks and weights its
+    hooked router computed from an agreed input as they are: one broadcast a call."""
     torch.manual_seed(SEED)
     decoder = tiny_family_model(TINY_MOE_FAMILIES["gemma4_text"]).float().model.layers[0]
     stock = decoder.experts
@@ -346,19 +354,21 @@ def _gemma4_experts_worker(rank: int, output_dir: str) -> None:
     apply_ep_layers(container, _ep_config("etp"))
     generator = torch.Generator().manual_seed(SEED + 1)
     hidden = torch.randn(TOKENS, decoder.router.proj.in_features, generator=generator)
-    _, weights, picks = decoder.router(hidden)
     with torch.no_grad():
+        _, weights, picks = container.router(hidden)
         expected = stock(hidden, picks, weights)
     if rank == 1:
-        # Every argument differs on the second partner: its hidden states, which weight goes to which pick, and every
-        # weight.
         hidden = hidden + 1e-2 * torch.randn(hidden.shape, generator=generator)
-        picks, weights = picks.flip(-1), weights * 1.01
-    with torch.no_grad():
-        out = container.experts(hidden, picks, weights)
+    with _CollectiveLog() as log, torch.no_grad():
+        if call == "keyword":
+            out = container.experts(hidden_states=hidden, top_k_index=picks, top_k_weights=weights)
+        else:
+            out = container.experts(hidden, picks, weights)
     result = {
         "partners_return_the_same_bits": group_max_abs_diff(out) == 0.0,
         "output_matches_the_experts_on_rank_0_arguments": _close(out, expected),
+        "one_broadcast_of_the_hidden_states": [event[:3] for event in log.events if event[0] == "broadcast"]
+        == [("broadcast", (0, 1), tuple(hidden.shape))],
     }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
@@ -474,12 +484,14 @@ def test_partners_route_one_input_whatever_their_own_copies_round_to(tmp_path, l
             assert result == expected, f"{layout} {family} rank {rank}: {result}"
 
 
-def test_gemma4_experts_agree_every_argument(tmp_path):
-    for rank, result in enumerate(_results(tmp_path, _gemma4_experts_worker, 2)):
+@pytest.mark.parametrize("call", ["positional", "keyword"])
+def test_gemma4_experts_agree_their_hidden_states_alone(tmp_path, call):
+    for rank, result in enumerate(_results(tmp_path, _gemma4_experts_worker, 2, call)):
         assert result == {
             "partners_return_the_same_bits": True,
             "output_matches_the_experts_on_rank_0_arguments": True,
-        }
+            "one_broadcast_of_the_hidden_states": True,
+        }, f"{call} rank {rank}: {result}"
 
 
 def test_partners_of_an_external_router_route_one_input(tmp_path):
