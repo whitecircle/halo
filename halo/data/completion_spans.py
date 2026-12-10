@@ -538,8 +538,8 @@ def find_injected_block(
     """The block the chat template of ``template_owner`` (the tokenizer by default; a VLM run's processor) writes into
     the model's own turn after the stop a tool call ends at, the answer following with no marker: probed on one tool
     round rendered with two answers, the block running from the call span's stop to the answer, its closer its last
-    special token, its head its first token where special. ``None`` where the template renders no tool round, or a
-    terminator or the marker's first token opens another turn between."""
+    special token up to where the round rendered with no answer ends, its head its first token where special. ``None``
+    where the template renders no tool round, or a terminator or the marker's first token opens another turn between."""
     owner = tokenizer if template_owner is None else template_owner
     renders = [
         render_tool_round_probe(owner, {"value": "1"}, with_tools=True, answer=answer) for answer in _PROBE_ANSWERS
@@ -559,6 +559,12 @@ def find_injected_block(
     block = first[stop + 1 : answer_at]
     if any(token in eos_token_ids or token == response_token_ids[0] for token in block):
         return None
+    # What the template writes past the reply opens the answer, as a generation prompt does (Gemma 4's thought
+    # channel under thinking on), so no closer is read from it.
+    reply = render_tool_round_probe(owner, {"value": "1"}, with_tools=True, answer=None)
+    reply_ids = tokenizer(reply, add_special_tokens=False)["input_ids"] if isinstance(reply, str) else []
+    if stop + 1 < len(reply_ids) <= answer_at and first[: len(reply_ids)] == reply_ids:
+        block = first[stop + 1 : len(reply_ids)]
     special = _special_token_ids(tokenizer)
     closer_at = max((k for k, token in enumerate(block) if token in special), default=None)
     if closer_at is None:

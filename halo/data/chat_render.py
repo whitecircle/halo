@@ -157,15 +157,15 @@ def _probe_tool_round(arguments: Any) -> list[dict[str, Any]]:
     ]
 
 
-def render_tool_round_probe(template_owner: Any, arguments: Any, *, with_tools: bool, answer: str = "a") -> str | None:
+def render_tool_round_probe(
+    template_owner: Any, arguments: Any, *, with_tools: bool, answer: str | None = "a"
+) -> str | None:
     """The chat template's text for a user turn, one tool call carrying ``arguments``, its reply and the assistant's
-    ``answer``, declaring the tool under ``with_tools``; ``None`` where it raises. ``template_owner`` is the tokenizer
-    or processor whose template renders the rows."""
-    conversation = [
-        {"role": "user", "content": "q"},
-        *_probe_tool_round(arguments),
-        {"role": "assistant", "content": answer},
-    ]
+    ``answer`` (no turn after the reply under ``None``), declaring the tool under ``with_tools``; ``None`` where it
+    raises. ``template_owner`` is the tokenizer or processor whose template renders the rows."""
+    conversation = [{"role": "user", "content": "q"}, *_probe_tool_round(arguments)]
+    if answer is not None:
+        conversation.append({"role": "assistant", "content": answer})
     return _render_probe(template_owner, conversation, with_tools=with_tools)
 
 

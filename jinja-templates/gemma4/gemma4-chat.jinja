@@ -1,8 +1,10 @@
 {#- Gemma 4 26B-A4B and 31B: their hub template (google/gemma-4-26B-A4B-it at 4d7ae4984b7d, Google's "Canonical Chat
-    Template" of 2026-07-09) for training rows, changed in one place: with thinking off (the default), every model turn
+    Template" of 2026-07-09) for training rows, changed in two places. With thinking off (the default), every model turn
     that carries no reasoning opens with the closed thought channel <|channel>thought\n<channel|>. Their hub template
     writes that channel in its generation prompt only, so a turn it renders for training follows a prefix the model
-    never answers after. The E2B and E4B hub templates write no channel there; those models keep their own template. -#}
+    never answers after. The E2B and E4B hub templates write no channel there; those models keep their own template.
+    And a turn with text beside its calls stays open after their replies, as the generation prompt continues it; the
+    hub closes it there. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -370,7 +372,7 @@
         {%- if ns.prev_message_type == 'tool_call' and not ns_tr_out.flag -%}
             {{- '<|tool_response>' -}}
         {%- elif continues_into_next -%}
-        {%- elif not (ns_tr_out.flag and not has_content and not next_nt.found) -%}
+        {%- elif not (ns_tr_out.flag and not next_nt.found and not (has_content and message.get('tool_responses'))) -%}
             {{- '<turn|>\n' -}}
         {%- endif -%}
 

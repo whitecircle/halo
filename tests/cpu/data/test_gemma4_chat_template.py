@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """Every Gemma 4 chat template Halo ships renders a turn for training after the generation prompt the model answers
 after: a conversation's render up to an assistant turn starts with the generation prompt of the conversation before
-it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history and an image row,
-with thinking off and no turn carrying reasoning, and with thinking on and every turn carrying its reasoning. With
-thinking off, the one render of a whole row starts with every one of its turns' generation prompts too.
-``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on, and with thinking off the
-closed thought channel opens every model turn the hub leaves without one."""
+it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history, a call with text
+beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
+carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
+prompts too. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on, and with
+thinking off the closed thought channel opens every model turn the hub leaves without one; either way it keeps open
+the model turn the hub closes before a generation prompt that continues it."""
 
 import functools
 import re
@@ -38,7 +39,8 @@ TOOLS = [
     }
 ]
 CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
-SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "image")
+CALL_TEXT = "Let me look it up."
+SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
 SWITCHES = ("off", "on", "unset")
 
 
@@ -56,10 +58,11 @@ def _reply(content: str, reasoning: bool, **fields) -> dict:
 def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
     """The row and the template variables it renders with; every assistant turn carries reasoning under
     ``reasoning``."""
+    reply = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
     tool_round = [
         _user("Weather in Paris?"),
         _reply("", reasoning, tool_calls=[CALL]),
-        {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"},
+        reply,
         _reply("It is sunny.", reasoning),
     ]
     rows = {
@@ -68,6 +71,10 @@ def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
         "multi-turn": ([_user("hi"), _reply("ok", reasoning), _user("and then?"), _reply("done", reasoning)], {}),
         "tool-round": (tool_round, {"tools": TOOLS}),
         "tool-round-in-history": ([*tool_round, _user("Thanks."), _reply("Welcome.", reasoning)], {"tools": TOOLS}),
+        "text-beside-call": (
+            [tool_round[0], _reply(CALL_TEXT, reasoning, tool_calls=[CALL]), reply, _reply("It is sunny.", reasoning)],
+            {"tools": TOOLS},
+        ),
         "image": (
             [_user([{"type": "image"}, {"type": "text", "text": "What is this?"}]), _reply("A cat.", reasoning)],
             {},
@@ -135,11 +142,16 @@ def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, swi
     kwargs = {"bos_token": "<bos>", "add_generation_prompt": generation, **extra, **variables}
     theirs = render_template(hub, messages, **kwargs)
     mine = render_template(ours, messages, **kwargs)
-    if reasoning:
-        assert mine == theirs
-        return
-    assert mine == _close_every_model_turn(theirs)
-    assert generation or mine != theirs, "the row renders no model turn the hub leaves open: this case tests nothing"
+    expected = theirs if reasoning else _close_every_model_turn(theirs)
+    if generation and shape == "text-beside-call":
+        # The hub closes the model turn its generation prompt goes on to continue.
+        closed = f"{CALL_TEXT}<turn|>\n"
+        assert closed in expected
+        expected = expected.replace(closed, CALL_TEXT)
+    assert mine == expected
+    assert reasoning or generation or mine != theirs, (
+        "the row renders no model turn the hub leaves open: nothing tested"
+    )
 
 
 def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):
@@ -148,7 +160,9 @@ def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):
     return tokenizer
 
 
-@pytest.mark.parametrize("shape", ["single", "system", "multi-turn", "tool-round", "tool-round-in-history"])
+@pytest.mark.parametrize(
+    "shape", ["single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call"]
+)
 def test_a_text_training_row_starts_with_each_turns_generation_prompt_ids(shape):
     """Through the SFT row path on the real tokenizer, in ids as the trainer reads them: the one row of the whole
     conversation starts with every one of its turns' generation prompts."""

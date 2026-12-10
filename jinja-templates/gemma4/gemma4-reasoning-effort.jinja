@@ -2,9 +2,11 @@
     reasoning effort stated in the system turn. Thinking is on unless enable_thinking is false (the hub defaults
     it off); false drops the <|think|> marker and closes the thought channel in the generation prompt as the hub
     does. A turn renders the reasoning it carries. One carrying none renders no channel, except under false, where
-    every model turn opens with the closed channel the generation prompt wrote before it. Tool spellings are
-    the hub's. Variables: reasoning_effort (the request's top-level field, merged in by the server) and
-    enable_thinking. The line names the level and what it asks for, never a token count. -#}
+    every model turn opens with the closed channel the generation prompt wrote before it, and, with thinking on, as
+    the last turn after a tool response, which opens with the channel that prompt opened, closed. A turn with text
+    beside its calls stays open after their responses, as the generation prompt continues it; the hub closes it
+    there. Tool spellings are the hub's. Variables: reasoning_effort (the request's top-level field, merged in by the
+    server) and enable_thinking. The line names the level and what it asks for, never a token count. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -231,6 +233,7 @@
 {#- Loop through messages -#}
 {%- for message in loop_messages -%}
     {%- if message['role'] != 'tool' -%}
+    {%- set after_tool_response = ns.prev_message_type == 'tool_response' -%}
     {%- set ns.prev_message_type = None -%}
     {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
     {#- Detect continuation using tracked state — O(1) instead of O(n) backward scan -#}
@@ -245,6 +248,8 @@
     {%- if thinking_text -%}
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
     {%- elif not thinking and not continue_same_model_turn and role == 'model' -%}
+        {{- '<|channel>thought\n<channel|>' -}}
+    {%- elif thinking and after_tool_response and loop.last and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
     {%- endif -%}
 
@@ -331,7 +336,6 @@
             {%- endset -%}
 
             {{- captured_content -}}
-            {%- set has_content = captured_content | trim | length > 0 -%}
 
         {#- Forward-scan: find next non-tool message role for continuation detection -#}
         {%- set next_nt = namespace(role=None, found=false) -%}
@@ -353,7 +357,7 @@
         {%- if ns.prev_message_type == 'tool_call' and not ns_tr_out.flag -%}
             {{- '<|tool_response>' -}}
         {%- elif continues_into_next -%}
-        {%- elif not (ns_tr_out.flag and not has_content and not next_nt.found) -%}
+        {%- elif not (ns_tr_out.flag and not next_nt.found) -%}
             {{- '<turn|>\n' -}}
         {%- endif -%}
 
