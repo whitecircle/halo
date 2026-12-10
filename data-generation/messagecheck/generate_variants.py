@@ -26,7 +26,7 @@ from validate_cases import reject_duplicate_keys
 
 HERE = Path(__file__).resolve().parent
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
-MAX_TOKENS = 2000
+MAX_TOKENS = 16000
 TIMEOUT_SECONDS = 120
 
 PROMPT = """You expand a seed scenario for an anti-impersonation training dataset into {count} surface variants.
