@@ -17,7 +17,7 @@ lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v
 
 # --- Dataset ---
 dataset:
-- jamestrichmond/messagecheck-sft@train
+- jamestrichmond/phishinthenet-sft@train
 conversation_field: messages
 assistant_message_template: "<|message_model|>"
 train_on_completions_only: true
@@ -40,7 +40,7 @@ warmup_steps: 16
 num_train_epochs: 2.0
 
 # --- Checkpointing & eval ---
-output_dir: checkpoints/messagecheck-inkling2-mini-lora
+output_dir: checkpoints/phishinthenet-inkling2-mini-lora
 save_total_limit: 2
 eval_strategy: steps
 eval_steps: 50
