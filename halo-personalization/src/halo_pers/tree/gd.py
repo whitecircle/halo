@@ -11,6 +11,40 @@ GD_WARMUP_STEPS = 8
 GD_MAX_LENGTH = 512
 GD_LR = 1e-4
 GD_SEED = 31
+# Halo cw-stb-u*-clean leaf recipe (configs/cw-stb-u-leaf-halo-modal.yaml).
+GD_LORA_ALPHA = 16
+GD_LORA_DROPOUT = 0.05
+GD_ASSISTANT_TEMPLATE = "<|im_start|>assistant\n"
+
+
+def completion_label_ids(
+    tokenizer: Any,
+    text: str,
+    *,
+    max_length: int = GD_MAX_LENGTH,
+    assistant_template: str = GD_ASSISTANT_TEMPLATE,
+) -> tuple[Any, Any]:
+    """``input_ids`` and ``labels`` with prompt tokens masked, matching Halo completion-only SFT."""
+    import torch  # noqa: PLC0415
+
+    enc = tokenizer(text, truncation=True, max_length=max_length, return_tensors="pt")
+    input_ids = enc.input_ids[0]
+    labels = input_ids.clone()
+    template_ids = tokenizer.encode(assistant_template, add_special_tokens=False)
+    if not template_ids:
+        raise ValueError(f"assistant_template encodes empty: {assistant_template!r}")
+    seq = input_ids.tolist()
+    start = None
+    for i in range(len(seq) - len(template_ids) + 1):
+        if seq[i : i + len(template_ids)] == template_ids:
+            start = i
+    if start is None:
+        raise ValueError(
+            f"assistant_template {assistant_template!r} not found in tokenized row "
+            f"(len={len(seq)}); cannot build completion-only labels"
+        )
+    labels[: start + len(template_ids)] = -100
+    return input_ids, labels
 
 
 def sft_texts(train_data: Path | str, tokenizer: Any) -> list[str]:
