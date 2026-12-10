@@ -137,13 +137,39 @@ class Message:
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
 
-def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
-    """Every message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a request
-    grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this."""
+def _shown_turns(messages: Sequence[Message], carry_reasoning: bool) -> list[tuple[Message, bool]]:
+    """The messages the engine reads, each with whether its reasoning is carried. A cut or empty turn that would show
+    nothing (no visible text, no tool call, no carried reasoning) is left out, since a strict chat template (Mistral's)
+    refuses an empty assistant message; a nudge that then follows a user turn joins it, for alternating templates."""
     last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=None)
+    shown: list[tuple[Message, bool]] = []
+    left_out = False
+    for i, message in enumerate(messages):
+        carried = carry_reasoning and i == last
+        if (
+            (message.truncated or message.empty)
+            and not message.content.strip()
+            and not message.tool_calls
+            and not (carried and message.thinking)
+        ):
+            left_out = True
+            continue
+        previous = shown[-1][0] if shown else None
+        if left_out and message.role == "user" and previous is not None and previous.role == "user":
+            shown[-1] = (replace(previous, content=f"{previous.content}\n\n{message.content}"), False)
+        else:
+            shown.append((message, carried))
+        left_out = False
+    return shown
+
+
+def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
+    """Every shown message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a
+    request grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this;
+    the trajectory keeps every turn the view leaves out."""
     return [
-        m if m.thinking is None or (carry_reasoning and i == last) else replace(m, thinking=None)
-        for i, m in enumerate(messages)
+        message if message.thinking is None or carried else replace(message, thinking=None)
+        for message, carried in _shown_turns(messages, carry_reasoning)
     ]
 
 
