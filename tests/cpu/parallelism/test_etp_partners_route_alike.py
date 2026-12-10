@@ -306,7 +306,7 @@ def _gemma4_worker(rank: int, output_dir: str) -> None:
     decoders = model.model.layers
     for decoder in decoders:
         # A second install of an installed agreement adds none.
-        decoder.experts.install_sibling_router_agreement(decoder)
+        decoder.experts.install_sibling_router_agreement(decoder, decoder.experts.expert_tp_group)
     routed: list[tuple[torch.Tensor, torch.Tensor]] = []
     decoders[0].router.register_forward_hook(lambda m, args, out: routed.append((out[1], out[2])))
     with _CollectiveLog() as log, torch.no_grad():

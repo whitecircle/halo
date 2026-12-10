@@ -42,6 +42,21 @@ def _agree_call_inputs(args: tuple, kwargs: dict, group) -> tuple[tuple, dict]:
     return tuple(agreed(value) for value in args), {name: agreed(value) for name, value in kwargs.items()}
 
 
+def install_input_agreement(module: nn.Module, group) -> None:
+    """Hook ``module`` so every tensor argument of its call becomes ``group``'s first rank's copy, a collective over
+    ``group`` at each call; idempotent per group."""
+    if any(getattr(hook, "agreed_group", None) is group for hook in module._forward_pre_hooks.values()):
+        return
+
+    # A closure over the group, not a bound method: PEFT's modules_to_save deep-copies a router with its hooks, and
+    # deepcopy keeps a function whole where it would copy a bound layer and its process groups.
+    def agree_inputs(_module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        return _agree_call_inputs(args, kwargs, group)
+
+    agree_inputs.agreed_group = group
+    module.register_forward_pre_hook(agree_inputs, with_kwargs=True)
+
+
 class EPMoELayerBase(
     EPExpertComputeMixin,
     EPRoutingMixin,
@@ -77,8 +92,8 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
-    # An external router's attribute on the module holding both it and this layer, whose input expert-TP partners agree
-    # on (:meth:`install_sibling_router_agreement`); ``None`` when the router reads this layer's own input.
+    # An external router's attribute on the module holding both it and this layer, whose input expert-TP and attention-TP
+    # partners agree on (:meth:`install_sibling_router_agreement`); ``None`` when the router reads this layer's own input.
     _SIBLING_ROUTER_ATTR: ClassVar[str | None] = None
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
@@ -96,30 +111,20 @@ class EPMoELayerBase(
         self._finalize_expert_init()
         self._log_init_summary(*self._init_summary_extras(original_layer))
 
-    def install_sibling_router_agreement(self, parent: nn.Module) -> None:
-        """Under expert TP, hook the router ``_SIBLING_ROUTER_ATTR`` names on ``parent`` so its partners decide on the
-        group's first rank's input, as :meth:`__call__` makes a router inside the layer do; idempotent, and a no-op at
-        ``expert_tp_size == 1`` or for a router inside the layer. Raises if ``parent`` holds no such module."""
-        if self.expert_tp_size <= 1 or self._SIBLING_ROUTER_ATTR is None:
+    def install_sibling_router_agreement(self, parent: nn.Module, group) -> None:
+        """Hook the router ``_SIBLING_ROUTER_ATTR`` names on ``parent`` so the ranks of ``group`` decide on its first
+        rank's input, as the layer's own input is agreed; idempotent, and a no-op for a router inside the layer. Raises
+        if ``parent`` holds no such module."""
+        if self._SIBLING_ROUTER_ATTR is None:
             return
         router = getattr(parent, self._SIBLING_ROUTER_ATTR, None)
         if not isinstance(router, nn.Module):
             raise AttributeError(
                 f"{type(self).__name__} declares its router as the sibling '{self._SIBLING_ROUTER_ATTR}', but "
-                f"{type(parent).__name__} holds no such module: expert-TP partners would route on their own inputs "
-                f"and sum shares of different experts. Update _SIBLING_ROUTER_ATTR to the family's router attribute."
+                f"{type(parent).__name__} holds no such module: partners would route on their own inputs. Update "
+                f"_SIBLING_ROUTER_ATTR to the family's router attribute."
             )
-        group = self.expert_tp_group
-        if any(getattr(hook, "agreed_group", None) is group for hook in router._forward_pre_hooks.values()):
-            return
-
-        # A closure over the group, not a method of this layer: PEFT's modules_to_save deep-copies the router with its
-        # hooks, and deepcopy keeps a function whole where it would copy a bound layer and its process groups.
-        def agree_router_input(_router: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-            return _agree_call_inputs(args, kwargs, group)
-
-        agree_router_input.agreed_group = group
-        router.register_forward_pre_hook(agree_router_input, with_kwargs=True)
+        install_input_agreement(router, group)
 
     def __call__(self, *args, **kwargs):
         """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: the arguments :meth:`_agreed_call_inputs`

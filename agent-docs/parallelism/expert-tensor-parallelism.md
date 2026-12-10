@@ -263,7 +263,7 @@ Qwen3.8-Flash-Next (Gated DeltaNet), GLM-5 Next and Ling 3.0 (Kimi Delta Attenti
 Ring-mini-linear-2.0 (Lightning Attention-2). Under pure ETP, EP+ETP and ETP in PP stages the agreement
 ([Forward path](#forward-path)) keeps such a split at rounding level: every MoE layer routes, and returns
 its output, alike on the partners, their residual streams differ only by rounding, and their gradients
-are averaged as any replica's are. Attention TP has no such agreement
+are averaged as any replica's are. Attention TP and EP+TP agree each MoE block's input the same way
 ([Identical-input requirement](tensor-parallelism.md#identical-input-requirement)).
 
 ## Troubleshooting

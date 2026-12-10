@@ -177,11 +177,16 @@ calls it nowhere.
 
 Identical inputs do not make identical activations on Qwen3.5/3.6 MoE, the one TP-capable family that
 runs fla ahead of a router: its GatedDeltaNet layers run whole on every TP rank, on fla kernels each rank
-tunes for itself, so a router near a tie can send a token to other experts on one TP partner. Each
-partner keeps its own route, and the next sharded attention sums heads computed from the two versions of
-that token. Expert TP agrees its partners' router inputs; attention TP and EP+TP do not, so a key tuned
-cold exposes them as [Expert Tensor Parallelism → Limitations](expert-tensor-parallelism.md#limitations)
-describes.
+tunes for itself, and two configs can round an output apart in the last bit
+([Expert Tensor Parallelism → Limitations](expert-tensor-parallelism.md#limitations) says when). A router
+near a tie would then send a token to other experts on one partner, and the next sharded attention would
+sum heads computed from the two versions of that token. So both MoE TP loads, pure TP and EP+TP, end with
+`install_moe_input_agreement`: every MoE block, an EP layer or HF's block, and any router an EP layer
+names beside it, takes the TP group's first rank's copy of its input (`AgreeAcrossGroup`, a broadcast in
+forward and the identity in backward) before its router reads it, in every forward, a checkpoint's
+recompute and the no-grad passes included. Every partner then picks the same experts for every token,
+and the partners' residual streams differ by rounding only. Each MoE layer broadcasts one
+`[tokens, hidden]` tensor per forward.
 
 ## Local-shard linears
 
