@@ -33,6 +33,21 @@ def _load_cases(set_name):
     return doc["cases"]
 
 
+def _stop_ids(tokenizer):
+    """Resolve pad/eos for a tokenizer that names neither, as Inkling-2-Mini's does."""
+    eos = tokenizer.eos_token_id
+    if eos is None:
+        for candidate in ("<|end_message|>", "<|end|>", "<|endoftext|>"):
+            token_id = tokenizer.convert_tokens_to_ids(candidate)
+            if token_id is not None and token_id >= 0:
+                eos = token_id
+                break
+    if eos is None:
+        raise ValueError("tokenizer names no eos token and no known terminator")
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos
+    return {"pad": pad, "eos": eos}
+
+
 def _user_content(case):
     return f"case_id: {case['case_id']}\n\n{case['message']}"
 
@@ -61,7 +76,8 @@ def _generate(model, tokenizer, system_message, cases, seeds, decoding):
                 top_p=decoding["top_p"],
                 top_k=decoding["top_k"],
                 max_new_tokens=decoding["max_new_tokens"],
-                pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                pad_token_id=_stop_ids(tokenizer)["pad"],
+                eos_token_id=_stop_ids(tokenizer)["eos"],
             )
             completion = tokenizer.decode(output_ids[0, input_ids.shape[1] :], skip_special_tokens=True)
             yield {
