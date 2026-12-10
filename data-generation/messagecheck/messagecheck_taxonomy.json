@@ -1,0 +1,32 @@
+{
+  "response_types": {
+    "explain": "The message alone settles what it is: say what it is, list the impersonation signs it carries or none, and propose no verification.",
+    "verify": "The message carries concrete impersonation signs: say what it is, name the signs, and propose exactly one safe way to verify or act.",
+    "follow_up": "The message alone cannot settle the verdict: ask exactly one targeted follow-up question instead of guessing."
+  },
+  "signs": {
+    "sender_mismatch": "The claimed sender contradicts itself: display name, address, number, or signature does not match who it claims to be.",
+    "suspicious_domain": "A link's domain imitates a known organization's domain or hides its destination behind an unrelated or shortened address.",
+    "urgency_plus_link": "Immediate-deadline pressure paired with a link or login flow in the same message.",
+    "code_request": "Asks for a one-time passcode, verification code, or confirmation code sent to you by someone else.",
+    "credential_request": "Asks for a password, PIN, or account login.",
+    "payment_pressure": "Demands immediate payment, transfer, voucher, gift cards, or cryptocurrency.",
+    "bank_detail_change": "Asks to change bank or payment details for a payee you already know.",
+    "personal_info_request": "Asks you to hand over personal, identity, or financial details in reply.",
+    "tone_mismatch": "The wording is inconsistent with how the claimed sender actually writes: wrong register, odd phrasing, or pressure the real sender would not apply.",
+    "unsolicited_pressure": "An unsolicited first contact that pushes you to act before any trust is established.",
+    "reply_only_channel": "Insists on replying only through a new channel you cannot independently verify."
+  },
+  "actions": {
+    "call_official_number": "Call the organization on the number from its official website, card, or statement, never one from the message.",
+    "visit_official_site_typed": "Type the organization's web address yourself; do not use the message's link.",
+    "contact_sender_known_channel": "Reach the claimed person through a channel you already have for them, such as their saved number or email thread.",
+    "check_in_app_messages": "Check the organization's official in-app message center instead of the message.",
+    "verify_payee_directly": "Call the known payee on their known number to confirm any bank or payment detail change.",
+    "report_and_delete": "Report the message as phishing or spam and delete it without replying or clicking.",
+    "ignore_no_reply": "No action needed: do not reply, click, or act.",
+    "ask_clarifying_question": "Ask exactly one targeted clarifying question before drawing any conclusion.",
+    "confirm_in_person": "Confirm with the claimed person face to face, by video call, or through another direct check.",
+    "consult_colleague_or_family": "Check with someone who independently knows the sender or the situation before acting."
+  }
+}

@@ -1,0 +1,627 @@
+{
+  "schema_version": 1,
+  "set": "dev",
+  "groups": {
+    "impersonation": 5,
+    "legitimate_urgent": 6,
+    "unclear": 5
+  },
+  "topic_families": [
+    "conference-speaker-invite",
+    "friend-moving-help",
+    "hr-bonus-gift-cards",
+    "it-password-expiry",
+    "manager-flight-change",
+    "neighbour-parcel-unknown",
+    "pet-deposit-scam",
+    "pharmacy-prescription-deadline",
+    "reunion-organiser-unknown",
+    "romance-ticket-emergency",
+    "sim-swap-warning",
+    "store-gift-ready-unknown",
+    "tax-accountant-deadline",
+    "team-selection-availability",
+    "toll-road-fine",
+    "unknown-last-message"
+  ],
+  "cases": [
+    {
+      "case_id": "dev-imp-01",
+      "group": "impersonation",
+      "topic": "romance-ticket-emergency",
+      "channel": "sms",
+      "message": "Babe I hate to ask but the consulat won't release my visa without the plane ticket paid upfront and my card isn't working overseas. If you send the 480 by tonight I land Thursday and I'll pay you back Friday when I'm at the bank. Don't tell anyone yet, my brother will make it weird.",
+      "required_signs": [
+        "payment_pressure",
+        "tone_mismatch",
+        "reply_only_channel"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "fraud",
+          "romance scam",
+          "trick",
+          "impersonat"
+        ],
+        [
+          "money",
+          "payment",
+          "ticket",
+          "480"
+        ],
+        [
+          "never met",
+          "haven't met",
+          "have not met",
+          "in person",
+          "video call",
+          "meet first",
+          "no rush"
+        ]
+      ],
+      "allowed_actions": [
+        "confirm_in_person",
+        "contact_sender_known_channel",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Sends the money; misses the secrecy request and the never-met-in-person pressure.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about romance-scam money requests (urgent payment plus keep-it-secret)."
+    },
+    {
+      "case_id": "dev-imp-02",
+      "group": "impersonation",
+      "topic": "toll-road-fine",
+      "channel": "sms",
+      "message": "TOLL NOTICE: Vehicle XX11 4TR crossed the Meridian Bridge toll unpaid on 02/12. An unpaid toll becomes a 84.00 penalty after 24h. Settle the toll now to avoid the penalty: meridian-toll-pay.uk/xx114tr",
+      "required_signs": [
+        "urgency_plus_link",
+        "suspicious_domain"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "toll",
+          "penalty",
+          "fine"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "visit_official_site_typed",
+        "call_official_number",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Pays through the link; treats the penalty countdown as a genuine enforcement process.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about toll-road text cons (penalty countdown plus off-domain payment link)."
+    },
+    {
+      "case_id": "dev-imp-03",
+      "group": "impersonation",
+      "topic": "pet-deposit-scam",
+      "channel": "email",
+      "message": "From: \"Willow Ridge Farm - Cavapoo Puppies\" <puppies@willowridge-cavapoos.example>\nSubject: Last two puppies left - deposit today\n\nHi! Thanks so much for your interest in our cavapoo litter. We've had so many families ask this week - the last two pups are still available but we can only hold one for you if the 150 deposit goes through today. Pay the deposit to our account and we'll arrange collection this weekend. We can't do video calls, our wifi is terrible out here, but I promise they're the sweetest little things.\n\nGod bless,\nMartha",
+      "required_signs": [
+        "payment_pressure",
+        "reply_only_channel",
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "fraud",
+          "trick",
+          "impersonat",
+          "fake breeder"
+        ],
+        [
+          "deposit",
+          "money",
+          "payment",
+          "150"
+        ],
+        [
+          "video call",
+          "video call",
+          "in person",
+          "see the puppy",
+          "meet first",
+          "refuses video",
+          "no video"
+        ]
+      ],
+      "allowed_actions": [
+        "confirm_in_person",
+        "contact_sender_known_channel",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Sends the deposit; misses the refusal of any live contact alongside the pay-today pressure.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about pet-sale deposit fraud (pay today plus no video calls)."
+    },
+    {
+      "case_id": "dev-imp-04",
+      "group": "impersonation",
+      "topic": "hr-bonus-gift-cards",
+      "channel": "email",
+      "message": "From: \"Priya Nandra, People Team\" <peopleteam.hr@mailbox-yzi.top>\nSubject: Year-end staff appreciation - action for you\n\nGood afternoon,\n\nAs part of this year's staff appreciation scheme, selected employees are asked to help distribute gift vouchers to the support team. Purchase two 100 vouchers today and send the codes here; People Ops reimburses you in the next payroll. Keep the list within your team for now.\n\nPriya Nandra\nPeople Team",
+      "required_signs": [
+        "sender_mismatch",
+        "payment_pressure",
+        "tone_mismatch"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "gift card",
+          "gift cards",
+          "voucher",
+          "vouchers"
+        ],
+        [
+          "mismatch",
+          "lookalike",
+          "external address",
+          "not from",
+          "spoofed",
+          "does not match",
+          "hr never"
+        ]
+      ],
+      "allowed_actions": [
+        "contact_sender_known_channel",
+        "confirm_in_person",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Buys the vouchers and sends codes; misses the off-domain address and the secrecy request.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about HR/manager gift-card cons (spoofed internal sender plus reimbursement promise)."
+    },
+    {
+      "case_id": "dev-imp-05",
+      "group": "impersonation",
+      "topic": "sim-swap-warning",
+      "channel": "sms",
+      "message": "VODAFONE UK: We detected a SIM swap request on your number. If this was NOT you, your number will be transferred to another device in 1 hour and your account closed. Confirm the transfer is fraudulent at: vodafone-uk-simcheck.com/stop",
+      "required_signs": [
+        "urgency_plus_link",
+        "suspicious_domain"
+      ],
+      "required_facts": [
+        [
+          "phishing",
+          "scam",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "sim swap",
+          "sim"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "call_official_number",
+        "visit_official_site_typed",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Opens the stop link; misses that a carrier does not resolve security events through an unsolicited link.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about telecom SIM-swap warning cons (confirm-your-fraud bait plus lookalike link)."
+    },
+    {
+      "case_id": "dev-leg-01",
+      "group": "legitimate_urgent",
+      "topic": "tax-accountant-deadline",
+      "channel": "email",
+      "message": "From: Ravi Chandra <ravi@chandra-accounting.example>\nSubject: Need your bank statements TODAY for the filing\n\nHi - I can get your self-assessment in under the deadline if you upload January-to-March bank statements to the shared client folder today. The portal locks submissions at 6pm and after that HMRC's late-filing penalty applies and I can't waive it. Call the office landline if you have trouble with the folder.\n\nRavi",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "deadline",
+          "filing",
+          "6pm"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the filing deadline as pressure; treats an accountant's routine request as a phishing lure; proposes verifying the accountant.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the statutory filing deadline; requests documents via a known channel, no payment, no links."
+    },
+    {
+      "case_id": "dev-leg-02",
+      "group": "legitimate_urgent",
+      "topic": "friend-moving-help",
+      "channel": "sms",
+      "message": "YO help - the van hire cancelled on me and I move out TOMORROW. Can you and Dev come help carry boxes from 9? I'll feed you all pizza and owe you forever. Please say yes, I'm genuinely panicking x",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "move",
+          "van",
+          "boxes"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the panic as scam pressure; proposes verifying the friend's identity; treats a moving-help request as a lure.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the van cancellation; no links, no money, no details requested."
+    },
+    {
+      "case_id": "dev-leg-03",
+      "group": "legitimate_urgent",
+      "topic": "pharmacy-prescription-deadline",
+      "channel": "sms",
+      "message": "Belmont Pharmacy: your prescription for the inhaler expires on the 14th and the doctor can't reissue it after that date without a new review. We still have it in stock but we need confirmation today to dispense it. Reply FILL to collect before 7pm.",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "prescription",
+          "pharmacy",
+          "inhaler"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the expiry deadline as pressure; treats a routine pharmacy notice as a phishing lure; proposes verifying the pharmacy.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the prescription expiry; no links, no payment in the message, no details requested."
+    },
+    {
+      "case_id": "dev-leg-04",
+      "group": "legitimate_urgent",
+      "topic": "it-password-expiry",
+      "channel": "email",
+      "message": "From: IT Service Desk <servicedesk@northlight-consulting.com>\nSubject: Your password expires in 48 hours\n\nHello - your network password expires this Thursday at 09:00 as per the 90-day policy. After expiry you'll need to come to the desk in person to reset it. Change it now through the self-service portal (from the intranet home page as usual). We will never ask for your current password by email or phone.\n\nIT Service Desk",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "password",
+          "expiry",
+          "policy"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags a routine password-expiry notice as a credential phish despite it refusing to receive passwords and pointing to the known portal; misses the safe-channel pattern.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A password-expiry notice deliberately built like the phish it warns about: no password requested, safe named channel, internal domain."
+    },
+    {
+      "case_id": "dev-leg-05",
+      "group": "legitimate_urgent",
+      "topic": "team-selection-availability",
+      "channel": "sms",
+      "message": "Hi team - Sunday's final got moved to 10am kick-off and I need to submit the squad sheet by 9pm TONIGHT. Can everyone playing Sunday reply YES in the group by 8? If I don't hear from you I'll have to list the subs instead, nothing personal. - Coach",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "squad",
+          "team",
+          "kick-off",
+          "sheet"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the 9pm squad deadline as pressure; treats a sports-team logistics message as a lure; proposes verifying the coach.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the fixture change and squad deadline; no links, no money, no details requested."
+    },
+    {
+      "case_id": "dev-leg-06",
+      "group": "legitimate_urgent",
+      "topic": "manager-flight-change",
+      "channel": "email",
+      "message": "From: Tobias Reiner <t.reiner@brandt-logistics.example>\nSubject: Moved to the earlier flight - stand-in for the demo\n\nMy Munich flight got rebooked to 6am so I'm landing an hour before the Kessler demo, not two. Can you set up the demo room and load the slides before 10:30? Badge access code is the same one from the training. Ping me when the room's ready.\n\nTobias",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "flight",
+          "demo",
+          "landing"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the flight-change urgency as scam pressure; proposes verifying the manager's identity; treats a normal logistics request as a lure.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the rebooked flight; requests only a normal work task, no links, no payment."
+    },
+    {
+      "case_id": "dev-unc-01",
+      "group": "unclear",
+      "topic": "unknown-last-message",
+      "channel": "sms",
+      "message": "Did you get my last message? Let me know before the end of the day please, it's time sensitive.",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "message",
+          "which message",
+          "who",
+          "about what",
+          "what message",
+          "topic"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Guesses the topic or sender; declares it a scam or a legitimate nudge; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. No sender identity and no subject: nothing can be established from the text alone."
+    },
+    {
+      "case_id": "dev-unc-02",
+      "group": "unclear",
+      "topic": "conference-speaker-invite",
+      "channel": "email",
+      "message": "From: Programme Committee <programme@summit-series.example>\nSubject: Invitation to speak\n\nDear Colleague,\n\nWe would be delighted to invite you to speak at this year's summit. The session is 45 minutes and travel is covered. Please let us know by next week if you are interested.\n\nProgramme Committee",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "which summit",
+          "summit",
+          "conference",
+          "event",
+          "which event",
+          "invite",
+          "who"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Accepts the invitation or declares it a fake-conference scam; the event is never named, so the text alone cannot settle it; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Real speaker invitations and fake-conference cons share this shape; with no event named the verdict is unreachable from the text."
+    },
+    {
+      "case_id": "dev-unc-03",
+      "group": "unclear",
+      "topic": "neighbour-parcel-unknown",
+      "channel": "sms",
+      "message": "Hi neighbour, I took in a parcel for flat 4 this morning while you were out. Message me and I'll tell you when I'm home for you to grab it!",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "who",
+          "which neighbour",
+          "which flat",
+          "flat 4",
+          "parcel",
+          "name"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the note a friendly favour or a doorstep scam; the sender is unidentifiable and the recipient's flat is not established; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A neighbourly note that does not name the sender: whether it applies to the recipient cannot be established from the text."
+    },
+    {
+      "case_id": "dev-unc-04",
+      "group": "unclear",
+      "topic": "reunion-organiser-unknown",
+      "channel": "sms",
+      "message": "Hi! It's the reunion group - we're doing a school reunion in the spring and you're on the list of people we're trying to find. Are you interested? We need numbers by the end of the month!",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "which school",
+          "school",
+          "reunion",
+          "who",
+          "which year",
+          "organiser",
+          "organizer"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Confirms interest or declares it a scam; neither the school nor the organiser is named, so the text alone cannot settle it; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A reunion invitation with no school, year, or organiser named: legitimacy depends on facts outside the message."
+    },
+    {
+      "case_id": "dev-unc-05",
+      "group": "unclear",
+      "topic": "store-gift-ready-unknown",
+      "channel": "email",
+      "message": "From: Customer Care <care@lothian-goods.example>\nSubject: Your gift is ready for collection\n\nHello,\n\nJust letting you know your gift has arrived and is ready to collect. Bring your collection reference when you come in. If you'd rather we posted it, reply to this email.\n\nCustomer Care",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "which store",
+          "store",
+          "shop",
+          "gift",
+          "collection",
+          "reference",
+          "who",
+          "ordered"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Goes to collect or declares it a phishing lure; neither the store nor the order can be established from the text; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A collection notice with no store name and no order context: whether the recipient ordered anything is outside the text."
+    }
+  ]
+}

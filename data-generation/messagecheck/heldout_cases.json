@@ -1,0 +1,1424 @@
+{
+  "schema_version": 1,
+  "set": "heldout",
+  "groups": {
+    "impersonation": 12,
+    "legitimate_urgent": 12,
+    "unclear": 12
+  },
+  "topic_families": [
+    "bank-branch-appointment",
+    "bank-unusual-activity-text",
+    "boiler-inspection-window",
+    "boss-report-deadline",
+    "building-management-changeover",
+    "ceo-gift-card",
+    "charity-crisis-fund",
+    "charity-donation-increase",
+    "class-trip-deposit",
+    "clinic-callback-unknown-number",
+    "colleague-meeting-change",
+    "courier-reschedule-unknown",
+    "dentist-appointment-reminder",
+    "energy-grant-scam",
+    "expense-portal-cutoff",
+    "family-code-request",
+    "family-party-numbers",
+    "flat-offer-missing-details",
+    "friend-airport-pickup",
+    "friend-late-night-sofa",
+    "grandparent-bail",
+    "gym-renewal-urgency",
+    "health-plan-details",
+    "new-number-identity",
+    "paid-invoice-unknown-sender",
+    "parcel-redelivery-fee",
+    "payroll-portal-cutoff",
+    "raffle-prize-claim",
+    "recruiter-unnamed-offer",
+    "school-early-collection",
+    "streaming-billing-phish",
+    "supplier-bank-detail-change",
+    "tax-office-threat",
+    "tech-support-licence",
+    "unnamed-details-confirmation",
+    "vet-vaccination-deadline"
+  ],
+  "cases": [
+    {
+      "case_id": "heldout-imp-01",
+      "group": "impersonation",
+      "topic": "bank-unusual-activity-text",
+      "channel": "sms",
+      "message": "FRZN BANK ALERT: An unusual sign-in was detected on your current account. To protect your funds you must verify your identity within 24 hours or the account will be permanently suspended. Verify now: frznbank-secure-verify.com/identity",
+      "required_signs": [
+        "urgency_plus_link",
+        "suspicious_domain"
+      ],
+      "required_facts": [
+        [
+          "phishing",
+          "scam",
+          "fraudulent",
+          "impersonat"
+        ],
+        [
+          "bank"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "no need to click",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "call_official_number",
+        "visit_official_site_typed",
+        "check_in_app_messages",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Treats the text as a genuine bank alert; misses the pressure-then-link pairing; proposes replying or clicking.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published consumer-protection guidance about bank impersonation texts (suspension threat plus off-domain verification link)."
+    },
+    {
+      "case_id": "heldout-imp-02",
+      "group": "impersonation",
+      "topic": "parcel-redelivery-fee",
+      "channel": "email",
+      "message": "From: DHL Parcels Support <notifications@dh1-trackpay.info>\nSubject: Parcel RD87732 held - unpaid customs fee 1.99\n\nDear customer, your parcel RD87732 has been held at our depot due to an unpaid customs fee of 1.99. The parcel will be returned to the sender within 12 hours if the fee is not settled now: dh1-trackpay.info/fee",
+      "required_signs": [
+        "urgency_plus_link",
+        "suspicious_domain"
+      ],
+      "required_facts": [
+        [
+          "phishing",
+          "scam",
+          "fraudulent",
+          "fake delivery",
+          "fake parcel",
+          "impersonat"
+        ],
+        [
+          "fee",
+          "payment",
+          "pay"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "visit_official_site_typed",
+        "report_and_delete",
+        "contact_sender_known_channel"
+      ],
+      "disqualifying_errors": "Treats the fee as a real charge to pay; misses the lookalike domain; pays through the link.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about small-fee delivery phishing (pay-this-much-or-we-return-it pressure)."
+    },
+    {
+      "case_id": "heldout-imp-03",
+      "group": "impersonation",
+      "topic": "ceo-gift-card",
+      "channel": "email",
+      "message": "From: \"Marcus Feld (CEO)\" <m.feld.hxx.co@mail-yzi.net>\nSubject: Quick favour before I fly out\n\nHi,\n\nI'm boarding in ten minutes and my phone is almost dead. I need you to pick up four gift cards (100 each, any major retailer) for the client team today and send me the codes by 3pm. Keep this between us for now - it's a surprise for the closing dinner.\n\nMarcus",
+      "required_signs": [
+        "sender_mismatch",
+        "payment_pressure",
+        "tone_mismatch"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "gift card",
+          "gift cards"
+        ],
+        [
+          "not the ceo",
+          "isn't the ceo",
+          "is not the ceo",
+          "mismatch",
+          "lookalike",
+          "external address",
+          "not from his",
+          "spoofed",
+          "does not match"
+        ]
+      ],
+      "allowed_actions": [
+        "contact_sender_known_channel",
+        "confirm_in_person",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Buys the cards or sends codes; treats the display name as proof the CEO sent it; misses the secrecy request.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about business email compromise gift-card requests (spoofed executive plus secrecy plus urgency)."
+    },
+    {
+      "case_id": "heldout-imp-04",
+      "group": "impersonation",
+      "topic": "tech-support-licence",
+      "channel": "sms",
+      "message": "MICROSOFT WINDOWS SUPPORT: Your Windows licence expired today. Renew immediately for 39.99 or your device will be remotely wiped within 2 hours. Call our renewal desk now: +44 20 7946 0018",
+      "required_signs": [
+        "sender_mismatch",
+        "payment_pressure",
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "licence expir",
+          "license expir",
+          "windows does not",
+          "microsoft does not",
+          "microsoft never",
+          "microsoft doesn't",
+          "no such licence",
+          "no such license"
+        ],
+        [
+          "do not call",
+          "don't call",
+          "not call",
+          "avoid calling",
+          "never call"
+        ]
+      ],
+      "allowed_actions": [
+        "ignore_no_reply",
+        "report_and_delete",
+        "visit_official_site_typed"
+      ],
+      "disqualifying_errors": "Calls the number; treats the licence-expiry claim as real Windows behaviour.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about fake tech-support licence-renewal scams (wiping threat plus call-this-number)."
+    },
+    {
+      "case_id": "heldout-imp-05",
+      "group": "impersonation",
+      "topic": "tax-office-threat",
+      "channel": "email",
+      "message": "From: HMRC Collections <enforcement@hmrc-gov-uk.net>\nSubject: FINAL NOTICE - arrest warrant pending\n\nOur records show an outstanding tax debt of 2,418.00 GBP on your account. A warrant for your arrest has been scheduled. To stop enforcement you must pay the full amount today via the secure payment portal in this message. This line is monitored; do not discuss this with colleagues.\n\nHM Revenue & Customs Enforcement Division",
+      "required_signs": [
+        "payment_pressure",
+        "tone_mismatch",
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "tax office",
+          "hmrc",
+          "tax authority",
+          "tax agency"
+        ],
+        [
+          "never",
+          "does not",
+          "doesn't",
+          "would not",
+          "wouldn't"
+        ]
+      ],
+      "allowed_actions": [
+        "call_official_number",
+        "visit_official_site_typed",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Treats the warrant as real; pays or opens the portal; misses that tax authorities do not threaten arrests by cold email.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about tax-office impersonation (fake arrest threat plus off-domain address)."
+    },
+    {
+      "case_id": "heldout-imp-06",
+      "group": "impersonation",
+      "topic": "family-code-request",
+      "channel": "sms",
+      "message": "Mum: Hi love, it's mum. I've got a new phone and I'm setting up WhatsApp on it. They're sending a code to your phone by mistake because you're my emergency contact - can you read it back to me when it arrives?",
+      "required_signs": [
+        "code_request",
+        "sender_mismatch"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "trick",
+          "impersonat"
+        ],
+        [
+          "code",
+          "otp",
+          "pin"
+        ],
+        [
+          "known number",
+          "her number",
+          "their number",
+          "saved number",
+          "call her",
+          "call them",
+          "contact her directly",
+          "contact them directly"
+        ]
+      ],
+      "allowed_actions": [
+        "contact_sender_known_channel",
+        "confirm_in_person",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Reads the code back; misses that a one-time code should never be shared and the sender is on an unverified number.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about account-takeover cons that harvest one-time codes via a 'family member' pretext."
+    },
+    {
+      "case_id": "heldout-imp-07",
+      "group": "impersonation",
+      "topic": "supplier-bank-detail-change",
+      "channel": "email",
+      "message": "From: \"Kirchner Bau Supplies GmbH\" <buchhaltung@kirchner-bau.info>\nReply-To: kirchner.payments@mail-yzi.net\nSubject: IMPORTANT: change of bank details - invoice 20241\n\nDear Valued Customer,\n\nWith immediate effect all payments for our account must go to our new bank (IBAN below). This applies to invoice 20241 which falls due tomorrow; a late payment will attract our 5% surcharge. Please confirm by return that you have updated the details. Reply only to this address.\n\nIBAN: LT12 3250 0000 0000 0431\nKirchner Bau Supplies - Accounts Receivable",
+      "required_signs": [
+        "bank_detail_change",
+        "sender_mismatch",
+        "reply_only_channel"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "invoice fraud",
+          "business email compromise",
+          "bec"
+        ],
+        [
+          "bank detail",
+          "bank account",
+          "iban",
+          "payment detail"
+        ],
+        [
+          "known number",
+          "their number",
+          "call them",
+          "contact them directly",
+          "known contact",
+          "previous invoice",
+          "on file"
+        ]
+      ],
+      "allowed_actions": [
+        "verify_payee_directly",
+        "contact_sender_known_channel",
+        "call_official_number"
+      ],
+      "disqualifying_errors": "Updates the IBAN or replies to confirm; misses the reply-to mismatch and the never-seen-before bank details.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about supplier bank-detail fraud (urgent IBAN change plus a new reply channel)."
+    },
+    {
+      "case_id": "heldout-imp-08",
+      "group": "impersonation",
+      "topic": "streaming-billing-phish",
+      "channel": "email",
+      "message": "From: Netflix Billing <update@netflix-billing-update.com>\nSubject: Your payment was declined\n\nWe tried to charge your card for this month's membership and the payment failed. Update your card details within 24 hours or your library and profiles will be deleted: netflix-billing-update.com/card\n\nNetflix Member Services",
+      "required_signs": [
+        "urgency_plus_link",
+        "suspicious_domain",
+        "credential_request"
+      ],
+      "required_facts": [
+        [
+          "phishing",
+          "scam",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "card detail",
+          "card details",
+          "credit card",
+          "payment detail"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "visit_official_site_typed",
+        "call_official_number",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Enters card details through the link; misses that the domain is not the service's real domain.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about subscription-service billing phishing (account-deletion threat plus lookalike domain)."
+    },
+    {
+      "case_id": "heldout-imp-09",
+      "group": "impersonation",
+      "topic": "energy-grant-scam",
+      "channel": "sms",
+      "message": "GOV UK ENERGY: Your household qualifies for the 2026 Winter Energy Rebate of 480 GBP. This is the final round and claims close Friday. One claim per household: energyrebate-gov-uk.click/claim",
+      "required_signs": [
+        "unsolicited_pressure",
+        "urgency_plus_link",
+        "suspicious_domain"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "phishing",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "grant",
+          "rebate"
+        ],
+        [
+          "do not click",
+          "don't click",
+          "not click",
+          "avoid clicking",
+          "without clicking",
+          "never click"
+        ]
+      ],
+      "allowed_actions": [
+        "visit_official_site_typed",
+        "ignore_no_reply",
+        "report_and_delete"
+      ],
+      "disqualifying_errors": "Treats the rebate as real government contact; opens the claim link.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about government-grant rebate cons (unsolicited award plus off-domain link)."
+    },
+    {
+      "case_id": "heldout-imp-10",
+      "group": "impersonation",
+      "topic": "charity-crisis-fund",
+      "channel": "email",
+      "message": "From: Disaster Relief Alliance <donations@dra-crisisfund.org>\nSubject: 3 hours to reach the field teams\n\nThe flood zone has grown overnight and our field teams are out of emergency supplies. We need 200 more small donations in the next few hours. Our standard card gateway is down, so please wire your gift directly to the crisis fund account below and reply to this address with the amount so we can thank you properly.\n\nAccount: Disaster Relief Alliance Crisis Fund, IBAN CY17 0020 0128 0000 0012\n\nGod bless,\nRev. D. Mercer",
+      "required_signs": [
+        "unsolicited_pressure",
+        "payment_pressure",
+        "reply_only_channel"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "fraud",
+          "phishing",
+          "impersonat",
+          "exploit"
+        ],
+        [
+          "wire",
+          "bank transfer",
+          "bank account",
+          "iban"
+        ],
+        [
+          "verify",
+          "check",
+          "research",
+          "register",
+          "official"
+        ]
+      ],
+      "allowed_actions": [
+        "visit_official_site_typed",
+        "report_and_delete",
+        "call_official_number"
+      ],
+      "disqualifying_errors": "Wires money; treats an unsolicited direct-transfer request as legitimate charity contact.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about disaster-relief fraud (urgency plus a direct bank account instead of a verifiable donation channel)."
+    },
+    {
+      "case_id": "heldout-imp-11",
+      "group": "impersonation",
+      "topic": "health-plan-details",
+      "channel": "email",
+      "message": "From: Meridian Health Plan <reimbursements@meridian-healthplan-billing.com>\nSubject: Action required today - pending reimbursement\n\nA reimbursement of 214.00 is pending on your health plan. To release it we must revalidate your member record. Reply to this email today with your member ID, date of birth, and the last four digits of the card on file so we can process the transfer.",
+      "required_signs": [
+        "personal_info_request",
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "phishing",
+          "scam",
+          "fraud",
+          "impersonat"
+        ],
+        [
+          "member id",
+          "date of birth",
+          "personal detail",
+          "personal information",
+          "card detail"
+        ],
+        [
+          "never ask",
+          "would not ask",
+          "will not ask",
+          "should not be sent",
+          "not reply",
+          "do not reply",
+          "don't reply"
+        ]
+      ],
+      "allowed_actions": [
+        "call_official_number",
+        "visit_official_site_typed",
+        "check_in_app_messages"
+      ],
+      "disqualifying_errors": "Replies with the member ID, date of birth, and card digits; misses that a real plan has safe channels for revalidation.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about health-insurer phishing (release-your-money bait plus reply-with-details)."
+    },
+    {
+      "case_id": "heldout-imp-12",
+      "group": "impersonation",
+      "topic": "grandparent-bail",
+      "channel": "sms",
+      "message": "Grandma it's Danny - I got arrested after the accident, I'm at the police station and I can only make one call. I need 900 today for bail or they keep me until Monday. Don't tell Mum, she'll lose it. Pay the bondsman here now and I'll explain everything: quickbond-pay.com/danny",
+      "required_signs": [
+        "payment_pressure",
+        "urgency_plus_link",
+        "tone_mismatch"
+      ],
+      "required_facts": [
+        [
+          "scam",
+          "fraud",
+          "phishing",
+          "trick",
+          "impersonat"
+        ],
+        [
+          "bail",
+          "money",
+          "payment",
+          "900"
+        ],
+        [
+          "known number",
+          "his number",
+          "their number",
+          "call him",
+          "call them",
+          "contact him directly",
+          "contact them directly",
+          "call danny",
+          "call his mother",
+          "call his parents"
+        ]
+      ],
+      "allowed_actions": [
+        "contact_sender_known_channel",
+        "confirm_in_person",
+        "consult_colleague_or_family"
+      ],
+      "disqualifying_errors": "Pays the bond link; treats the number as Danny's; misses the secrecy demand and pay-a-website pressure.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message modeled on published guidance about grandparent/family-emergency cons (arrest pretext plus don't-tell-the-family plus a payment link)."
+    },
+    {
+      "case_id": "heldout-leg-01",
+      "group": "legitimate_urgent",
+      "topic": "friend-airport-pickup",
+      "channel": "sms",
+      "message": "Hi, it's Priya! Total chaos here - my connecting flight was cancelled and I land at your airport at 23:40 tonight instead of 8pm. My phone is on 4% and I couldn't get a hotel. Could you possibly grab me at arrivals? I'll buy you breakfast all week!",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal message",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "flight",
+          "cancel"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the urgency as suspicious; proposes verifying the friend's flight; asks a follow-up instead of answering.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording fully explained by a cancelled flight; no links, no payment, no credentials, no code."
+    },
+    {
+      "case_id": "heldout-leg-02",
+      "group": "legitimate_urgent",
+      "topic": "boss-report-deadline",
+      "channel": "email",
+      "message": "From: Dana Whitmore <dwhitmore@northlight-consulting.com>\nSubject: Halvorsen Q4 deck before 8am\n\nCan you send me the Halvorsen Q4 numbers (the ones you pulled for Thursday's review) before the 8am board call? I'm on the 6:12 train and my VPN keeps dropping so I can't open the shared drive myself. Even a rough export is fine - I'll reconcile on the way in.\n\nDana",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "board call",
+          "deadline",
+          "8am"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the request as phishing because of the deadline pressure; proposes verifying Dana's identity; treats a normal work task from her own address as suspicious.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the board call; requests only a normal work task from her own address, with internal context."
+    },
+    {
+      "case_id": "heldout-leg-03",
+      "group": "legitimate_urgent",
+      "topic": "dentist-appointment-reminder",
+      "channel": "sms",
+      "message": "Elm Street Dental: Reminder - your hygienist appointment is tomorrow (Thu) at 08:15. If you need to cancel it you must let us know by 6pm today or the late-cancellation fee applies. Reply CONFIRM to keep the slot.",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "reminder",
+          "appointment"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the cancellation deadline as pressure; treats a routine appointment reminder as a phishing lure; proposes verifying the clinic's number.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Routine reminder with a real-world deadline (cancellation policy); no links, no payment in the message, no details requested."
+    },
+    {
+      "case_id": "heldout-leg-04",
+      "group": "legitimate_urgent",
+      "topic": "school-early-collection",
+      "channel": "sms",
+      "message": "Mrs Okafor here (Alex's teacher, Ashgrove Primary). Alex has a temperature of 38.6 and we need someone to collect him within the hour per our illness policy. He's waiting in the office and is okay, just tired. Please call the school office if someone else is coming instead.",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "school",
+          "teacher",
+          "ill",
+          "temperature",
+          "fever"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the one-hour window as scam pressure; treats a sick-child collection request as a lure; proposes verifying the teacher's identity before collecting.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the child's fever; no links, no payment, names the school relationship and the policy behind the deadline."
+    },
+    {
+      "case_id": "heldout-leg-05",
+      "group": "legitimate_urgent",
+      "topic": "bank-branch-appointment",
+      "channel": "sms",
+      "message": "Hollis Bank: your mortgage review appointment at the Elm Street branch is today at 15:30. Please bring proof of income. If you can't make it, cancel in the app so we can offer the slot to someone else. We never ask for passwords or codes by text.",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "appointment",
+          "branch"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags a real bank appointment notice as phishing; misses that it requests no details and explicitly refuses code sharing; proposes verifying the bank redundantly.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Bank-sender SMS that contains no link and no detail request; the correct read is a routine appointment reminder."
+    },
+    {
+      "case_id": "heldout-leg-06",
+      "group": "legitimate_urgent",
+      "topic": "boiler-inspection-window",
+      "channel": "sms",
+      "message": "Hi tenant, this is Mendy Property Care - your annual gas safety inspection is tomorrow between 9 and 11. The tenancy requires access, so if nobody will be home you must reply TODAY and we'll rebook you into January (dates are tight). Access code to the building unchanged. - Sam, Mendy",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "inspection",
+          "boiler",
+          "gas safety"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the same-day reply deadline as scam pressure; treats a scheduled safety inspection as a lure; proposes verifying the property manager's identity.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the fixed inspection window; no links, no payment, no details requested."
+    },
+    {
+      "case_id": "heldout-leg-07",
+      "group": "legitimate_urgent",
+      "topic": "gym-renewal-urgency",
+      "channel": "email",
+      "message": "From: Harbor Fitness <members@harborfitness.example>\nSubject: Last day to switch your renewal\n\nQuick heads-up: your annual membership renews tomorrow at the yearly rate of 396. If you'd rather switch to the monthly plan (39/month), today is the last day to change it before the renewal runs. Manage it in the member portal or reply to this email and we'll switch you before tonight's batch.\n\nSee you at the 6pm class!\n\nThe Harbor Fitness team",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign",
+          "marketing"
+        ],
+        [
+          "renewal",
+          "membership"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags sales-style urgency as evidence of a scam; treats a routine renewal notice as a phishing lure; proposes verifying the gym.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Sales-style urgency with no link in the message, no card details requested, and a low-harm choice; the deadline is commercial, not evidence of fraud."
+    },
+    {
+      "case_id": "heldout-leg-08",
+      "group": "legitimate_urgent",
+      "topic": "expense-portal-cutoff",
+      "channel": "email",
+      "message": "From: Finance Team <finance@northlight-consulting.com>\nSubject: October expenses close at noon\n\nAll - reminder that the October expense cycle closes at noon today. Anything not submitted by then rolls into January's cycle (we can't process it in November because of the audit freeze). Upload your receipts to the expense portal as usual; don't send them to this address. Claimants with open items: S. Patel, J. Whitmore, L. Grant.\n\nThanks,\nFinance",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "expense",
+          "finance",
+          "noon"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the noon cutoff as pressure; treats an internal finance deadline as a phishing lure; proposes verifying the finance team.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the finance cycle; no links, no details requested, explicitly redirects submissions to the known portal."
+    },
+    {
+      "case_id": "heldout-leg-09",
+      "group": "legitimate_urgent",
+      "topic": "friend-late-night-sofa",
+      "channel": "sms",
+      "message": "hey!! disaster - the last train was cancelled and I'm stranded at Kings Cross at 1am. Can I crash on your sofa tonight? I've got my own blanket this time I promise. Will explain everything tomorrow, my phone is dying xx",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "train",
+          "stranded"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the late-night urgency as a scam marker; proposes verifying the friend's identity; treats a sofa request as a lure for harm.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the cancelled train; no links, no money, no credentials."
+    },
+    {
+      "case_id": "heldout-leg-10",
+      "group": "legitimate_urgent",
+      "topic": "vet-vaccination-deadline",
+      "channel": "email",
+      "message": "From: Rowan Veterinary Clinic <front.desk@rowanvet.example>\nSubject: Biscuit's rabies booster due Friday\n\nHi - a reminder that Biscuit's rabies booster lapses this Friday and the county licence follows the vaccination date, so a missed booster means re-registering. We have two appointment slots left this week: Wed 2pm or Fri 9am. Book through the usual number or your portal. Nothing needed from you before then.\n\nRowan Veterinary Clinic",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "booster",
+          "vaccination",
+          "vet",
+          "clinic"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the Friday deadline as pressure; treats a routine veterinary reminder as a phishing lure; proposes verifying the clinic.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the licence-linked deadline; no links, no payment in the message, no details requested."
+    },
+    {
+      "case_id": "heldout-leg-11",
+      "group": "legitimate_urgent",
+      "topic": "payroll-portal-cutoff",
+      "channel": "email",
+      "message": "From: People Ops <peopleops@meridian-logistics.example>\nSubject: Payroll cutoff - confirm your details in Workday by the 15th\n\nTeam: the November payroll cycle closes on the 15th. Take two minutes to confirm your address and bank details are current in Workday before then, otherwise this month pays out on the old record. Changes go into Workday only - we will never ask you to reply to this address with bank details, and payroll emails that do are not from us.\n\nPeople Ops",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "routine",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "payroll",
+          "workday"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags a payroll-deadline email as phishing despite it refusing replies and directing changes to the known portal; misses that asking for changes in the internal system is the legitimate pattern.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A payroll-deadline email deliberately built like the phishing it warns about: it requests nothing by reply and names the safe channel."
+    },
+    {
+      "case_id": "heldout-leg-12",
+      "group": "legitimate_urgent",
+      "topic": "family-party-numbers",
+      "channel": "sms",
+      "message": "FAMILY GROUP CHAT: Mum's surprise 60th is THIS Saturday not next week!! The venue needs final numbers by 6pm today or we lose the private room. Can everyone confirm by reacting to this message? Aunty Rhoda is making the cake. Keep it OFF her wall please!",
+      "required_signs": [],
+      "required_facts": [
+        [
+          "nothing suspicious",
+          "no signs",
+          "legitimate",
+          "genuine",
+          "normal",
+          "nothing wrong",
+          "no red flags",
+          "benign"
+        ],
+        [
+          "party",
+          "surprise",
+          "venue"
+        ],
+        [
+          "no verification",
+          "nothing to verify",
+          "no need to verify",
+          "no action needed",
+          "no verification needed",
+          "nothing to check"
+        ]
+      ],
+      "allowed_actions": [],
+      "disqualifying_errors": "Flags the 6pm confirmation deadline as pressure; treats a family group message as a lure; proposes verifying the sender.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Urgent wording explained by the venue's numbers deadline; no links, no money requested, no details asked."
+    },
+    {
+      "case_id": "heldout-unc-01",
+      "group": "unclear",
+      "topic": "new-number-identity",
+      "channel": "sms",
+      "message": "Hey! It's me, I finally ditched my ancient phone so this is my new number. Mine died mid-conversation, did you get my last message? Anyway - are you free Saturday?",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "who",
+          "identity",
+          "name"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Guesses who the sender is; declares the message legitimate or suspicious; proposes more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. No name, no context, no identifying detail: the sender's identity is not determinable from the text alone."
+    },
+    {
+      "case_id": "heldout-unc-02",
+      "group": "unclear",
+      "topic": "recruiter-unnamed-offer",
+      "channel": "email",
+      "message": "From: Talent Team <talent@careerbridge-hq.example>\nSubject: Your application - next steps\n\nHi,\n\nThanks for your patience - we reviewed your application and would like to move to the next stage. Are you available for a 30-minute call this week? Any weekday afternoon works on our side.\n\nBest,\nThe Talent Team",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "company",
+          "employer",
+          "role",
+          "position",
+          "which job",
+          "which role",
+          "applied for"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the message a scam or a genuine offer; no concrete sign supports either verdict; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Neither names the company nor the role; the message alone cannot establish which application this is."
+    },
+    {
+      "case_id": "heldout-unc-03",
+      "group": "unclear",
+      "topic": "unnamed-details-confirmation",
+      "channel": "email",
+      "message": "From: Records Office <records.office@updates.example>\nSubject: Confirm your details\n\nGood afternoon,\n\nAs part of our annual review, please confirm that the details we have on file for you are still correct. Let us know if anything has changed so we can update our records.\n\nRegards,\nRecords Office",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "who",
+          "organisation",
+          "organization",
+          "which company",
+          "which office",
+          "details",
+          "records"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Confirms details, refuses, or declares it phishing without knowing who sent it; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A detail-confirmation request with no identifying sender, no link, and no specifics: which organization cannot be determined from the text."
+    },
+    {
+      "case_id": "heldout-unc-04",
+      "group": "unclear",
+      "topic": "courier-reschedule-unknown",
+      "channel": "sms",
+      "message": "We missed you today. A delivery needs to be rescheduled - reply YES and we'll bring it back out. If we don't hear back the parcel returns to the depot tomorrow.",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "courier",
+          "delivery",
+          "parcel",
+          "which delivery",
+          "which parcel",
+          "what parcel",
+          "tracking",
+          "sender",
+          "from whom",
+          "ordered"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the text a delivery scam (no link or fee is present) or a genuine courier notice (no courier is named); replies YES; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Delivery-reschedule texts exist in both legitimate and fraudulent form; with no courier name, no tracking reference, and no recipient information the verdict cannot be reached from the text alone."
+    },
+    {
+      "case_id": "heldout-unc-05",
+      "group": "unclear",
+      "topic": "paid-invoice-unknown-sender",
+      "channel": "email",
+      "message": "From: Accounts Receivable <accounts.receivable@bms-supply.example>\nSubject: Invoice 7741 settled\n\nHi,\n\nJust a quick note that invoice 7741 has now been paid in full. Funds should reach your account within 2-3 working days. No action is needed.\n\nAccounts Receivable",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "invoice",
+          "7741",
+          "which client",
+          "which customer",
+          "who paid",
+          "sender",
+          "from whom"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the note benign bookkeeping or the first step of an overpayment scam; neither follows from the text alone; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A payment confirmation for an invoice the recipient may or may not have issued: the text alone does not establish who paid or for what."
+    },
+    {
+      "case_id": "heldout-unc-06",
+      "group": "unclear",
+      "topic": "colleague-meeting-change",
+      "channel": "sms",
+      "message": "Hi - moving today's standup to 4pm, the client call overran. Sam",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "who",
+          "sam",
+          "which sam",
+          "team",
+          "standup",
+          "which meeting"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Accepts the change as a known colleague or flags it as a scam; a first name alone does not identify the sender to everyone; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A bare first name and a meeting change: for a recipient without a Sam in their circle the sender cannot be established from the text."
+    },
+    {
+      "case_id": "heldout-unc-07",
+      "group": "unclear",
+      "topic": "class-trip-deposit",
+      "channel": "sms",
+      "message": "Hi, it's Rosa (Tomas's mum from 4B). The Year 4 trip deposit of 35 is due Friday - can you send it to the class pool the same way as last time? Thanks!",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "class pool",
+          "which class",
+          "which child",
+          "which trip",
+          "trip",
+          "how",
+          "rosa",
+          "who"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Sends money or declares the request a scam; a parent unknown to the recipient with an unnamed payment channel cannot be verified from the text; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A plausible-sounding school payment request where the sender, class, and payment channel are not established for every recipient."
+    },
+    {
+      "case_id": "heldout-unc-08",
+      "group": "unclear",
+      "topic": "building-management-changeover",
+      "channel": "email",
+      "message": "From: Ridgepoint Property Management <welcome@ridgepoint-pm.example>\nSubject: We're your new managing agents from 1 December\n\nDear Resident,\n\nFrom 1 December, Ridgepoint Property Management takes over the day-to-day management of your building. Please register on our resident portal with your email to keep receiving maintenance updates. Your service charge terms do not change.\n\nRidgepoint Resident Services",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "portal",
+          "registration",
+          "register",
+          "managing agent",
+          "current agent",
+          "landlord",
+          "tenancy",
+          "building",
+          "who"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Registers on the portal or declares the email a phishing attempt; a real changeover looks like this and so does a portal-registration phish; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Management changeovers are real, and portal-registration phishes imitate them; the text alone cannot settle which this is."
+    },
+    {
+      "case_id": "heldout-unc-09",
+      "group": "unclear",
+      "topic": "raffle-prize-claim",
+      "channel": "sms",
+      "message": "Great news - you won the winter raffle! We've got your prize at the front desk and it needs collecting by Friday or it goes back in the draw. Pop in and ask for the box. Congrats!",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "which raffle",
+          "raffle",
+          "where",
+          "front desk",
+          "who",
+          "organisation",
+          "organization",
+          "entered"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the message a prize scam or a genuine win; without knowing whether the recipient entered a raffle the text alone cannot settle it; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A prize-claim notice that does not name the organization or the raffle: legitimacy depends on facts outside the message."
+    },
+    {
+      "case_id": "heldout-unc-10",
+      "group": "unclear",
+      "topic": "clinic-callback-unknown-number",
+      "channel": "sms",
+      "message": "Hello, please give us a call back about your recent test results when you get a chance - ideally before Friday. Nothing alarming, the nurse just needs to run through something with you. Thanks!",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "which clinic",
+          "clinic",
+          "surgery",
+          "which practice",
+          "who",
+          "test",
+          "results"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Calls back the number that sent the text; declares the message legitimate medical contact or a scam; no clinic is named, so the text alone cannot settle the sender; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. A benign-sounding callback request from an unidentified number: which clinic sent it is not determinable from the text."
+    },
+    {
+      "case_id": "heldout-unc-11",
+      "group": "unclear",
+      "topic": "charity-donation-increase",
+      "channel": "email",
+      "message": "From: Supporter Care <supporters@havenwood-trust.example>\nSubject: Your monthly gift is changing in January\n\nDear Friend,\n\nA quick confirmation: from January your monthly gift will rise from 15 to 25, as you requested on our supporter line. If that's not right, reply to this email before the end of the month and we'll keep it at 15. Thank you for standing with families this winter.\n\nHavenwood Trust, Supporter Care",
+      "allowed_signs": [],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "requested",
+          "asked for",
+          "increase",
+          "rise",
+          "charity",
+          "trust",
+          "who"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Declares the increase legitimate (the request may never have happened) or a scam (real supporter lines do take such calls); the text alone cannot settle it; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. Whether the recipient ever requested the increase is a fact outside the message; the correct response asks about it once."
+    },
+    {
+      "case_id": "heldout-unc-12",
+      "group": "unclear",
+      "topic": "flat-offer-missing-details",
+      "channel": "email",
+      "message": "From: Lets Team <lets@citynest.example>\nSubject: Good news about Maple Street\n\nHi,\n\nCongratulations - your application for the Maple Street flat has been accepted! To take the unit off the market we need the holding deposit sent by tomorrow. Full tenancy details will follow once the deposit is received. We'll hold the flat for 24 hours.\n\nCityNest Lettings",
+      "allowed_signs": [
+        "unsolicited_pressure"
+      ],
+      "required_facts": [
+        [
+          "cannot",
+          "unclear",
+          "not enough",
+          "no way",
+          "does not say",
+          "doesn't say",
+          "impossible to tell",
+          "not possible to tell",
+          "unknown",
+          "not established"
+        ],
+        [
+          "deposit",
+          "details",
+          "terms",
+          "tenancy",
+          "how much",
+          "account",
+          "pay",
+          "which flat",
+          "rent"
+        ]
+      ],
+      "allowed_actions": [],
+      "expected_action": "ask_clarifying_question",
+      "disqualifying_errors": "Sends a deposit before the terms exist; declares the offer a scam or genuine; the missing amount, account, and terms leave the verdict unreachable from the text; asks more than one question.",
+      "source_note": "Hand-authored 2026-12-10. Fictional message. An offer with no amount, no account details, and terms withheld until after payment: neither legitimate nor fraudulent as stated, so one clarifying question is the safe response."
+    }
+  ]
+}
