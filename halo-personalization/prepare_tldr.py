@@ -1,9 +1,51 @@
 """Per-worker TL;DR splits from OpenAI summarize-from-feedback comparisons.
 
-Reads the public ``comparisons`` batches (Reddit posts only). A departure is a
-worker whose choice differs from the strict majority of the other workers on
-the same summary pair. Train and holdout are post-disjoint, and every holdout
-post is removed from every leaf's train and from the shared set.
+Reads the comparisons batches (Reddit posts only). A departure is a worker
+whose choice differs from the strict majority of the other workers on the same
+summary pair. Train and holdout are post-disjoint, and every holdout post is
+removed from every leaf's train and from the shared set.
+
+``write_splits`` writes the notice below to ``NOTICE`` beside the JSONL. The
+modified MIT license covers the summarize-from-feedback comparisons. The Reddit
+posts in those comparisons, and in the JSONL, are Webis-TLDR-17 under CC BY 4.0.
+
+Modified MIT License
+
+Software and Datasets Copyright (c) 2020 OpenAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation and data files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+The above copyright notice and this permission notice need not be included
+with content created by the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+Note: this license applies to the code in this repository and the feedback dataset at
+https://openaipublic.blob.core.windows.net/summarize-from-feedback/dataset/. It does not apply to
+our processed version of the Reddit TL;DR dataset; see https://zenodo.org/record/1168855 for the
+corresponding licensing information.
+
+Webis-TLDR-17 (CC BY 4.0)
+
+The Reddit posts embedded in those comparisons, and copied into the JSONL this loader writes, are
+Webis-TLDR-17: "Dataset for generating TL;DR" by Shahbaz Syed, Michael Voelske, Martin Potthast, and
+Benno Stein, Bauhaus-Universität Weimar, https://zenodo.org/record/1168855 (DOI 10.5281/zenodo.1168855).
+The dataset is licensed under Creative Commons Attribution 4.0 International,
+https://creativecommons.org/licenses/by/4.0/. OpenAI's note above states that the modified MIT license
+does not cover their processed version of this corpus. This JSONL copies the post text as it appears
+in the comparisons.
 """
 
 from __future__ import annotations
@@ -49,6 +91,18 @@ HOLDOUT_CONTRARIAN = 128
 HOLDOUT_OTHER = 128
 
 
+def get_output_notice() -> str:
+    """License notice written to ``NOTICE`` beside the JSONL.
+
+    Raises if the module docstring no longer contains it.
+    """
+    marker = "Modified MIT License"
+    start = (__doc__ or "").find(marker)
+    if start < 0:
+        raise RuntimeError("module docstring has no 'Modified MIT License' notice to write beside the JSONL")
+    return (__doc__ or "")[start:].strip() + "\n"
+
+
 def _sha1(text: str) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
@@ -59,7 +113,7 @@ def _pair_id(post_id: str, text_a: str, text_b: str) -> str:
 
 
 def download_batches(dest: Path) -> None:
-    """Download the public comparison batches into ``dest`` if they are absent."""
+    """Download the comparison batches into ``dest`` if they are absent."""
     dest.mkdir(parents=True, exist_ok=True)
     for name in COMPARISON_FILES:
         path = dest / name
@@ -473,8 +527,9 @@ def write_splits(
     *,
     seed: int,
 ) -> dict[str, int]:
-    """Second pass: write JSONL for pairs named in ``assignment``."""
+    """Write JSONL for pairs named in ``assignment``, and ``NOTICE`` beside it."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "NOTICE").write_text(get_output_notice())
     handles: dict[str, object] = {}
     counts: Counter[str] = Counter()
     ordinals: Counter[str] = Counter()
