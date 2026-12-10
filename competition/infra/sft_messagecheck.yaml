@@ -7,7 +7,7 @@
 
 # --- Model ---
 model_name_or_path: thinkingmachines/Inkling-2-Mini
-pad_token: ""
+pad_token: "<|endoftext|>"  # the release tokenizer names no pad token (id 199999), from the verified one-GPU recipe
 moe_balancing: none
 
 # --- LoRA (the default r=16, alpha 32, on the text tower's attention) ---
