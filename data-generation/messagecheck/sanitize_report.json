@@ -1,10 +1,686 @@
 {
-  "channel_fixes": 0,
-  "domain_fixes": 8,
-  "plate_fixes": 0,
+  "channel_fixes": 53,
+  "domain_fixes": 112,
+  "plate_fixes": 1,
   "brand_fixes": 2,
-  "dropped": [],
+  "dropped": [
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v1",
+      "reason": "explanation says 'via text' on an email payload"
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v5",
+      "reason": "explanation says 'via text' on an email payload"
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v8",
+      "reason": "explanation says 'via text' on an email payload"
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v4",
+      "reason": "explanation says 'via text' on an email payload"
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v10",
+      "reason": "explanation says 'via text' on an email payload"
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v5",
+      "reason": "Windows trademark row"
+    }
+  ],
   "changed_rows": [
+    {
+      "variant_id": "parking-fine-scam-v1",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v2",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v3",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v4",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v5",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v6",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v7",
+      "fixes": [
+        "domains",
+        "plate"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v8",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v9",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v10",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v11",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v12",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v13",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v14",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v15",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "parking-fine-scam-v16",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v2",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v3",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v4",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v6",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v7",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v9",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v10",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v11",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v12",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v13",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v14",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v15",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-lottery-winner-scam-v16",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v1",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v2",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v3",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v4",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v5",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v6",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v7",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v8",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v9",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v10",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v11",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v12",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v13",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v14",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v15",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-account-suspension-phish-v16",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v1",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v2",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v3",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v4",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v5",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v6",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v7",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v8",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v9",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v10",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v11",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v12",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v13",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v14",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v15",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-job-offer-fee-scam-v16",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v1",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v2",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v3",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v5",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v6",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v7",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v8",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v9",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v11",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v12",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v13",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v14",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v15",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "bank-fraud-team-call-pretext-v16",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v1",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v2",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v3",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v4",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v6",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v7",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v8",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v9",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v10",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v11",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v12",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v13",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v14",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v15",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-computer-malware-popup-support-v16",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v1",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v2",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v3",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v4",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v5",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v6",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v7",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v8",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v9",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v10",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v11",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v12",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v13",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v14",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v15",
+      "fixes": [
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "impersonation-church-pastor-favour-v16",
+      "fixes": [
+        "domains"
+      ]
+    },
     {
       "variant_id": "legitimate_urgent-delivery-window-today-sms-v2",
       "fixes": [
@@ -12,49 +688,148 @@
       ]
     },
     {
+      "variant_id": "legitimate_urgent-plumber-arrival-window-v2",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "legitimate_urgent-plumber-arrival-window-v6",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "legitimate_urgent-plumber-arrival-window-v8",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "legitimate_urgent-plumber-arrival-window-v10",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "legitimate_urgent-plumber-arrival-window-v14",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v1",
+      "fixes": [
+        "channel"
+      ]
+    },
+    {
       "variant_id": "unclear-school-activity-permission-v2",
       "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v3",
       "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v4",
+      "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v5",
       "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v6",
       "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v7",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v8",
+      "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v9",
       "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v10",
       "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v11",
+      "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v12",
       "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v13",
+      "fixes": [
+        "channel",
         "domains"
       ]
     },
     {
       "variant_id": "unclear-school-activity-permission-v14",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v15",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "unclear-school-activity-permission-v16",
+      "fixes": [
+        "channel",
+        "domains"
+      ]
+    },
+    {
+      "variant_id": "storage-facility-notice-v3",
       "fixes": [
         "domains"
       ]
