@@ -14,6 +14,7 @@ from prepare_tldr import (  # noqa: E402
     dedupe_worker_pairs,
     example_record,
     fit_workers,
+    get_output_notice,
     load_compact,
     mark_departures,
     slice_name,
@@ -209,10 +210,23 @@ def test_write_splits_round_trip(tmp_path: Path):
     )
     lines = (out / "holdout_w.jsonl").read_text().splitlines()
     assert counts["holdout_w.jsonl"] == 1
+    assert "NOTICE" not in counts
     assert len(lines) == 1
     record = json.loads(lines[0])
     assert record["slice"] == "single"
     assert record["expected"] in ("A", "B")
+    notice = (out / "NOTICE").read_text()
+    assert notice == get_output_notice()
+    assert notice.startswith("Modified MIT License\n")
+    assert "Software and Datasets Copyright (c) 2020 OpenAI" in notice
+    assert "The above copyright notice and this permission notice shall be included" in notice
+    assert 'THE SOFTWARE IS PROVIDED "AS IS"' in notice
+    assert "https://openaipublic.blob.core.windows.net/summarize-from-feedback/dataset/" in notice
+    assert "It does not apply to" in notice
+    assert "https://zenodo.org/record/1168855" in notice
+    assert "Webis-TLDR-17" in notice
+    assert "CC BY 4.0" in notice
+    assert "https://creativecommons.org/licenses/by/4.0/" in notice
 
 
 if __name__ == "__main__":
