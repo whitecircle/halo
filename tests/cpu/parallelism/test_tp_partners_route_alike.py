@@ -51,7 +51,7 @@ CHECKS = (
     "every_pass_agrees_each_block_input_once",
     "no_backward_issues_a_broadcast",
     "partners_issue_the_same_collectives",
-    "a_second_install_adds_no_hook",
+    "the_load_agrees_each_block_once_and_a_second_install_adds_none",
 )
 
 
@@ -142,6 +142,11 @@ class _CollectiveLog:
         return "recompute" if scope is not None and scope.is_recompute else "backward"
 
 
+def _agreement_hooks(blocks: list[torch.nn.Module]) -> int:
+    """The input-agreement pre-hooks ``blocks`` hold."""
+    return sum(hasattr(hook, "agreed_group") for block in blocks for hook in block._forward_pre_hooks.values())
+
+
 def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
     with pytest.MonkeyPatch.context() as mp, gloo_ep_dispatch():
         mp.setattr(torch.cuda, "is_available", lambda: False)
@@ -150,9 +155,6 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
         model = _load(checkpoint, mode).train()
         layers = [layer for _, layer in named_ep_layers(model)]
         blocks = layers or [block for _, block in ep_claimed_blocks(model)]
-        hooks = sum(len(block._forward_pre_hooks) for block in blocks)
-        install_moe_input_agreement(model, tp_group(model._device_mesh))
-        rehooked = sum(len(block._forward_pre_hooks) for block in blocks)
         enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
         for index, decoder in enumerate(model.model.layers):
             decoder.register_forward_pre_hook(_partner_noise(index, rank != 0), with_kwargs=True)
@@ -173,6 +175,10 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
             log.stage = "eval"
             with torch.no_grad():
                 model.eval()(input_ids=ids)
+        # After the passes, so they ran on the model as its loader left it.
+        hooks = _agreement_hooks(blocks)
+        install_moe_input_agreement(model, tp_group(model._device_mesh))
+        rehooked = _agreement_hooks(blocks)
     if layers:
         picks = {
             index: [chunk.long().sort(dim=-1).values for chunk in layer._captured_routing_chunks]
@@ -193,7 +199,7 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
             op == "broadcast" and stage == "backward" for op, _, stage in log.events
         ),
         "partners_issue_the_same_collectives": all(other == events for other in gathered),
-        "a_second_install_adds_no_hook": rehooked == hooks > 0,
+        "the_load_agrees_each_block_once_and_a_second_install_adds_none": hooks == rehooked == len(blocks),
     }
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
