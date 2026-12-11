@@ -137,21 +137,27 @@ class Message:
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
 
+def is_silent_turn(message: Message, carried: bool) -> bool:
+    """A cut or empty turn that shows the engine nothing: no visible text, no tool call, and no reasoning, or reasoning
+    the view does not carry (``carried``)."""
+    return (
+        (message.truncated or message.empty)
+        and not message.content.strip()
+        and not message.tool_calls
+        and not (carried and message.thinking)
+    )
+
+
 def _shown_turns(messages: Sequence[Message], carry_reasoning: bool) -> list[tuple[Message, bool]]:
-    """The messages the engine reads, each with whether its reasoning is carried. A cut or empty turn that would show
-    nothing (no visible text, no tool call, no carried reasoning) is left out, since a strict chat template (Mistral's)
-    refuses an empty assistant message; a nudge that then follows a user turn joins it, for alternating templates."""
+    """The messages the engine reads, each with whether its reasoning is carried. A silent turn is left out, since a
+    strict chat template (Mistral's) refuses an empty assistant message; a nudge that then follows a user turn joins
+    it, for alternating templates."""
     last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=None)
     shown: list[tuple[Message, bool]] = []
     left_out = False
     for i, message in enumerate(messages):
         carried = carry_reasoning and i == last
-        if (
-            (message.truncated or message.empty)
-            and not message.content.strip()
-            and not message.tool_calls
-            and not (carried and message.thinking)
-        ):
+        if is_silent_turn(message, carried):
             left_out = True
             continue
         previous = shown[-1][0] if shown else None
