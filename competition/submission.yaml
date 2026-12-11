@@ -134,7 +134,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "OpenRouter generated the training variants: 384 candidates from 24 human-authored scenario seeds with openai/gpt-4o-mini (378 kept after two human review and sanitization passes), 27 requests, 79,427 completion tokens + 13,335 prompt tokens; a second hardening pass regenerated all 48 legitimate-urgent rows. Hugging Face GPU jobs (H200, Halo image) ran the smoke test, baseline, training arms, and all evaluations. Also disclosed in the writeup's Platforms used section."          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  url: "https://huggingface.co/spaces/jamestrichmond/messagecheck-writeup"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -163,7 +163,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/jamestrichmond/messagecheck-writeup"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
