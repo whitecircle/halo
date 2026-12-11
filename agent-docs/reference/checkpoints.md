@@ -292,7 +292,7 @@ of a native MXFP4 gpt-oss release is no part of that mapping and is never revert
 `quantization_config`, so a save writes each expert projection as one bf16 `<proj>` tensor, not
 `<proj>_blocks` / `<proj>_scales`, and stock `from_pretrained` reads it with no quantizer
 ([GPT-OSS](../models/gpt-oss.md#configs)). A static-FP8 Mistral Small 4 release loads the same way: each
-weight is saved as one bf16 tensor with no `_scale_inv` beside it ([Mistral4](../models/mistral4.md)). The EP-gathered save
+weight is saved as one tensor at the run's dtype (bf16, or fp32 for the masters `fp32_non_ep_params` keeps) with no `_scale_inv` beside it ([Mistral4](../models/mistral4.md)). The EP-gathered save
 and the RL weight sync leave out only the per-expert merges (`export_conversions`), since the gather owns
 the expert layout. A revert that fails fails the save on every rank: a chunk written under module names
 would leave two layouts in one checkpoint. vLLM 0.32.0 raises on a SigLIP tower key that lacks its

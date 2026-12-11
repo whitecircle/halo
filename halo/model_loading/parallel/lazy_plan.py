@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 
 import torch
 import torch.nn as nn
+from safetensors import SafetensorError
 
 from halo.checkpoint.reading import (
     FP8_HEADER_DTYPE,
@@ -71,8 +72,17 @@ def static_fp8_release_faults(model_path: str) -> list[str]:
     ``<name>_scale_inv`` in its shard, a scale of another layout than one per matrix or one per expert, or a bank's
     scale whose dim 0 is not the expert count. A bank's scale is read through the bank's plan, so an expert-sharded read
     slices it on dim 0 too: ``[E]``, ``[E, 1]`` and ``[E, 1, 1]`` slice, while one scalar for the whole bank (0-d or
-    ``[1, 1, 1]``) and ``[1, E, 1]`` do not. The converter takes all of them."""
+    ``[1, 1, 1]``) and ``[1, E, 1]`` do not. The converter takes all of them. A shard this host cannot read is a fault
+    too, not a raise: every rank scans before :func:`agree_lazy_load`'s broadcast, which a raising rank would skip."""
     faults = []
+    try:
+        faults.extend(_static_fp8_header_faults(model_path))
+    except (OSError, ValueError, SafetensorError) as unread:
+        faults.append(f"a shard cannot be read here ({type(unread).__name__}: {unread})")
+    return faults
+
+
+def _static_fp8_header_faults(model_path: str) -> Iterator[str]:
     for shard, reader in iter_checkpoint_shards(model_path):
         names = set(reader.keys())
         for name in sorted(names):
@@ -81,17 +91,16 @@ def static_fp8_release_faults(model_path: str) -> list[str]:
                 continue
             scale = f"{name}{SCALE_SUFFIX}"
             if scale not in names:
-                faults.append(f"{name} has no {scale} in {shard}")
+                yield f"{name} has no {scale} in {shard}"
                 continue
             shape, scale_shape = tuple(header.get_shape()), tuple(reader.get_slice(scale).get_shape())
             if not static_fp8_scale_fits(shape, scale_shape):
-                faults.append(f"{name} {list(shape)} has a scale of shape {list(scale_shape)}")
+                yield f"{name} {list(shape)} has a scale of shape {list(scale_shape)}"
             elif len(shape) == 3 and (not scale_shape or scale_shape[0] != shape[0]):
-                faults.append(
+                yield (
                     f"{name} {list(shape)} has a scale of shape {list(scale_shape)}, whose dim 0 is not the bank's "
                     f"{shape[0]} experts, so an expert-sharded read cannot take this rank's entries"
                 )
-    return faults
 
 
 class ExpertKeyLayout(Enum):

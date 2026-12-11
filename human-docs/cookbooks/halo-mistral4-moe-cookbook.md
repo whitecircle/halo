@@ -3,8 +3,9 @@
 [Mistral Small 4 119B](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) has 128 routed experts
 plus a shared expert and picks four per token. It uses MLA attention and ships with a Pixtral vision
 encoder; the recipe trains on text and keeps the multimodal wrapper intact. The public checkpoint stores
-its language-model weights in FP8. Expert-parallel runs read it as published and decode it to BF16 while
-loading. Convert it to BF16 only for a run without expert parallelism.
+its language-model weights in FP8. Expert-parallel runs with lazy loading on (`ep_lazy_loading: true`, the
+default) and no pipeline parallelism read it as published and decode it to BF16 while loading. Convert it to
+BF16 for any other run.
 
 ## Support
 

@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -254,6 +255,24 @@ def _variant(release: str, tmp_path, name: str, *, config: dict | None = None, e
             edit(state)
             save_file(state, weights_file, metadata={"format": "pt"})
     return str(path)
+
+
+def test_a_shard_this_host_cannot_read_is_a_fault_not_a_raise(release, tmp_path):
+    """Per-node storage: the index names a shard this node lacks. Every rank scans before agree_lazy_load's broadcast,
+    so a raise here would leave this rank out of the broadcast its peers entered."""
+    path = Path(_variant(release, tmp_path, "missing_shard"))
+    weights = sorted(path.glob("*.safetensors"))
+    index_file = path / "model.safetensors.index.json"
+    if index_file.exists():
+        weights[-1].unlink()
+    else:
+        keys = list(load_file(weights[0]).keys())
+        weight_map = {key: weights[0].name for key in keys}
+        weight_map[keys[-1]] = "model-00002-of-00002.safetensors"
+        index_file.write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+    faults = lazy_plan.static_fp8_release_faults(str(path))
+    assert faults and "cannot be read here" in faults[-1], faults
+    assert lazy_load_blocker(str(path)) == LAZY_QUANTIZED
 
 
 def _drop_one_scale(state: dict) -> None:
