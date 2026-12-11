@@ -730,6 +730,16 @@ These extend `CommonScriptArguments` with minimal additions:
 | `ClassificationScriptArguments` | `halo/configs/classification.py` | `text_field` (`None`) — raw-text column wrapped as one user turn when the dataset has no `prompt` conversation (e.g. text/label sets like imdb) |
 | `EmbeddingScriptArguments` | `halo/configs/embedding.py` | *None.* The script refuses inherited knobs it has no stage for: `pad_token`, `bos_token`, `eos_token`, `chat_template`, `force_chat_template`, `added_special_tokens`, `unfreeze_layers_patterns`, `freeze_layers_patterns`, `tools_field`, `reasoning_effort_field`, `log_decoded_samples`, `text_only_model` and a non-default `tokenizer_backend` |
 
+### CalibrationArguments
+
+The fields `scripts/after_training/calibrate_lowp.py` parses beside an SFT config's classes ([Calibrating nvfp4 input scales](../optimization/low-precision-moe-kernels.md#calibrating-nvfp4-input-scales)). **Source:** `scripts/after_training/calibrate_lowp.py`
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `calibration_rows` | `int` | `512` | Rows of the train split, after tokenization and packing, the pass runs, drawn without replacement. Must be `> 0`, at most the split's row count, and a multiple of the data-parallel rank count times `per_device_eval_batch_size`. |
+| `calibration_seed` | `int` | `0` | Seed of the draw that picks the rows. |
+| `calibration_baseline` | `str \| None` | `None` | Directory of an earlier pass; the loss increase against it is logged and recorded under `baseline`. Refused when its rows (`fingerprint`) or its label settings differ. |
+
 ## YAML shape
 
 A config is the method's fields plus any `TrainingArguments` field. `bf16: true`,

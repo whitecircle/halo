@@ -320,8 +320,9 @@ def run(
     root: Annotated[Path, typer.Option("--root", help="Repository root")] = REPO_ROOT,
 ) -> None:
     """Run a non-training tool (after-training, inference, before-training, environments,
-    profiling, ...) by name, as one process: every tool is single-process, and N copies of a
-    checkpoint tool would race on one output directory.
+    profiling, ...) by name, as one process: every tool but calibrate-lowp is single-process (launch
+    that one under torchrun for more ranks), and N copies of a checkpoint tool would race on one
+    output directory.
 
     Flags after the tool name pass through to the underlying script, except the launcher's own
     (--list, --dry_run, --root, --halo-rollout-backend), which the CLI consumes first. Put ``--`` before a tool flag that

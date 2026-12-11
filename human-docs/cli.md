@@ -80,6 +80,7 @@ tool's help, not the launcher's.
 | `merge-ep-shards` / `merge-pp-stages` | merge a per-rank EP save or the per-node directories of a pipeline-parallel save into one loadable checkpoint; see [Checkpoints](checkpoints.md) |
 | `merge-peft-adapters` / `merge-models` | fold an adapter into its base, or merge several checkpoints in weight space |
 | `convert-to-bf16` / `quantize-to-lowp` / `unfuse-moe-experts` / `reset-sinks` / `reattach-vision-tower` | checkpoint post-processing: bf16 export, low-precision export, per-expert layout, GPT-OSS sink reset, the vision tower back on a text-only export |
+| `calibrate-lowp` | run fixed rows of an SFT config's dataset through a checkpoint and record the loss, and under `lowp_precision: fp4` the static input scales an engine serving nvfp4 with 4-bit activations loads (no export writes them yet); see [Calibrating nvfp4 input scales](../agent-docs/optimization/low-precision-moe-kernels.md#calibrating-nvfp4-input-scales) ↗ |
 | `patch-vocab` | add tokens to a model's vocabulary before training |
 | `export-block-fp8` | write the block-FP8 checkpoint a rollout server boots from under `rollout_weight_precision: fp8_block`; see [Rollout Servers](rollout-servers.md) |
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a rollout server loads by path; see [Checkpoints](checkpoints.md) |
