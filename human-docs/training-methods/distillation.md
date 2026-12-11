@@ -22,7 +22,8 @@ tokenizer maps every token to the student's id works with every `distill_loss` b
 `uld_hybrid`. A teacher of another tokenizer works only with those two, which compare the two models on
 groups of tokens that spell the same text. The script checks this before any teacher weight loads.
 `examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-uld.yaml` distills LFM2.5-1.2B from Qwen3-4B
-this way.
+this way, and `examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-tools-uld-hybrid.yaml` does the
+same with `uld_hybrid` on multi-turn tool calls.
 
 ```bash
 halo launch teacher-distill \
