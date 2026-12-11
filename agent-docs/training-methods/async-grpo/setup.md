@@ -221,7 +221,8 @@ Start from `gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml` for a tool-heavy
 `qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml` for a light two-tool one.
 
 - Every family recipe runs `beta: 0`; the root template runs `0.01`.
-- The code-contests recipes drive two servers at `episode_timeout: 2700`; launch them with
+- The code-contests recipes drive two servers with prefetch on, at `episode_timeout: 2700`; launch them with
   `DIST_NCCL_TIMEOUT_MINUTES=60` ([timeout bounds](performance.md#sizing-a-run)). The Qwen3.6 curriculum stages and
   the notes recipes run `episode_timeout: 3600` (the Qwen3.8-27B one `5400`) and need `DIST_NCCL_TIMEOUT_MINUTES=120`.
-  The Muse Glimmer recipes drive two servers with prefetch off; the rest are single-server, prefetch off.
+  The Muse Glimmer recipes drive two servers with prefetch off. Every other recipe, the exam-QA and react-math ones and
+  the root template, runs one server with prefetch off.
