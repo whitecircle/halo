@@ -9,7 +9,8 @@ Use it when expert layers exceed single-GPU memory. Why the tokens-per-expert co
 every expert GEMM:
 [GPU Training Theory → Rows per expert in an MoE layer](../reference/gpu-training-theory.md#rows-per-expert-in-an-moe-layer).
 
-EP requires [DeepEP](https://github.com/deepseek-ai/DeepEP) and has no NCCL fallback. FSDP2 syncs the
+EP requires [DeepEP](https://github.com/deepseek-ai/DeepEP), or on B300 the opt-in
+[`moe_backend: mok`](#mixture-of-kittens-backend), and has no NCCL fallback. FSDP2 syncs the
 non-EP gradients, and the EP layers and the trainer sync the rest
 ([Gradient synchronization](#gradient-synchronization)). [Expert Tensor
 Parallelism](expert-tensor-parallelism.md) further shards each expert's FFN inside the EP group.
@@ -275,6 +276,59 @@ What an EP run has to plan around:
 - **`ep_buffer_backend: legacy`** selects the V1 CUDA-IPC `deep_ep.Buffer`: numerically identical,
   intranode only. It is rejected at config time for a cross-node group, a dispatch width above 8
   NVLink peers or above `gpus_per_node`, or a rank count DeepEP ships no tuned `Config` for.
+
+## Mixture-of-Kittens backend
+
+`moe_backend: mok` replaces DeepEP and the grouped GEMMs with [Mixture-of-Kittens](https://github.com/cursor/mixture-of-kittens)
+(commit `f3a8bd2`): one megakernel per direction runs the routing exchange, every routed SwiGLU expert and the weighted
+combine over NVLink symmetric memory (`halo/distributed/expert_parallel/mok.py`). The router, bias balancing, routing
+replay and the family's shared expert stay on Halo's path.
+
+- **Families** declare it on their spec (`MoEFamilySpec.supports_mok`): Qwen3 MoE and Qwen3.5/3.6 MoE. Any other
+  family, Qwen3-Next included, a model with no MoE block Halo wraps, a host without the `mok` package and a
+  plain `python` launch (it starts no process group; use `torchrun --nproc_per_node=1`) are refused before the
+  checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation is not SiLU
+  are refused when the layer is built.
+- **Refused at config time:** `expert_parallel_size` other than 1, 4 and 8 (MoK's schedule is also built for 16,
+  32 and 64, which no test trains), an EP group spanning NVLink domains,
+  TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, low precision, `use_grouped_gemm: false`, a non-default
+  `ep_buffer_backend`, FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`), a
+  run that declares no token budget, and online SDPG whose hint template inserts the answer, which no field bounds. Several EP groups in one NVLink domain are refused as under DeepEP: no MoK test
+  runs them, and the remedy is one group (`expert_parallel_size` at the domain's size, or a job of that many GPUs).
+- **Fixed buffers.** MoK sizes its buffers once and needs the same token count on every rank, so each forward is padded
+  to the run's budget rounded up to 512: the trainer's row length (`max_length`, `max_train_row_tokens` for environment
+  GRPO, the prompt plus completion budgets for online and offline GRPO) times the rows of the largest batch among the training
+  batch, the evaluation batch when the config schedules an evaluation (`eval_strategy`, `eval_on_start`), and the
+  reference precompute's under `precompute_ref_log_probs` (`precompute_ref_batch_size`, else the evaluation batch).
+  Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch
+  shorter than the budget pays for the whole of it, and a larger evaluation or precompute batch is paid on every
+  training step (the config warns). A forward past the budget on any rank raises on every rank of the group, which
+  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. A packed GRPO micro-batch carries several rows, so a
+  `packed_microbatch_tokens` past the budget is refused at construction, and a round whose rows fit no
+  `steps_per_generation` bins of the budget raises on every rank when it is planned. The loss forward of a slot
+  carries its bin's rows only, so no bin within the budget passes it.
+- **Schedule and ring.** A rank's schedule holds the most rows any routing can send it, each local expert's rounded
+  up to 256 (`_schedule_capacity_multiplier`): MoK traps in its kernel past it, with no message, and its default
+  holds half the group's rows. MoK allocates every routed activation at its ring's size and Halo saves them for the
+  backward, `(hidden + 3 × intermediate) × 2` bytes a row per layer; the ring is twice a rank's even share,
+  `2 × capacity × top_k` rows, and a rank routed more replays it.
+- **Costs Halo adds:** MoK always runs a shared expert, which Halo gives zero weights (about 1/top-k more expert FLOPs);
+  the expert banks are transposed to MoK's layout and back on every call (`halo/kernels/batched_transpose.py`).
+- **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. Its first forward runs one zero token
+  forward and backward through MoK before the `ep.mok` span, so the transposes compile and MoK's kernels load outside
+  it, and `cleanup_ep` releases MoK's workspaces.
+- **Communication SMs** each way follow the expert width (`_mok_config`): 48 up to an intermediate size of 1024, 42 up
+  to 2048, 36 past it, as narrow experts are communication-bound. MoK's default 40/28 is 4-14% slower on B300.
+- **Measured** in Halo's EP4 layer on B300 (one MoE layer forward and backward, DeepEP bf16 as the baseline): MoK bf16 runs
+  Qwen3-30B-A3B's experts at 0.81×, 0.90× and 0.98× DeepEP bf16 at 4,096, 8,192 and 16,384 tokens per GPU; on a Qwen3
+  block at a gpt-oss-like (3072/3072, 32 experts) and DeepSeek-V3's shape it runs 0.78-0.87× and 0.61-0.82×.
+  One layer at DeepSeek-V3's shape peaks at 23.0 and 33.8 GiB per rank at 4,096 and 16,384 tokens per GPU, against
+  DeepEP bf16's 12.0 and 16.5.
+- **Install.** The Blackwell image builds it at `f3a8bd2` for SM103 (`MOK_ARCH`, one arch per build), so `mok`
+  is refused on B200 (SM100). Its build refuses an nvcc that is not torch's CUDA (13.0)
+  while the image ships the 13.2 toolkit, so the Dockerfile installs the 13.0 compiler for that step and removes it
+  again; `--no-deps` keeps the locked NCCL, which pip would replace with torch's metadata pin and DeepEP's build does
+  not link against.
 
 ## Gradient synchronization
 

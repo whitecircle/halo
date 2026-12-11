@@ -46,7 +46,7 @@ from halo.models.introspection.config_access import (
     set_config_field_run_scoped,
     snapshot_config_fields,
 )
-from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.context_window import bounded_row_length, row_length_field
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -227,6 +227,17 @@ class DistributedTrainerMixin(
         """The longest row one forward carries as the config bounds it, or ``None`` where it does not (the model's
         context window then bounds it); ``sources`` are further objects that carry the bound."""
         return bounded_row_length(training_config, *sources)
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The config field :meth:`declared_row_length` reads, as a refusal names it."""
+        return row_length_field(training_config, *sources)
+
+    @classmethod
+    def uncounted_row_tokens(cls, training_config, *sources) -> str | None:
+        """What a forward's rows carry past ``declared_row_length``, or None. A backend whose buffers cannot grow
+        refuses a run with any."""
+        return None
 
     @classmethod
     def reject_undeclared_axes(cls, *, cp_size: int, pp_size: int) -> None:
@@ -708,5 +719,5 @@ class DistributedTrainerMixin(
         # Layers already collected freed nothing (a finalizer must not run a collective); swept here instead.
         freed = free_unclaimed_ep_buffers()
         if (count > 0 or freed > 0) and is_global_main_process():
-            logger.info(f"✓ Released {count} DeepEP layers, freed {freed} buffers")
+            logger.info(f"✓ Released {count} EP layers, freed {freed} buffers")
         barrier()
