@@ -84,10 +84,15 @@ def _evaluate(name, data_file, adapter=None, seeds=(1, 2, 3), temperature=0.7, l
         cut = out / f"data_first{limit}.jsonl"
         cut.write_text("".join(open(data, encoding="utf-8").readlines()[:limit]), encoding="utf-8")
         data = str(cut)
+    model = BASE_MODEL
+    if adapter:  # a DPO adapter sits on the merged SFT model, not on the base model
+        base = json.loads((Path(adapter) / "adapter_config.json").read_text()).get("base_model_name_or_path")
+        if base and Path(base).is_dir():
+            model = base
     preds = []
     for s in seeds:
         p = out / f"preds_seed{s}.jsonl"
-        cmd = ["python", "-m", "evaluation.generate_dj", "--model", BASE_MODEL, "--data", data,
+        cmd = ["python", "-m", "evaluation.generate_dj", "--model", model, "--data", data,
                "--out", str(p), "--seed", str(s), "--temperature", str(temperature), "--batch_size", str(batch_size)]
         if adapter:
             cmd += ["--adapter", str(adapter)]
