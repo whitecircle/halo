@@ -11,6 +11,32 @@ GD_WARMUP_STEPS = 8
 GD_MAX_LENGTH = 512
 GD_LR = 1e-4
 GD_SEED = 31
+# Halo cw-stb-u*-clean leaf recipe (configs/cw-stb-u-leaf-halo-modal.yaml).
+GD_LORA_ALPHA = 16
+GD_LORA_DROPOUT = 0.05
+GD_ASSISTANT_TEMPLATE = "<|im_start|>assistant\n"
+
+
+def completion_label_ids(
+    tokenizer: Any,
+    text: str,
+    *,
+    max_length: int = GD_MAX_LENGTH,
+    assistant_template: str = GD_ASSISTANT_TEMPLATE,
+) -> tuple[Any, Any]:
+    """``input_ids`` and ``labels`` with Halo ``PADDED_SPAN_POLICY`` completion-only masking."""
+    from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: PLC0415
+
+    enc = tokenizer(text, truncation=True, max_length=max_length, return_tensors="pt")
+    input_ids_batch = enc.input_ids
+    labels_batch = build_training_labels(
+        input_ids_batch,
+        tokenizer,
+        assistant_template,
+        train_on_completions_only=True,
+        span_policy=PADDED_SPAN_POLICY,
+    )
+    return input_ids_batch[0], labels_batch[0]
 
 
 def sft_texts(train_data: Path | str, tokenizer: Any) -> list[str]:
