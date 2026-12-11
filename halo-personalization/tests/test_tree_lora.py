@@ -79,6 +79,38 @@ def test_gd_budget_defaults_agree():
     )
     assert budget[0] == theta_edit.DEFAULT_EDIT_STEPS
     assert update_mod.THETA_LATENT_EDIT is theta_edit.THETA_LATENT_EDIT
+    assert update_mod.THETA_LATENT_RECIPES is theta_edit.THETA_LATENT_RECIPES
+    assert update_mod.THETA_LATENT_RECIPES == (
+        theta_edit.THETA_LATENT_EDIT,
+        theta_edit.THETA_LATENT_EDIT_GD_MATCHED,
+    )
+
+
+def test_gd_leaf_recipe_constants_match_halo_yaml():
+    import yaml  # noqa: PLC0415
+    from halo_pers.tree.gd import (  # noqa: PLC0415
+        GD_ASSISTANT_TEMPLATE,
+        GD_LORA_ALPHA,
+        GD_LORA_DROPOUT,
+        GD_LR,
+        GD_MAX_LENGTH,
+        GD_MAX_STEPS,
+        GD_SEED,
+        GD_WARMUP_STEPS,
+    )
+
+    cfg = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "configs" / "cw-stb-u-leaf-halo-modal.yaml").read_text()
+    )
+    assert cfg["assistant_message_template"] == GD_ASSISTANT_TEMPLATE
+    assert cfg["lora_alpha"] == GD_LORA_ALPHA
+    assert cfg["lora_dropout"] == GD_LORA_DROPOUT
+    assert cfg["train_on_completions_only"] is True
+    assert cfg["max_steps"] == GD_MAX_STEPS
+    assert cfg["warmup_steps"] == GD_WARMUP_STEPS
+    assert cfg["max_length"] == GD_MAX_LENGTH
+    assert cfg["learning_rate"] == GD_LR
+    assert cfg["seed"] == GD_SEED
 
 
 def test_editor_leaf_writer():
@@ -148,6 +180,24 @@ def test_theta_writer_routes_recipe():
         assert kwargs["steps"] == ctx.theta_preferred_steps
         assert kwargs["train_data"] == "data/train_u1.jsonl"
         assert "description" not in kwargs and "condition_on_description" not in kwargs
+        assert kwargs["train_on_completions_only"] is False
+        assert kwargs["gd_leaf_config"] is False
+
+        update_leaf(replace(ctx, theta_recipe=update.THETA_LATENT_EDIT_GD_MATCHED))
+        name, kwargs = calls[-1]
+        assert name == "edit"
+        assert kwargs["train_on_completions_only"] is True
+        assert kwargs["gd_leaf_config"] is True
+
+        update_leaf(replace(ctx, theta_train_on_completions_only=True))
+        _, kwargs = calls[-1]
+        assert kwargs["train_on_completions_only"] is True
+        assert kwargs["gd_leaf_config"] is False
+
+        update_leaf(replace(ctx, theta_gd_leaf_config=True))
+        _, kwargs = calls[-1]
+        assert kwargs["train_on_completions_only"] is False
+        assert kwargs["gd_leaf_config"] is True
 
         update_leaf(replace(ctx, theta_recipe=update.THETA_ROUNDTRIP, theta_preferred_steps=0))
         name, kwargs = calls[-1]
@@ -156,8 +206,10 @@ def test_theta_writer_routes_recipe():
         try:
             update_leaf(replace(ctx, theta_recipe="decode"))
             raise AssertionError("expected ValueError for an unknown theta_recipe")
-        except ValueError:
-            pass
+        except ValueError as exc:
+            message = str(exc)
+        for name in (*update.THETA_LATENT_RECIPES, update.THETA_ROUNDTRIP):
+            assert name in message, message
     finally:
         update.export_theta_latent_edit, update.export_theta_lora = saved
 

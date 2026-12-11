@@ -42,6 +42,7 @@ from halo_pers.tree.theta_lora import (
 THETA_LATENT_EDIT = "latent_edit"
 # Same latent parameterization as ``latent_edit`` with GD leaf SFT loss and PEFT hyperparams.
 THETA_LATENT_EDIT_GD_MATCHED = "latent_edit_gd_matched"
+THETA_LATENT_RECIPES = (THETA_LATENT_EDIT, THETA_LATENT_EDIT_GD_MATCHED)
 DEFAULT_PRESCALE = 10.0
 # ``LATENT_LR`` in WSL's train.ipynb for theta-200M.
 DEFAULT_EDIT_LR = 0.03
