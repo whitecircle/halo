@@ -518,9 +518,10 @@ named splits gets this verdict split by split.
 `SKIPS_GRADIENT_UPDATE` defaults to false on `DistributedTrainerMixin`. A trainer that edits weights
 sets it and applies the edit from its own `train()`. The shared loop then refuses to run:
 `_inner_training_loop` and `_run_epoch` raise before the stock body, which runs the backward pass
-and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` calls
-`build_perturbation` and `apply_edit`, then raises unless the weight moved by exactly the perturbation
-([Weight-Edit Trainer Version One](weight-edit-v1-design.md)); `resolve_reward` still raises. Every other
+and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` runs on one process:
+each step `build_perturbation` draws seeded noise for every LoRA B matrix, `apply_edit` adds it, and the edit
+stays only if `resolve_reward` scores higher, otherwise the saved B matrices are copied back
+([Weight-Edit Trainer](weight-edit-design.md)). The score is a fixed constant for now. Every other
 trainer leaves the flag false and still enters the stock loop.
 
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in

@@ -1,12 +1,22 @@
-"""Weight-edit trainer. ``train`` builds a perturbation, applies it as an edit, and checks the weight moved by it.
+"""Weight-edit trainer. ``train`` nudges every LoRA B matrix with seeded noise and keeps a nudge the score favors.
 
 The shared loop is refused: it would run a backward pass and an optimizer step.
 """
 
+import math
+import time
+
 import torch
 from transformers import Trainer
 
+from halo.log import info_logger
+from halo.runtime.ranks import is_multi_rank_run
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+
+logger = info_logger(__name__)
+
+# Every nudge scores the same until the conversations are scored, so none is kept.
+FIXED_REWARD = 0.0
 
 
 class WeightEditTrainer(DistributedTrainerMixin, Trainer):
@@ -20,46 +30,143 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         "last-stage function of one pipeline stage's logits and labels"
     )
 
-    weight: torch.Tensor | None = None
-
     def __init__(self, *args, **kwargs):
-        weight = kwargs.pop("weight", None)
+        model = kwargs.pop("model", None)
+        conversations = kwargs.pop("conversations", None)
+        steps = kwargs.pop("steps", 20)
+        sigma = kwargs.pop("sigma", 1e-3)
+        seed = kwargs.pop("seed", 0)
         if args or kwargs:
             raise NotImplementedError(
-                "WeightEditTrainer takes only weight= for now; a model, training arguments and datasets are not "
-                f"wired yet (got {len(args)} positional and {sorted(kwargs)} keyword arguments)."
+                "WeightEditTrainer takes only model=, conversations=, steps=, sigma= and seed= as keywords; "
+                f"training arguments and datasets are not wired yet (got {len(args)} positional and "
+                f"{sorted(kwargs)} keyword arguments)."
             )
-        self.weight = weight
+        if model is None or conversations is None:
+            raise ValueError("WeightEditTrainer needs model= (a PEFT LoRA model) and conversations= (a list).")
+        if steps < 1 or not sigma > 0:
+            raise ValueError(f"WeightEditTrainer needs steps >= 1 and sigma > 0, got steps={steps}, sigma={sigma}.")
+        self.model = model
+        self.conversations = list(conversations)
+        self.steps = steps
+        self.sigma = sigma
+        self.seed = seed
+        self.lora_b = {name: param for name, param in model.named_parameters() if "lora_B" in name}
+        if not self.lora_b:
+            raise ValueError(
+                f"{type(model).__name__} has no parameter named like 'lora_B'; wrap the model with "
+                "peft.get_peft_model and a LoraConfig first."
+            )
 
     def train(self, resume_from_checkpoint=None, *args, **kwargs):
-        """Apply one edit and raise ``RuntimeError`` unless the weight moved by exactly its delta.
+        """Run ``steps`` nudge-score-keep rounds on one process and return the scores and per-step history.
 
-        Without a weight it starts from the 4 x 4 ``arange`` fixture. Does not call the stock training loop.
+        Raises on a resume path, any extra argument, a multi-rank process group or a non-finite score.
+        Does not call the stock training loop.
         """
-        if self.weight is None:
-            self.weight = torch.arange(16.0).reshape(4, 4)
-        perturbation = self.build_perturbation()
-        before = self.weight.clone()
-        self.apply_edit(perturbation)
-        b, a = perturbation
-        delta = b @ a
-        if not torch.equal(self.weight - before, delta):
-            raise RuntimeError(
-                f"the edit did not add the expected delta {delta.tolist()}: "
-                f"before {before.tolist()}, after {self.weight.tolist()}"
+        if resume_from_checkpoint is not None or args or kwargs:
+            raise NotImplementedError(
+                "WeightEditTrainer.train takes no arguments yet: resume and trainer arguments are not wired "
+                f"(got resume_from_checkpoint={resume_from_checkpoint!r}, {len(args)} positional and "
+                f"{sorted(kwargs)} keyword arguments)."
             )
-
-    def build_perturbation(self):
-        """The rank-one mock LoRA pair ``(B, A)``; ``B @ A`` adds exactly +1 to every element of a 4 x 4 weight."""
-        return torch.ones(4, 1), torch.ones(1, 4)
-
-    def resolve_reward(self, perturbation):
-        """The reward for ``perturbation``. Raises until a reward is computed."""
-        raise NotImplementedError(
-            "resolve_reward is a stub. It has to score the perturbation. The score is not a gradient."
+        if is_multi_rank_run():
+            raise RuntimeError("WeightEditTrainer runs on one process; launch it with python, not torchrun.")
+        run_start = time.perf_counter()
+        start_score = self._checked_reward()
+        logger.info(
+            "weight edit: model %s, LoRA %s, %d conversations, %d steps, sigma %g, seed %d, start score %.6g",
+            self._model_name(),
+            self._lora_summary(),
+            len(self.conversations),
+            self.steps,
+            self.sigma,
+            self.seed,
+            start_score,
         )
+        score = start_score
+        history = []
+        for step in range(1, self.steps + 1):
+            step_start = time.perf_counter()
+            perturbation = self.build_perturbation(step)
+            saved = {name: param.detach().clone() for name, param in self.lora_b.items()}
+            self.apply_edit(perturbation)
+            before, after = score, self._checked_reward()
+            # Keep-if-not-worse, `after >= before`, would keep every nudge while the score is fixed.
+            kept = after > before
+            if kept:
+                score = after
+            else:
+                with torch.no_grad():
+                    for name, param in self.lora_b.items():
+                        param.copy_(saved[name])
+            seconds = time.perf_counter() - step_start
+            step_seed = self._step_seed(step)
+            history.append(
+                {"step": step, "seed": step_seed, "before": before, "after": after, "kept": kept, "seconds": seconds}
+            )
+            logger.info(
+                "step %d/%d seed %d: score %.6g -> %.6g, %s, %.3fs",
+                step,
+                self.steps,
+                step_seed,
+                before,
+                after,
+                "kept" if kept else "undone",
+                seconds,
+            )
+        kept_count = sum(entry["kept"] for entry in history)
+        logger.info(
+            "weight edit done: score %.6g -> %.6g, kept %d/%d, %.2fs",
+            start_score,
+            score,
+            kept_count,
+            self.steps,
+            time.perf_counter() - run_start,
+        )
+        return {
+            "start_score": start_score,
+            "final_score": score,
+            "kept": kept_count,
+            "steps": self.steps,
+            "history": history,
+        }
 
-    def apply_edit(self, perturbation, reward=None):
-        """Add ``B @ A`` to ``weight`` in place."""
-        b, a = perturbation
-        self.weight.add_(b @ a)
+    def build_perturbation(self, step):
+        """One Gaussian nudge of std ``sigma`` per LoRA B matrix, keyed by name; the same ``(seed, step)`` replays it."""
+        generator = torch.Generator().manual_seed(self._step_seed(step))
+        return {
+            name: (torch.randn(param.shape, generator=generator) * self.sigma).to(param.device, param.dtype)
+            for name, param in self.lora_b.items()
+        }
+
+    def resolve_reward(self):
+        """The score of the current weights: ``FIXED_REWARD`` until the conversations are scored."""
+        return FIXED_REWARD
+
+    def apply_edit(self, perturbation):
+        """Add each nudge to its LoRA B matrix in place."""
+        with torch.no_grad():
+            for name, param in self.lora_b.items():
+                param.add_(perturbation[name])
+
+    def _checked_reward(self):
+        score = float(self.resolve_reward())
+        if not math.isfinite(score):
+            raise RuntimeError(f"resolve_reward returned a non-finite score {score}; a step cannot be compared to it.")
+        return score
+
+    def _model_name(self):
+        config = getattr(self.model, "config", None)
+        return getattr(config, "_name_or_path", "") or type(self.model).__name__
+
+    def _lora_summary(self):
+        configs = getattr(self.model, "peft_config", {})
+        adapters = [
+            f"{name}: r={config.r}, targets={sorted(config.target_modules)}" for name, config in configs.items()
+        ]
+        return "; ".join(adapters) or f"{len(self.lora_b)} B matrices"
+
+    def _step_seed(self, step):
+        # The run seed in the high bits, so two steps of one run never share a stream.
+        return (self.seed << 32) + step

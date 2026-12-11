@@ -1,16 +1,21 @@
-"""Version one of the weight-edit trainer: train() adds a fixed rank-one LoRA delta to one tensor, checked exactly.
+"""Version two of the weight-edit trainer: seeded nudges on every LoRA B matrix, kept only when the score rises.
 
-An apply that adds nothing, or adds the delta twice, has to raise from train() itself.
+Under the fixed score every nudge has to land and then be undone bit for bit, without the stock loop.
 """
+
+import itertools
+import math
 
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, Qwen3Config
 
 from halo.trainers.loop.checkpointing import CheckpointingMixin
+from halo.trainers.weight_edit import trainer as weight_edit
 from halo.trainers.weight_edit.trainer import WeightEditTrainer
 
-_FIXTURE = torch.arange(16.0).reshape(4, 4)
-_PLUS_ONE = torch.ones(4, 4)
+_STEPS = 4
 
 
 @pytest.fixture
@@ -19,49 +24,125 @@ def trainer(monkeypatch):
         raise AssertionError("the stock training loop ran")
 
     monkeypatch.setattr(CheckpointingMixin, "train", stock_train)
-    return object.__new__(WeightEditTrainer)
+    torch.manual_seed(0)
+    config = Qwen3Config(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=64,
+        vocab_size=128,
+    )
+    model = get_peft_model(
+        AutoModelForCausalLM.from_config(config),
+        LoraConfig(target_modules=["q_proj", "v_proj"], r=8, lora_dropout=0.0),
+    )
+    trainer = WeightEditTrainer(model=model, conversations=["hi", "bye"], steps=_STEPS)
+    # Nonzero B, so an undo that subtracts the nudge rounds away from the start.
+    with torch.no_grad():
+        for param in trainer.lora_b.values():
+            param.normal_()
+    return trainer
+
+
+def _snapshot(trainer):
+    return {name: param.detach().clone() for name, param in trainer.lora_b.items()}
+
+
+def _unchanged(trainer, start):
+    return all(torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
 
 
 def test_the_trainer_refuses_the_gradient_loop():
     assert WeightEditTrainer.SKIPS_GRADIENT_UPDATE is True
 
 
-def test_the_mock_lora_adds_plus_one_everywhere(trainer):
-    b, a = trainer.build_perturbation()
+def test_a_fixed_score_undoes_every_nudge_bit_for_bit(trainer):
+    start = _snapshot(trainer)
 
-    assert b.shape == (4, 1) and a.shape == (1, 4)
-    assert torch.equal(b @ a, _PLUS_ONE)
-    b_again, a_again = trainer.build_perturbation()
-    assert torch.equal(b_again, b) and torch.equal(a_again, a)
+    result = trainer.train()
+
+    assert len(trainer.lora_b) == 4
+    assert _unchanged(trainer, start)
+    assert result["kept"] == 0 and result["steps"] == _STEPS
+    assert result["start_score"] == result["final_score"] == weight_edit.FIXED_REWARD
+    assert [entry["step"] for entry in result["history"]] == list(range(1, _STEPS + 1))
+    assert all(
+        set(entry) == {"step", "seed", "before", "after", "kept", "seconds"} and entry["kept"] is False
+        for entry in result["history"]
+    )
 
 
-def test_train_adds_exactly_the_delta_without_the_stock_loop(trainer):
+def test_an_undo_by_subtraction_would_not_restore_the_start(trainer):
+    perturbation = trainer.build_perturbation(1)
+
+    assert any(
+        not torch.equal((param + perturbation[name]) - perturbation[name], param)
+        for name, param in trainer.lora_b.items()
+    )
+
+
+def test_every_step_scores_a_landed_nudge(trainer, monkeypatch):
+    start = _snapshot(trainer)
+    moved = []
+
+    def record():
+        moved.append(not _unchanged(trainer, start))
+        return weight_edit.FIXED_REWARD
+
+    monkeypatch.setattr(trainer, "resolve_reward", record)
     trainer.train()
 
-    assert trainer.weight.shape == (4, 4) and trainer.weight.dtype == torch.float32
-    assert torch.equal(trainer.weight, _FIXTURE + _PLUS_ONE)
+    assert moved == [False] + [True] * _STEPS
 
 
-def test_an_apply_that_adds_nothing_fails(trainer, monkeypatch):
-    monkeypatch.setattr(WeightEditTrainer, "apply_edit", lambda self, perturbation, reward=None: None)
+def test_a_step_replays_its_noise(trainer):
+    first, again, second = trainer.build_perturbation(1), trainer.build_perturbation(1), trainer.build_perturbation(2)
 
-    with pytest.raises(RuntimeError, match="delta"):
+    assert first.keys() == trainer.lora_b.keys()
+    assert all(torch.equal(first[name], again[name]) for name in first)
+    assert all(not torch.equal(first[name], second[name]) for name in first)
+    assert all(noise.abs().max() > 0 and noise.std() < 10 * trainer.sigma for noise in first.values())
+
+
+def test_a_rising_score_keeps_every_nudge(trainer, monkeypatch):
+    start = _snapshot(trainer)
+    scores = itertools.count()
+    monkeypatch.setattr(trainer, "resolve_reward", lambda: float(next(scores)))
+
+    result = trainer.train()
+
+    assert result["kept"] == _STEPS
+    assert result["final_score"] == _STEPS and result["start_score"] == 0
+    assert all(not torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
+
+
+@pytest.mark.parametrize(
+    "call",
+    [lambda t: t.train("checkpoint-10"), lambda t: t.train(None, "extra"), lambda t: t.train(trial=None)],
+    ids=["resume", "positional", "keyword"],
+)
+def test_train_refuses_an_argument_it_would_ignore(trainer, call):
+    with pytest.raises(NotImplementedError, match="takes no arguments"):
+        call(trainer)
+
+
+def test_a_non_finite_score_raises(trainer, monkeypatch):
+    monkeypatch.setattr(trainer, "resolve_reward", lambda: math.nan)
+
+    with pytest.raises(RuntimeError, match="non-finite"):
         trainer.train()
 
 
-def test_an_apply_that_adds_twice_fails(trainer, monkeypatch):
-    apply_once = WeightEditTrainer.apply_edit
+def test_a_multi_rank_run_raises(trainer, monkeypatch):
+    monkeypatch.setattr(weight_edit, "is_multi_rank_run", lambda: True)
 
-    def apply_twice(self, perturbation, reward=None):
-        apply_once(self, perturbation, reward)
-        apply_once(self, perturbation, reward)
-
-    monkeypatch.setattr(WeightEditTrainer, "apply_edit", apply_twice)
-
-    with pytest.raises(RuntimeError, match="delta"):
+    with pytest.raises(RuntimeError, match="one process"):
         trainer.train()
 
 
-def test_scoring_stays_empty(trainer):
-    with pytest.raises(NotImplementedError, match="resolve_reward"):
-        trainer.resolve_reward(object())
+def test_the_constructor_refuses_unknown_arguments(trainer):
+    with pytest.raises(NotImplementedError, match="keywords"):
+        WeightEditTrainer(trainer.model, conversations=[])
+    with pytest.raises(NotImplementedError, match="keywords"):
+        WeightEditTrainer(model=trainer.model, conversations=[], args=None)
