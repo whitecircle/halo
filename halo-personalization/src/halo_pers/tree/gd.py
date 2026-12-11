@@ -25,6 +25,10 @@ def completion_label_ids(
     assistant_template: str = GD_ASSISTANT_TEMPLATE,
 ) -> tuple[Any, Any]:
     """``input_ids`` and ``labels`` with Halo ``PADDED_SPAN_POLICY`` completion-only masking."""
+    import sys  # noqa: PLC0415
+
+    if "/pkg" not in sys.path:
+        sys.path.insert(0, "/pkg")
     from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: PLC0415
 
     enc = tokenizer(text, truncation=True, max_length=max_length, return_tensors="pt")
