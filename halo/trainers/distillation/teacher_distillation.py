@@ -55,7 +55,7 @@ from halo.trainers.distillation.divergences import (
 from halo.trainers.distillation.uld import (
     AlignedGroups,
     aligned_group_terms,
-    require_group_comparison,
+    build_group_comparison,
     resolve_aligned_chunk_rows,
     resolve_aligned_groups,
     resolve_aligned_vocab_widths,
@@ -73,7 +73,8 @@ from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 logger = logging.getLogger(__name__)
 
 # Logits planes the full-logits path holds at its peak, each in the run's precision: both models' logits, and the
-# student's gradient plane in the backward. uld also keeps each side's gathered group rows and their gradient.
+# student's gradient plane in the backward. uld and uld_hybrid also keep each side's gathered group rows and their
+# gradient.
 _FULL_LOGITS_PLANES = 3
 _ALIGNED_FULL_LOGITS_PLANES = 5
 
@@ -101,7 +102,7 @@ def reject_token_loss_across_tokenizers(distill_loss: str, tokenizer, teacher_to
     if not is_aligned_group_loss(distill_loss) and not has_same_token_ids(tokenizer, teacher_tokenizer):
         raise ValueError(
             f"distill_loss={distill_loss!r} compares the two models' logits token id by token id, and the teacher's "
-            f"tokenizer has another vocabulary. Set distill_loss: uld, which compares a teacher of another "
+            f"tokenizer has another vocabulary. Set distill_loss: uld or uld_hybrid, which compare a teacher of another "
             f"tokenizer on byte-aligned token groups, or use a teacher of the student's tokenizer."
         )
 
@@ -123,7 +124,7 @@ class DistributedTeacherDistillationTrainer(
     HiddenStateForwardMixin, StoredMetricsMixin, DistributedTrainerMixin, Trainer
 ):
     """Loss is ``distill_alpha * L_distill + (1 - distill_alpha) * L_clm``, each term one mean over the micro-batch's
-    supervised tokens (``L_distill`` over its compared groups under ``uld``). The teacher is not
+    supervised tokens (``L_distill`` over its compared groups under ``uld`` and ``uld_hybrid``). The teacher is not
     parallelized and runs no-grad."""
 
     _tag_names = ["trl", "distillation", "knowledge-distillation"]
@@ -248,12 +249,12 @@ class DistributedTeacherDistillationTrainer(
             logger.info(f"Teacher model moved to {device} and set to eval mode")
 
     def _configure_aligned_groups(self, tokenizer, teacher_tokenizer) -> torch.device:
-        """Place the teacher and bind the group comparison."""
+        """Place the teacher and bind the group comparison, its tensors on the student's device."""
         self._vocab_widths = resolve_aligned_vocab_widths(
             self.model.config, self.teacher_model.config, tokenizer, teacher_tokenizer
         )
         device = place_and_freeze(self.teacher_model, self.model)
-        self._group_comparison = require_group_comparison(self.args.distill_loss)
+        self._group_comparison = build_group_comparison(self.args, tokenizer, teacher_tokenizer, device)
         return device
 
     def _reject_unchunkable_loss(self) -> None:
@@ -442,7 +443,7 @@ class DistributedTeacherDistillationTrainer(
     def _aligned_group_losses(self, model, inputs, model_inputs, hard_labels, supervised, metrics):
         """``(student outputs, distillation, cross-entropy)``: the distillation term one mean over the micro-batch's
         compared groups, the cross-entropy one mean over its supervised tokens. Adds ``aligned_token_frac``, the
-        supervised student tokens' share in a compared group, to ``metrics``."""
+        supervised student tokens' share in a compared group, and each term of a comparison of several to ``metrics``."""
         missing = [name for name in TEACHER_BATCH_COLUMNS if name not in inputs]
         if missing:
             raise ValueError(
@@ -473,7 +474,11 @@ class DistributedTeacherDistillationTrainer(
             )
             cross_entropy_mask = supervised
         compared = torch.ones(groups.count, dtype=torch.bool, device=group_terms.device)
-        group_loss = group_terms.squeeze(-1)
+        comparison = self._group_comparison
+        if comparison.metric_names:
+            for name, column in zip(comparison.metric_names, group_terms.unbind(-1), strict=True):
+                metrics[name] = pooled_token_mean(column, compared).detach()
+        group_loss = comparison.combine(group_terms)
         metrics["aligned_token_frac"] = groups.aligned_tokens / supervised.sum().clamp(min=1)
         return (
             student_outputs,
@@ -497,9 +502,9 @@ class DistributedTeacherDistillationTrainer(
             rows_are_logits,
             [teacher_rows],
             groups,
-            self._group_comparison,
+            self._group_comparison.terms,
             self.args.distill_temperature,
-            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths),
+            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths, self._group_comparison),
         )
         with torch.set_grad_enabled(self.args.distill_alpha != 1.0 and torch.is_grad_enabled()):
             token_cross_entropy = shifted_token_cross_entropy(student_logits, hard_labels)
@@ -530,7 +535,7 @@ class DistributedTeacherDistillationTrainer(
         )
         cross_entropy, group_terms = terms.split([rows.numel(), terms.numel() - rows.numel()])
         # The column count is spelled out: with no group compared, the flat terms hold no element to infer it from.
-        return group_terms.view(groups.count, 1), cross_entropy
+        return group_terms.view(groups.count, len(self._group_comparison.weights)), cross_entropy
 
     def _projected_student_group_terms(
         self,
@@ -573,8 +578,8 @@ class DistributedTeacherDistillationTrainer(
             teacher_head.project,
             teacher_rows,
             groups,
-            self._group_comparison,
+            self._group_comparison.terms,
             self.args.distill_temperature,
-            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths),
+            chunk_rows=resolve_aligned_chunk_rows(self._vocab_widths, self._group_comparison),
         )
         return torch.cat([cross_entropy.flatten(), group_terms.flatten()])
