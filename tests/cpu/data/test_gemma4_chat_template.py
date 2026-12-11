@@ -5,11 +5,10 @@ it, for a single turn, a system prompt, a multi-turn history, a tool round, a to
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
 prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
-prompt; with thinking on, a preference prompt ending in such a turn is refused by name, as it renders otherwise with
-the replies after it, and the pair stored with that turn opening each reply trains its answers after the served prompt.
-``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last
-turn, which opens with the closed thought channel, and with thinking off the closed channel opens every model turn the
-hub leaves without one; either way it keeps open the model turn the hub closes before a generation prompt that
+prompt, and a preference prompt ending in such a turn renders it as history, the replies after it trained after the
+served prompt. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that
+last turn, which opens with the closed thought channel, and with thinking off the closed channel opens every model turn
+the hub leaves without one; either way it keeps open the model turn the hub closes before a generation prompt that
 continues it."""
 
 import copy
@@ -208,6 +207,8 @@ def test_with_thinking_on_the_chat_template_adds_the_closed_channel_to_that_last
     trained = render_template(ours, messages, **kwargs)
     assert trained.count(CLOSED_CHANNEL) == 1
     assert trained.replace(CLOSED_CHANNEL, "") == render_template(hub, messages, **kwargs)
+    # A prompt that completions follow renders that turn as the history it becomes.
+    assert render_template(ours, messages, turns_follow=True, **kwargs) == render_template(hub, messages, **kwargs)
     history = [*messages, SECOND_REPLY if messages[-1].get("tool_calls") else _user("Ok.")]
     served = render_template(ours, history, add_generation_prompt=True, **kwargs)
     assert served == render_template(hub, history, add_generation_prompt=True, **kwargs)
@@ -272,23 +273,15 @@ def _split_pair(tokenizer, variables: dict, prompt: list[dict], replies: dict) -
 
 @pytest.mark.parametrize("switch", SWITCHES)
 @pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
-def test_a_preference_prompt_ending_in_an_unreasoned_call_after_a_reply(path, switch):
-    """With thinking on, the call renders with the closed channel as the prompt's last turn and without it once the
-    replies follow, so the split refuses the pair and names that turn. Stored with the call opening each reply, the
-    pair splits under every switch, each answer after the prompt a server sends before it."""
+def test_a_preference_prompt_ending_in_an_unreasoned_call_after_a_reply_renders_it_as_history(path, switch):
+    """The call, which a training row ending on it opens with the closed channel under thinking on, renders in the
+    split prompt as the history it is once the replies follow: the prompt is the start of the one a server sends after
+    the call's reply, and each answer follows that one."""
     tokenizer = _gemma4_tokenizer(path)
-    variables, thinking = _mode(path.read_text(), switch)
-    if thinking:
-        with pytest.raises(ValueError, match="The prompt ends in an assistant turn") as refusal:
-            _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
-        assert repr(f"<tool_response|>{CLOSED_CHANNEL}<|tool_call>")[1:-1] in str(refusal.value)
-    else:
-        _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
-    *prompt, call = PROMPT_ENDING_IN_A_CALL
-    prompt_text, replies = _split_pair(
-        tokenizer, variables, prompt, {side: [call, *messages] for side, messages in PAIR_REPLIES.items()}
-    )
+    variables, _ = _mode(path.read_text(), switch)
+    prompt_text, replies = _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
     served = render_generation_prompt(tokenizer, [*PROMPT_ENDING_IN_A_CALL, SECOND_REPLY], tools=TOOLS, **variables)
+    assert served.startswith(prompt_text)
     for reply in replies:
         assert (prompt_text + reply).startswith(served)
 

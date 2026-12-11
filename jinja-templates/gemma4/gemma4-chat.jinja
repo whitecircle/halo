@@ -4,9 +4,9 @@
     template writes that channel in its generation prompt only, so a turn it renders for training follows a prefix the
     model never answers after. The E2B and E4B hub templates write no channel there; those models keep their own
     template. With thinking on, the last turn after a tool response opens with that channel too where it carries no
-    reasoning, as the generation prompt there opened it; a turn in history renders none, as the hub's. And a turn with
-    text beside its calls stays open after their replies, as the generation prompt continues it; the hub closes it
-    there. -#}
+    reasoning, as the generation prompt there opened it; a turn in history renders none, as the hub's, and so does that
+    last turn where turns_follow is set (a prompt that completions follow). And a turn with text beside its calls stays
+    open after their replies, as the generation prompt continues it; the hub closes it there. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -246,7 +246,7 @@
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
     {%- elif not enable_thinking and not continue_same_model_turn and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
-    {%- elif enable_thinking and after_tool_response and loop.last and role == 'model' -%}
+    {%- elif enable_thinking and after_tool_response and loop.last and not turns_follow and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
     {%- endif -%}
 

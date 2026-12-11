@@ -90,7 +90,8 @@ def test_the_preference_map_renders_through_the_seam():
 
 
 def test_the_smpo_vlm_row_renders_through_the_seam(monkeypatch):
-    """Otherwise the prefix-strip invariant compares two dialects of one conversation."""
+    """Otherwise the prefix-strip invariant compares two dialects of one conversation. The prompt's render alone adds
+    ``turns_follow``, as the sides follow it."""
     processor = _RecordingProcessor()
     contract = _seam_contract(processor)
     monkeypatch.setattr("halo.data.pipeline.preferences.resolve_tokenizer", lambda _p: _RecordingTokenizer())
@@ -104,7 +105,7 @@ def test_the_smpo_vlm_row_renders_through_the_seam(monkeypatch):
         truncation_mode="keep_end",
     )
 
-    assert processor.calls == [(conversation, contract) for conversation in (PROMPT, *SIDES)], (
+    assert processor.calls == [(PROMPT, {**contract, "turns_follow": True}), *[(side, contract) for side in SIDES]], (
         f"SMPO must render the prompt and each side through the seam, which passes {contract}"
     )
 

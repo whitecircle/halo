@@ -6,7 +6,8 @@
     the last turn after a tool response, which opens with the channel that prompt opened, closed. A turn with text
     beside its calls stays open after their responses, as the generation prompt continues it; the hub closes it
     there. Tool spellings are the hub's. Variables: reasoning_effort (the request's top-level field, merged in by the
-    server) and enable_thinking. The line names the level and what it asks for, never a token count. -#}
+    server), enable_thinking, and turns_follow, set on a prompt that completions follow, whose last turn then renders
+    as history. The line names the level and what it asks for, never a token count. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -249,7 +250,7 @@
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
     {%- elif not thinking and not continue_same_model_turn and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
-    {%- elif thinking and after_tool_response and loop.last and role == 'model' -%}
+    {%- elif thinking and after_tool_response and loop.last and not turns_follow and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
     {%- endif -%}
 

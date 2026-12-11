@@ -151,11 +151,11 @@ hub template renders a turn there that carries no reasoning with no channel. Bot
 of a render after a tool reply with `<|channel>thought\n<channel|>` where it carries no reasoning, so a training row
 whose last turn has none starts with the prompt a server sends. The same turn in history renders no channel, as the
 hub's, so a served prompt holds no empty block; an earlier turn of a row trained whole follows that history form. A
-preference or offline GRPO prompt that ends in such a turn renders it as the last turn alone and as history once the
-completions follow, so the split refuses the row
-([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)); store the prompt up to the tool reply
-before that turn and open each completion with it. KTO's rows, which TRL tokenizes, start the completion where the
-prompt's ids and the whole row's part, so that turn trains with each completion and TRL warns once.
+preference or offline GRPO prompt that ends in such a turn renders it in that history form too, under the
+`turns_follow` variable the split sets on the prompt's render
+([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so its completions train after the
+prompt a server sends. KTO's rows, which TRL tokenizes with no such variable, start the completion where the prompt's
+ids and the whole row's part, so that turn trains with each completion and TRL warns once.
 
 ## RL chat template
 

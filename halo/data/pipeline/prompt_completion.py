@@ -28,8 +28,10 @@ def _unsplittable_completion(
         # opened that turn.
         return ValueError(
             f"{message} The prompt ends in an assistant turn, which the template renders one way as the "
-            f"conversation's last turn and another with the '{field}' messages after it. End the prompt at the user "
-            "or tool turn before that assistant turn, and open every completion with it."
+            f"conversation's last turn and another with the '{field}' messages after it, even under the turns_follow "
+            "variable the prompt's render sets. Pin a chat_template that renders that turn as history under "
+            "turns_follow, or end the prompt at the user or tool turn before that assistant turn and open every "
+            "completion with it."
         )
     return ValueError(
         f"{message} Pin a chat_template that renders the prompt's turns alike with and without turns after them."
@@ -37,14 +39,16 @@ def _unsplittable_completion(
 
 
 def render_prompt_completions(
-    render: Callable[[list[dict[str, Any]]], str],
+    render: Callable[..., str],
     prompt_messages: list[dict[str, Any]],
     completions: Iterable[tuple[str, list[dict[str, Any]]]],
 ) -> tuple[str, list[str]]:
-    """``render(prompt_messages)``, and each completion as ``render(prompt + completion)`` minus that prefix; raises
-    where a full render does not start with the prompt's. A completion never renders alone: strict templates (Qwen3.5)
-    refuse assistant-only lists, and a BOS-emitting template would put a BOS mid-sequence."""
-    prompt_text = render(prompt_messages)
+    """``render(prompt_messages, turns_follow=True)``, and each completion as ``render(prompt + completion)`` minus that
+    prefix; raises where a full render does not start with the prompt's. ``turns_follow`` tells a template that turns
+    follow the prompt, so it can render the prompt's last turn as the history it is in the full render. A completion
+    never renders alone: strict templates (Qwen3.5) refuse assistant-only lists, and a BOS-emitting template would put a
+    BOS mid-sequence."""
+    prompt_text = render(prompt_messages, turns_follow=True)
     completion_texts = []
     for field, messages in completions:
         full_text = render(prompt_messages + messages)

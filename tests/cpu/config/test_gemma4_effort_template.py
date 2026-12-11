@@ -2,8 +2,8 @@
 """``jinja-templates/gemma4/gemma4-reasoning-effort.jinja`` states the episode's reasoning effort level and what it
 asks for in the system turn, never a token count, thinks unless ``enable_thinking`` is false, and otherwise renders the
 hub template token-for-token on string content, but for a turn without reasoning, which opens with the closed channel
-under thinking off or as the last turn after a tool reply, and a turn the hub closes before a prompt that continues it.
-A row's render starts with the prompt a server sends before its last turn."""
+under thinking off or as the last turn after a tool reply where no ``turns_follow`` is set, and a turn the hub closes
+before a prompt that continues it. A row's render starts with the prompt a server sends before its last turn."""
 
 import functools
 
@@ -275,9 +275,12 @@ def test_a_reported_tool_row_trains_after_the_prompt_the_server_sends(template, 
 
 def test_with_thinking_on_only_the_last_turn_after_a_reply_opens_the_closed_channel(template):
     """The generation prompt after a tool reply opens the thought channel, so the last turn without reasoning there
-    opens with it closed; the same turn in history renders no channel, as the hub's."""
+    opens with it closed; the same turn in history renders no channel, as the hub's, nor as the last turn of a prompt
+    that completions follow."""
     trained = _render(template, REPORTED_ROWS["unreasoned-after-reply"], tools=READ_FILE_TOOLS)
     assert "<tool_response|><|channel>thought\n<channel|><|tool_call>call:read_file" in trained
+    split = _render(template, REPORTED_ROWS["unreasoned-after-reply"], tools=READ_FILE_TOOLS, turns_follow=True)
+    assert split == trained.replace("<|channel>thought\n<channel|>", "")
     history = [*REPORTED_ROWS["unreasoned-after-reply"], {"role": "tool", "content": "port=8080"}]
     prompt = _render(template, history, tools=READ_FILE_TOOLS, add_generation_prompt=True)
     assert prompt.count("<|channel>") == 1 and prompt.endswith("<tool_response|><|channel>thought\n")
