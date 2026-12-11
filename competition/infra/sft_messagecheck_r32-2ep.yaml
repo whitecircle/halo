@@ -1,0 +1,50 @@
+# MessageCheck: Inkling-2-Mini LoRA SFT on one GPU, from examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml
+# (the verified one-GPU recipe, measured on one H200; peak 84.23 GiB allocated on 16 packed ultrachat rows).
+# Dataset: the built MessageCheck corpus, messages rendered with the exact serving prompt.
+# Launch: CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py competition/infra/sft_messagecheck.yaml
+# agent-docs/models/inkling2.md#inkling-2-mini
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"  # the release tokenizer names no pad token (id 199999), from the verified one-GPU recipe
+moe_balancing: none
+
+# --- LoRA (the default r=16, alpha 32, on the text tower's attention) ---
+use_peft: true
+lora_dropout: 0.0
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- jamestrichmond/phishinthenet-sft@train
+conversation_field: messages
+assistant_message_template: "<|message_model|>"
+train_on_completions_only: true
+test_size: 0.05
+dataset_num_proc: 16
+
+# --- Sequence (packed rows, each document kept apart) ---
+packing: true
+max_length: 8192
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 16
+num_train_epochs: 2.0
+
+# --- Checkpointing & eval ---
+output_dir: checkpoints/phishinthenet-inkling2-mini-lora-r32-2ep
+save_total_limit: 2
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+seed: 17
+report_to: none
