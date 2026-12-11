@@ -107,9 +107,18 @@ def _published_by_adapter_sync(peft_model, adapter_dir: Path) -> Path:
         fake.close()
 
 
-@pytest.mark.parametrize("experts", [None, _SPEC], ids=["attention", "attention+experts"])
-def test_the_export_of_a_saved_adapter_is_what_adapter_sync_publishes(tmp_path, experts):
-    peft_model = _trained(tmp_path / "base", experts=experts)
+@pytest.mark.parametrize(
+    ("family", "experts", "targets"),
+    [
+        (_INKLING2, None, _ATTENTION),
+        (_INKLING2, _SPEC, _ATTENTION),
+        (TINY_MOE_VLM_FAMILIES["inkling2_loop"], None, _ATTENTION),
+        (TINY_MOE_FAMILIES["inkling2_loop_text"], None, _ATTENTION.replace("language_model", "model")),
+    ],
+    ids=["attention", "attention+experts", "mini-composite", "mini-text"],
+)
+def test_the_export_of_a_saved_adapter_is_what_adapter_sync_publishes(tmp_path, family, experts, targets):
+    peft_model = _trained(tmp_path / "base", experts=experts, family=family, targets=targets)
     reject_unadaptable_model(peft_model, _NO_PARALLELISM, VLLMWeightSyncClient)
     published = _published_by_adapter_sync(peft_model, tmp_path / "published")
     _save(peft_model, tmp_path / "saved", experts)
@@ -127,6 +136,22 @@ def test_the_export_of_a_saved_adapter_is_what_adapter_sync_publishes(tmp_path, 
     assert json.loads((exported / ADAPTER_CONFIG_FILE).read_text()) == json.loads(
         (published / ADAPTER_CONFIG_FILE).read_text()
     )
+
+
+@pytest.mark.parametrize("family_name", ["inkling2_loop_text", "inkling2_loop"])
+@pytest.mark.parametrize("gate", ["q", "k", "v", "mlp"])
+def test_a_saved_loop_message_gate_adapter_is_refused_before_export(tmp_path, family_name, gate):
+    family = TINY_MOE_FAMILIES.get(family_name) or TINY_MOE_VLM_FAMILIES[family_name]
+    target = f"{gate}_message_gate.down_proj"
+    peft_model = _trained(tmp_path / "base", experts=None, family=family, targets=[target])
+    _save(peft_model, tmp_path / "saved", None)
+
+    with pytest.raises(ValueError, match="loop message-gate module") as refused:
+        export_engine_adapter(str(tmp_path / "saved"), str(tmp_path / "exported"), rollout_backend="vllm")
+
+    assert target in str(refused.value)
+    assert "controllers are plain parameters and serve no LoRA" in str(refused.value)
+    assert not (tmp_path / "exported").exists()
 
 
 def _rewrite_config(adapter_dir: Path, **fields) -> None:
@@ -153,6 +178,8 @@ def _saved_mixed(tmp_path: Path, family: TinyFamily = _INKLING2) -> Path:
     [
         (TINY_MOE_FAMILIES["gpt_oss"], "sglang", {}, "serves no routed-expert adapter on this model"),
         (TINY_MOE_FAMILIES["qwen3_moe"], "sglang", {}, "serves no routed-expert adapter on this model"),
+        (TINY_MOE_FAMILIES["inkling2_loop_text"], "vllm", {}, "serves no routed-expert adapter on this model"),
+        (TINY_MOE_VLM_FAMILIES["inkling2_loop"], "vllm", {}, "serves no routed-expert adapter on this model"),
         (_INKLING2, "vllm", {EXPERT_LORA_CONFIG_KEY: {"lora_alpha": _RANK}}, "another rank or scaling than the"),
         (
             _INKLING2,
@@ -168,6 +195,8 @@ def _saved_mixed(tmp_path: Path, family: TinyFamily = _INKLING2) -> Path:
     ids=[
         "sglang-experts",
         "sglang-experts-the-base-fuses",
+        "mini-text-experts",
+        "mini-composite-experts",
         "expert-scaling",
         "expert-rank",
         "dora",
@@ -192,9 +221,17 @@ def test_what_the_engine_cannot_serve_is_refused_with_its_reason_before_any_writ
     ("family", "reason"),
     [
         (_INKLING2, "serves its LoRA adapters beside the launch base on rollout_backend: vllm"),
+        (
+            TINY_MOE_FAMILIES["inkling2_loop_text"],
+            "serves its LoRA adapters beside the launch base on rollout_backend: vllm",
+        ),
+        (
+            TINY_MOE_VLM_FAMILIES["inkling2_loop"],
+            "serves its LoRA adapters beside the launch base on rollout_backend: vllm",
+        ),
         (TINY_MOE_FAMILIES["laguna"], "rollout_backend='sglang' cannot serve model_type"),
     ],
-    ids=["validated-on-the-other-engine", "unservable-model-type"],
+    ids=["validated-on-the-other-engine", "mini-text-sglang", "mini-composite-sglang", "unservable-model-type"],
 )
 def test_a_family_adapter_sync_refuses_on_the_engine_is_refused(tmp_path, family, reason):
     """SGLang's client refuses no adapter of its own; the family's spec and the client's unservable model types do,

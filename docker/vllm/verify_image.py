@@ -56,6 +56,7 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.gemma4 import Gemma4Router
 from vllm.model_executor.models.gpt_oss import OAIAttention
 from vllm.model_executor.models.registry import ModelRegistry
+from vllm.reasoning import ReasoningParserManager
 from vllm.tool_parsers import ToolParser, ToolParserManager
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
@@ -223,6 +224,20 @@ def check_serve_flags() -> None:
     knames = {f.name for f in dataclasses.fields(KernelConfig)}
     assert "moe_backend" in knames, "KernelConfig.moe_backend gone"
     print("serve flags: OK")
+
+
+def check_inkling2_adapter_support(engine: str) -> None:
+    """The shared Inkling build registers Mini and the flags and parsers its attention adapters need."""
+    if engine != INKLING2:
+        return
+    names = {field.name for field in dataclasses.fields(EngineArgs)}
+    required = {"enable_lora", "max_lora_rank", "max_loras", "max_cpu_loras", "logprobs_mode", "reasoning_parser"}
+    assert required <= names, f"adapter launch flags lost: {required - names}"
+    assert envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING, "runtime adapter loading is off"
+    assert "Inkling2LoopForConditionalGeneration" in ModelRegistry.get_supported_archs(), "Mini is not registered"
+    assert ReasoningParserManager.get_reasoning_parser("inkling"), "Inkling reasoning parser is not registered"
+    assert ToolParserManager.get_tool_parser("inkling"), "Inkling tool parser is not registered"
+    print("Inkling 2 adapter flags, Mini registration and parsers: OK")
 
 
 def check_model_runner_v2(engine: str) -> None:
@@ -420,6 +435,7 @@ CHECKS = (
 # The checks of what the two engines do differently; each takes the engine it runs on.
 ENGINE_CHECKS = (
     check_weight_transfer_wire_contract,
+    check_inkling2_adapter_support,
     check_model_runner_v2,
     check_image_identity,
     check_pause_keep_clears_cache,

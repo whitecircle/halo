@@ -163,6 +163,8 @@ class MoEFamilySpec:
     # The rollout backends an engine run validated ``rollout_adapter_sync`` on for the family: its adapters load beside
     # the launch base, which lifts ``weight_sync_refusal`` and the engine client's ``ADAPTER_SYNC_REFUSAL`` there.
     adapter_sync_backends: tuple[str, ...] = ()
+    # (path component suffix, reason) where an otherwise servable linear sits inside a module the engine cannot adapt.
+    adapter_module_refusals: tuple[tuple[str, str], ...] = ()
     # Dense text towers (their ``model_type``) under the family's composite spelling that a full-weight sync takes, as
     # both engines did in a GPU row. ``rollout_adapter_sync`` still refuses them.
     synced_dense_towers: tuple[str, ...] = ()
@@ -314,12 +316,19 @@ INKLING2 = MoEFamilySpec(
 )
 # Inkling-2-Mini: Inkling 2's layers, a span of them looped (``loop_config``: each pass restarts from the pre-loop
 # states and reads the previous pass through four message gates per layer). Its checkpoint keeps Inkling 2's
-# expert layout. No engine run serves its adapters, and a replayed selection would need one per pass.
+# expert layout. vLLM serves its attention adapters; a replayed selection would need one per pass.
 INKLING2_LOOP = replace(
     INKLING2,
     model_types=("inkling2_loop", "inkling2_loop_text"),
     hub_conversion_keys=("inkling2_loop",),
-    adapter_sync_backends=(),
+    adapter_sync_backends=("vllm",),
+    adapter_module_refusals=(
+        (
+            "_message_gate",
+            "the engine's controllers are plain parameters and serve no LoRA on loop message-gate modules. "
+            "Use attention projection targets instead",
+        ),
+    ),
     supports_routing_replay=False,
 )
 # Inkling 2's attention linears, each in a projection module of its own since transformers 5.24, so LoRA targets the
