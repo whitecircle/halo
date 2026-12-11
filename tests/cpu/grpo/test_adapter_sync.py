@@ -1429,6 +1429,11 @@ def test_loop_message_gate_adapters_are_refused_despite_the_down_proj_suffix(fam
     assert "controllers are plain parameters and serve no LoRA" in str(refused.value)
 
 
+def test_the_loop_message_gate_refusal_is_specific_to_mini():
+    target = "model.layers.0.q_message_gate.down_proj"
+    assert unservable_adapter_reasons({}, [target], _peft_model(), SGLangWeightSyncClient) == []
+
+
 def test_an_adapted_module_the_hub_layout_fuses_or_splits_is_refused():
     model = _inkling2_peft("step3p7", ("k_proj",))
 

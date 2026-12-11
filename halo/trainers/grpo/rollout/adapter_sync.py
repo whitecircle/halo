@@ -43,6 +43,7 @@ from halo.models.introspection.unwrapping import (
 )
 from halo.models.moe.expert_layout import to_w13_w2_expert_adapter
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
+from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.models.peft_adapters import tuner_adapter_param_ids
 from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, rank0_verdict
@@ -272,14 +273,14 @@ def unservable_adapter_reasons(
     ):
         if config.get(flag):
             reasons.append(why)
-    message_gate = next(
-        (name for name in module_names if any(part.endswith("_message_gate") for part in name.split("."))), None
-    )
-    if message_gate is not None:
-        reasons.append(
-            f"the adapted loop message-gate module {message_gate!r}: the engine's controllers are plain parameters "
-            "and serve no LoRA; use attention projection targets instead"
-        )
+    family = find_moe_family_spec_for_config(getattr(base_transformers_model(model), "config", None))
+    if family is not None:
+        for suffix, reason in family.adapter_module_refusals:
+            refused = next(
+                (name for name in module_names if any(part.endswith(suffix) for part in name.split("."))), None
+            )
+            if refused is not None:
+                reasons.append(f"the adapted module {refused!r}: {reason}")
     unservable = next(
         (
             name

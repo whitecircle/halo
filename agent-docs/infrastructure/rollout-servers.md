@@ -352,9 +352,35 @@ Mini takes attention adapters only.
   name outside `halo-adapter-*`; one loaded after the preflight is not counted. vLLM lists every registered adapter
   and `--max-cpu-loras` sizes a cache it refills from an adapter's directory, so adapters registered there are not
   counted.
-- **Repeat scores.** On the Inkling 2 vLLM tag, set `VLLM_TUNED_CONFIG_FOLDER` to a directory mounted in the server
-  container. Put the GPU's `<GPU>_SHRINK.json` LoRA kernel table there, for example `NVIDIA_B200_SHRINK.json` on B200,
-  and set its `split_k` entries to `1` to make the shrink reduction use a single partition.
+- **Repeat scores.** On one B200, vLLM scored the same 20 completion tokens 16 times with the same rank-16
+  Inkling-2-Mini adapter. The largest mean absolute gap between two repeats was 0.0395 nats per token with the
+  default LoRA shrink kernel and zero with `split_k=1`. The default splits K 64 ways below 128 tokens and 8 ways
+  at 128 tokens and above.
+
+  To use the rank-16 B200 table from that replay, run this block and then `make up-vllm-inkling2-mini` in the
+  same shell. Compose passes `VLLM_TUNED_CONFIG_FOLDER` through and mounts `HALO_SCRATCH` at the same path.
+  vLLM looks up `max_loras`, `num_slices`, `m`, `k` and `n` in that order. It needs an exact key for each
+  slice count (1, 4 and 6 for Inkling 2 attention) and takes the nearest key at the other levels.
+
+  ```bash
+  export VLLM_TUNED_CONFIG_FOLDER="${HALO_SCRATCH:?}/mini-lora-kernels"
+  python3 - <<'PY'
+  import json
+  import os
+  from pathlib import Path
+
+  folder = Path(os.environ["VLLM_TUNED_CONFIG_FOLDER"])
+  folder.mkdir(parents=True, exist_ok=True)
+  sizes = {}
+  for m, block_k in [(127, 256), (128, 32)]:
+      kernel = dict(block_m=32, block_n=16, block_k=block_k, split_k=1, num_warps=4,
+                    num_ctas=1, group_size_m=8, num_stages=2, max_nreg=None)
+      sizes[m] = {2304: {16: kernel}}
+  table = {2: {slices: sizes for slices in (1, 4, 6)}}
+  (folder / "NVIDIA_B200_SHRINK.json").write_text(json.dumps(table))
+  PY
+  ```
+
 - **Cost.** On Qwen3.5-35B-A3B, SGLang 0.5.22 decoded 2.6% slower with `--enable-lora` and no adapter against a warm
   base, and 3.0 to 4.6% slower with an adapter selected; vLLM missed the 5% bar, so it serves an adapter only where
   no merged push exists (Inkling 2 and Mini).
