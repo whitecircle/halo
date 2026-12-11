@@ -56,6 +56,7 @@ changes.
 | `halo/model_loading/parallel/lazy_plan.py`, `halo/model_loading/parallel/expert_fuser.py`, `halo/model_loading/parallel/ep.py`, `halo/model_loading/parallel/lazy_load.py`, `halo/models/gradient_checkpointing.py` | `agent-docs/parallelism/expert-parallelism.md` |
 | `halo/model_loading/parallel/pp.py` | `agent-docs/parallelism/pipeline-parallelism.md` |
 | `halo/model_loading/parallel/keyed_init.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/optimization/mtp-heads.md` |
+| `halo/model_loading/parallel/sharded_init.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/parallelism/expert-tensor-parallelism.md` |
 | `halo/distributed/{group_layout,mesh}.py` | `agent-docs/parallelism/multi-node.md`, `agent-docs/parallelism/data-parallelism.md`, `agent-docs/reference/architecture.md` |
 | `halo/subclass_registry.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/reference/architecture.md` |
 | `halo/weight_sync/transport/nccl_library.py` | `agent-docs/infrastructure/docker.md`, `agent-docs/infrastructure/rollout-servers.md` |
