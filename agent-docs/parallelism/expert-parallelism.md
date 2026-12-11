@@ -294,8 +294,8 @@ replay and the family's shared expert stay on Halo's path.
   TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, `use_grouped_gemm: false`, a non-default `ep_buffer_backend`,
   FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`), a run that declares no
   token budget, online SDPG whose hint template inserts the answer, which no field bounds, and any low precision on
-  the experts but MoK's MXFP8 recipe below. Several EP groups in one NVLink
-  domain are refused as under DeepEP: no MoK test runs them, and the remedy is one group (`expert_parallel_size` at
+  the experts but MoK's MXFP8 recipe below. Several EP groups in the one NVLink domain of a single-domain job
+  are refused as under DeepEP: no MoK test runs them, and the remedy is one group (`expert_parallel_size` at
   the domain's size, or a job of that many GPUs).
 - **MXFP8.** `lowp_precision: fp8`, `lowp_backend: native`, `lowp_backward_precision: fp8` (and
   `lowp_apply_dense_mlp: false`) run MoK's MXFP8 kernels for the forward, dgrad and wgrad: e4m3 with an e8m0 scale per
@@ -728,7 +728,7 @@ the training scripts seed it. A Python-API run that seeds ranks differently trai
 | `use_liger_kernel` | supported. `swiglu`/`geglu` default off only for an **upstream** applier, whose expert-FFN swap the EP layers replace (an explicit `liger_kernel_config` request is honored but inert there). A toolkit spec patches the dense and shared-expert MLPs, which the EP layers adopt unchanged, so its fused GLU stays on. RMSNorm, RoPE and CE/FLCE are unaffected by EP | `halo/model_loading/liger/dispatch.py` |
 | `moe_balancing` | `aux_loss` is inert on families whose EP layer severs the aux path (warned); `bias_update` raises where nothing carries the bias, and also where the family has no checkpoint slot to export it (Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE — `bias_update_transient` is the trainer-only opt-in there, and its bias reaches no export); both bias modes are downgraded to `none` under on-policy weight-sync RL | `callbacks/balancing.py` |
 | `full_determinism` | supported within one NVLink domain ([Determinism](#determinism)); rejected for an EP group spanning domains | `parallelism_rules.py` |
-| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP; `moe_backend: mok` alone refuses every low-precision recipe on the experts but MXFP8 forward and backward ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | `_reject_mok` |
+| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP, except that `moe_backend: mok` refuses every low-precision recipe on the experts but MXFP8 forward and backward ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | — (`_reject_mok` under `moe_backend: mok`) |
 
 ## Troubleshooting
 

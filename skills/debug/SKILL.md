@@ -97,9 +97,10 @@ different collective (a **collective mismatch**), raised, or is still compiling 
   [Expert Parallelism](../../agent-docs/parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs).
 - Import, GIN, OOM-masquerading-as-launch-failure and EFA payload faults:
   [Troubleshooting → DeepEP](../../agent-docs/reference/troubleshooting.md#deepep-build--runtime-faults).
-- Under `moe_backend: mok` no DeepEP runs: a `moe_backend='mok' …` error at startup, at load or mid-run (a
-  forward past the buffers it sized) has its row in
-  [Troubleshooting](../../agent-docs/reference/troubleshooting.md).
+- Under `moe_backend: mok` no DeepEP runs. [Troubleshooting](../../agent-docs/reference/troubleshooting.md)
+  has rows for its config-time refusal, the `mok` package or SM103 check at load and a forward past the
+  buffers MoK sized; every refusal is listed under
+  [Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend).
 
 ### NCCL timeout (watchdog fires after a stall)
 

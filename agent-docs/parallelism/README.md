@@ -124,7 +124,7 @@ What crosses the wire:
 | HSDP | all-gather/reduce-scatter within a domain, then an all-reduce of each rank's gradient shard across replicas, once per shard group per backward | `(dp_replicate, dp_shard)` mesh |
 | TP | all-reduce / all-gather per layer | `(tp,)` axis |
 | CP | Ulysses all-to-all (sequence ↔ heads) around attention | CP group |
-| EP | DeepEP all-to-all dispatch → local expert GEMM → all-to-all combine | EP dispatch group |
+| EP | DeepEP all-to-all dispatch → local expert GEMM → all-to-all combine; under `moe_backend: mok`, one MoK kernel per direction over NVLink symmetric memory | EP dispatch group |
 | EP+ETP | expert-TP all-reduce in token space, outside the dispatch→combine span | expert-TP group |
 | PP | boundary activation forward, its gradient back, point to point | pipeline chain (one rank per stage) |
 
