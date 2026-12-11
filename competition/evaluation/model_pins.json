@@ -1,5 +1,5 @@
 {
   "model_id": "thinkingmachines/Inkling-2-Mini",
-  "model_revision": null,
-  "note": "model_revision is pinned to the snapshot commit hash at first download, before the baseline run; the recipe is examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml (one-GPU LoRA, measured on one H200)."
+  "model_revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+  "note": "Pinned to the snapshot commit hash observed in every training/eval job HEAD request (before the baseline run); the entry recipe is competition/infra/sft_messagecheck_r32-20ep.yaml, derived from examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml (one-GPU LoRA, measured on one H200)."
 }

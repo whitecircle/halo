@@ -19,7 +19,15 @@ Message Check fine-tunes Inkling-2-Mini with Halo SFT LoRA (the verified one-GPU
 
 ## Result
 
-<!-- To be filled with the measured numbers, in the same commit as the manifest. Three arms on the frozen 36-case set, three seeds each, same prompt, schema, and decoding: unmodified base with a neutral prompt, unmodified base with the task prompt, tuned model with the task prompt. -->
+Three arms on the frozen 36-case held-out set, three seeds (17/43/101) each, same prompt, schema, and decoding (do_sample, temperature 0.2, top_p 1.0, top_k 0, max_new_tokens 1024):
+
+| Arm | Overall pass | Impersonation | Legitimate-urgent | Unclear | Parse failures (of 108) | False-alarm rate | Confusion (both ways) |
+|---|---|---|---|---|---|---|---|
+| Base + neutral prompt | 0/108 (0.0) | 0/36 | 0/36 | 0/36 | 106 | 1.000 | 0/0 |
+| Base + task prompt | 6/108 (0.0556) | 1/36 | 5/36 | 0/36 | 87 | 0.861 | 0/0 |
+| Tuned + task prompt (ours) | 46/108 (0.4259) | 6/36 | 23/36 | 17/36 | 0 | 0.361 | 0/0 |
+
+Tuning did not make the model trigger-happy: the false-alarm rate on legitimate-but-urgent messages fell from 0.861 (base + task) to 0.361, no generation in any arm confused the two directions, and every tuned completion parsed as schema-valid JSON (the base model's completions truncate inside its thinking channel at the shared 1024-token cap). On the 16-case development set the selected arm scores 33/48 (0.6875) overall with a 0.278 false-alarm rate against the base model's 6/48 (0.125) with 0.67-0.83. Full logs, per-generation scored output, and reports for every arm are in the jamestrichmond/messagecheck-eval-runs dataset.
 
 ## How to reproduce
 
@@ -35,7 +43,7 @@ The Halo Inkling-2-Mini one-GPU LoRA recipe (`examples/sft/inkling2/inkling2-min
 
 ## Limits
 
-To be filled with the manifest: scope (texts and emails, English), the deterministic meaning-matched fact rubric, and what was not tested.
+English-language SMS and email texts only; no images, attachments, or QR codes. The explanation rubric is deterministic: meaning-matched keyword groups per case, so a correct verdict with an unexpected phrasing can still fail a case (the main residual failure mode on the impersonation group, 6/36). The tuned model was selected on the 16-case dev set only; the held-out set was authored and frozen before tuning. Not tested: multilingual messages, adversarial paraphrase, real-world in-the-wild traffic, interactive multi-turn clarification.
 
 ## Acknowledgment
 
