@@ -687,6 +687,17 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    # Passes of `calibrate_lowp.py` on a tiny checkpoint: one per layout, then the loss report's three.
+    "kernels/test_lowp_calibration_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "qwen3"),
+        args_matrix=(
+            "--family qwen3",
+            Row("--family qwen3_moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
+        timeout=1800,
+        launcher="python",
+    ),
     "kernels/test_lowp_fsdp2_weight_cache.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     # Tiny Qwen3-MoE and gpt-oss checkpoints at ep1 under FSDP2, one step per lowp precision.
     "kernels/test_lowp_ep1_fused_weight.py": TestSpec(
