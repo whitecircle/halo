@@ -256,8 +256,9 @@ def test_a_hub_audio_column_is_read_as_storage_bytes_not_torchcodec(monkeypatch,
     assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
 
 
+@pytest.mark.parametrize("source", ["one-path", "corpus"])
 @pytest.mark.parametrize("per_row", ["list", "large-list", "single"])
-def test_a_saved_hub_audio_column_loads_and_maps_without_torchcodec(monkeypatch, tmp_path, per_row):
+def test_a_saved_hub_audio_column_loads_and_maps_without_torchcodec(monkeypatch, tmp_path, per_row, source):
     """The loader's empty-conversation filter reads every column of a row, so the cast has to come before it."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(vlm_rows, "_filter_vlm_over_length", lambda ds, *args: ds)
@@ -272,7 +273,8 @@ def test_a_saved_hub_audio_column_loads_and_maps_without_torchcodec(monkeypatch,
     source_files = set(saved.rglob("*"))
     _no_torchcodec(monkeypatch)
 
-    loaded = load_datasets(str(saved), None, None, conversation_field="messages")
+    path = str(saved) if source == "one-path" else [str(saved), str(saved)]
+    loaded = load_datasets(path, None, None, conversation_field="messages")
     storage = replace(audio, decode=False)
     expected_feature = storage if per_row == "single" else replace(feature, feature=storage)
     assert loaded["train"].features[VLM_AUDIO_COLUMN] == expected_feature
@@ -283,8 +285,9 @@ def test_a_saved_hub_audio_column_loads_and_maps_without_torchcodec(monkeypatch,
         DatasetDict({"train": loaded["train"]}), args, None, None, 128, 1, eos_token_ids=frozenset()
     )
 
-    assert len(mapped["train"]) == 1, "the empty conversation is dropped"
-    assert mapped["train"][0][VLM_AUDIO_COLUMN] == [clip]
+    kept = 1 if source == "one-path" else 2
+    assert len(mapped["train"]) == kept, "the empty conversations are dropped"
+    assert all(row[VLM_AUDIO_COLUMN] == [clip] for row in mapped["train"])
 
 
 def test_audio_storage_cast_preserves_selected_rows_and_extends_the_cache_stamp(monkeypatch):
