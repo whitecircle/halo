@@ -419,8 +419,8 @@ Halo has these built in. Most apply by default where supported; QAT, the Muon an
   CE/SwiGLU/RMSNorm (Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Gemma 4, Nemotron-H, Inkling 2 and Muse Spark take torch's fused RMSNorm instead),
   fused GLU kernels, and Grouped GEMM for MoE expert compute.
 
-- **Family kernels.** GLM-5 Next's DSA attention on Blackwell (`HALO_DSA_MATMUL`) and the hyper-connections of
-  GLM-5 Next and DeepSeek-V4 (`HALO_HC_KERNELS`) run on dedicated kernels
+- **Family kernels.** GLM-5 Next's DSA attention on Blackwell and Hopper (`HALO_DSA_MATMUL`) and the hyper-connections
+  of GLM-5 Next and DeepSeek-V4 (`HALO_HC_KERNELS`) run on dedicated kernels
   ([GLM-5 Next](agent-docs/models/glm5-next.md), [hyper-connection kernels](agent-docs/optimization/hyper-connection-kernels.md)).
   So do the block-sparse attention (`HALO_QSA_KERNEL`) and gated residuals (`HALO_GATED_RESIDUAL_KERNELS`)
   of Qwen3.8-Flash-Next and Qwen4-35B-A3B, both on by default
