@@ -939,6 +939,27 @@ def test_a_turn_that_shows_nothing_is_left_out_of_the_next_request(after, finish
     assert rows[-1].negative_only and rows[-1].completion_ids.tolist() == [7] * 8
 
 
+@pytest.mark.parametrize("after", ["task", "tool"])
+def test_a_turn_cut_inside_its_call_is_left_out_of_the_next_request(after):
+    """The engine cut the turn inside a call its parser salvaged: the call stays on the turn for the judge, and the
+    next request renders on Mistral's templates without the turn."""
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    if after == "tool":
+        _echo_call_step(env, eid)
+    call = {"id": "c1", "function": {"name": "echo", "arguments": '{"text": "x"}'}}
+    turn = replace(_SILENT_TURN, tool_calls=[call], finish_reason=FINISH_REASON_LENGTH)
+    step = env.step([eid], [""], [step_context_from_generation({}, turn)])[0]
+
+    cut = step.trajectory.messages[-2]
+    assert cut.truncated and cut.cut_tool_calls == [call] and not cut.tool_calls
+    nudge = step.trajectory.messages[-1].content
+    for template in _mistral_templates():
+        assert _render_for_mistral(template, env, step.observation).endswith(f"{nudge}[/INST]")
+    expected = ["user"] if after == "task" else ["user", "assistant", "tool", "user"]
+    assert [m["role"] for m in step.observation] == expected
+
+
 def test_a_carried_thought_stays_until_the_view_strips_it_then_the_turn_leaves():
     """A turn cut inside its reasoning shows that reasoning on the retry under carried reasoning; once a later turn
     carries its own, the cut turn shows nothing and the request leaves it out."""
