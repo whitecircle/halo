@@ -15,6 +15,7 @@ from halo.environments.episodes.episode_keys import (
     EPISODE_INVALID_KEY,
     EPISODE_INVALID_REASON_KEY,
 )
+from halo.environments.episodes.messages import shown_messages
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.environments.rollouts.episode_loop import RolloutResult
@@ -236,7 +237,7 @@ class TrajectoryTokenizeMixin:
     def _tokenize_trajectory(self, result: RolloutResult) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The mask is 0 on env-injected tokens and untrainable turns, whose re-render is not what the engine emitted
         (a cut turn comes back closed by template tokens)."""
-        messages = result.trajectory.messages if result.trajectory else []
+        messages = shown_messages(result.trajectory.messages) if result.trajectory else []
         first_assistant_idx = next((i for i, m in enumerate(messages) if m.role == "assistant"), None)
         if first_assistant_idx is None:
             return self._masked_trajectory_tensors()

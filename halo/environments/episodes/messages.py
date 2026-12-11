@@ -163,6 +163,12 @@ def _shown_turns(messages: Sequence[Message], carry_reasoning: bool) -> list[tup
     return shown
 
 
+def shown_messages(messages: Sequence[Message]) -> list[Message]:
+    """The messages every request after a turn's own retry shows, each with its reasoning left for the template to
+    place: what one render of the whole trajectory trains its turns after."""
+    return [message for message, _carried in _shown_turns(messages, carry_reasoning=False)]
+
+
 def engine_view(messages: Sequence[Message], carry_reasoning: bool) -> list[Message]:
     """Every shown message's visible text and, with ``carry_reasoning``, the last assistant turn's reasoning, so a
     request grows by at most one turn's reasoning. The rollout observation and the trainer's re-render both use this;

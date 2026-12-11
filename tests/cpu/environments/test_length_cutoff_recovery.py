@@ -680,6 +680,27 @@ def test_whole_trajectory_render_does_not_weight_an_unproductive_turn(first):
     assert trained.count(ord("b")) == 2  # the turn that finished still trains
 
 
+@pytest.mark.parametrize("finish_reason", [FINISH_REASON_LENGTH, "stop"], ids=["cut", "empty"])
+def test_whole_trajectory_render_trains_the_answer_after_the_request_the_engine_read(finish_reason):
+    """The engine's request leaves out a turn that showed nothing and joins its nudge to the task, so the one row must
+    render the same context ahead of the answer it trains."""
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    env.step([eid], [""], [{"finish_reason": finish_reason}])
+    final = env.step([eid], ["my final answer"], [{"finish_reason": "stop"}])[0]
+    assert final.done
+    messages = final.trajectory.messages
+    answer = max(i for i, m in enumerate(messages) if m.role == "assistant")
+
+    prompt, completion, mask = _render_trainer()._tokenize_trajectory(SimpleNamespace(trajectory=final.trajectory))
+    row = prompt.tolist() + completion.tolist()
+    trained = [0] * len(prompt) + mask.tolist()
+    start = trained.index(1)
+
+    assert row[:start] == _flat_render(env.observation_view(messages[:answer]), True, True)
+    assert row[start:] == [*(ord(c) for c in "my final answer"), _END_TOKEN]
+
+
 def test_whole_trajectory_row_over_the_train_row_cap_is_one_masked_row():
     trainer = _render_trainer()
     trainer.async_config.max_train_row_tokens = 5
