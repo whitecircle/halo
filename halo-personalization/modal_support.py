@@ -53,16 +53,20 @@ def debian_wsp_image(
     *,
     src: Path,
     extra_pip: Sequence[str] = (),
+    extra_env: Mapping[str, str] | None = None,
     local_dirs: Iterable[tuple[Path, str]] = (),
     local_files: Iterable[tuple[Path, str]] = (),
 ) -> modal.Image:
     """Debian slim + torch/PEFT + WSP-Lang clone + ``src`` mounted at ``/pkg/src``."""
+    env = {"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"}
+    if extra_env:
+        env.update(extra_env)
     image = (
         modal.Image.debian_slim(python_version="3.12")
         .apt_install("git")
         .pip_install(*_WSP_PIP, *extra_pip)
         .run_commands(_WSP_CLONE)
-        .env({"WSP_WEIGHTS_ROOT": "/opt/wsp-weights"})
+        .env(env)
         .add_local_dir(str(src), remote_path="/pkg/src")
         # Entry scripts import this module at top level; Modal does not auto-mount
         # a sibling .py unless it is declared as local Python source.
@@ -82,7 +86,6 @@ def attach_halo_completion_labels(image: modal.Image, *, repo_root: Path) -> mod
         .add_local_file(str(stub / "kernels_init.py"), remote_path="/pkg/halo/kernels/__init__.py")
         .add_local_file(str(stub / "runtime_init.py"), remote_path="/pkg/halo/runtime/__init__.py")
         .add_local_file(str(stub / "ranks.py"), remote_path="/pkg/halo/runtime/ranks.py")
-        .env({"PYTHONPATH": "/pkg/src:/pkg"})
     )
 
 

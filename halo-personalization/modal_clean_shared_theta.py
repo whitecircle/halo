@@ -49,6 +49,7 @@ volume = native_runs_volume()
 image = attach_halo_completion_labels(
     debian_wsp_image(
         src=SRC,
+        extra_env={"PYTHONPATH": "/pkg/src:/pkg"},
         extra_pip=(
             "datasets",
             "openai",
@@ -108,6 +109,7 @@ def theta_leaf(
     gd_matched_loss: bool = False,
 ) -> dict:
     """0-step check plus the latent-edit leaf for one user; reuses a finished leaf with the same knobs."""
+    sys.path.insert(0, "/pkg")
     sys.path.insert(0, "/pkg/src")
     from halo_pers.tree.update import (  # noqa: PLC0415
         THETA,
@@ -180,6 +182,7 @@ def theta_leaf(
 @app.function(gpu="A10G", timeout=90 * 60, memory=32768, retries=2, volumes={"/mnt/halo": volume})
 def theta_four_way(user: str, base_model: str, tag: str) -> dict:
     """Residual-style four-way on the user's Theta leaf; reuses a finished eval of the same leaf."""
+    sys.path.insert(0, "/pkg")
     sys.path.insert(0, "/pkg/src")
     from halo_pers.eval.four_way import run_residual_candidate_four_way  # noqa: PLC0415
     from halo_pers.io import read_jsonl  # noqa: PLC0415
@@ -218,6 +221,7 @@ def theta_both(
     gd_matched_loss: bool = False,
 ) -> dict:
     """Leaf then four-way per user, each its own call so a cancelled stage resumes from the volume."""
+    sys.path.insert(0, "/pkg")
     sys.path.insert(0, "/pkg/src")
     from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_EDIT_STEPS, DEFAULT_PRESCALE  # noqa: PLC0415
     from halo_pers.tree.update import THETA_LATENT_EDIT, THETA_LATENT_EDIT_GD_MATCHED  # noqa: PLC0415
