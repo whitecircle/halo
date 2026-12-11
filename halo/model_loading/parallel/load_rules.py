@@ -121,7 +121,8 @@ def reject_unsupported_model(
     else:
         # The lazy EP loader, which decodes a static-FP8 release, reads the model under an EP group outside PP with
         # ep_lazy_loading on. A release its gate turns away falls to the whole-model load, which refuses it in
-        # from_pretrained_verified; every other layout loads it whole, so it stops here.
+        # from_pretrained_verified. A run without an EP group or with ep_lazy_loading off loads it whole, and PP is
+        # outside this route, so those stop here.
         reject_undecodable_quantization(
             None, config=model_config, lazy_ep_load=pc.has_ep_group and not pc.is_pp_mode and pc.ep_lazy_loading
         )

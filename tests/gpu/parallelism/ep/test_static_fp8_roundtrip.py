@@ -70,8 +70,9 @@ def _sft_config(output_dir: str, max_steps: int, save_at: int | None) -> SFTConf
     )
 
 
-# The quantization guard's refusal of fp8 no load decodes (halo/model_loading/quantization_routes.py).
-UNDECODED_FP8_REFUSAL = 'no load decodes fine-grained FP8 unless its quantization_config sets "dequantize": true'
+# The quantization guard's refusal of a static-FP8 release outside the lazy EP loader
+# (halo/model_loading/quantization_routes.py).
+UNDECODED_FP8_REFUSAL = "which only the lazy EP loader decodes, and this load does not go through it"
 
 
 def _load(model_path: str, pc, *, preserve_checkpoint_precision: bool = False):

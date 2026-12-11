@@ -237,7 +237,8 @@ def reject_undecodable_quantization(
     whose packed storage the run keeps; MXFP4 on a family whose spec sets ``lazy_decodes_mxfp4``, under ``dequantize``
     on a load by path; ModelOpt where a transformers conversion for the family dequantizes the experts; static FP8 on a
     family whose spec sets ``lazy_decodes_static_fp8``, under ``lazy_ep_load``, a run whose model the lazy EP loader
-    reads; and fine-grained FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid
+    reads, and on no other load, ``dequantize`` included (its family is read from the path when no ``config`` is
+    passed); and fine-grained FP8 under ``dequantize`` (the passed config's, else ``config.json``'s), whose block grid
     must tile every fp8 tensor of the local files. That FP8 route checks the grid alone, not that transformers'
     conversion pairs each fp8 tensor with its scale."""
     claim = find_quantization_claim(model_name_or_path, config=config, revision=revision)
@@ -250,18 +251,27 @@ def reject_undecodable_quantization(
     if method == _BITSANDBYTES_QUANT_METHOD:
         return
     if method == _FP8_QUANT_METHOD:
-        static_fp8 = config is not None and is_native_static_fp8(
-            find_moe_family_spec_for_config(config), claim.settings
-        )
-        if static_fp8 and lazy_ep_load:
-            return
+        if config is None and model_name_or_path is not None and is_static_fp8_quantization(claim.settings):
+            # A load by path alone still has to tell a static-FP8 release, which no dequantize decodes, by its family.
+            config = AutoConfig.from_pretrained(
+                model_name_or_path, revision=revision, trust_remote_code=trust_remote_code
+            )
+        if config is not None and is_native_static_fp8(find_moe_family_spec_for_config(config), claim.settings):
+            if lazy_ep_load:
+                return
+            raise ValueError(
+                f"{name}: {claim.evidence}, static FP8 (one scale per matrix and per expert of a fused bank, no block "
+                f"grid), which only the lazy EP loader decodes, and this load does not go through it. No whole-model "
+                f'load decodes it, "dequantize": true included: transformers decodes only an fp8 weight its '
+                f"conversion pairs with a scale and leaves each fused expert bank unscaled with no error. "
+                f"{_FP8_REMEDY}{_STATIC_FP8_EP_REMEDY}"
+            )
         if not _loads_dequantized(claim, quantization_config):
             raise ValueError(
                 f"{name}: {claim.evidence}, and no load decodes fine-grained FP8 unless its quantization_config sets "
                 f'"dequantize": true: on an SM 8.9+ GPU transformers keeps the weights as FP8Linear modules, whose '
                 f"float8 weights a cast or an optimizer reads by value, and elsewhere it dequantizes them with a block "
-                f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY}"
-                f"{_STATIC_FP8_EP_REMEDY if static_fp8 else ''} "
+                f"split that misplaces the scales of a dimension neither one block nor a block multiple. {_FP8_REMEDY} "
                 f'Or add "dequantize": true to the quantization_config in its config.json, and a whole-model load '
                 f"dequantizes it once this check finds its block grid even. That check reads the grid alone: "
                 f"transformers decodes only an fp8 weight its conversion pairs with a scale and casts any other by "

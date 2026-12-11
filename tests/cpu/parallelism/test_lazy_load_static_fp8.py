@@ -8,7 +8,8 @@ reading:
 - no FP8 quantizer is built, and the loaded config and its save no longer claim FP8,
 - a block grid, another family, a missing or misshapen scale and per-expert expert keys are refused at the gate, and
   an fp8 expert tensor is refused at the EP patcher,
-- the config-time check admits the release under an EP group outside PP and refuses it everywhere else.
+- the config-time check admits the release under an EP group outside PP and refuses it everywhere else,
+  ``"dequantize": true`` included, as does a whole-model load by path alone.
 Tiny random composites on CPU, EP patching stubbed where the load is under test."""
 
 import json
@@ -390,6 +391,8 @@ def test_per_expert_expert_keys_are_refused_at_the_gate(release, tmp_path):
 
 
 _UNDECODED_FP8 = 'no load decodes fine-grained FP8 unless its quantization_config sets "dequantize": true'
+_STATIC_FP8_OFF_ROUTE = "which only the lazy EP loader decodes, and this load does not go through it"
+_DEQUANTIZE_HINT = 'Or add "dequantize": true'
 
 
 def _reject_unsupported_model(release: str, **layout) -> None:
@@ -399,22 +402,54 @@ def _reject_unsupported_model(release: str, **layout) -> None:
     )
 
 
-@pytest.mark.parametrize("layout", [{"ep_size": 2}, {"expert_tp_size": 2}], ids=["ep2", "etp2"])
-def test_the_config_time_check_admits_the_release_under_an_ep_group(release, layout):
-    _reject_unsupported_model(release, **layout)
+def _declaring_dequantize(release: str, tmp_path) -> str:
+    """The release with ``"dequantize": true`` added to its ``quantization_config``, which a fine-grained FP8 release
+    loads whole under and this one does not."""
+    declared = json.loads((Path(release) / "config.json").read_text())["quantization_config"]
+    return _variant(release, tmp_path, "dequantize", config={"quantization_config": {**declared, "dequantize": True}})
 
 
-@pytest.mark.parametrize(
+_OFF_ROUTE_LAYOUTS = pytest.mark.parametrize(
     "layout",
     [{}, {"tp_size": 2}, {"pp_size": 2, "ep_size": 2, "gpus_per_node": 2}, {"ep_size": 2, "ep_lazy_loading": False}],
     ids=["no_ep", "tp2", "pp2_ep2", "ep2_lazy_off"],
 )
+
+
+@pytest.mark.parametrize("dequantize", [False, True], ids=["as_published", "dequantize"])
+@pytest.mark.parametrize("layout", [{"ep_size": 2}, {"expert_tp_size": 2}], ids=["ep2", "etp2"])
+def test_the_config_time_check_admits_the_release_under_an_ep_group(release, tmp_path, layout, dequantize):
+    _reject_unsupported_model(_declaring_dequantize(release, tmp_path) if dequantize else release, **layout)
+
+
+@_OFF_ROUTE_LAYOUTS
 def test_the_config_time_check_refuses_the_release_without_the_lazy_ep_loader(release, layout):
-    """No EP group, PP, whose stage loader does not decode it, or ep_lazy_loading off, which loads the model whole: the
-    run never reads it through the lazy EP loader, and the refusal names the layout that does."""
-    with pytest.raises(ValueError, match=re.escape(_UNDECODED_FP8)) as raised:
+    """No EP group or ep_lazy_loading off, which load the model whole, or PP, which this route leaves out: the run never
+    reads it through the lazy EP loader, and the refusal names the layout that does."""
+    with pytest.raises(ValueError, match=re.escape(_STATIC_FP8_OFF_ROUTE)) as raised:
         _reject_unsupported_model(release, **layout)
     assert "ep_lazy_loading: true (the default)" in str(raised.value)
+    assert _DEQUANTIZE_HINT not in str(raised.value), "offered a dequantize no whole-model load of it honors"
+
+
+@_OFF_ROUTE_LAYOUTS
+def test_the_config_time_check_refuses_the_release_under_dequantize_without_the_lazy_ep_loader(
+    release, tmp_path, layout
+):
+    """transformers' fine-grained FP8 dequantize leaves each fused expert bank of this release unscaled with no error,
+    so ``"dequantize": true`` opens no route outside the lazy EP loader."""
+    with pytest.raises(ValueError, match=re.escape(_STATIC_FP8_OFF_ROUTE)) as raised:
+        _reject_unsupported_model(_declaring_dequantize(release, tmp_path), **layout)
+    assert _DEQUANTIZE_HINT not in str(raised.value)
+
+
+@pytest.mark.parametrize("dequantize", [False, True], ids=["as_published", "dequantize"])
+def test_a_whole_model_load_by_path_alone_refuses_the_release(release, tmp_path, dequantize):
+    """The guard as ``from_pretrained_verified`` calls it on a load that passes no ``config`` (a reference or teacher
+    model, a script's own load): it reads the family from the path to tell the release apart."""
+    path = _declaring_dequantize(release, tmp_path) if dequantize else release
+    with pytest.raises(ValueError, match=re.escape(_STATIC_FP8_OFF_ROUTE)):
+        quantization_routes.reject_undecodable_quantization(path)
 
 
 def test_the_config_time_check_refuses_the_release_of_a_family_the_lazy_ep_loader_does_not_decode(
