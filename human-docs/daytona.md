@@ -51,11 +51,13 @@ This example trains Qwen3.6-35B-A3B on code contests with LoRA at EP4. Read
      --output_dir=/data/checkpoints/qwen3.6-35b-a3b-grpo-daytona
    ```
 
-Size the run to your Daytona quota. The recipe runs up to 50 episodes at once
-(`max_concurrent_rollouts`). Each sandbox has the default `daytona-medium`
-size of 2 vCPUs and 4 GiB, so 50 sandboxes need 100 vCPUs and 200 GiB. Past the
-quota, a create fails and its episode is voided. Lower `max_concurrent_rollouts`
-or raise the quota.
+Size the run to your Daytona quota. `max_concurrent_rollouts: 50` caps a
+round's episodes in flight on each of the recipe's four ranks, so an eval round
+runs 200 at once. Each sandbox has the default `daytona-medium` size of 2 vCPUs
+and 4 GiB, so 200 sandboxes need 400 vCPUs and 800 GiB. Past the quota, a create
+fails and its episode is voided. Lower `max_concurrent_rollouts` together with
+`eval_rollout_batch_size`, since the trainer refuses an eval round larger than
+the cap, or raise the quota.
 
 To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
 `sandbox_options` under `environment_kwargs`

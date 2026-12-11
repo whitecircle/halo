@@ -397,7 +397,7 @@ EP combines with one of CP, TP, or ETP, and PP with EP or ETP; any other pairing
 Between machines on a fast link, PP is slower than data parallelism when the model fits. It is faster on slow
 links, against layouts that send attention or experts across machines, and for models that do not fit at
 EP8 on one machine. On one machine it gained only with EP, where gpt-oss-20b at PP2 + EP4 ran 9.2% above
-EP8 (8k rows, GC off, one run each). PP does not support LoRA yet.
+EP8 (8k rows, GC off, one run each). PP does not support LoRA.
 
 Pass the flags directly to `torchrun`, or after the config with `halo launch`:
 
