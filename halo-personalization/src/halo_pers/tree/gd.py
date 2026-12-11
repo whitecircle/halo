@@ -28,15 +28,15 @@ def completion_label_ids(
     from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: PLC0415
 
     enc = tokenizer(text, truncation=True, max_length=max_length, return_tensors="pt")
-    input_ids = enc.input_ids[0]
-    labels = build_training_labels(
-        input_ids,
+    input_ids_batch = enc.input_ids
+    labels_batch = build_training_labels(
+        input_ids_batch,
         tokenizer,
         assistant_template,
         train_on_completions_only=True,
         span_policy=PADDED_SPAN_POLICY,
     )
-    return input_ids, labels
+    return input_ids_batch[0], labels_batch[0]
 
 
 def sft_texts(train_data: Path | str, tokenizer: Any) -> list[str]:
