@@ -9,7 +9,6 @@ is agreed, Gemma 4's router included, and a declared router its parent lacks fai
 
 import copy
 import json
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -28,7 +27,8 @@ from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.collective_log import CollectiveLog
 from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
@@ -100,7 +100,6 @@ ORDER_CHECKS = (
 )
 # The share of a decoder input's standard deviation each partner but the group's first adds to it.
 PARTNER_NOISE = 0.05
-_COLLECTIVES = ("broadcast", "all_reduce", "all_gather", "all_gather_into_tensor", "reduce_scatter_tensor", "barrier")
 
 
 def _ep_config(layout: str):
@@ -158,61 +157,6 @@ def _stock_grads(stock: nn.Module, router_attr: str, lead: int) -> tuple[torch.T
 
 def _rank_generator(rank: int) -> torch.Generator:
     return torch.Generator().manual_seed(SEED + 1000 + rank)
-
-
-def _issuer() -> str:
-    """The two innermost frames of the caller outside torch, by qualified name: which halo function issued it."""
-    frame, names = sys._getframe(1), []
-    while frame is not None and len(names) < 2:
-        path = frame.f_code.co_filename
-        if "/torch/" not in path and not path.endswith(__file__.rsplit("/", 1)[-1]):
-            names.append(frame.f_code.co_qualname)
-        frame = frame.f_back
-    return ">".join(reversed(names))
-
-
-class _CollectiveLog:
-    """Each collective this rank issues, as ``(op, group ranks, shape, dtype, pass, issuer)``; ``pass`` is the stage
-    the worker names (``train`` / ``eval``), or ``recompute`` / ``backward`` inside a backward."""
-
-    def __init__(self):
-        self.stage = "setup"
-        self.events: list[tuple] = []
-        self._originals = {name: getattr(dist, name) for name in _COLLECTIVES}
-
-    def __enter__(self):
-        for name, original in self._originals.items():
-            setattr(dist, name, self._recorded(name, original))
-        return self
-
-    def __exit__(self, *exc_info):
-        for name, original in self._originals.items():
-            setattr(dist, name, original)
-        return False
-
-    def _recorded(self, name, original):
-        def recorded(*args, **kwargs):
-            group = kwargs.get("group")
-            tensor = next((arg for arg in args if isinstance(arg, torch.Tensor)), None)
-            self.events.append(
-                (
-                    name,
-                    tuple(dist.get_process_group_ranks(group)) if group is not None else "world",
-                    tuple(tensor.shape) if tensor is not None else (),
-                    str(tensor.dtype) if tensor is not None else "",
-                    self._pass(),
-                    _issuer(),
-                )
-            )
-            return original(*args, **kwargs)
-
-        return recorded
-
-    def _pass(self) -> str:
-        if torch._C._current_graph_task_id() == -1:
-            return self.stage
-        scope = active_recompute_scope()
-        return "recompute" if scope is not None and scope.is_recompute else "backward"
 
 
 def _partner_noise(index: int, noise: dict[int, torch.Tensor], adds: bool):
@@ -309,7 +253,7 @@ def _gemma4_worker(rank: int, output_dir: str) -> None:
         decoder.experts.install_sibling_router_agreement(decoder, decoder.experts.expert_tp_group)
     routed: list[tuple[torch.Tensor, torch.Tensor]] = []
     decoders[0].router.register_forward_hook(lambda m, args, out: routed.append((out[1], out[2])))
-    with _CollectiveLog() as log, torch.no_grad():
+    with CollectiveLog() as log, torch.no_grad():
         log.stage = "eval"
         model.eval()(input_ids=ids)
     agreements = sum(event[5].endswith("AgreeAcrossGroup.forward") for event in log.events)
@@ -359,7 +303,7 @@ def _gemma4_experts_worker(rank: int, output_dir: str, call: str) -> None:
         expected = stock(hidden, picks, weights)
     if rank == 1:
         hidden = hidden + 1e-2 * torch.randn(hidden.shape, generator=generator)
-    with _CollectiveLog() as log, torch.no_grad():
+    with CollectiveLog() as log, torch.no_grad():
         if call == "keyword":
             out = container.experts(hidden_states=hidden, top_k_index=picks, top_k_weights=weights)
         else:
@@ -384,7 +328,7 @@ def _pure_ep_worker(rank: int, output_dir: str) -> None:
     with gloo_ep_dispatch():
         apply_ep_layers(container, ParallelismConfig(ep_size=2, use_grouped_gemm=False).ep_config())
         x = torch.randn(1, TOKENS, getattr(stock, router_attr).weight.shape[1], generator=_rank_generator(rank))
-        with _CollectiveLog() as log, torch.no_grad():
+        with CollectiveLog() as log, torch.no_grad():
             out = _block_output(container.mlp(x))
         with torch.no_grad():
             expected = _block_output(stock(x))
@@ -402,7 +346,7 @@ def _gemma4_pure_ep_worker(rank: int, output_dir: str) -> None:
     ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=_rank_generator(rank))
     with gloo_ep_dispatch():
         apply_ep_layers(model, ParallelismConfig(ep_size=2, use_grouped_gemm=False).ep_config())
-        with _CollectiveLog() as log, torch.no_grad():
+        with CollectiveLog() as log, torch.no_grad():
             model(input_ids=ids)
     hooked = [decoder.router._forward_pre_hooks for decoder in model.model.layers if decoder.router._forward_pre_hooks]
     result = {"no_router_hook": not hooked, "no_broadcast": all(event[0] != "broadcast" for event in log.events)}
@@ -444,7 +388,7 @@ def _order_worker(rank: int, output_dir: str, family: str, layout: str, reentran
         ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=torch.Generator().manual_seed(lead))
         for layer in layers:
             layer._capture_routing, layer._captured_routing_chunks = True, []
-        with _CollectiveLog() as log:
+        with CollectiveLog() as log:
             log.stage = "train"
             logits = model(input_ids=ids).logits.float()
             F.cross_entropy(logits[0, :-1], ids[0, 1:]).backward()

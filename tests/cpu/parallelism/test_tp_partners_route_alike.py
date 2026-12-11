@@ -24,7 +24,8 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks, install_moe_input_agreement
 from halo.distributed.mesh import build_dp_tp_mesh, tp_group
 from halo.model_loading.parallel.model_source import ModelSource
-from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.collective_log import CollectiveLog
 from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
@@ -106,42 +107,6 @@ def _partner_noise(index: int, adds: bool):
     return add_noise
 
 
-class _CollectiveLog:
-    """Each ``dist`` collective this rank issues as ``(op, shape, pass)``; ``pass`` is the stage the worker names, or
-    ``recompute`` / ``backward`` inside a backward."""
-
-    _OPS = ("broadcast", "all_reduce", "all_gather", "all_gather_into_tensor", "reduce_scatter_tensor")
-
-    def __init__(self):
-        self.stage = "setup"
-        self.events: list[tuple[str, tuple, str]] = []
-        self._originals = {name: getattr(dist, name) for name in self._OPS}
-
-    def __enter__(self):
-        for name, original in self._originals.items():
-            setattr(dist, name, self._recorded(name, original))
-        return self
-
-    def __exit__(self, *exc_info):
-        for name, original in self._originals.items():
-            setattr(dist, name, original)
-        return False
-
-    def _recorded(self, name, original):
-        def recorded(*args, **kwargs):
-            tensor = next((arg for arg in args if isinstance(arg, torch.Tensor)), None)
-            self.events.append((name, tuple(tensor.shape) if tensor is not None else (), self._pass()))
-            return original(*args, **kwargs)
-
-        return recorded
-
-    def _pass(self) -> str:
-        if torch._C._current_graph_task_id() == -1:
-            return self.stage
-        scope = active_recompute_scope()
-        return "recompute" if scope is not None and scope.is_recompute else "backward"
-
-
 def _agreement_hooks(blocks: list[torch.nn.Module]) -> int:
     """The input-agreement pre-hooks ``blocks`` hold."""
     return sum(hasattr(hook, "agreed_group") for block in blocks for hook in block._forward_pre_hooks.values())
@@ -168,7 +133,7 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
                     lambda m, args, out, index=index: picks[index].append(out[-1].detach().sort(dim=-1).values)
                 )
         ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=torch.Generator().manual_seed(SEED))
-        with _CollectiveLog() as log:
+        with CollectiveLog() as log:
             log.stage = "train"
             logits = model(input_ids=ids).logits.float()
             F.cross_entropy(logits[0, :-1], ids[0, 1:]).backward()
@@ -184,7 +149,7 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
             index: [chunk.long().sort(dim=-1).values for chunk in layer._captured_routing_chunks]
             for index, layer in enumerate(layers)
         }
-    broadcasts = Counter(stage for op, _, stage in log.events if op == "broadcast")
+    broadcasts = Counter(event[4] for event in log.events if event[0] == "broadcast")
     events = [list(map(str, event)) for event in log.events]
     gathered = [None] * TP_SIZE
     dist.all_gather_object(gathered, events)
@@ -196,7 +161,7 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
         "every_pass_agrees_each_block_input_once": dict(broadcasts)
         == dict.fromkeys(("train", "recompute", "eval"), len(blocks)),
         "no_backward_issues_a_broadcast": not any(
-            op == "broadcast" and stage == "backward" for op, _, stage in log.events
+            event[0] == "broadcast" and event[4] == "backward" for event in log.events
         ),
         "partners_issue_the_same_collectives": all(other == events for other in gathered),
         "the_load_agrees_each_block_once_and_a_second_install_adds_none": hooks == rehooked == len(blocks),
