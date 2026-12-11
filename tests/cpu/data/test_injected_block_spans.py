@@ -5,7 +5,6 @@ and both bakes); Mistral 4 resumes after ``[/TOOL_RESULTS]`` alike, and a templa
 yields no block."""
 
 import json
-from pathlib import Path
 
 import pytest
 from datasets import Dataset
@@ -45,16 +44,22 @@ from tests.common.trained_spans import trained_pieces, tree_row_labels
 MARKER, OPEN, CLOSE, EOS, HEAD = 10, 50, 51, 106, 60
 BLOCK = InjectedBlock(opener=OPEN, head=None, closer=CLOSE)
 GEMMA4_MARKER = "<|turn>model\n"
-GEMMA4_BUNDLED_TEMPLATE = REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja"
-GEMMA4_CHAT_TEMPLATE = REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-chat.jinja"
-# Each template, what it writes between the marker and the call, and before the answer after the reply: the bundled
-# one thinks by default, writes no channel on the call turn without reasoning, and opens the last turn after the reply
-# with the channel its generation prompt opened, closed; the chat one does not think and opens the turn with the closed
-# channel.
+GEMMA4_CLOSED_CHANNEL = "<|channel>thought\n<channel|>"
+GEMMA4_BUNDLED_TEMPLATE = (REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja").read_text()
+GEMMA4_CHAT_TEMPLATE = (REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-chat.jinja").read_text()
+# Training rows pass no enable_thinking, so a run trains the chat template with thinking on through a copy defaulting it
+# on.
+GEMMA4_CHAT_THINKING_TEMPLATE = GEMMA4_CHAT_TEMPLATE.replace(
+    "enable_thinking | default(false)", "enable_thinking | default(true)"
+)
+# Each template, what it writes between the marker and the call, and before the answer after the reply: one thinking
+# writes no channel on the call turn without reasoning, and opens the last turn after the reply with the channel its
+# generation prompt opened, closed; the chat one without thinking opens the turn with the closed channel.
 GEMMA4_TEMPLATES = {
     "hub": (None, "", ""),
-    "bundled": (GEMMA4_BUNDLED_TEMPLATE, "", "<|channel>thought\n<channel|>"),
-    "chat": (GEMMA4_CHAT_TEMPLATE, "<|channel>thought\n<channel|>", ""),
+    "bundled": (GEMMA4_BUNDLED_TEMPLATE, "", GEMMA4_CLOSED_CHANNEL),
+    "chat": (GEMMA4_CHAT_TEMPLATE, GEMMA4_CLOSED_CHANNEL, ""),
+    "chat-thinking": (GEMMA4_CHAT_THINKING_TEMPLATE, "", GEMMA4_CLOSED_CHANNEL),
 }
 CALL_SPAN = '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|><|tool_response>'
 ANSWER_SPAN = "It is sunny.<turn|>"
@@ -116,10 +121,10 @@ def test_without_a_block_a_span_ends_at_the_stop_alone():
     assert _spans([MARKER, 20, OPEN, 30, CLOSE, 40, EOS], injected_block=None, **PADDED_SPAN_POLICY) == [(0, 2)]
 
 
-def _gemma4(template: Path | None = None):
+def _gemma4(template: str | None = None):
     tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
     if template is not None:
-        tokenizer.chat_template = template.read_text(encoding="utf-8")
+        tokenizer.chat_template = template
     config = load_cached_config(GEMMA4_26B_A4B)
     generation_config = load_cached_generation_config(GEMMA4_26B_A4B)
     return tokenizer, config, generation_config, resolve_eos_token_ids(tokenizer, config, generation_config)
@@ -183,7 +188,7 @@ def test_mistral4_resumes_after_its_tool_results():
     assert not any("SUNNY" in piece or "RAINY" in piece for piece in pieces)
 
 
-def _gemma4_row(template: Path | None):
+def _gemma4_row(template: str | None):
     tokenizer, config, generation_config, eos_token_ids = _gemma4(template)
     row = {"messages": TOOL_ROUND, "tools": TOOLS}
     ids = tokenize_training_row(row, tokenizer, eos_token_ids, conversation_field="messages", tools_field="tools")

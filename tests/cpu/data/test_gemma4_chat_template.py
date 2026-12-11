@@ -4,9 +4,11 @@ after: a conversation's render up to an assistant turn starts with the generatio
 it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history, a call with text
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
-prompts too. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on, and with
-thinking off the closed thought channel opens every model turn the hub leaves without one; either way it keeps open
-the model turn the hub closes before a generation prompt that continues it."""
+prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
+prompt. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last
+turn, which opens with the closed thought channel, and with thinking off the closed channel opens every model turn the
+hub leaves without one; either way it keeps open the model turn the hub closes before a generation prompt that
+continues it."""
 
 import functools
 import re
@@ -39,6 +41,8 @@ TOOLS = [
     }
 ]
 CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+SECOND_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}
+REPLY = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
 CALL_TEXT = "Let me look it up."
 SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
 SWITCHES = ("off", "on", "unset")
@@ -55,14 +59,32 @@ def _reply(content: str, reasoning: bool, **fields) -> dict:
     return message
 
 
+# Rows whose last turn follows a tool reply and carries no reasoning: it calls a tool, answers in text, or answers after
+# a call with text beside it.
+UNREASONED_AFTER_REPLY = {
+    "call": [
+        _user("Weather in Paris?"),
+        _reply("", False, tool_calls=[CALL]),
+        REPLY,
+        _reply("", False, tool_calls=[SECOND_CALL]),
+    ],
+    "answer": [_user("Weather in Paris?"), _reply("", False, tool_calls=[CALL]), REPLY, _reply("It is sunny.", False)],
+    "text-beside-call": [
+        _user("Weather in Paris?"),
+        _reply(CALL_TEXT, False, tool_calls=[CALL]),
+        REPLY,
+        _reply("It is sunny.", False),
+    ],
+}
+
+
 def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
     """The row and the template variables it renders with; every assistant turn carries reasoning under
     ``reasoning``."""
-    reply = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
     tool_round = [
         _user("Weather in Paris?"),
         _reply("", reasoning, tool_calls=[CALL]),
-        reply,
+        REPLY,
         _reply("It is sunny.", reasoning),
     ]
     rows = {
@@ -72,7 +94,7 @@ def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
         "tool-round": (tool_round, {"tools": TOOLS}),
         "tool-round-in-history": ([*tool_round, _user("Thanks."), _reply("Welcome.", reasoning)], {"tools": TOOLS}),
         "text-beside-call": (
-            [tool_round[0], _reply(CALL_TEXT, reasoning, tool_calls=[CALL]), reply, _reply("It is sunny.", reasoning)],
+            [tool_round[0], _reply(CALL_TEXT, reasoning, tool_calls=[CALL]), REPLY, _reply("It is sunny.", reasoning)],
             {"tools": TOOLS},
         ),
         "image": (
@@ -152,6 +174,39 @@ def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, swi
     assert reasoning or generation or mine != theirs, (
         "the row renders no model turn the hub leaves open: nothing tested"
     )
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("row", sorted(UNREASONED_AFTER_REPLY))
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_an_unreasoned_last_turn_after_a_tool_reply_renders_after_its_generation_prompt(path, row, switch):
+    """With thinking on, the generation prompt after a tool reply opens the thought channel, so the trained row opens
+    that turn with it, closed, where the turn carries no reasoning."""
+    template = path.read_text()
+    variables, _ = _mode(template, switch)
+    messages = UNREASONED_AFTER_REPLY[row]
+    render = functools.partial(render_template, template, bos_token="<bos>", tools=TOOLS, **variables)
+    prompt = render(messages[:-1], add_generation_prompt=True)
+    assert render(messages).startswith(prompt), (
+        f"{path.name}: the row trains its last turn after a prefix other than {prompt[-60:]!r}"
+    )
+
+
+@pytest.mark.parametrize("row", sorted(UNREASONED_AFTER_REPLY))
+def test_with_thinking_on_the_chat_template_adds_the_closed_channel_to_that_last_turn_alone(row):
+    """The same turn followed by its reply or a user turn sits in history and renders as the hub's, so a served prompt
+    holds no empty block."""
+    hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
+    ours = CHAT_TEMPLATE.read_text()
+    kwargs = {"bos_token": "<bos>", "tools": TOOLS, "enable_thinking": True}
+    messages = UNREASONED_AFTER_REPLY[row]
+    trained = render_template(ours, messages, **kwargs)
+    assert trained.count(CLOSED_CHANNEL) == 1
+    assert trained.replace(CLOSED_CHANNEL, "") == render_template(hub, messages, **kwargs)
+    second_reply = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
+    history = [*messages, second_reply if messages[-1].get("tool_calls") else _user("Ok.")]
+    served = render_template(ours, history, add_generation_prompt=True, **kwargs)
+    assert served == render_template(hub, history, add_generation_prompt=True, **kwargs)
 
 
 def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):

@@ -1,10 +1,12 @@
 {#- Gemma 4 26B-A4B and 31B: their hub template (google/gemma-4-26B-A4B-it at 4d7ae4984b7d, Google's "Canonical Chat
-    Template" of 2026-07-09) for training rows, changed in two places. With thinking off (the default), every model turn
-    that carries no reasoning opens with the closed thought channel <|channel>thought\n<channel|>. Their hub template
-    writes that channel in its generation prompt only, so a turn it renders for training follows a prefix the model
-    never answers after. The E2B and E4B hub templates write no channel there; those models keep their own template.
-    And a turn with text beside its calls stays open after their replies, as the generation prompt continues it; the
-    hub closes it there. -#}
+    Template" of 2026-07-09) for training rows, changed in three places. With thinking off (the default), every model
+    turn that carries no reasoning opens with the closed thought channel <|channel>thought\n<channel|>. Their hub
+    template writes that channel in its generation prompt only, so a turn it renders for training follows a prefix the
+    model never answers after. The E2B and E4B hub templates write no channel there; those models keep their own
+    template. With thinking on, the last turn after a tool response opens with that channel too where it carries no
+    reasoning, as the generation prompt there opened it; a turn in history renders none, as the hub's. And a turn with
+    text beside its calls stays open after their replies, as the generation prompt continues it; the hub closes it
+    there. -#}
 {%- macro format_parameters(properties, required, filter_keys=false) -%}
     {%- set standard_keys = ['description', 'type', 'properties', 'required', 'nullable'] -%}
     {%- set ns = namespace(found_first=false) -%}
@@ -227,6 +229,7 @@
 {#- Loop through messages -#}
 {%- for message in loop_messages -%}
     {%- if message['role'] != 'tool' -%}
+    {%- set after_tool_response = ns.prev_message_type == 'tool_response' -%}
     {%- set ns.prev_message_type = None -%}
     {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
     {#- Detect continuation using tracked state — O(1) instead of O(n) backward scan -#}
@@ -242,6 +245,8 @@
     {%- if thinking_text and thinking_gate -%}
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
     {%- elif not enable_thinking and not continue_same_model_turn and role == 'model' -%}
+        {{- '<|channel>thought\n<channel|>' -}}
+    {%- elif enable_thinking and after_tool_response and loop.last and role == 'model' -%}
         {{- '<|channel>thought\n<channel|>' -}}
     {%- endif -%}
 
