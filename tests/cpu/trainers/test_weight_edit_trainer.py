@@ -1,6 +1,6 @@
-"""Version two of the weight-edit trainer: seeded nudges on every LoRA B matrix, kept only when the score rises.
+"""The weight-edit trainer: seeded nudges on every LoRA B matrix, kept only when the completions' log-probability rises.
 
-Under the fixed score every nudge has to land and then be undone bit for bit, without the stock loop.
+A nudge the score does not favor has to be undone bit for bit, and the stock loop never runs.
 """
 
 import itertools
@@ -14,8 +14,14 @@ from transformers import AutoModelForCausalLM, Qwen3Config
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.weight_edit import trainer as weight_edit
 from halo.trainers.weight_edit.trainer import WeightEditTrainer
+from tests.common.tiny_models import word_level_tokenizer
 
 _STEPS = 4
+_CONVERSATIONS = [
+    {"prompt": "how are you", "completion": "fine thanks"},
+    {"prompt": "what is two plus two", "completion": "it is four"},
+]
+_WORDS = sorted({word for row in _CONVERSATIONS for text in row.values() for word in text.split()})
 
 
 @pytest.fixture
@@ -37,7 +43,9 @@ def trainer(monkeypatch):
         AutoModelForCausalLM.from_config(config),
         LoraConfig(target_modules=["q_proj", "v_proj"], r=8, lora_dropout=0.0),
     )
-    trainer = WeightEditTrainer(model=model, conversations=["hi", "bye"], steps=_STEPS)
+    trainer = WeightEditTrainer(
+        model=model, processing_class=word_level_tokenizer(_WORDS), conversations=_CONVERSATIONS, steps=_STEPS
+    )
     # Nonzero B, so an undo that subtracts the nudge rounds away from the start.
     with torch.no_grad():
         for param in trainer.lora_b.values():
@@ -57,15 +65,16 @@ def test_the_trainer_refuses_the_gradient_loop():
     assert WeightEditTrainer.SKIPS_GRADIENT_UPDATE is True
 
 
-def test_a_fixed_score_undoes_every_nudge_bit_for_bit(trainer):
+def test_a_score_that_never_rises_undoes_every_nudge_bit_for_bit(trainer, monkeypatch):
     start = _snapshot(trainer)
+    monkeypatch.setattr(trainer, "resolve_reward", lambda: 0.0)
 
     result = trainer.train()
 
     assert len(trainer.lora_b) == 4
     assert _unchanged(trainer, start)
     assert result["kept"] == 0 and result["steps"] == _STEPS
-    assert result["start_score"] == result["final_score"] == weight_edit.FIXED_REWARD
+    assert result["start_score"] == result["final_score"] == 0.0
     assert [entry["step"] for entry in result["history"]] == list(range(1, _STEPS + 1))
     assert all(
         set(entry) == {"step", "seed", "before", "after", "kept", "seconds"} and entry["kept"] is False
@@ -88,7 +97,7 @@ def test_every_step_scores_a_landed_nudge(trainer, monkeypatch):
 
     def record():
         moved.append(not _unchanged(trainer, start))
-        return weight_edit.FIXED_REWARD
+        return 0.0
 
     monkeypatch.setattr(trainer, "resolve_reward", record)
     trainer.train()
@@ -103,6 +112,42 @@ def test_a_step_replays_its_noise(trainer):
     assert all(torch.equal(first[name], again[name]) for name in first)
     assert all(not torch.equal(first[name], second[name]) for name in first)
     assert all(noise.abs().max() > 0 and noise.std() < 10 * trainer.sigma for noise in first.values())
+
+
+def test_the_score_is_the_completions_mean_log_probability(trainer):
+    trainer.model.eval()
+    tokenizer = trainer.processing_class
+    total, count = 0.0, 0
+    for row in _CONVERSATIONS:
+        prompt = tokenizer(row["prompt"])["input_ids"]
+        completion = tokenizer(row["completion"], add_special_tokens=False)["input_ids"]
+        labels = torch.tensor([[-100] * len(prompt) + completion])
+        with torch.no_grad():
+            loss = trainer.model(input_ids=torch.tensor([prompt + completion]), labels=labels).loss.item()
+        total -= loss * len(completion)
+        count += len(completion)
+
+    assert trainer.resolve_reward() == pytest.approx(total / count, rel=1e-5)
+
+
+def test_the_score_reads_the_current_weights(trainer):
+    trainer.model.eval()
+    before = trainer.resolve_reward()
+
+    assert trainer.resolve_reward() == before
+    trainer.apply_edit({name: torch.ones_like(param) for name, param in trainer.lora_b.items()})
+    assert trainer.resolve_reward() != before
+
+
+def test_a_real_run_only_climbs_and_ends_on_its_final_weights_score(trainer):
+    trainer.sigma = 0.5
+
+    result = trainer.train()
+
+    kept_scores = [entry["after"] for entry in result["history"] if entry["kept"]]
+    assert result["kept"] > 0
+    assert kept_scores == sorted(set(kept_scores)) and kept_scores[0] > result["start_score"]
+    assert result["final_score"] == kept_scores[-1] == trainer.resolve_reward()
 
 
 def test_a_rising_score_keeps_every_nudge(trainer, monkeypatch):
@@ -167,3 +212,20 @@ def test_the_constructor_refuses_unknown_arguments(trainer):
         WeightEditTrainer(trainer.model, conversations=[])
     with pytest.raises(NotImplementedError, match="keywords"):
         WeightEditTrainer(model=trainer.model, conversations=[], args=None)
+
+
+@pytest.mark.parametrize(
+    ("drop", "conversations", "match"),
+    [
+        ("processing_class", _CONVERSATIONS, "processing_class="),
+        (None, [], "non-empty"),
+        (None, [{"prompt": "how", "completion": ""}], "at least one token"),
+    ],
+    ids=["no-tokenizer", "no-conversations", "empty-completion"],
+)
+def test_the_constructor_refuses_what_it_cannot_score(trainer, drop, conversations, match):
+    kwargs = {"model": trainer.model, "processing_class": trainer.processing_class, "conversations": conversations}
+    kwargs.pop(drop, None)
+
+    with pytest.raises(ValueError, match=match):
+        WeightEditTrainer(**kwargs)

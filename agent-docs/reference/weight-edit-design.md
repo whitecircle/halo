@@ -1,9 +1,9 @@
 # Weight-Edit Trainer
 
 `WeightEditTrainer` (`halo/trainers/weight_edit/trainer.py`) trains a PEFT LoRA model without a backward pass or an
-optimizer step. Each step adds seeded Gaussian noise to every LoRA B matrix, scores the model, and keeps the noise
-only if the score rose. In this version the score is a fixed constant, so every edit is undone and the weights end
-bit for bit where they started. The trainer's place among the others, and the `SKIPS_GRADIENT_UPDATE` flag that
+optimizer step. Each step adds seeded Gaussian noise to every LoRA B matrix, scores how likely the model finds the
+reference completions, and keeps the noise only if that score rose. An undone edit leaves the weights bit for bit
+where they were. The trainer's place among the others, and the `SKIPS_GRADIENT_UPDATE` flag that
 keeps it out of the shared loop, are on [Trainer Architecture](trainer-architecture.md#training-loop-integration).
 
 ## Inputs
@@ -13,7 +13,10 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 - `model`: a PEFT LoRA model, such as `peft.get_peft_model` on `Qwen/Qwen3-0.6B` with
   `LoraConfig(target_modules=["q_proj", "v_proj"], r=8, lora_dropout=0)`. Every parameter whose name contains
   `lora_B` is edited, and a model with none raises.
-- `conversations`: a list kept for scoring. It is counted in the start line and not read otherwise.
+- `processing_class`: the model's tokenizer.
+- `conversations`: a non-empty list of `{"prompt": str, "completion": str}` dicts. The constructor tokenizes each
+  once: the prompt with the tokenizer's special tokens, the completion without, joined in that order. A prompt or
+  completion with no tokens raises.
 - `steps` (20), `sigma` (1e-3) and `seed` (0): the number of steps, the noise's standard deviation and the run seed.
 
 ## One step
@@ -21,11 +24,12 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 1. `build_perturbation(step)` draws one tensor of standard deviation `sigma` per B matrix from a CPU
    `torch.Generator` seeded with `(seed << 32) + step`, so a step replays exactly from its seed.
 2. `train()` clones the B matrices, and `apply_edit` adds the noise to them in place under `torch.no_grad()`.
-3. `resolve_reward()` scores the current weights. It returns the module constant `FIXED_REWARD` and runs no
-   forward pass.
+3. `resolve_reward()` scores the current weights: one no-grad forward per conversation, and the mean
+   log-probability of every completion token given the tokens before it, pooled over all conversations' completion
+   tokens. `train()` puts the model in eval mode first, so dropout cannot score the same weights two ways.
 4. The noise stays if the score after is strictly higher than the score before. Otherwise the saved clones are
-   copied back. Copying restores the start bit for bit, while subtracting the noise rounds away from it. The
-   keep-if-not-worse rule, `after >= before`, would keep every edit under the fixed score.
+   copied back. Copying restores the weights bit for bit, while subtracting the noise rounds away from them. The
+   keep-if-not-worse rule, `after >= before`, would also keep an edit the score cannot see.
 
 ## Output
 
@@ -47,14 +51,16 @@ and on a non-finite score. It never calls the stock training loop.
 ## Tests
 
 `tests/cpu/trainers/test_weight_edit_trainer.py` builds a two-layer random Qwen3 from a config, wraps it with
-LoRA and sets the B matrices to nonzero values. It checks that under the fixed score every B matrix ends equal to
-its start with `torch.equal` and nothing is kept, that each score after the first sees moved weights, that a step's
-noise replays from its seed and differs between steps, that subtracting the noise would not restore these weights,
-that a rising score keeps every edit, and that each refusal raises.
+LoRA, gives it a word-level tokenizer and sets the B matrices to nonzero values. It checks that the score equals
+the completions' mean log-probability from the model's own masked loss, that it changes when the weights do, that a
+real run's kept scores only climb and its final score is that of its final weights, that under a score that never
+rises every B matrix ends equal to its start with `torch.equal`, that an undo restores the last kept edit rather
+than the start, that each score after the first sees moved weights, that a step's noise replays from its seed, that
+subtracting the noise would not restore these weights, that a rising score keeps every edit, and that each refusal
+raises.
 
 ## Out of scope
 
-- A real score: `resolve_reward` does not read the conversations.
 - Saving the edited adapters, a held-out set, resume, a config class, a launch script and an example YAML.
 - Distributed runs: no `torchrun`, no FSDP2, EP, TP, CP or PP, and no collective.
 - The stock `Trainer` constructor and training arguments.

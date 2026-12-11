@@ -15,9 +15,6 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 
 logger = info_logger(__name__)
 
-# Every nudge scores the same until the conversations are scored, so none is kept.
-FIXED_REWARD = 0.0
-
 
 class WeightEditTrainer(DistributedTrainerMixin, Trainer):
     """A trainer whose update is a weight edit scored by a reward."""
@@ -32,21 +29,26 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
 
     def __init__(self, *args, **kwargs):
         model = kwargs.pop("model", None)
+        processing_class = kwargs.pop("processing_class", None)
         conversations = kwargs.pop("conversations", None)
         steps = kwargs.pop("steps", 20)
         sigma = kwargs.pop("sigma", 1e-3)
         seed = kwargs.pop("seed", 0)
         if args or kwargs:
             raise NotImplementedError(
-                "WeightEditTrainer takes only model=, conversations=, steps=, sigma= and seed= as keywords; "
-                f"training arguments and datasets are not wired yet (got {len(args)} positional and "
+                "WeightEditTrainer takes only model=, processing_class=, conversations=, steps=, sigma= and seed= "
+                f"as keywords; training arguments and datasets are not wired yet (got {len(args)} positional and "
                 f"{sorted(kwargs)} keyword arguments)."
             )
-        if model is None or conversations is None:
-            raise ValueError("WeightEditTrainer needs model= (a PEFT LoRA model) and conversations= (a list).")
+        if model is None or processing_class is None or not conversations:
+            raise ValueError(
+                "WeightEditTrainer needs model= (a PEFT LoRA model), processing_class= (its tokenizer) and "
+                "conversations= (a non-empty list of {'prompt', 'completion'} dicts)."
+            )
         if steps < 1 or not sigma > 0:
             raise ValueError(f"WeightEditTrainer needs steps >= 1 and sigma > 0, got steps={steps}, sigma={sigma}.")
         self.model = model
+        self.processing_class = processing_class
         self.conversations = list(conversations)
         self.steps = steps
         self.sigma = sigma
@@ -57,6 +59,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 f"{type(model).__name__} has no parameter named like 'lora_B'; wrap the model with "
                 "peft.get_peft_model and a LoraConfig first."
             )
+        device = next(model.parameters()).device
+        self.scored_rows = [self._tokenize(conversation, device) for conversation in self.conversations]
 
     def train(self, resume_from_checkpoint=None, *args, **kwargs):
         """Run ``steps`` nudge-score-keep rounds on one process and return the scores and per-step history.
@@ -73,6 +77,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         # torchrun sets WORLD_SIZE before any process group exists, and this trainer never starts one.
         if is_multi_rank_run() or launcher_global_world_size() > 1:
             raise RuntimeError("WeightEditTrainer runs on one process; launch it with python, not torchrun.")
+        # Dropout would score the same weights differently from one step to the next.
+        self.model.eval()
         run_start = time.perf_counter()
         start_score = self._checked_reward()
         logger.info(
@@ -93,7 +99,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             saved = {name: param.detach().clone() for name, param in self.lora_b.items()}
             self.apply_edit(perturbation)
             before, after = score, self._checked_reward()
-            # Keep-if-not-worse, `after >= before`, would keep every nudge while the score is fixed.
+            # Keep-if-not-worse, `after >= before`, would also keep a nudge the score cannot see.
             kept = after > before
             if kept:
                 score = after
@@ -142,14 +148,31 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         }
 
     def resolve_reward(self):
-        """The score of the current weights: ``FIXED_REWARD`` until the conversations are scored."""
-        return FIXED_REWARD
+        """The mean log-probability of every completion token given the tokens before it, over all conversations."""
+        total, count = 0.0, 0
+        with torch.no_grad():
+            for input_ids, prompt_length in self.scored_rows:
+                logits = self.model(input_ids=input_ids[None]).logits[0, prompt_length - 1 : -1].float()
+                targets = input_ids[prompt_length:]
+                total += logits.log_softmax(-1).gather(-1, targets[:, None]).sum().item()
+                count += targets.numel()
+        return total / count
 
     def apply_edit(self, perturbation):
         """Add each nudge to its LoRA B matrix in place."""
         with torch.no_grad():
             for name, param in self.lora_b.items():
                 param.add_(perturbation[name])
+
+    def _tokenize(self, conversation, device):
+        prompt = self.processing_class(conversation["prompt"])["input_ids"]
+        completion = self.processing_class(conversation["completion"], add_special_tokens=False)["input_ids"]
+        if not prompt or not completion:
+            raise ValueError(
+                f"Every conversation needs a prompt and a completion that tokenize to at least one token each, got "
+                f"{len(prompt)} prompt and {len(completion)} completion tokens for {conversation!r}."
+            )
+        return torch.tensor(prompt + completion, device=device), len(prompt)
 
     def _checked_reward(self):
         score = float(self.resolve_reward())

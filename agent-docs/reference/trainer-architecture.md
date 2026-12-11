@@ -520,8 +520,8 @@ sets it and applies the edit from its own `train()`. The shared loop then refuse
 `_inner_training_loop` and `_run_epoch` raise before the stock body, which runs the backward pass
 and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` runs on one process:
 each step `build_perturbation` draws seeded noise for every LoRA B matrix, `apply_edit` adds it, and the edit
-stays only if `resolve_reward` scores higher, otherwise the saved B matrices are copied back
-([Weight-Edit Trainer](weight-edit-design.md)). The score is a fixed constant for now. Every other
+stays only if `resolve_reward`, the reference completions' mean log-probability, scores higher, otherwise the
+saved B matrices are copied back ([Weight-Edit Trainer](weight-edit-design.md)). Every other
 trainer leaves the flag false and still enters the stock loop.
 
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in
