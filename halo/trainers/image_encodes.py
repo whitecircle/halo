@@ -6,6 +6,7 @@ another layout, encodes every row's images as before."""
 
 import inspect
 import logging
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -84,6 +85,15 @@ def _image_count(features: ModelOutput) -> int | None:
     return count
 
 
+def _holds_token_sequences(features: ModelOutput) -> bool:
+    """Whether an entry of ``features`` holds more than one feature vector. Where each holds one, an entry per image
+    and an entry per image token count alike."""
+    pooler = features.pooler_output
+    if isinstance(pooler, torch.Tensor):
+        return math.prod(pooler.shape[1:-1]) > 1
+    return any(math.prod(entry.shape[:-1]) > 1 for entry in pooler)
+
+
 def _holds_single_images(unique: dict[str, torch.Tensor]) -> bool:
     """Whether each distinct list holds one image, where an entry per row and an entry per image are the same."""
     return bool((unique[IMAGE_LIST_SIZES_KEY] == 1).all())
@@ -109,7 +119,7 @@ class ImageEncodes:
     every forward. The first image forward shows whether the family returns its features. A forward given distinct
     images probes whether they can be indexed: lists of one image each show only that the family returns an entry per
     row or per image, which index alike there, so a batch holding a longer list probes again, as does one with as many
-    rows as images. Until a probe settles it, and while dropout runs in the image path, the forwards encode every row's
+    rows as images or one whose every entry holds a single vector, which an entry per image token gives too. Until a probe settles it, and while dropout runs in the image path, the forwards encode every row's
     images."""
 
     def __init__(self, multimodal_model: nn.Module, image_path: list[nn.Module], *, reuses: bool):
@@ -268,11 +278,15 @@ class ImageEncodes:
                 _log(
                     f"Every row's images are encoded: {type(module).__name__}'s image_outputs hold no entry per image."
                 )
-            elif _holds_single_images(probe):
-                self._indexes_single_images = True
-            # As many rows as images, text-only rows among them, count an entry per row alike: a later batch decides.
-            elif input_ids is not None and input_ids.size(0) != images:
-                self._indexes_features = True
+            # One vector per entry, as from images of one token each, counts an entry per token alike: a later batch
+            # decides.
+            elif _holds_token_sequences(features):
+                if _holds_single_images(probe):
+                    self._indexes_single_images = True
+                # As many rows as images, text-only rows among them, count an entry per row alike: a later batch
+                # decides.
+                elif input_ids is not None and input_ids.size(0) != images:
+                    self._indexes_features = True
         if self._recording:
             self._kept.append((shape, features))
 

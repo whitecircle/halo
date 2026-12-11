@@ -53,6 +53,8 @@ parser.add_argument(
 )
 parser.add_argument("--group-contiguous", action="store_true", help="group_contiguous_batches: true")
 ARGS = parser.parse_args()
+if ARGS.group_contiguous and ARGS.batch == 1:
+    parser.error("--group-contiguous needs --batch 2: a one-row micro-batch repeats no image")
 
 
 def _groups() -> Dataset:
