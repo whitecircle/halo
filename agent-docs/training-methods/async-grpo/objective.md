@@ -18,7 +18,7 @@ Three kinds of turn are tagged untrainable ([Untrainable turns](#untrainable-tur
 - `empty`: neither a tool call nor visible content.
 - `calls_rejected`: every tool call named a nonexistent tool or was refused unrun.
 
-A tagged turn stays in the next turn's prompt.
+A tagged turn stays in the next turn's prompt, unless it shows nothing ([Unproductive turns](episodes.md#unproductive-turns)).
 
 A tagged row needs the turn's sampled ids; without them, or on the single-row path, the turn trains on nothing. `sampling/untrainable_turns_rowless_frac` is the share of untrainable turns left with no row (missing ids, over `max_train_row_tokens`, a rejected re-render, or the single-row path).
 
