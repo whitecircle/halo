@@ -13,12 +13,8 @@ from transformers import PretrainedConfig
 from halo.distributed.tensor_parallel import local_linears
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import grouped_mm
-from halo.kernels.lowp.activation import (
-    FP8_ACTIVATION_AMAX_FLOOR,
-    FP8_ACTIVATION_BLOCK,
-    fake_quant_activation,
-    fp8_activation_scale,
-)
+from halo.kernels.lowp.activation import FP8_ACTIVATION_BLOCK, fake_quant_activation, fp8_activation_scale
+from halo.kernels.lowp.deepgemm_cast_triton import REFERENCE_AMAX_FLOOR
 from halo.kernels.lowp.linear import LowPrecisionLinear, lowp_linear
 from halo.kernels.lowp.quantization import fake_quant
 from halo.kernels.lowp.spec import FP8_ACTIVATION_QUANT, LOWP_RECIPES, LowpSpec
@@ -33,7 +29,7 @@ ROWS_PER_EXPERT = (3, 5, 0, 8)
 def _fp8_cast(x: torch.Tensor) -> torch.Tensor:
     """The cast written from its definition: scale ``2^ceil(log2(max(amax, 1e-4) / 448))`` per 1x128 block."""
     blocks = x.float().unflatten(-1, (-1, FP8_ACTIVATION_BLOCK))
-    amax = blocks.abs().amax(-1, keepdim=True).clamp(min=FP8_ACTIVATION_AMAX_FLOOR)
+    amax = blocks.abs().amax(-1, keepdim=True).clamp(min=1e-4)
     scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
     return ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).flatten(-2).to(x.dtype)
 
@@ -149,7 +145,9 @@ def test_the_dense_linear_takes_each_activation_mode(precision):
     torch.manual_seed(1)
     weight = (torch.randn(N, K) * 0.05).to(torch.bfloat16)
     qw = fake_quant(weight, fmt, axis=-1)
-    assert torch.equal(lowp_linear(x, weight, quant_format=fmt), F.linear(fake_quant(x, fmt, axis=-1), qw))
+    assert torch.equal(
+        lowp_linear(x, weight, quant_format=fmt, activation_quant=fmt), F.linear(fake_quant(x, fmt, axis=-1), qw)
+    )
     assert torch.equal(lowp_linear(x, weight, quant_format=fmt, activation_quant=None), F.linear(x, qw))
     if precision in FP4_PRECISIONS:
         got = lowp_linear(x, weight, quant_format=fmt, activation_quant=FP8_ACTIVATION_QUANT)
@@ -214,7 +212,7 @@ def test_fp8_activations_need_a_contraction_of_128_blocks():
 
 def test_every_recipe_format_has_a_mode():
     assert {LowpSpec(precision=p).activation_quant for p in LOWP_RECIPES} == set(FORMATS.values())
-    assert math.isclose(FP8_ACTIVATION_AMAX_FLOOR, 1e-4)
+    assert math.isclose(REFERENCE_AMAX_FLOOR, 1e-4), "the cast's floor is DeepGEMM's 1e-4"
 
 
 if __name__ == "__main__":

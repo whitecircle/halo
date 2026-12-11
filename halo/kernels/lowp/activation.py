@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import torch
 
+from halo.kernels.lowp.deepgemm_cast_triton import REFERENCE_AMAX_FLOOR
 from halo.kernels.lowp.quantization import E4M3_MAX, fake_quant
 from halo.kernels.lowp.spec import FP8_ACTIVATION_QUANT, ActivationQuant
 
 FP8_ACTIVATION_BLOCK = 128
-# DeepGEMM's floor on a block's amax (``REFERENCE_AMAX_FLOOR`` in deepgemm_cast_triton.py): a near-zero block scales as
-# one whose amax is 1e-4. The mxfp8 core floors at the smallest fp32 normal instead, so it cannot stand in for this cast.
-FP8_ACTIVATION_AMAX_FLOOR = 1e-4
+# DeepGEMM's floor on a block's amax: a near-zero block scales as one whose amax is REFERENCE_AMAX_FLOOR (1e-4). The
+# mxfp8 core floors at the smallest fp32 normal instead, so it cannot stand in for this cast.
 _EXPONENT_BITS = 0x7F800000
 _MANTISSA_BITS = 0x007FFFFF
 _EXPONENT_ONE = 1 << 23
@@ -22,7 +22,7 @@ _EXPONENT_ONE = 1 << 23
 def fp8_activation_scale(amax: torch.Tensor) -> torch.Tensor:
     """``2^ceil(log2(max(amax, 1e-4) / 448))`` per fp32 block amax, from the exponent bits of the rounded quotient as
     DeepGEMM's cast builds it: one power of two up unless the quotient is a power of two already."""
-    bits = (amax.float().clamp(min=FP8_ACTIVATION_AMAX_FLOOR) / E4M3_MAX).view(torch.int32)
+    bits = (amax.float().clamp(min=REFERENCE_AMAX_FLOOR) / E4M3_MAX).view(torch.int32)
     exponent = bits & _EXPONENT_BITS
     exponent = torch.where((bits & _MANTISSA_BITS) != 0, exponent + _EXPONENT_ONE, exponent)
     return exponent.view(torch.float32)

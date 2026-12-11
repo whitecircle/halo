@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """``lowp_activation_precision`` on CUDA, verifying that
 - the ``fp8`` activation fake-quant decodes bit for bit what the native path's own cast (``cast_rows_to_fp8``, 1x128
-  rows, UE8M0 scales, the 1e-4 floor) writes, and, where ``deep_gemm`` imports, DeepGEMM's reference
-  ``per_token_cast_to_fp8(use_ue8m0=True, gran_k=128)``, on random rows, all-zero and sub-floor blocks, powers of two,
+  rows, UE8M0 scales, the 1e-4 floor) writes, and, where ``deep_gemm`` imports (on Blackwell it must), DeepGEMM's
+  reference ``per_token_cast_to_fp8(use_ue8m0=True, gran_k=128)``, on random rows, all-zero and sub-floor blocks, powers of two,
   scale-boundary maxima, subnormals and bf16's largest values,
 - the expert GEMM on CUDA, where the fused fake-quant kernels run, computes each mode's operands: ``match`` both in the
   weight's format, ``bf16`` the weight alone, ``fp8`` the weight and the 1x128 cast.
@@ -12,7 +12,7 @@ Run: torchrun --nproc_per_node=1 tests/gpu/kernels/test_lowp_activation_precisio
 
 import torch
 
-from halo.hardware import supports_grouped_mm
+from halo.hardware import is_blackwell_gpu, supports_grouped_mm
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.lowp import deepgemm
@@ -47,6 +47,8 @@ def _decoded(fp8: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> tor
 
 
 def test_the_fp8_cast_is_the_native_cast():
+    # The Blackwell image ships deep_gemm, so a Blackwell run without it is a broken wheel, not a skip.
+    assert deepgemm.deepgemm_available() or not is_blackwell_gpu(), "deep_gemm does not import on this Blackwell GPU"
     for name, x in _cases().items():
         got = fake_quant_activation(x, FP8_ACTIVATION_QUANT)
         src = torch.arange(x.shape[0], device=DEV, dtype=torch.int32)

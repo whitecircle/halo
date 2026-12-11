@@ -6,18 +6,21 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import fields
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import LOWP_TRAINING_FILE
 from halo.kernels.lowp.spec import LowpSpec
 
-# The LowpSpec fields that change the function a forward computes, not only where it runs. The backend is one: under
-# ``match`` the simulated experts quantize their activations to the weight's format, the native ones cast them to fp8.
-LOWP_RECORD_FIELDS = ("precision", "activation_precision", "backend")
+# Every LowpSpec field changes what a run trains: the formats and the backend the numerics (under ``match`` the
+# simulated experts quantize their activations to the weight's format, the native ones cast them to fp8), the apply and
+# keep fields which layers they reach, and the backward precision the gradients.
+LOWP_RECORD_FIELDS = tuple(field.name for field in fields(LowpSpec))
+LowpRecordValue = str | bool | int
 
 
-def lowp_record(lowp: LowpSpec) -> dict[str, str]:
-    """``{"lowp_precision": ..., "lowp_activation_precision": ..., "lowp_backend": ...}`` as ``lowp`` sets them."""
+def lowp_record(lowp: LowpSpec) -> dict[str, LowpRecordValue]:
+    """``{"lowp_<field>": value}`` for every :data:`LOWP_RECORD_FIELDS` as ``lowp`` sets it."""
     return {f"lowp_{name}": getattr(lowp, name) for name in LOWP_RECORD_FIELDS}
 
 
@@ -34,24 +37,25 @@ def write_lowp_record(lowp: LowpSpec, output_dir: str) -> None:
         staged.write_text(json.dumps(lowp_record(lowp), indent=2))
 
 
-def read_lowp_record(path: str) -> dict[str, str]:
-    """Parse a saved :data:`LOWP_TRAINING_FILE`, refusing one that does not hold every recorded field as a string."""
+def read_lowp_record(path: str) -> dict[str, LowpRecordValue]:
+    """Parse a saved :data:`LOWP_TRAINING_FILE`, refusing one that does not hold every recorded field at the type
+    :class:`LowpSpec` gives it (a bool is no int here)."""
     with open(path) as handle:
         record = json.load(handle)
-    wanted = [f"lowp_{name}" for name in LOWP_RECORD_FIELDS]
-    if not isinstance(record, dict) or not all(isinstance(record.get(key), str) for key in wanted):
-        raise ValueError(f"{path} does not record {', '.join(wanted)} as strings: {record!r}")
+    wanted = lowp_record(LowpSpec())
+    if not isinstance(record, dict) or not all(type(record.get(key)) is type(value) for key, value in wanted.items()):
+        raise ValueError(f"{path} does not record {', '.join(wanted)} at LowpSpec's types: {record!r}")
     return record
 
 
-def recorded_lowp(checkpoint_dir: str) -> dict[str, str] | None:
+def recorded_lowp(checkpoint_dir: str) -> dict[str, LowpRecordValue] | None:
     """The record beside ``checkpoint_dir``'s weights, or None where there is none (a bf16 run, or a save from before
     the record existed)."""
     path = os.path.join(checkpoint_dir, LOWP_TRAINING_FILE)
     return read_lowp_record(path) if os.path.isfile(path) else None
 
 
-def reject_lowp_resume_mismatch(record: dict[str, str] | None, lowp: LowpSpec, checkpoint: str) -> None:
+def reject_lowp_resume_mismatch(record: dict[str, LowpRecordValue] | None, lowp: LowpSpec, checkpoint: str) -> None:
     """Raise when ``checkpoint`` trained under other low-precision numerics than ``lowp``. A checkpoint without a record
     trained in bf16 or predates it, and either is resumed as it is: under ``lowp_precision: bf16`` no record is
     written, so only a low-precision checkpoint can be told from it."""

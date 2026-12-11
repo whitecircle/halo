@@ -1,8 +1,9 @@
-"""``lowp_training.json``: every save of a low-precision run records ``lowp_precision`` and
-``lowp_activation_precision``. A resume under other values is refused before any weight loads, a bf16 run writes
-nothing, and the export's manifest names the activation operand the weights were trained against."""
+"""``lowp_training.json``: every save of a low-precision run records every ``lowp_*`` setting. A resume under other
+values is refused by the training script before the model loads and by the trainer before any weight loads, a bf16 run
+writes nothing, and the export's manifest names the activation operand the weights were trained against."""
 
 import json
+from dataclasses import fields
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from halo.checkpoint.lowp_record import (
     write_lowp_record,
 )
 from halo.checkpoint.tools.lowp_export import quantize_checkpoint
+from halo.entrypoints import run_setup
 from halo.kernels.lowp.spec import LowpSpec
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from tests.cpu.checkpoint.test_lowp_export_compressed_tensors import _weights, _write
@@ -53,9 +55,19 @@ def test_a_low_precision_save_records_its_numerics(tmp_path):
     with open(tmp_path / LOWP_TRAINING_FILE) as handle:
         assert json.load(handle) == {
             "lowp_precision": "fp4",
-            "lowp_activation_precision": "bf16",
             "lowp_backend": "simulated",
+            "lowp_backward_precision": "bf16",
+            "lowp_activation_precision": "bf16",
+            "lowp_apply_dense_mlp": True,
+            "lowp_apply_moe_experts": True,
+            "lowp_keep_first_blocks": 0,
+            "lowp_keep_last_blocks": 0,
         }
+
+
+def test_the_record_holds_every_lowp_setting():
+    """A field added to LowpSpec later is recorded without a second list to keep in step."""
+    assert set(lowp_record(LowpSpec())) == {f"lowp_{field.name}" for field in fields(LowpSpec)}
 
 
 def test_a_bf16_save_records_nothing(tmp_path):
@@ -95,6 +107,27 @@ def test_a_resume_on_the_other_backend_is_refused(tmp_path):
         _Host(native)._load_from_checkpoint(str(tmp_path))
 
 
+EXPERTS_ONLY = LowpSpec(precision="mxfp4", apply_dense_mlp=False)
+
+
+@pytest.mark.parametrize(
+    "resumed",
+    [
+        LowpSpec(precision="mxfp4"),
+        LowpSpec(precision="mxfp4", apply_moe_experts=False),
+        LowpSpec(precision="mxfp4", apply_dense_mlp=False, keep_first_blocks=2),
+        LowpSpec(precision="mxfp4", apply_dense_mlp=False, keep_last_blocks=2),
+    ],
+    ids=["dense_too", "dense_only", "keep_first", "keep_last"],
+)
+def test_a_resume_that_quantizes_other_layers_is_refused(tmp_path, resumed):
+    """The same formats over other layers: a run that quantized only the experts, resumed with the dense MLPs as well,
+    with them alone, or with bf16 blocks at either end."""
+    write_lowp_record(EXPERTS_ONLY, str(tmp_path))
+    with pytest.raises(ValueError, match=r"trained with lowp_(apply|keep)_"):
+        _Host(resumed)._load_from_checkpoint(str(tmp_path))
+
+
 def test_a_resume_under_the_same_numerics_loads(tmp_path):
     write_lowp_record(W4A16, str(tmp_path))
     with pytest.raises(_LoadedWeights):
@@ -115,8 +148,50 @@ def test_a_best_model_load_reads_no_record(tmp_path):
 
 def test_a_record_missing_a_field_is_refused(tmp_path):
     (tmp_path / LOWP_TRAINING_FILE).write_text(json.dumps({"lowp_precision": "fp4"}))
-    with pytest.raises(ValueError, match=r"does not record lowp_precision, lowp_activation_precision, lowp_backend"):
+    with pytest.raises(ValueError, match=r"does not record lowp_precision, lowp_backend, .* at LowpSpec's types"):
         read_lowp_record(str(tmp_path / LOWP_TRAINING_FILE))
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("lowp_keep_first_blocks", "2"), ("lowp_apply_dense_mlp", 1), ("lowp_keep_last_blocks", False)],
+    ids=["int_as_str", "bool_as_int", "int_as_bool"],
+)
+def test_a_record_holding_a_field_at_another_type_is_refused(tmp_path, key, value):
+    (tmp_path / LOWP_TRAINING_FILE).write_text(json.dumps({**lowp_record(W4A16), key: value}))
+    with pytest.raises(ValueError, match=r"at LowpSpec's types"):
+        read_lowp_record(str(tmp_path / LOWP_TRAINING_FILE))
+
+
+class _ResolvedTheWeights(Exception):
+    """Raised where the training script resolves the model's source, before it loads."""
+
+
+def _prepare_resume(monkeypatch, checkpoint: str, lowp: LowpSpec) -> None:
+    monkeypatch.setattr(run_setup, "resume_checkpoint_from_config", lambda *args, **kwargs: checkpoint)
+
+    def resolved(*args, **kwargs):
+        raise _ResolvedTheWeights
+
+    monkeypatch.setattr(run_setup, "resolve_resume_weights_source", resolved)
+    run_setup.prepare_distributed_resume(
+        SimpleNamespace(), SimpleNamespace(), SimpleNamespace(lowp=lowp), overwrite_output_dir=False
+    )
+
+
+def test_the_training_script_refuses_other_numerics_before_the_model_loads(tmp_path, monkeypatch):
+    """An EP, CP or TP resume builds its model from the checkpoint, before the trainer's own check."""
+    write_lowp_record(EXPERTS_ONLY, str(tmp_path))
+    with pytest.raises(ValueError, match=r"trained with lowp_apply_dense_mlp: False"):
+        _prepare_resume(monkeypatch, str(tmp_path), LowpSpec(precision="mxfp4"))
+
+
+@pytest.mark.parametrize("recorded", [EXPERTS_ONLY, None], ids=["same_numerics", "unrecorded"])
+def test_the_training_script_goes_on_to_the_model_under_the_same_numerics(tmp_path, monkeypatch, recorded):
+    if recorded is not None:
+        write_lowp_record(recorded, str(tmp_path))
+    with pytest.raises(_ResolvedTheWeights):
+        _prepare_resume(monkeypatch, str(tmp_path), EXPERTS_ONLY)
 
 
 def test_the_record_round_trips(tmp_path):

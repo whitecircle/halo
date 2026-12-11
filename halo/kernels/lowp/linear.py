@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
-from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -37,15 +36,13 @@ def lowp_linear(
     bias: torch.Tensor | None = None,
     *,
     quant_format: QuantFormat,
-    activation_quant: ActivationQuant | Literal["match"] | None = "match",
+    activation_quant: ActivationQuant | None,
 ) -> torch.Tensor:
     """Fake-quantized every call, as a dense FSDP2 weight's ``_version`` does not track the sharded update. Under
     autocast the weight is quantized from its autocast-dtype copy, the copy FSDP2's ``param_dtype`` and the expert GEMMs
     quantize, so ``quantize_to_lowp`` reproduces every path from one compute dtype. ``activation_quant`` is the input's
-    format: the weight's under ``"match"``, none under None (weight-only)."""
+    format as :attr:`~halo.kernels.lowp.spec.LowpSpec.activation_quant` resolves it, None for none (weight-only)."""
     (weight,) = to_autocast_dtype(weight)
-    if activation_quant == "match":
-        activation_quant = quant_format
     if activation_quant is not None:
         x = _fake_quant_contraction_axis(x, partial(fake_quant_activation, activation_quant=activation_quant))
     weight = _fake_quant_contraction_axis(weight, partial(fake_quant, fmt=quant_format, axis=DENSE_CONTRACTION_AXIS))
@@ -68,7 +65,7 @@ class LowPrecisionLinear(nn.Linear):
         cls,
         linear: nn.Linear,
         quant_format: QuantFormat,
-        activation_quant: ActivationQuant | Literal["match"] | None = "match",
+        activation_quant: ActivationQuant | None,
     ) -> LowPrecisionLinear:
         """Retype ``linear`` in place, keeping the DTensor params and hooks TP attached to the module object. An
         instance-level ``forward`` (transformers' TP transforms) would shadow the class one, so it is rejected."""
@@ -82,5 +79,5 @@ class LowPrecisionLinear(nn.Linear):
             )
         linear.__class__ = cls
         linear.quant_format = quant_format
-        linear.activation_quant = quant_format if activation_quant == "match" else activation_quant
+        linear.activation_quant = activation_quant
         return linear

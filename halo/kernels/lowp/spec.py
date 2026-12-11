@@ -19,7 +19,7 @@ QuantFormat = Literal["mxfp8", "mxfp4", "nvfp4"]
 # What an activation operand is fake-quantized to: a weight format, or the cast native DeepGEMM gives its activations,
 # e4m3 with a power-of-two scale per 1x128 block along K. No checkpoint stores that cast, so it is no QuantFormat.
 FP8_ACTIVATION_QUANT = "e4m3_1x128"
-ActivationQuant = Literal["mxfp8", "mxfp4", "nvfp4", "e4m3_1x128"]
+ActivationQuant = QuantFormat | Literal["e4m3_1x128"]
 
 # Attention q/k/v/o stay bf16 in training, as small GEMMs are FA4's domain.
 MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
