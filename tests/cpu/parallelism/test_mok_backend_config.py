@@ -1,7 +1,8 @@
 """``moe_backend: mok`` is refused at config time wherever its kernels cannot run the configuration, and at layer build
 for a block whose experts they would compute wrong; the padded token count covers the declared budget, no routing
-overflows the schedule MoK traps on, and the adapter hands MoK the layer's experts in MoK's layouts and back (against
-an eager stand-in for its kernels, as the package runs on Blackwell GPUs only)."""
+overflows the schedule MoK traps on, MXFP8 is the one low-precision recipe it takes, needing no ``deep_gemm``, and the
+adapter hands MoK the layer's experts in MoK's layouts and back (against an eager stand-in for its kernels, as the
+package runs on Blackwell GPUs only)."""
 
 import dataclasses
 import datetime
@@ -26,6 +27,7 @@ from halo.distributed.expert_parallel import mok
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation, capacity_scope
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
+from halo.kernels.lowp import deepgemm
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel import load_rules
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
@@ -57,12 +59,20 @@ def _mok(**kw):
     return create_config(moe_backend="mok", **{"world_size": 4, "gpus_per_node": 4, "ep_size": 4, **BUDGET, **kw})
 
 
+MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8", apply_dense_mlp=False)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
 )
-def test_pure_node_local_ep_with_a_budget_is_accepted(overrides):
-    assert _mok(**overrides).moe_backend == "mok"
+@pytest.mark.parametrize(
+    "lowp",
+    [LowpSpec(), MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
+    ids=["bf16", "mxfp8", "simulated_on_the_dense_mlps_alone"],
+)
+def test_pure_node_local_ep_with_a_budget_is_accepted(overrides, lowp):
+    assert _mok(**overrides, lowp=lowp).lowp == lowp
 
 
 @pytest.mark.parametrize(
@@ -79,7 +89,15 @@ def test_pure_node_local_ep_with_a_budget_is_accepted(overrides):
         ({"ep_size": 1}, "FSDP2-managed experts"),
         ({"expert_lora": ExpertLoraSpec(r=8, alpha=16)}, "expert LoRA"),
         ({"ep_fp32_experts": True}, "fp32_experts"),
-        ({"lowp": LowpSpec(precision="fp8")}, "lowp_precision='fp8'"),
+        ({"lowp": LowpSpec(precision="fp8")}, "lowp_backend='simulated'"),
+        (
+            {"lowp": LowpSpec(precision="fp8", backend="native", apply_dense_mlp=False)},
+            "lowp_backward_precision='bf16'",
+        ),
+        (
+            {"lowp": LowpSpec(precision="mxfp4", backend="native", backward_precision="fp8", apply_dense_mlp=False)},
+            "lowp_precision='mxfp4'",
+        ),
         ({"ep_rows_per_device": 0}, "no declared token budget"),
         ({"use_grouped_gemm": False}, "use_grouped_gemm=False"),
         ({"ep_size": 1, "use_grouped_gemm": False}, "use_grouped_gemm=False"),
@@ -432,6 +450,104 @@ def test_destroying_the_layers_backend_releases_mok_workspaces(monkeypatch):
     assert released == [True]
 
 
+def test_mxfp8_under_mok_needs_no_deep_gemm(monkeypatch):
+    """MoK's own kernels run the native recipe; the DeepGEMM gate is for the DeepEP path."""
+    monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: None)
+    layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
+    assert layer.set_lowp_compute(MXFP8, weight_cacheable=True) and layer._lowp is MXFP8
+
+
+def test_the_mxfp8_cast_is_redone_after_a_write_to_a_bank_and_only_then(monkeypatch):
+    """The backward and every grad-accumulation microbatch reuse one cast per step; a stale one trains old weights. An
+    optimizer step, a ``load_state_dict`` and a rebound bank each cast anew."""
+    casts = []
+
+    def quantize(w, normal, transposed):
+        casts.append(w)
+        return w, w, w, w
+
+    monkeypatch.setattr(mok, "_mxfp8_quantize", lambda: quantize)
+    holder = nn.ParameterList(nn.Parameter(torch.randn(2, 256, 256)) for _ in range(2))
+    banks = tuple(holder)
+    first = mok._mxfp8_banks(banks)
+    assert mok._mxfp8_banks(banks).forward[0][0] is first.forward[0][0] and len(casts) == 3
+
+    for bank in banks:
+        bank.grad = torch.ones_like(bank)
+    torch.optim.SGD(holder, lr=0.1).step()
+    mok._mxfp8_banks(banks), mok._mxfp8_banks(banks)
+    assert len(casts) == 6, "an optimizer step"
+
+    holder.load_state_dict({name: torch.zeros_like(bank) for name, bank in holder.state_dict().items()})
+    mok._mxfp8_banks(banks), mok._mxfp8_banks(banks)
+    assert len(casts) == 9 and not casts[-1].any(), "a load_state_dict"
+
+    rebound = (banks[0], nn.Parameter(banks[1].detach().clone()))
+    with torch.no_grad():
+        while rebound[1]._version < banks[1]._version:
+            rebound[1].add_(0.0)
+    assert rebound[1]._version == banks[1]._version, "premise: another tensor at the same version"
+    mok._mxfp8_banks(rebound)
+    assert len(casts) == 12, "a rebound bank"
+
+
+@pytest.mark.parametrize("frozen", [0, -1], ids=["first_bank_frozen", "last_bank_frozen"])
+@pytest.mark.parametrize("bank_count", [2, 3], ids=["gate_up_proj", "gate_proj_up_proj"])
+def test_a_fused_step_over_some_banks_recasts_the_ones_it_moved(monkeypatch, bank_count, frozen):
+    """Torch's fused AdamW writes a bank without advancing its version; the step post-hook advances only the banks it
+    holds a cache entry for. A ``freeze_layers_patterns`` matching ``gate_proj`` leaves the first bank out of the
+    optimizer, and the last one stands for any fingerprint that skips a bank."""
+    casts = []
+
+    def quantize(w, normal, transposed):
+        casts.append(w)
+        cast = w.clone()
+        return cast, cast, cast, cast
+
+    monkeypatch.setattr(mok, "_mxfp8_quantize", lambda: quantize)
+    intermediate = 256 * (2 if bank_count == 2 else 1)
+    banks = tuple(nn.Parameter(torch.randn(2, 256, intermediate)) for _ in range(bank_count - 1))
+    banks += (nn.Parameter(torch.randn(2, 256, 256)),)
+    stepped = [bank for index, bank in enumerate(banks) if index != frozen % bank_count]
+    mok._mxfp8_banks(banks)
+
+    for bank in stepped:
+        bank.grad = torch.ones_like(bank)
+    before = [bank._version for bank in stepped]
+    torch.optim.AdamW(stepped, lr=0.1, fused=True).step()
+    assert [bank._version for bank in stepped] > before, "premise: the hook advanced the stepped banks"
+
+    cast = mok._mxfp8_banks(banks)
+    assert len(casts) == 6, "one recast after the step"
+    current = tuple(bank.to(torch.bfloat16) for bank in mok._layer_banks(banks))
+    assert all(torch.equal(pair[0], bank) for pair, bank in zip(cast.forward, current, strict=True))
+    assert torch.equal(cast.backward[2][0], current[2]), "the backward's down operand"
+
+
+def test_the_mxfp8_casts_reach_the_forward_and_the_backward_in_moks_operand_order(monkeypatch):
+    """``mxfp8_quantize`` returns ``(data, scales, data_t, scales_t)`` of a layer-layout bank, whose transposed cast is
+    MoK's normal one. The forward takes that pair of every bank; the backward takes all four of gate and up, that pair
+    first, and the layer-layout pair of down."""
+    casts = []
+
+    def quantize(w, normal, transposed):
+        casts.append(tuple(torch.empty(0) for _ in range(4)))
+        return casts[-1]
+
+    monkeypatch.setattr(mok, "_mxfp8_quantize", lambda: quantize)
+    banks = tuple(nn.Parameter(torch.randn(2, 256, 256)) for _ in range(2))
+    served = mok._mxfp8_banks(banks)
+
+    def ids(operands):
+        return [[id(tensor) for tensor in operand] for operand in operands]
+
+    assert ids(served.forward) == ids((data_t, scales_t) for _, _, data_t, scales_t in casts)
+    (gate, up, down) = casts
+    assert ids(served.backward) == ids(
+        ((gate[2], gate[3], gate[0], gate[1]), (up[2], up[3], up[0], up[1]), (down[0], down[1]))
+    )
+
+
 def test_an_absent_package_is_refused_at_build(monkeypatch):
     with pytest.raises(RuntimeError, match="needs the mok package"):
         _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch, available=False)
@@ -619,6 +735,41 @@ def test_a_later_layer_judges_the_larger_of_the_agreed_count_and_its_own(agreed,
     capacity_scope.store(None, id(None), 2, agreed)
     with pytest.raises(RuntimeError, match="a rank's forward carried 513"):
         experts(torch.zeros(tokens, 8), torch.zeros(tokens, 2, dtype=torch.long), torch.zeros(tokens, 2), ())
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
+    """It calls MoK's kernels past ``__call__``, so it hands them the recipe itself."""
+    launched = []
+
+    def apply(x, router_weights, top_experts, capacity, group, num_experts, recipe, *banks):
+        launched.append(recipe)
+        return x
+
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    _experts(1).warm((torch.zeros(4, 8, 16),), 2, mxfp8)
+    assert launched == [mxfp8]
+
+
+@pytest.mark.parametrize("lowp", [None, MXFP8], ids=["bf16", "mxfp8"])
+def test_a_layers_forward_launches_its_recipe_in_the_warm_up_and_the_run(monkeypatch, lowp):
+    """The layer reads the recipe off its low-precision spec and hands it to the warm-up and to the forward, which
+    passes it past its capacity check to the kernels."""
+    launched = []
+
+    def apply(x, router_weights, top_experts, capacity, group, num_experts, recipe, *banks):
+        launched.append(recipe)
+        return x
+
+    layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
+    if lowp is not None:
+        assert layer.set_lowp_compute(lowp, weight_cacheable=True)
+    layer.dispatcher = _experts(1)
+    monkeypatch.setattr(mok, "_MoKFn", SimpleNamespace(apply=apply))
+    layer._dispatch_compute_combine(
+        torch.zeros(8, 256), torch.zeros(8, 2, dtype=torch.long), torch.zeros(8, 2), torch.float32
+    )
+    assert launched == [lowp is not None] * 2, "the warm-up's launch, then the forward's"
 
 
 if __name__ == "__main__":
