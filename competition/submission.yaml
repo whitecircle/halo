@@ -75,7 +75,7 @@ result:
   value: 0.42592592592592593       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 17
-  conditions: "36 frozen held-out cases x 3 decoding seeds (17/43/101), identical system prompt, output schema, and decoding for every arm (do_sample, temperature 0.2, top_p 1.0, top_k 0, max_new_tokens 1024, eos 200006, pad 199999), one H200 on the Halo 1.3.1 image; scorer and case files sha-pinned in competition/evaluation and data-generation/messagecheck"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "36 frozen held-out cases x 3 decoding seeds (17/43/101), identical system prompt, output schema, and decoding for every arm (do_sample, temperature 0.2, top_p 1.0, top_k 0, max_new_tokens 1024, eos 200006, pad 199999), one H200 on the Halo 1.3.1 image; scorer and case files sha-pinned in competition/evaluation and data-generation/messagecheck. The rerun command (run.command, equal to finetune.eval_command) evaluates the 16-case development subset to stay inside the reproduce budget and reproduces the two dev-set points below (overall pass 0.6875, false-alarm 0.278 for the tuned arm); the headline held-out numbers above (36 cases x 3 seeds) are the section 3 result and the baseline/value fields"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
