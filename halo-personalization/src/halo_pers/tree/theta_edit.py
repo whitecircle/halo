@@ -15,9 +15,9 @@ import torch
 
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL
 from halo_pers.tree.gd import (
-    GD_LR,
     GD_LORA_ALPHA,
     GD_LORA_DROPOUT,
+    GD_LR,
     GD_MAX_LENGTH,
     GD_MAX_STEPS,
     GD_SEED,
