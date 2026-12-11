@@ -28,6 +28,7 @@ from modal_support import (
     EXPORT_ROOT,
     MERGED_EXPORT,
     SHARED_EXPORT,
+    attach_halo_completion_labels,
     debian_wsp_image,
     native_runs_volume,
     residual_seed_dir,
@@ -45,19 +46,22 @@ VOLUME_REPORT = EXPORT_ROOT / "theta_four_way.json"
 
 volume = native_runs_volume()
 
-image = debian_wsp_image(
-    src=SRC,
-    extra_pip=(
-        "datasets",
-        "openai",
-        "wsl-theta==1.0.1",
-        "diffusers>=0.30",
+image = attach_halo_completion_labels(
+    debian_wsp_image(
+        src=SRC,
+        extra_pip=(
+            "datasets",
+            "openai",
+            "wsl-theta==1.0.1",
+            "diffusers>=0.30",
+        ),
+        local_files=(
+            (CASES, "/pkg/data/test.jsonl"),
+            (TRAIN_U1, "/pkg/data/train_u1.jsonl"),
+            (TRAIN_U2, "/pkg/data/train_u2.jsonl"),
+        ),
     ),
-    local_files=(
-        (CASES, "/pkg/data/test.jsonl"),
-        (TRAIN_U1, "/pkg/data/train_u1.jsonl"),
-        (TRAIN_U2, "/pkg/data/train_u2.jsonl"),
-    ),
+    repo_root=LOCAL_ROOT.parent,
 )
 
 app = modal.App(APP_NAME, image=image)
