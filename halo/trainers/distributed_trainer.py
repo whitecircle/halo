@@ -213,6 +213,9 @@ class DistributedTrainerMixin(
     GENERATION_SHAPED_ROWS: ClassVar[bool] = False
     # The loss runs outside the forward with no labels (the GRPO family): no router aux term, no Liger CE.
     POLICY_GRADIENT_LOSS: ClassVar[bool] = False
+    # The shared loop backward-passes and steps an optimizer together. A weight-edit trainer sets this and
+    # applies its edit from its own train(); the stock loop then refuses to run.
+    SKIPS_GRADIENT_UPDATE: ClassVar[bool] = False
     SYNCS_TO_EXTERNAL_GENERATOR: ClassVar[bool] = False
     # What adds the router aux loss: the model's ``labels`` forward, TRL's own loss, or nothing.
     ROUTER_AUX_LOSS_ADDED_BY: ClassVar[Literal["model_forward", "trl_loss"] | None] = None

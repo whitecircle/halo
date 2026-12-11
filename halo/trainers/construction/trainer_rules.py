@@ -157,6 +157,20 @@ def reject_hybrid_cp_training(model, training_args, config, *, supported: bool, 
         raise CPConfigError("Hybrid CP has no document-boundary exchange. Disable packing and padding_free.")
 
 
+def reject_stock_gradient_loop(trainer) -> None:
+    """Refuse the shared loop when this trainer edits weights instead of taking a gradient.
+
+    ``_inner_training_loop`` runs the backward pass and the optimizer step together. Raises when
+    ``SKIPS_GRADIENT_UPDATE`` is set. Every current trainer leaves it false.
+    """
+    if getattr(trainer, "SKIPS_GRADIENT_UPDATE", False):
+        raise RuntimeError(
+            f"{type(trainer).__name__} sets SKIPS_GRADIENT_UPDATE, so the shared loop will not "
+            "run a backward pass or an optimizer step. Apply the weight edit from the trainer's "
+            "own train() instead of the stock training loop."
+        )
+
+
 def reject_conflicting_optimizer_choice(bf16_optimizer: bool, training_args) -> None:
     """The bf16 path would silently discard a toolkit-named ``optim``."""
     requested_optim = optim_name(training_args.optim if training_args is not None else None)

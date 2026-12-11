@@ -514,6 +514,12 @@ named splits gets this verdict split by split.
 
 ## Training loop integration
 
+`SKIPS_GRADIENT_UPDATE` defaults to false on `DistributedTrainerMixin`. A trainer that edits weights
+instead of taking a gradient sets it and applies the edit from its own `train()`. The shared loop
+then refuses to run: `_inner_training_loop` and `_run_epoch` raise before the stock body, which
+runs the backward pass and the optimizer step together. Every current trainer leaves the flag false
+and still enters that loop.
+
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in
 DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model/optimizer/scheduler when
 `_fsdp_wrapped or _qlora_grad_sync or _mixin_manages_ep_layers or is_tp_mode or is_expert_tp_mode or is_pp_mode`.
