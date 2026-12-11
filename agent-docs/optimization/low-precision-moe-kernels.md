@@ -147,7 +147,7 @@ converted contraction must split into 128s, checked at config time beside the we
 path takes `match` or `fp8` and runs the same cast for both.
 
 Every save of a low-precision run writes `lowp_training.json` with its `lowp_precision` and
-`lowp_activation_precision`. A resume under other values is refused before any weight loads, since it would go on
+`lowp_activation_precision` and `lowp_backend`. A resume under other values is refused before the trainer restores the checkpoint (an EP, CP or TP run that builds its model from the checkpoint has loaded its weights by then), since it would go on
 training a different function under the restored optimizer state. A checkpoint without the file (a bf16 run, or one
 saved before the record existed) resumes as it is. `quantize_to_lowp.py` copies the record into its manifest's
 `scope` as `activation_precision`.

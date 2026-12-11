@@ -929,6 +929,10 @@ def quantize_checkpoint(
     # input is rejected before the output exists, which the lazy walks below would do only after.
     checkpoint_shard_files(input_dir)
     reject_quantized_source(input_dir, remedy=_QUANTIZED_SOURCE_REMEDY)
+    # Not a flag: the run wrote it beside its weights. Read before any write, so a malformed record stops the export
+    # with the output untouched; a source without one leaves the mode unknown.
+    record = recorded_lowp(input_dir)
+    activation_precision = None if record is None else record["lowp_activation_precision"]
     view = _resolve_model_view(input_dir, trust_remote_code=trust_remote_code)
     family = view.family
     kept_blocks = _resolve_kept_blocks(input_dir, inc, exc, view.block_count, keep_first_blocks, keep_last_blocks)
@@ -1007,9 +1011,6 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
         "kept_blocks": sorted(kept_blocks),
     }
-    # Not a flag: the run wrote it beside its weights, and a source without the record leaves it unknown.
-    record = recorded_lowp(input_dir)
-    activation_precision = None if record is None else record["lowp_activation_precision"]
     scope["activation_precision"] = activation_precision
     block = FORMAT_BLOCK_SIZE[fmt]
     _write_manifest(

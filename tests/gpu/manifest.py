@@ -674,6 +674,8 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision fp4 --activation bf16",
             "--precision mxfp4 --activation bf16",
             "--precision mxfp4 --activation fp8",
+            "--precision mxfp4 --native --activation bf16",
+            "--precision mxfp4 --native --activation fp8",
             "--precision fp8 --native",
             "--precision mxfp4 --native",
             "--precision mxfp4 --native --checkpointing",

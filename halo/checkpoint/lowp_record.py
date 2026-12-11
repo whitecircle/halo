@@ -11,19 +11,24 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import LOWP_TRAINING_FILE
 from halo.kernels.lowp.spec import LowpSpec
 
-# The LowpSpec fields that change the function a forward computes, not only where it runs.
-LOWP_RECORD_FIELDS = ("precision", "activation_precision")
+# The LowpSpec fields that change the function a forward computes, not only where it runs. The backend is one: under
+# ``match`` the simulated experts quantize their activations to the weight's format, the native ones cast them to fp8.
+LOWP_RECORD_FIELDS = ("precision", "activation_precision", "backend")
 
 
 def lowp_record(lowp: LowpSpec) -> dict[str, str]:
-    """``{"lowp_precision": ..., "lowp_activation_precision": ...}`` as ``lowp`` sets them."""
+    """``{"lowp_precision": ..., "lowp_activation_precision": ..., "lowp_backend": ...}`` as ``lowp`` sets them."""
     return {f"lowp_{name}": getattr(lowp, name) for name in LOWP_RECORD_FIELDS}
 
 
 def write_lowp_record(lowp: LowpSpec, output_dir: str) -> None:
-    """Write :data:`LOWP_TRAINING_FILE` into ``output_dir`` for a run that trains in low precision; nothing for bf16,
-    so a bf16 save carries no new file. The caller writes on the save rank."""
+    """Write :data:`LOWP_TRAINING_FILE` into ``output_dir`` for a run that trains in low precision. A bf16 save writes
+    none and removes one an earlier save left there, which would describe weights this save replaced. The caller writes
+    on the save rank."""
     if not lowp.enabled:
+        stale = os.path.join(output_dir, LOWP_TRAINING_FILE)
+        if os.path.exists(stale):
+            os.remove(stale)
         return
     with staged_file(output_dir, LOWP_TRAINING_FILE) as staged:
         staged.write_text(json.dumps(lowp_record(lowp), indent=2))

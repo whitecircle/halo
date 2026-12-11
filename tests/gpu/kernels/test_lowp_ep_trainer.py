@@ -269,8 +269,22 @@ def _run_simulated(ctx, checkpoint: str, tokenizer) -> dict:
 
 def _run_native(ctx, checkpoint: str, tokenizer) -> dict:
     lowp = LowpSpec(
-        precision=ARGS.precision, backend="native", backward_precision=ARGS.backward, apply_dense_mlp=False
+        precision=ARGS.precision,
+        backend="native",
+        backward_precision=ARGS.backward,
+        activation_precision=ARGS.activation,
+        apply_dense_mlp=False,
     )
+    if ARGS.activation == "bf16":
+        # DeepGEMM casts the expert activations to fp8 inside its kernel, so the config refuses weight-only native runs.
+        try:
+            lowp.validate()
+        except ValueError as exc:
+            refused = "cannot hold there" in str(exc)
+        else:
+            refused = False
+        log(f"  {ARGS.precision} native with bf16 activations: refused at config={refused}")
+        return {"checks": {"native_refuses_bf16_activations": world_all(refused)}, "metrics": {}}
     output_dir = os.path.join(ctx.output_dir, f"native_{ARGS.backward}")
     if not deepgemm.deepgemm_available():
         try:

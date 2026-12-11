@@ -101,8 +101,8 @@ class CheckpointingMixin:
         self._restore_state_beside_weights(resume_from_checkpoint, for_best_model=for_best_model)
 
     def _reject_lowp_resume_mismatch(self, checkpoint: str) -> None:
-        """COLLECTIVE. Refuse, on every rank and before any weight loads, a resume under other low-precision numerics
-        than ``checkpoint`` trained with."""
+        """COLLECTIVE. Refuse, on every rank and before the trainer restores ``checkpoint``'s weights and state, a resume
+        under other low-precision numerics than it trained with."""
         record, _ = consensus_read(
             os.path.join(checkpoint, LOWP_TRAINING_FILE),
             read_lowp_record,
