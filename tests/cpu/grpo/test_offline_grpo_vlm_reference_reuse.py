@@ -16,12 +16,15 @@ from datasets import Dataset
 from peft import LoraConfig, get_peft_model
 from torch import nn
 from transformers import (
+    Apertus1p5Config,
+    Apertus1p5ForConditionalGeneration,
     Idefics2Config,
     Idefics2ForConditionalGeneration,
     Idefics3Config,
     Idefics3ForConditionalGeneration,
     TrainerCallback,
 )
+from transformers.models.idefics2.modeling_idefics2 import Idefics2PerceiverAttention
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
 from halo.data.vlm_render import UNIQUE_IMAGES_KEY
@@ -637,6 +640,70 @@ def test_mlp_targets_reach_idefics2s_connector(caplog):
     with caplog.at_level(logging.INFO, logger=_LOG):
         assert not build_image_encodes(get_peft_model(_tiny_idefics(2), mlp), reference_reads_policy=True)._reuses
     assert "an adapter sits on base_model.model.model.connector.modality_projection" in caplog.text, caplog.text
+
+
+def test_dropout_in_a_connector_keeps_the_second_encode_while_training():
+    """The dropout check reads the whole image path, not only the tower: Idefics2's connector drawing dropout in a
+    training pass makes the reference encode again."""
+    model = _tiny_idefics(2)
+    model.config.image_token_id = model.model.image_token_id = 5
+    for module in model.modules():
+        if isinstance(module, Idefics2PerceiverAttention):
+            module.attention_dropout = 0.5
+    adapted = get_peft_model(model, LoraConfig(r=2, lora_alpha=4, target_modules=r".*text_model.*\.(q_proj|v_proj)"))
+    encodes = build_image_encodes(adapted, reference_reads_policy=True)
+    assert encodes._reuses
+    calls = []
+    adapted.base_model.model.model.connector.register_forward_hook(lambda *_: calls.append(1))
+    ids = torch.tensor([[6] + [5] * model.config.perceiver_config.resampler_n_latents + [8, 9]])
+    inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "pixel_values": torch.randn(1, 1, 3, 28, 28)}
+    adapted.train()
+    with encodes.recording():
+        adapted(**inputs)
+    with torch.no_grad(), adapted.disable_adapter(), encodes.replaying():
+        adapted(**inputs)
+    assert len(calls) == 2, "the reference read features the connector's dropout drew"
+
+
+def _tiny_apertus() -> nn.Module:
+    text = {"vocab_size": 128, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2}
+    text |= {"num_attention_heads": 4, "num_key_value_heads": 2}
+    audio = {"model_type": "wavtokenizer_encoder", "codebook_size": 32}
+    config = Apertus1p5Config(
+        text_config=text,
+        vision_config={"codebook_size": 32},
+        audio_config=audio,
+        image_token_id=5,
+        audio_token_id=6,
+        image_token_offset=32,
+        audio_token_offset=64,
+    )
+    with torch.device("meta"):
+        return Apertus1p5ForConditionalGeneration(config)
+
+
+_LANGUAGE_MODEL = r".*language_model.*\.(q_proj|v_proj)"
+
+
+@pytest.mark.parametrize(
+    "peft_config",
+    [
+        LoraConfig(r=2, lora_alpha=4, target_modules=r".*language_model.*\.(q_proj|v_proj|embed_tokens)"),
+        LoraConfig(r=2, lora_alpha=4, target_modules=_LANGUAGE_MODEL, modules_to_save=["embed_tokens"]),
+        LoraConfig(r=2, lora_alpha=4, target_modules=_LANGUAGE_MODEL, trainable_token_indices={"embed_tokens": [5]}),
+    ],
+    ids=["lora", "saved", "trainable_tokens"],
+)
+def test_adapted_input_embeddings_keep_the_second_encode(caplog, peft_config):
+    """Apertus 1.5 embeds its image tokens with the language model's embed_tokens, so an adapter there changes the
+    image features with the adapters off and the reference encodes again; adapters on the rest of the language model
+    take the policy's features."""
+    with caplog.at_level(logging.INFO, logger=_LOG):
+        encodes = build_image_encodes(get_peft_model(_tiny_apertus(), peft_config), reference_reads_policy=True)
+    assert not encodes._reuses
+    assert "an adapter sits on base_model.model.model.language_model.embed_tokens," in caplog.text, caplog.text
+    language_only = LoraConfig(r=2, lora_alpha=4, target_modules=_LANGUAGE_MODEL)
+    assert build_image_encodes(get_peft_model(_tiny_apertus(), language_only), reference_reads_policy=True)._reuses
 
 
 def test_a_backbone_that_takes_no_features_installs_nothing(tmp_path, caplog):

@@ -3,9 +3,11 @@
 full-logits ones on a collated image batch, and zeroing its pixels moves them, so the images reach both paths; then the
 run trains and evaluates. ``dense`` and ``lora`` run Qwen3-VL-2B under FSDP2, the second with its reference scored live
 with the adapters off; ``ep2`` runs a tiny Qwen3.5-MoE composite at EP2 over the released processor.
+``--group-contiguous`` keeps each group's rows together, so every micro-batch repeats its image and encodes it once.
 
     torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_offline_grpo_vlm.py --mode dense --chunked
     torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_offline_grpo_vlm.py --mode ep2 --batch 1
+    torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_offline_grpo_vlm.py --mode dense --group-contiguous
 """
 
 import argparse
@@ -17,6 +19,7 @@ from datasets import Dataset
 from peft import LoraConfig
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
+from halo.data.vlm_render import UNIQUE_IMAGES_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.collectives import barrier
@@ -48,6 +51,7 @@ parser.add_argument("--chunked", action="store_true", help="use_chunked_grpo_log
 parser.add_argument(
     "--batch", type=int, choices=(1, 2), default=2, help="rows per micro-batch: 1 takes the dense path"
 )
+parser.add_argument("--group-contiguous", action="store_true", help="group_contiguous_batches: true")
 ARGS = parser.parse_args()
 
 
@@ -100,6 +104,11 @@ def _completion_logps(trainer, batch, *, chunked: bool, zero_pixels: bool = Fals
     input_ids, attention_mask, keep, vision_inputs = trainer._joined_rows(batch)
     if zero_pixels:
         vision_inputs = vision_inputs | {"pixel_values": torch.zeros_like(vision_inputs["pixel_values"])}
+        # A batch that repeats an image is scored from its distinct copy.
+        if UNIQUE_IMAGES_KEY in vision_inputs:
+            distinct = vision_inputs[UNIQUE_IMAGES_KEY]
+            zeroed = distinct | {"pixel_values": torch.zeros_like(distinct["pixel_values"])}
+            vision_inputs = vision_inputs | {UNIQUE_IMAGES_KEY: zeroed}
     was_chunked = trainer._use_chunked_grpo_logprobs
     try:
         trainer._use_chunked_grpo_logprobs = chunked
@@ -141,6 +150,7 @@ def run(ctx):
         use_chunked_grpo_logprobs=ARGS.chunked,
         max_prompt_length=PROMPT_LENGTH,
         max_completion_length=COMPLETION_LENGTH,
+        group_contiguous_batches=ARGS.group_contiguous,
     )
     peft = LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM")
     trainer = offline_grpo_trainer(
@@ -170,6 +180,9 @@ def run(ctx):
         "chunked_matches_full_logits": mean_diff < PARITY_MEAN_TOL and max_diff < PARITY_MAX_TOL,
         "pixels_reach_the_scorer": pixels_moved > PIXELS_MOVE_MIN,
     }
+    if ARGS.group_contiguous:
+        (engaged,) = _reduce_across_ranks(dist.ReduceOp.MIN, float(UNIQUE_IMAGES_KEY in batch[VISION_INPUTS_KEY]))
+        checks["every_rank_encodes_its_distinct_images"] = engaged == 1.0
 
     result = trainer.train()
     checks |= training_run_checks(result, trainer, STEPS)

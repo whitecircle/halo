@@ -16,12 +16,13 @@ from torch import nn
 from transformers.utils import ModelOutput
 
 from halo.data.vlm_render import IMAGE_LIST_SIZES_KEY, IMAGE_SLOTS_KEY
-from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.module_tree import find_module_path, hidden_state_backbone
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 
+_ADAPTER_LAYERS = (BaseTunerLayer, AuxiliaryTrainingWrapper)
 _DROPOUT_LAYERS = (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d, nn.AlphaDropout, nn.FeatureAlphaDropout)
 # Float rates transformers' attention, MLP and stochastic-depth modules hold instead of a dropout layer.
 _DROPOUT_RATE_ATTRS = (
@@ -279,9 +280,9 @@ class ImageEncodes:
 def build_image_encodes(model: nn.Module, *, reference_reads_policy: bool) -> ImageEncodes | None:
     """Installs the hooks where the multimodal model takes ``mm_encoder_outputs``, else logs on global rank 0 that every
     row's images are encoded and returns ``None``. With ``reference_reads_policy``, a reference scored with the
-    adapters off takes the policy's features where every adapter sits in the language model or the head. ``model`` is
-    the unwrapped policy, adapters included. Reads the module tree and signatures only, so every rank reaches the same
-    verdict."""
+    adapters off takes the policy's features where every adapter sits in the language model or the head, none on the
+    input embeddings. ``model`` is the unwrapped policy, adapters included. Reads the module tree and signatures only,
+    so every rank reaches the same verdict."""
     multimodal_model = hidden_state_backbone(model)
     takes_features = (
         multimodal_model is not None
@@ -296,10 +297,11 @@ def build_image_encodes(model: nn.Module, *, reference_reads_policy: bool) -> Im
         return None
     _log("A micro-batch encodes each of its distinct images once.")
     image_path = _named_image_path(model, multimodal_model)
-    adapted = next(
-        (name for name, module in image_path or [] if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper))),
-        None,
-    )
+    adapted = next((name for name, module in image_path or [] if isinstance(module, _ADAPTER_LAYERS)), None)
+    embeddings = multimodal_model.get_input_embeddings()
+    # Apertus 1.5 embeds its image tokens with the language model's input embeddings.
+    if adapted is None and any(isinstance(module, _ADAPTER_LAYERS) for module in embeddings.modules()):
+        adapted = find_module_path(model, embeddings)
     reuses = reference_reads_policy and image_path is not None and adapted is None
     if reuses:
         _log("The reference takes the policy's image features and skips the image encoder.")
@@ -310,7 +312,7 @@ def build_image_encodes(model: nn.Module, *, reference_reads_policy: bool) -> Im
         )
     elif reference_reads_policy:
         _log(
-            f"The reference encodes the images again: an adapter sits on {adapted}, outside the language model, and "
-            "the reference turns it off."
+            f"The reference encodes the images again: an adapter sits on {adapted}, which the image features can "
+            "pass through, and the reference turns it off."
         )
     return ImageEncodes(multimodal_model, [module for _, module in image_path or []], reuses=reuses)

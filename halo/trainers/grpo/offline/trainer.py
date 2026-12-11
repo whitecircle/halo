@@ -472,7 +472,8 @@ class OfflineGRPOTrainer(
         unique_images, vision_inputs = split_unique_images(vision_inputs)
         encodes = self._image_encodes if unique_images is not None and model is not self.ref_model else None
         if encodes is not None and not encodes.uses_unique_images:
-            # Loader workers keep the copy they started with until the next epoch's.
+            # Loader workers keep the copy they started with: until the next epoch, or for the whole run when they
+            # persist, building distinct images nothing reads.
             self.data_collator.encode_unique_images = False
         with encodes.encoding(unique_images) if encodes else nullcontext():
             if not self._scores_full_logits:
