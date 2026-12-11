@@ -1,4 +1,4 @@
-"""HALO DJ on Modal: baseline, SFT, checkpoint selection, final test, DPO.
+"""HALO DJ on Modal: baseline, SFT, checkpoint selection, final test, DPO, offline GRPO.
 
 Run from the root of the halo-dj code (the halo-dj repo, or halo-private/halo-dj).
 
@@ -13,6 +13,9 @@ Steps:
     modal run dj_modal/run_dj.py::select                   # 3. score every checkpoint on eval_val
     modal run dj_modal/run_dj.py::final_test --checkpoint checkpoint-100   # 4. best one on eval_test, once
     modal run dj_modal/run_dj.py::train_dpo --checkpoint checkpoint-100    # 5. optional DPO
+    modal run dj_modal/run_dj.py::build_grpo --checkpoint checkpoint-100   # 6. optional offline GRPO data
+    modal run dj_modal/run_dj.py::train_grpo --checkpoint checkpoint-100   #    ... and training
+    (score DPO / GRPO with select --run dpo|grpo and final_test --run dpo|grpo --checkpoint ...)
 
 Results stay on the Modal Volume "halo-runs" under /dj:
     modal volume ls halo-runs /dj/reports
@@ -146,7 +149,8 @@ def _train(method, config_name, run_name, dataset, max_steps, model=None):
     import os
 
     os.chdir("/workspace")
-    result = getattr(wh, method)(wh.ConfigFile(path=path))
+    launch = getattr(wh, method) if isinstance(method, str) else method
+    result = launch(wh.ConfigFile(path=path))
     volume.commit()
     if result.returncode != 0:
         raise SystemExit(f"Training failed with exit code {result.returncode}")
@@ -157,6 +161,68 @@ def _train(method, config_name, run_name, dataset, max_steps, model=None):
 def train_sft(max_steps: int = 0):
     """Step 2: SFT on sft_train, evaluated on sft_val. --max-steps 5 for a smoke test."""
     _train("sft", "sft-qwen3-4b-dj-lora.yaml", "sft-smoke" if max_steps else "sft", DJ / "sft", max_steps)
+
+
+def _merged_sft(checkpoint):
+    """The chosen SFT adapter merged into the base model (built once, then reused)."""
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ck, merged = CKPT / "sft" / checkpoint, CKPT / f"sft-merged-{checkpoint}"
+    _need(ck, "Pick a checkpoint from the select ranking.")
+    if not (merged / "config.json").exists():
+        model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, dtype=torch.bfloat16)
+        PeftModel.from_pretrained(model, str(ck)).merge_and_unload().save_pretrained(str(merged))
+        AutoTokenizer.from_pretrained(BASE_MODEL).save_pretrained(str(merged))
+        volume.commit()
+    return merged
+
+
+@app.function(**GPU_FN)
+def build_grpo(checkpoint: str, n_prompts: int = 1500, k: int = 8):
+    """Step 6a (optional): sample k playlists per eval_train prompt from the merged SFT model, score them with eval.py."""
+    import yaml
+    from transformers import AutoTokenizer
+
+    _dirs()
+    _need(DATA / "eval_train.jsonl", "Upload the data first (see the top of this file).")
+    merged = _merged_sft(checkpoint)
+    rows = [json.loads(l) for l in open(DATA / "eval_train.jsonl", encoding="utf-8")]
+    key = lambda p: json.dumps(p, ensure_ascii=False, sort_keys=True)
+    held_out = {key(json.loads(l)["prompt"]) for f in ("eval_val.jsonl", "eval_test.jsonl")
+                for l in open(DATA / f, encoding="utf-8")}
+    if any(key(r["prompt"]) in held_out for r in rows):
+        raise SystemExit("eval_train shares prompts with eval_val/eval_test: refusing to train on them.")
+    cfg = yaml.safe_load(open(f"{CODE}/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml", encoding="utf-8"))
+    tok = AutoTokenizer.from_pretrained(str(merged))
+    texts = [tok.apply_chat_template(r["prompt"], tokenize=False, add_generation_prompt=True) for r in rows]
+    longest = max(len(tok(t, add_special_tokens=False)["input_ids"]) for t in texts)
+    print(f"longest prompt: {longest} tokens (max_prompt_length {cfg['max_prompt_length']})")
+    if longest > cfg["max_prompt_length"]:
+        raise SystemExit("Prompts would be cut: raise max_prompt_length in the GRPO config.")
+    # The builder's input check predates dj_dataset_v2: it wants an avoid_tags field (v2 has none, and eval.py
+    # reads it as []) and prompts from the SFT split. eval_train is its own train-only split, checked above.
+    src = DJ / "grpo_input.jsonl"
+    src.write_text("".join(json.dumps({**r, "avoid_tags": r.get("avoid_tags", [])}, ensure_ascii=False) + "\n"
+                           for r in rows), encoding="utf-8")
+    out = DJ / "grpo" / f"offline_grpo_sft-{checkpoint}.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python", "-m", "scripts.generation.build_offline_grpo", "--model", str(merged),
+                    "--data", str(src), "--training-data", str(src), "--out", str(out),
+                    "--k", str(k), "--n_prompts", str(n_prompts), "--batch_size", "16"], cwd=CODE, check=True)
+    volume.commit()
+
+
+@app.function(**GPU_FN)
+def train_grpo(checkpoint: str, max_steps: int = 0):
+    """Step 6b (optional): offline GRPO on the groups build_grpo wrote, on top of the merged SFT model."""
+    import whitehalo as wh
+
+    data = DJ / "grpo" / f"offline_grpo_sft-{checkpoint}.jsonl"
+    _need(data, "Run build_grpo first.")
+    _train(lambda c: wh.grpo(c, mode=wh.GrpoMode.OFFLINE), "offline-grpo-qwen3-4b-dj-lora.yaml",
+           "grpo-smoke" if max_steps else "grpo", data, max_steps, model=CKPT / f"sft-merged-{checkpoint}")
 
 
 @app.function(**GPU_FN)
@@ -195,16 +261,6 @@ def final_test(checkpoint: str, run: str = "sft"):
 @app.function(**GPU_FN)
 def train_dpo(checkpoint: str, max_steps: int = 0):
     """Step 5 (optional): merge the chosen SFT adapter, then DPO on dpo_train (val = dpo_val)."""
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
     _dirs()
-    ck, merged = CKPT / "sft" / checkpoint, CKPT / f"sft-merged-{checkpoint}"
-    _need(ck, "Pick a checkpoint from the select ranking.")
-    if not (merged / "config.json").exists():
-        model = AutoModelForCausalLM.from_pretrained(BASE_MODEL, dtype=torch.bfloat16)
-        PeftModel.from_pretrained(model, str(ck)).merge_and_unload().save_pretrained(str(merged))
-        AutoTokenizer.from_pretrained(BASE_MODEL).save_pretrained(str(merged))
-        volume.commit()
+    merged = _merged_sft(checkpoint)
     _train("dpo", "dpo-qwen3-4b-dj-lora.yaml", "dpo-smoke" if max_steps else "dpo", DJ / "dpo", max_steps, model=merged)
