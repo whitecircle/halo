@@ -112,9 +112,10 @@ A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps 
 a log-softmax over them runs in the dtype it does unfused.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
-`bias_update_transient` on Qwen3.8-Flash-Next and Qwen4, which have no bias slot. A head that only
-forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
-reach the output as they do unfused.
+`bias_update_transient` on Qwen3.8-Flash-Next and Qwen4. Those have no bias slot, so no export carries the trained
+bias and a served copy routes without it ([MoE balancing modes](../training-methods/callbacks.md#moe-balancing-modes)).
+A head that only forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose
+router logits reach the output as they do unfused.
 
 ### Fused loss under a multimodal wrapper
 
