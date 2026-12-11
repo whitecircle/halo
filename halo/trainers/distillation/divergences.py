@@ -129,25 +129,32 @@ def cosine_similarity_loss(student_logits: torch.Tensor, teacher_logits: torch.T
     return 1 - cosine_similarity(student_logits.float(), teacher_logits.float(), dim=-1)
 
 
-def generalized_jsd_loss(
-    student_logits: torch.Tensor, teacher_logits: torch.Tensor, temperature: float, *, jsd_beta: float
+def generalized_jsd_terms(
+    student_logprobs: torch.Tensor, teacher_logprobs: torch.Tensor, jsd_beta: float
 ) -> torch.Tensor:
     """Generalized JSD (GKD, arXiv:2306.13649 Eq. 1) ``β·KL(q || M) + (1 - β)·KL(p || M)`` with
-    ``M = β·q + (1 - β)·p``, ``q`` the detached teacher, per (token, vocab). ``β = 0`` and ``β = 1`` are the exact
-    forward and reverse KL, ``β = 0.5`` the symmetric JSD. ``log M`` is a ``logaddexp`` of the log-probs, exact where a
-    probability underflows."""
+    ``M = β·q + (1 - β)·p``, per (token, vocab), of the student's ``p`` and the teacher's ``q`` given as log-probs.
+    ``β = 0`` and ``β = 1`` are the exact forward and reverse KL, ``β = 0.5`` the symmetric JSD. ``log M`` is a
+    ``logaddexp`` of the log-probs, exact where a probability underflows."""
     if not 0.0 <= jsd_beta <= 1.0:
         raise ValueError(f"jsd_beta must be in [0, 1], got {jsd_beta}")
     if jsd_beta == 0.0:
-        return forward_kl_loss(student_logits, teacher_logits, temperature)
+        return teacher_logprobs.exp() * (teacher_logprobs - student_logprobs)
     if jsd_beta == 1.0:
-        return reverse_kl_loss(student_logits, teacher_logits, temperature)
-    student_logprobs = softened_log_probs(student_logits, temperature)
-    teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
+        return student_logprobs.exp() * (student_logprobs - teacher_logprobs)
     mixture_logprobs = torch.logaddexp(teacher_logprobs + math.log(jsd_beta), student_logprobs + math.log1p(-jsd_beta))
     teacher_term = teacher_logprobs.exp() * (teacher_logprobs - mixture_logprobs)
     student_term = student_logprobs.exp() * (student_logprobs - mixture_logprobs)
-    return temperature_rescaled(jsd_beta * teacher_term + (1.0 - jsd_beta) * student_term, temperature)
+    return jsd_beta * teacher_term + (1.0 - jsd_beta) * student_term
+
+
+def generalized_jsd_loss(
+    student_logits: torch.Tensor, teacher_logits: torch.Tensor, temperature: float, *, jsd_beta: float
+) -> torch.Tensor:
+    """:func:`generalized_jsd_terms` of the softened logits, ``q`` the detached teacher."""
+    student_logprobs = softened_log_probs(student_logits, temperature)
+    teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
+    return temperature_rescaled(generalized_jsd_terms(student_logprobs, teacher_logprobs, jsd_beta), temperature)
 
 
 def _with_tail_bin(logprobs: torch.Tensor, support: torch.Tensor) -> torch.Tensor:

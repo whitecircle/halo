@@ -65,7 +65,8 @@ halo run <tool> [launcher flags] [tool flags]
 ```
 
 `halo run` takes `--list`, `--dry_run`, `--root` and `--halo-rollout-backend`, and runs the tool as one
-process from your current directory: every tool is single-process. Everything
+process from your current directory: every tool is single-process, except
+`calibrate_lowp.py`, which takes more than one rank under `torchrun` directly. Everything
 else goes to the tool, a Gradio app's own `--port` included.
 
 When a tool flag has the same name as a launcher flag (`--help`, `--dry_run`,
