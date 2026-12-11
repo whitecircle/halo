@@ -225,6 +225,10 @@ _DETERMINISM_CORE_ROWS = (
     *(f"--family gpt_oss --mode {mode}" for mode in ("ep2", "ep2_top1", "ep2_loop", "ep2_legacy", "ep1", "etp2")),
     "--family qwen3_moe --mode ep2",
 )
+# test_uld_distillation_parallel.py's losses, each on the full-logits path and the chunked one.
+_ALIGNED_LOSS_ARGS = tuple(
+    f"--loss {loss}{chunked}" for loss in ("uld", "uld_hybrid") for chunked in ("", " --chunked")
+)
 _DETERMINISM_SWEEP_FAMILIES = tuple(family for family in _TINY_MOE_FAMILIES if family not in ("gpt_oss", "qwen3_moe"))
 # Every syncable MoE family but Qwen3-MoE; the roster test holds this to the families an engine can update online.
 _SYNC_EXACTNESS_SWEEP_FAMILIES = (
@@ -682,6 +686,17 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4 --native --backward fp8 --optimizer adamw_torch_fused",
         ),
         timeout=900,
+    ),
+    # Passes of `calibrate_lowp.py` on a tiny checkpoint: one per layout, then the loss report's three.
+    "kernels/test_lowp_calibration_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "qwen3"),
+        args_matrix=(
+            "--family qwen3",
+            Row("--family qwen3_moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
+        timeout=1800,
+        launcher="python",
     ),
     "kernels/test_lowp_fsdp2_weight_cache.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     # Tiny Qwen3-MoE and gpt-oss checkpoints at ep1 under FSDP2, one step per lowp precision.
@@ -2502,11 +2517,15 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
         args_matrix=(
-            "--mode ep2",
-            "--mode ep2 --chunked",
-            *_rows(("--mode tp2", "--mode tp2 --chunked"), markers=("gpu", "full", "2gpu", "tp", "moe", "qwen3")),
+            *(f"--mode ep2 {variant}" for variant in _ALIGNED_LOSS_ARGS),
             *_rows(
-                ("--mode single", "--mode single --chunked"), nproc=1, markers=("gpu", "full", "1gpu", "moe", "qwen3")
+                tuple(f"--mode tp2 {variant}" for variant in _ALIGNED_LOSS_ARGS),
+                markers=("gpu", "full", "2gpu", "tp", "moe", "qwen3"),
+            ),
+            *_rows(
+                tuple(f"--mode single {variant}" for variant in _ALIGNED_LOSS_ARGS),
+                nproc=1,
+                markers=("gpu", "full", "1gpu", "moe", "qwen3"),
             ),
         ),
         timeout=900,
