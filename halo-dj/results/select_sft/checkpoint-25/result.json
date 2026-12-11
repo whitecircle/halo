@@ -1,0 +1,164 @@
+{
+  "data": "/mnt/halo/dj/data/eval_val.jsonl",
+  "seeds": [
+    1
+  ],
+  "aggregate": {
+    "constraints": {
+      "valid_json": {
+        "mean": 100.0,
+        "std": 0.0
+      },
+      "exact_count": {
+        "mean": 100.0,
+        "std": 0.0
+      },
+      "no_hallucination": {
+        "mean": 99.3,
+        "std": 0.0
+      },
+      "no_duplicates": {
+        "mean": 99.0,
+        "std": 0.0
+      },
+      "genre_rule_ok": {
+        "mean": 84.0,
+        "std": 0.0
+      },
+      "artist_rule_ok": {
+        "mean": 42.7,
+        "std": 0.0
+      },
+      "constraints_ok": {
+        "mean": 36.7,
+        "std": 0.0
+      }
+    },
+    "relevance": {
+      "mood_precision": {
+        "mean": 89.5,
+        "std": 0.0
+      },
+      "preferred_genre_precision": {
+        "mean": 60.9,
+        "std": 0.0
+      },
+      "gold_overlap": {
+        "mean": 66.5,
+        "std": 0.0
+      }
+    },
+    "mean_output_tokens": 289.6
+  },
+  "runs": [
+    {
+      "file": "/mnt/halo/dj/reports/select_sft/checkpoint-25/preds_seed1.jsonl",
+      "seed": 1,
+      "scores": {
+        "constraints": {
+          "valid_json": 100.0,
+          "exact_count": 100.0,
+          "no_hallucination": 99.3,
+          "no_duplicates": 99.0,
+          "genre_rule_ok": 84.0,
+          "artist_rule_ok": 42.7,
+          "constraints_ok": 36.7
+        },
+        "relevance": {
+          "mood_precision": 89.5,
+          "preferred_genre_precision": 60.9,
+          "gold_overlap": 66.5,
+          "preferred_genre_rows": 72
+        }
+      },
+      "by_mood": {
+        "background": {
+          "n": 27,
+          "constraints_ok": 22.2,
+          "mood_precision": 82.9,
+          "gold_overlap": 54.3
+        },
+        "calm": {
+          "n": 20,
+          "constraints_ok": 40.0,
+          "mood_precision": 80.3,
+          "gold_overlap": 60.6
+        },
+        "christmas": {
+          "n": 18,
+          "constraints_ok": 33.3,
+          "mood_precision": 97.5,
+          "gold_overlap": 72.9
+        },
+        "dark": {
+          "n": 28,
+          "constraints_ok": 35.7,
+          "mood_precision": 94.9,
+          "gold_overlap": 78.1
+        },
+        "energetic": {
+          "n": 27,
+          "constraints_ok": 44.4,
+          "mood_precision": 89.5,
+          "gold_overlap": 64.4
+        },
+        "epic": {
+          "n": 19,
+          "constraints_ok": 42.1,
+          "mood_precision": 81.5,
+          "gold_overlap": 58.0
+        },
+        "happy": {
+          "n": 23,
+          "constraints_ok": 39.1,
+          "mood_precision": 95.5,
+          "gold_overlap": 69.6
+        },
+        "inspiring": {
+          "n": 13,
+          "constraints_ok": 15.4,
+          "mood_precision": 85.2,
+          "gold_overlap": 56.1
+        },
+        "kids": {
+          "n": 16,
+          "constraints_ok": 18.8,
+          "mood_precision": 98.6,
+          "gold_overlap": 75.8
+        },
+        "party": {
+          "n": 25,
+          "constraints_ok": 40.0,
+          "mood_precision": 80.2,
+          "gold_overlap": 60.5
+        },
+        "romantic": {
+          "n": 25,
+          "constraints_ok": 60.0,
+          "mood_precision": 97.9,
+          "gold_overlap": 81.1
+        },
+        "sad": {
+          "n": 26,
+          "constraints_ok": 38.5,
+          "mood_precision": 94.5,
+          "gold_overlap": 69.8
+        },
+        "space": {
+          "n": 26,
+          "constraints_ok": 34.6,
+          "mood_precision": 86.5,
+          "gold_overlap": 63.0
+        },
+        "summer": {
+          "n": 7,
+          "constraints_ok": 28.6,
+          "mood_precision": 82.9,
+          "gold_overlap": 57.5
+        }
+      },
+      "mean_output_tokens": 289.6,
+      "seconds": 269.8
+    }
+  ]
+}
