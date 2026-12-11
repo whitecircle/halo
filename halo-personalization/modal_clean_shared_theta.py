@@ -71,6 +71,15 @@ def _volume_report(tag: str) -> Path:
     return VOLUME_REPORT.with_name(f"{VOLUME_REPORT.stem}{'-' + tag if tag else ''}.json")
 
 
+def _effective_tag(tag: str, gd_matched_loss: bool) -> str:
+    return tag or ("gd-matched" if gd_matched_loss else "")
+
+
+def _stored_gd_matched(meta: dict) -> bool:
+    """Older leaves omit ``train_on_completions_only``; treat that as the default (full-sequence) loss."""
+    return bool(meta.get("train_on_completions_only"))
+
+
 def _copy_dir(src: Path, dst: Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
@@ -108,12 +117,12 @@ def theta_leaf(
     meta_path = vol_theta / "theta_meta.json"
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text())
-        if "zero_step" in meta and (meta["steps"], meta["lr"], meta["prescale"], meta.get("train_on_completions_only")) == (
-            steps,
-            lr,
-            scale,
-            gd_matched_loss,
-        ):
+        if "zero_step" in meta and (
+            meta["steps"],
+            meta["lr"],
+            meta["prescale"],
+            _stored_gd_matched(meta),
+        ) == (steps, lr, scale, gd_matched_loss):
             return meta
     residual_dir = residual_seed_dir(user)
     if not (residual_dir / "adapter_model.safetensors").is_file():
@@ -207,32 +216,33 @@ def theta_both(
     """Leaf then four-way per user, each its own call so a cancelled stage resumes from the volume."""
     sys.path.insert(0, "/pkg/src")
     from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_EDIT_STEPS, DEFAULT_PRESCALE  # noqa: PLC0415
-    from halo_pers.tree.update import THETA_LATENT_EDIT  # noqa: PLC0415
+    from halo_pers.tree.update import THETA_LATENT_EDIT, THETA_LATENT_EDIT_GD_MATCHED  # noqa: PLC0415
 
     steps = DEFAULT_EDIT_STEPS if edit_steps is None else edit_steps
     lr = DEFAULT_EDIT_LR if edit_lr is None else edit_lr
     scale = DEFAULT_PRESCALE if prescale is None else prescale
+    vol_tag = _effective_tag(tag, gd_matched_loss)
     out: dict = {
         "base_model": base_model,
-        "recipe": THETA_LATENT_EDIT,
+        "recipe": THETA_LATENT_EDIT_GD_MATCHED if gd_matched_loss else THETA_LATENT_EDIT,
         "edit_steps": steps,
         "edit_lr": lr,
         "prescale": scale,
-        "tag": tag,
+        "tag": vol_tag,
         "gd_matched_loss": gd_matched_loss,
         "users": {},
     }
     for user in ("u1", "u2"):
-        meta = theta_leaf.remote(user, base_model, steps, lr, scale, tag, gd_matched_loss)
-        four = theta_four_way.remote(user, base_model, tag)
+        meta = theta_leaf.remote(user, base_model, steps, lr, scale, vol_tag, gd_matched_loss)
+        four = theta_four_way.remote(user, base_model, vol_tag)
         out["users"][user] = {
-            "adapter_out": str(_theta_volume_dir(user, tag)),
+            "adapter_out": str(_theta_volume_dir(user, vol_tag)),
             "zero_step": meta["zero_step"],
             "theta": meta,
             **four,
         }
     volume.reload()
-    _volume_report(tag).write_text(json.dumps(out, indent=2) + "\n")
+    _volume_report(vol_tag).write_text(json.dumps(out, indent=2) + "\n")
     volume.commit()
     return out
 
@@ -259,20 +269,20 @@ def main(
     for path in (CASES, TRAIN_U1, TRAIN_U2):
         if not path.exists():
             raise SystemExit(f"missing {path}")
+    vol_tag = _effective_tag(tag, gd_matched_loss)
     if from_volume:
-        report = _volume_report(tag).relative_to("/mnt/halo")
+        report = _volume_report(vol_tag).relative_to("/mnt/halo")
         result = json.loads(b"".join(volume.read_file(str(report))))
     else:
-        effective_tag = tag or ("gd-matched" if gd_matched_loss else "")
         result = theta_both.remote(
             edit_steps=edit_steps,
             edit_lr=edit_lr,
             prescale=prescale,
-            tag=effective_tag,
+            tag=tag,
             gd_matched_loss=gd_matched_loss,
         )
     LOCAL_REPORT.mkdir(parents=True, exist_ok=True)
-    suffix = f"-{tag}" if tag else ""
+    suffix = f"-{vol_tag}" if vol_tag else ""
     report_path = LOCAL_REPORT / f"theta_four_way{suffix}.json"
     report_path.write_text(json.dumps(result, indent=2) + "\n")
 
