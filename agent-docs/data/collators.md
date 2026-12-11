@@ -454,8 +454,9 @@ block (`find_injected_block`), off the tokenizer and chat template once per coll
 The block probe renders one tool round with two answers; where the call's span ends at a
 stop and neither a terminator nor the marker's first token comes between that stop and the answer, the
 stop is the block's opener, its last special token its closer, and its first token, where special, its
-head. The closer is read only up to where the round rendered with no answer ends, so what the template writes to open
-the answer (Gemma 4's thought channel after a reply with thinking on) is trained with it. `resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
+head. The closer is read only up to where the round rendered with no answer ends, so what the template
+writes to open the answer (Gemma 4's thought channel after a reply with thinking on) trains with it.
+`resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
 past every further block that opens at the opener or the head (one reply per parallel call).
 
 The row trains the call and its stop, then the answer and its terminator, never the tool's output;
