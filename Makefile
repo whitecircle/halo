@@ -392,7 +392,7 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 	  publishes into: for a server on this host pass its VLLM_PORT and leave VLLM_SERVER_URL unset, for any other pass \
 	  the INKLING2_ADAPTER_DIR its up-vllm-inkling2 was given))
 	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No Inkling 2 server at $(VLLM_SERVER_URL): \
-	  $(INKLING2_SERVE_COMMAND) (it takes ~5 minutes to load)"; exit 1; }
+	  $(INKLING2_SERVE_COMMAND) VLLM_PORT=$(VLLM_PORT) (it takes ~5 minutes to load)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "halo launch grpo/environmental $(INKLING2_CONFIG) \
 	  --nproc $(call device_count,$(INKLING2_TRAINER_DEVICES)) \
 	  --model_name_or_path=$(INKLING2_DIR) --rollout_adapter_dir=$(INKLING2_ADAPTER_DIR) \

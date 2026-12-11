@@ -108,10 +108,10 @@ def test_the_mini_targets_reuse_the_shared_image_and_adapter_directory(port):
     assert f"mkdir -p /scratch/adapters-vllm-{port}" in serve
     assert f"--rollout_adapter_dir=/scratch/adapters-vllm-{port}" in train
     assert f"--rollout_server_url=http://localhost:{port}" in train
-    assert "make up-vllm-inkling2-mini (it takes" in train
-    small_serve, small_train = _dry_run_inkling2()
+    assert f"make up-vllm-inkling2-mini VLLM_PORT={port} (it takes" in train
+    small_serve, small_train = _dry_run_inkling2(f"VLLM_PORT={port}")
     assert "hf download thinkingmachines/Inkling-2-Small --local-dir /scratch/models/Inkling-2-Small" in small_serve
-    assert "make up-vllm-inkling2 INKLING2_LORA=attention (it takes" in small_train
+    assert f"make up-vllm-inkling2 INKLING2_LORA=attention VLLM_PORT={port} (it takes" in small_train
 
 
 @pytest.mark.parametrize(("command_line", "server", "trainer"), [(False, "5", "4"), (True, "7", "6")])
