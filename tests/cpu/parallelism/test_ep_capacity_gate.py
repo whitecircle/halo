@@ -293,6 +293,8 @@ _ROWS_PER_EXAMPLE: dict[str, int] = {
     "DistributedSelfDistillationTrainer": 1,
     "EmbeddingTrainer": 1,
     "OfflineGRPOTrainer": 1,
+    # No sequence forward: the edit is applied to the whole model.
+    "WeightEditTrainer": 1,
 }
 
 TRAINER_ROSTER = distributed_trainer_classes()

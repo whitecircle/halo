@@ -114,6 +114,7 @@ them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
 | `DistributedTeacherDistillationTrainer` | `Trainer` | No | No |
 | `DistributedSelfDistillationTrainer` | `DistributedSFTTrainer` | No | No |
 | `EmbeddingTrainer` | `SentenceTransformerTrainer` | No | No |
+| `WeightEditTrainer` | `Trainer` | No | No |
 
 No trainer refuses EP, TP or ETP. GPU rows run all three under SFT, DPO, offline, online and async GRPO,
 SDPG, reward, classification, SMPO and teacher and self distillation; KTO and embedding are verified under EP
@@ -515,10 +516,11 @@ named splits gets this verdict split by split.
 ## Training loop integration
 
 `SKIPS_GRADIENT_UPDATE` defaults to false on `DistributedTrainerMixin`. A trainer that edits weights
-instead of taking a gradient sets it and applies the edit from its own `train()`. The shared loop
-then refuses to run: `_inner_training_loop` and `_run_epoch` raise before the stock body, which
-runs the backward pass and the optimizer step together. Every current trainer leaves the flag false
-and still enters that loop.
+sets it and applies the edit from its own `train()`. The shared loop then refuses to run:
+`_inner_training_loop` and `_run_epoch` raise before the stock body, which runs the backward pass
+and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` calls
+`build_perturbation`, `resolve_reward`, and `apply_edit`, and each of those raises. Every other
+trainer leaves the flag false and still enters the stock loop.
 
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in
 DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model/optimizer/scheduler when

@@ -4,6 +4,7 @@
 
 - [Architecture](architecture.md): the `halo/` component map, the import layer table, and how every trainer adds one mixin to a TRL, Transformers or SentenceTransformers base.
 - [Trainer Architecture](trainer-architecture.md): the distributed mixin, trainer × CP/PP support, the per-mode wrap, gradient sync and clipping, rollout-engine weight sync, and saving across all trainers.
+- [Weight-Edit Trainer Version One](weight-edit-v1-design.md): the first working weight edit, a fixed mock LoRA delta on one tensor checked exactly, with no backward pass.
 - [Why This Framework](why-this-framework.md): how Halo compares to HF TRL, Accelerate, Unsloth, Axolotl, MS-SWIFT, veRL, and Megatron-LM, plus model compatibility and key dependencies.
 - [GPU Training Theory](gpu-training-theory.md): the roofline, the limits a step can hit (compute-, memory- and overhead-bound on one GPU; communication-bound and waiting across many), and what every optimization and parallelism lever actually pulls on, built on measurements taken on one B300.
 
