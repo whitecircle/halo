@@ -1952,6 +1952,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode dense",
             "--mode dense --chunked",
             "--mode dense --chunked --batch 1",
+            "--mode dense --group-contiguous",
             Row("--mode lora", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
             Row("--mode lora --chunked", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
             Row("--mode ep2", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
