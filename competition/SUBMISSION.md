@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): n/a
 - Best-use tracks: openrouter
 - Team lead: @JamesTRichmond
-- Branch of the public fork that holds the final code: messagecheck
+- Branch of the public fork that holds the final code: phishinthenet
 
 ## What changed and why
 
@@ -27,7 +27,7 @@ Three arms on the frozen 36-case held-out set, three seeds (17/43/101) each, sam
 | Base + task prompt | 6/108 (0.0556) | 1/36 | 5/36 | 0/36 | 87 | 0.861 | 0/0 |
 | Tuned + task prompt (ours) | 46/108 (0.4259) | 6/36 | 23/36 | 17/36 | 0 | 0.361 | 0/0 |
 
-Tuning did not make the model trigger-happy: the false-alarm rate on legitimate-but-urgent messages fell from 0.861 (base + task) to 0.361, no generation in any arm confused the two directions, and every tuned completion parsed as schema-valid JSON (the base model's completions truncate inside its thinking channel at the shared 1024-token cap). On the 16-case development set the selected arm scores 33/48 (0.6875) overall with a 0.278 false-alarm rate against the base model's 6/48 (0.125) with 0.67-0.83. Full logs, per-generation scored output, and reports for every arm are in the jamestrichmond/messagecheck-eval-runs dataset.
+Tuning did not make the model trigger-happy: the false-alarm rate on legitimate-but-urgent messages fell from 0.861 (base + task) to 0.361, no generation in any arm confused the two directions, and every tuned completion parsed as schema-valid JSON (the base model's completions truncate inside its thinking channel at the shared 1024-token cap). On the 16-case development set the selected arm scores 33/48 (0.6875) overall with a 0.278 false-alarm rate against the base model's 6/48 (0.125) with 0.67-0.83. Full logs, per-generation scored output, and reports for every arm are in the jamestrichmond/phishinthenet-eval-runs dataset.
 
 ## How to reproduce
 
