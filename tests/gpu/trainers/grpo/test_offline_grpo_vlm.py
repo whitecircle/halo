@@ -3,7 +3,8 @@
 full-logits ones on a collated image batch, and zeroing its pixels moves them, so the images reach both paths; then the
 run trains and evaluates. ``dense`` and ``lora`` run Qwen3-VL-2B under FSDP2, the second with its reference scored live
 with the adapters off; ``ep2`` runs a tiny Qwen3.5-MoE composite at EP2 over the released processor.
-``--group-contiguous`` keeps each group's rows together, so every micro-batch repeats its image and encodes it once.
+``--group-contiguous`` keeps each group's rows together: at ``--batch 2`` every micro-batch repeats its image, and the
+vision tower takes only the distinct copy.
 
     torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_offline_grpo_vlm.py --mode dense --chunked
     torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_offline_grpo_vlm.py --mode ep2 --batch 1
@@ -19,9 +20,10 @@ from datasets import Dataset
 from peft import LoraConfig
 
 from halo.data.collators.offline_grpo import VISION_INPUTS_KEY
-from halo.data.vlm_render import UNIQUE_IMAGES_KEY
+from halo.data.vlm_render import IMAGE_LIST_SIZES_KEY, UNIQUE_IMAGES_KEY
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.runtime.collectives import barrier
 from tests.common.datasets import digit_image
 from tests.common.distributed import shared_output_dir, shared_scratch_dir
@@ -53,8 +55,6 @@ parser.add_argument(
 )
 parser.add_argument("--group-contiguous", action="store_true", help="group_contiguous_batches: true")
 ARGS = parser.parse_args()
-if ARGS.group_contiguous and ARGS.batch == 1:
-    parser.error("--group-contiguous needs --batch 2: a one-row micro-batch repeats no image")
 
 
 def _groups() -> Dataset:
@@ -121,6 +121,19 @@ def _completion_logps(trainer, batch, *, chunked: bool, zero_pixels: bool = Fals
     return logps.float()[batch["completion_attention_mask"].bool()]
 
 
+def _encoded_images(trainer, model, batch) -> int:
+    """Images Qwen's vision tower takes over one more scoring pass of ``batch``."""
+    counts = []
+    handle = hidden_state_backbone(model).visual.register_forward_pre_hook(
+        lambda _module, _args, kwargs: counts.append(kwargs["grid_thw"].size(0)), with_kwargs=True
+    )
+    try:
+        _completion_logps(trainer, batch, chunked=ARGS.chunked)
+    finally:
+        handle.remove()
+    return sum(counts)
+
+
 def _reduce_across_ranks(op: dist.ReduceOp, *values: float) -> list[float]:
     tensor = torch.tensor(values, device=torch.cuda.current_device())
     dist.all_reduce(tensor, op=op)
@@ -182,9 +195,14 @@ def run(ctx):
         "chunked_matches_full_logits": mean_diff < PARITY_MEAN_TOL and max_diff < PARITY_MAX_TOL,
         "pixels_reach_the_scorer": pixels_moved > PIXELS_MOVE_MIN,
     }
-    if ARGS.group_contiguous:
-        (engaged,) = _reduce_across_ranks(dist.ReduceOp.MIN, float(UNIQUE_IMAGES_KEY in batch[VISION_INPUTS_KEY]))
-        checks["every_rank_encodes_its_distinct_images"] = engaged == 1.0
+    if ARGS.group_contiguous and ARGS.batch == 2:
+        unique = batch[VISION_INPUTS_KEY].get(UNIQUE_IMAGES_KEY)
+        distinct = 0 if unique is None else int(unique[IMAGE_LIST_SIZES_KEY].sum())
+        images = batch[VISION_INPUTS_KEY]["image_grid_thw"].size(0)
+        encoded = _encoded_images(trainer, model, batch)
+        log(f"  the vision tower took {encoded} of {images} images, {distinct} distinct")
+        (engaged,) = _reduce_across_ranks(dist.ReduceOp.MIN, float(0 < distinct < images and encoded == distinct))
+        checks["every_rank_encodes_only_its_distinct_images"] = engaged == 1.0
 
     result = trainer.train()
     checks |= training_run_checks(result, trainer, STEPS)
