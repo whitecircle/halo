@@ -31,7 +31,7 @@ track: "ft-inkling"
 partner_tracks: ["openrouter"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Message Check: Inkling-2-Mini LoRA SFT for evidence-driven suspicious-message triage"
+title: "Phish In The .Net: Inkling-2-Mini LoRA SFT for evidence-driven phishing-message triage"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "LoRA SFT on the verified one-GPU Inkling-2-Mini recipe (r=32, alpha=64, 20 epochs, warmup 4, seed 17) over a 402-row human-reviewed corpus of suspicious-message triage cases, each row the exact serving prompt plus a strict-JSON golden verdict. On the frozen 36-case held-out set (3 seeds, same prompt, schema, and decoding for every arm) the tuned model passes 42.59% of generations versus 5.56% for the base model with the same task prompt and 0% with a neutral prompt; parse failures fall from 87/108 and 106/108 to 0/108, and the false-alarm rate on legitimate-but-urgent messages falls from 0.861 (base + task) and 1.000 (base + neutral) to 0.361 with zero confusion in either direction. Urgency alone never drives the verdict: evidence-named signs do."

@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Message Check fine-tunes Inkling-2-Mini with Halo SFT LoRA (the verified one-GPU recipe, `competition/infra/sft_messagecheck.yaml`) to triage suspicious texts and emails: explain what the message is, name the concrete impersonation signs if any are present, and propose one safe verification; when the text alone cannot settle the verdict, ask exactly one follow-up question instead of guessing. The failure mode the entry exists to avoid is urgency-only false alarms, so the frozen evaluation holds a 12-case group of legitimate-but-urgent messages the tuned model must not flag, and the scorer reports the false-alarm rate and the confusion counts beside the per-group pass rates.
+Phish In The .Net (a Boom model; repo `jamestrichmond/phishinthenet`) fine-tunes Inkling-2-Mini with Halo SFT LoRA (the verified one-GPU recipe, `competition/infra/sft_messagecheck.yaml`) to triage suspicious texts and emails: explain what the message is, name the concrete impersonation signs if any are present, and propose one safe verification; when the text alone cannot settle the verdict, ask exactly one follow-up question instead of guessing. The failure mode the entry exists to avoid is urgency-only false alarms, so the frozen evaluation holds a 12-case group of legitimate-but-urgent messages the tuned model must not flag, and the scorer reports the false-alarm rate and the confusion counts beside the per-group pass rates.
 
 ## Result
 
