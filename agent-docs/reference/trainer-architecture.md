@@ -519,7 +519,8 @@ named splits gets this verdict split by split.
 sets it and applies the edit from its own `train()`. The shared loop then refuses to run:
 `_inner_training_loop` and `_run_epoch` raise before the stock body, which runs the backward pass
 and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` calls
-`build_perturbation`, `resolve_reward`, and `apply_edit`, and each of those raises. Every other
+`build_perturbation` and `apply_edit`, then raises unless the weight moved by exactly the perturbation
+([Weight-Edit Trainer Version One](weight-edit-v1-design.md)); `resolve_reward` still raises. Every other
 trainer leaves the flag false and still enters the stock loop.
 
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in

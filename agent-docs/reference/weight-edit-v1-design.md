@@ -58,7 +58,8 @@ pass.
 - Distributed runs: no `torchrun`, no multiple GPUs, no FSDP2, EP, TP, CP or PP, and no collective.
 - Rollouts: no model server, no Ray workers and no episodes.
 - Checkpoints and resume, configs, a launch script and an example YAML.
-- The trainer constructor: `__init__` still raises, and the test builds the trainer without it.
+- The stock `Trainer` constructor: `__init__` takes only `weight=` and refuses any other argument, and without a
+  weight `train()` starts from the fixture.
 
 ## Version two
 
