@@ -1,4 +1,5 @@
-"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims."""
+"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims, and the input
+agreement that makes tensor-parallel partners route alike on every MoE block."""
 
 import logging
 
