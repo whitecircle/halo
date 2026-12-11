@@ -322,10 +322,10 @@ The copy is one fp32 `[tokens, vocab]` plane, 6.1 GiB at 8,192 tokens of Inkling
 (computed). Forwards with labels that return fp32 logits take it: Inkling 2, Inkling-2-Mini, the Ling and Ring families,
 the [Nemotron-H composite](../models/nemotron-h.md#images) and Nemotron-H with the fused loss off. So does every family
 in an fp32 run, while bf16 logits take none. On a training step the copy sits beside the logits until the trainer drops
-the outputs, then replaces them until the backward; in an eval forward it lives for the loss alone. On one B300, tiny configs ran one row of 8,192 tokens of a 200,058-token vocabulary,
-twice on each side with equal values. The step's peak stayed at 54.93 GiB on Inkling-2-Mini, whose softcap already holds
-three planes. It rose from 9.58 to 12.63 GiB on Ling 2.0 (half a plane) and from 14.88 to 20.88 GiB on Qwen3 in fp32
-(one plane).
+the outputs, then replaces them until the backward; in an eval forward it lives for the loss alone. On one B300, tiny
+configs ran one row of 8,192 tokens of a 200,058-token vocabulary, twice on each side with equal values. The step's
+peak stayed at 54.93 GiB on Inkling-2-Mini, whose softcap already holds three planes. It rose from 9.58 to 12.63 GiB on
+Ling 2.0 (half a plane) and from 14.88 to 20.88 GiB on Qwen3 in fp32 (one plane).
 
 ## EP / CP / TP / PP behavior
 

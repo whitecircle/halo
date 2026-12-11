@@ -81,11 +81,11 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
     return model
 
 
-def install_moe_input_agreement(model: nn.Module, group) -> int:
+def install_moe_input_agreement(model: nn.Module, group) -> None:
     """Hook every MoE block of ``model``, an EP layer or the HF block one would wrap, and any router an EP layer names
     beside it, so the ranks of ``group`` route on its first rank's copy of each block's input: attention-TP partners
-    share a batch and each run, or dispatch, their own copy of every block. Idempotent; returns how many blocks it
-    hooked, and raises on a model that holds none."""
+    share a batch and each run, or dispatch, their own copy of every block. Idempotent; raises on a model that holds
+    no such block."""
     blocks = [*named_ep_layers(model), *ep_claimed_blocks(model)]
     if not blocks:
         raise ValueError(
@@ -97,4 +97,3 @@ def install_moe_input_agreement(model: nn.Module, group) -> int:
         install_input_agreement(block, group)
         if isinstance(block, EPMoELayerBase):
             block.install_sibling_router_agreement(_parent(model, path), group)
-    return len(blocks)
