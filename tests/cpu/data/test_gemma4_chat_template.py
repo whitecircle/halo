@@ -5,18 +5,22 @@ it, for a single turn, a system prompt, a multi-turn history, a tool round, a to
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
 prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
-prompt. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last
+prompt; with thinking on, a preference prompt ending in such a turn is refused by name, as it renders otherwise with
+the replies after it, and the pair stored with that turn opening each reply trains its answers after the served prompt.
+``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last
 turn, which opens with the closed thought channel, and with thinking off the closed channel opens every model turn the
 hub leaves without one; either way it keeps open the model turn the hub closes before a generation prompt that
 continues it."""
 
+import copy
 import functools
 import re
 
 import pytest
 
-from halo.data.chat_render import render_generation_prompt, tokenize_rendered
+from halo.data.chat_render import render_chat_template, render_generation_prompt, tokenize_rendered
 from halo.data.pipeline.preferences import render_preference_row
+from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import tokenize_training_row
 from halo.data.vlm_render import render_vlm_text, render_vlm_training_text
 from tests.common.effort_templates import render_template, stock_template
@@ -43,6 +47,7 @@ TOOLS = [
 CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
 SECOND_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}
 REPLY = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
+SECOND_REPLY = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
 CALL_TEXT = "Let me look it up."
 SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
 SWITCHES = ("off", "on", "unset")
@@ -203,8 +208,7 @@ def test_with_thinking_on_the_chat_template_adds_the_closed_channel_to_that_last
     trained = render_template(ours, messages, **kwargs)
     assert trained.count(CLOSED_CHANNEL) == 1
     assert trained.replace(CLOSED_CHANNEL, "") == render_template(hub, messages, **kwargs)
-    second_reply = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
-    history = [*messages, second_reply if messages[-1].get("tool_calls") else _user("Ok.")]
+    history = [*messages, SECOND_REPLY if messages[-1].get("tool_calls") else _user("Ok.")]
     served = render_template(ours, history, add_generation_prompt=True, **kwargs)
     assert served == render_template(hub, history, add_generation_prompt=True, **kwargs)
 
@@ -244,6 +248,49 @@ def test_a_preference_pairs_replies_open_with_the_closed_channel():
     generation = render_generation_prompt(tokenizer, [_user("hi")])
     for side in ("chosen", "rejected"):
         assert (pair["prompt"] + pair[side]).startswith(generation), side
+
+
+# A pair whose prompt ends in a call after a tool reply, carrying no reasoning, and whose replies open with its reply.
+PROMPT_ENDING_IN_A_CALL = UNREASONED_AFTER_REPLY["call"]
+PAIR_REPLIES = {
+    "chosen": [SECOND_REPLY, _reply("Sunny in Paris, rainy in Rome.", False)],
+    "rejected": [SECOND_REPLY, _reply("No idea.", False)],
+}
+
+
+def _split_pair(tokenizer, variables: dict, prompt: list[dict], replies: dict) -> tuple[str, list[str]]:
+    """The pair's prompt and reply texts as the preference pipeline renders them, which passes no switch; a switch
+    goes to the split it calls."""
+    if not variables:
+        row = render_preference_row(
+            copy.deepcopy({"prompt": prompt, **replies, "tools": TOOLS}), tokenizer, tools_field="tools"
+        )
+        return row["prompt"], [row["chosen"], row["rejected"]]
+    render = functools.partial(render_chat_template, tokenizer, tools=TOOLS, **variables)
+    return render_prompt_completions(render, prompt, list(replies.items()))
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_a_preference_prompt_ending_in_an_unreasoned_call_after_a_reply(path, switch):
+    """With thinking on, the call renders with the closed channel as the prompt's last turn and without it once the
+    replies follow, so the split refuses the pair and names that turn. Stored with the call opening each reply, the
+    pair splits under every switch, each answer after the prompt a server sends before it."""
+    tokenizer = _gemma4_tokenizer(path)
+    variables, thinking = _mode(path.read_text(), switch)
+    if thinking:
+        with pytest.raises(ValueError, match="The prompt ends in an assistant turn") as refusal:
+            _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
+        assert repr(f"<tool_response|>{CLOSED_CHANNEL}<|tool_call>")[1:-1] in str(refusal.value)
+    else:
+        _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
+    *prompt, call = PROMPT_ENDING_IN_A_CALL
+    prompt_text, replies = _split_pair(
+        tokenizer, variables, prompt, {side: [call, *messages] for side, messages in PAIR_REPLIES.items()}
+    )
+    served = render_generation_prompt(tokenizer, [*PROMPT_ENDING_IN_A_CALL, SECOND_REPLY], tools=TOOLS, **variables)
+    for reply in replies:
+        assert (prompt_text + reply).startswith(served)
 
 
 def test_an_image_row_renders_after_its_generation_prompt():

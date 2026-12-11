@@ -150,7 +150,12 @@ With thinking on, the generation prompt after a tool reply opens the thought cha
 hub template renders a turn there that carries no reasoning with no channel. Both shipped templates open the last turn
 of a render after a tool reply with `<|channel>thought\n<channel|>` where it carries no reasoning, so a training row
 whose last turn has none starts with the prompt a server sends. The same turn in history renders no channel, as the
-hub's, so a served prompt holds no empty block; an earlier turn of a row trained whole follows that history form.
+hub's, so a served prompt holds no empty block; an earlier turn of a row trained whole follows that history form. A
+preference or offline GRPO prompt that ends in such a turn renders it as the last turn alone and as history once the
+completions follow, so the split refuses the row
+([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)); store the prompt up to the tool reply
+before that turn and open each completion with it. KTO's rows, which TRL tokenizes, start the completion where the
+prompt's ids and the whole row's part, so that turn trains with each completion and TRL warns once.
 
 ## RL chat template
 
