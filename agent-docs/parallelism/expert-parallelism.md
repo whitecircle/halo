@@ -189,12 +189,12 @@ The recipe pins the per-expert loop for its own ep16; at ep8 grouped GEMM is fas
 
 EP patching and gradient sync are automatic. Programmatically, pass
 `parallelism_config=ParallelismConfig(ep_size=8)`; `trainer.save_model()` gathers expert slices, and
-`trainer.cleanup_ep()` destroys DeepEP buffers before exit.
+`trainer.cleanup_ep()` destroys DeepEP buffers (MoK's workspaces under `moe_backend: mok`) before exit.
 
 ## Configuration
 
 The EP flags (`expert_parallel_size`, `ep_scope`, `nvlink_domain_size`, `use_grouped_gemm`,
-`ep_buffer_backend`, the `fp32_*` masters, `fp32_grad_reduce`) and their defaults:
+`ep_buffer_backend`, `moe_backend`, the `fp32_*` masters, `fp32_grad_reduce`) and their defaults:
 [Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig);
 `save_sharded_ep`:
 [checkpoint flags](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags).
@@ -692,8 +692,9 @@ each of them ([Per-family EP restrictions](#per-family-ep-restrictions)). Matrix
 restrictions. A `ep_group_size > 1` run on a dense model or a MoE with no family spec is refused at load,
 before the process groups (`reject_ep_without_family`), and one that still patches zero MoE layers raises.
 
-**Axis combinations.** EP composes with one of TP, CP, ETP or PP; the allowlist and the topology rules
-on top of it: [Supported combinations](README.md#supported-combinations).
+**Axis combinations.** EP composes with one of TP, CP, ETP or PP, and with none of them under
+`moe_backend: mok`; the allowlist and the topology rules on top of it:
+[Supported combinations](README.md#supported-combinations).
 
 **Kernel warm-up.** GptOss's expert-bias gradient is one cuBLAS GEMM contracting over the receive, whose kernel cuBLAS
 picks by the receive's length, so the [warm-up](#kernels) runs it at its own receive sizes only and a rank can still
@@ -727,7 +728,7 @@ the training scripts seed it. A Python-API run that seeds ranks differently trai
 | `use_liger_kernel` | supported. `swiglu`/`geglu` default off only for an **upstream** applier, whose expert-FFN swap the EP layers replace (an explicit `liger_kernel_config` request is honored but inert there). A toolkit spec patches the dense and shared-expert MLPs, which the EP layers adopt unchanged, so its fused GLU stays on. RMSNorm, RoPE and CE/FLCE are unaffected by EP | `halo/model_loading/liger/dispatch.py` |
 | `moe_balancing` | `aux_loss` is inert on families whose EP layer severs the aux path (warned); `bias_update` raises where nothing carries the bias, and also where the family has no checkpoint slot to export it (Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE — `bias_update_transient` is the trainer-only opt-in there, and its bias reaches no export); both bias modes are downgraded to `none` under on-policy weight-sync RL | `callbacks/balancing.py` |
 | `full_determinism` | supported within one NVLink domain ([Determinism](#determinism)); rejected for an EP group spanning domains | `parallelism_rules.py` |
-| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP | — |
+| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP; `moe_backend: mok` alone refuses every low-precision recipe on the experts but MXFP8 forward and backward ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | `_reject_mok` |
 
 ## Troubleshooting
 

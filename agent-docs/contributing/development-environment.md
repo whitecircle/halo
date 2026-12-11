@@ -21,9 +21,10 @@ Python is pinned to 3.12 (`requires-python = ">=3.12,<3.13"`), the image's inter
 resolves `torch 2.11.0+cu130`, `transformers`, `trl`, `accelerate`, `peft`, `datasets`, `ray`, and
 `halo` editable, enough for Pylance across the tree.
 
-It does not resolve `flash_attn`, `deep_ep` or `deep_gemm`, which the `Dockerfile` installs outside
+It does not resolve `flash_attn`, `deep_ep`, `deep_gemm` or `mok`, which the `Dockerfile` installs outside
 `[project.dependencies]`. Blackwell takes FA2 from the NGC base and FA4 from a prebuilt wheel, Hopper
-source-builds FA2 and FA3, DeepEP is source-built in both, and DeepGEMM only in the Blackwell image.
+source-builds FA2 and FA3, DeepEP is source-built in both, and DeepGEMM and Mixture-of-Kittens only in the
+Blackwell image.
 Navigation elsewhere is unaffected because they are imported behind optional-dependency guards. vLLM
 and SGLang are never imported into the training env: each runs in its own container, reached over HTTP
 and the weight-sync clients (`halo/weight_sync/`).

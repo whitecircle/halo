@@ -97,6 +97,9 @@ different collective (a **collective mismatch**), raised, or is still compiling 
   [Expert Parallelism](../../agent-docs/parallelism/expert-parallelism.md#single-domain-multi-group-ep-races-and-hangs).
 - Import, GIN, OOM-masquerading-as-launch-failure and EFA payload faults:
   [Troubleshooting → DeepEP](../../agent-docs/reference/troubleshooting.md#deepep-build--runtime-faults).
+- Under `moe_backend: mok` no DeepEP runs: a `moe_backend='mok' …` error at startup, at load or mid-run (a
+  forward past the buffers it sized) has its row in
+  [Troubleshooting](../../agent-docs/reference/troubleshooting.md).
 
 ### NCCL timeout (watchdog fires after a stall)
 
@@ -121,8 +124,8 @@ different collective (a **collective mismatch**), raised, or is still compiling 
 - CPU stalls (dataloader/tokenize): `python scripts/profiling/py_spy_diag.py record --duration 30`
   → per-rank flame SVGs (in-script equivalent: `record_flamegraphs`).
 - Operator/kernel picture: `enable_torch_profiler: true` (`TorchProfilerCallback`) → Chrome trace;
-  the EP phases are labeled ranges (`ep.dispatch` / `ep.expert_compute` / `ep.combine`, plus
-  `grad_sync.reduce_bucketed`), so each phase reads directly off the Perfetto timeline. `ep.combine`
+  the EP phases are labeled ranges (`ep.dispatch` / `ep.expert_compute` / `ep.combine`, one `ep.mok` under
+  `moe_backend: mok`, plus `grad_sync.reduce_bucketed`), so each phase reads directly off the Perfetto timeline. `ep.combine`
   includes the wait for the rank with the most rows, which is most of it at ep8 on uniform token ids
   ([Throughput Benchmarks → Where the EP step's time goes](../../agent-docs/optimization/throughput-benchmarks.md#where-the-ep-steps-time-goes)).
   `trace_report.py` turns the trace into TraceLens workbooks (gpu_timeline compute/comm/idle split,

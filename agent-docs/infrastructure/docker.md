@@ -125,12 +125,13 @@ docker run -d --rm --name <job> \
 | `flash-linear-attention` 0.6.0 + `causal-conv1d` 1.6.2.post1, built at `uv.lock`'s pins (FLA's Blackwell state-kernel restriction and its Hopper gated-backward refusal: [Qwen3.5](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) | Yes | Yes |
 | FlashAdamW (`flashoptim==0.1.4`) | Yes | Yes |
 | DeepGEMM (2.8.2, commit `5081f85`; native fp8/fp4 grouped MoE GEMM behind `lowp_backend: native`; JIT-compiles at runtime) | No | Yes |
-| Mixture-of-Kittens (commit `f3a8bd2`, the fused MoE kernels behind `moe_backend: mok`) | No | Yes |
+| Mixture-of-Kittens (commit `f3a8bd2`, the fused MoE kernels behind `moe_backend: mok`; SM103 code only, so B300 and not B200; the published images of 1.3.1 and earlier do not carry it) | No | Yes |
 | Gigatoken tokenizer backend (`gigatoken` 0.9.x, `tokenizer_backend: gigatoken`) | Yes | Yes |
 | uv 0.10.x, AWS CLI v2, bubblewrap (Claude Code via `INSTALL_CLAUDE_CODE=1`, off by default) | Yes | Yes |
 
 `TARGET_GPU` writes the build's CUDA arch list to `/etc/cuda_arch`: `9.0` for Hopper, `10.0+PTX` for
-Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`.
+Blackwell (one image serves SM100 and SM103). Each source build exports it as `TORCH_CUDA_ARCH_LIST`, except
+Mixture-of-Kittens, which `MOK_ARCH` builds for SM103 alone.
 The image's `ENV` keeps the base's `TORCH_CUDA_ARCH_LIST=7.5 8.0 8.6 9.0 10.0 12.0+PTX`, which a bare
 `docker run ... python` and a `bash -lc` job see: `.bashrc` re-exports `/etc/cuda_arch` only in an
 interactive shell. DeepEP overrides it ([DeepEP](deepep.md) explains why that list
@@ -173,7 +174,8 @@ release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `A
   (a raw build without the stamps labels the revision `dev` and leaves the date empty), so
   `docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' halo:blackwell`
   names the commit an image carries.
-- **Every upstream clone is pinned** to a commit or tag: DeepEP `af9a040`; Blackwell's DeepGEMM `5081f85`;
+- **Every upstream clone is pinned** to a commit or tag: DeepEP `af9a040`; Blackwell's DeepGEMM `5081f85` and
+  Mixture-of-Kittens `f3a8bd2`;
   Hopper's FA2 `v2.8.3.post1` and FA3 at the `main` commit `c46b8144` (no FA3 release supports CUDA 13);
   `aws-ofi-nccl` at the commit the EFA script pins, configured `--disable-tests` (its tests need `mpi.h`);
   `gdrcopy` at `GDRCOPY_COMMIT`. Blackwell's FA2 comes from `BASE_IMAGE` (default

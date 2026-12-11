@@ -74,6 +74,9 @@ Inside an allowed set, `reject_invalid_composition` checks the layout against th
   exactly one ETP group per domain; multi-group EP+ETP across domains is refused, since expert TP keeps
   the deferred replica average off (`_reject_expert_tp`,
   [ETP validation rules](expert-tensor-parallelism.md#validation-rules)).
+- **`moe_backend: mok`** takes pure EP alone: TP, ETP, CP and PP are refused beside it, `expert_parallel_size`
+  is 1, 4 or 8 with each EP group node-local, and the single-domain rule above holds (`_reject_mok`,
+  [Mixture-of-Kittens backend](expert-parallelism.md#mixture-of-kittens-backend)).
 - **HSDP** composes with pure DP and CP only (`_reject_hsdp`); the FSDP shaping knobs carry per-axis
   rules (`_reject_fsdp_settings`, [Data Parallelism → Limitations](data-parallelism.md#limitations)).
 - **Model shape.** `reject_unsupported_model` reads `config.json` before any weight: `num_experts`

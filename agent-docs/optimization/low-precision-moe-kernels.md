@@ -123,7 +123,7 @@ It is never auto-selected. With `lowp_backend: native` (under `moe_backend: mok`
 
     Gradients are the precision-sensitive path in the low-bit training literature (NVFP4 applies stochastic rounding to gradients only, [arXiv 2509.25149](https://arxiv.org/abs/2509.25149)), so the fp8 backward is opt-in. Both kernels take e4m3 only; DeepGEMM has no e5m2 operand.
 
-The native path requires the `deep_gemm` wheel, built into the **Blackwell** image only (its kernels are the SM100 block-scaled grouped ones). The load refuses `lowp_backend: native` wherever `deep_gemm` is not installed, the Hopper image included; the check is on the package, not the GPU. It also refuses a `deep_gemm` older than 2.8.2, or one whose version does not read as dotted integers. A repository mounted into an earlier Blackwell image finds such a build: that build leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast differently, so rebuild the image with `make build-blackwell`. Expert TP is refused with it at config time, and FSDP2-managed experts (`ep_size: 1`) are cast every call, as on the simulated path. DeepGEMM officially targets SM90 (Hopper) and SM100 (B200/GB200), and JIT-compiles for the device's own family target: `sm_100f` on a B200, `sm_103f` on a **B300**.
+The native path requires the `deep_gemm` wheel, built into the **Blackwell** image only (its kernels are the SM100 block-scaled grouped ones). Each EP layer refuses `lowp_backend: native` at load wherever `deep_gemm` is not installed, the Hopper image included, unless `moe_backend: mok` computes its experts; the check is on the package, not the GPU. It also refuses a `deep_gemm` older than 2.8.2, or one whose version does not read as dotted integers. A repository mounted into an earlier Blackwell image finds such a build: that build leaves part of the fp8 weight gradient unwritten and rounds the MXFP4 cast differently, so rebuild the image with `make build-blackwell`. Expert TP is refused with it at config time, and FSDP2-managed experts (`ep_size: 1`) are cast every call, as on the simulated path. DeepGEMM officially targets SM90 (Hopper) and SM100 (B200/GB200), and JIT-compiles for the device's own family target: `sm_100f` on a B200, `sm_103f` on a **B300**.
 
 ## Frozen expert banks
 
@@ -351,6 +351,8 @@ These are refused at config or load time:
 
 - any trainer but SFT and teacher distillation, which quantizes only the student ([QAD](../training-methods/distillation/teacher-distillation.md#quantization-aware-distillation));
 - `lowp_backend: native` on any trainer but SFT, as no test trains another on DeepGEMM's kernels;
+- under `moe_backend: mok`, any recipe on the experts but MXFP8 forward and backward, the one above
+  ([Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend));
 - a `quantization_config` (QLoRA/bitsandbytes, whose weights are not plain `nn.Linear`);
 - `fp16: true` masters;
 - both `lowp_apply_dense_mlp` and `lowp_apply_moe_experts` false, which would apply low precision to nothing;

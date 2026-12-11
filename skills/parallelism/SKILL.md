@@ -7,7 +7,7 @@ description: >-
   EP/CP/TP/ETP/PP, DDP/FSDP/HSDP); sets or asks about --expert_parallel_size /
   --context_parallel_size / --tensor_parallel_size / --expert_tensor_parallel_size /
   --pipeline_parallel_size / --pipeline_split / --pipeline_schedule / ep_scope / ep_size /
-  cp_size / tp_size / expert_tp_size / pp_size / nvlink_domain_size; asks "which parallelism
+  cp_size / tp_size / expert_tp_size / pp_size / nvlink_domain_size / moe_backend; asks "which parallelism
   for this MoE / dense model / seq len / 8-GPU node / multi-node" or how to compute
   data_parallel_size; or hits a parallelism error/hang (DeepEP combine deadlock,
   NCCL hang, "must divide", "node-local", "not supported", ep4 "DeepEP dispatch groups" rejection,
@@ -105,6 +105,10 @@ On two 8-GPU nodes (world 16, domain 8) `pp_size=2` gives `dp_size` 8, `pp_size=
   [Trainer Compatibility](../../agent-docs/reference/trainer-architecture.md#trainer-compatibility).
 - HSDP or an FSDP shaping knob outside its modes —
   [Data Parallelism → Limitations](../../agent-docs/parallelism/data-parallelism.md#limitations).
+- `moe_backend: mok` with any axis but EP, at an `expert_parallel_size` other than 1, 4 or 8, across NVLink
+  domains, or with several EP groups in a single-domain job (it also needs Qwen3 or Qwen3.5/3.6 MoE, B300 and a
+  Blackwell image built with it) —
+  [Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend).
 - LoRA with TP, expert LoRA with ETP, offline GRPO adapters under CP —
   [TP](../../agent-docs/parallelism/tensor-parallelism.md#limitations),
   [ETP](../../agent-docs/parallelism/expert-tensor-parallelism.md#limitations),

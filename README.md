@@ -417,7 +417,9 @@ Halo has these built in. Most apply by default where supported; QAT, the Muon an
 
 - **Attention and kernels.** Flash Attention 4 on Blackwell, FA3 on Hopper, FA2 on Ampere and Ada, Liger fused
   CE/SwiGLU/RMSNorm (Qwen3 MoE, GLM-4.7-Flash, GPT-OSS, Gemma 4, Nemotron-H, Inkling 2 and Muse Spark take torch's fused RMSNorm instead),
-  fused GLU kernels, and Grouped GEMM for MoE expert compute.
+  fused GLU kernels, and Grouped GEMM for MoE expert compute. On B300, Qwen3 and Qwen3.5/3.6 MoE can run their
+  expert exchange and experts on Mixture-of-Kittens' fused kernels instead (`moe_backend: mok`, opt-in,
+  [Mixture-of-Kittens backend](agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
 
 - **Family kernels.** GLM-5 Next's DSA attention on Blackwell and Hopper (`HALO_DSA_MATMUL`) and the hyper-connections
   of GLM-5 Next and DeepSeek-V4 (`HALO_HC_KERNELS`) run on dedicated kernels
@@ -436,7 +438,8 @@ Halo has these built in. Most apply by default where supported; QAT, the Muon an
   state in 6 bytes/parameter instead of 12 with FP32 master weights and moments, plus the 2-byte bf16
   working copy. Muon and FlashAdamW are also
   supported. FP8/FP4 QAT runs on MoE experts and dense MLPs through a fake-quantization path, with opt-in
-  native DeepGEMM expert kernels; `quantize-to-lowp` writes block-scaled mxfp8/mxfp4/nvfp4 weights.
+  native expert kernels from DeepGEMM, or from Mixture-of-Kittens in MXFP8; `quantize-to-lowp` writes
+  block-scaled mxfp8/mxfp4/nvfp4 weights.
 
 - **Memory and PEFT.** Padding-free packing with `cu_seq_lens`, SFT tree packing, LoRA, and QLoRA. The
   [Qwen3-4B QLoRA example](examples/sft/qwen3/qwen3-4b-ultrachat-qlora.yaml) peaks at 7.9 GiB (batch 1, 4k)
@@ -479,6 +482,8 @@ Halo builds on a lot of great open-source work, in particular:
 - **[DeepEP](https://github.com/deepseek-ai/DeepEP)** and **[DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)**
   by DeepSeek-AI: expert communication and grouped GEMM. Halo's aux-loss-free router balancing also
   follows the approach introduced with DeepSeek-V3.
+- **[Mixture-of-Kittens](https://github.com/cursor/mixture-of-kittens)**: the fused MoE kernels behind the
+  opt-in `moe_backend: mok`.
 - **[Flash Attention](https://github.com/Dao-AILab/flash-attention)** by Tri Dao and contributors:
   FA2, FA3, and FA4.
 - **[vLLM](https://github.com/vllm-project/vllm)**: the rollout/serving engine behind online and
