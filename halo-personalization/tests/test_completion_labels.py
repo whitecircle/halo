@@ -13,7 +13,6 @@ from halo_pers.tree.gd import GD_ASSISTANT_TEMPLATE, GD_MAX_LENGTH, completion_l
 
 
 def test_completion_label_ids_matches_halo_padded_span():
-    import sys  # noqa: PLC0415
     import types  # noqa: PLC0415
 
     # CPU-only hosts: skip hub-kernel re-decoration (needs CUDA); completion spans do not use hub kernels.
