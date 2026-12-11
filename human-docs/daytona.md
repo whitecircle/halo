@@ -57,9 +57,13 @@ runs 200 at once. Prefetch rolls out the next training round beside it, 24
 episodes a rank (`gradient_accumulation_steps: 24`), so up to 296 episodes run
 at once, each using at most one sandbox at a time. Each sandbox has the default
 `daytona-medium` size of 2 vCPUs and 4 GiB, so 296 sandboxes need 592 vCPUs and
-1,184 GiB. Past the quota, a create fails and its episode is voided. Lower
-`max_concurrent_rollouts` together with `eval_rollout_batch_size`, since the
-trainer refuses an eval round larger than the cap, or raise the quota.
+1,184 GiB. Past the quota, a create fails and its episode is voided.
+
+If your quota is smaller, raise it, or lower `max_concurrent_rollouts` together
+with `eval_rollout_batch_size`, since the trainer refuses an eval round larger
+than the cap. A cap below a rank's Ray actor count is raised to that count. The
+recipe's `rollout_actor_budget: 128` gives each of the four ranks 32 actors, so
+for a cap under 32 lower the budget too.
 
 To change the snapshot or the timeouts, set `sandbox_backend: daytona` and
 `sandbox_options` under `environment_kwargs`
