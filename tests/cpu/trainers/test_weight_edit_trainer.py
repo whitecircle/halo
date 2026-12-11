@@ -117,6 +117,27 @@ def test_a_rising_score_keeps_every_nudge(trainer, monkeypatch):
     assert all(not torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
 
 
+def test_an_undo_restores_the_last_kept_nudge_not_the_start(trainer, monkeypatch):
+    start = _snapshot(trainer)
+    scored = []
+    scores = iter([0.0, 1.0, 0.5])
+
+    def record():
+        scored.append(_snapshot(trainer))
+        return next(scores)
+
+    monkeypatch.setattr(trainer, "resolve_reward", record)
+    trainer.steps = 2
+    result = trainer.train()
+
+    after_keep, during_undone = scored[1], scored[2]
+    assert [entry["kept"] for entry in result["history"]] == [True, False]
+    assert result["final_score"] == 1.0
+    assert not _unchanged(trainer, start)
+    assert not _unchanged(trainer, during_undone)
+    assert _unchanged(trainer, after_keep)
+
+
 @pytest.mark.parametrize(
     "call",
     [lambda t: t.train("checkpoint-10"), lambda t: t.train(None, "extra"), lambda t: t.train(trial=None)],
