@@ -10,7 +10,7 @@ import torch
 from transformers import Trainer
 
 from halo.log import info_logger
-from halo.runtime.ranks import is_multi_rank_run
+from halo.runtime.ranks import is_multi_rank_run, launcher_global_world_size
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 
 logger = info_logger(__name__)
@@ -70,7 +70,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 f"(got resume_from_checkpoint={resume_from_checkpoint!r}, {len(args)} positional and "
                 f"{sorted(kwargs)} keyword arguments)."
             )
-        if is_multi_rank_run():
+        # torchrun sets WORLD_SIZE before any process group exists, and this trainer never starts one.
+        if is_multi_rank_run() or launcher_global_world_size() > 1:
             raise RuntimeError("WeightEditTrainer runs on one process; launch it with python, not torchrun.")
         run_start = time.perf_counter()
         start_score = self._checked_reward()
