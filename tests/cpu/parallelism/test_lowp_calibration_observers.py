@@ -182,7 +182,7 @@ def test_two_ranks_statistics_combine_to_one_ranks(family):
 
 def test_reduce_on_one_process_returns_every_site():
     tokens = _tokens()
-    dense = LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4")
+    dense = LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4", "nvfp4")
     holder = _Holder(_layer(1, 1, 0), dense)
     x = torch.randn(2, 5, 32)
     with observed_inputs(holder) as observed:
@@ -207,7 +207,7 @@ def test_the_kernel_warm_up_is_not_observed():
 
 
 def test_observers_detach_on_exit_and_on_error():
-    dense = LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4")
+    dense = LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4", "nvfp4")
     holder = _Holder(_layer(1, 1, 0), dense)
     with pytest.raises(RuntimeError, match="mid-pass"), observed_inputs(holder):
         assert holder.mlp._expert_input_observer is not None and len(dense._forward_pre_hooks) == 1
@@ -459,7 +459,7 @@ class _StubTrainer:
         self.parallelism_config = SimpleNamespace(lowp=lowp, data_parallel_size=1, mode_string=None)
         self.args = SimpleNamespace(per_device_eval_batch_size=batch, max_length=64)
         self.train_dataset = _rows(rows)
-        self.model = _Holder(nn.Identity(), LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4"))
+        self.model = _Holder(nn.Identity(), LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4", "nvfp4"))
         self.evaluated = []
 
     def get_eval_dataloader(self, dataset):
