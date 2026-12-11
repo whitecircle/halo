@@ -104,9 +104,13 @@ reasoning step on, from the base. It keeps the thinking curriculum's caps and le
 submission at 0.2, and its per-level prices (0.005, 0.004, 0.003 per 1,000 tokens) fall with the cap. No turn sees an
 earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what later turns need, past turns render without
 the empty think block (`preserve_thinking: false`, [RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)),
-and the judge reads `notes-thinking.txt` as its context. `qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml` is
-the same recipe on the dense Qwen3.8-27B, with its own [effort template](../../../reasoning.md#effort-templates) and
-`episode_timeout: 5400`.
+and the judge reads `notes-thinking.txt` as its context.
+
+`qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml` keeps the 35B recipe's economy on the dense Qwen3.8-27B,
+with its own [effort template](../../../reasoning.md#effort-templates), and sizes the run apart. Its
+`max_concurrent_rollouts: 16` runs a rank's 48 train rows 16 at a time, where the 35B recipe's 96 runs them at once,
+and its eval round is 16 rows a rank. Its packing bins hold 32,768 tokens, and its timeouts are
+`request_timeout: 2000` and `episode_timeout: 5400`.
 
 Every notes recipe grades with `stop_on_first_failure: true`, since grading a wrong program to the end would use the
 [grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`, which a
