@@ -116,7 +116,7 @@ without a judge.
 
 ### Cap context
 
-Where the engine closes reasoning at a one-token marker (Qwen3.6 and Gemma 4 on vLLM), a turn whose reasoning
+Where the engine closes reasoning at a one-token marker (Qwen3.6, Qwen3.8-27B and Gemma 4 on vLLM), a turn whose reasoning
 reaches the run's reasoning cap is marked for the judge. Each recipe's `context` states what the policy sees of its
 earlier reasoning (`carry_reasoning`) and of its turn limits.
 

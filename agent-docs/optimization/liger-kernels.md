@@ -39,7 +39,7 @@ and a dash is left unfused, with the reason.
 | Muse Glimmer | `muse_glimmer`, `muse_glimmer_text` | — no GPU row has compared upstream's swap of the `1 + w` norms with the eager forward | — not compared either | — not compared either | ✅ | — no `*ForCausalLM`; the composite's head scales and softcaps |
 | GLM-4.7-Flash | `glm4_moe_lite` | ✅ torch's fused `F.rms_norm` in the llama casting mode (`rms_norm_kernel="native"`) | ✅ | — dual interleave/plain MLA | ✅ | ✅ **default** |
 | Laguna | `laguna` | ✅ | ✅ | — half-width on full-attention layers, full on sliding | ✅ | ✅ |
-| Qwen3.8-Flash-Next | `qwen4_exp_text` (the `qwen4_exp` wrapper resolves here) | — one class also runs the hyper-connection norms grouped per stream | — the EP layer owns the experts; the shared expert stays eager | — interleaved mrope | ✅ | ✅ text-only; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
+| Qwen3.8-Flash-Next, Qwen4 | `qwen4_exp_text`, `qwen4_moe_text` (the `qwen4_exp` and `qwen4_moe` wrappers resolve here) | — one class also runs the hyper-connection norms grouped per stream | — the EP layer owns the experts; the shared expert stays eager | — interleaved mrope | ✅ | ✅ text-only; [forced off under the wrapper](#fused-loss-under-a-multimodal-wrapper) |
 | Nemotron-H | `nemotron_h` (the `nemotron_h_omni` composite resolves here) | ✅ torch's fused `F.rms_norm` in the Gemma casting mode (`rms_norm_kernel="native"`); not `NemotronHRMSNormGated`, grouped per Mamba group | — no gate half on the experts or `NemotronHMLP` | — its attention takes no rotary | ✅ | ✅ **default**, text-only; [forced off under the composite](#fused-loss-under-a-multimodal-wrapper) |
 | GLM-5.3-Flash | `glm5_next`, `glm5_next_text` | ✅ the two plain norms **+ the GDN gated norm** (fla) | — clamped at `swiglu_limit` | — NoPE text tower | ✅ | — no `*ForCausalLM`; the `*ForConditionalGeneration` head adds the router aux loss after the projection |
 | Inkling | `inkling_text`, `inkling_mm_model` | ✅ | — trained `global_scale` on the MLP output | — no rotary (learned relative bias) | ✅ | — head divides by `logits_mup_width_multiplier` and truncates to `unpadded_vocab_size` |
@@ -107,12 +107,12 @@ One fused head serves the roster. Every family declaring a fused loss installs t
 declares ([Adding a Model](../models/adding-a-model.md#declare-the-head-transform)): a logit scale (Cohere's
 `logit_scale`) folds onto the hidden states. It refuses the shapes it cannot reproduce: a softcap or a vocabulary
 cut, an `lm_head` bias, and `output_router_logits` on a family whose head adds the router aux loss *after* the
-projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, which declare `router_aux_loss_in_head`).
+projection the fused loss replaces (DeepSeek-V4, Laguna, Qwen3.8-Flash-Next and Qwen4, which declare `router_aux_loss_in_head`).
 A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
 a log-softmax over them runs in the dtype it does unfused.
 
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
-`bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
+`bias_update_transient` on Qwen3.8-Flash-Next and Qwen4, which have no bias slot. A head that only
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
 reach the output as they do unfused.
 

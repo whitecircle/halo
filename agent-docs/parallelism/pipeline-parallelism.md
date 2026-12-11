@@ -346,8 +346,8 @@ rank.
   config validation warns about.
 - Turn GC off where memory allows, dense or with EP. Under `1f1b` the first stage holds up to `pp_size`
   microbatches over its share of the layers, as much as accumulating over the same microbatches without
-  PP. TRL's `SFTConfig` turns `gradient_checkpointing` on by default; both shipped recipes set
-  it off ([Measured throughput](#measured-throughput)).
+  PP. TRL's `SFTConfig` turns `gradient_checkpointing` on by default; the Qwen3-8B and gpt-oss recipes
+  set it off ([Measured throughput](#measured-throughput)).
 
 ## Measured throughput
 

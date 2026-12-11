@@ -47,7 +47,7 @@ setup), GitGuardian and CodeRabbit report on every PR from outside `.github/work
 
 Blocking is the `main` ruleset's **required status checks** (`ruff`, `actionlint`, `build`); a red check
 outside that set still lets a PR merge. `conventions` and `sensitive-label` block
-once a repo admin adds them to the set and creates the `sensitive` label.
+once a repo admin adds them to the set.
 
 `.pre-commit-config.yaml` mirrors the ruff gates on the host at commit time, plus whitespace fixers and
 a 1 MB file-size cap (optional: `pipx install pre-commit`, then `pre-commit install`).

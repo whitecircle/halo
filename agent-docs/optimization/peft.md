@@ -128,7 +128,7 @@ Qwen3) drops out of the injection with that warning, so the run trains the targe
 |---|---|---|
 | SFT | `2e-6` – `2e-5` | `1e-4` |
 | SMPO / DPO | `5e-7` – `5e-6` | `5e-7` (the two shipped DPO LoRA recipes) |
-| GRPO | `1e-6` – `5e-6` | `3e-6` (the shipped LoRA code-contests recipes under `examples/grpo/environmental/`; the two Inkling 2 exam-QA LoRA recipes run `2e-5`) |
+| GRPO | `1e-6` – `5e-6` | `3e-6` (the shipped LoRA code-contests recipes under `examples/grpo/environmental/`; the two Inkling 2 exam-QA LoRA recipes run `2e-5`, the Qwen4 and Muse Spark LoRA recipes `1e-5`) |
 
 The effective-batch formula is unchanged by LoRA — see
 [SFT](../training-methods/sft.md#learning-rate-and-global-batch-size).

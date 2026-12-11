@@ -14,7 +14,7 @@ A tool script parses its flags and calls its driver in `halo/`, which holds the 
 
 Six kinds of script keep their logic. A training script assembles its run around the trainer, its driver. The two Gradio playgrounds are the app. `nvlink_health.py` and the `scripts/docs/` checks import no `halo` module, so they run on the bare host. `trace_report.py` hands its traces to TraceLens's report generators. `benchmark_dsa_attention.py` holds its own timing harness around the kernel it measures (`halo/models/attention/masked_matmul.py`). `create_whitecircle_policies.py` and `prepare_baxbench_prompts.py` define their logic in the script.
 
-Importing `halo` sets the root logger to WARNING and adds a stdout handler when the root has none (`halo/log.py`). A script's own logging setup runs when the script runs, not at import: a tool's `main()` calls `configure_cli_logging`, the three async CLIs through `run_async_cli`, and a training script calls `configure_training_logging` as it parses its arguments; `regrade_trajectories.py` and the two Gradio apps leave the WARNING root.
+Importing `halo` sets the root logger to WARNING and adds a stdout handler when the root has none (`halo/log.py`). A script's own logging setup runs when the script runs, not at import: a tool's `main()` calls `configure_cli_logging`, the three async CLIs through `run_async_cli`, and a training script calls `configure_training_logging` as it parses its arguments; `regrade_trajectories.py`, `benchmark_dsa_attention.py`, `create_whitecircle_policies.py` and the two Gradio apps leave the WARNING root.
 
 The `scripts.*` flag helpers are the shared flag surfaces:
 
