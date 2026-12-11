@@ -277,7 +277,7 @@ one server and has no such field. Both engines take the join's `rank_offset` and
 into the weights. SGLang takes each version in the request body or from `rollout_adapter_dir`, a directory the trainer
 and every server mount at the same path. vLLM loads it only from `rollout_adapter_dir` and serves an adapter only for
 Inkling 2 and Inkling-2-Mini (`adapter_sync_backends` on the family spec), on the shared Inkling 2 image.
-Mini takes attention adapters only. Its [3- and 16-step single-B200 integration runs](../models/inkling2.md#inkling-2-mini) passed.
+Mini takes attention adapters only.
 
 - **First sync.** The base goes out as above, adapters left out (`fold_adapters=False`), then the adapter loads. A
   restarted trainer first retires the `halo-adapter-*` versions its predecessor left on the engines and removes every
@@ -352,6 +352,9 @@ Mini takes attention adapters only. Its [3- and 16-step single-B200 integration 
   name outside `halo-adapter-*`; one loaded after the preflight is not counted. vLLM lists every registered adapter
   and `--max-cpu-loras` sizes a cache it refills from an adapter's directory, so adapters registered there are not
   counted.
+- **Repeat scores.** On the Inkling 2 vLLM tag, set `VLLM_TUNED_CONFIG_FOLDER` to a directory mounted in the server
+  container. Put the GPU's `<GPU>_SHRINK.json` LoRA kernel table there, for example `NVIDIA_B200_SHRINK.json` on B200,
+  and set its `split_k` entries to `1` to make the shrink reduction use a single partition.
 - **Cost.** On Qwen3.5-35B-A3B, SGLang 0.5.22 decoded 2.6% slower with `--enable-lora` and no adapter against a warm
   base, and 3.0 to 4.6% slower with an adapter selected; vLLM missed the 5% bar, so it serves an adapter only where
   no merged push exists (Inkling 2 and Mini).

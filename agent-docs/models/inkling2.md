@@ -182,17 +182,7 @@ make train-inkling2-mini       # attention LoRA at EP1 on GPU 0
 
 `INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES` override those separate devices on the corresponding target. The release and adapter directories, server port and shared mount follow [Rollouts](#rollouts). The B300 results in [Measured](#measured) cover Small only.
 
-A synthetic integration run at Halo `b50c532` shared one B200 between the EP1 trainer and the vLLM server. The server used the shared Inkling 2 build, based on upstream digest `sha256:7a46a81f0539b4a1b407fe2c29abbe0b130eeee4e4597f4ed357863af9e36086`. The rank-16 adapter targeted only `k_proj` on looped layers 6–17. On the fixed row's 20 scored tokens, the zero adapter reproduced the base server scores exactly and the trainer/server mean absolute log-prob gap was 0.120 nats per token. All three trained updates changed the served scores.
-
-| Step | Step wall time | Adapter sync | Trainer shift from step 0 | Server shift from step 0 |
-|---:|---:|---:|---:|---:|
-| 1 | 84.0 s | 0.562 s | 0.069 nats/token | 0.093 nats/token |
-| 2 | 27.2 s | 0.563 s | 0.042 nats/token | 0.112 nats/token |
-| 3 | 27.6 s | 0.554 s | 0.094 nats/token | 0.228 nats/token |
-
-A repeat test at the same commit and digest used the saved adapter that failed an earlier score check. The largest mean gap between 16 identical requests was 0.0395 nats per token with the default LoRA reduction and 0 with a single-partition shrink kernel (`split_k=1`).
-
-A fresh synthetic 16-step run at the same commit and digest used that opt-in shrink setting and four prompt groups per optimizer step. The zero adapter again reproduced the base server's scores exactly, with a trainer/server gap of 0.120 nats per token. All 16 trained adapter publications changed the served scores, and repeated requests agreed at every publication. Syncs took 0.527–0.587 s. The first optimizer step took 86.4 s, and the remaining steps took 21.4–29.4 s. EP2 adapter sync over frozen quantized experts has not run.
+Mini EP2 adapter sync over frozen quantized experts has not run.
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 

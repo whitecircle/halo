@@ -383,6 +383,7 @@ up-vllm-inkling2: ## download INKLING2_MODEL (Small by default) into INKLING2_DI
 	  VLLM_EXTRA_ARGS="--quantization inkling2 --max-model-len 16384 $(INKLING2_LORA_ARGS)" \
 	  docker compose -f docker-compose.vllm.yml up -d vllm-server
 
+INKLING2_SERVE_COMMAND = make up-vllm-inkling2 INKLING2_LORA=$(INKLING2_LORA)
 train-inkling2: EXTRA_DOCKER_ENV = -e CUDA_VISIBLE_DEVICES=$(INKLING2_TRAINER_DEVICES)
 train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at VLLM_SERVER_URL, on INKLING2_TRAINER_DEVICES (0,1); INKLING2_LORA=attention|expert
 	$(if $(and $(filter file,$(origin INKLING2_ADAPTER_DIR)),$(filter-out http://localhost:$(VLLM_PORT),$(VLLM_SERVER_URL))),$(error \
@@ -390,8 +391,8 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 	  INKLING2_ADAPTER_DIR defaults to, and the trainer's first sync deletes every halo-adapter-* directory in the one it \
 	  publishes into: for a server on this host pass its VLLM_PORT and leave VLLM_SERVER_URL unset, for any other pass \
 	  the INKLING2_ADAPTER_DIR its up-vllm-inkling2 was given))
-	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No Inkling 2 server at $(VLLM_SERVER_URL): make \
-	  up-vllm-inkling2 INKLING2_LORA=$(INKLING2_LORA) (it takes ~5 minutes to load)"; exit 1; }
+	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No Inkling 2 server at $(VLLM_SERVER_URL): \
+	  $(INKLING2_SERVE_COMMAND) (it takes ~5 minutes to load)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "halo launch grpo/environmental $(INKLING2_CONFIG) \
 	  --nproc $(call device_count,$(INKLING2_TRAINER_DEVICES)) \
 	  --model_name_or_path=$(INKLING2_DIR) --rollout_adapter_dir=$(INKLING2_ADAPTER_DIR) \
@@ -400,6 +401,7 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 up-vllm-inkling2-mini train-inkling2-mini: INKLING2_MODEL = thinkingmachines/Inkling-2-Mini
 up-vllm-inkling2-mini train-inkling2-mini: INKLING2_LORA_ARGS = --enable-lora --max-loras 2 --max-cpu-loras 4 \
   --max-lora-rank 16 --lora-target-modules qkvr wo_ud
+train-inkling2-mini: INKLING2_SERVE_COMMAND = make up-vllm-inkling2-mini
 train-inkling2-mini: INKLING2_CONFIG = examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora.yaml
 up-vllm-inkling2-mini: up-vllm-inkling2 ## download Mini and serve attention LoRA on INKLING2_SERVER_DEVICES (1), using the shared Inkling 2 image
 train-inkling2-mini: train-inkling2 ## train Mini attention LoRA at EP1 on INKLING2_TRAINER_DEVICES (0)

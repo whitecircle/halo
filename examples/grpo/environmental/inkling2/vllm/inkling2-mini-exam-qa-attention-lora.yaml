@@ -1,6 +1,12 @@
 # Mini attention-adapter environmental GRPO, fixed three passes, EP1 over frozen bf16 experts.
-# Separate server and trainer GPUs: make up-vllm-inkling2-mini (GPU 1), then make train-inkling2-mini (GPU 0).
-# The server uses the shared image from make build-vllm-inkling2.
+# Serve on GPU 1 from the shared image built by make build-vllm-inkling2.
+#   make up-vllm-inkling2-mini   # docker-compose.vllm.yml with --tensor-parallel-size 1 --quantization inkling2
+#     --max-model-len 16384 --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling
+#     --return-tokens-as-token-ids --logprobs-mode processed_logprobs --enable-lora
+#     --max-loras 2 --max-cpu-loras 4 --max-lora-rank 16 --lora-target-modules qkvr wo_ud
+# Train on GPU 0 with make train-inkling2-mini. A direct launch uses the release and adapter directories the server sees.
+#   CUDA_VISIBLE_DEVICES=0 halo launch grpo/environmental <this config> --nproc 1 \
+#     --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
 # agent-docs/models/inkling2.md#inkling-2-mini
 
 model_name_or_path: thinkingmachines/Inkling-2-Mini
@@ -39,13 +45,15 @@ gradient_accumulation_steps: 8
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
 max_train_row_tokens: 1536
+num_train_epochs: 1.0
 learning_rate: 2.0e-05
-lr_scheduler_type: constant
-max_steps: 3
+lr_scheduler_type: cosine
+warmup_steps: 10
 gradient_checkpointing_kwargs:
   use_reentrant: true
 output_dir: checkpoints/env-grpo-inkling2-mini-attention-lora
-save_strategy: "no"
+save_steps: 100
+save_total_limit: 3
 logging_steps: 1
 logging_first_step: true
 log_phase_times: true
