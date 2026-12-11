@@ -162,7 +162,11 @@ def select(run: str = "sft"):
     _need(cks[0] if cks else CKPT / run / "checkpoint-*", "Train first.")
     rows = []
     for ck in cks:
-        a = _evaluate(f"select_{run}/{ck.name}", "eval_val.jsonl", adapter=ck, seeds=(1,), temperature=0)
+        done = REPORTS / f"select_{run}" / ck.name / "result.json"
+        if done.exists():  # already scored in an earlier, interrupted run
+            a = json.loads(done.read_text())["aggregate"]
+        else:
+            a = _evaluate(f"select_{run}/{ck.name}", "eval_val.jsonl", adapter=ck, seeds=(1,), temperature=0)
         c, r = a["constraints"]["constraints_ok"]["mean"], a["relevance"]
         m, g = r["mood_precision"]["mean"], r["gold_overlap"]["mean"]
         rows.append(((c + m + g) / 3, ck.name, c, m, g))
