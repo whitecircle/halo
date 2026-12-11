@@ -280,6 +280,8 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp8"}, "needs no calibration"),
         ({"lowp_precision": "mxfp4"}, "needs no calibration"),
         ({"lowp_precision": "fp4", "lowp_backend": "native"}, "lowp_backend"),
+        ({"lowp_precision": "fp4", "lowp_activation_precision": "bf16"}, "lowp_activation_precision"),
+        ({"lowp_precision": "fp4", "lowp_activation_precision": "fp8"}, "lowp_activation_precision"),
         ({"lowp_precision": "fp4", "tensor_parallel_size": 2}, "tensor_parallel_size"),
         ({"lowp_precision": "fp4", "context_parallel_size": 2}, "context_parallel_size"),
         ({"lowp_precision": "fp4", "expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size"),

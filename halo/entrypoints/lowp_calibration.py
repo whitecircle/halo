@@ -75,6 +75,12 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
         )
     if dist_args.lowp_precision == CALIBRATED_PRECISION:
         reject_non_default_args("A low-precision calibration pass (simulated forward only)", dist_args, "lowp_backend")
+        # The scales are written for a W4A4 engine, so the observed forward must quantize its inputs as W4A4 does.
+        reject_non_default_args(
+            "A low-precision calibration pass (the W4A4 forward its input scales serve)",
+            dist_args,
+            "lowp_activation_precision",
+        )
     reject_non_default_args(
         "A low-precision calibration pass",
         dist_args,
