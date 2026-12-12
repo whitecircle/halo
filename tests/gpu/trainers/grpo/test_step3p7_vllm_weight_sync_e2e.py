@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""Step-3.7 live vLLM weight sync: the served policy must move, and move to the trainer's policy, per weight group.
+"""Step-3.7 live vLLM weight sync: each weight group's push must carry the trainer's move to the served policy.
 
 vLLM 0.32.0's ``step3p5`` loader silently drops names outside the hub namespace, so a sync shipping module-tree names
-returns ``200 OK`` and changes nothing. The served checkpoint fits vLLM: its clamp takes ``swiglu_limits`` of exactly
-7, its image processor a 728/14 tower.
+returns ``200 OK`` and changes nothing. The stacks are compared by the mean log-prob gap over the push-exactness suite's
+token rows, about a thousand positions, so a bf16 routing flip at one of them adds a thousandth of its gap. The served
+checkpoint fits vLLM: its clamp takes ``swiglu_limits`` of exactly 7, its image processor a 728/14 tower.
 
 Prerequisites (the server must own a GPU the trainer does not):
     python tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py --write-checkpoint $DIR
@@ -26,10 +27,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-import requests
 import torch
 from huggingface_hub import hf_hub_download
-from transformers import AutoTokenizer
 from transformers.models.step3p7.configuration_step3p7 import Step3p7Config
 from transformers.models.step3p7.modeling_step3p7 import Step3p7ForConditionalGeneration
 
@@ -41,8 +40,8 @@ from halo.model_loading.parallel.loader import load_distributed_model
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_model, sync_weights_to_client
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from tests.common.harness import gpu_test_main, skip_unless_local_checkpoint
-from tests.common.numerics import max_or_nan
 from tests.common.rank_log import log
+from tests.common.weight_push_exact import logprob_difference, served_logprobs, token_rows, trainer_logprobs
 from tests.common.weight_sync import weight_transfer_port
 
 VLLM_SERVER_URL = env_str("VLLM_SERVER_URL") or "http://localhost:8000"
@@ -57,12 +56,15 @@ HUB_FILES = (
     "chat_template.jinja",
 )
 SEED = 0
-PROBE_PROMPT = "The capital of France is"
-PROBE_LOGPROBS = 16
-# Bounds the bf16 kernel gap between the two stacks. MOVE_MIN sits 5x above it, so a match and a miss cannot overlap.
+# The mean gap of the two stacks on the same checkpoint: the server serves what the trainer loaded.
 MATCH_TOL = 0.06
-MOVE_MIN = 0.3
+# A push that misses a group leaves the whole of the trainer's move between the two stacks, and one that misses part of
+# it leaves that part. A landed push leaves only the stacks' bf16 gap, which grows as the perturbations widen the
+# logits, so it is bounded as a share of the move rather than in nats.
+MAX_UNCARRIED = 0.25
 NOISE_STD = 0.05
+# The attention norms' weights are offsets from 1, which a 0.05 draw moves too little to clear that gap.
+GROUP_NOISE_STD = {"attention_norms": 0.25}
 
 LAYER_TYPES = ["full_attention", "sliding_attention", "full_attention", "sliding_attention"]
 # The vendor spelling vLLM 0.32.0 reads through the repo's own config class.
@@ -157,55 +159,12 @@ def write_checkpoint(out: Path) -> None:
     print(f"wrote {out}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params")
 
 
-def _served_model_id() -> str:
-    served = requests.get(f"{VLLM_SERVER_URL}/v1/models", timeout=60).json()["data"]
-    return served[0]["id"]
-
-
-def _server_logprobs(model_id: str, prompt_ids: list[int]) -> dict[int, float]:
-    response = requests.post(
-        f"{VLLM_SERVER_URL}/v1/completions",
-        json={
-            "model": model_id,
-            "prompt": prompt_ids,
-            "max_tokens": 1,
-            "temperature": 0.0,
-            "logprobs": PROBE_LOGPROBS,
-        },
-        timeout=120,
-    )
-    response.raise_for_status()
-    top = response.json()["choices"][0]["logprobs"]["top_logprobs"][0]
-    # ``--return-tokens-as-token-ids`` spells the keys ``token_id:<id>``.
-    return {int(token.split(":")[1]): float(value) for token, value in top.items()}
-
-
 @torch.no_grad()
-def _trainer_logprobs(model, prompt_ids: list[int]) -> torch.Tensor:
-    ids = torch.tensor([prompt_ids], device="cuda")
-    logits = model(input_ids=ids, use_cache=False).logits[0, -1].float()
-    return torch.log_softmax(logits, dim=-1)
-
-
-def _gap(server: dict[int, float], trainer: torch.Tensor) -> float:
-    return max_or_nan(abs(value - trainer[token].item()) for token, value in server.items())
-
-
-def _shift(before: dict[int, float], after: dict[int, float]) -> float:
-    common = set(before) & set(after)
-    return max_or_nan((abs(before[t] - after[t]) for t in common), default=float("inf"))
-
-
-def _trainer_shift(before: torch.Tensor, after: torch.Tensor, tokens) -> float:
-    return max_or_nan(abs(before[t].item() - after[t].item()) for t in tokens)
-
-
-@torch.no_grad()
-def _perturb(params: list[torch.Tensor], generator: torch.Generator) -> None:
+def _perturb(params: list[torch.Tensor], generator: torch.Generator, std: float) -> None:
     for param in params:
         param.add_(
             torch.randn(param.shape, generator=generator, device=param.device, dtype=torch.float32).to(param.dtype)
-            * NOISE_STD
+            * std
         )
 
 
@@ -244,8 +203,6 @@ def _weight_groups(model) -> dict[str, list[torch.Tensor]]:
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
-    model_id = _served_model_id()
-    log(f"server {VLLM_SERVER_URL} serves {model_id}; trainer loads {CHECKPOINT}")
 
     # The production load: the hub checkpoint through the native class, EP-wrapped at ep_size 1.
     parallelism_config = ParallelismConfig(ep_size=1, use_grouped_gemm=supports_grouped_mm())
@@ -262,42 +219,32 @@ def run(ctx) -> dict:
     checks["construction_gate_admits_step3p7"] = not gate_refusal
     log(f"  vllm construction gate: {gate_refusal or 'admitted'}")
 
-    tokenizer = AutoTokenizer.from_pretrained(CHECKPOINT)
-    prompt_ids = tokenizer(PROBE_PROMPT)["input_ids"]
-
-    baseline = _server_logprobs(model_id, prompt_ids)
-    checks["baseline_reproducible"] = baseline == _server_logprobs(model_id, prompt_ids)
-    gap = _gap(baseline, _trainer_logprobs(model, prompt_ids))
-    metrics["pre_sync_gap"] = gap
-    checks["server_matches_trainer_before_sync"] = gap < MATCH_TOL
-    log(f"  pre-sync gap (same checkpoint both sides): {gap:.4f}")
-
     group_port = weight_transfer_port("HALO_TEST_VLLM_GROUP_PORT")
     client = VLLMWeightSyncClient(base_url=VLLM_SERVER_URL, group_port=group_port, connection_timeout=120)
-    client.init_communicator(device=torch.device("cuda", torch.cuda.current_device()))
+    client.init_communicator(device=ctx.device)
     generator = torch.Generator(device="cuda").manual_seed(SEED)
-    previous, previous_expected = baseline, _trainer_logprobs(model, prompt_ids)
     try:
+        log(f"server {VLLM_SERVER_URL} serves {client.served_model_id()}; trainer loads {CHECKPOINT}")
+        rows = token_rows(CHECKPOINT, client.served_max_model_len())
+        served = served_logprobs(client, rows)
+        floor = logprob_difference(trainer_logprobs(model, rows, ctx.device), served)
+        metrics |= {"positions": len(served), "pre_sync_gap": floor["mean"], "pre_sync_gap_max": floor["max"]}
+        checks["server_matches_trainer_before_sync"] = floor["mean"] < MATCH_TOL
+        log(f"  pre-sync gap over {len(served)} positions (same checkpoint both sides): {floor}")
         for group, params in _weight_groups(model).items():
             assert params, f"{group}: empty group — the perturbation would be a no-op"
-            _perturb(params, generator)
-            expected = _trainer_logprobs(model, prompt_ids)
+            _perturb(params, generator, GROUP_NOISE_STD.get(group, NOISE_STD))
+            expected = trainer_logprobs(model, rows, ctx.device)
+            found = logprob_difference(expected, served)["mean"]
             sync_weights_to_client(model, client, is_main=True, is_tp_main=True)
-            after = _server_logprobs(model_id, prompt_ids)
-            # A group whose tensors miss their slots leaves the server where it was, or moves it by an earlier group's
-            # residual.
-            trainer_moved = _trainer_shift(previous_expected, expected, previous)
-            moved, gap = _shift(previous, after), _gap(after, expected)
-            metrics[f"{group}/trainer_moved"] = trainer_moved
-            metrics[f"{group}/moved"] = moved
-            metrics[f"{group}/gap"] = gap
-            checks[f"{group}_sync_moved_the_server"] = moved > MOVE_MIN * min(1.0, trainer_moved / MOVE_MIN)
-            checks[f"{group}_server_matches_trainer"] = gap < MATCH_TOL
+            served = served_logprobs(client, rows)
+            left = logprob_difference(expected, served)
+            metrics |= {f"{group}/gap_before": found, f"{group}/gap_after": left["mean"], f"{group}/max": left["max"]}
+            checks[f"{group}_push_carries_the_trainer_s_move"] = left["mean"] <= MAX_UNCARRIED * found
             log(
-                f"  {group}: trainer moved {trainer_moved:.3f}, server moved {moved:.3f}, "
-                f"gap to trainer {gap:.4f} (tol {MATCH_TOL})"
+                f"  {group}: mean gap to the trainer {found:.4f} before the push, {left['mean']:.4f} after it "
+                f"(max {left['max']:.4f}, bar {MAX_UNCARRIED * found:.4f})"
             )
-            previous, previous_expected = after, expected
     finally:
         client.close_communicator()
     return {"checks": checks, "metrics": metrics}
