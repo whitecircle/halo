@@ -59,8 +59,8 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     evaluation batch. TP, CP and expert TP hand one token's input to several ranks, which the cross-rank sums would
     count once each. A pipeline stage holds part of the model. Adapters and a from-scratch draw are not the weights an
     export quantizes. Padded positions run through every quantized GEMM like tokens, so their count and inputs would
-    follow how rows fall into batches. Generated tokens would be observed beside the rows. A compiled forward runs the
-    observers as dynamo traces them. A pre-sharded dataset gives each rank other rows than the manifest records."""
+    follow how rows fall into batches, and a split or dispatched batch changes each rank's share of them. Generated
+    tokens would be observed beside the rows. A compiled forward runs the observers as dynamo traces them. A pre-sharded dataset gives each rank other rows than the manifest records."""
     if not training_config.padding_free and training_config.per_device_eval_batch_size != 1:
         raise ValueError(
             f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
@@ -77,6 +77,14 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
         raise ValueError(
             "generate_eval_examples generates text inside the evaluation the pass observes, so every prompt and "
             "decoded token would land in the input statistics. Set generate_eval_examples: false."
+        )
+    loader = training_config.accelerator_config
+    if loader.dispatch_batches or loader.split_batches or not loader.even_batches:
+        raise ValueError(
+            "accelerator_config's dispatch_batches and split_batches must stay off and even_batches on in a "
+            "calibration pass: each rank scores whole batches of per_device_eval_batch_size rows it reads itself, "
+            "which the row-count rule and the baseline comparison assume, and a split or dispatched batch gives a "
+            "rank another share of the rows. Remove them from accelerator_config."
         )
     if training_config.torch_compile:
         raise ValueError(

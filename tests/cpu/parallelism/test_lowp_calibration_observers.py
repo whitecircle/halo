@@ -22,6 +22,7 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
+from transformers.trainer_pt_utils import AcceleratorConfig
 from trl import SFTConfig
 
 from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, CalibrationSite, read_calibration
@@ -277,7 +278,13 @@ _READ_FROM = {
         *_LABEL_FIELDS,
         "assistant_message_template",
     ),
-    SFTConfig: ("padding_free", "per_device_eval_batch_size", "pad_to_multiple_of", "torch_compile"),
+    SFTConfig: (
+        "padding_free",
+        "per_device_eval_batch_size",
+        "pad_to_multiple_of",
+        "torch_compile",
+        "accelerator_config",
+    ),
 }
 
 
@@ -298,6 +305,7 @@ def _refusal(
     use_peft=False,
     token_sources=None,
     rows=8,
+    loader=None,
     **parallelism,
 ):
     training_config = SimpleNamespace(
@@ -305,6 +313,7 @@ def _refusal(
         per_device_eval_batch_size=eval_batch_size,
         pad_to_multiple_of=pad_to_multiple_of,
         torch_compile=torch_compile,
+        accelerator_config=AcceleratorConfig(**(loader or {})),
     )
     reject_unsupported_calibration(
         _ScriptArgs(token_sources=token_sources, generate_eval_examples=generate_eval_examples),
@@ -345,6 +354,9 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
         ({"lowp_precision": "fp4", "torch_compile": True}, "Set torch_compile: false"),
         ({"lowp_precision": "bf16", "torch_compile": True}, "Set torch_compile: false"),
+        ({"lowp_precision": "fp4", "loader": {"split_batches": True}}, "split_batches must stay off"),
+        ({"lowp_precision": "bf16", "loader": {"dispatch_batches": True}}, "split_batches must stay off"),
+        ({"lowp_precision": "fp4", "loader": {"even_batches": False}}, "split_batches must stay off"),
     ),
 )
 def test_unsupported_passes_are_refused_before_a_load(overrides, message):
