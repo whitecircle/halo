@@ -31,10 +31,10 @@ track: "ft-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "DJ model: Qwen3-4B post-trained with Halo to build rule-following playlists from real candidate songs"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Qwen3-4B-Instruct-2507 post-trained with Halo (LoRA SFT, then offline GRPO with the evaluation rules as reward) to answer a mood or situation request with a JSON playlist chosen only from about 30 real MTG-Jamendo candidate songs: exact count, no duplicates, no made-up songs, avoided genre never, at most 2 songs per artist. On 300 held-out test requests (artists unseen in training), playlists that follow every rule go from 54.9% to 92.4% and mood fit from 83.4% to 99.0%, with general skills (IFEval, MMLU, GSM8K, BFCL) unchanged within noise."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "bash halo-dj/evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k"       # ONE command that reproduces your result
+  config: "halo-dj/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 15     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,29 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "playlists that follow every rule (valid JSON, exact count, only candidate songs, no duplicates, avoided genre, at most 2 songs per artist)"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "% of 300 eval_test requests"
+  baseline: 54.9    # headline number WITHOUT your change (base commit, or the base model)
+  value: 92.4       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "eval seeds 1, 2, 3; temperature 0.7, top-p 0.8, top-k 20, max 1200 new tokens, batch 16, bf16, transformers; mean over seeds (std: base 1.9, ours 0.2)"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "follows every rule", baseline: 54.9, value: 92.4}
+    - {label: "at most 2 songs per artist", baseline: 60.7, value: 92.4}
+    - {label: "avoids the unwanted genre", baseline: 94.6, value: 100.0}
+    - {label: "no made-up songs", baseline: 98.6, value: 100.0}
+    - {label: "valid JSON", baseline: 100.0, value: 100.0}
+    - {label: "exact count", baseline: 100.0, value: 100.0}
+    - {label: "no duplicates", baseline: 100.0, value: 100.0}
+    - {label: "right mood (precision)", baseline: 83.4, value: 99.0}
+    - {label: "matches reference playlist", baseline: 62.3, value: 96.0}
+    - {label: "preferred genre (precision)", baseline: 70.9, value: 70.4}
+                    # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +113,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "gorovuha/halo-dj-qwen3-4b"        # HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  recipe: "halo-dj/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml"            # path of the Halo config you trained with
+  command: "halo launch grpo/offline halo-dj/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none"           # the training command you ran. Its seed goes in result.seed.
+  dataset: "https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k"           # where your FULL training dataset is, on HuggingFace
+  dataset_code: "halo-dj/scripts/generation/build_dataset.py"      # path of the code that generated it
+  generated_with: ["JAMSessions authors: DeepSeek-R1-Distill-Qwen-7B", "Anthropic: Claude (TODO exact model)", "Halo: Qwen3-4B SFT checkpoint (GRPO samples)"]    # models that generated the data, each as "<service>: <model>"
+  eval_command: "bash halo-dj/evaluation/run_eval.sh --data_repo gorovuha/halo-dj-jamendo-6k --model Qwen/Qwen3-4B-Instruct-2507"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  eval_data: "https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k (eval_test.jsonl)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -149,16 +160,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["Qwen/Qwen3-4B-Instruct-2507 (Apache-2.0)", "MTG-Jamendo metadata, github.com/MTG/mtg-jamendo-dataset (CC BY-NC-SA 4.0)", "JAMSessions requests, zenodo.org/records/15968495 (CC BY-SA 4.0)"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["halo-dj/results/6k", "halo-dj/docs/results.md"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}]  # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Pipeline: SFT (6,000 examples, best checkpoint 300 of 344 on validation), merged; offline GRPO on 414 informative groups of 8 samples from the SFT model, best checkpoint 50 by validation score, merged into one model. DPO was tried and is not better (92.4 vs 92.6 for SFT alone, within noise). Train, validation and test use different artists and songs (0 shared). SFT command: halo launch sft halo-dj/configs/training/sft-qwen3-4b-dj-lora.yaml -n 1 --report_to=none; GRPO samples: halo-dj/scripts/generation/build_offline_grpo.py. All GPU work ran on Modal, one H100 (halo-dj/dj_modal/run_dj.py), on the Halo 1.3.0 image."           # free form: anything else the judges should know
+limitations: "Most of the gain comes from SFT; GRPO adds nothing measurable on top of it here (92.4 vs 92.6 for SFT alone on test, within noise; GRPO was chosen on validation, 95.8 vs 95.4). Preferred-genre precision does not improve (70.9 to 70.4), and a genre reward did not help. Gold playlists come from tag rules, not human taste; the model sees metadata, not audio. English requests only; candidate lists of about 30 songs. The dataset is CC BY-NC-SA 4.0 (non-commercial) because of MTG-Jamendo."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
