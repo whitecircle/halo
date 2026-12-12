@@ -38,7 +38,7 @@ from tests.common.rank_log import log
 
 SEED = 0
 HIDDEN, INTERMEDIATE, EXPERTS, TOP_K = 512, 256, 32, 4
-TOKENS = 1000  # uneven per-expert counts: every group pads, some experts on some ranks get none
+TOKENS = 1000  # uneven per-expert counts, so the groups pad to whole segments
 SECOND_TOKENS = 777  # another receive size, past the warm-up
 BIAS_REL_MAX = 1e-2  # a bf16 bias gradient one rounding apart
 EXPERT_GRAD_REL_MAX = 1e-4  # 5x the dense path's own run-to-run spread at EP 4
