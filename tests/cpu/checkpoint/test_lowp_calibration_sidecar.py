@@ -32,11 +32,12 @@ MANIFEST = {"lowp_precision": "fp4", "format": "nvfp4", "eval_loss": 1.5, "rows"
 def _sites() -> list[CalibrationSite]:
     return [
         CalibrationSite("model.layers.0.mlp.gate_proj", DENSE_SITE, torch.tensor([7.5]), torch.tensor([120])),
+        # Expert 1 received no row and expert 4 rows of zeros.
         CalibrationSite(
             "model.layers.1.mlp.down_proj",
             EXPERTS_SITE,
-            torch.tensor([2.0, 0.0, 90.0, 11.0]),
-            torch.tensor([30, 0, 50, 40]),
+            torch.tensor([2.0, 0.0, 90.0, 11.0, 0.0]),
+            torch.tensor([30, 0, 50, 40, 6]),
         ),
     ]
 
@@ -64,16 +65,16 @@ def test_a_pass_round_trips_with_its_scales(tmp_path):
         **MANIFEST,
         "sites": {
             "model.layers.0.mlp.gate_proj": {"kind": DENSE_SITE, "groups": 1, "unreached": 0},
-            "model.layers.1.mlp.down_proj": {"kind": EXPERTS_SITE, "groups": 4, "unreached": 1},
+            "model.layers.1.mlp.down_proj": {"kind": EXPERTS_SITE, "groups": 5, "unreached": 2},
         },
     }
     assert len(tensors) == 6
     expert = "model.layers.1.mlp.down_proj"
-    assert tensors[f"{expert}{INPUT_AMAX_SUFFIX}"].tolist() == [2.0, 0.0, 90.0, 11.0]
-    assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].tolist() == [30, 0, 50, 40]
+    assert tensors[f"{expert}{INPUT_AMAX_SUFFIX}"].tolist() == [2.0, 0.0, 90.0, 11.0, 0.0]
+    assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].tolist() == [30, 0, 50, 40, 6]
     assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].dtype == torch.int64
-    # Each expert's own scale, the unreached one the layer's largest abs-max.
-    want = nvfp4_global_scale(torch.tensor([2.0, 90.0, 90.0, 11.0])).reciprocal()
+    # Each expert's own scale, the two unreached ones the layer's largest abs-max.
+    want = nvfp4_global_scale(torch.tensor([2.0, 90.0, 90.0, 11.0, 90.0])).reciprocal()
     assert torch.equal(tensors[f"{expert}{INPUT_GLOBAL_SCALE_SUFFIX}"], want)
     dense = tensors[f"model.layers.0.mlp.gate_proj{INPUT_GLOBAL_SCALE_SUFFIX}"]
     assert torch.equal(dense, nvfp4_global_scale(torch.tensor([7.5])).reciprocal())

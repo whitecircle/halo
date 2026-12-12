@@ -4,6 +4,8 @@ indices, and the refusals. The EP layers are real ones over stubbed groups, thei
 the grouped path runs on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce on two gloo ranks,
 and the pass itself over a stub trainer."""
 
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from types import SimpleNamespace
 
@@ -21,7 +23,7 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
 from trl import SFTConfig
 
-from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, read_calibration
+from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, CalibrationSite, read_calibration
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import SFTScriptArguments
@@ -507,6 +509,22 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert manifest["sites"] == {"dense": {"kind": DENSE_SITE, "groups": 1, "unreached": 0}}
     assert tensors["dense.input_amax"].tolist() == [max(row[0] for row in drawn) + 1.0]
     assert tensors["dense.input_tokens"].tolist() == [manifest["rows"]["tokens"]]
+
+
+def test_the_pass_warns_of_every_expert_input_that_takes_its_layers_scale(tmp_path, monkeypatch, caplog):
+    """An expert no row reached and one whose rows were all zero both take the layer's largest scale."""
+    sites = [
+        CalibrationSite("mlp.down_proj", EXPERTS_SITE, torch.tensor([2.0, 0.0, 0.0, 5.0]), torch.tensor([3, 0, 4, 1]))
+    ]
+
+    @contextmanager
+    def reduced(_model):
+        yield SimpleNamespace(reduce=lambda: sites)
+
+    monkeypatch.setattr(lowp_calibration, "observed_inputs", reduced)
+    with caplog.at_level(logging.WARNING, logger=lowp_calibration.__name__):
+        _pass(_StubTrainer(LowpSpec(precision="fp4")), tmp_path)
+    assert "2 expert inputs received no calibration token, or only zeros" in caplog.text
 
 
 @pytest.mark.parametrize(

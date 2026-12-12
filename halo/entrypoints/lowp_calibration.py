@@ -357,11 +357,11 @@ def run_lowp_calibration(
         + f". Written to {output_dir}."
     )
     if sites is not None:
-        unreached = sum(int((site.tokens == 0).sum()) for site in sites if site.kind == EXPERTS_SITE)
+        unreached = sum(site.describe()["unreached"] for site in sites if site.kind == EXPERTS_SITE)
         if unreached:
             logger.warning(
-                f"{unreached} expert inputs received no calibration token and take their layer's largest scale; more "
-                f"rows reach more experts."
+                f"{unreached} expert inputs received no calibration token, or only zeros, and take their layer's "
+                f"largest scale; more rows reach more experts."
             )
     if "baseline" in manifest:
         report = manifest["baseline"]

@@ -49,6 +49,11 @@ class InputStatistics:
         return self.amax.to(device), self.rows.to(device)
 
 
+def measured_groups(amax: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Which groups have an input range to scale by: a row reached them and not every input was zero."""
+    return (rows > 0) & (amax > 0)
+
+
 def stored_input_global_scale(name: str, amax: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     """The ``input_global_scale`` of each group of ``name``, as compressed-tensors stores nvfp4's: the reciprocal of
     :func:`nvfp4_global_scale` of the group's calibrated abs-max, a power of two like a weight's, so an input no larger
@@ -62,7 +67,7 @@ def stored_input_global_scale(name: str, amax: torch.Tensor, rows: torch.Tensor)
             f"{name!r} received a non-finite input during calibration (abs-max {amax.max().item()}), so no static "
             f"scale stands for it. The checkpoint or the rows produce inf/NaN activations in bf16."
         )
-    measured = (rows > 0) & (amax > 0)
+    measured = measured_groups(amax, rows)
     if not measured.any():
         raise ValueError(
             f"No calibration row reached {name!r} with a nonzero input ({int(rows.sum())} rows over {amax.numel()} "
