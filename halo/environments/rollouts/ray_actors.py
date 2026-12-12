@@ -219,7 +219,8 @@ def ensure_ray_initialized(address: str | None = None) -> None:
     which on a many-core host can exhaust a container's thread limit."""
     if ray.is_initialized():
         return
-    # The environment, as a joining ray.init refuses `_system_config`; a raylet this call starts copies it then.
+    # Through the environment: a joining ray.init refuses `_system_config`, and a raylet copies the environment of the
+    # call that starts it.
     with env_pinned(_RAY_FIRST_DRIVER_PRESTART, os.environ.get(_RAY_FIRST_DRIVER_PRESTART, "0")):
         ray.init(**ray_init_kwargs(address=address))
 

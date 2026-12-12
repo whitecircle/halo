@@ -222,7 +222,8 @@ async def test_a_ray_instance_the_pool_starts_prestarts_no_idle_workers_unless_e
     monkeypatch.setattr(ray_actors, "ray_init_kwargs", lambda **kwargs: ray_init_kwargs(num_cpus=4, **kwargs))
     if ray.is_initialized():
         ray.shutdown()
-    manager = RolloutManager(1, "react_math", {"max_turns": 3}, ["http://localhost:8000"], RolloutConfig(), 1)
+    config = RolloutConfig(episode_timeout=120)
+    manager = RolloutManager(1, "react_math", {"max_turns": 3}, ["http://localhost:8000"], config, 1)
     try:
         await manager.start()
         await manager._actor_pause_clock.paused_seconds.remote()  # the clock's worker is up too

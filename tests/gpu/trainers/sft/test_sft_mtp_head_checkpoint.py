@@ -348,7 +348,7 @@ def _gate_reads_every_rank(ctx, cli, paths: dict[str, str], checks: dict[str, bo
 def run(ctx) -> dict:
     parser = argparse.ArgumentParser()
     parser.add_argument("--family", choices=sorted(MTP_TINY_FAMILIES), required=True)
-    # The rows run real DeepEP, and MoK builds no layer at the tiny families' widths.
+    # MoK builds no layer at the tiny families' widths.
     parser.add_argument("--mode", choices=(*sorted(set(MTP_GPU_MODES) - {"mok"}), _MULTI_NODE_MODE), required=True)
     parser.add_argument(
         "--ep_size", type=int, default=1, help=f"--mode {_MULTI_NODE_MODE}: the ranks of one EP group."
