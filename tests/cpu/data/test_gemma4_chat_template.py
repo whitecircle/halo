@@ -5,17 +5,19 @@ it, for a single turn, a system prompt, a multi-turn history, a tool round, a to
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
 prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
-prompt, and a preference prompt ending in such a turn renders it as history, the replies after it trained after the
-served prompt. ``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that
-last turn, which opens with the closed thought channel, and with thinking off the closed channel opens every model turn
-the hub leaves without one; either way it keeps open the model turn the hub closes before a generation prompt that
-continues it."""
+prompt, and a preference prompt ending in such a turn renders it as history, as Halo splits it and as TRL's KTO
+tokenizes it, the replies after it trained after the served prompt. ``gemma4-chat.jinja`` is the hub template it was
+cut from, byte for byte with thinking on but for that last turn, which opens with the closed thought channel, and with
+thinking off the closed channel opens every model turn the hub leaves without one; either way it keeps open the model
+turn the hub closes before a generation prompt that continues it."""
 
 import copy
 import functools
 import re
 
 import pytest
+from trl.data_utils import _tokenize as trl_tokenize
+from trl.data_utils import common_prefix_length
 
 from halo.data.chat_render import render_chat_template, render_generation_prompt, tokenize_rendered
 from halo.data.pipeline.preferences import render_preference_row
@@ -284,6 +286,23 @@ def test_a_preference_prompt_ending_in_an_unreasoned_call_after_a_reply_renders_
     assert served.startswith(prompt_text)
     for reply in replies:
         assert (prompt_text + reply).startswith(served)
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_trls_kto_tokenization_keeps_a_prompt_ending_in_an_unreasoned_call_after_a_reply_whole(path, switch):
+    """As TRL's KTO preparation tokenizes a row, with no ``turns_follow``: the prompt with its generation prompt, the
+    whole row without, and the completion from where the two part. The call renders as history in both, so the prompt
+    keeps it and no completion trains it."""
+    tokenizer = _gemma4_tokenizer(path)
+    variables, _ = _mode(path.read_text(), switch)
+    prompt_ids = trl_tokenize(
+        tokenizer, PROMPT_ENDING_IN_A_CALL, add_generation_prompt=True, tools=TOOLS, **variables
+    )["input_ids"]
+    for side, completion in PAIR_REPLIES.items():
+        full_ids = trl_tokenize(tokenizer, PROMPT_ENDING_IN_A_CALL + completion, tools=TOOLS, **variables)["input_ids"]
+        parted = common_prefix_length(prompt_ids, full_ids)
+        assert parted == len(prompt_ids), f"{side}: the completion takes {tokenizer.decode(prompt_ids[parted:])!r}"
 
 
 def test_an_image_row_renders_after_its_generation_prompt():

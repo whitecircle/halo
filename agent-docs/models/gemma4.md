@@ -154,8 +154,15 @@ hub's, so a served prompt holds no empty block; an earlier turn of a row trained
 preference or offline GRPO prompt that ends in such a turn renders it in that history form too, under the
 `turns_follow` variable the split sets on the prompt's render
 ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so its completions train after the
-prompt a server sends. KTO's rows, which TRL tokenizes with no such variable, start the completion where the prompt's
-ids and the whole row's part, so that turn trains with each completion and TRL warns once.
+prompt a server sends.
+
+TRL renders KTO's rows and the image rows of DPO and KTO with no such variable. KTO's text rows render a prompt
+ending in such a turn with a generation prompt after it, and both templates render the turn as history there too.
+TRL's image collators render that prompt with `continue_final_message` instead, which no template can tell from a
+training row ending on the turn, and cut the texts where they part. With thinking on, an unreasoned call after a tool
+reply, at the end of the prompt or at the start of the completions, puts that cut inside its `<|tool_call>`: both
+halves of the token then tokenize as plain text, and a call that ended the prompt trains in each completion. Nothing
+warns.
 
 ## RL chat template
 
