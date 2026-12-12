@@ -47,6 +47,9 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             )
         if steps < 1 or not sigma > 0:
             raise ValueError(f"WeightEditTrainer needs steps >= 1 and sigma > 0, got steps={steps}, sigma={sigma}.")
+        # `_step_seed` puts the run seed in the high 32 bits of torch's unsigned 64-bit seed.
+        if not 0 <= seed < 2**32:
+            raise ValueError(f"WeightEditTrainer needs 0 <= seed < 2**32, got seed={seed}.")
         self.model = model
         self.processing_class = processing_class
         self.conversations = list(conversations)

@@ -214,6 +214,14 @@ def test_the_constructor_refuses_unknown_arguments(trainer):
         WeightEditTrainer(model=trainer.model, conversations=[], args=None)
 
 
+@pytest.mark.parametrize("seed", [-1, 2**32], ids=["negative", "past-32-bits"])
+def test_the_constructor_refuses_a_seed_torch_cannot_take(trainer, seed):
+    with pytest.raises(ValueError, match="seed"):
+        WeightEditTrainer(
+            model=trainer.model, processing_class=trainer.processing_class, conversations=_CONVERSATIONS, seed=seed
+        )
+
+
 @pytest.mark.parametrize(
     ("drop", "conversations", "match"),
     [

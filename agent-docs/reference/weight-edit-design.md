@@ -18,6 +18,7 @@ The constructor takes keywords only and refuses a positional argument or an unkn
   once: the prompt with the tokenizer's special tokens, the completion without, joined in that order. A prompt or
   completion with no tokens raises.
 - `steps` (20), `sigma` (1e-3) and `seed` (0): the number of steps, the noise's standard deviation and the run seed.
+  A seed outside `[0, 2**32)` raises, since it fills the high half of each step's 64-bit generator seed.
 
 ## One step
 

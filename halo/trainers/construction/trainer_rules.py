@@ -161,7 +161,7 @@ def reject_stock_gradient_loop(trainer) -> None:
     """Refuse the shared loop when this trainer edits weights instead of taking a gradient.
 
     ``_inner_training_loop`` runs the backward pass and the optimizer step together. Raises when
-    ``SKIPS_GRADIENT_UPDATE`` is set. Every current trainer leaves it false.
+    ``SKIPS_GRADIENT_UPDATE`` is set.
     """
     if getattr(trainer, "SKIPS_GRADIENT_UPDATE", False):
         raise RuntimeError(
