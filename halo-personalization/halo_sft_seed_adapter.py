@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import runpy
 import sys
+from pathlib import Path
 
 
 def _install_seed_patch(seed: str) -> None:
@@ -34,6 +35,13 @@ def _install_seed_patch(seed: str) -> None:
             )
         sys.stdout.write(f"SEEDED_ADAPTER seed={seed} restored_from={restored}\n")
         sys.stdout.flush()
+        dump_dir = os.environ.get("HALO_DUMP_SEED_AFTER_RESTORE")
+        if dump_dir:
+            Path(dump_dir).mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(dump_dir, safe_serialization=True)
+            sys.stdout.write(f"DUMPED_SEED_AFTER_RESTORE dir={dump_dir}\n")
+            sys.stdout.flush()
+            os._exit(0)
         return model, casted
 
     peft_setup.build_peft_model = build_peft_model
