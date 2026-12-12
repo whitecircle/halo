@@ -2,12 +2,14 @@
 a reader refuses a directory it would misread."""
 
 import json
+from pathlib import Path
 
 import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
+from halo.checkpoint.tools import lowp_calibration
 from halo.checkpoint.tools.lowp_calibration import (
     CALIBRATION_MANIFEST_FILE,
     CALIBRATION_STATISTICS_FILE,
@@ -118,6 +120,22 @@ def test_statistics_beside_another_passs_manifest_are_refused(tmp_path):
     (tmp_path / CALIBRATION_MANIFEST_FILE).write_text(old_manifest)
     with pytest.raises(ValueError, match="another calibration pass"):
         read_calibration(str(tmp_path))
+
+
+def test_a_statistics_write_that_dies_leaves_the_previous_pass(tmp_path, monkeypatch):
+    """Each file is published whole: a write that stops part way leaves the last pass readable and no stage behind."""
+    write_calibration(str(tmp_path), MANIFEST, _sites())
+
+    def torn(tensors, path, *, metadata=None):
+        Path(path).write_bytes(b"torn")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lowp_calibration, "save_safetensors_file", torn)
+    with pytest.raises(OSError, match="disk full"):
+        write_calibration(str(tmp_path), {**MANIFEST, "eval_loss": 2.5}, _sites())
+    manifest, _ = read_calibration(str(tmp_path))
+    assert manifest["eval_loss"] == 1.5
+    assert sorted(path.name for path in tmp_path.iterdir()) == [CALIBRATION_MANIFEST_FILE, CALIBRATION_STATISTICS_FILE]
 
 
 @pytest.mark.parametrize("change", ("drop", "add"))
