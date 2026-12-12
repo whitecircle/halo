@@ -329,6 +329,7 @@ def test_the_supported_passes_are_not_refused():
     _refusal(lowp_precision="bf16", expert_parallel_size=2)
     _refusal(lowp_precision="fp4", eval_batch_size=8, padding_free=True)
     _refusal(lowp_precision="fp4", lowp_keep_first_blocks=1, lowp_apply_dense_mlp=False)
+    _refusal(lowp_precision="fp4", loader={"even_batches": False})
 
 
 @pytest.mark.parametrize(
@@ -354,9 +355,8 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
         ({"lowp_precision": "fp4", "torch_compile": True}, "Set torch_compile: false"),
         ({"lowp_precision": "bf16", "torch_compile": True}, "Set torch_compile: false"),
-        ({"lowp_precision": "fp4", "loader": {"split_batches": True}}, "split_batches must stay off"),
-        ({"lowp_precision": "bf16", "loader": {"dispatch_batches": True}}, "split_batches must stay off"),
-        ({"lowp_precision": "fp4", "loader": {"even_batches": False}}, "split_batches must stay off"),
+        ({"lowp_precision": "fp4", "loader": {"split_batches": True}}, "Remove split_batches"),
+        ({"lowp_precision": "bf16", "loader": {"dispatch_batches": True}}, "Remove dispatch_batches"),
     ),
 )
 def test_unsupported_passes_are_refused_before_a_load(overrides, message):

@@ -59,8 +59,9 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     evaluation batch. TP, CP and expert TP hand one token's input to several ranks, which the cross-rank sums would
     count once each. A pipeline stage holds part of the model. Adapters and a from-scratch draw are not the weights an
     export quantizes. Padded positions run through every quantized GEMM like tokens, so their count and inputs would
-    follow how rows fall into batches, and a split or dispatched batch changes each rank's share of them. Generated
-    tokens would be observed beside the rows. A compiled forward runs the observers as dynamo traces them. A pre-sharded dataset gives each rank other rows than the manifest records."""
+    follow how rows fall into batches. A split batch gives a rank fewer rows than the eval batch size the baseline
+    comparison goes by, and a dispatched one cannot hold rows of different lengths. Generated tokens would be observed
+    beside the rows. A compiled forward runs the observers as dynamo traces them. A pre-sharded dataset gives each rank other rows than the manifest records."""
     if not training_config.padding_free and training_config.per_device_eval_batch_size != 1:
         raise ValueError(
             f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
@@ -79,12 +80,17 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
             "decoded token would land in the input statistics. Set generate_eval_examples: false."
         )
     loader = training_config.accelerator_config
-    if loader.dispatch_batches or loader.split_batches or not loader.even_batches:
+    if loader.split_batches:
         raise ValueError(
-            "accelerator_config's dispatch_batches and split_batches must stay off and even_batches on in a "
-            "calibration pass: each rank scores whole batches of per_device_eval_batch_size rows it reads itself, "
-            "which the row-count rule and the baseline comparison assume, and a split or dispatched batch gives a "
-            "rank another share of the rows. Remove them from accelerator_config."
+            "accelerator_config's split_batches divides each evaluation batch over the data-parallel ranks, so a "
+            "rank scores fewer rows a batch than per_device_eval_batch_size, the size the row-count rule and the "
+            "baseline comparison go by. Remove split_batches from accelerator_config."
+        )
+    if loader.dispatch_batches:
+        raise ValueError(
+            "accelerator_config's dispatch_batches has rank 0 read every rank's batch and concatenate them, which "
+            "calibration rows of different lengths cannot be, so the pass would fail after the load. Remove "
+            "dispatch_batches from accelerator_config."
         )
     if training_config.torch_compile:
         raise ValueError(
