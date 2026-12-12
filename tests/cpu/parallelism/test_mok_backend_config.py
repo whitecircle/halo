@@ -41,6 +41,7 @@ from halo.trainers.grpo.rounds.packed_rules import reject_undispatchable_budget,
 from halo.trainers.preference.dpo import DistributedDPOTrainer
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.gloo import run_gloo_ranks
+from tests.common.mok_runs import MOK_MXFP8
 from tests.common.parallelism import create_config
 
 BUDGET = {"ep_rows_per_device": 2, "ep_declared_max_length": 4096}
@@ -59,16 +60,13 @@ def _mok(**kw):
     return create_config(moe_backend="mok", **{"world_size": 4, "gpus_per_node": 4, "ep_size": 4, **BUDGET, **kw})
 
 
-MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8", apply_dense_mlp=False)
-
-
 @pytest.mark.parametrize(
     "overrides",
     [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
 )
 @pytest.mark.parametrize(
     "lowp",
-    [LowpSpec(), MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
+    [LowpSpec(), MOK_MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
     ids=["bf16", "mxfp8", "simulated_on_the_dense_mlps_alone"],
 )
 def test_pure_node_local_ep_with_a_budget_is_accepted(overrides, lowp):
@@ -459,7 +457,7 @@ def test_mxfp8_under_mok_needs_no_deep_gemm(monkeypatch):
     """MoK's own kernels run the native recipe; the DeepGEMM gate is for the DeepEP path."""
     monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: None)
     layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
-    assert layer.set_lowp_compute(MXFP8, weight_cacheable=True) and layer._lowp is MXFP8
+    assert layer.set_lowp_compute(MOK_MXFP8, weight_cacheable=True) and layer._lowp is MOK_MXFP8
 
 
 def test_the_mxfp8_cast_is_redone_after_a_write_to_a_bank_and_only_then(monkeypatch):
@@ -757,7 +755,7 @@ def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
     assert launched == [mxfp8]
 
 
-@pytest.mark.parametrize("lowp", [None, MXFP8], ids=["bf16", "mxfp8"])
+@pytest.mark.parametrize("lowp", [None, MOK_MXFP8], ids=["bf16", "mxfp8"])
 def test_a_layers_forward_launches_its_recipe_in_the_warm_up_and_the_run(monkeypatch, lowp):
     """The layer reads the recipe off its low-precision spec and hands it to the warm-up and to the forward, which
     passes it past its capacity check to the kernels."""
