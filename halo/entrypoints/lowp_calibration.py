@@ -59,8 +59,8 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     evaluation batch. TP, CP and expert TP hand one token's input to several ranks, which the cross-rank sums would
     count once each. A pipeline stage holds part of the model. Adapters and a from-scratch draw are not the weights an
     export quantizes. Padded positions run through every quantized GEMM like tokens, so their count and inputs would
-    follow how rows fall into batches. Generated tokens would be observed beside the rows. A pre-sharded dataset gives
-    each rank other rows than the manifest records."""
+    follow how rows fall into batches. Generated tokens would be observed beside the rows. A compiled forward runs the
+    observers as dynamo traces them. A pre-sharded dataset gives each rank other rows than the manifest records."""
     if not training_config.padding_free and training_config.per_device_eval_batch_size != 1:
         raise ValueError(
             f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
@@ -77,6 +77,13 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
         raise ValueError(
             "generate_eval_examples generates text inside the evaluation the pass observes, so every prompt and "
             "decoded token would land in the input statistics. Set generate_eval_examples: false."
+        )
+    if training_config.torch_compile:
+        raise ValueError(
+            "torch_compile compiles the forward the pass runs once, and one evaluation gains nothing from compiling. "
+            "Under lowp_precision: fp4 the observers hooked into it update statistics held outside the compiled graph "
+            "and read the experts' group ends on the host, so what they count would depend on how dynamo traces, "
+            "splits or skips each hook. Set torch_compile: false."
         )
     if dist_args.lowp_precision not in (CALIBRATED_PRECISION, "bf16"):
         raise ValueError(

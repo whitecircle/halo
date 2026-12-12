@@ -235,7 +235,7 @@ class _ScriptArgs:
 # What the refusals and the pass read off each parsed config; the stubs above and below stand in for them.
 _READ_FROM = {
     SFTScriptArguments: ("token_sources", "dataset", "generate_eval_examples", *_LABEL_FIELDS),
-    SFTConfig: ("padding_free", "per_device_eval_batch_size", "pad_to_multiple_of"),
+    SFTConfig: ("padding_free", "per_device_eval_batch_size", "pad_to_multiple_of", "torch_compile"),
 }
 
 
@@ -252,13 +252,17 @@ def _refusal(
     padding_free=False,
     pad_to_multiple_of=None,
     generate_eval_examples=False,
+    torch_compile=False,
     use_peft=False,
     token_sources=None,
     rows=8,
     **parallelism,
 ):
     training_config = SimpleNamespace(
-        padding_free=padding_free, per_device_eval_batch_size=eval_batch_size, pad_to_multiple_of=pad_to_multiple_of
+        padding_free=padding_free,
+        per_device_eval_batch_size=eval_batch_size,
+        pad_to_multiple_of=pad_to_multiple_of,
+        torch_compile=torch_compile,
     )
     reject_unsupported_calibration(
         _ScriptArgs(token_sources=token_sources, generate_eval_examples=generate_eval_examples),
@@ -297,6 +301,8 @@ def test_the_supported_passes_are_not_refused():
             "pad_to_multiple_of=64 pads every row",
         ),
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
+        ({"lowp_precision": "fp4", "torch_compile": True}, "Set torch_compile: false"),
+        ({"lowp_precision": "bf16", "torch_compile": True}, "Set torch_compile: false"),
     ),
 )
 def test_unsupported_passes_are_refused_before_a_load(overrides, message):
