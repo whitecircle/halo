@@ -85,27 +85,16 @@ during the competition.
 Only the highlights are here. Each release's full notes, with its breaking changes and upgrade steps, are on
 [GitHub Releases](https://github.com/whitecircle/halo/releases).
 
-- **2026-12-09 — Halo 1.3.1.** Qwen4-35B-A3B joins as an experimental family whose text tower trains with SFT and
-  GRPO against vLLM and SGLang, environment GRPO can grade code in [Daytona](human-docs/daytona.md) sandboxes,
-  and the trainer moves to Transformers 5.26.0. Qwen3.5 and related models no longer stop at the first backward on
-  H100 and H200, and VLM runs, Gemma 4 replies with thinking off and some low-precision MoE runs train on their
-  source pixels, the served prefix and updated experts ([Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b),
-  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
-  - **Muse Glimmer and Muse Spark:** Meta's Muse Glimmer 30B, a dense vision and text model, trains under FSDP2,
-    TP2, CP2 and PP, and Muse Spark Open with LoRA on its text attention, at EP8 from its bf16 release and at EP4
-    from its NVFP4 release ([Muse Glimmer](agent-docs/models/muse-glimmer.md),
-    [Muse Spark](agent-docs/models/muse-spark.md)).
-- **2026-12-01 — Halo 1.3.0.** Faster GRPO at scale: a synchronous step on Qwen3.5-35B-A3B over two 8× B300 nodes
-  takes 0.137 s per 1k response tokens against Miles v0.1.3's 0.176
-  ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles),
-  [release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
-  - **Inkling 2:** LoRA over the released NVFP4/MXFP8 experts, which stay frozen, with each adapter version served
-    to vLLM in environmental GRPO, and Inkling-2-Mini, the first looped model Halo trains, on one GPU.
-  - **RL:** rollouts without reasoning, MaxRL advantages, score centering, FP8-weight rollouts and White Circle
-    policies as a reward.
-  - **Also:** the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI, chunked distillation losses, a native
-    DeepGEMM backend for low-precision MoE experts and pre-training on datatrove token folders.
-    The release shipped on Transformers 5.24.1.
+- **2026-12-09 — Halo 1.3.1.** [Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) joins as an
+  experimental family. Meta's [Muse Glimmer](agent-docs/models/muse-glimmer.md) 30B trains full or with LoRA, and
+  [Muse Spark](agent-docs/models/muse-spark.md) Open with LoRA on its attention. Environment GRPO can grade code in
+  [Daytona](human-docs/daytona.md) sandboxes, and the trainer moves to Transformers 5.26.0
+  ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
+- **2026-12-01 — Halo 1.3.0.** A synchronous GRPO step on Qwen3.5-35B-A3B over two 8× B300 nodes takes 0.137 s per
+  1k response tokens against Miles v0.1.3's 0.176
+  ([GRPO against Miles](agent-docs/optimization/throughput-benchmarks.md#grpo-against-miles)). It also adds LoRA over
+  Inkling 2's frozen quantized experts and the [`whitehalo`](human-docs/whitehalo.md) launcher on PyPI
+  ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
 - **2026-11-24 — Halo Competition.** Dec 1–13, with $400k in prizes ($250k in cash) and $5M in compute and API credits
   ([Halo Competition](#halo-competition)).
 - **2026-11-04 — Halo 1.2.0.** Training steps are 1.11× to 2.07× faster than in 1.1.0 on all twelve shapes
