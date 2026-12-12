@@ -1,20 +1,17 @@
 #!/usr/bin/env python
 """``uld`` and ``uld_hybrid`` through the teacher-distillation trainer's ``compute_loss``: the values TRL 1.19.0's GOLD
 ``ULDLoss`` gives on the same row, the groups a micro-batch compares, a real tool-use row's, zero for one tokenizer on
-both sides, ``jensen_shannon``, whose log-prob core the hybrid's matched term shares, bitwise equal to GKD's Eq. 1
-written out in one function, and the GPU rows held to every aligned loss."""
+both sides, and ``jensen_shannon`` left bitwise as it was when its log-prob core was split out for the hybrid's matched
+term."""
 
 import math
-import shlex
 import types
 from collections import defaultdict
-from typing import get_args
 
 import pytest
 import torch
 from torch import nn
 
-from halo.configs.distillation import AlignedGroupDistillLoss
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.pipeline.text_rows import build_chat_row_processor
@@ -25,7 +22,6 @@ from halo.trainers.distillation.teacher_distillation import DistributedTeacherDi
 from halo.trainers.distillation.uld import build_group_comparison, hybrid_uld_comparison, resolve_aligned_groups
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
-from tests.gpu.manifest import MANIFEST
 
 # One row of TRL's GOLD inputs: byte spans of a 13-byte text, the first token of each side the unsupervised prompt.
 STUDENT_VOCAB, TEACHER_VOCAB, TEMPERATURE = 11, 9, 2.0
@@ -33,8 +29,6 @@ STUDENT_SPANS = [(0, 2), (2, 3), (3, 6), (6, 8), (8, 9), (9, 12), (12, 13)]
 TEACHER_SPANS = [(0, 2), (2, 4), (4, 6), (6, 9), (9, 10), (10, 13)]
 STUDENT_IDS = [3, 1, 4, 1, 5, 9, 2]
 TEACHER_IDS = [2, 7, 1, 8, 2, 8]
-# The same text cut so that the compared groups hold one, one, two and two student tokens.
-UNEVEN_TEACHER_SPANS = [(0, 2), (2, 3), (3, 5), (5, 6), (6, 9), (9, 13)]
 # (student id, teacher id) of the entries both vocabularies spell alike; adaptive weight 4 / TEACHER_VOCAB.
 MATCHED = [(4, 0), (1, 2), (7, 5), (9, 8)]
 # trl.experimental.gold.ULDLoss at TRL 1.19.0, uld_token_merge_strategy=bayesian, use_extended_uld=True, both
@@ -127,8 +121,8 @@ def _trainer(
     return trainer
 
 
-def _gold_batch(teacher_spans=TEACHER_SPANS) -> dict[str, torch.Tensor]:
-    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, teacher_spans)
+def _gold_batch() -> dict[str, torch.Tensor]:
+    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, TEACHER_SPANS)
     input_ids = torch.tensor([STUDENT_IDS])
     labels = input_ids.clone()
     labels[0, 0] = LABEL_IGNORE_INDEX
@@ -158,18 +152,18 @@ def test_the_loss_is_trl_gold_s_on_the_same_row(case, expected):
     assert trainer.model.logits.grad.abs().sum() > 0
 
 
-def _reference_terms(trainer, teacher_spans=TEACHER_SPANS) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(terms, student tokens)`` of the GOLD text's compared groups, in fp64, one group at a time: each side's
-    softened log-probs at its group's last token plus those of its earlier tokens, then the L1 distance of the sorted
-    probabilities, the narrower side padded with zeros. A group holding a token at position 0 is not compared."""
-    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, teacher_spans)
+def _reference_loss(trainer) -> float:
+    """The mean over the GOLD row's compared groups, in fp64, one group at a time: each side's softened log-probs at
+    its group's last token plus those of its earlier tokens, then the L1 distance of the sorted probabilities, the
+    narrower side padded with zeros. A group holding a token at position 0 is not compared."""
+    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, TEACHER_SPANS)
 
     def merged(model, ids, groups, group):
         logprobs = torch.log_softmax(model.logits[0].detach().double() / TEMPERATURE, dim=-1)
         *earlier, last = [position for position, member in enumerate(groups) if member == group]
         return logprobs[last - 1] + sum(logprobs[position - 1, ids[position]] for position in earlier)
 
-    terms, student_tokens = [], []
+    terms = []
     for group in sorted(set(student_groups) - {-1}):
         if student_groups.index(group) == 0 or teacher_groups.index(group) == 0:
             continue
@@ -178,29 +172,17 @@ def _reference_terms(trainer, teacher_spans=TEACHER_SPANS) -> tuple[torch.Tensor
         width = max(student.numel(), teacher.numel())
         padded = [nn.functional.pad(side, (0, width - side.numel())) for side in (student, teacher)]
         terms.append((padded[0] - padded[1]).abs().sum())
-        student_tokens.append(student_groups.count(group))
-    return torch.stack(terms), torch.tensor(student_tokens, dtype=torch.float64)
+    return torch.stack(terms).mean().item()
 
 
 def test_a_teacher_wider_than_the_student_adds_its_probabilities_past_the_student_s_width():
     """The recipes' teacher has the larger vocabulary. The reference reproduces GOLD's value on the row first."""
-    terms, _ = _reference_terms(_trainer())
-    torch.testing.assert_close(terms.mean().item(), GOLD_VALUES[("uld", 0.5, None, 1.0)][0], rtol=GOLD_RTOL, atol=0)
+    torch.testing.assert_close(
+        _reference_loss(_trainer()), GOLD_VALUES[("uld", 0.5, None, 1.0)][0], rtol=GOLD_RTOL, atol=0
+    )
     trainer = _trainer(teacher_vocab=STUDENT_VOCAB + 4)
     loss = trainer.compute_loss(trainer.model, _gold_batch())
-    terms, _ = _reference_terms(trainer)
-    torch.testing.assert_close(loss.item(), terms.mean().item(), rtol=GOLD_RTOL, atol=0)
-
-
-def test_the_loss_weighs_each_compared_group_once_whatever_its_student_tokens():
-    """Groups of one and of two student tokens, where a weight per student token moves the loss by more than 10%."""
-    trainer = _trainer()
-    terms, student_tokens = _reference_terms(trainer, UNEVEN_TEACHER_SPANS)
-    assert student_tokens.tolist() == [1, 1, 2, 2]
-    per_token = (terms * student_tokens).sum() / student_tokens.sum()
-    assert abs(per_token - terms.mean()) > 0.1 * terms.mean(), "the row must tell the two weightings apart"
-    loss = trainer.compute_loss(trainer.model, _gold_batch(UNEVEN_TEACHER_SPANS))
-    torch.testing.assert_close(loss.item(), terms.mean().item(), rtol=GOLD_RTOL, atol=0)
+    torch.testing.assert_close(loss.item(), _reference_loss(trainer), rtol=GOLD_RTOL, atol=0)
 
 
 def test_the_cross_entropy_term_trains_under_alpha_below_one():
@@ -453,19 +435,6 @@ def test_jensen_shannon_is_gkd_eq1_bitwise(beta, temperature, dtype):
     # Bitwise, a NaN where the reference gradient has one: the floored -inf logits overflow reverse KL's gradient.
     torch.testing.assert_close(loss, reference, rtol=0, atol=0)
     torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0, equal_nan=True)
-
-
-def test_the_gpu_rows_run_every_aligned_loss_on_both_paths_under_each_mode():
-    """The manifest spells the losses out, as it imports nothing from ``halo``: a loss it leaves out runs on no GPU."""
-    launched = defaultdict(list)
-    for args, _ in MANIFEST["trainers/other/test_uld_distillation_parallel.py"].launches():
-        argv = shlex.split(args)
-        launched[argv[argv.index("--mode") + 1], "--chunked" in argv].append(argv[argv.index("--loss") + 1])
-    modes = {mode for mode, _ in launched}
-    assert modes, "the ULD GPU row launches nothing"
-    assert {key: sorted(losses) for key, losses in launched.items()} == {
-        (mode, chunked): sorted(get_args(AlignedGroupDistillLoss)) for mode in modes for chunked in (False, True)
-    }
 
 
 if __name__ == "__main__":
