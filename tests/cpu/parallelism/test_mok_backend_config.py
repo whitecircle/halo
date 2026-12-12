@@ -197,9 +197,10 @@ def mok_import():
     mok._mok.cache_clear()
 
 
-def test_an_absent_package_reads_as_unavailable(mok_import):
+def test_an_absent_package_is_refused_as_not_installed(mok_import):
     sys.modules["mok"] = None  # the import system's marker for a module that is not there
-    assert not mok.is_mok_available()
+    with pytest.raises(RuntimeError, match="needs the mok package"):
+        mok.require_mok()
 
 
 def test_an_installed_package_that_does_not_import_raises(mok_import):
@@ -208,7 +209,7 @@ def test_an_installed_package_that_does_not_import_raises(mok_import):
     package.__path__ = []  # installed, with a ``functional`` that fails to import
     sys.modules["mok"] = package
     with pytest.raises(ImportError):
-        mok.is_mok_available()
+        mok.require_mok()
 
 
 def test_a_gpu_the_image_does_not_build_mok_for_is_refused(mok_import, monkeypatch):
