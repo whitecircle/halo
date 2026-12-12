@@ -112,9 +112,10 @@ Qwen3) drops out of the injection with that warning, so the run trains the targe
   performance is largely rank-independent; rank matters most when the learning rate is off.
 - **Alpha:** `alpha = rank` (conservative) or `2 * rank` (aggressive). For rank ≥ 64, prefer `use_rslora`.
 - **Target modules:** all-linear on a dense model or on stock experts (`use_grouped_gemm: false`). On EP layers it
-  runs on GPT-OSS, Qwen3 MoE, Gemma 4, Inkling and LFM-2, without reaching the fused expert tensors. Every other EP
-  family refuses it, as it would put PEFT layers inside the EP layer. There, name attention and expert projections
-  explicitly (see [MoE models](#moe-models--expert-targets-and-full-trained-modules)).
+  never reaches the expert banks, which are parameters. A linear layer inside an EP layer, such as a shared expert
+  built of linear layers, would take a PEFT layer there, and the trainer refuses that at construction
+  (`reject_peft_lora_in_ep_layers`). On such a model, name attention and expert projections explicitly (see
+  [MoE models](#moe-models--expert-targets-and-full-trained-modules)).
 - **Learning rate:** higher than the same run's full fine-tune on SFT and GRPO. The shipped SFT recipes start at `1e-4`, and the
   code-contests recipes run `3e-6` against `2e-7`.
 - **Dropout:** honored on SFT. The preference, reward and offline-GRPO trainers run TRL's
