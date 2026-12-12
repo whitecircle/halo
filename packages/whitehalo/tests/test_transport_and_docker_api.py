@@ -451,7 +451,7 @@ def test_resolve_docker_endpoint_variants(tmp_path: Path) -> None:
         pytest.param(ContainerEngine.DOCKER, ("rootful",), ("xdg_docker",), ("docker",), "xdg_docker", id="docker"),
         pytest.param(ContainerEngine.AUTO, ("rootful",), ("desktop",), ("docker",), "desktop", id="desktop"),
         pytest.param(ContainerEngine.AUTO, (), ("rootful", "podman"), ("docker",), "rootful", id="both-live"),
-        pytest.param(ContainerEngine.AUTO, ("xdg_docker",), (), ("docker", "podman"), "xdg_docker", id="none-live"),
+        pytest.param(ContainerEngine.AUTO, ("xdg_docker",), (), ("docker", "podman"), "podman-cli", id="stale-docker"),
         pytest.param(ContainerEngine.AUTO, ("xdg_docker",), (), ("podman",), "podman-cli", id="podman-cli"),
     ],
 )
