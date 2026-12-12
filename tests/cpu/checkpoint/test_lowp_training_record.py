@@ -1,6 +1,7 @@
 """``lowp_training.json``: every save of a low-precision run records every ``lowp_*`` setting and the expert backend.
 A resume under other values is refused by the training script before the model loads and by the trainer before any weight loads, a bf16 run
-writes nothing, and the export's manifest names the activation operand the weights were trained against."""
+writes nothing, the export's manifest names the activation operand the weights were trained against, and an export off
+the recorded scope is refused."""
 
 import json
 from dataclasses import fields
@@ -251,6 +252,53 @@ def test_the_export_manifest_names_the_activation_operand(tmp_path, recorded):
     else:
         assert manifest["scope"]["activation_precision"] == "bf16"
         assert "lowp_activation_precision 'bf16'" in manifest["note"]
+
+
+EXPERTS_ONLY = LowpSpec(precision="mxfp4", apply_dense_mlp=False)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "flags", "match"),
+    [
+        (EXPERTS_ONLY, {}, r"lowp_apply_dense_mlp=True, .* Pass --no-lowp_apply_dense_mlp\."),
+        (LowpSpec(precision="mxfp4", apply_moe_experts=False), {}, r"Pass --no-lowp_apply_moe_experts\."),
+        (LowpSpec(precision="mxfp4"), {"apply_dense_mlp": False}, r"Pass --lowp_apply_dense_mlp\."),
+        (
+            LowpSpec(precision="mxfp4", keep_first_blocks=1, keep_last_blocks=1),
+            {"keep_first_blocks": 0},
+            r"lowp_keep_first_blocks=0, lowp_keep_last_blocks=0, .* Pass --lowp_keep_first_blocks 1 "
+            r"--lowp_keep_last_blocks 1\.",
+        ),
+    ],
+    ids=["dense-added", "experts-added", "dense-dropped", "keep-window"],
+)
+def test_an_export_off_the_recorded_scope_is_refused_before_any_write(tmp_path, recorded, flags, match):
+    """At its default flags an export of an experts-only run quantized the dense MLPs too, under a manifest naming the
+    default scope beside a record that says otherwise."""
+    source = _write(tmp_path / "src", _weights())
+    write_lowp_record(_pc(recorded), source)
+    with pytest.raises(ValueError, match=match):
+        quantize_checkpoint(source, str(tmp_path / "out"), "mxfp4", export_format="block_scaled", **flags)
+    assert not (tmp_path / "out").exists()
+
+
+def test_an_export_at_the_recorded_scope_names_it_and_the_backend(tmp_path):
+    source = _write(tmp_path / "src", _weights())
+    write_lowp_record(_pc(EXPERTS_ONLY), source)
+    quantize_checkpoint(source, str(tmp_path / "out"), "mxfp4", export_format="block_scaled", apply_dense_mlp=False)
+    with open(tmp_path / "out" / "quantization_config.json") as handle:
+        manifest = json.load(handle)
+    assert manifest["scope"]["apply_dense_mlp"] is False
+    assert manifest["scope"]["backend"] == "simulated" and manifest["scope"]["activation_precision"] == "match"
+    assert not any(".mlp.gate_proj" in name for name in manifest["quantized_weights"]), "dense MLPs stay bf16"
+    assert any(".experts." in name for name in manifest["quantized_weights"])
+
+
+def test_a_source_without_a_record_exports_at_the_flags_given(tmp_path):
+    source = _write(tmp_path / "src", _weights())
+    quantize_checkpoint(source, str(tmp_path / "out"), "mxfp4", export_format="block_scaled", apply_dense_mlp=False)
+    with open(tmp_path / "out" / "quantization_config.json") as handle:
+        assert json.load(handle)["scope"]["backend"] is None
 
 
 def test_a_malformed_record_stops_the_export_before_any_write(tmp_path):

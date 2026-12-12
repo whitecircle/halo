@@ -118,8 +118,8 @@ class LowpSpec:
             raise ValueError(
                 "lowp_backend='native' casts the expert activations inside its kernels (DeepGEMM's to fp8 per 1x128, "
                 "MoK's under moe_backend 'mok' to mxfp8 per 1x32), so lowp_activation_precision='bf16' cannot hold "
-                "there. Use 'match' ('fp8' too on DeepGEMM's mxfp4 kernel), or lowp_backend='simulated' for "
-                "weight-only QAT."
+                "there. Use 'match' ('fp8' too on DeepGEMM's mxfp4 kernel), or lowp_backend='simulated' on moe_backend "
+                "'deepep' for weight-only QAT (MoK's experts take 'match' alone)."
             )
         if self.backward_precision == "fp8" and not self.native:
             raise ValueError(

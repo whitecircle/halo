@@ -263,10 +263,14 @@ python scripts/after_training/quantize_to_lowp.py \
     --format mxfp8            # or mxfp4 / nvfp4
 ```
 
-Pass the run's **scope** back in; the weights do not carry it. `--lowp_apply_dense_mlp`,
+Pass the run's **scope** back in. `--lowp_apply_dense_mlp`,
 `--lowp_apply_moe_experts`, `--lowp_keep_first_blocks` and `--lowp_keep_last_blocks` are the four
 config fields verbatim, at the config's defaults; the bools take the `--no-` form to turn off. A negative
-window is refused, as training refuses it.
+window is refused, as training refuses it. A run that trained in low precision saved its precision, scope and backend
+in `lowp_training.json` beside its weights, and an export whose four flags disagree with it is refused before any
+write, since it would quantize other layers than training did. A checkpoint without the record (a bf16 run, or one
+from before it) is exported at the flags as given. The manifest's `scope` carries the record's
+`activation_precision` and `backend`.
 
 Pass the run's precision flags too: `--bf16`, or `--no-bf16` for a run that computed in fp32;
 `--fp16` is refused, as training refuses `fp16: true` under a low `lowp_precision`. With neither, the export reads

@@ -21,6 +21,7 @@ from huggingface_hub.errors import StrictDataclassError
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.config_export import write_config_json
 from halo.checkpoint.format import (
+    LOWP_TRAINING_FILE,
     MERGED_ADAPTER_CONFIG_DIR,
     RESUME_ADAPTER_DIR,
     SAFETENSORS_METADATA,
@@ -836,7 +837,6 @@ def _write_manifest(
     lowp_precision: str,
     compute_dtype: torch.dtype,
     merged_adapter: bool,
-    activation_precision: str | None = None,
 ) -> None:
     """Copy every non-weight file and write a ``quantization_config.json`` describing the block-scaled scheme. Under
     compressed-tensors, ``config.json`` carries the config its loaders read over ``targets`` instead, and the manifest
@@ -852,6 +852,7 @@ def _write_manifest(
         "halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale is the reciprocal of the stored "
         "weight_global_scale."
     )
+    activation_precision = scope["activation_precision"]
     if activation_precision is None:
         note += (
             " The source records no lowp_activation_precision (it predates the record, or did not train in low "
@@ -901,6 +902,29 @@ def _write_manifest(
     if config is not None:
         config["quantization_config"] = compressed_tensors_config(fmt, targets) if compressed_tensors else manifest
         write_config_json(output_dir, config)
+
+
+def _reject_scope_off_record(record: dict | None, input_dir: str, **scope: bool | int) -> None:
+    """Refuse, before any write, ``lowp_*`` scope flags other than the run recorded beside its weights: the export
+    would quantize other layers than its QAT forward did, under a manifest that says it reproduces it. A source with no
+    record (a bf16 run, or a save from before the record) takes the flags as given."""
+    if record is None:
+        return
+    off = {name: value for name, value in scope.items() if record[f"lowp_{name}"] != value}
+    if not off:
+        return
+    flags = []
+    for name in off:
+        recorded = record[f"lowp_{name}"]
+        if isinstance(recorded, bool):
+            flags.append(f"--{'' if recorded else 'no-'}lowp_{name}")
+        else:
+            flags.append(f"--lowp_{name} {recorded}")
+    given = ", ".join(f"lowp_{name}={value!r}" for name, value in off.items())
+    raise ValueError(
+        f"{input_dir} trained under the lowp_* scope its {LOWP_TRAINING_FILE} records, and this export asks for "
+        f"{given}, so it would quantize other layers than the QAT forward did. Pass {' '.join(flags)}."
+    )
 
 
 def quantize_checkpoint(
@@ -956,6 +980,14 @@ def quantize_checkpoint(
     # Not a flag: the run wrote it beside its weights. Read before any write, so a malformed record stops the export
     # with the output untouched; a source without one leaves the mode unknown.
     record = recorded_lowp(input_dir)
+    _reject_scope_off_record(
+        record,
+        input_dir,
+        apply_dense_mlp=apply_dense_mlp,
+        apply_moe_experts=apply_moe_experts,
+        keep_first_blocks=keep_first_blocks,
+        keep_last_blocks=keep_last_blocks,
+    )
     activation_precision = None if record is None else record["lowp_activation_precision"]
     view = _resolve_model_view(input_dir, trust_remote_code=trust_remote_code)
     family = view.family
@@ -1036,7 +1068,10 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
         "kept_blocks": sorted(kept_blocks),
     }
+    # The record's numerics beside the restated scope: the activation operand, and the backend whose kernel casts it
+    # under native (DeepGEMM's fp8 1x128 or MoK's MXFP8). None where the source holds no record.
     scope["activation_precision"] = activation_precision
+    scope["backend"] = None if record is None else record["lowp_backend"]
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
         # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an
@@ -1063,6 +1098,5 @@ def quantize_checkpoint(
             lowp_precision=lowp_precision,
             compute_dtype=plan.compute_dtype,
             merged_adapter=merged_adapter,
-            activation_precision=activation_precision,
         )
     _log_export(tally, fmt, verify=verify)
