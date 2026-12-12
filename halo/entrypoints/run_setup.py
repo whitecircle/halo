@@ -166,7 +166,7 @@ def prepare_distributed_resume(
             what=LOWP_TRAINING_FILE,
             checkpoint=checkpoint,
         )
-        reject_lowp_resume_mismatch(record, parallelism_config.lowp, checkpoint)
+        reject_lowp_resume_mismatch(record, parallelism_config, checkpoint)
     weights_source = resolve_resume_weights_source(checkpoint, model_config, parallelism_config)
     return checkpoint, weights_source
 

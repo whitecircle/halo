@@ -143,15 +143,19 @@ every near-zero block. `tests/gpu/kernels/test_lowp_activation_precision.py` hol
 converted contraction must split into 128s, checked at load beside the weight's own block check.
 
 `fp8` beside `lowp_precision: fp8` is refused, since it would only move mxfp8's activation blocks from 1×32 to 1×128.
-`bf16` under `lowp_backend: native` is refused, since DeepGEMM casts the activations inside its kernel. The native
-path takes `match` or `fp8` and runs the same cast for both.
+`bf16` under `lowp_backend: native` is refused, since the native kernels cast the activations themselves. On DeepGEMM
+(`moe_backend: deepep`) the native path takes `match` or `fp8`, which run the same 1×128 fp8 cast, `match` alone under
+`lowp_precision: fp8`. Under `moe_backend: mok` the native path runs MoK's MXFP8 kernels, 1×32 blocks on both operands,
+and MoK takes no other low precision on the experts, so `match` is the only mode there and means that MXFP8 cast.
 
 Every save of a low-precision run writes `lowp_training.json` with every `lowp_*` setting: `lowp_precision`,
 `lowp_backend`, `lowp_backward_precision`, `lowp_activation_precision`, `lowp_apply_dense_mlp`, `lowp_apply_moe_experts`,
-`lowp_keep_first_blocks` and `lowp_keep_last_blocks`. A resume under other values is refused before the model loads
+`lowp_keep_first_blocks` and `lowp_keep_last_blocks`, and the run's `moe_backend`, which picks DeepGEMM's or MoK's
+native kernels. A resume under other values is refused before the model loads
 (the training scripts check as they resolve the resume), and the trainer checks again before it
 restores the checkpoint, since the resume would go on training a different function under the restored optimizer
-state. A checkpoint without the file (a bf16 run, or one
+state. A change of `moe_backend` is refused only between two native runs, as a simulated run computes the same function
+on either. A checkpoint without the file (a bf16 run, or one
 saved before the record existed) resumes as it is. `quantize_to_lowp.py` copies the record into its manifest's
 `scope` as `activation_precision`.
 

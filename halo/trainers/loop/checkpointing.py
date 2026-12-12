@@ -84,7 +84,7 @@ class CheckpointingMixin:
         self._mark_model_save_collectives_done()
         # A writer-local tail, past the mark: a resume refuses other numerics, and an export reads the activation mode.
         if is_fs_save_rank():
-            write_lowp_record(self.parallelism_config.lowp, output_dir)
+            write_lowp_record(self.parallelism_config, output_dir)
 
     def create_model_card(self, *args, tags: str | list[str] | None = None, **kwargs):
         """Add the Halo Hub tags beside TRL's own on the card it writes from ``_tag_names`` alone."""
@@ -109,7 +109,7 @@ class CheckpointingMixin:
             what=LOWP_TRAINING_FILE,
             checkpoint=checkpoint,
         )
-        reject_lowp_resume_mismatch(record, self.parallelism_config.lowp, checkpoint)
+        reject_lowp_resume_mismatch(record, self.parallelism_config, checkpoint)
 
     def _weights_load_context(self) -> CheckpointLoadContext:
         """A trainer whose saves write a sub-module's names overrides this."""
