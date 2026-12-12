@@ -1,6 +1,8 @@
 """What a GPU row on ``moe_backend: mok`` builds and how it is judged: the tiny-model fields MoK's kernels take, its MXFP8
 recipe, and which EP layers the run's forwards really sent through MoK, in which recipe."""
 
+import functools
+
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
@@ -13,16 +15,17 @@ MOK_MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8"
 
 
 class MoKLaunches:
-    """Every MoK forward of the process from :meth:`install` on, by the ``MoKExperts`` that ran it: the ``mxfp8`` flag
-    its layer handed it. The warm-up calls the kernels past ``__call__`` and is not counted."""
+    """Every MoK forward of the process from :meth:`install` until another install, by the ``MoKExperts`` that ran it:
+    the ``mxfp8`` flag its layer handed it. The warm-up calls the kernels past ``__call__`` and is not counted."""
 
     def __init__(self):
         self._recipes: dict[int, list[bool]] = {}
 
     def install(self) -> "MoKLaunches":
-        """Wrap ``MoKExperts.__call__`` for the process; once per process."""
-        call = MoKExperts.__call__
+        """Make this the process's one recorder of ``MoKExperts`` calls, in place of any installed before."""
+        call = getattr(MoKExperts.__call__, "__wrapped__", MoKExperts.__call__)
 
+        @functools.wraps(call)
         def recorded(experts, x, top_experts, router_weights, banks, mxfp8=False):
             self._recipes.setdefault(id(experts), []).append(mxfp8)
             return call(experts, x, top_experts, router_weights, banks, mxfp8)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """The MoK GPU rows' verdict on which EP layers ran MoK and in which recipe: each check trips on the run it exists for,
-DeepEP layers, a layer no forward reached and forwards in the other recipe, on one gloo rank."""
+DeepEP layers, a layer no forward reached and forwards in the other recipe, and a recorder a later install replaced
+records nothing, on one gloo rank."""
 
 import datetime
 
@@ -43,13 +44,15 @@ def _judged_on_rank(rank: int) -> None:
     torch.cuda.is_available = lambda: False  # require_mok refuses a visible GPU that is not SM103
     mok._mok = object
     mok._MoKFn.apply = lambda x, *args: x
-    launches = MoKLaunches().install()
+    replaced = MoKLaunches().install()
+    launches = MoKLaunches().install().install()
 
-    def verdicts(model: nn.Module, mxfp8: bool) -> tuple[bool, ...]:
-        return tuple(launches.checks(model, mxfp8=mxfp8, device=torch.device("cpu")).values())
+    def verdicts(model: nn.Module, mxfp8: bool, recorder: MoKLaunches = launches) -> tuple[bool, ...]:
+        return tuple(recorder.checks(model, mxfp8=mxfp8, device=torch.device("cpu")).values())
 
     model = _layers("mok")
     _forward(*model.values())
+    assert verdicts(model, mxfp8=False, recorder=replaced) == (True, False, False), "a replaced recorder"
     assert verdicts(model, mxfp8=False) == (True, True, True)
     _forward(model["first"])
     assert verdicts(model, mxfp8=False) == (True, False, False), "a layer no forward reached"
