@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
@@ -51,7 +52,7 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.context_window import ROW_BUDGET_FIELDS, is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -83,6 +84,10 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.reference_image_features import (
+    ReferenceImageFeatures,
+    build_reference_image_features,
+)
 from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -120,6 +125,13 @@ class OfflineGRPOTrainer(
         "ref_logps": ("positive", "negative"),
         "ref_logps_unclamped": ("negative",),
     }
+    # Set at construction where a reference scored with the adapters off can take the policy pass's image features.
+    _reference_image_features: ReferenceImageFeatures | None = None
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The two budgets: the config's ``max_length`` is not a key."""
+        return " plus ".join(ROW_BUDGET_FIELDS)
 
     def __init__(
         self,
@@ -246,6 +258,8 @@ class OfflineGRPOTrainer(
             preprocess_logits_for_metrics,
             **dist_kwargs,
         )
+        if is_vlm and self.beta != 0.0 and not self._precompute_reference and self.ref_model is None:
+            self._reference_image_features = build_reference_image_features(self.accelerator.unwrap_model(self.model))
         self._finish_offline_init(train_dataset, eval_dataset)
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
@@ -373,7 +387,9 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        image_features = self._reference_image_features
+        with image_features.recording() if image_features else nullcontext():
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -382,7 +398,11 @@ class OfflineGRPOTrainer(
                 if ref_logps is None:
                     raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
             else:
-                with torch.no_grad(), self._reference_policy() as reference:
+                with (
+                    torch.no_grad(),
+                    self._reference_policy() as reference,
+                    image_features.replaying() if image_features else nullcontext(),
+                ):
                     ref_logps = self._get_per_token_logps(
                         reference, input_ids, attention_mask, logits_to_keep, vision_inputs
                     )

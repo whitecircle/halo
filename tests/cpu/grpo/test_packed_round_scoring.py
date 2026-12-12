@@ -15,13 +15,14 @@ from trl import GRPOTrainer
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.trainers.grpo.environmental.packed_rounds import PackedMicrobatchMixin
-from halo.trainers.grpo.environmental.routing_replay import RoutingReplayInjector
+from halo.trainers.grpo.environmental.routing_replay import RoutingReplayInjector, RoutingReplayMixin
 from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
 from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
 from halo.trainers.grpo.on_policy import GenerationRoundMixin
 from halo.trainers.grpo.rounds.microbatch_plan import MicrobatchPlan
 from halo.trainers.grpo.rounds.packed_rounds import (
+    BIN_ROWS_KEY,
     SLOT_ACTIVE_KEY,
     SLOT_IS_ACTIVE_KEY,
     SLOT_ROWS_KEY,
@@ -363,6 +364,29 @@ def test_a_slots_filler_rows_are_inert_and_carry_no_routing_row():
     assert view["prompt_ids"].tolist() == [[3, 4], [9, 9]]
     assert view["prompt_mask"].tolist() == [[False, False], [False, True]]
     assert view["importance_sampling_ratio"].tolist() == [1.0, 1.0]
+
+
+def test_the_replay_arms_a_slots_bin_rows_and_nothing_for_an_empty_bin():
+    """The forward carries the bin's rows only, and an armed mask must be consumed whole."""
+    armed = []
+    host = types.SimpleNamespace(
+        _replay_row_spans=True,
+        _rollout_routing=object(),
+        _routing_injector=types.SimpleNamespace(
+            arm_rows=lambda routing, rows, attended, spans: armed.append((rows, tuple(attended.shape), spans))
+        ),
+    )
+    view = {
+        ROUTING_ROWS_KEY: torch.tensor([4, 2, -1]),
+        "prompt_mask": torch.tensor([[0, 1, 1], [1, 1, 1], [0, 0, 1]]),
+        "completion_mask": torch.tensor([[1, 1], [1, 0], [0, 0]]),
+    }
+    RoutingReplayMixin._arm_loss_forward_replay(host, view | {BIN_ROWS_KEY: 2})
+    assert armed == [([4, 2], (2, 5), [(1, 5), (0, 4)])]
+    RoutingReplayMixin._arm_loss_forward_replay(
+        host, view | {BIN_ROWS_KEY: 0, ROUTING_ROWS_KEY: torch.tensor([-1] * 3)}
+    )
+    assert len(armed) == 1, "an inert row's forward has no mask to consume"
 
 
 def test_the_mixin_sits_ahead_of_the_deal_and_the_tp_resync_and_is_configured_at_construction():

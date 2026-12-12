@@ -56,7 +56,7 @@ def test_the_launch_key_check_fails_its_negative_control():
     )
     findings = probe_findings(probe, _MARKER)
     assert findings and all(finding.startswith("_place_kernel") for finding in findings), findings
-    assert any("n_rows" in finding for finding in findings) and any("n_valid" in finding for finding in findings)
+    assert any("n_rows" in finding for finding in findings) and any("n_sorted" in finding for finding in findings)
 
 
 def test_every_receive_size_backward_launches_only_kernels_the_warm_up_loaded():
@@ -95,6 +95,39 @@ def test_on_cuda_every_sort_is_the_counting_sort(monkeypatch, counts):
     assert calls == [("_counting_sort", counts), ("_argsort_routing", counts)]
 
 
+_MASK_PROBE = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels import moe_route_sort
+
+slots = 2**29 + 128
+hist = torch.tensor([[0, 0, 0, slots]], dtype=torch.int32)
+
+
+def scan_ok(mask):
+    offs, shift, ok = torch.empty(4, dtype=torch.int32), torch.empty_like(hist), torch.empty(1, dtype=torch.int32)
+    weighted = (4 * slots) & moe_route_sort._CHECKSUM_MASK
+    moe_route_sort._scan_kernel[(1,)](
+        hist, offs, shift, ok, 1, 4, slots, slots, weighted, 128, E_PAD=4, CHUNK=1, CHECKSUM_MASK=mask
+    )
+    return str(int(ok))
+
+
+print({marker!r} + "|".join([scan_ok(moe_route_sort._CHECKSUM_MASK), scan_ok(-1)]))
+"""
+
+
+def test_the_scan_masks_a_weighted_group_sum_past_31_bits():
+    """One block whose fourth local expert holds 2**29 + 128 slots: weighted by 4 the sum passes int32, and the probe
+    hands the scan that sum masked to 31 bits. With every bit kept (-1) the scan refuses the same counts."""
+    assert probe_findings(_MASK_PROBE.format(marker=_MARKER), _MARKER) == ["1", "0"]
+
+
+def _scan_constexprs(e_pad: int) -> dict[str, int]:
+    return {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}
+
+
 def test_mis_sized_counts_raise():
     with pytest.raises(ValueError, match="2 receive counts for 4 local experts"):
         sort_routing_by_expert(torch.zeros(2, 2, dtype=torch.long), torch.rand(2, 2), 4, (3, 1))
@@ -107,7 +140,7 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": moe_route_sort._BLOCK_SLOTS // k_pad, "E_PAD": e_pad}
     kernels = (
         (moe_route_sort._histogram_kernel, block),
-        (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),
+        (moe_route_sort._scan_kernel, {**_scan_constexprs(e_pad), "CHECKSUM_MASK": moe_route_sort._CHECKSUM_MASK}),
         (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS}),
     )
     pointer_types = {"experts_ptr": "*i64", "weights_ptr": "*fp32", "sorted_token_ptr": "*i64"}
