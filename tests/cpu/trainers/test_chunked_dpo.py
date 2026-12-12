@@ -29,6 +29,7 @@ import halo.trainers.head_projection as head_projection
 import halo.trainers.hidden_state_forward as hidden_state_forward
 import halo.trainers.preference.chunked_dpo as chunked_dpo
 import tests.common.dpo_scoring as dpo_scoring
+from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.head_transform import HeadTransform
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -708,6 +709,58 @@ def test_real_trainer_constructs_precomputes_and_evaluates_loss_only(tmp_path, n
     batch = trainer.data_collator([trainer.train_dataset[i] for i in range(2)])
     with pytest.raises(ValueError, match="does not return raw logits"):
         trainer.compute_loss(trainer.model, batch, return_outputs=True)
+
+
+@pytest.mark.parametrize("precompute_batch", [None, 4], ids=["split-batches", "precompute-batch"])
+def test_trls_reference_sweeps_fit_the_mok_budget(tmp_path, monkeypatch, precompute_batch):
+    """MoK sizes its buffers once from the config's budget, so every batch the real constructor sweeps the reference
+    at, times DPO's rows per example, must fit the rows that budget declares."""
+    swept: list[int] = []
+    sweep = DistributedDPOTrainer._sweep_reference_logps
+
+    def recorded(self, dataset, name, batch_size, needed):
+        swept.append(batch_size)
+        return sweep(self, dataset, name, batch_size, needed)
+
+    monkeypatch.setattr(DistributedDPOTrainer, "_sweep_reference_logps", recorded)
+    args = DPOConfig(
+        output_dir=str(tmp_path),
+        use_cpu=True,
+        bf16=False,
+        report_to=[],
+        max_steps=1,
+        gradient_checkpointing=False,
+        precompute_ref_log_probs=True,
+        precompute_ref_batch_size=precompute_batch,
+        max_length=16,
+        per_device_train_batch_size=1,
+        per_device_eval_batch_size=3,
+        dataloader_num_workers=0,
+        dataset_num_proc=1,
+        disable_tqdm=True,
+        use_liger_kernel=False,
+    )
+    rows = Dataset.from_list(
+        [
+            {"prompt": "t4 t5", "chosen": "t6 t7 t8", "rejected": "t9 t10"},
+            {"prompt": "t11", "chosen": "t12", "rejected": "t13 t14 t15"},
+        ]
+    )
+    DistributedDPOTrainer(
+        model=_model(),
+        args=args,
+        train_dataset=rows,
+        eval_dataset=rows,
+        processing_class=_tokenizer(),
+        parallelism_config=ParallelismConfig(),
+    )
+    budget = parallelism_config_from_args(
+        ParallelismArguments(moe_backend="mok", fsdp_shard_ep1_experts=False),
+        trainer_cls=DistributedDPOTrainer,
+        training_config=args,
+    ).ep_rows_per_device
+    assert len(swept) == 2, "the train and eval splits each sweep"
+    assert max(swept) * DistributedDPOTrainer.FORWARD_ROWS_PER_EXAMPLE <= budget, (swept, budget)
 
 
 def test_real_cpu_training_checkpoint_resume_and_export(tmp_path):
