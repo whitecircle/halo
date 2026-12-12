@@ -249,9 +249,11 @@ def scored_labels(script_args) -> dict[str, bool]:
     return {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
 
 
-def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool]) -> str | None:
+def _baseline_mismatch(
+    baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool], eval_batch: int
+) -> str | None:
     """Why the pass ``baseline_dir`` records does not compare with one scoring ``labels`` over the rows of
-    ``fingerprint``, if so."""
+    ``fingerprint`` in batches of ``eval_batch``, if so."""
     if baseline["rows"]["fingerprint"] != fingerprint:
         return (
             f"{baseline_dir} scored other rows than this pass (rows {baseline['rows']['count']}, seed "
@@ -263,6 +265,13 @@ def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str, labe
         return (
             f"{baseline_dir} scored other tokens of the same rows ({baseline['rows']['labels']} against {labels}), so "
             f"the two losses do not compare. Rerun the baseline with this pass's label settings."
+        )
+    recorded_batch = baseline["layout"]["per_device_eval_batch_size"]
+    if recorded_batch != eval_batch:
+        return (
+            f"{baseline_dir} scored the rows at per_device_eval_batch_size={recorded_batch} and this pass at "
+            f"{eval_batch}: eval_loss is the mean of each batch's token mean, so the two losses do not compare. "
+            f"Rerun the baseline at per_device_eval_batch_size: {eval_batch}."
         )
     return None
 
@@ -281,9 +290,9 @@ def run_lowp_calibration(
     ``lowp`` declares, and write the calibration directory from rank 0; returns the manifest. Under ``fp4`` every
     quantized module's input is observed as the simulated forward receives it, ahead of its fake-quant, and the
     statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass only scores,
-    the reference a ``baseline_dir`` of a later pass names, which must agree on the rows and on ``labels``
-    (:func:`scored_labels`). The trainer wrapped the model when it was built, so the forward is the training one for
-    the layout, with no setup of its own."""
+    the reference a ``baseline_dir`` of a later pass names, which must agree on the rows, on ``labels``
+    (:func:`scored_labels`) and on ``per_device_eval_batch_size``. The trainer wrapped the model when it was built, so
+    the forward is the training one for the layout, with no setup of its own."""
     lowp: LowpSpec = trainer.parallelism_config.lowp
     observes = lowp.enabled
     if observes and lowp.precision != CALIBRATED_PRECISION:
@@ -304,7 +313,9 @@ def run_lowp_calibration(
         if is_global_main_process():
             try:
                 baseline = read_calibration_manifest(baseline_dir)
-                mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
+                mismatch = _baseline_mismatch(
+                    baseline_dir, baseline, fingerprint, labels, trainer.args.per_device_eval_batch_size
+                )
             except Exception as error:  # every failure must reach the peers
                 mismatch = refusal_text(error)
         reject_across_ranks(mismatch, "the calibration baseline", ValueError)

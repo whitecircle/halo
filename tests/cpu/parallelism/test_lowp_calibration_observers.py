@@ -557,10 +557,16 @@ def test_the_pass_warns_of_every_expert_input_that_takes_its_layers_scale(tmp_pa
 
 @pytest.mark.parametrize(
     ("baseline", "message"),
-    (({"rows": 8}, "scored other rows"), ({"completions_only": True}, "scored other tokens of the same rows")),
+    (
+        ({"rows": 8}, "scored other rows"),
+        ({"completions_only": True}, "scored other tokens of the same rows"),
+        # The same rows: eval_loss averages per batch, so a batch of two pools what batches of one weigh apart.
+        ({"batch": 2}, "per_device_eval_batch_size=2 and this pass at 1"),
+    ),
 )
-def test_a_baseline_over_other_rows_or_labels_is_refused(tmp_path, baseline, message):
-    _pass(_StubTrainer(LowpSpec(precision="bf16")), tmp_path / "bf16", **baseline)
+def test_a_baseline_that_scored_otherwise_is_refused(tmp_path, baseline, message):
+    given = dict(baseline)
+    _pass(_StubTrainer(LowpSpec(precision="bf16"), batch=given.pop("batch", 1)), tmp_path / "bf16", **given)
     trainer = _StubTrainer(LowpSpec(precision="fp4"))
     with pytest.raises(ValueError, match=message):
         _pass(trainer, tmp_path / "fp4", baseline_dir=str(tmp_path / "bf16"))
