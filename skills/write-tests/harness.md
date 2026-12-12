@@ -91,6 +91,7 @@ Build checks from these rather than re-deriving them per file:
 | `record_routed_first_step` / `capturing_routed_forwards` / `pinned_reference_routing` / `routed_first_step_checks` | `tests/common/routed_first_step.py` | the routed half `first_step.py` leaves out: a parallel run's EP layers (picks, routed outputs, whole router and expert gradients) against a stock reference whose MoE blocks route on the run's own top-k picks, so a bf16 near-tie cannot move a token between experts; the checks also refuse a pick outside the near-tie bound and a token naming one expert twice |
 | `skip_unless_local_checkpoint(path, env_var)` | `tests/common/harness.py` | the `SKIP:` exit for a suite whose local checkpoint is absent, called under `__main__` before `run()` |
 | `skip_unless_blackwell(what)` | `tests/common/harness.py` | the same `SKIP:` exit for a suite or row that runs FlashAttention 4, on a pre-Blackwell GPU |
+| `skip_unless_mok()` | `tests/common/harness.py` | the same `SKIP:` exit for a suite or row that runs `moe_backend: mok`, where `require_mok` raises: an image without the `mok` package, or a GPU other than SM103 (B300) |
 | `cuda_syncs_are_errors()` | `tests/common/harness.py` | CUDA's sync debug mode at `error` over a block, for a path that must not synchronize the host |
 | `recorded_launch_keys(kernels)` / `moved_arguments` | `tests/common/triton_launch_keys.py` | the Triton specialization key of each launch of kernels run under `TRITON_INTERPRET=1`, and the arguments whose specialization differs between two keys, so a CPU test compares the binaries two launches would run |
 | `max_or_nan(values, *, default=)` | `tests/common/numerics.py` | the largest value, NaN when any is NaN; the builtin `max` drops a NaN anywhere but first, so a bound on it would pass |
@@ -271,7 +272,7 @@ SIGTERMs would overwrite the real cause. It then classifies:
   a 2-GPU `core` smoke is a real ERROR — that config must fit); an unreachable
   `vllm_server`/`sglang_server` engine, unless `HALO_TEST_REQUIRE_SERVER` names it (then a
   `UsageError`); or an exit-0 run that printed a `SKIP:` line (`skip_unless_local_checkpoint`,
-  `skip_unless_blackwell`).
+  `skip_unless_blackwell`, `skip_unless_mok`).
   **Zero** visible GPUs is a `UsageError`, never a skip.
 
 All of this runs inside the Docker image; selection is by marker, e.g. `pytest -m "gpu and
