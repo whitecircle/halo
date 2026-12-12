@@ -356,6 +356,14 @@ def test_the_fingerprint_follows_the_documents_a_packed_row_holds():
     assert rows_fingerprint(one)[0] != rows_fingerprint(one.remove_columns("seq_lengths"))[0]
 
 
+def test_one_packed_row_does_not_fingerprint_as_two_plain_rows():
+    """Each value list is hashed behind its length, so without the row count and the column names one row's
+    seq_lengths would hash as a second row's input_ids."""
+    packed = Dataset.from_dict({"input_ids": [[10, 11, 12, 13]], "seq_lengths": [[2, 2]]})
+    plain = Dataset.from_dict({"input_ids": [[10, 11, 12, 13], [2, 2]]})
+    assert rows_fingerprint(packed)[0] != rows_fingerprint(plain)[0]
+
+
 def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
     """The refusals come before the build, the trainer is built for a run that evaluates and opens no tracker, since
     the collator and row rules size for an eval batch on such a run only, and the pass gets the config's values."""

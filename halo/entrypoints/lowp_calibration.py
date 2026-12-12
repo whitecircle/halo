@@ -207,13 +207,16 @@ def select_calibration_rows(dataset, rows: int, seed: int):
 
 
 def rows_fingerprint(dataset) -> tuple[str, int]:
-    """``(sha256 over every row's input_ids and, where rows carry them, seq_lengths, total tokens)``: two passes scored
-    the same rows exactly when it agrees. The packing collator reads ``seq_lengths`` for each document's positions and
-    label mask, so the same tokens split into other documents score otherwise."""
+    """``(sha256 over the row count and every row's input_ids and, where rows carry them, seq_lengths, each under its
+    column's name, total tokens)``: two passes scored the same rows exactly when it agrees. The packing collator reads
+    ``seq_lengths`` for each document's positions and label mask, so the same tokens split into other documents score
+    otherwise, and one packed row must not hash as two plain ones."""
     digest, tokens = hashlib.sha256(), 0
     columns = [name for name in ("input_ids", "seq_lengths") if name in dataset.column_names]
+    digest.update(len(dataset).to_bytes(8, "little"))
     for row in dataset.select_columns(columns):
         for name in columns:
+            digest.update(name.encode())
             values = torch.as_tensor(row[name], dtype=torch.int64)
             if name == "input_ids":
                 tokens += values.numel()

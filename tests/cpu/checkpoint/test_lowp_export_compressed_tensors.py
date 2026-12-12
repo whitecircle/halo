@@ -51,6 +51,7 @@ from halo.kernels.lowp.spec import QuantFormat
 from tests.common.block_scaled_decoding import e8m0_scales, unpack_e2m1
 from tests.common.fake_engines import FakeVLLMServer
 from tests.common.repo import REPO_ROOT, load_script_module
+from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
 
 _BLOCKS = 3
 _EXPERTS = 2
@@ -700,6 +701,49 @@ def test_the_w4a4_config_equals_compressed_tensors_own_serialization_of_nvfp4():
 def test_a_format_scaled_at_run_time_declares_no_static_input_scale(fmt):
     with pytest.raises(ValueError, match=f"{fmt} takes no static input scale"):
         compressed_tensors_config(fmt, _RECORD["targets"], static_input_scales=True)
+
+
+def test_each_module_reads_the_site_of_the_name_it_loads_into(tmp_path):
+    """DeepSeek-V4 stores ``ffn.shared_experts.w1`` and ``ffn.experts.<i>.w1`` and loads them as
+    ``mlp.shared_experts.gate_proj`` and into the EP layer at ``mlp``, the names the pass gives its sites. Each stored
+    module takes the scale of the site it loads into, written under its stored name."""
+    src = tmp_path / "dsv4"
+    build_tiny_family_checkpoint(TINY_MOE_FAMILIES["deepseek_v4"], str(src), overrides={"num_hidden_layers": 2})
+    experts = json.loads((src / "config.json").read_text())["n_routed_experts"]
+    sites, octave, want = [], 0, {}
+    shared = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
+    for block in range(2):
+        for stored, live in shared.items():
+            octave += 1
+            sites.append(
+                CalibrationSite(
+                    f"model.layers.{block}.mlp.shared_experts.{live}",
+                    DENSE_SITE,
+                    torch.tensor([2.0**octave]),
+                    torch.tensor([5]),
+                )
+            )
+            want[f"model.layers.{block}.ffn.shared_experts.{stored}"] = sites[-1]
+        for attr, stored_projections in (("gate_up_proj", ("w1", "w3")), ("down_proj", ("w2",))):
+            amax = torch.tensor([2.0 ** (octave + 1 + expert) for expert in range(experts)])
+            octave += experts
+            sites.append(
+                CalibrationSite(f"model.layers.{block}.mlp.{attr}", EXPERTS_SITE, amax, torch.full((experts,), 5))
+            )
+            for expert in range(experts):
+                for stored in stored_projections:
+                    want[f"model.layers.{block}.ffn.experts.{expert}.{stored}"] = (sites[-1], expert)
+    calibration = _calibration(tmp_path, sites)
+    statistics = load_file(os.path.join(calibration, CALIBRATION_STATISTICS_FILE))
+    out = tmp_path / "out"
+    quantize_checkpoint(str(src), str(out), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=calibration)
+    saved = {key: value for shard in out.glob("*.safetensors") for key, value in load_file(shard).items()}
+    written = {key.removesuffix(".input_global_scale") for key in saved if key.endswith(".input_global_scale")}
+    assert written == set(want)
+    for module, site in want.items():
+        site, index = site if isinstance(site, tuple) else (site, 0)
+        expected = statistics[f"{site.name}.input_global_scale"][index].reshape(1)
+        assert torch.equal(saved[f"{module}.input_global_scale"], expected), module
 
 
 def _refused(tmp_path, match: str, *, fmt: str = "nvfp4", sites=None, manifest=None, **kwargs) -> None:
