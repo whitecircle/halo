@@ -944,18 +944,18 @@ def test_event_pacer_multi_rank_simulations_halve_rate_and_converge(
 
     observed_limits: dict[int, list[int]] = {id(pacer): [] for pacer in rank_pacers}
     for pacer in rank_pacers:
-        orig_observe = pacer.observe
+        orig_record = pacer.record
 
-        def wrapped(pacer=pacer, orig_observe=orig_observe):
+        def wrapped(pacer=pacer, orig_record=orig_record):
             def inner(*args, **kwargs):
-                cooldown = orig_observe(*args, **kwargs)
+                cooldown = orig_record(*args, **kwargs)
                 if pacer._limit is not None:
                     observed_limits[id(pacer)].append(pacer._limit)
                 return cooldown
 
             return inner
 
-        pacer.observe = wrapped()
+        pacer.record = wrapped()
 
     samples = [_sample(str(i)) for i in range(samples_per_term)]
 
