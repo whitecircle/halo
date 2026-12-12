@@ -7,6 +7,7 @@ and the pass itself over a stub trainer."""
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -564,6 +565,25 @@ def test_a_baseline_over_other_rows_or_labels_is_refused(tmp_path, baseline, mes
     with pytest.raises(ValueError, match=message):
         _pass(trainer, tmp_path / "fp4", baseline_dir=str(tmp_path / "bf16"))
     assert not trainer.evaluated, "refused before the forward"
+
+
+def _missing_baseline_worker(rank: int, out_dir: str) -> None:
+    trainer = _StubTrainer(LowpSpec(precision="bf16"))
+    try:
+        _pass(trainer, f"{out_dir}/pass", baseline_dir=f"{out_dir}/missing")
+    except ValueError as error:
+        assert not trainer.evaluated, "refused before the forward"
+        Path(f"{out_dir}/rank{rank}.txt").write_text(str(error))
+        return
+    raise AssertionError("the pass ran against a missing baseline")
+
+
+def test_a_baseline_rank_0_cannot_read_is_refused_on_every_rank(tmp_path):
+    """Two gloo ranks: rank 0 alone reads the baseline, and a peer left out of its failure would wait in the next
+    collective."""
+    run_gloo_ranks(_missing_baseline_worker, 2, str(tmp_path))
+    for rank in (0, 1):
+        assert "holds no lowp_calibration.json" in (tmp_path / f"rank{rank}.txt").read_text(), rank
 
 
 @pytest.mark.parametrize(("rows", "batch", "data_parallel"), ((6, 4, 1), (3, 1, 2), (6, 2, 2)))

@@ -30,7 +30,7 @@ from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.collectives import collective_device
-from halo.runtime.consensus import reject_across_ranks
+from halo.runtime.consensus import refusal_text, reject_across_ranks
 from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
@@ -298,11 +298,15 @@ def run_lowp_calibration(
     fingerprint, tokens = rows_fingerprint(dataset) if is_global_main_process() else ("", 0)
     baseline = None
     if baseline_dir is not None:
-        # Before the forward, so a baseline that cannot be compared does not cost the pass; rank 0 reads it.
+        # Before the forward, so a baseline that cannot be compared does not cost the pass. Rank 0 reads it, as its
+        # node alone may hold the directory, and a failed read reaches every rank.
         mismatch = None
         if is_global_main_process():
-            baseline = read_calibration_manifest(baseline_dir)
-            mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
+            try:
+                baseline = read_calibration_manifest(baseline_dir)
+                mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
+            except Exception as error:  # every failure must reach the peers
+                mismatch = refusal_text(error)
         reject_across_ranks(mismatch, "the calibration baseline", ValueError)
 
     sites = tensors = None

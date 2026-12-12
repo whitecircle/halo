@@ -316,7 +316,7 @@ python scripts/after_training/quantize_to_lowp.py \
 python scripts/after_training/calibrate_lowp.py <a16>.yaml
 ```
 
-Step 3 logs the loss increase and records it under `baseline` (`dir`, `model`, `lowp_precision`, `eval_loss`, `loss_increase`): bf16 against the export dequantized with bf16 activations, which is what the weight-only export serves. A baseline whose rows `fingerprint` differs is refused on every rank before the forward. The fp4 pass's own `eval_loss` is the simulated W4A4 loss over those rows.
+Step 3 logs the loss increase and records it under `baseline` (`dir`, `model`, `lowp_precision`, `eval_loss`, `loss_increase`): bf16 against the export dequantized with bf16 activations, which is what the weight-only export serves. A baseline that rank 0 cannot read, or whose rows `fingerprint` differs, is refused on every rank before the forward. The fp4 pass's own `eval_loss` is the simulated W4A4 loss over those rows.
 
 ## Usage
 
