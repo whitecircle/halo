@@ -1,0 +1,10 @@
+checkpoint            select  constr    mood    gold
+checkpoint-300          95.4    91.0    99.4    95.9
+checkpoint-344          95.3    90.3    99.4    96.1
+checkpoint-200          92.7    83.7    99.5    94.9
+checkpoint-250          91.8    80.7    99.7    94.9
+checkpoint-150          88.4    74.3    99.0    91.8
+checkpoint-100          79.6    55.0    98.0    85.8
+checkpoint-50           70.9    47.7    91.9    73.0
+
+best on eval_val: checkpoint-300

@@ -61,4 +61,6 @@ halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 
 bash training/select_checkpoint.sh checkpoints/offline-grpo-qwen3-4b-dj-lora checkpoints/sft-qwen3-4b-dj-merged
 ```
 
-The GRPO builder checks input prompts against the current SFT training split before loading a model. General-performance evaluation, fresh held-out generation, source license clearance and GPU validation remain future work.
+The GRPO builder checks input prompts against the current SFT training split before loading a model.
+
+Preferred-genre reward (off by default): `--genre_weight 0.2` on the builder sets the reward of rows that name a genre to `0.8 * base + 0.2 * preferred_genre_precision`. `--rescore <earlier offline_grpo.jsonl>` recomputes rewards for completions already sampled, without a GPU. On Modal: `rescore_grpo --checkpoint checkpoint-125 --genre-weight 0.2`, then `train_grpo --checkpoint checkpoint-125 --genre-weight 0.2` (run name `grpo-genre0.2`, so earlier GRPO checkpoints are kept; score it with `select --run grpo-genre0.2`). General-performance evaluation, fresh held-out generation, source license clearance and GPU validation remain future work.

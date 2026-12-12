@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HALO DJ: a 4B playlist model post-trained with SFT, DPO and GRPO</title>
+<style>
+  :root { --ink:#1d1d27; --muted:#5d6070; --line:#e3e4ea; --bg:#fafafc; --card:#fff; --accent:#4b4fd1; --good:#1e7a46; --bad:#b3261e; --todo:#fff6d6; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:linear-gradient(120deg,#23245a,#4b4fd1 60%,#a8458f); color:#fff; padding:56px 20px 44px; }
+  header .wrap { max-width:920px; margin:0 auto; }
+  header h1 { margin:0 0 8px; font-size:2.3rem; letter-spacing:-.02em; }
+  header p { margin:0; max-width:680px; opacity:.92; font-size:1.1rem; }
+  .pills { margin-top:18px; display:flex; flex-wrap:wrap; gap:8px; }
+  .pill { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.3); border-radius:99px; padding:3px 12px; font-size:.85rem; }
+  nav { position:sticky; top:0; background:rgba(250,250,252,.95); backdrop-filter:blur(6px); border-bottom:1px solid var(--line); z-index:2; }
+  nav .wrap { max-width:920px; margin:0 auto; padding:10px 20px; display:flex; gap:18px; flex-wrap:wrap; font-size:.92rem; }
+  nav a { color:var(--muted); text-decoration:none; } nav a:hover { color:var(--accent); }
+  main { max-width:920px; margin:0 auto; padding:12px 20px 80px; }
+  section { margin-top:44px; }
+  h2 { font-size:1.5rem; margin:0 0 12px; letter-spacing:-.01em; }
+  h3 { font-size:1.08rem; margin:22px 0 6px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
+  .stage { border-top:4px solid var(--accent); }
+  .stage b { display:block; font-size:1.05rem; margin-bottom:4px; }
+  .muted { color:var(--muted); font-size:.92rem; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; font-variant-numeric:tabular-nums; }
+  th, td { padding:9px 12px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  thead th { background:#f1f1f7; font-size:.85rem; color:var(--muted); font-weight:600; }
+  tr:last-child td { border-bottom:none; }
+  td.best { font-weight:700; color:var(--good); }
+  td.weak { color:var(--bad); }
+  .tbc { border-bottom:1px dashed var(--muted); cursor:help; }
+  .todo { background:var(--todo); border:1px dashed #d8b13a; border-radius:10px; padding:12px 16px; color:#6b5300; }
+  .todo::before { content:"TODO  "; font-weight:700; letter-spacing:.05em; }
+  pre { background:#15161f; color:#e6e6ef; border-radius:10px; padding:14px 16px; overflow-x:auto; font-size:.85rem; line-height:1.5; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .ex { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:720px){ .ex { grid-template-columns:1fr; } header h1 { font-size:1.8rem; } }
+  footer { max-width:920px; margin:0 auto; padding:24px 20px 40px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); }
+</style>
+</head>
+<body>
+
+<header><div class="wrap">
+  <h1>HALO DJ</h1>
+  <p>Qwen3-4B post-trained with Halo to build playlists from a real catalogue: rule compliance from 55% to 92%, mood fit from 83% to 99%.</p>
+  <div class="pills">
+    <span class="pill">Qwen3-4B-Instruct-2507 + LoRA</span>
+    <span class="pill">SFT, then DPO or offline GRPO</span>
+    <span class="pill">White Circle Halo challenge</span>
+    <span class="pill">Track ft-hf</span>
+  </div>
+</div></header>
+
+<nav><div class="wrap">
+  <a href="#task">Task</a><a href="#data">Data</a><a href="#method">Method</a><a href="#results">Results</a>
+  <a href="#general">General skills</a><a href="#examples">Examples</a><a href="#reproduce">Reproduce</a><a href="#platforms">Platforms</a><a href="#team">Team</a>
+</div></nav>
+
+<main>
+
+<section id="task">
+  <h2>Task</h2>
+  <p>A listener writes a short request, for example <em>"calm music for studying late at night, no metal, jazz if possible, 8 songs"</em>. The model gets the request and about 30 real candidate tracks (id, title, artist, moods, genres) and returns a playlist of exactly <em>n</em> tracks as JSON, chosen only from the candidates.</p>
+  <p>This is the core step of a playlist assistant that works on a real catalogue: it must not invent songs, must respect explicit "no X" requests and must not fill a playlist with one artist. A general 4B model gets all hard rules right in only 53% of requests.</p>
+  <div class="grid">
+    <div class="card"><b>Hard rules</b><div class="muted">Valid JSON; exactly n tracks; only candidate tracks; no duplicates; nothing from the avoided genre; at most 2 tracks per artist. "Follows every rule" means all six at once.</div></div>
+    <div class="card"><b>Relevance</b><div class="muted">Share of tracks that fit the requested mood; share from the preferred genre (when the request names one); overlap with a rule-based reference playlist.</div></div>
+  </div>
+</section>
+
+<section id="data">
+  <h2>Data</h2>
+  <p>Each example pairs a real music request with 30 real candidate songs; the model returns the best-fitting songs as a JSON playlist, so it can never invent a song.</p>
+  <h3>Sources</h3>
+  <ul>
+    <li><b>Songs:</b> 18,486 tagged songs from <a href="https://github.com/MTG/mtg-jamendo-dataset">MTG-Jamendo</a> (title, artist, mood and genre tags, no audio), CC BY-NC-SA 4.0.</li>
+    <li><b>Requests:</b> 22,338 real mood or situation requests from <a href="https://zenodo.org/records/15968495">JAMSessions</a> (RecSys 2025), filtered from 87,453, CC BY-SA 4.0.</li>
+  </ul>
+  <h3>How an example is built</h3>
+  <p>For each request, <code>build_dataset.py</code> picks 30 candidates: songs that fit the mood, genre traps and wrong-mood distractors. The gold playlist follows fixed rules: right mood and situation, wished genre preferred, avoided genre never, at most 2 songs per artist. DPO pairs contrast the gold playlist with a copy broken in one way (wrong mood, duplicate, invented song, wrong count, too many songs by one artist).</p>
+  <h3>Clean and fair splits</h3>
+  <ul>
+    <li>Song names fixed, artist spelling variants merged, duplicate song versions marked, every tag checked against the official vocabulary.</li>
+    <li>Train, validation and test use different artists (70/10/20), and reworded requests (cosine ≥ 0.9) were removed from validation and test.</li>
+    <li>Automatic checks after every build: <b>0 shared requests, songs or artists</b> between any two splits.</li>
+    <li>The 3,000 and 6,000 builds split artists differently, so each build's training set shares most songs and artists with the other build's validation and test splits. A model is therefore only ever selected and scored on the splits of the build it was trained on.</li>
+  </ul>
+  <table>
+    <thead><tr><th>Split</th><th>Examples</th><th>Real requests</th></tr></thead>
+    <tbody>
+      <tr><td>Train</td><td>6,000 (first runs: 3,000)</td><td>64.2% (71.8%)</td></tr>
+      <tr><td>Validation</td><td>300</td><td>80.7%</td></tr>
+      <tr><td>Test</td><td>300</td><td>79.0%</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">Examples are about 1,500 tokens long (max 1,820). Offline GRPO samples from 1,500 prompts of the training split (eval_train); validation picks checkpoints, test is scored once per model. The submitted model is trained on the 6,000-example train set. Its checkpoints were chosen on the validation split of that build and it is scored on that build's test split; no request, song or artist of its training set appears there.</p>
+  <h3>Models and limits</h3>
+  <p>JAMSessions requests were expanded by its authors with DeepSeek-R1-Distill-Qwen-7B; template requests and mood rules were written with Claude. Gold playlists come from tag rules, not human taste, and the model sees metadata only, not audio. The full data section has all details: <a href="#">TODO link to the dataset card or repo doc</a>.</p>
+</section>
+
+<section id="method">
+  <h2>Method</h2>
+  <p>Base model: Qwen3-4B-Instruct-2507, LoRA on all attention and MLP projections, trained with Halo 1.3.0 on one H100.</p>
+  <div class="grid">
+    <div class="card stage"><b>1. SFT</b><div class="muted">r=64, α=128, lr 1e-4, 2 epochs, effective batch 16, max length 4096, packing. 6,000 examples: best on eval_val at step 300 of 344 (3,000 examples: step 125 of 174). Merged into the base model for the next stages.</div></div>
+    <div class="card stage"><b>2a. DPO</b><div class="muted">On the merged SFT model. r=32, α=64, β=0.1, lr 5e-6, 1 epoch, effective batch 16. Best: step 50 (6k), step 150 (3k). No gain over SFT beyond noise.</div></div>
+    <div class="card stage"><b>2b. Offline GRPO</b><div class="muted">On the merged SFT model. 8 playlists sampled per eval_train prompt (T=1.0, top-p 0.95), each scored by the evaluation code; groups where all 8 tie are dropped. DAPO loss, r=32, lr 5e-6, 1 epoch.</div></div>
+  </div>
+  <h3>GRPO reward</h3>
+  <p>The reward is computed by the same code as the evaluation, so training targets what is measured:</p>
+  <pre><code>reward = 0.4 · all rules met + 0.1 · share of rules met + 0.3 · mood precision + 0.2 · reference overlap
+reward = −1 when the answer is not parseable JSON</code></pre>
+  <h3>GRPO runs</h3>
+  <table>
+    <thead><tr><th>run</th><th>starts from</th><th>groups kept</th><th>best step (eval_val)</th><th>eval_val score</th><th>its SFT model</th></tr></thead>
+    <tbody>
+      <tr><td>3k, partial build</td><td>SFT-125</td><td>312 (build stopped at 400 of 1,500 prompts)</td><td>225</td><td>88.9</td><td>87.5</td></tr>
+      <tr><td>3k, full build</td><td>SFT-125</td><td>1,148 of 1,500 (352 tied groups dropped)</td><td>875</td><td>87.0</td><td>87.5</td></tr>
+      <tr><td>3k, full build, genre reward w=0.2</td><td>SFT-125</td><td>1,148, rescored</td><td>250</td><td>88.0</td><td>87.5</td></tr>
+      <tr><td>6k (submitted)</td><td>SFT-300</td><td>414 of 1,500 (1,086 tied groups dropped)</td><td>50</td><td>95.8</td><td>95.4</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">eval_val score = mean of "follows every rule", mood precision and reference overlap (greedy, 1 seed); the 3k runs are scored on the 3,000 build's validation split, the 6k run on the 6,000 build's. Every saved checkpoint is scored on eval_val; only the chosen one is run on eval_test. The 3k full run kept only its last 10 checkpoints (steps 875 to 1,090); the later runs keep all of them.</p>
+</section>
+
+<section id="results">
+  <h2>Results</h2>
+  <p class="muted">eval_test of the 6,000 build, 300 requests. Mean ± std over 3 seeds, temperature 0.7, top-p 0.8. Scores in %. Command: <code>bash evaluation/run_eval.sh --adapter &lt;adapter&gt;</code>.</p>
+  <table>
+    <thead><tr><th>metric</th><th>untrained</th><th>6k SFT-300</th><th>6k SFT+DPO-50</th><th>6k GRPO-50 (submitted)</th></tr></thead>
+    <tbody>
+      <tr><td>Follows every rule</td><td>54.9 ± 1.9</td><td>92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
+      <tr><td>Max 2 tracks per artist</td><td>60.7 ± 1.2</td><td>92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
+      <tr><td>Avoids the unwanted genre</td><td>94.6 ± 0.5</td><td>100</td><td>100</td><td>100</td></tr>
+      <tr><td>No made-up tracks</td><td>98.6 ± 0.2</td><td>100</td><td>100</td><td>100</td></tr>
+      <tr><td>Valid JSON, exact count</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td></tr>
+      <tr><td>Right mood</td><td>83.4 ± 0.2</td><td>99.0 ± 0.1</td><td>98.8 ± 0.1</td><td>99.0 ± 0.1</td></tr>
+      <tr><td>Matches reference playlist</td><td>62.3 ± 0.2</td><td>96.0 ± 0.1</td><td>96.0 ± 0.1</td><td>96.0 ± 0.1</td></tr>
+      <tr><td>Preferred genre</td><td>70.9 ± 0.3</td><td>70.5 ± 0.5</td><td>70.6 ± 0.1</td><td>70.4 ± 0.6</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">Submitted model: 6k GRPO-50, best on the 6k eval_val (95.8, tied with DPO-50 and ahead of it on reference overlap).</p>
+  <h3>First runs: 3,000-example build, on its own test split</h3>
+  <table>
+    <thead><tr><th>metric</th><th>untrained</th><th>3k SFT-125</th><th>3k SFT+DPO-150</th><th>3k GRPO-225</th></tr></thead>
+    <tbody>
+      <tr><td>Follows every rule</td><td>53.3 ± 1.0</td><td>69.0 ± 1.2</td><td>70.6 ± 0.8</td><td>74.9 ± 1.6</td></tr>
+      <tr><td>Max 2 tracks per artist</td><td>56.7 ± 1.2</td><td>69.9 ± 1.2</td><td>71.2 ± 0.8</td><td>75.7 ± 1.1</td></tr>
+      <tr><td>Avoids the unwanted genre</td><td>95.2 ± 0.2</td><td>98.7 ± 0.3</td><td>99.2 ± 0.2</td><td>98.9 ± 0.3</td></tr>
+      <tr><td>No made-up tracks</td><td>98.7 ± 0.3</td><td>100</td><td>100</td><td>100</td></tr>
+      <tr><td>Valid JSON, exact count</td><td>99.9 / 99.6</td><td>100 / 99.9</td><td>100 / 100</td><td>100 / 100</td></tr>
+      <tr><td>Right mood</td><td>82.8 ± 0.5</td><td>98.7 ± 0.1</td><td>98.8 ± 0.1</td><td>98.1 ± 0.3</td></tr>
+      <tr><td>Matches reference playlist</td><td>60.4 ± 0.2</td><td>88.5 ± 0.5</td><td>88.7 ± 0.1</td><td>88.0 ± 0.4</td></tr>
+      <tr><td>Preferred genre</td><td>67.3 ± 0.2</td><td>63.3 ± 0.2</td><td>62.3 ± 0.2</td><td>62.5 ± 1.1</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">The two builds have different test splits, so compare the gains over each untrained row: the untrained model scores about the same on both (53.3 and 54.9 for "follows every rule").</p>
+  <h3>What the numbers say</h3>
+  <ul>
+    <li>Full rule compliance goes from 55% to 92%. More training data is the largest single gain: SFT on 6,000 examples adds 37.7 points over the untrained model on its test split, SFT on 3,000 adds 15.7, and the best 3,000-example model with GRPO adds 21.6.</li>
+    <li>On top of the 6k SFT model, neither DPO nor GRPO moves any metric beyond noise (92.4 against 92.6). With 3,000 examples GRPO added about 6 points; with 6,000 the SFT model is consistent enough that in 1,086 of 1,500 prompts all 8 sampled playlists tie, which leaves GRPO little to learn from.</li>
+    <li>Mood fit (83 → 99) and reference overlap (62 → 96) are close to the ceiling. The artist rule is almost all of the remaining failures.</li>
+    <li>Preferred genre is the one metric training does not improve (70.9 untrained, 70.4 for the submitted model). The likely reason is that the reference playlists put mood first, and SFT copies that order. The highest score the candidate lists allow is about 71%. <span class="todo" style="display:inline-block;padding:2px 8px">Talha: confirm the 71% and say how it was computed.</span></li>
+  </ul>
+  <h3>Preferred-genre reward</h3>
+  <p>The builder takes <code>--genre_weight w</code>: for requests that name a genre, reward = (1 − w) · reward + w · preferred-genre precision. With w=0.2 on the 1,148 groups of the 3k full build, preferred-genre precision on eval_val rises from 59.5 (GRPO-225) to at most 65.0 (steps 500 and 1,050), but the best eval_val score is 88.0 (step 250), below GRPO-225's 88.9, so the run was not used and not scored on eval_test. On the 6k model we sampled the groups again with the genre term (416 of 1,500 kept, against 414 without it: the 8 playlists of a prompt mostly agree on genre too). Its best checkpoint (step 50, eval_val 95.5, preferred genre 66.6 against 65.9) scores 70.7 ± 0.5 on preferred genre on eval_test against 70.4 ± 0.6 for the submitted model, and 91.9 ± 0.4 against 92.4 ± 0.2 on following every rule: no gain beyond noise, so it was not used.</p>
+</section>
+
+<section id="general">
+  <h2>General skills check</h2>
+  <p>We compare the base model and the submitted model on fixed samples of public benchmarks, with greedy decoding and the same scorer for both (<code>evaluation/general_check.py</code>).</p>
+  <table>
+    <thead><tr><th>skill</th><th>sample</th><th>base</th><th>DJ model</th><th>delta</th><th>±2se</th></tr></thead>
+    <tbody>
+      <tr><td>Instruction following</td><td>IFEval, 200 prompts, strict</td><td>84.0</td><td>83.5</td><td>−0.5</td><td>4.4</td></tr>
+      <tr><td>Knowledge</td><td>MMLU, 285 (5 × 57 subjects)</td><td>76.8</td><td>78.6</td><td>+1.8</td><td>3.9</td></tr>
+      <tr><td>Math</td><td>GSM8K test, 250</td><td>92.0</td><td>91.6</td><td>−0.4</td><td>3.1</td></tr>
+      <tr><td>Tool use</td><td>BFCL v4 simple_python, 200</td><td>98.0</td><td>96.0</td><td>−2.0</td><td>2.8</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">DJ model: the submitted 6k GRPO-50. Scores in %; ±2se is the sample noise of the delta.</p>
+  <p>No skill dropped by more than its sample noise: every change is within ±2se, and the mean over the four tasks moves from 87.7 to 87.4. The DJ training did not cost the model its general abilities. The 3k GRPO-225 model passed the same check (mean 87.7 → 88.0).</p>
+</section>
+
+<section id="examples">
+  <h2>Examples</h2>
+  <div class="card">
+    <b>Request</b>
+    <div class="todo">One eval_test request that names an avoided genre (user message only, candidate list shortened).</div>
+    <div class="ex" style="margin-top:12px">
+      <div><b>Untrained</b><pre><code>TODO: output from results/baseline_test preds, e.g. 3 tracks by one artist</code></pre></div>
+      <div><b>DJ model</b><pre><code>TODO: output from the 6k GRPO-50 preds for the same row</code></pre></div>
+    </div>
+  </div>
+</section>
+
+<section id="reproduce">
+  <h2>Reproduce</h2>
+  <pre><code># score a model (base: no --adapter); 3 seeds, T=0.7
+bash evaluation/run_eval.sh --adapter &lt;adapter dir&gt;
+
+# train, in the Halo image (Halo 1.3.0: public.ecr.aws/whitecircle/halo:hopper-1.3.0, competition commit d182836)
+halo launch sft configs/training/sft-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
+python -m scripts.generation.build_offline_grpo --model &lt;merged SFT&gt; --data &lt;eval_train&gt; --training-data &lt;eval_train&gt; --out offline_grpo.jsonl --k 8
+halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
+
+# or everything on Modal: dj_modal/run_dj.py (baseline, train_sft, select, build_grpo, train_grpo, final_test);
+# the 6k runs: DJ_DATASET=dj6k modal run dj_modal/run_dj.py::&lt;step&gt;, with the 6k data in /dj6k/data on the volume</code></pre>
+  <p class="muted">Seed 42 for training. <span class="todo" style="display:inline-block;padding:2px 8px">Links: public fork and branch, model on the Hub, dataset on the Hub.</span></p>
+</section>
+
+<section id="third-party">
+  <h2>Third-party models and data</h2>
+  <ul>
+    <li>Qwen/Qwen3-4B-Instruct-2507, Apache-2.0. <span class="todo" style="display:inline-block;padding:2px 8px">Hub revision</span></li>
+    <li>MTG-Jamendo metadata, 18,486 tagged songs, CC BY-NC-SA 4.0.</li>
+    <li>JAMSessions requests (RecSys 2025, <a href="https://zenodo.org/records/15968495">Zenodo record 15968495</a>), CC BY-SA 4.0; expanded by its authors with DeepSeek-R1-Distill-Qwen-7B.</li>
+    <li>Claude (Anthropic): template requests and mood rules. <span class="todo" style="display:inline-block;padding:2px 8px">model version</span></li>
+    <li>Halo 1.3.0 (whitecircle/halo, competition branch, commit d182836), Apache-2.0.</li>
+    <li>General check only, not used in training: IFEval (Apache-2.0), MMLU (MIT), GSM8K (MIT), BFCL v4 (Apache-2.0).</li>
+  </ul>
+</section>
+
+<section id="platforms">
+  <h2>Platforms used</h2>
+  <ul>
+    <li><b>Modal</b>: all GPU work on one H100 (baseline eval, SFT, DPO, GRPO sampling and training, checkpoint selection, final tests, general check), driven by <code>dj_modal/run_dj.py</code> with a Modal Volume for data and checkpoints. <span class="todo" style="display:inline-block;padding:2px 8px">GPU hours used</span></li>
+  </ul>
+</section>
+
+<section id="team">
+  <h2>Team</h2>
+  <p>Team lead: <span class="todo" style="display:inline-block;padding:2px 8px">@github-handle</span></p>
+  <div class="todo">Members and roles: data, training, evaluation, write-up.</div>
+</section>
+
+</main>
+<footer>HALO DJ · White Circle Halo post-training challenge, December 2026 · Base model Qwen3-4B-Instruct-2507 (Apache-2.0)</footer>
+</body>
+</html>

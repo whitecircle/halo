@@ -1,0 +1,25 @@
+checkpoint            select  constr    mood    gold
+checkpoint-250          88.0    76.3    98.4    89.3
+checkpoint-150          87.9    77.0    98.0    88.6
+checkpoint-200          87.8    76.7    98.1    88.5
+checkpoint-100          87.5    74.3    98.6    89.6
+checkpoint-400          87.4    75.0    98.1    89.1
+checkpoint-800          87.4    77.3    97.2    87.6
+checkpoint-650          87.3    77.0    97.2    87.7
+checkpoint-300          87.2    75.0    98.2    88.5
+checkpoint-50           87.0    72.7    98.8    89.5
+checkpoint-1000         87.0    76.0    97.6    87.4
+checkpoint-1090         87.0    76.3    97.4    87.2
+checkpoint-700          86.9    76.0    97.2    87.5
+checkpoint-350          86.9    75.0    97.6    88.1
+checkpoint-1050         86.9    75.7    97.5    87.4
+checkpoint-550          86.7    74.7    97.5    88.0
+checkpoint-900          86.6    75.3    97.5    87.1
+checkpoint-750          86.6    75.3    97.3    87.3
+checkpoint-600          86.6    74.7    97.6    87.6
+checkpoint-850          86.6    75.0    97.3    87.4
+checkpoint-500          86.6    74.0    97.6    88.1
+checkpoint-450          86.5    73.7    97.8    88.1
+checkpoint-950          86.5    75.0    97.2    87.2
+
+best on eval_val: checkpoint-250

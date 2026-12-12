@@ -1,0 +1,9 @@
+{
+  "prompts": 1500,
+  "kept_groups": 414,
+  "dropped_flat_groups": 1086,
+  "k": 8,
+  "genre_weight": 0.0,
+  "mean_reward": 0.985,
+  "share_unparseable": 0.0
+}

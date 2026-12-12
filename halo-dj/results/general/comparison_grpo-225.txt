@@ -1,0 +1,11 @@
+task                        n    base  grpo-225   delta   ±2se  lost  won
+IFEval (prompt strict)    200    84.0      83.5    -0.5    4.8    12   11
+IFEval (instr. strict)           89.3      88.6    -0.7
+MMLU (285, 57 subj.)      285    76.8      78.9    +2.1    4.2    15   21
+GSM8K                     250    92.0      93.2    +1.2    3.3     7   10
+BFCL simple (tool use)    200    98.0      96.5    -1.5    2.6     5    2
+mean of tasks                    87.7      88.0    +0.3
+
+lost/won = items the base got right and the trained model got wrong, and the reverse.
+A drop is only meaningful if it is clearly larger than ±2se (sample noise).
+No task dropped by more than 3.0 points.
