@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,8 @@ def completion_label_ids(
     assistant_template: str = GD_ASSISTANT_TEMPLATE,
 ) -> tuple[Any, Any]:
     """``input_ids`` and ``labels`` with Halo ``PADDED_SPAN_POLICY`` completion-only masking."""
-    import sys  # noqa: PLC0415
-
-    if "/pkg" not in sys.path:
+    # The Debian image mounts this slice at /pkg. Another host's /pkg must not precede the checkout.
+    if "/pkg" not in sys.path and Path("/pkg/halo").is_dir():
         sys.path.insert(0, "/pkg")
     from halo.data.completion_spans import PADDED_SPAN_POLICY, build_training_labels  # noqa: PLC0415
 

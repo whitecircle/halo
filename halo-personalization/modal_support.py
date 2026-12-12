@@ -75,18 +75,28 @@ def debian_wsp_image(
     return _attach_locals(image, local_dirs=local_dirs, local_files=local_files)
 
 
-def attach_halo_completion_labels(image: modal.Image, *, repo_root: Path) -> modal.Image:
-    """``halo.data.completion_spans`` for GD-matched Theta edits on the Debian WSP image (no full Halo stack)."""
+def halo_completion_label_mounts(repo_root: Path) -> tuple[tuple[Path, str], ...]:
+    """Local source and image path for the slice ``import halo.data.completion_spans`` loads."""
     halo = repo_root / "halo"
     stub = repo_root / "halo-personalization" / "modal_halo_stub"
     return (
-        image.add_local_dir(str(halo / "data"), remote_path="/pkg/halo/data")
-        .add_local_file(str(halo / "kernels" / "logprobs.py"), remote_path="/pkg/halo/kernels/logprobs.py")
-        .add_local_file(str(stub / "halo_init.py"), remote_path="/pkg/halo/__init__.py")
-        .add_local_file(str(stub / "kernels_init.py"), remote_path="/pkg/halo/kernels/__init__.py")
-        .add_local_file(str(stub / "runtime_init.py"), remote_path="/pkg/halo/runtime/__init__.py")
-        .add_local_file(str(stub / "ranks.py"), remote_path="/pkg/halo/runtime/ranks.py")
+        (halo / "data", "/pkg/halo/data"),
+        (halo / "kernels" / "logprobs.py", "/pkg/halo/kernels/logprobs.py"),
+        (stub / "halo_init.py", "/pkg/halo/__init__.py"),
+        (stub / "kernels_init.py", "/pkg/halo/kernels/__init__.py"),
+        (stub / "runtime_init.py", "/pkg/halo/runtime/__init__.py"),
+        (stub / "ranks.py", "/pkg/halo/runtime/ranks.py"),
     )
+
+
+def attach_halo_completion_labels(image: modal.Image, *, repo_root: Path) -> modal.Image:
+    """``halo.data.completion_spans`` for GD-matched Theta edits on the Debian WSP image (no full Halo stack)."""
+    for local, remote in halo_completion_label_mounts(repo_root):
+        if local.is_dir():
+            image = image.add_local_dir(str(local), remote_path=remote)
+        else:
+            image = image.add_local_file(str(local), remote_path=remote)
+    return image
 
 
 def halo_ecr_image(
