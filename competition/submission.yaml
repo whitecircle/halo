@@ -124,7 +124,7 @@ finetune:
   generated_with: ["openrouter: openai/gpt-4o-mini"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "python3 competition/evaluation/run_eval.py --model thinkingmachines/Inkling-2-Mini --cases dev --system task --seeds 17 43 101 --output-dir /tmp/messagecheck-eval-out"
   eval_data: "data-generation/messagecheck/heldout_cases.json"
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/JamesTRichmond/status/2131555091903615349"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
