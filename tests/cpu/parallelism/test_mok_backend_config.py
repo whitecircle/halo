@@ -380,8 +380,10 @@ def test_an_eval_batch_no_larger_than_the_training_one_warns_nothing(caplog):
     assert not caplog.records
 
 
-def _qwen3_block(intermediate: int) -> nn.Module:
-    return Qwen3MoeSparseMoeBlock(Qwen3MoeConfig(hidden_size=256, moe_intermediate_size=intermediate, num_experts=4))
+def _qwen3_block(intermediate: int, *, hidden: int = 256, hidden_act: str = "silu") -> nn.Module:
+    return Qwen3MoeSparseMoeBlock(
+        Qwen3MoeConfig(hidden_size=hidden, moe_intermediate_size=intermediate, num_experts=4, hidden_act=hidden_act)
+    )
 
 
 def _gpt_oss_block() -> nn.Module:
@@ -403,8 +405,10 @@ def test_a_supported_block_builds(monkeypatch):
     [
         (EPGptOssMoELayer, _gpt_oss_block, "EPGptOssMoELayer's family does not declare supports_mok"),
         (EPQwen3MoELayer, lambda: _qwen3_block(192), "intermediate 192 not multiples of 256"),
+        (EPQwen3MoELayer, lambda: _qwen3_block(256, hidden=192), "hidden 192 / intermediate 256 not multiples of 256"),
+        (EPQwen3MoELayer, lambda: _qwen3_block(256, hidden_act="gelu"), "activation GELUActivation is not SiLU"),
     ],
-    ids=["biased-clamped-experts", "misaligned-intermediate"],
+    ids=["biased-clamped-experts", "misaligned-intermediate", "misaligned-hidden", "gelu-experts"],
 )
 def test_experts_mok_would_compute_wrong_are_refused_at_build(monkeypatch, layer_cls, block, message):
     with pytest.raises(ValueError, match=message):
