@@ -29,6 +29,7 @@ contract. No mismatch phase: save and resume run the same topology by constructi
 
 ``--mode mok`` (4 GPUs) runs phases 1-3 at ``ep_size=4`` on ``moe_backend: mok``, the whole SFT step: MoK's kernels
 beside FSDP2's collectives and under the gradient-checkpointed recompute, with experts 256 wide as MoK takes them.
+After each phase every EP layer must have sent its forwards through MoK.
 
 ``--mode ep_cp`` overlays EP and CP on the same two ranks. ``--mode cp`` uses dense Qwen3 with
 cp_size=2, ``--mode tp`` uses dense Qwen3 with native TP2, and ``--mode fsdp`` uses FSDP2 alone.
@@ -69,6 +70,7 @@ from tests.common.fp32_masters import fp32_master_groups
 from tests.common.harness import gpu_test_main, skip_unless_mok
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
+from tests.common.mok_runs import MoKLaunches
 from tests.common.numerics import max_or_nan, relative_l2
 from tests.common.optimizer_state import local_optimizer_state, optimizer_state_matches
 from tests.common.rank_log import log, logged_messages
@@ -337,6 +339,7 @@ def run(ctx):
     )
     if pc.ep_size > 1 and mode != "mok":
         pin_deterministic_ep_dispatch()
+    mok_launches = MoKLaunches().install() if mode == "mok" else None
     tokenizer = AutoTokenizer.from_pretrained(tiny_dir, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -352,6 +355,7 @@ def run(ctx):
     checks["continuous_ran_all_steps"] = len(continuous_losses) == TOTAL_STEPS
     if mode == "mok":
         checks["gradient_checkpointing_on"] = trainer.model.is_gradient_checkpointing
+        checks |= mok_launches.checks(trainer.model, mxfp8=False, device=device, prefix="continuous_")
     del trainer
     cleanup_memory()
     ctx.barrier()
@@ -361,6 +365,8 @@ def run(ctx):
     ctx.on_teardown(trainer.cleanup_ep)
     trainer.train()
     saved_losses = step_losses(trainer)
+    if mode == "mok":
+        checks |= mok_launches.checks(trainer.model, mxfp8=False, device=device, prefix="saved_")
     snapshot_ref = local_optimizer_state(trainer.model, trainer.optimizer)
     saved_weights = _trainable_weights(trainer.model)
     if args.fp32_masters:
@@ -404,6 +410,8 @@ def run(ctx):
     trainer.add_callback(_ResumeCapture(trainer_ref))
     trainer.train(resume_from_checkpoint=ckpt_dir)
     resumed_losses = step_losses(trainer)
+    if mode == "mok":
+        checks |= mok_launches.checks(trainer.model, mxfp8=False, device=device, prefix="resumed_")
     capture = trainer_ref["capture"]
     checks["resume_capture_fired"] = capture is not None
     if capture is not None:

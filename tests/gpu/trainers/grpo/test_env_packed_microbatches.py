@@ -26,9 +26,10 @@ shuffle: no fp32 copy of an EP model):
 rank 1 has an empty one: every slot's view still has the world's widest bin of rows, which TRL gathers per row, while
 each rank forwards its bin's rows only, or one inert row.
 
-``--mok`` runs the MoE arm on ``moe_backend: mok`` at ``ep_size = 4``, its buffers sized to the bin budget. Under
-``--uneven`` the odd ranks hold two rows that each fill those buffers, in slots as wide as the even ranks' 14-row bin:
-forwarded with its slot's filler rows, either would pass the buffers and MoK would raise.
+``--mok`` runs the MoE arm on ``moe_backend: mok`` at ``ep_size = 4``, its buffers sized to the bin budget, and every EP
+layer must have sent its forwards through MoK. Under ``--uneven`` the odd ranks hold two rows that each fill those
+buffers, in slots as wide as the even ranks' 14-row bin: forwarded with its slot's filler rows, either would pass the
+buffers and MoK would raise.
 
     torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_env_packed_microbatches.py [--moe] [--uneven]
     torchrun --nproc_per_node=4 tests/gpu/trainers/grpo/test_env_packed_microbatches.py --moe --uneven --mok
@@ -61,6 +62,7 @@ from tests.common.length_deal import (
     world_accelerator,
 )
 from tests.common.models import QWEN3_0_6B
+from tests.common.mok_runs import MoKLaunches
 from tests.common.packed_grad_floor import build_fp32_reference, judge_packed_grads
 from tests.common.rank_log import log, log_all
 from tests.common.rank_rounds import reversed_order_round, short_rank_round
@@ -222,6 +224,7 @@ def _load_moe_policy(ctx):
 
 
 def run_moe(ctx) -> dict:
+    mok_launches = MoKLaunches().install() if ARGS.mok else None
     model, vocab, ceiling = _load_moe_policy(ctx)
     injector = build_routing_replay_injector(model)
     batch, real_rows = _round(ctx, MOK_ROW_TOKENS if ARGS.mok else MOE_ROW_TOKENS, vocab)
@@ -307,6 +310,8 @@ def run_moe(ctx) -> dict:
     record_check(checks, "r2_capture_follows_each_row", r2_capture_follows_each_row)
     record_check(checks, "r3_replay_is_consumed_whole", r3_recompute_and_loss_forwards_consume_the_armed_masks)
     _check_window(model, None, batch, plan, checks, metrics)
+    if ARGS.mok:
+        checks |= mok_launches.checks(model, mxfp8=False, device=ctx.device)
     return {"checks": checks, "metrics": metrics}
 
 
