@@ -1,5 +1,6 @@
 """One prompt and its completions, rendered and tokenized the same way wherever a trainer stores them as text."""
 
+import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -10,24 +11,49 @@ from halo.data.turn_markers import lacks_terminator
 from halo.models.introspection.context_window import is_bounded_length
 
 
+def _unsplittable_completion(
+    prompt_messages: list[dict[str, Any]], field: str, prompt_text: str, full_text: str
+) -> ValueError:
+    """The refusal of a completion whose full render ``full_text`` does not start with ``prompt_text``: the text where
+    the two renders part, and the cause where the prompt ends in an assistant turn."""
+    parted = len(os.path.commonprefix([prompt_text, full_text]))
+    start, end = max(0, parted - 40), parted + 60
+    message = (
+        f"The chat template's render of the prompt and its '{field}' messages does not start with its render of the "
+        f"prompt alone, so the '{field}' text cannot be split off. Where the two part, the prompt alone renders "
+        f"{prompt_text[start:end]!r} and the whole conversation {full_text[start:end]!r}."
+    )
+    if prompt_messages and prompt_messages[-1].get("role") == "assistant":
+        # A template may open only the last assistant turn with an empty reasoning block, as its generation prompt
+        # opened that turn.
+        return ValueError(
+            f"{message} The prompt ends in an assistant turn, which the template renders one way as the "
+            f"conversation's last turn and another with the '{field}' messages after it, even under the turns_follow "
+            "variable the prompt's render sets. Pin a chat_template that renders that turn as history under "
+            "turns_follow, or end the prompt at the user or tool turn before that assistant turn and open every "
+            "completion with it."
+        )
+    return ValueError(
+        f"{message} Pin a chat_template that renders the prompt's turns alike with and without turns after them."
+    )
+
+
 def render_prompt_completions(
-    render: Callable[[list[dict[str, Any]]], str],
+    render: Callable[..., str],
     prompt_messages: list[dict[str, Any]],
     completions: Iterable[tuple[str, list[dict[str, Any]]]],
 ) -> tuple[str, list[str]]:
-    """``render(prompt_messages)``, and each completion as ``render(prompt + completion)`` minus that prefix. A
-    completion never renders alone: strict templates (Qwen3.5) refuse assistant-only lists, and a BOS-emitting template
-    would put a BOS mid-sequence."""
-    prompt_text = render(prompt_messages)
+    """``render(prompt_messages, turns_follow=True)``, and each completion as ``render(prompt + completion)`` minus that
+    prefix; raises where a full render does not start with the prompt's. ``turns_follow`` tells a template that turns
+    follow the prompt, so it can render the prompt's last turn as the history it is in the full render. A completion
+    never renders alone: strict templates (Qwen3.5) refuse assistant-only lists, and a BOS-emitting template would put a
+    BOS mid-sequence."""
+    prompt_text = render(prompt_messages, turns_follow=True)
     completion_texts = []
     for field, messages in completions:
         full_text = render(prompt_messages + messages)
         if not full_text.startswith(prompt_text):
-            raise ValueError(
-                f"Chat template broke the prefix invariant: template(prompt + {field}) does not start "
-                "with template(prompt), so the completion cannot be split off. "
-                f"prompt head: {prompt_text[:120]!r} / full head: {full_text[:120]!r}"
-            )
+            raise _unsplittable_completion(prompt_messages, field, prompt_text, full_text)
         completion_texts.append(full_text[len(prompt_text) :])
     return prompt_text, completion_texts
 

@@ -115,10 +115,11 @@ starts with it. Those checkpoints keep their stock template: `gemma4-chat.jinja`
 
 The SFT, DPO, SMPO, self-distillation and offline GRPO recipes, all on the 26B-A4B, pin
 `jinja-templates/gemma4/gemma4-chat.jinja` with `force_chat_template: true`. With thinking on it is the hub template
-byte for byte. With thinking off, every model turn that carries no reasoning opens with the closed channel, since each
-was sampled after it. That includes past turns, where the hub writes none: one render of a multi-turn row trains its
-earlier turns too, and the checkpoint exports this template, so a server on it writes history as training did. A turn
-that a tool reply continues gets no channel, as the generation prompt after a reply writes none.
+byte for byte, but for two tool-row forms ([Tool-call rows](#tool-call-rows)). With thinking off, every model turn
+that carries no reasoning opens with the closed channel, since each was sampled after it. That includes past turns,
+where the hub writes none: one render of a multi-turn row trains its earlier turns too, and the checkpoint exports this
+template, so a server on it writes history as training did. A turn that a tool reply continues gets no channel, as the
+generation prompt after a reply writes none.
 
 SFT and preference runs pass no `enable_thinking`, so the template's default decides. Under `gemma4-chat.jinja` a turn
 carrying reasoning renders it with thinking off, a form no generation prompt opens. Rows carrying reasoning train under
@@ -127,7 +128,7 @@ carrying reasoning renders it with thinking off, a form no generation prompt ope
 A run rendering training rows through a template whose reply does not start with its generation prompt warns once
 ([Dataset Formats → Chat templates](../data/dataset-formats.md#chat-templates)), and the 26B-A4B and 31B hub template
 is one. `tests/cpu/data/test_gemma4_chat_template.py` holds both shipped templates to their generation prompts on every
-row shape, and `gemma4-chat.jinja` to the hub render apart from the channel.
+row shape, and `gemma4-chat.jinja` to the hub render apart from the closed channels and the open turn.
 
 ## Tool-call rows
 
@@ -138,6 +139,30 @@ stops right after a call, and training ends a call's span there: a row ending on
 with no new `<|turn>model`, so the span restarts after `<tool_response|>`: a tool round trains the call and
 its stop, then the answer and `<turn|>`, never the reply
 ([Collators](../data/collators.md#eos-pad-and-the-response-template)).
+
+Text a turn writes beside its calls renders after their replies. Where nothing follows the replies, the hub template
+then closes the model turn with `<turn|>` and writes its generation prompt with no new `<|turn>model\n`, so a server's
+prompt after such a turn opens no turn and is no prefix of the turn trained after it. Both shipped templates leave
+that turn open, as the turn after the replies continues it. `gemma4-chat.jinja` still closes a Gemma-native turn
+holding its own `tool_responses` and an answer.
+
+With thinking on, the generation prompt after a tool reply opens the thought channel, `<|channel>thought\n`, while the
+hub template renders a turn there that carries no reasoning with no channel. Both shipped templates open the last turn
+of a render after a tool reply with `<|channel>thought\n<channel|>` where it carries no reasoning, so a training row
+whose last turn has none starts with the prompt a server sends. The same turn in history renders no channel, as the
+hub's, so a served prompt holds no empty block; an earlier turn of a row trained whole follows that history form. A
+preference or offline GRPO prompt that ends in such a turn renders it in that history form too, under the
+`turns_follow` variable the split sets on the prompt's render
+([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so its completions train after the
+prompt a server sends.
+
+TRL renders KTO's rows and the image rows of DPO and KTO with no such variable. KTO's text rows render a prompt
+ending in such a turn with a generation prompt after it, and both templates render the turn as history there too.
+TRL's image collators render that prompt with `continue_final_message` instead, which no template can tell from a
+training row ending on the turn, and cut the texts where they part. With thinking on, an unreasoned call after a tool
+reply, at the end of the prompt or at the start of the completions, puts that cut inside its `<|tool_call>`: both
+halves of the token then tokenize as plain text, and a call that ended the prompt trains in each completion. Nothing
+warns.
 
 ## RL chat template
 
@@ -157,7 +182,8 @@ system-turn line stating the episode's `reasoning_effort`, which the hub templat
   channel too, as in `gemma4-chat.jinja` ([Training chat template](#training-chat-template)), where the hub writes it
   in the generation prompt only.
 - With thinking on, a turn carrying no reasoning renders no thought channel, as in the hub template, so a history
-  without carried reasoning holds no empty block and `preserve_thinking` changes nothing.
+  without carried reasoning holds no empty block and `preserve_thinking` changes nothing. The last turn of a render
+  after a tool response is the exception ([Tool-call rows](#tool-call-rows)).
 
-`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render, the closed channel
-aside.
+`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render, the closed channels and
+the open turn after a call with text aside.

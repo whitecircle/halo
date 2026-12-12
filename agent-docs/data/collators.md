@@ -235,6 +235,7 @@ row index. A crossing RL step corrupts the policy gradient without a trace ([Pac
 | Cohere2 MoE | isolated on every backend, no patch needed — the forward feeds `position_ids` into mask construction and through layer kwargs to the attention interface | — |
 | Nemotron-H | isolated on FA4, FA2 and SDPA | the Mamba conv and scan are isolated exactly: the collators and SMPO's padding-free forward emit `seq_idx` for the family, and Halo's scan runs each document from a zero state ([Nemotron-H](../models/nemotron-h.md#mamba-layers)) |
 | Muse Glimmer | isolated on FA4, FA2 and SDPA, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); measured on CPU (SDPA) and on GPU (FA4, FA2 and plain SDPA). Training path only: a live cache suppresses the packed mask (`use_cache=False`) | — |
+| Muse Spark | isolated on FA4, no patch needed — the decoder passes its kwargs, which carry the collator's `cu_seq_lens` set on a flash run and the packed `position_ids`, to every attention call, and feeds `position_ids` into both mask constructions (full and sliding); measured on GPU (FA4) at EP1, at EP2 and with Liger's kernels ([Muse Spark → Tests](../models/muse-spark.md#tests)) | — |
 | Step-3.7 Flash | isolated on SDPA and eager, no patch needed — the forward feeds `position_ids` into both mask constructions (full and sliding); bit-exact through dense layers, MoE layers add expert-summation reduction noise (~1e-7 fp32). Training path only: a live cache suppresses the packed mask (`use_cache=False`, as DeepSeek-V4) | — |
 
 `select_data_collator` refuses these families' multi-document rows. Its checks read the text sub-config
@@ -454,7 +455,9 @@ block (`find_injected_block`), off the tokenizer and chat template once per coll
 The block probe renders one tool round with two answers; where the call's span ends at a
 stop and neither a terminator nor the marker's first token comes between that stop and the answer, the
 stop is the block's opener, its last special token its closer, and its first token, where special, its
-head. `resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
+head. The closer is read only up to where the round rendered with no answer ends, so what the template
+writes to open the answer (Gemma 4's thought channel after a reply with thinking on) trains with it.
+`resolve_completion_spans` then ends a span at the opener and opens a new one after the closer,
 past every further block that opens at the opener or the head (one reply per parallel call).
 
 The row trains the call and its stop, then the answer and its terminator, never the tool's output;

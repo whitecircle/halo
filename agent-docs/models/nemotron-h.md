@@ -156,7 +156,7 @@ The hub chat template renders every assistant turn with no reasoning as `<think>
 
 ## Images
 
-The composite takes images through the VLM path, with `image_grid_hw` in the bake, the collators and the forward. FA4 runs both towers ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). The fused loss stays off, as the composite scores its own loss. Image and text rows mix under `torchrun`: the embedding and the tower share the root group, whose reduce agrees across ranks ([Shard groups](../parallelism/data-parallelism.md#shard-groups)). Its head returns fp32 logits, so on a training step Liger's cross-entropy scores a copy of them ([fp32 logits under the CE kernel](../optimization/liger-kernels.md#fp32-logits-under-the-ce-kernel)). Video and audio parts raise: the release has no sound tower, and transformers' video forward does not run on it.
+The composite takes images through the VLM path, with `image_grid_hw` in the bake, the collators and the forward. FA4 runs both towers ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). The fused loss stays off, as the composite scores its own loss. Image and text rows mix under `torchrun`: the embedding and the tower share the root group, whose reduce agrees across ranks ([Shard groups](../parallelism/data-parallelism.md#shard-groups)). Its head returns fp32 logits, so in a forward with labels Liger's cross-entropy scores a copy of them ([fp32 logits under the CE kernel](../optimization/liger-kernels.md#fp32-logits-under-the-ce-kernel)). Video and audio parts raise: the release has no sound tower, and transformers' video forward does not run on it.
 
 ## MTP head
 

@@ -54,8 +54,8 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
     # Set by the protocol layers; the eval records it. ``None`` = no system turn.
     system_prompt: str | None = None
 
-    # Whether :meth:`observation_view` rewrites earlier messages, so a turn's prompt is no prefix of the next one's and
-    # only per-turn training rows render what the engine saw.
+    # Whether :meth:`observation_view` rewrites earlier messages or shows other turns than the base view, so a turn's
+    # prompt is no prefix of the next one's and only per-turn training rows render what the engine saw.
     rewrites_history_in_view: bool = False
 
     def __init__(

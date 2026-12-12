@@ -150,6 +150,9 @@ FAMILIES = {
     "muse_glimmer": _FamilyRow(
         TINY_DENSE_FAMILIES["muse_glimmer"], {**SHORT_WINDOW, "head_dim": 64}, sdpa_runs_flex=True
     ),
+    # What the Muse Spark recipes load: its MoE decoder through the composite's forward. The tiny window is under both
+    # documents already.
+    "muse_spark": _FamilyRow(TINY_MOE_FAMILIES["muse_spark"]),
     "nemotron_h": _FamilyRow(TINY_MOE_FAMILIES["nemotron_h"], after_randomize=_scale_mamba_inputs),
     # Its text tower through the composite's forward, whose kwargs carry the markers past the tower to the loss too.
     "nemotron_h_omni": _FamilyRow(TINY_MOE_VLM_FAMILIES["nemotron_h_omni"], after_randomize=_scale_mamba_inputs),

@@ -58,6 +58,9 @@ expert-TP layer the group's first rank's copy (`AgreeAcrossGroup`) before any ho
 router, the experts and the shared expert of every partner read that one copy. A family whose router sits
 beside its EP layer names it (`_SIBLING_ROUTER_ATTR`, Gemma 4), and `apply_ep_layers` hooks that router's
 input the same way, through a closure over the group that a PEFT `modules_to_save` copy of the router keeps.
+Of its own call arguments, Gemma 4's EP layer agrees the hidden states alone (`_agreed_call_inputs`): the
+picks and weights it is passed are that router's, computed from the agreed input, as a router inside an EP
+layer computes them.
 
 The broadcast runs at the layer entry, in the gap the expert-TP all-reduce already uses and never between
 dispatch and combine, in every forward of the layer on every partner: a checkpoint's recompute and the
@@ -65,9 +68,7 @@ no-grad passes included. Its backward is the identity, since `SumGradAcrossGroup
 the routed input gradient and each partner hands its own upstream graph the full gradient.
 
 On B300 the agreement cost Qwen3.5-35B-A3B at EP2 x ETP2 0.8% of a step, inside run-to-run noise. Gemma 4
-agrees four tensors per layer call (its router's input, then the experts' hidden states, picks and
-weights), and on Gemma 4 26B-A4B at ETP2 with LoRA and 4,096 tokens per rank, a host-bound step, it cost
-5% to 6%.
+agrees two tensors per layer, its router's input and its experts' hidden states.
 
 The two all-reduces are the Megatron-LM scatter-gather pattern, a matched autograd pair in
 `halo/distributed/grad_reduce.py` that TP shares:
@@ -262,7 +263,7 @@ Qwen3.8-Flash-Next (Gated DeltaNet), GLM-5 Next and Ling 3.0 (Kimi Delta Attenti
 Ring-mini-linear-2.0 (Lightning Attention-2). Under pure ETP, EP+ETP and ETP in PP stages the agreement
 ([Forward path](#forward-path)) keeps such a split at rounding level: every MoE layer routes, and returns
 its output, alike on the partners, their residual streams differ only by rounding, and their gradients
-are averaged as any replica's are. Attention TP has no such agreement
+are averaged as any replica's are. Attention TP and EP+TP agree each MoE block's input the same way
 ([Identical-input requirement](tensor-parallelism.md#identical-input-requirement)).
 
 ## Troubleshooting

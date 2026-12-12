@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""A training forward's logits survive the scoped Liger cross-entropy, whose kernel writes its gradient into the plane
-it scores. fp32 logits pass transformers' upcast as they are, and a gradient plane reads as an accuracy of 0 and an
-entropy near ln(vocab). Liger's Triton kernel runs under ``TRITON_INTERPRET=1`` in a fresh process
+"""A forward's logits, training or eval, survive the scoped Liger cross-entropy, whose kernel writes its gradient into
+the plane it scores and zeros over the ignored rows. fp32 logits pass transformers' upcast as they are, and a gradient
+plane reads as an accuracy of 0 and an entropy near ln(vocab). Liger's Triton kernel runs under ``TRITON_INTERPRET=1`` in a fresh process
 (``tests/common/liger_logits.py``)."""
 
 import pytest
@@ -34,14 +34,15 @@ def test_sft_logs_the_accuracy_and_entropy_of_the_logits_its_model_computed(tmp_
 
 
 def test_the_forward_check_sees_liger_write_into_fp32_logits_when_the_loss_is_untracked():
-    """The negative control: with the loss property transformers ships, every fp32-logit case reports its training
-    logits overwritten, and a bf16 one nothing."""
+    """The negative control: with the loss property transformers ships, every fp32-logit case reports its training and
+    eval logits overwritten, and a bf16 one nothing."""
     findings = _findings("forward_findings()", tracked=False)
     for name in CASES:
         reported = [finding for finding in findings if finding.startswith(f"{name}:")]
         if name in FP32_LOGIT_CASES:
             assert any("training forward's logits" in f for f in reported), (name, findings)
             assert any("own fp32 logits" in f for f in reported), (name, findings)
+            assert any("eval forward's logits" in f for f in reported), (name, findings)
         else:
             assert not reported, (name, findings)
 

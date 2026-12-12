@@ -1,19 +1,28 @@
 #!/usr/bin/env python
 """Every Gemma 4 chat template Halo ships renders a turn for training after the generation prompt the model answers
 after: a conversation's render up to an assistant turn starts with the generation prompt of the conversation before
-it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history and an image row,
-with thinking off and no turn carrying reasoning, and with thinking on and every turn carrying its reasoning. With
-thinking off, the one render of a whole row starts with every one of its turns' generation prompts too.
-``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on, and with thinking off the
-closed thought channel opens every model turn the hub leaves without one."""
+it, for a single turn, a system prompt, a multi-turn history, a tool round, a tool round in history, a call with text
+beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
+carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
+prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
+prompt, and a preference prompt ending in such a turn renders it as history, as Halo splits it and as TRL's KTO
+tokenizes it, the replies after it trained after the served prompt. ``gemma4-chat.jinja`` is the hub template it was
+cut from, byte for byte with thinking on but for that last turn, which opens with the closed thought channel, and with
+thinking off the closed channel opens every model turn the hub leaves without one; either way it keeps open the model
+turn the hub closes before a generation prompt that continues it, and closes a Gemma-native turn holding its tool
+responses and an answer, as the hub does."""
 
+import copy
 import functools
 import re
 
 import pytest
+from trl.data_utils import _tokenize as trl_tokenize
+from trl.data_utils import common_prefix_length
 
-from halo.data.chat_render import render_generation_prompt, tokenize_rendered
+from halo.data.chat_render import render_chat_template, render_generation_prompt, tokenize_rendered
 from halo.data.pipeline.preferences import render_preference_row
+from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import tokenize_training_row
 from halo.data.vlm_render import render_vlm_text, render_vlm_training_text
 from tests.common.effort_templates import render_template, stock_template
@@ -38,7 +47,14 @@ TOOLS = [
     }
 ]
 CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
-SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "image")
+SECOND_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}
+REPLY = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
+SECOND_REPLY = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
+CALL_TEXT = "Let me look it up."
+SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
+# Gemma's native form, a model turn holding its own tool responses and the answer to them, which only the chat template
+# renders.
+HUB_SHAPES = (*SHAPES, "native-tool-round")
 SWITCHES = ("off", "on", "unset")
 
 
@@ -53,13 +69,32 @@ def _reply(content: str, reasoning: bool, **fields) -> dict:
     return message
 
 
+# Rows whose last turn follows a tool reply and carries no reasoning: it calls a tool, answers in text, or answers after
+# a call with text beside it.
+UNREASONED_AFTER_REPLY = {
+    "call": [
+        _user("Weather in Paris?"),
+        _reply("", False, tool_calls=[CALL]),
+        REPLY,
+        _reply("", False, tool_calls=[SECOND_CALL]),
+    ],
+    "answer": [_user("Weather in Paris?"), _reply("", False, tool_calls=[CALL]), REPLY, _reply("It is sunny.", False)],
+    "text-beside-call": [
+        _user("Weather in Paris?"),
+        _reply(CALL_TEXT, False, tool_calls=[CALL]),
+        REPLY,
+        _reply("It is sunny.", False),
+    ],
+}
+
+
 def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
     """The row and the template variables it renders with; every assistant turn carries reasoning under
     ``reasoning``."""
     tool_round = [
         _user("Weather in Paris?"),
         _reply("", reasoning, tool_calls=[CALL]),
-        {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"},
+        REPLY,
         _reply("It is sunny.", reasoning),
     ]
     rows = {
@@ -68,9 +103,25 @@ def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
         "multi-turn": ([_user("hi"), _reply("ok", reasoning), _user("and then?"), _reply("done", reasoning)], {}),
         "tool-round": (tool_round, {"tools": TOOLS}),
         "tool-round-in-history": ([*tool_round, _user("Thanks."), _reply("Welcome.", reasoning)], {"tools": TOOLS}),
+        "text-beside-call": (
+            [tool_round[0], _reply(CALL_TEXT, reasoning, tool_calls=[CALL]), REPLY, _reply("It is sunny.", reasoning)],
+            {"tools": TOOLS},
+        ),
         "image": (
             [_user([{"type": "image"}, {"type": "text", "text": "What is this?"}]), _reply("A cat.", reasoning)],
             {},
+        ),
+        "native-tool-round": (
+            [
+                tool_round[0],
+                _reply(
+                    "It is sunny.",
+                    reasoning,
+                    tool_calls=[CALL],
+                    tool_responses=[{"name": "get_weather", "response": "SUNNY"}],
+                ),
+            ],
+            {"tools": TOOLS},
         ),
     }
     return rows[shape]
@@ -124,7 +175,7 @@ def _close_every_model_turn(text: str) -> str:
 
 @pytest.mark.parametrize("generation", [False, True], ids=["training", "generation"])
 @pytest.mark.parametrize("switch", SWITCHES)
-@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("shape", HUB_SHAPES)
 def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, switch, generation):
     hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
     ours = CHAT_TEMPLATE.read_text()
@@ -135,11 +186,50 @@ def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, swi
     kwargs = {"bos_token": "<bos>", "add_generation_prompt": generation, **extra, **variables}
     theirs = render_template(hub, messages, **kwargs)
     mine = render_template(ours, messages, **kwargs)
-    if reasoning:
-        assert mine == theirs
-        return
-    assert mine == _close_every_model_turn(theirs)
-    assert generation or mine != theirs, "the row renders no model turn the hub leaves open: this case tests nothing"
+    expected = theirs if reasoning else _close_every_model_turn(theirs)
+    if generation and shape == "text-beside-call":
+        # The hub closes the model turn its generation prompt goes on to continue.
+        closed = f"{CALL_TEXT}<turn|>\n"
+        assert closed in expected
+        expected = expected.replace(closed, CALL_TEXT)
+    assert mine == expected
+    assert reasoning or generation or mine != theirs, (
+        "the row renders no model turn the hub leaves open: nothing tested"
+    )
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("row", sorted(UNREASONED_AFTER_REPLY))
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_an_unreasoned_last_turn_after_a_tool_reply_renders_after_its_generation_prompt(path, row, switch):
+    """With thinking on, the generation prompt after a tool reply opens the thought channel, so the trained row opens
+    that turn with it, closed, where the turn carries no reasoning."""
+    template = path.read_text()
+    variables, _ = _mode(template, switch)
+    messages = UNREASONED_AFTER_REPLY[row]
+    render = functools.partial(render_template, template, bos_token="<bos>", tools=TOOLS, **variables)
+    prompt = render(messages[:-1], add_generation_prompt=True)
+    assert render(messages).startswith(prompt), (
+        f"{path.name}: the row trains its last turn after a prefix other than {prompt[-60:]!r}"
+    )
+
+
+@pytest.mark.parametrize("row", sorted(UNREASONED_AFTER_REPLY))
+def test_with_thinking_on_the_chat_template_adds_the_closed_channel_to_that_last_turn_alone(row):
+    """The same turn followed by its reply or a user turn sits in history and renders as the hub's, so a served prompt
+    holds no empty block."""
+    hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
+    ours = CHAT_TEMPLATE.read_text()
+    kwargs = {"bos_token": "<bos>", "tools": TOOLS, "enable_thinking": True}
+    messages = UNREASONED_AFTER_REPLY[row]
+    trained = render_template(ours, messages, **kwargs)
+    assert trained.count(CLOSED_CHANNEL) == 1
+    assert trained.replace(CLOSED_CHANNEL, "") == render_template(hub, messages, **kwargs)
+    # A prompt that completions follow renders that turn as the history it becomes.
+    assert render_template(ours, messages, turns_follow=True, **kwargs) == render_template(hub, messages, **kwargs)
+    history = [*messages, SECOND_REPLY if messages[-1].get("tool_calls") else _user("Ok.")]
+    served = render_template(ours, history, add_generation_prompt=True, **kwargs)
+    assert served == render_template(hub, history, add_generation_prompt=True, **kwargs)
 
 
 def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):
@@ -148,7 +238,9 @@ def _gemma4_tokenizer(template_path=CHAT_TEMPLATE):
     return tokenizer
 
 
-@pytest.mark.parametrize("shape", ["single", "system", "multi-turn", "tool-round", "tool-round-in-history"])
+@pytest.mark.parametrize(
+    "shape", ["single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call"]
+)
 def test_a_text_training_row_starts_with_each_turns_generation_prompt_ids(shape):
     """Through the SFT row path on the real tokenizer, in ids as the trainer reads them: the one row of the whole
     conversation starts with every one of its turns' generation prompts."""
@@ -175,6 +267,58 @@ def test_a_preference_pairs_replies_open_with_the_closed_channel():
     generation = render_generation_prompt(tokenizer, [_user("hi")])
     for side in ("chosen", "rejected"):
         assert (pair["prompt"] + pair[side]).startswith(generation), side
+
+
+# A pair whose prompt ends in a call after a tool reply, carrying no reasoning, and whose replies open with its reply.
+PROMPT_ENDING_IN_A_CALL = UNREASONED_AFTER_REPLY["call"]
+PAIR_REPLIES = {
+    "chosen": [SECOND_REPLY, _reply("Sunny in Paris, rainy in Rome.", False)],
+    "rejected": [SECOND_REPLY, _reply("No idea.", False)],
+}
+
+
+def _split_pair(tokenizer, variables: dict, prompt: list[dict], replies: dict) -> tuple[str, list[str]]:
+    """The pair's prompt and reply texts as the preference pipeline renders them, which passes no switch; a switch
+    goes to the split it calls."""
+    if not variables:
+        row = render_preference_row(
+            copy.deepcopy({"prompt": prompt, **replies, "tools": TOOLS}), tokenizer, tools_field="tools"
+        )
+        return row["prompt"], [row["chosen"], row["rejected"]]
+    render = functools.partial(render_chat_template, tokenizer, tools=TOOLS, **variables)
+    return render_prompt_completions(render, prompt, list(replies.items()))
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_a_preference_prompt_ending_in_an_unreasoned_call_after_a_reply_renders_it_as_history(path, switch):
+    """The call, which a training row ending on it opens with the closed channel under thinking on, renders in the
+    split prompt as the history it is once the replies follow: the prompt is the start of the one a server sends after
+    the call's reply, and each answer follows that one."""
+    tokenizer = _gemma4_tokenizer(path)
+    variables, _ = _mode(path.read_text(), switch)
+    prompt_text, replies = _split_pair(tokenizer, variables, PROMPT_ENDING_IN_A_CALL, PAIR_REPLIES)
+    served = render_generation_prompt(tokenizer, [*PROMPT_ENDING_IN_A_CALL, SECOND_REPLY], tools=TOOLS, **variables)
+    assert served.startswith(prompt_text)
+    for reply in replies:
+        assert (prompt_text + reply).startswith(served)
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_trls_kto_tokenization_keeps_a_prompt_ending_in_an_unreasoned_call_after_a_reply_whole(path, switch):
+    """As TRL's KTO preparation tokenizes a row, with no ``turns_follow``: the prompt with its generation prompt, the
+    whole row without, and the completion from where the two part. The call renders as history in both, so the prompt
+    keeps it and no completion trains it."""
+    tokenizer = _gemma4_tokenizer(path)
+    variables, _ = _mode(path.read_text(), switch)
+    prompt_ids = trl_tokenize(
+        tokenizer, PROMPT_ENDING_IN_A_CALL, add_generation_prompt=True, tools=TOOLS, **variables
+    )["input_ids"]
+    for side, completion in PAIR_REPLIES.items():
+        full_ids = trl_tokenize(tokenizer, PROMPT_ENDING_IN_A_CALL + completion, tools=TOOLS, **variables)["input_ids"]
+        parted = common_prefix_length(prompt_ids, full_ids)
+        assert parted == len(prompt_ids), f"{side}: the completion takes {tokenizer.decode(prompt_ids[parted:])!r}"
 
 
 def test_an_image_row_renders_after_its_generation_prompt():

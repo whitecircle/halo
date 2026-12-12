@@ -5,9 +5,11 @@ within ``max_turns``, and the turn exhausting the cap pays the overflow price.""
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from huggingface_hub import try_to_load_from_cache
 
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import REWARD_COMPONENTS_KEY
@@ -27,6 +29,9 @@ from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from halo.subclass_registry import iter_subclasses
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer
+from tests.common.effort_templates import render_template
+from tests.common.models import MISTRAL3_119B_MOE
+from tests.common.repo import REPO_ROOT
 
 
 def _environment_classes(base: type = EnvironmentBase) -> list[type]:
@@ -41,6 +46,8 @@ _NUDGES = {
     for name in dir(cls)
     if "_NUDGE" in name and isinstance(getattr(cls, name), str)
 }
+
+MINISTRAL_3_TEMPLATE = REPO_ROOT / "tests" / "common" / "hub_templates" / "ministral-3.jinja"
 
 # Token ids of the synthetic prefix-monotone template the whole-trajectory tests render with.
 _ROLE_TOKENS = {"system": 100, "user": 101, "assistant": 102, "tool": 103}
@@ -673,6 +680,27 @@ def test_whole_trajectory_render_does_not_weight_an_unproductive_turn(first):
     assert trained.count(ord("b")) == 2  # the turn that finished still trains
 
 
+@pytest.mark.parametrize("finish_reason", [FINISH_REASON_LENGTH, "stop"], ids=["cut", "empty"])
+def test_whole_trajectory_render_trains_the_answer_after_the_request_the_engine_read(finish_reason):
+    """The engine's request leaves out a turn that showed nothing and joins its nudge to the task, so the one row must
+    render the same context ahead of the answer it trains."""
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    env.step([eid], [""], [{"finish_reason": finish_reason}])
+    final = env.step([eid], ["my final answer"], [{"finish_reason": "stop"}])[0]
+    assert final.done
+    messages = final.trajectory.messages
+    answer = max(i for i, m in enumerate(messages) if m.role == "assistant")
+
+    prompt, completion, mask = _render_trainer()._tokenize_trajectory(SimpleNamespace(trajectory=final.trajectory))
+    row = prompt.tolist() + completion.tolist()
+    trained = [0] * len(prompt) + mask.tolist()
+    start = trained.index(1)
+
+    assert row[:start] == _flat_render(env.observation_view(messages[:answer]), True, True)
+    assert row[start:] == [*(ord(c) for c in "my final answer"), _END_TOKEN]
+
+
 def test_whole_trajectory_row_over_the_train_row_cap_is_one_masked_row():
     trainer = _render_trainer()
     trainer.async_config.max_train_row_tokens = 5
@@ -874,6 +902,130 @@ def test_every_nudge_that_names_the_reasoning_declares_its_no_reasoning_wording(
         and f"{name}_NO_REASONING" not in vars(cls)
     )
     assert not missing, f"nudges naming the reasoning without a _NO_REASONING sibling: {missing}"
+
+
+def _render_for_mistral(template: str, env, observation: list[dict]) -> str:
+    return render_template(
+        template,
+        observation,
+        tools=env.get_tools_schema(),
+        add_generation_prompt=True,
+        bos_token="<s>",
+        eos_token="</s>",
+    )
+
+
+def _mistral_templates() -> list[str]:
+    """The vendored Ministral 3 hub template, and Mistral Small 4's from the cache where it is: both refuse an
+    assistant message with no content and no tool call."""
+    templates = [MINISTRAL_3_TEMPLATE.read_text()]
+    cached = try_to_load_from_cache(MISTRAL3_119B_MOE, "chat_template.jinja")
+    if isinstance(cached, str):
+        templates.append(Path(cached).read_text())
+    return templates
+
+
+_SILENT_TURN = TurnGeneration(text="", tool_calls=[], reasoning="", tokens=8, token_ids=[7] * 8, prompt_token_ids=[1])
+
+
+@pytest.mark.parametrize("carry_reasoning", [False, True], ids=["plain", "carrying"])
+@pytest.mark.parametrize("finish_reason", ["length", "stop"], ids=["cut", "empty"])
+@pytest.mark.parametrize("after", ["task", "tool"])
+def test_a_turn_that_shows_nothing_is_left_out_of_the_next_request(after, finish_reason, carry_reasoning):
+    """A cut or empty turn with no text, call or reasoning reaches the engine as nothing at all: the next request renders
+    on Mistral's templates, the nudge joins a user turn it would follow, and the trajectory keeps the turn and its
+    negative-only row."""
+    env = _make_env(carry_reasoning=carry_reasoning, max_turns=6)
+    eid = _reset(env)
+    if after == "tool":
+        call = {"id": "c0", "function": {"name": "echo", "arguments": '{"text": "x"}'}}
+        context = {"finish_reason": "stop", "tool_calls": [call], "token_ids": [5], "prompt_token_ids": [1]}
+        env.step([eid], ["calling"], [context])
+    turn = replace(_SILENT_TURN, finish_reason=finish_reason)
+    step = env.step([eid], [""], [step_context_from_generation({}, turn)])[0]
+
+    assert not step.done
+    nudge = step.trajectory.messages[-1].content
+    for template in _mistral_templates():
+        assert _render_for_mistral(template, env, step.observation).endswith(f"{nudge}[/INST]")
+    if after == "task":
+        assert step.observation == [{"role": "user", "content": f"task\n\n{nudge}"}]
+    else:
+        assert [m["role"] for m in step.observation] == ["user", "assistant", "tool", "user"]
+        assert step.observation[-1]["content"] == nudge
+
+    silent = step.trajectory.messages[-2]
+    assert silent.role == "assistant" and silent.untrainable and step.trajectory.num_turns == 1 + (after == "tool")
+    rows = _turns_trainer()._tokenize_trajectory_turns(SimpleNamespace(trajectory=step.trajectory))
+    assert rows[-1].negative_only and rows[-1].completion_ids.tolist() == [7] * 8
+
+
+@pytest.mark.parametrize("after", ["task", "tool"])
+def test_a_turn_cut_inside_its_call_is_left_out_of_the_next_request(after):
+    """The engine cut the turn inside a call its parser salvaged: the call stays on the turn for the judge, and the
+    next request renders on Mistral's templates without the turn."""
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    if after == "tool":
+        _echo_call_step(env, eid)
+    call = {"id": "c1", "function": {"name": "echo", "arguments": '{"text": "x"}'}}
+    turn = replace(_SILENT_TURN, tool_calls=[call], finish_reason=FINISH_REASON_LENGTH)
+    step = env.step([eid], [""], [step_context_from_generation({}, turn)])[0]
+
+    cut = step.trajectory.messages[-2]
+    assert cut.truncated and cut.cut_tool_calls == [call] and not cut.tool_calls
+    nudge = step.trajectory.messages[-1].content
+    for template in _mistral_templates():
+        assert _render_for_mistral(template, env, step.observation).endswith(f"{nudge}[/INST]")
+    expected = ["user"] if after == "task" else ["user", "assistant", "tool", "user"]
+    assert [m["role"] for m in step.observation] == expected
+
+
+def test_a_carried_thought_stays_until_the_view_strips_it_then_the_turn_leaves():
+    """A turn cut inside its reasoning shows that reasoning on the retry under carried reasoning; once a later turn
+    carries its own, the cut turn shows nothing and the request leaves it out."""
+    env = _make_env(carry_reasoning=True, max_turns=6)
+    eid = _reset(env)
+    cut = replace(_SILENT_TURN, reasoning="half a thought", finish_reason="length")
+    retry = env.step([eid], [""], [step_context_from_generation({}, cut)])[0]
+    nudge = retry.trajectory.messages[-1].content
+    assert retry.observation[1] == {
+        "role": "assistant",
+        "content": "",
+        "thinking": "half a thought",
+        "reasoning_content": "half a thought",
+    }
+
+    call = {"id": "c0", "function": {"name": "echo", "arguments": '{"text": "x"}'}}
+    later = env.step([eid], ["calling"], [{"finish_reason": "stop", "tool_calls": [call], "reasoning": "next"}])[0]
+    for template in _mistral_templates():
+        _render_for_mistral(template, env, later.observation)
+    assert [m["role"] for m in later.observation] == ["user", "assistant", "tool"]
+    assert later.observation[0]["content"] == f"task\n\n{nudge}"
+    assert later.observation[1]["reasoning_content"] == "next"
+
+
+def test_consecutive_silent_turns_join_their_nudges_in_order():
+    env = _make_env(max_turns=6)
+    eid = _reset(env)
+    for finish_reason in ("length", "stop"):
+        step = env.step([eid], [""], [{"finish_reason": finish_reason}])[0]
+    nudges = [m.content for m in step.trajectory.messages if m.role == "user"][1:]
+    assert step.observation == [{"role": "user", "content": "\n\n".join(["task", *nudges])}]
+
+
+def test_react_leaves_a_silent_turn_out_and_joins_the_nudge_to_the_observation():
+    env = _make_react_env(max_turns=6)
+    eid = _reset(env)
+    env.step([eid], ['Thought: ready\nAction: echo(text="hi")'], [{"finish_reason": "stop"}])
+    step = env.step([eid], [""], [{"finish_reason": "length"}])[0]
+    observation_turn = step.trajectory.messages[-3]
+    assert observation_turn.role == "user" and observation_turn.content.startswith("Observation:")
+    assert step.observation[-1] == {
+        "role": "user",
+        "content": f"{observation_turn.content}\n\n{ReActEnvironment.LENGTH_CUTOFF_NUDGE}",
+    }
+    assert [m["role"] for m in step.observation] == ["system", "user", "assistant", "user"]
 
 
 if __name__ == "__main__":

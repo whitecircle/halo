@@ -1,4 +1,5 @@
-"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims."""
+"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims, and the input
+agreement that makes tensor-parallel partners route alike on every MoE block."""
 
 import logging
 
@@ -7,7 +8,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, install_input_agreement, named_ep_layers
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 def ep_claimed_blocks(model: nn.Module) -> list[tuple[str, nn.Module]]:
     """``(path, block)`` for every MoE block :func:`apply_ep_layers` wraps, on a model not yet wrapped."""
     return [(path, module) for path, module in model.named_modules() if type(module).__name__ in MOE_LAYER_MAP]
+
+
+def _parent(model: nn.Module, path: str) -> nn.Module:
+    return model.get_submodule(path.rpartition(".")[0])
 
 
 def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False) -> nn.Module:
@@ -47,7 +52,8 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         if is_global_main_process():
             logger.info(f"Patched {path} ({type(block).__name__}) -> {layer_cls.__name__}")
         layer = layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded)
-        layer.install_sibling_router_agreement(model.get_submodule(path.rpartition(".")[0]))
+        if layer.expert_tp_size > 1:
+            layer.install_sibling_router_agreement(_parent(model, path), layer.expert_tp_group)
         return layer
 
     # No descent into a wrapped block: Gemma4 registers the expert tensors on the mapped class
@@ -74,3 +80,21 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model
+
+
+def install_moe_input_agreement(model: nn.Module, group) -> None:
+    """Hook every MoE block of ``model``, an EP layer or the HF block one would wrap, and any router an EP layer names
+    beside it, so the ranks of ``group`` route on its first rank's copy of each block's input: attention-TP partners
+    share a batch and each run, or dispatch, their own copy of every block. Idempotent; raises on a model that holds
+    no such block."""
+    blocks = [*named_ep_layers(model), *ep_claimed_blocks(model)]
+    if not blocks:
+        raise ValueError(
+            f"{type(model).__name__} holds no MoE block the EP roster claims ({sorted(MOE_LAYER_MAP)}), so its "
+            f"tensor-parallel partners would route on their own copies of each MoE input. Register the family's EP "
+            f"layer, or run it without tensor parallelism."
+        )
+    for path, block in blocks:
+        install_input_agreement(block, group)
+        if isinstance(block, EPMoELayerBase):
+            block.install_sibling_router_agreement(_parent(model, path), group)

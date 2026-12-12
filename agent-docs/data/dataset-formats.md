@@ -296,6 +296,8 @@ On `allenai/llama-3.1-tulu-3-8b-preference-mixture` the filter drops 940 of 272,
 
 Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO tokenize those strings themselves, each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
 
+The prompt renders with the template variable `turns_follow` set, as completions follow it, so a template that renders a conversation's last turn otherwise can render the prompt's last turn as the history it is in the whole conversation; both shipped Gemma 4 templates do ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)). A pair whose full render still does not start with the prompt's render raises, quoting both renders where they part; offline GRPO groups split the same way. A prompt that ends in an assistant turn meets this under a template that opens the last assistant turn with an empty reasoning block and reads no `turns_follow`, as Qwen3's thinking templates do: store such a prompt up to the user or tool turn before that assistant turn, and open each completion with it.
+
 - DPO requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)).
 - SMPO is reference-model-free. Its VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape
   variants work) takes the same rows plus an optional `images`/`image` column. `DataCollatorForVLMSMPO` processes
