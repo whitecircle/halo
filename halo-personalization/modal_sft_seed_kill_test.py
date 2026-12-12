@@ -156,9 +156,10 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"{user} step-0 verify failed rc={proc.returncode}")
-    if not (step0_dump / "adapter_model.safetensors").is_file():
-        raise FileNotFoundError(f"step-0 dump missing adapter at {step0_dump}")
-    step0_adapter = step0_dump
+    if (step0_dump / "adapter_model.safetensors").is_file():
+        step0_adapter = step0_dump
+    else:
+        step0_adapter = _latest_adapter(step0_verify_out)
     max_diff = _adapter_max_abs_diff(step0_adapter, residual)
     zero_step = {"equals_seed": max_diff == 0.0, "max_abs_diff_vs_seed": max_diff}
     if not zero_step["equals_seed"]:

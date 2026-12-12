@@ -41,7 +41,7 @@ def _install_seed_patch(seed: str) -> None:
             model.save_pretrained(dump_dir, safe_serialization=True)
             sys.stdout.write(f"DUMPED_SEED_AFTER_RESTORE dir={dump_dir}\n")
             sys.stdout.flush()
-            raise SystemExit(0)
+            os._exit(0)
         return model, casted
 
     peft_setup.build_peft_model = build_peft_model
