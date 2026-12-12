@@ -1,17 +1,20 @@
 #!/usr/bin/env python
 """``uld`` and ``uld_hybrid`` through the teacher-distillation trainer's ``compute_loss``: the values TRL 1.19.0's GOLD
 ``ULDLoss`` gives on the same row, the groups a micro-batch compares, a real tool-use row's, zero for one tokenizer on
-both sides, and ``jensen_shannon``, whose log-prob core the hybrid's matched term shares, bitwise equal to GKD's Eq. 1
-written out in one function."""
+both sides, ``jensen_shannon``, whose log-prob core the hybrid's matched term shares, bitwise equal to GKD's Eq. 1
+written out in one function, and the GPU rows held to every aligned loss."""
 
 import math
+import shlex
 import types
 from collections import defaultdict
+from typing import get_args
 
 import pytest
 import torch
 from torch import nn
 
+from halo.configs.distillation import AlignedGroupDistillLoss
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.pipeline.text_rows import build_chat_row_processor
@@ -22,6 +25,7 @@ from halo.trainers.distillation.teacher_distillation import DistributedTeacherDi
 from halo.trainers.distillation.uld import build_group_comparison, hybrid_uld_comparison, resolve_aligned_groups
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
+from tests.gpu.manifest import MANIFEST
 
 # One row of TRL's GOLD inputs: byte spans of a 13-byte text, the first token of each side the unsupervised prompt.
 STUDENT_VOCAB, TEACHER_VOCAB, TEMPERATURE = 11, 9, 2.0
@@ -449,6 +453,18 @@ def test_jensen_shannon_is_gkd_eq1_bitwise(beta, temperature, dtype):
     # Bitwise, a NaN where the reference gradient has one: the floored -inf logits overflow reverse KL's gradient.
     torch.testing.assert_close(loss, reference, rtol=0, atol=0)
     torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0, equal_nan=True)
+
+
+def test_the_gpu_rows_run_every_aligned_loss_on_both_paths_under_each_mode():
+    """The manifest spells the losses out, as it imports nothing from ``halo``: a loss it leaves out runs on no GPU."""
+    launched = defaultdict(list)
+    for args, _ in MANIFEST["trainers/other/test_uld_distillation_parallel.py"].launches():
+        argv = shlex.split(args)
+        launched[argv[argv.index("--mode") + 1], "--chunked" in argv].append(argv[argv.index("--loss") + 1])
+    modes = {mode for mode, _ in launched}
+    assert {key: sorted(losses) for key, losses in launched.items()} == {
+        (mode, chunked): sorted(get_args(AlignedGroupDistillLoss)) for mode in modes for chunked in (False, True)
+    }
 
 
 if __name__ == "__main__":

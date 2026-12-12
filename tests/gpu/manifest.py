@@ -225,7 +225,8 @@ _DETERMINISM_CORE_ROWS = (
     *(f"--family gpt_oss --mode {mode}" for mode in ("ep2", "ep2_top1", "ep2_loop", "ep2_legacy", "ep1", "etp2")),
     "--family qwen3_moe --mode ep2",
 )
-# test_uld_distillation_parallel.py's losses, each on the full-logits path and the chunked one.
+# test_uld_distillation_parallel.py's losses, each on the full-logits path and the chunked one;
+# tests/cpu/trainers/test_uld_distillation.py holds them to AlignedGroupDistillLoss.
 _ALIGNED_LOSS_ARGS = tuple(
     f"--loss {loss}{chunked}" for loss in ("uld", "uld_hybrid") for chunked in ("", " --chunked")
 )
