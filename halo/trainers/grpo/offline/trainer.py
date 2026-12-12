@@ -52,7 +52,7 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.context_window import ROW_BUDGET_FIELDS, is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -127,6 +127,11 @@ class OfflineGRPOTrainer(
     }
     # Set at construction where a reference scored with the adapters off can take the policy pass's image features.
     _reference_image_features: ReferenceImageFeatures | None = None
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The two budgets: the config's ``max_length`` is not a key."""
+        return " plus ".join(ROW_BUDGET_FIELDS)
 
     def __init__(
         self,

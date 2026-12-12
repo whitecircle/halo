@@ -21,6 +21,9 @@ QuantFormat = Literal["mxfp8", "mxfp4", "nvfp4"]
 FP8_ACTIVATION_QUANT = "e4m3_1x128"
 ActivationQuant = QuantFormat | Literal["e4m3_1x128"]
 
+# DeepGEMM's contiguous layout: each expert's rows fill whole segments of this many, one FP8 scale tile each.
+GROUP_ROW_ALIGN = 128
+
 # Attention q/k/v/o stay bf16 in training, as small GEMMs are FA4's domain.
 MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 ATTENTION_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")

@@ -2,7 +2,7 @@
 
 Mixed precision here means **bf16/fp32 master weights with low-precision (fp8/fp4) matmul compute**. The parameter, checkpoint, and optimizer state are never stored in low precision; only the GEMM operands are cast to a block-scaled format, for the forward and, on the native path under `lowp_backward_precision: fp8`, for the backward, and the gradient flows back to the bf16/fp32 master (straight-through estimator). This is quantization-aware training (QAT): it answers *"does this model converge in fp8/fp4?"* and pairs with a block-scaled weight export.
 
-**Train in bf16; it stays the default.** No low-precision path Halo ships has beaten it on a whole training step. At ep8 on 8× B300 the simulated fake-quant path (the QAT oracle) ran at 0.10–0.45× bf16 with an eager activation round trip ([Why bf16 is the default](#why-bf16-is-the-default)). mxfp8 and mxfp4 round-trip activations in one fused kernel, and simulated mxfp4 runs at 0.93–0.99× bf16 on 8× H200 (ep8, [The simulated path](#the-simulated-path)). nvfp4 takes a fused round trip too, and no whole step has been measured on it. The opt-in DeepGEMM adapter's MoE layer alone runs at 0.64–1.13× DeepEP bf16 at EP 4 ([DeepGEMM](#deepgemm-the-native-fp8fp4-path)); its whole step is unmeasured. The one faster whole step measured, torchao MXFP8, ran in a test wrapper with its quality unmeasured, and Halo has not adopted it.
+**Train in bf16; it stays the default.** No low-precision path Halo ships has beaten it on a whole training step. At ep8 on 8× B300 the simulated fake-quant path (the QAT oracle) ran at 0.10–0.45× bf16 with an eager activation round trip ([Why bf16 is the default](#why-bf16-is-the-default)). mxfp8 and mxfp4 round-trip activations in one fused kernel, and simulated mxfp4 runs at 0.93–0.99× bf16 on 8× H200 (ep8, [The simulated path](#the-simulated-path)). nvfp4 takes a fused round trip too, and no whole step has been measured on it. The opt-in DeepGEMM adapter's MoE layer alone runs at 0.70–1.24× DeepEP bf16 at EP 4 ([DeepGEMM](#deepgemm-the-native-fp8fp4-path)); its whole step is unmeasured. The one faster whole step measured, torchao MXFP8, ran in a test wrapper with its quality unmeasured, and Halo has not adopted it.
 
 `scripts/after_training/quantize_to_lowp.py` writes MLP and expert weights in block-scaled fp8 or fp4: with their scales, a quantized weight takes 0.52 of its bf16 bytes as mxfp8, 0.27 as mxfp4 and 0.28 as nvfp4 (calculated). `halo.kernels.lowp.quantization.dequantize` reads them. Serving engines do not load Halo's manifest as-is, so `--export_format compressed-tensors` writes the layout vLLM loads, for dense models and MoE checkpoints that store one tensor per gated expert ([Serving the export with vLLM](#serving-the-export-with-vllm)). The roofline argument: [GPU Training Theory → When low precision speeds training up](../reference/gpu-training-theory.md#when-low-precision-speeds-training-up).
 
@@ -12,7 +12,7 @@ Mixed precision here means **bf16/fp32 master weights with low-precision (fp8/fp
 |------|-----------|-------|-----------|
 | **bf16** | `F.grouped_mm` (MoE) / `F.linear` (dense) | Baseline | Default; all production training |
 | **Simulated** (fake-quant) | block-scale quantize→dequantize→bf16 matmul, straight-through gradient | Whole step 0.10–0.45× bf16 with the eager activation round trip (fp8, mxfp4, 8× B300); mxfp4 with the fused round trip 0.93–0.99× (8× H200) | QAT numerics oracle: `lowp_precision: fp8\|fp4\|mxfp4`. Dense MLPs on any GPU; MoE experts on the grouped-GEMM path (SM90+). |
-| **DeepGEMM adapter** (fp8, mxfp4) | DeepSeek's on-device-`m_indices` grouped kernel, real fp8/fp4 tensor cores | One MoE layer with the fp8 backward at 0.70–1.13× DeepEP bf16 on fp8 and 0.64–1.03× on mxfp4 (EP 4, B300); whole step unmeasured | `lowp_backend: native`; never auto-selected |
+| **DeepGEMM adapter** (fp8, mxfp4) | DeepSeek's on-device-`m_indices` grouped kernel, real fp8/fp4 tensor cores | One MoE layer with the fp8 backward at 0.78–1.24× DeepEP bf16 on fp8 and 0.70–1.15× on mxfp4 (EP 4, B300); whole step unmeasured | `lowp_backend: native`; never auto-selected |
 
 The `lowp_*` keys build one `LowpSpec` (`halo/kernels/lowp/spec.py`), carried as `ParallelismConfig.lowp` and validated there (`LowpSpec.validate`). `LOWP_RECIPES` maps each `lowp_precision` mode to its block-scaled `QuantFormat` and the peak-FLOPS key the MFU callback scores its native path against: `fp8` for both native modes, as native `mxfp4` multiplies an fp8 activation and issues at the fp8 rate. The EP layers, the dense linear and the export tool all read it.
 
@@ -58,13 +58,13 @@ Forward time, bf16 ÷ adapter fp8, at 8 local experts on uniform routing, each e
 
 | K · N | 256 rows | 512 | 1024 | 2048 | 4096 | 8192 | 16384 |
 |-------|----|----|----|----|----|----|----|
-| 4096 · 8192  | 0.90× | 0.83× | 0.93× | 1.18× | 1.35× | 1.48× | 1.67× |
-| 4096 · 16384 | — | — | — | — | 1.35× | 1.50× | 1.65× |
-| 2880 · 2880 (gpt-oss) | 0.81× | 0.72× | 0.69× | 0.67× | 0.68× | — | — |
+| 4096 · 8192  | 1.03× | 0.92× | 1.10× | 1.44× | 1.56× | 1.71× | 1.95× |
+| 4096 · 16384 | — | — | — | — | 1.55× | 1.73× | 1.94× |
+| 2880 · 2880 (gpt-oss) | 0.99× | 0.83× | 0.79× | 0.81× | 0.88× | — | — |
 
 These ratios include the adapter's Triton activation cast; the weight cast is cached per optimizer step.
 
-The adapter's forward passes bf16 from 2,048 rows per expert at K4096 N8192 (1.18×) and reaches 1.67× at 16,384; with both gradients in fp8 its forward and backward together read 1.32× at 2,048 rows per expert and 1.57–1.64× at 16,384. At gpt-oss-20b's own width the forward reads 0.67–0.72× from 512 rows per expert up, and forward and backward together 0.86× at 2,048 and 0.96× at 4,096.
+The adapter's forward passes bf16 from 1,024 rows per expert at K4096 N8192 (1.10×) and reaches 1.95× at 16,384; with both gradients in fp8 its forward and backward together read 1.40× at 2,048 rows per expert and 1.66–1.70× at 16,384. At gpt-oss-20b's own width the forward reads 0.79–0.88× from 512 rows per expert up, and forward and backward together 1.02× at 2,048 and 1.07× at 4,096.
 
 Pushing sequence length is the throughput lever for bf16 too: it fills the expert GEMMs.
 
@@ -159,13 +159,13 @@ saved before the record existed) resumes as it is. `quantize_to_lowp.py` copies 
 
 Native fp8/mxfp4 calls **DeepGEMM** ([deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM)), DeepSeek's GEMM library, here its Blackwell grouped block-scaled kernels, via `halo/kernels/lowp/deepgemm.py`. A fixed-layout grouped kernel rebuilds its per-expert layout on the host every call. DeepGEMM instead resolves each row's expert on device via a single int32 `m_indices[M]` in the tile scheduler and launches one JIT-compiled kernel (cached to disk).
 
-The activation, gradient and both weight casts (FP8 128×128 and MXFP4 1×32) are Triton kernels (`halo/kernels/lowp/deepgemm_cast_triton.py`), bitwise DeepGEMM's reference casts on finite activations and weights. The token casts read through the 128-row expert layout, so no padded bf16 copy is built, and both weight casts read the `[E, K, N]` bank in place. The projections of one expert FFN share one row layout, and gate and up one activation cast. The per-step cache holds each bank's cast beside its 2-byte bf16 master: 1.0 byte a parameter for FP8, 0.6 for MXFP4 with its scales, and both under `mxfp4` with the fp8 backward. On one layer of DeepSeek-V3's experts at EP 4 (64 local experts, 5.3 GiB of bf16 banks per rank) that is 2.6 GiB under `fp8` and 4.3 GiB under `mxfp4` with the fp8 backward. A step of that layer peaks at 15.0 GiB under `fp8` and 16.6 GiB under `mxfp4` at 4,096 tokens per GPU against bf16's 12.0, and at 20.4, 22.0 and 16.5 GiB at 16,384.
+The activation, gradient and both weight casts (FP8 128×128 and MXFP4 1×32) are Triton kernels (`halo/kernels/lowp/deepgemm_cast_triton.py`), bitwise DeepGEMM's reference casts on finite activations and weights. The token casts read through the 128-row expert layout, so no padded bf16 copy is built, and both weight casts read the `[E, K, N]` bank in place. On an EP layer the routing sort has already placed each expert's rows in whole 128-row segments ([Grouped GEMM](grouped-gemm.md)), so every GEMM reads the sorted tokens and writes the next op's input directly, and reads nothing back from the device. The projections of one expert FFN share one row layout, and gate and up one activation cast. The per-step cache holds each bank's cast beside its 2-byte bf16 master: 1.0 byte a parameter for FP8, 0.6 for MXFP4 with its scales, and both under `mxfp4` with the fp8 backward. On one layer of DeepSeek-V3's experts at EP 4 (64 local experts, 5.3 GiB of bf16 banks per rank) that is 2.6 GiB under `fp8` and 4.3 GiB under `mxfp4` with the fp8 backward. A step of that layer peaks at 15.0 GiB under `fp8` and 16.6 GiB under `mxfp4` at 4,096 tokens per GPU against bf16's 12.0, and at 20.4, 22.0 and 16.5 GiB at 16,384.
 
 The MXFP4 cast flags a NaN or inf weight from its own pass, and one host read after each forward of the last converted layer raises, naming the weight. The read sits on that layer because a PEFT wrapper skips the model's own hooks, so a gradient-checkpointed step reads twice: once in its forward and once when the backward recomputes that layer. The raise is local to the rank that holds the weight; its EP peers wait in their next collective until it times out ([DeepEP timeouts](../infrastructure/deepep.md)).
 
-On one MoE layer forward and backward through Halo's EP layer at EP 4 on B300 (DeepEP dispatch, expert weights cast every step), native fp8 with the fp8 backward runs at 0.70–1.13× DeepEP bf16: 1.13× on DeepSeek-V3's 2048-wide experts at 16,384 tokens per GPU, 0.79× on Qwen3-30B-A3B's 768-wide ones. Native mxfp4 with the fp8 backward is no faster: it matches fp8 once the weight casts are cached and runs at 0.64–1.03× when they are redone every step, as each bank is then cast twice. Its forward is a choice of numerics and of cache memory, not of speed.
+On one MoE layer forward and backward through Halo's EP layer at EP 4 on B300 (DeepEP dispatch, expert weights cast every step), native fp8 with the fp8 backward runs at 0.78–1.24× DeepEP bf16: 1.24× on DeepSeek-V3's 2048-wide experts at 16,384 tokens per GPU, 0.92× on Qwen3-30B-A3B's 768-wide ones. With the weights cast every step it passes bf16 on DeepSeek-V3's shape from 4,096 tokens per GPU (1.06×) and on a 3072-wide shape of 32 experts from 8,192 (1.10×); with the casts cached that shape passes at 4,096 too (1.05×). Native mxfp4 with the fp8 backward is no faster: it matches fp8 once the weight casts are cached and runs at 0.70–1.15× when they are redone every step, as each bank is then cast twice. Its forward is a choice of numerics and of cache memory, not of speed.
 
-It is never auto-selected. With `lowp_backend: native`, every grouped expert GEMM of a converted block runs native (the `lowp_keep_first_blocks` / `lowp_keep_last_blocks` ones stay bf16), and a shape the kernel rejects raises. Dense MLP projections have no native kernel, so the config must set `lowp_apply_dense_mlp: false` and keep `lowp_apply_moe_experts: true`.
+It is never auto-selected. With `lowp_backend: native` (under `moe_backend: mok` it runs [Mixture-of-Kittens' MXFP8 kernels](../parallelism/expert-parallelism.md#mixture-of-kittens-backend) instead), every grouped expert GEMM of a converted block runs native (the `lowp_keep_first_blocks` / `lowp_keep_last_blocks` ones stay bf16), and a shape the kernel rejects raises. Dense MLP projections have no native kernel, so the config must set `lowp_apply_dense_mlp: false` and keep `lowp_apply_moe_experts: true`.
 
 `fp8` and `mxfp4` have a native path; `fp4` (nvfp4) and `bf16` have none and are refused at config time. What it gives:
 
@@ -237,6 +237,7 @@ That bit-identity holds for a block whose `e4m3` scale stays at or above `e4m3`'
 | **nvfp4** (NVIDIA) | e2m1 | e4m3 + per-tensor fp32 | 1×16 | best fp4 | fused kernel |
 | DeepGEMM native fp8 | e4m3 | UE8M0 (pow-2) | act 1×128, weight 128×128 | — | (native kernel) |
 | DeepGEMM native mxfp4 | e2m1 (act fp8) | UE8M0 | act 1×128, weight 1×32 | — | (native kernel) |
+| MoK native mxfp8 (`moe_backend: mok`) | e4m3 | e8m0 (pow-2) | 1×32, both operands and gradients | — | (native kernel) |
 
 `lowp_precision` exposes three formats (`LOWP_RECIPES`): **`fp8`** = mxfp8; **`fp4`** = nvfp4 (the accurate fp4; validate an nvfp4 deployment); **`mxfp4`** = OCP fp4, whose power-of-two scale lets its cached weight quant compile bit-identically. Pick by deployment target.
 
@@ -385,6 +386,15 @@ lowp_keep_last_blocks: 0
 lowp_precision: fp8            # or mxfp4 (FP8 activations x MXFP4 weights)
 lowp_backend: native
 lowp_backward_precision: fp8   # bf16 keeps the backward on F.grouped_mm
+lowp_apply_dense_mlp: false
+```
+
+```yaml
+# Mixture-of-Kittens' MXFP8 kernels on the MoE experts, forward and backward (its one low-precision recipe):
+moe_backend: mok
+lowp_precision: fp8
+lowp_backend: native
+lowp_backward_precision: fp8
 lowp_apply_dense_mlp: false
 ```
 
