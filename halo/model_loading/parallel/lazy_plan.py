@@ -5,24 +5,33 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 
 import torch
 import torch.nn as nn
+from safetensors import SafetensorError
 
-from halo.checkpoint.reading import has_whole_model_weight_file, read_checkpoint_config, resolve_checkpoint_weights
+from halo.checkpoint.reading import (
+    FP8_HEADER_DTYPE,
+    has_whole_model_weight_file,
+    iter_checkpoint_shards,
+    read_checkpoint_config,
+    resolve_checkpoint_weights,
+)
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
+from halo.kernels.lowp.static_fp8 import STATIC_FP8_ACTIVATION_SCALE_PATTERN, static_fp8_scale_fits
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
-from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.conversion import FanIn, static_fp8_fanout
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
 from halo.model_loading.parallel.model_source import ModelSource, reject_ep_sharded_checkpoint
-from halo.model_loading.quantization_routes import is_native_mxfp4
+from halo.model_loading.quantization_routes import is_native_mxfp4, is_native_static_fp8
 from halo.models.moe.config_fields import require_expert_count
 from halo.models.moe.expert_layout import HF_FUSED_EXPERT_KEYS
 from halo.models.moe.family_specs import (
@@ -33,7 +42,7 @@ from halo.models.moe.family_specs import (
 )
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.filesystem import fs_aware_main_first
-from halo.runtime.ranks import get_global_rank
+from halo.runtime.ranks import get_global_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +67,42 @@ LAZY_QUANTIZED = "quantized_checkpoint"
 LAZY_NESTED_EXPERT_KEYS = "lazy_incompatible_expert_layout"
 
 
+def static_fp8_release_faults(model_path: str) -> list[str]:
+    """What keeps a static-FP8 release from the lazy decode, read off its shard headers: an fp8 tensor with no
+    ``<name>_scale_inv`` in its shard, a scale of another layout than one per matrix or one per expert, or a bank's
+    scale whose dim 0 is not the expert count. A bank's scale is read through the bank's plan, so an expert-sharded read
+    slices it on dim 0 too: ``[E]``, ``[E, 1]`` and ``[E, 1, 1]`` slice, while one scalar for the whole bank (0-d or
+    ``[1, 1, 1]``) and ``[1, E, 1]`` do not. The converter takes all of them. A shard this host cannot read is a fault
+    too, not a raise: every rank scans before :func:`agree_lazy_load`'s broadcast, which a raising rank would skip."""
+    faults = []
+    try:
+        faults.extend(_static_fp8_header_faults(model_path))
+    except (OSError, ValueError, SafetensorError) as unread:
+        faults.append(f"a shard cannot be read here ({type(unread).__name__}: {unread})")
+    return faults
+
+
+def _static_fp8_header_faults(model_path: str) -> Iterator[str]:
+    for shard, reader in iter_checkpoint_shards(model_path):
+        names = set(reader.keys())
+        for name in sorted(names):
+            header = reader.get_slice(name)
+            if header.get_dtype() != FP8_HEADER_DTYPE:
+                continue
+            scale = f"{name}{SCALE_SUFFIX}"
+            if scale not in names:
+                yield f"{name} has no {scale} in {shard}"
+                continue
+            shape, scale_shape = tuple(header.get_shape()), tuple(reader.get_slice(scale).get_shape())
+            if not static_fp8_scale_fits(shape, scale_shape):
+                yield f"{name} {list(shape)} has a scale of shape {list(scale_shape)}"
+            elif len(shape) == 3 and (not scale_shape or scale_shape[0] != shape[0]):
+                yield (
+                    f"{name} {list(shape)} has a scale of shape {list(scale_shape)}, whose dim 0 is not the bank's "
+                    f"{shape[0]} experts, so an expert-sharded read cannot take this rank's entries"
+                )
+
+
 class ExpertKeyLayout(Enum):
     FUSED = auto()  # 3D tensors with the expert dim: sliced directly
     PER_EXPERT = auto()  # one key per expert: this rank's read and fused
@@ -76,8 +121,10 @@ class ExpertKeyLayout(Enum):
 def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False) -> str | None:
     """Why the lazy loaders cannot materialize this checkpoint, ``None`` when they can or neither config nor index
     reads. Checkpoint-native quantization counts, as its scale tensors map to nothing live and the experts would load
-    as garbage unseen, except gpt-oss's MXFP4, which the loaders decode, and a family's release layout that
-    ``frozen_quantized_experts`` gives its slots."""
+    as garbage unseen, except gpt-oss's MXFP4 and Mistral 4's static FP8, which the loaders decode, and a family's
+    release layout that ``frozen_quantized_experts`` gives its slots. A static-FP8 release whose headers miss a scale
+    or carry one the expert-sharded read cannot slice (:func:`static_fp8_release_faults`), or whose experts are stored
+    per expert, counts as quantized, logged from the global main process."""
     try:
         config = read_checkpoint_config(model_path, missing_ok=True) or {}
     except (OSError, ValueError):
@@ -87,12 +134,27 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
     quantization = config.get("quantization_config")
-    if quantization and not is_native_mxfp4(spec, quantization) and not frozen:
+    static_fp8 = is_native_static_fp8(spec, quantization)
+    if quantization and not is_native_mxfp4(spec, quantization) and not static_fp8 and not frozen:
         return LAZY_QUANTIZED
     try:
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
     except (FileNotFoundError, KeyError, OSError, ValueError):
-        return None
+        return LAZY_QUANTIZED if static_fp8 else None
+    if static_fp8:
+        faults = (
+            static_fp8_release_faults(model_path)
+            if ExpertKeyLayout.detect(weight_map) == ExpertKeyLayout.FUSED
+            else ["its experts are stored per expert, which the expert fuser would read undecoded"]
+        )
+        if faults:
+            if is_global_main_process():
+                logger.warning(
+                    f"{model_path} declares static FP8, but the lazy loaders cannot decode it ({len(faults)} fault(s), "
+                    f"first: {faults[0]}). The run refuses its fp8 weights: convert it with "
+                    f"scripts/before_training/convert_mistral4_bf16.py and load the bf16 copy."
+                )
+            return LAZY_QUANTIZED
     return LAZY_NESTED_EXPERT_KEYS if nested_expert_keys(weight_map) else None
 
 
@@ -270,13 +332,18 @@ def lazy_load_prologue(
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
     stored = read_checkpoint_config(model_path, missing_ok=True) or {}
-    native_mxfp4 = is_native_mxfp4(find_moe_family_spec(stored.get("model_type")), stored.get("quantization_config"))
-    if native_mxfp4:
-        # The experts load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 quantizer
-        # whatever its kernels allow, and the model's config, which every save writes, no longer claims MXFP4.
+    stored_spec = find_moe_family_spec(stored.get("model_type"))
+    native_mxfp4 = is_native_mxfp4(stored_spec, stored.get("quantization_config"))
+    native_static_fp8 = is_native_static_fp8(stored_spec, stored.get("quantization_config"))
+    if native_mxfp4 or native_static_fp8:
+        # The weights load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 or FP8 quantizer
+        # whatever its kernels allow, and the model's config, which every save writes, no longer claims either.
         if getattr(config, "quantization_config", None) is not None:
             del config.quantization_config
-        logger.info(f"[Rank {rank}] Native MXFP4 checkpoint: decoding its experts to bf16 while loading")
+        decoded = (
+            "MXFP4 checkpoint: decoding its experts" if native_mxfp4 else "static-FP8 checkpoint: decoding its weights"
+        )
+        logger.info(f"[Rank {rank}] Native {decoded} to bf16 while loading")
 
     checkpoint = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint")
     weight_map, shard_files = checkpoint.weight_map, list(checkpoint.shard_files)
@@ -297,12 +364,17 @@ def lazy_load_prologue(
 
     model_keys = set(model.state_dict().keys())
     disk_to_model, conversion_fanout = family_key_mapping(model, list(weight_map.keys()), native_mxfp4=native_mxfp4)
+    ignore_unexpected = list(getattr(model, "_keys_to_ignore_on_load_unexpected", None) or ())
+    if native_static_fp8:
+        # Each fp8 key reads its ``_scale_inv`` with it. The activation scales describe the fp8 forward alone.
+        conversion_fanout = static_fp8_fanout(list(weight_map), disk_to_model, conversion_fanout)
+        ignore_unexpected.append(STATIC_FP8_ACTIVATION_SCALE_PATTERN)
     plans = WeightPlanner(ep_config).build(
         weight_map,
         disk_to_model,
         model_keys,
         fanout=conversion_fanout,
-        ignore_unexpected=getattr(model, "_keys_to_ignore_on_load_unexpected", None) or (),
+        ignore_unexpected=ignore_unexpected,
     )
     return LazyLoadPlan(
         model=model,

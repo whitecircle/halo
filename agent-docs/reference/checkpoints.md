@@ -291,7 +291,8 @@ whose load dequantized fp8/MXFP4 weights, reverts the family's registered mappin
 of a native MXFP4 gpt-oss release is no part of that mapping and is never reverted: the load drops
 `quantization_config`, so a save writes each expert projection as one bf16 `<proj>` tensor, not
 `<proj>_blocks` / `<proj>_scales`, and stock `from_pretrained` reads it with no quantizer
-([GPT-OSS](../models/gpt-oss.md#configs)). The EP-gathered save
+([GPT-OSS](../models/gpt-oss.md#configs)). A static-FP8 Mistral Small 4 release loads the same way: each
+weight is saved as one tensor at the run's dtype (bf16, or fp32 for the masters `fp32_non_ep_params` keeps) with no `_scale_inv` beside it ([Mistral4](../models/mistral4.md)). The EP-gathered save
 and the RL weight sync leave out only the per-expert merges (`export_conversions`), since the gather owns
 the expert layout. A revert that fails fails the save on every rank: a chunk written under module names
 would leave two layouts in one checkpoint. vLLM 0.32.0 raises on a SigLIP tower key that lacks its
@@ -623,6 +624,7 @@ quantized input or base on the same claim before it reads a tensor.
 | `bitsandbytes` | loads packed (`Params4bit`), as QLoRA does |
 | `mxfp4` on gpt-oss (`lazy_decodes_mxfp4`) | the lazy loaders decode the experts to bf16; a whole-model load does under `dequantize: true`, which `from_pretrained_verified` passes when the call names no `quantization_config` |
 | `modelopt` where a transformers conversion dequantizes the experts (Inkling-2-Mini) | loads as bf16 |
+| static `fp8` on Mistral Small 4 (`lazy_decodes_static_fp8`) | the lazy EP loader decodes it to bf16 under an EP group outside PP with `ep_lazy_loading: true`, which `reject_unsupported_model` admits; any other load is refused, `dequantize: true` included, as no whole-model load decodes it ([Mistral 4](../models/mistral4.md)) |
 | `fp8` (fine-grained) under `dequantize: true`, the caller's (the DeepSeek-V4 converter) or else its `config.json`'s | loads as bf16 once the block grid tiles every fp8 tensor; a dimension neither one block nor a block multiple is refused, as transformers' dequantizer would scale its blocks off by the tail. The check reads the grid alone: transformers decodes only an fp8 `weight` its conversion pairs with a scale and casts any other by value with no error. A fused fp8 expert bank loads so, and so do Step-3.7-Flash-FP8's `down_proj` banks, which its conversion renames apart from their scales (off by a factor of about 2,200 on a tiny model in that layout). Load such a release's BF16 sibling |
 
 Everything else is refused with its cause. `modelopt` anywhere else: transformers has no ModelOpt quantizer, skips the
@@ -641,9 +643,10 @@ converter: `convert_glm5_bf16.py --model_id <checkpoint>` reads any block-wise r
 per-matrix scales and `convert_deepseek_v4_bf16.py` DeepSeek-V4. A ModelOpt release has no converter here: load its BF16
 sibling. Inkling 2 ships none, so it trains only under `frozen_quantized_experts`.
 
-The lazy EP and PP loaders stream no checkpoint that declares a `quantization_config` but gpt-oss's MXFP4 and a
-frozen-bank release (`lazy_load_blocker`): the EP loader hands any other to the whole-model load, which refuses it, and a
-PP stage refuses it itself. Float codes under no `quantization_config` stream until the first one, which the lazy reader
+The lazy EP and PP loaders stream no checkpoint that declares a `quantization_config` but gpt-oss's MXFP4, a
+frozen-bank release and Mistral Small 4's static-FP8 release (`lazy_load_blocker`), the last under EP only, as the
+config-time check stops it under PP: the EP loader hands any other to the whole-model load, which refuses it, and a PP
+stage refuses it itself. Float codes under no `quantization_config` stream until the first one, which the lazy reader
 refuses before casting it.
 
 ## Resuming training
