@@ -5,12 +5,12 @@ it, for a single turn, a system prompt, a multi-turn history, a tool round, a to
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
 prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
-prompt, and a preference prompt ending in such a turn renders it as history, as Halo splits it and as TRL's KTO
-tokenizes it, the replies after it trained after the served prompt. ``gemma4-chat.jinja`` is the hub template it was
-cut from, byte for byte with thinking on but for that last turn, which opens with the closed thought channel, and with
-thinking off the closed channel opens every model turn the hub leaves without one; either way it keeps open the model
-turn the hub closes before a generation prompt that continues it, and closes a Gemma-native turn holding its tool
-responses and an answer, as the hub does."""
+prompt, also where its call's reply ends the row, and a preference prompt ending in such a turn renders it as history,
+as Halo splits it and as TRL's KTO tokenizes it, the replies after it trained after the served prompt.
+``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last turn, which
+opens with the closed thought channel, and with thinking off the closed channel opens every model turn the hub leaves
+without one; either way it keeps open the model turn the hub closes before a generation prompt that continues it, and
+closes a Gemma-native turn holding its tool responses and an answer, as the hub does."""
 
 import copy
 import functools
@@ -211,6 +211,20 @@ def test_an_unreasoned_last_turn_after_a_tool_reply_renders_after_its_generation
     prompt = render(messages[:-1], add_generation_prompt=True)
     assert render(messages).startswith(prompt), (
         f"{path.name}: the row trains its last turn after a prefix other than {prompt[-60:]!r}"
+    )
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_a_row_ending_on_the_last_calls_reply_trains_that_call_after_its_generation_prompt(path, switch):
+    """The reply follows the call, but no assistant turn does, so the call is still the row's last trained turn."""
+    template = path.read_text()
+    variables, _ = _mode(template, switch)
+    messages = [*UNREASONED_AFTER_REPLY["call"], SECOND_REPLY]
+    render = functools.partial(render_template, template, bos_token="<bos>", tools=TOOLS, **variables)
+    prompt = render(messages[:-2], add_generation_prompt=True)
+    assert render(messages).startswith(prompt), (
+        f"{path.name}: the row trains its last call after a prefix other than {prompt[-60:]!r}"
     )
 
 
