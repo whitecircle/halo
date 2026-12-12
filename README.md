@@ -88,7 +88,8 @@ Only the highlights are here. Each release's full notes, with its breaking chang
 - **2026-12-09 — Halo 1.3.1.** [Qwen4-35B-A3B](agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) joins as an
   experimental family. Meta's [Muse Glimmer](agent-docs/models/muse-glimmer.md) 30B trains full or with LoRA, and
   [Muse Spark](agent-docs/models/muse-spark.md) Open with LoRA on its attention. Environment GRPO can grade code in
-  [Daytona](human-docs/daytona.md) sandboxes, and the trainer moves to Transformers 5.26.0
+  [Daytona](human-docs/daytona.md) sandboxes, the trainer moves to Transformers 5.26.0, and Qwen3.5 and related
+  models no longer stop at the first backward on H100 and H200
   ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
 - **2026-12-01 — Halo 1.3.0.** A synchronous GRPO step on Qwen3.5-35B-A3B over two 8× B300 nodes takes 0.137 s per
   1k response tokens against Miles v0.1.3's 0.176

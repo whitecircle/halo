@@ -115,13 +115,14 @@ Halo 1.3.1 was validated with these runs, the GPU ones on 8× B300 machines:
   four-GPU launches on an earlier candidate.
 - **Other GPU rows:** 1,362 launches of `-m "gpu and not core"` on the released images, the rollout-server rows
   against the vLLM 0.32.0 and SGLang 0.5.22 images included. All pass but the Step-3.7 vLLM weight-sync end-to-end
-  row, which holds one probe position to 0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and
-  server image see the trainer and the server up to 0.36 nats apart on identical weights
+  row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`), which holds one probe position to
+  0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and server image see the trainer and the
+  server up to 0.36 nats apart on identical weights
   ([Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)).
 - **Throughput against 1.3.0:** Qwen3-8B FSDP2 runs within 0.2% a step, gpt-oss-20b EP8 0.4% slower and
   Qwen3.5-35B-A3B EP8 about 2% slower, with the cause not found. These are 20-step launches on one machine, two to
   four a side, with Transformers 5.26.0 installed over the 1.3.0 image.
-- **Full-size checkpoints:** the pages of the three families 1.3.1 adds give their runs on the releases:
+- **Full-size checkpoints:** the pages of the three families 1.3.1 adds give their runs on the released checkpoints:
   [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b), [Muse Glimmer 30B](../models/muse-glimmer.md#status) and
   [Muse Spark Open](../models/muse-spark.md#measured-on-the-release).
 
