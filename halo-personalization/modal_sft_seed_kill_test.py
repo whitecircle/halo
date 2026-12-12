@@ -139,20 +139,24 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
     os.environ["HALO_SEED_ADAPTER"] = str(residual)
 
     # lr=0 + one step: optimizer must not move weights away from the seeded residual.
-    step0_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed-step0")
+    step0_dump = Path(f"/tmp/sft_seed_step0_dump_{user}")
+    if step0_dump.exists():
+        shutil.rmtree(step0_dump)
     step0_yaml = Path(f"/tmp/sft_seed_step0_{user}.yaml")
-    _write_leaf_config(user, step0_yaml, output_dir=step0_out, max_steps=1, learning_rate=0.0)
-    if step0_out.exists():
-        shutil.rmtree(step0_out)
+    train_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed")
+    _write_leaf_config(user, step0_yaml, output_dir=train_out, max_steps=0, learning_rate=0.0)
+    verify_env = {**os.environ, "HALO_DUMP_SEED_AFTER_RESTORE": str(step0_dump)}
     proc = subprocess.run(
         ["python", "/pkg/halo_sft_seed_adapter.py", str(step0_yaml)],
         cwd="/workspace",
         capture_output=False,
-        env=os.environ.copy(),
+        env=verify_env,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"{user} step-0 run failed rc={proc.returncode}")
-    step0_adapter = _latest_adapter(step0_out)
+        raise RuntimeError(f"{user} step-0 verify failed rc={proc.returncode}")
+    if not (step0_dump / "adapter_model.safetensors").is_file():
+        raise FileNotFoundError(f"step-0 dump missing adapter at {step0_dump}")
+    step0_adapter = step0_dump
     max_diff = _adapter_max_abs_diff(step0_adapter, residual)
     zero_step = {"equals_seed": max_diff == 0.0, "max_abs_diff_vs_seed": max_diff}
     if not zero_step["equals_seed"]:
@@ -160,7 +164,6 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
             f"seeded SFT init differs from residual for {user} (max |Δ| {max_diff:.3e})"
         )
 
-    train_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed")
     leaf_yaml = Path(f"/tmp/sft_seed_{user}.yaml")
     _write_leaf_config(user, leaf_yaml, output_dir=train_out, max_steps=MAX_STEPS, learning_rate=1e-4)
     if train_out.exists():
