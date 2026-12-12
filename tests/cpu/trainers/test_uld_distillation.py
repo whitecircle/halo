@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """``uld`` and ``uld_hybrid`` through the teacher-distillation trainer's ``compute_loss``: the values TRL 1.19.0's GOLD
 ``ULDLoss`` gives on the same row, the groups a micro-batch compares, a real tool-use row's, zero for one tokenizer on
-both sides, and ``jensen_shannon`` left bitwise as it was when its log-prob core was split out for the hybrid's matched
-term."""
+both sides, and ``jensen_shannon``, whose log-prob core the hybrid's matched term shares, bitwise equal to GKD's Eq. 1
+written out in one function."""
 
 import math
 import types
@@ -418,8 +418,10 @@ def test_the_loss_and_its_terms_pool_every_compared_group_of_the_micro_batch(dis
         assert abs(sum(values) / len(values) - weighted) > 1e-3, f"{name}: the row means do not tell the two apart"
 
 
-def _jensen_shannon_before_the_split(student_logits, teacher_logits, temperature, jsd_beta):
-    """``generalized_jsd_loss`` as it read before its log-prob core moved to ``generalized_jsd_terms``."""
+def _reference_generalized_jsd(student_logits, teacher_logits, temperature, jsd_beta):
+    """GKD's generalized JSD (arXiv:2306.13649 Eq. 1), ``β·KL(q || M) + (1 - β)·KL(p || M)`` with
+    ``M = β·q + (1 - β)·p``, from the softened logits to the ``T**2`` rescale in one function, the exact forward and
+    reverse KL at ``β = 0`` and ``β = 1``."""
     student_logprobs = softened_log_probs(student_logits, temperature)
     teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
     if jsd_beta == 0.0:
@@ -435,16 +437,16 @@ def _jensen_shannon_before_the_split(student_logits, teacher_logits, temperature
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("temperature", [1.0, 2.0])
 @pytest.mark.parametrize("beta", [0.0, 0.3, 0.5, 1.0])
-def test_jensen_shannon_is_bitwise_what_it_was(beta, temperature, dtype):
+def test_jensen_shannon_is_gkd_eq1_bitwise(beta, temperature, dtype):
     generator = torch.Generator().manual_seed(0)
     student = (4 * torch.randn(3, 5, 64, generator=generator)).to(dtype).requires_grad_()
     teacher = (4 * torch.randn(3, 5, 64, generator=generator)).to(dtype)
     teacher[0, 0, :7] = -math.inf
     loss = generalized_jsd_loss(student, teacher, temperature, jsd_beta=beta)
     (gradient,) = torch.autograd.grad(loss.sum(), student)
-    reference = _jensen_shannon_before_the_split(student, teacher, temperature, beta)
+    reference = _reference_generalized_jsd(student, teacher, temperature, beta)
     (reference_gradient,) = torch.autograd.grad(reference.sum(), student)
-    # Bitwise, a NaN where the old gradient had one: the floored -inf logits give reverse KL an overflowing gradient.
+    # Bitwise, a NaN where the reference gradient has one: the floored -inf logits overflow reverse KL's gradient.
     torch.testing.assert_close(loss, reference, rtol=0, atol=0)
     torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0, equal_nan=True)
 
