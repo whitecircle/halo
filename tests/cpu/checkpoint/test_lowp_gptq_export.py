@@ -1,8 +1,8 @@
 """``quantize_to_lowp.py --rounding gptq``: the export writes each module from the codes a GPTQ pass rounded, read
 back through the pass's own writer (``round_and_write`` over groups built from the checkpoint's weights). A pass whose
 Hessians are diagonal rounds to nearest, so its export must be the round-to-nearest export bit for bit; a correlated
-one must be written as rounded, a starved expert to nearest. Every refusal comes before the output directory exists,
-except a weight the codes were not rounded from, which the write stops at before the index and config."""
+one must be written as rounded, a starved expert to nearest. Every refusal comes before anything is written, a weight
+the codes were not rounded from included."""
 
 import json
 import os
@@ -212,7 +212,8 @@ def test_a_correlated_pass_is_written_as_rounded_and_recorded(tmp_path, fmt):
     weights = read_gptq_weights(gptq, _modules(), fmt=fmt, scope=_SCOPE, compute_dtype=torch.bfloat16)
     changed = 0
     for module in _modules():
-        stored = weights.tensor(module, ckpt[f"{module}.weight"])
+        weights.verify(module, ckpt[f"{module}.weight"])
+        stored = weights.tensor(module)
         assert torch.equal(rounded[f"{module}.weight_packed"], stored.data), module
         assert torch.equal(rounded[f"{module}.weight_scale"].view(torch.uint8), stored.scales.view(torch.uint8))
         changed += not torch.equal(rounded[f"{module}.weight_packed"], nearest[f"{module}.weight_packed"])
@@ -247,9 +248,7 @@ def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
     )
     weights = read_gptq_weights(gptq, _modules(), fmt="nvfp4", scope=_SCOPE, compute_dtype=torch.bfloat16)
     for module in _modules():
-        assert torch.equal(twin[f"{module}.weight"], dequantize(weights.tensor(module, ckpt[f"{module}.weight"]))), (
-            module
-        )
+        assert torch.equal(twin[f"{module}.weight"], dequantize(weights.tensor(module))), module
 
 
 def _refused(tmp_path, match: str, *, fmt="nvfp4", gptq=None, ckpt=None, **kwargs) -> None:
@@ -373,18 +372,33 @@ def test_a_missing_rank_file_is_refused(tmp_path):
     _refused(tmp_path, "is missing lowp_gptq/rank-00000-of-00001.safetensors", gptq=gptq)
 
 
-def test_codes_rounded_from_other_weights_stop_the_write(tmp_path):
-    """The pass calibrated one checkpoint and the export reads another: the |w| sum the codes record differs. The write
-    stops before the index and the config, so nothing loads."""
+@pytest.mark.parametrize(
+    "change",
+    [lambda w: w * 1.5, lambda w: -w, lambda w: w.flip(-1)],
+    ids=["scaled", "negated", "reordered"],
+)
+def test_codes_rounded_from_other_weights_are_refused_before_any_write(tmp_path, change):
+    """The pass calibrated one checkpoint and the export reads another. A negated or reordered weight keeps its |w|
+    sum, so the codes carry each partition's sha256."""
+    other = _weights()
+    other["model.layers.1.mlp.experts.1.up_proj.weight"] = change(other["model.layers.1.mlp.experts.1.up_proj.weight"])
+    match = r"'model\.layers\.1\.mlp\.experts\.1\.up_proj': the GPTQ codes .*\(its sha256 differs\)"
+    _refused(tmp_path, match, ckpt=other)
+
+
+def test_a_refused_export_leaves_an_earlier_export_in_its_directory_as_it_was(tmp_path):
+    """The check reads every covered weight before the first shard is written, so an export into a directory an earlier
+    one wrote changes none of its files when refused."""
+    src, out = _write(tmp_path / "src", _weights()), tmp_path / "out"
+    quantize_checkpoint(src, str(out), "nvfp4", export_format=COMPRESSED_TENSORS)
+    before = {path.name: path.read_bytes() for path in out.iterdir()}
     gptq = _gptq(tmp_path, _weights(), "nvfp4")
     other = _weights()
-    other["model.layers.0.mlp.gate_proj.weight"] = other["model.layers.0.mlp.gate_proj.weight"] * 1.5
-    src, out = _write(tmp_path / "src", other), tmp_path / "out"
-    with pytest.raises(
-        ValueError, match=r"'model\.layers\.0\.mlp\.gate_proj': the GPTQ codes .* were rounded from other"
-    ):
+    other["model.layers.2.mlp.experts.1.down_proj.weight"] = -other["model.layers.2.mlp.experts.1.down_proj.weight"]
+    src = _write(tmp_path / "src", other)
+    with pytest.raises(ValueError, match="its sha256 differs"):
         quantize_checkpoint(src, str(out), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
-    assert not (out / "config.json").exists()
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
 
 
 def test_a_fused_expert_bank_is_refused_in_halos_own_layout(tmp_path):

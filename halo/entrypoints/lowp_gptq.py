@@ -17,12 +17,12 @@ from torch.distributed.tensor import DTensor
 
 from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE
 from halo.checkpoint.tools.lowp_gptq import (
-    ABS_SUM_SUFFIX,
+    DIGEST_SUFFIX,
     EXPERTS_SUFFIX,
     GLOBAL_SCALE_SUFFIX,
     PACKED_SUFFIX,
     SCALE_SUFFIX,
-    weight_abs_sum,
+    weight_digest,
     write_gptq_rank_file,
 )
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
@@ -362,10 +362,12 @@ def _round_group(
     rounded = [i for i, count in enumerate(accumulator.tokens.tolist()) if count >= settings.min_tokens]
     starved = len(group.experts) - len(rounded)
     pieces: dict[str, list[torch.Tensor]] = {}
+    starts = _starts(group.partitions)
     for start in range(0, len(rounded), _EXPERT_BATCH):
         batch = rounded[start : start + _EXPERT_BATCH]
         index = torch.tensor(batch, device=weights.device)
-        weight = weights.index_select(0, index).to(compute_dtype).float()
+        cast = weights.index_select(0, index).to(compute_dtype)
+        weight = cast.float()
         result = gptq_round(
             weight,
             accumulator.hessians.index_select(0, index.to(accumulator.hessians.device)),
@@ -374,12 +376,13 @@ def _round_group(
         )
         stats["clips"] += result.clips
         stats["elements"] += weight.numel()
-        sums = torch.stack(
+        digests = torch.stack(
             [
-                weight_abs_sum(weight[:, s : s + n])
-                for s, n in zip(_starts(group.partitions), group.partitions, strict=True)
-            ],
-            dim=1,
+                torch.stack(
+                    [weight_digest(cast[entry, s : s + n]) for s, n in zip(starts, group.partitions, strict=True)]
+                )
+                for entry in range(len(batch))
+            ]
         )
         packed = (result.codes[..., 0::2] | (result.codes[..., 1::2] << 4)).to(torch.uint8)
         for output in group.outputs:
@@ -393,7 +396,7 @@ def _round_group(
             add(f"{output.site}{SCALE_SUFFIX}", []).append(result.scales[:, output.rows].cpu())
             if result.global_scale is not None:
                 add(f"{output.site}{GLOBAL_SCALE_SUFFIX}", []).append(result.global_scale.cpu())
-            add(f"{output.site}{ABS_SUM_SUFFIX}", []).append(sums[:, parts].cpu())
+            add(f"{output.site}{DIGEST_SUFFIX}", []).append(digests[:, parts])
             add(f"{output.site}{EXPERTS_SUFFIX}", []).append(
                 torch.tensor([group.experts[i] for i in batch], dtype=torch.int64)
             )

@@ -781,19 +781,13 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
         module = name.removesuffix(".weight")
         rounded = plan.gptq is not None and module in plan.gptq.entries
         if rounded:
-            q = plan.gptq.tensor(module, t.to(plan.compute_dtype))
+            q = plan.gptq.tensor(module)
             tally.gptq_rounded += 1
         else:
             q = _quantize(t, plan.fmt, axis, plan.compute_dtype)
             tally.gptq_nearest += plan.gptq is not None
         if name in plan.merged_global_scales:
             shared = plan.merged_global_scales[name]
-            if rounded and not torch.equal(q.global_scale.cpu(), shared):
-                raise ValueError(
-                    f"{name!r}: the GPTQ pass wrote its merged layer under the global scale {q.global_scale.item():g}, "
-                    f"and this export's pair takes {shared.item():g}. The pass and the export grouped other partitions "
-                    f"into one layer."
-                )
             tally.rescaled += not torch.equal(q.global_scale.cpu(), shared)
             q, _ = _share_global_scale(q, shared)
         if plan.dequantized:
@@ -982,6 +976,28 @@ def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None) ->
         raise ValueError(f"--rounding gptq rounds {', '.join(GPTQ_FORMATS)}; {fmt} rounds to nearest.")
 
 
+def _verify_gptq_sources(plan: _ExportPlan) -> None:
+    """Refuse, before any write, GPTQ codes rounded from other weights than the checkpoint's compute-dtype copies (each
+    partition's sha256), and an nvfp4 pair the pass wrote under another global scale than the export's merged layer
+    takes. Reads every weight the codes cover once; a changed weight is named ahead of the scale it moves."""
+    other_scale = None
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        module = name.removesuffix(".weight")
+        if module not in plan.gptq.entries:
+            continue
+        plan.gptq.verify(module, reader.get_tensor(name).to(plan.compute_dtype))
+        shared = plan.merged_global_scales.get(name)
+        rounded_under = plan.gptq.global_scale(module)
+        if other_scale is None and shared is not None and not torch.equal(rounded_under, shared.float()):
+            other_scale = (
+                f"{name!r}: the GPTQ pass wrote its merged layer under the global scale {rounded_under.item():g}, and "
+                f"this export's pair takes {shared.item():g}. The pass and the export grouped other partitions into one "
+                f"layer."
+            )
+    if other_scale is not None:
+        raise ValueError(other_scale)
+
+
 def _selected_matrices(plan: _ExportPlan) -> list[str]:
     """The modules whose 2-D weight ``plan`` block-scales, from headers; a selected fused 3-D bank is refused, as a
     GPTQ pass writes per-expert rows."""
@@ -1122,6 +1138,8 @@ def quantize_checkpoint(
         )
     # After the header-only refusals, since it reads the merged partitions' data.
     plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
+    if plan.gptq is not None:
+        _verify_gptq_sources(plan)
     tally = _ExportTally()
     os.makedirs(output_dir, exist_ok=True)
     # Grouping the walk's entries by shard carries the input's shard layout into the output, one file per input file.

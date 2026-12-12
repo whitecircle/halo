@@ -1,9 +1,10 @@
 """The GPTQ codes a calibration pass writes per rank under ``lowp_gptq/`` and an export reads back
 (``quantize_to_lowp.py --rounding gptq``): per site its packed codes, block scales, nvfp4 global scale, expert indices
-and ``|w|`` sums. The layout is in agent-docs/optimization/low-precision-moe-kernels.md (GPTQ rounding)."""
+and weight digests. The layout is in agent-docs/optimization/low-precision-moe-kernels.md (GPTQ rounding)."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 
@@ -28,10 +29,7 @@ PACKED_SUFFIX = ".weight_packed"
 SCALE_SUFFIX = ".weight_scale"
 GLOBAL_SCALE_SUFFIX = ".weight_global_scale"
 EXPERTS_SUFFIX = ".experts"
-ABS_SUM_SUFFIX = ".weight_abs_sum"
-# Relative gap between the pass's and the export's |w| sums that still names the same weight: both sum the same values
-# in fp64, in another order.
-_ABS_SUM_RTOL = 1e-9
+DIGEST_SUFFIX = ".weight_sha256"
 
 
 def gptq_rank_file(rank: int, world_size: int) -> str:
@@ -39,9 +37,14 @@ def gptq_rank_file(rank: int, world_size: int) -> str:
     return f"{GPTQ_DIRECTORY}/rank-{rank:05d}-of-{world_size:05d}.safetensors"
 
 
-def weight_abs_sum(weight: torch.Tensor) -> torch.Tensor:
-    """``sum |w|`` in fp64 over all but the leading axis: the fingerprint a site stores per expert and partition."""
-    return weight.double().abs().flatten(1).sum(1)
+def weight_digest(weight: torch.Tensor) -> torch.Tensor:
+    """The sha256 of a 2-D weight's shape, dtype and bytes, ``[32]`` ``uint8``: the fingerprint a site stores per expert
+    and partition, taken from the compute-dtype copy GPTQ rounded, which the export recomputes from the copy it would
+    quantize. Any changed value, sign or order changes it; the same bytes on any device give the same digest."""
+    weight = weight.detach().contiguous().cpu()
+    digest = hashlib.sha256(f"{tuple(weight.shape)} {weight.dtype}".encode())
+    digest.update(weight.view(torch.uint8).numpy().tobytes())
+    return torch.frombuffer(bytearray(digest.digest()), dtype=torch.uint8)
 
 
 def write_gptq_rank_file(output_dir: str, rank: int, world_size: int, tensors: dict, generation: str) -> str:
@@ -86,21 +89,26 @@ class GptqWeights:
             self._handles[entry.file] = safe_open(entry.file, framework="pt")
         return self._handles[entry.file].get_slice(f"{entry.site}{suffix}")[entry.position : entry.position + 1][0]
 
-    def tensor(self, module: str, weight: torch.Tensor) -> BlockScaledTensor:
-        """``module``'s rounding, after checking it was computed from ``weight``, the compute-dtype copy the export
-        would quantize."""
+    def verify(self, module: str, weight: torch.Tensor) -> None:
+        """Raise unless ``module``'s codes were rounded from ``weight``, the compute-dtype copy the export would
+        quantize, by the digest the pass stored."""
         entry = self.entries[module]
-        recorded = self._read(entry, ABS_SUM_SUFFIX)[entry.partition]
-        actual = weight.double().abs().sum().cpu()
-        if not torch.isclose(actual, recorded, rtol=_ABS_SUM_RTOL, atol=0.0):
+        if not torch.equal(self._read(entry, DIGEST_SUFFIX)[entry.partition], weight_digest(weight)):
             raise ValueError(
-                f"{module!r}: the GPTQ codes in {self.provenance['dir']} were rounded from other weights (sum |w| "
-                f"{recorded.item():.9e} against this checkpoint's {actual.item():.9e}). Calibrate the checkpoint this "
-                f"export reads."
+                f"{module!r}: the GPTQ codes in {self.provenance['dir']} were rounded from other weights than this "
+                f"checkpoint holds (its sha256 differs). Calibrate the checkpoint this export reads."
             )
-        global_scale = None
-        if self.fmt == "nvfp4":
-            global_scale = self._read(entry, GLOBAL_SCALE_SUFFIX).reshape(()).float().clone()
+
+    def global_scale(self, module: str) -> torch.Tensor | None:
+        """nvfp4's global scale multiplier ``module`` was rounded under, 0-d; None for mxfp4."""
+        if self.fmt != "nvfp4":
+            return None
+        return self._read(self.entries[module], GLOBAL_SCALE_SUFFIX).reshape(()).float().clone()
+
+    def tensor(self, module: str) -> BlockScaledTensor:
+        """``module``'s rounding; :meth:`verify` it against the checkpoint's weight first."""
+        entry = self.entries[module]
+        global_scale = self.global_scale(module)
         return BlockScaledTensor(
             self._read(entry, PACKED_SUFFIX)[entry.rows].contiguous(),
             self._read(entry, SCALE_SUFFIX)[entry.rows].contiguous(),

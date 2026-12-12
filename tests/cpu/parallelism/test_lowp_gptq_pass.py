@@ -316,7 +316,10 @@ def test_the_pass_writes_codes_an_export_reads_back(tmp_path):
     }
     assert weights.starved == starved and set(weights.entries) == set(modules) - starved
     gate = trainer.model.mlp.gate_proj[0].T
-    assert weights.tensor("mlp.experts.0.gate_proj", gate).data.shape == (gate.shape[0], gate.shape[1] // 2)
+    weights.verify("mlp.experts.0.gate_proj", gate)
+    assert weights.tensor("mlp.experts.0.gate_proj").data.shape == (gate.shape[0], gate.shape[1] // 2)
+    with pytest.raises(ValueError, match="its sha256 differs"):
+        weights.verify("mlp.experts.0.gate_proj", -gate)
 
 
 def test_gptq_under_a_quantized_forward_is_refused(tmp_path):
