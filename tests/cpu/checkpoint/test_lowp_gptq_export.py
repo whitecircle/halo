@@ -1,0 +1,416 @@
+"""``quantize_to_lowp.py --rounding gptq``: the export writes each module from the codes a GPTQ pass rounded, read
+back through the pass's own writer (``round_and_write`` over groups built from the checkpoint's weights). A pass whose
+Hessians are diagonal rounds to nearest, so its export must be the round-to-nearest export bit for bit; a correlated
+one must be written as rounded, a starved expert to nearest. Every refusal comes before the output directory exists,
+except a weight the codes were not rounded from, which the write stops at before the index and config."""
+
+import json
+import os
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from halo.checkpoint.tools.compressed_tensors_layout import BLOCK_SCALED, COMPRESSED_TENSORS
+from halo.checkpoint.tools.lowp_calibration import (
+    CALIBRATION_MANIFEST_FILE,
+    DENSE_SITE,
+    EXPERTS_SITE,
+    write_calibration,
+)
+from halo.checkpoint.tools.lowp_export import quantize_checkpoint
+from halo.checkpoint.tools.lowp_gptq import GPTQ_DIRECTORY, read_gptq_weights
+from halo.entrypoints.lowp_gptq import GptqSettings, _Group, _Output, _Roster, round_and_write
+from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator
+from halo.kernels.lowp.quantization import dequantize
+from tests.common.repo import load_script_module
+
+_BLOCKS, _EXPERTS, _HIDDEN, _WIDTH = 3, 2, 64, 128
+_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_SCOPE = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0}
+_GENERATION = "a" * 32
+
+
+def _weights() -> dict[str, torch.Tensor]:
+    """Qwen3-MoE with ``mlp_only_layers``: a dense MLP in block 0, two per-expert MLPs in the others, up three times
+    gate so a pair's own nvfp4 global scales differ."""
+    torch.manual_seed(0)
+    ckpt = {"model.embed_tokens.weight": torch.randn(100, _HIDDEN, dtype=torch.bfloat16)}
+    for block in range(_BLOCKS):
+        prefix = f"model.layers.{block}"
+        ckpt[f"{prefix}.self_attn.q_proj.weight"] = torch.randn(_HIDDEN, _HIDDEN, dtype=torch.bfloat16)
+        owners = ["mlp"] if block == 0 else [f"mlp.experts.{expert}" for expert in range(_EXPERTS)]
+        if block:
+            ckpt[f"{prefix}.mlp.gate.weight"] = torch.randn(_EXPERTS, _HIDDEN, dtype=torch.bfloat16)
+        for owner in owners:
+            ckpt[f"{prefix}.{owner}.gate_proj.weight"] = torch.randn(_WIDTH, _HIDDEN, dtype=torch.bfloat16) * 0.1
+            ckpt[f"{prefix}.{owner}.up_proj.weight"] = torch.randn(_WIDTH, _HIDDEN, dtype=torch.bfloat16) * 0.3
+            ckpt[f"{prefix}.{owner}.down_proj.weight"] = torch.randn(_HIDDEN, _WIDTH, dtype=torch.bfloat16) * 0.1
+    return ckpt
+
+
+def _modules() -> list[str]:
+    dense = [f"model.layers.0.mlp.{proj}" for proj in _PROJECTIONS]
+    experts = [
+        f"model.layers.{block}.mlp.experts.{expert}.{proj}"
+        for block in range(1, _BLOCKS)
+        for expert in range(_EXPERTS)
+        for proj in _PROJECTIONS
+    ]
+    return dense + experts
+
+
+def _write(directory, ckpt: dict[str, torch.Tensor]) -> str:
+    os.makedirs(directory, exist_ok=True)
+    save_file(ckpt, os.path.join(directory, "model.safetensors"), metadata={"format": "pt"})
+    with open(os.path.join(directory, "config.json"), "w") as f:
+        json.dump({"model_type": "qwen3_moe", "num_hidden_layers": _BLOCKS}, f)
+    return str(directory)
+
+
+def _hessian(experts: int, columns: int, correlated: bool) -> torch.Tensor:
+    if not correlated:
+        return torch.diag_embed(torch.rand(experts, columns) + 0.5)
+    torch.manual_seed(columns)
+    inputs = torch.randn(experts, 4 * columns, columns) @ (
+        torch.randn(columns, columns) / columns**0.5 + torch.eye(columns)
+    )
+    return inputs.transpose(1, 2) @ inputs
+
+
+def _group(kind, outputs, partitions, weight, *, correlated, tokens) -> _Group:
+    accumulator = HessianAccumulator(weight.shape[0], weight.shape[2])
+    accumulator.hessians = _hessian(weight.shape[0], weight.shape[2], correlated)
+    accumulator.tokens = torch.tensor(tokens, dtype=torch.int64)
+    layer = None if kind == DENSE_SITE else SimpleNamespace()
+    return _Group(
+        kind, outputs, partitions, lambda: weight, accumulator, range(weight.shape[0]), weight.shape[0], layer
+    )
+
+
+def _roster(ckpt, *, fused_glu: bool, correlated: bool, starved: int | None) -> _Roster:
+    """The groups a pass over ``ckpt`` rounds: block 0's dense GLU and down, each expert block's GLU (fused or its
+    halves apart) and down. Expert ``starved`` of block 1 received too few tokens."""
+    dense = "model.layers.0.mlp"
+    glu = torch.cat([ckpt[f"{dense}.gate_proj.weight"], ckpt[f"{dense}.up_proj.weight"]])[None]
+    groups = [
+        _group(
+            DENSE_SITE,
+            (_Output(f"{dense}.gate_proj", slice(0, _WIDTH)), _Output(f"{dense}.up_proj", slice(_WIDTH, 2 * _WIDTH))),
+            (_WIDTH, _WIDTH),
+            glu,
+            correlated=correlated,
+            tokens=[500],
+        ),
+        _group(
+            DENSE_SITE,
+            (_Output(f"{dense}.down_proj", slice(0, _HIDDEN)),),
+            (_HIDDEN,),
+            ckpt[f"{dense}.down_proj.weight"][None],
+            correlated=correlated,
+            tokens=[500],
+        ),
+    ]
+    for block in range(1, _BLOCKS):
+        layer = f"model.layers.{block}.mlp"
+        tokens = [3 if block == 1 and expert == starved else 500 for expert in range(_EXPERTS)]
+
+        def stack(proj: str, layer=layer) -> torch.Tensor:
+            return torch.stack([ckpt[f"{layer}.experts.{e}.{proj}.weight"] for e in range(_EXPERTS)])
+
+        glu = torch.cat([stack("gate_proj"), stack("up_proj")], dim=1)
+        outputs = (
+            (_Output(f"{layer}.gate_up_proj", slice(0, 2 * _WIDTH)),)
+            if fused_glu
+            else (
+                _Output(f"{layer}.gate_proj", slice(0, _WIDTH)),
+                _Output(f"{layer}.up_proj", slice(_WIDTH, 2 * _WIDTH)),
+            )
+        )
+        groups.append(_group(EXPERTS_SITE, outputs, (_WIDTH, _WIDTH), glu, correlated=correlated, tokens=tokens))
+        groups.append(
+            _group(
+                EXPERTS_SITE,
+                (_Output(f"{layer}.down_proj", slice(0, _HIDDEN)),),
+                (_HIDDEN,),
+                stack("down_proj"),
+                correlated=correlated,
+                tokens=tokens,
+            )
+        )
+    return _Roster(groups=groups)
+
+
+def _gptq(
+    tmp_path, ckpt, fmt: str, *, fused_glu=True, correlated=True, starved: int | None = None, scope=None, **record
+) -> str:
+    """A calibration directory as calibrate_lowp.py writes it after a GPTQ pass over ``ckpt``."""
+    directory = str(tmp_path / "gptq")
+    roster = _roster(ckpt, fused_glu=fused_glu, correlated=correlated, starved=starved)
+    gptq = round_and_write(roster, GptqSettings(fmt), torch.bfloat16, directory, _GENERATION) | record
+    manifest = {
+        "lowp_precision": "bf16",
+        "format": None,
+        "scope": scope or _SCOPE,
+        "model": "src",
+        "rows": {"split": "train", "count": 8, "seed": 0, "tokens": 70, "max_length": 64, "fingerprint": "ab" * 32},
+        "layout": {"mode": "standard", "world_size": 1, "per_device_eval_batch_size": 1},
+        "eval_loss": 1.25,
+        "gptq": gptq,
+    }
+    write_calibration(directory, manifest, None, generation=_GENERATION)
+    return directory
+
+
+def _exported(out) -> dict[str, torch.Tensor]:
+    return load_file(os.path.join(out, "model.safetensors"))
+
+
+def _export(tmp_path, name: str, fmt: str, ckpt=None, **kwargs) -> dict[str, torch.Tensor]:
+    src = _write(tmp_path / "src", _weights() if ckpt is None else ckpt)
+    out = str(tmp_path / name)
+    quantize_checkpoint(src, out, fmt, **kwargs)
+    return _exported(out)
+
+
+def _manifest(out) -> dict:
+    with open(os.path.join(out, "quantization_config.json")) as f:
+        return json.load(f)
+
+
+@pytest.mark.parametrize("fmt", GPTQ_FORMATS)
+@pytest.mark.parametrize("fused_glu", [True, False], ids=["fused_glu", "separate_glu"])
+def test_a_diagonal_hessian_pass_exports_what_round_to_nearest_exports(tmp_path, fmt, fused_glu):
+    """nvfp4's gate and up under their merged layer's shared global scale included, as the pass rounds the pair under
+    the scale the export's pre-pass gives it."""
+    gptq = _gptq(tmp_path, _weights(), fmt, fused_glu=fused_glu, correlated=False)
+    nearest = _export(tmp_path, "rtn", fmt, export_format=COMPRESSED_TENSORS)
+    rounded = _export(tmp_path, "gptq_out", fmt, export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    assert set(rounded) == set(nearest)
+    assert all(torch.equal(rounded[key].view(torch.uint8), nearest[key].view(torch.uint8)) for key in nearest), [
+        key for key in nearest if not torch.equal(rounded[key].view(torch.uint8), nearest[key].view(torch.uint8))
+    ][:4]
+
+
+def test_a_diagonal_mxfp4_pass_exports_what_round_to_nearest_exports_in_halos_own_layout(tmp_path):
+    gptq = _gptq(tmp_path, _weights(), "mxfp4", correlated=False)
+    nearest = _export(tmp_path, "rtn", "mxfp4")
+    rounded = _export(tmp_path, "gptq_out", "mxfp4", rounding="gptq", gptq_dir=gptq)
+    assert set(rounded) == set(nearest) and all(torch.equal(rounded[key], nearest[key]) for key in nearest)
+
+
+@pytest.mark.parametrize("fmt", GPTQ_FORMATS)
+def test_a_correlated_pass_is_written_as_rounded_and_recorded(tmp_path, fmt):
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, fmt)
+    nearest = _export(tmp_path, "rtn", fmt, export_format=COMPRESSED_TENSORS)
+    out = tmp_path / "gptq_out"
+    rounded = _export(tmp_path, "gptq_out", fmt, export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    weights = read_gptq_weights(gptq, _modules(), fmt=fmt, scope=_SCOPE, compute_dtype=torch.bfloat16)
+    changed = 0
+    for module in _modules():
+        stored = weights.tensor(module, ckpt[f"{module}.weight"])
+        assert torch.equal(rounded[f"{module}.weight_packed"], stored.data), module
+        assert torch.equal(rounded[f"{module}.weight_scale"].view(torch.uint8), stored.scales.view(torch.uint8))
+        changed += not torch.equal(rounded[f"{module}.weight_packed"], nearest[f"{module}.weight_packed"])
+    assert changed == len(_modules()), "a correlated Hessian moves codes in every module"
+    manifest = _manifest(out)
+    assert manifest["rounding"]["method"] == "gptq" and manifest["rounding"]["dir"] == gptq
+    assert manifest["rounding"]["rounded_modules"] == len(_modules())
+    assert manifest["rounding"]["round_to_nearest_modules"] == 0
+    assert manifest["note"].startswith(f"Rounded to {fmt} by GPTQ")
+    assert _manifest(tmp_path / "rtn")["rounding"] == {"method": "rtn"}
+
+
+def test_a_starved_expert_is_rounded_to_nearest(tmp_path):
+    gptq = _gptq(tmp_path, _weights(), "nvfp4", starved=1)
+    record = json.loads((tmp_path / "gptq" / CALIBRATION_MANIFEST_FILE).read_text())["gptq"]
+    assert record["sites"]["model.layers.1.mlp.gate_up_proj"]["starved"] == 1
+    assert record["starved_expert_layers"] == 1 and record["expert_layers"] == (_BLOCKS - 1) * _EXPERTS
+    nearest = _export(tmp_path, "rtn", "nvfp4", export_format=COMPRESSED_TENSORS)
+    rounded = _export(tmp_path, "gptq_out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    for module in _modules():
+        same = torch.equal(rounded[f"{module}.weight_packed"], nearest[f"{module}.weight_packed"])
+        assert same == module.startswith("model.layers.1.mlp.experts.1."), module
+    provenance = _manifest(tmp_path / "gptq_out")["rounding"]
+    assert provenance["round_to_nearest_modules"] == 3 and provenance["rounded_modules"] == len(_modules()) - 3
+
+
+def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, "nvfp4")
+    twin = _export(
+        tmp_path, "twin", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq, dequantized=True
+    )
+    weights = read_gptq_weights(gptq, _modules(), fmt="nvfp4", scope=_SCOPE, compute_dtype=torch.bfloat16)
+    for module in _modules():
+        assert torch.equal(twin[f"{module}.weight"], dequantize(weights.tensor(module, ckpt[f"{module}.weight"]))), (
+            module
+        )
+
+
+def _refused(tmp_path, match: str, *, fmt="nvfp4", gptq=None, ckpt=None, **kwargs) -> None:
+    """Refused with ``match`` before the output directory exists."""
+    gptq = _gptq(tmp_path, _weights(), fmt) if gptq is None else gptq
+    src, out = _write(tmp_path / "src", _weights() if ckpt is None else ckpt), tmp_path / "out"
+    kwargs = {"export_format": COMPRESSED_TENSORS, "rounding": "gptq", "gptq_dir": gptq, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        quantize_checkpoint(src, str(out), fmt, **kwargs)
+    assert not out.exists()
+
+
+def _edit_manifest(directory: str, edit) -> str:
+    path = os.path.join(directory, CALIBRATION_MANIFEST_FILE)
+    with open(path) as f:
+        manifest = json.load(f)
+    edit(manifest)
+    with open(path, "w") as f:
+        json.dump(manifest, f)
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"gptq_dir": None}, "--rounding gptq reads the codes"),
+        ({"rounding": "rtn"}, "--gptq_calibration names GPTQ codes"),
+        ({"rounding": "nearest"}, "unknown rounding 'nearest'"),
+    ],
+)
+def test_a_rounding_without_its_codes_is_refused(tmp_path, kwargs, match):
+    _refused(tmp_path, match, **kwargs)
+
+
+def test_a_format_gptq_does_not_round_is_refused(tmp_path):
+    _refused(tmp_path, "--rounding gptq rounds mxfp4, nvfp4; mxfp8 rounds to nearest", fmt="mxfp8", gptq=str(tmp_path))
+
+
+def test_codes_of_another_format_are_refused(tmp_path):
+    _refused(
+        tmp_path, "holds GPTQ codes for mxfp4, and this export writes nvfp4", gptq=_gptq(tmp_path, _weights(), "mxfp4")
+    )
+
+
+def test_codes_under_another_scope_are_refused(tmp_path):
+    scope = {**_SCOPE, "keep_first_blocks": 1}
+    _refused(
+        tmp_path, r"rounded the modules of the lowp_\* scope", gptq=_gptq(tmp_path, _weights(), "nvfp4", scope=scope)
+    )
+
+
+def test_codes_of_another_compute_dtype_are_refused(tmp_path):
+    gptq = _gptq(tmp_path, _weights(), "nvfp4", compute_dtype="float32")
+    _refused(
+        tmp_path, "rounded the float32 copy of each weight, and this export quantizes the bfloat16 one", gptq=gptq
+    )
+
+
+def test_a_pass_without_gptq_is_refused(tmp_path):
+    directory = str(tmp_path / "scoring")
+    write_calibration(directory, {"lowp_precision": "bf16", "format": None}, None)
+    _refused(tmp_path, "records a pass without GPTQ", gptq=directory)
+
+
+def test_codes_for_a_site_the_manifest_does_not_name_are_refused(tmp_path):
+    gptq = _edit_manifest(
+        _gptq(tmp_path, _weights(), "nvfp4"), lambda m: m["gptq"]["sites"].pop("model.layers.2.mlp.down_proj")
+    )
+    _refused(tmp_path, r"codes for 'model\.layers\.2\.mlp\.down_proj', a site its manifest does not name", gptq=gptq)
+
+
+def test_a_module_no_site_of_its_kind_covers_is_refused(tmp_path):
+    """An expert spelling in block 0 maps to block 0's dense site, which no expert reads."""
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    with pytest.raises(ValueError, match=r"have no GPTQ codes .*model\.layers\.0\.mlp\.experts\.0\.gate_proj"):
+        read_gptq_weights(
+            gptq,
+            [*_modules(), "model.layers.0.mlp.experts.0.gate_proj"],
+            fmt="nvfp4",
+            scope=_SCOPE,
+            compute_dtype=torch.bfloat16,
+        )
+
+
+def test_a_site_no_module_reads_is_refused(tmp_path):
+    """Leaving block 2 out of the export leaves its sites unread."""
+    _refused(
+        tmp_path,
+        r"no module of this export reads .*model\.layers\.2\.mlp",
+        exclude=r"(layers\.2\.|norm|embed|gate\.weight$)",
+    )
+
+
+def test_a_site_counting_other_experts_is_refused(tmp_path):
+    gptq = _edit_manifest(
+        _gptq(tmp_path, _weights(), "nvfp4"),
+        lambda m: m["gptq"]["sites"]["model.layers.1.mlp.down_proj"].update(groups=3),
+    )
+    _refused(
+        tmp_path, r"counts 3 experts at 'model\.layers\.1\.mlp\.down_proj', and the checkpoint holds 2", gptq=gptq
+    )
+
+
+def test_a_starved_count_the_rank_files_do_not_match_is_refused(tmp_path):
+    gptq = _edit_manifest(
+        _gptq(tmp_path, _weights(), "nvfp4"),
+        lambda m: m["gptq"]["sites"]["model.layers.1.mlp.down_proj"].update(starved=1),
+    )
+    _refused(tmp_path, "records 1 starved experts .* its rank files leave 0 out", gptq=gptq)
+
+
+def test_rank_files_of_another_pass_are_refused(tmp_path):
+    gptq = _edit_manifest(_gptq(tmp_path, _weights(), "nvfp4"), lambda m: m.update(generation="b" * 32))
+    _refused(tmp_path, "was written by another calibration pass", gptq=gptq)
+
+
+def test_a_missing_rank_file_is_refused(tmp_path):
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    for name in os.listdir(os.path.join(gptq, GPTQ_DIRECTORY)):
+        os.remove(os.path.join(gptq, GPTQ_DIRECTORY, name))
+    _refused(tmp_path, "is missing lowp_gptq/rank-00000-of-00001.safetensors", gptq=gptq)
+
+
+def test_codes_rounded_from_other_weights_stop_the_write(tmp_path):
+    """The pass calibrated one checkpoint and the export reads another: the |w| sum the codes record differs. The write
+    stops before the index and the config, so nothing loads."""
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    other = _weights()
+    other["model.layers.0.mlp.gate_proj.weight"] = other["model.layers.0.mlp.gate_proj.weight"] * 1.5
+    src, out = _write(tmp_path / "src", other), tmp_path / "out"
+    with pytest.raises(
+        ValueError, match=r"'model\.layers\.0\.mlp\.gate_proj': the GPTQ codes .* were rounded from other"
+    ):
+        quantize_checkpoint(src, str(out), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    assert not (out / "config.json").exists()
+
+
+def test_a_fused_expert_bank_is_refused_in_halos_own_layout(tmp_path):
+    ckpt = {key: value for key, value in _weights().items() if ".experts." not in key}
+    ckpt["model.layers.1.mlp.experts.gate_up_proj"] = torch.randn(_EXPERTS, 2 * _WIDTH, _HIDDEN, dtype=torch.bfloat16)
+    ckpt["model.layers.1.mlp.experts.down_proj"] = torch.randn(_EXPERTS, _HIDDEN, _WIDTH, dtype=torch.bfloat16)
+    _refused(
+        tmp_path,
+        "is a fused 3-D expert bank, and --rounding gptq writes one expert's rows",
+        ckpt=ckpt,
+        export_format=BLOCK_SCALED,
+    )
+
+
+def test_the_script_passes_the_rounding_through(tmp_path):
+    script = load_script_module("scripts/after_training/quantize_to_lowp.py")
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    src, out = _write(tmp_path / "src", _weights()), tmp_path / "out"
+    argv = ["quantize_to_lowp.py", "--input_dir", src, "--output_dir", str(out), "--format", "nvfp4"]
+    with mock.patch.object(sys, "argv", [*argv, "--rounding", "gptq", "--gptq_calibration", gptq]):
+        script.main()
+    assert _manifest(out)["rounding"]["method"] == "gptq"
+    with mock.patch.object(sys, "argv", argv):
+        parsed = script.parse_args()
+    assert parsed.rounding == "rtn" and parsed.gptq_calibration is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

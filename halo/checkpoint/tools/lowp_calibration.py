@@ -27,7 +27,7 @@ INPUT_AMAX_SUFFIX = ".input_amax"
 INPUT_TOKENS_SUFFIX = ".input_tokens"
 INPUT_GLOBAL_SCALE_SUFFIX = ".input_global_scale"
 # The statistics file's metadata key naming the pass that wrote it, matched against the manifest's ``generation``.
-_GENERATION_METADATA_KEY = "lowp_calibration_generation"
+GENERATION_METADATA_KEY = "lowp_calibration_generation"
 DENSE_SITE = "dense"
 EXPERTS_SITE = "experts"
 # The key compressed-tensors' W4A4 nvfp4 schemes load a module's static input scale from, beside its weight.
@@ -39,7 +39,7 @@ INPUT_GLOBAL_SCALE_KEY = "input_global_scale"
 _EP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 _EP_FUSED_GLU = "gate_up_proj"
 # The scope fields a pass records, which an export restates.
-_SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
+SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
 
 
 @dataclass(frozen=True)
@@ -74,12 +74,14 @@ def write_calibration(
     manifest: dict,
     sites: list[CalibrationSite] | None,
     tensors: dict[str, torch.Tensor] | None = None,
+    generation: str | None = None,
 ) -> None:
     """``manifest`` and, for a pass that observed, the statistics of ``sites`` (``tensors`` if derived already); a
     scoring-only pass writes the manifest alone, with no ``sites`` entry. Every scale is derived before either file
     exists, so a refused site leaves no directory an export could read. Each file is published whole, and both carry
-    one ``generation``, so a reader refuses statistics beside the manifest of another pass."""
-    generation = uuid.uuid4().hex
+    one ``generation``, so a reader refuses statistics beside the manifest of another pass; a pass whose ranks wrote
+    GPTQ codes first passes the ``generation`` those carry."""
+    generation = generation or uuid.uuid4().hex
     record = {"version": CALIBRATION_VERSION, "generation": generation, **manifest}
     if sites is not None:
         if tensors is None:
@@ -89,7 +91,7 @@ def write_calibration(
     if tensors is not None:
         with staged_file(output_dir, CALIBRATION_STATISTICS_FILE) as staged:
             save_safetensors_file(
-                tensors, str(staged), metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation}
+                tensors, str(staged), metadata={**SAFETENSORS_METADATA, GENERATION_METADATA_KEY: generation}
             )
     with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)
@@ -123,7 +125,7 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
             f"holds a loss and no input statistics. Calibrate under lowp_precision: fp4."
         )
     with safe_open(path, framework="pt") as f:
-        generation = (f.metadata() or {}).get(_GENERATION_METADATA_KEY)
+        generation = (f.metadata() or {}).get(GENERATION_METADATA_KEY)
     if generation != manifest["generation"]:
         raise ValueError(
             f"{path} was written by another calibration pass than {CALIBRATION_MANIFEST_FILE} beside it (generation "
@@ -142,20 +144,27 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
     return manifest, tensors
 
 
-def _expert_site(module: str, sites: dict) -> tuple[str | None, int]:
-    """``(site, expert index)`` an expert's projection ``<layer>.<experts>.<i>.<proj>`` reads its input scale from: the
-    EP layer ``<layer>``'s grouped projection at the same position of the per-expert layout. None for any other module."""
+def expert_site_position(module: str, sites: dict) -> tuple[str | None, int, int]:
+    """``(site, expert index, position)`` of an expert's projection ``<layer>.<experts>.<i>.<proj>``: the EP layer
+    ``<layer>``'s grouped projection at the same position of the per-expert layout (gate, up, down), which a fused
+    ``gate_up_proj`` site holds for gate and up both. ``(None, 0, 0)`` for any other module."""
     containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
     match = re.fullmatch(rf"(?P<layer>.+)\.(?:{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)", module)
     if match is None:
-        return None, 0
+        return None, 0, 0
     layout = next((keys for keys in per_expert_layouts() if match["proj"] in keys), None)
     if layout is None:
-        return None, 0
+        return None, 0, 0
     position = layout.index(match["proj"])
     fused = f"{match['layer']}.{_EP_FUSED_GLU}"
     site = fused if position < 2 and fused in sites else f"{match['layer']}.{_EP_PROJECTIONS[position]}"
-    return site, int(match["index"])
+    return site, int(match["index"]), position
+
+
+def _expert_site(module: str, sites: dict) -> tuple[str | None, int]:
+    """``(site, expert index)`` an expert's projection reads its input scale from (:func:`expert_site_position`)."""
+    site, index, _position = expert_site_position(module, sites)
+    return site, index
 
 
 def calibrated_input_scales(
@@ -173,8 +182,8 @@ def calibrated_input_scales(
             f"{calibration_dir} holds input statistics of a {manifest.get('format')!r} pass, and this export writes "
             f"{fmt}. Calibrate under the lowp_precision whose format the export writes."
         )
-    recorded = {name: manifest["scope"].get(name) for name in _SCOPE_FIELDS}
-    restated = {name: scope[name] for name in _SCOPE_FIELDS}
+    recorded = {name: manifest["scope"].get(name) for name in SCOPE_FIELDS}
+    restated = {name: scope[name] for name in SCOPE_FIELDS}
     if recorded != restated:
         raise ValueError(
             f"{calibration_dir} was measured under the lowp_* scope {recorded}, and this export quantizes under "

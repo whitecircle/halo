@@ -119,8 +119,8 @@ def _static_round_trip(x: torch.Tensor, stored_scale: torch.Tensor) -> torch.Ten
     blocks, *_ = quantization._as_blocks(x, -1, FORMAT_BLOCK_SIZE["nvfp4"])
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     scale = (amax / E2M1_MAX / global_scale).clamp(max=E4M3_MAX).to(torch.float8_e4m3fn).float()
-    codes = quantization._e2m1_codes(blocks, scale * global_scale)
-    magnitude = torch.tensor(quantization._E2M1_LEVELS)[(codes & 7).long()]
+    codes = quantization.e2m1_codes(blocks, scale * global_scale)
+    magnitude = torch.tensor(quantization.E2M1_LEVELS)[(codes & 7).long()]
     values = torch.where((codes >> 3).bool(), -magnitude, magnitude)
     return (values * scale * global_scale).reshape(x.shape)
 

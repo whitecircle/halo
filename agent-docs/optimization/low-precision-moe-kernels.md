@@ -343,6 +343,38 @@ Measured on one H200 (vLLM 0.32.0, Dec 2026) over 256 held-out UltraChat rows, t
 
 The default kernels serve the W4A4 export as the A16 one. Under emulation the scales vLLM holds are the export's (56 of 56 linears, 48 of 48 MoE layers, where the MoE backend keeps one per layer, its experts' largest input range). The emulation MoE backend refuses the A16 scheme, so its W4A4 row is set against Humming's A16, which computes otherwise. These are bf16 releases quantized after training, not QAT checkpoints.
 
+#### GPTQ rounding
+
+Round-to-nearest picks each weight's code alone. GPTQ ([arXiv:2210.17323](https://arxiv.org/abs/2210.17323)) picks a projection's codes column by column along the contraction axis and spreads each column's rounding error over the columns after it, weighted by the Hessian `sum x^T x` of the inputs that projection receives, so the layer's output over those inputs moves less. The block scales and the stored layout stay the format's own. The weights are then no longer the round-to-nearest ones a QAT forward quantized, so this is for quantizing a checkpoint after training, not for reproducing a QAT run.
+
+```bash
+# 1. The Hessians and the codes (lowp_precision: bf16, calibration_gptq_format: nvfp4 or mxfp4)
+torchrun --nproc_per_node=8 scripts/after_training/calibrate_lowp.py <gptq>.yaml
+# 2. The export from those codes
+python scripts/after_training/quantize_to_lowp.py \
+    --input_dir <checkpoint> --output_dir <checkpoint>-nvfp4-gptq \
+    --format nvfp4 --export_format compressed-tensors --rounding gptq --gptq_calibration <gptq-output_dir>
+```
+
+- **The pass.** `calibration_gptq_format` runs under `lowp_precision: bf16` only, so the Hessians are the bf16 model's. The weights rounded are those the `lowp_*` scope quantizes, read off the loaded model as the training conversion reads them: each EP layer under `lowp_apply_moe_experts`, and each dense MLP and shared-expert `nn.Linear` under `lowp_apply_dense_mlp`, outside the kept blocks. An EP layer's inputs come through `set_expert_input_observer`, a dense MLP's through a forward pre-hook on its gate and its down projection. Gate and up read one input, so they share a Hessian, and nvfp4 writes them under the larger of their two global scales, as the compressed-tensors export writes a merged layer.
+- **The rounding.** Columns in order, 1% of the Hessian's mean diagonal added before the Cholesky (tenfold more while it fails), the rest of the weight updated every 128 columns. Each block's scale comes from the weights as updated when GPTQ reaches the block's first column. An input column no row reached keeps its weights to nearest. Under a diagonal Hessian GPTQ is round-to-nearest bit for bit.
+- **Where it runs.** An expert is rounded on the one rank that holds it and receives all its tokens, so a MoE pass needs `expert_parallel_size` equal to the world size. A dense projection's Hessian is summed across the ranks and its weight gathered, and the ranks take the dense projections in turn. An expert that received fewer than `calibration_gptq_min_tokens` tokens (128 unless set) is left out and rounded to nearest by the export.
+- **Memory.** Each rounded input keeps a `columns x columns` fp32 Hessian per local expert for the whole pass: 109.5 GiB over Qwen3-30B-A3B's 6,144 expert-layers, 13.7 GiB a rank at expert parallelism 8. A rank whose Hessians would pass `calibration_gptq_budget_gib` (24 unless set) is refused before the forward, on every rank. Qwen3-235B-A22B's take about 858 GiB, 107 GiB a rank at expert parallelism 8, so it is refused; a pass per block of layers is not built.
+- **Files.** Each rank writes the codes it rounded to `lowp_gptq/rank-<rank>-of-<world>.safetensors`: per site (a dense module by name, an EP layer's projection as `<layer>.<weight_attr>`) `weight_packed`, `weight_scale`, nvfp4's `weight_global_scale`, the global `experts` it holds and a `weight_abs_sum` per partition. No rank gathers another's experts, and the export reads the files directly. They take about one export's size, 15.2 GB for Qwen3-30B-A3B in mxfp4 and 16.1 GB in nvfp4. `lowp_calibration.json` gains a `gptq` section: `format`, `compute_dtype`, `min_tokens`, `damping`, `lazy_columns`, the `files`, per site its `kind`, `groups`, `rows`, `columns`, `partitions` and `rounded` and `starved` counts, the `clips` (elements whose rounding saturated at e2m1's largest magnitude) of `elements`, `starved_expert_layers` of `expert_layers`, `hessian_gib` on the busiest rank, `forward_seconds`, `seconds` and `peak_gib`. The log repeats the clip and starved counts.
+- **Refused.** Before any load: `calibration_gptq_format` under any other `lowp_precision`. Before the forward: a scope with nothing to round, an expert held by several ranks, a family whose grouped projections no export spells per expert (GPT-OSS's `*_gmm`), a contraction axis that is no multiple of the block, and Hessians past the budget.
+- **The export.** `--rounding gptq --gptq_calibration <dir>` writes each module from its codes in place of rounding it to nearest, mxfp4 and nvfp4 only. It reads the modules as `--calibration` does, a dense one by its name and an expert's projection by its EP layer's site at its index, gate's rows then up's for a fused `gate_up_proj` site. Refused before any write: codes of another format, `lowp_*` scope or compute dtype, a module no site of its kind covers, a site no module reads, a site counting other experts, a rank file missing or of another pass, and a fused 3-D bank, which the pass writes per expert. Each module's `|w|` sum is checked against the one its codes were rounded from as it is written, and a checkpoint other than the calibrated one stops the write before the index and config. `quantization_config.json` records the pass under `rounding` (`method`, `dir`, `rows`, `seed`, `tokens`, `fingerprint`, `min_tokens`, `rounded_modules`, `round_to_nearest_modules`; `{"method": "rtn"}` otherwise), and its note says the weights are GPTQ's. `--dequantized` writes the rounded weights as a plain checkpoint for the loss report, and `--calibration` adds nvfp4's input scales from a separate fp4 pass for W4A4.
+
+The recipe that was measured calibrates on a mix of 2,048 UltraChat rows, 1,024 GSM8K train rows and 1,024 MMLU validation and dev rows, the GSM8K and MMLU rows written in the prompt wording those evals score with, so the mix leans toward those two evals' formats. Over 512 rows of it at seeds 0, 1 and 2, measured as KL(bf16 ‖ export) per scored token on 128 of 256 held-out UltraChat rows, weights only (bf16 activations), on 8x H200 (Dec 2026, [issue #370](https://github.com/whitecircle/halo/issues/370)):
+
+| | round-to-nearest | GPTQ, three draws | cut |
+|---|---:|---:|---:|
+| Qwen3-0.6B mxfp4 | 116.5 mnat | 49.4 to 49.8 | 57% |
+| Qwen3-0.6B nvfp4 | 66.9 mnat | 29.7 to 30.4 | 55% |
+| Qwen3-30B-A3B-Instruct-2507 mxfp4 | 26.8 mnat | 16.5 to 16.6 | 38% |
+| Qwen3-30B-A3B-Instruct-2507 nvfp4 | 18.3 mnat | 10.7 to 11.0 | 41% |
+
+On the MoE, 95 to 99 of 6,144 expert-layers received fewer than 128 tokens and were rounded to nearest, and GSM8K and MMLU through vLLM did not separate GPTQ from round-to-nearest. This pass and export reproduce draw 0 within 0.2 mnat (Qwen3-0.6B 49.8 and 30.2, Qwen3-30B-A3B 16.7 and 10.8). On Qwen3-30B-A3B at expert parallelism 8 the pass took 13.7 GiB of Hessians and 38.3 GiB at peak a GPU, about 30 s of forward and 60 s of rounding, and wrote 15.2 GB (mxfp4) and 16.1 GB (nvfp4) of codes.
+
 ## Usage
 
 ```yaml

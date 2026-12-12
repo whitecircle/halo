@@ -48,12 +48,14 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
     reject_ambiguous_targets,
 )
 from halo.checkpoint.tools.lowp_calibration import INPUT_GLOBAL_SCALE_KEY, calibrated_input_scales
+from halo.checkpoint.tools.lowp_gptq import GptqWeights, read_gptq_weights
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     reject_in_place_conversion,
     reject_quantized_source,
 )
 from halo.checkpoint.writing import remove_stale_checkpoint_files, write_merged_index
+from halo.kernels.lowp.gptq import GPTQ_FORMATS
 from halo.kernels.lowp.linear import DENSE_CONTRACTION_AXIS
 from halo.kernels.lowp.quantization import (
     FORMAT_BLOCK_SIZE,
@@ -108,6 +110,8 @@ _PER_EXPERT_SEGMENT = re.compile(rf"\b({'|'.join(experts_container_attrs())})\.\
 # (gate, up, down) spellings whose gate and up an engine loads as one merged layer: the dense MLP's and each per-expert
 # layout's.
 _MERGED_PAIRS = tuple(dict.fromkeys((MLP_PROJECTIONS, *per_expert_layouts())))
+# How an export picks each weight's codes: round-to-nearest, as the QAT forward does, or a GPTQ pass's.
+ROUNDINGS = ("rtn", "gptq")
 _QUANTIZED_SOURCE_REMEDY = (
     "Export from the bf16 or fp32 checkpoint the training run saved, never from a quantized release or an earlier "
     "export."
@@ -393,6 +397,8 @@ class _ExportPlan:
     dequantized: bool = False
     # nvfp4 under compressed-tensors with a calibration directory: each quantized module's static input scale.
     input_global_scales: dict[str, torch.Tensor] = field(default_factory=dict)
+    # --rounding gptq: the codes a GPTQ pass rounded, in place of round-to-nearest for each module they cover.
+    gptq: GptqWeights | None = None
 
     @property
     def fused_expert_axis(self) -> int | None:
@@ -411,6 +417,9 @@ class _ExportTally:
     max_relerr: float = 0.0
     worst_relerr_name: str | None = None
     rescaled: int = 0
+    # --rounding gptq: weights written from GPTQ's codes, and those left to round-to-nearest (starved experts).
+    gptq_rounded: int = 0
+    gptq_nearest: int = 0
     weight_map: dict[str, str] = field(default_factory=dict)
     total_size: int = 0
 
@@ -769,16 +778,28 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
             out_tensors[name] = t  # contraction axis not block-divisible; leave high precision
             tally.skipped.append(name)
             continue
-        q = _quantize(t, plan.fmt, axis, plan.compute_dtype)
+        module = name.removesuffix(".weight")
+        rounded = plan.gptq is not None and module in plan.gptq.entries
+        if rounded:
+            q = plan.gptq.tensor(module, t.to(plan.compute_dtype))
+            tally.gptq_rounded += 1
+        else:
+            q = _quantize(t, plan.fmt, axis, plan.compute_dtype)
+            tally.gptq_nearest += plan.gptq is not None
         if name in plan.merged_global_scales:
             shared = plan.merged_global_scales[name]
+            if rounded and not torch.equal(q.global_scale.cpu(), shared):
+                raise ValueError(
+                    f"{name!r}: the GPTQ pass wrote its merged layer under the global scale {q.global_scale.item():g}, "
+                    f"and this export's pair takes {shared.item():g}. The pass and the export grouped other partitions "
+                    f"into one layer."
+                )
             tally.rescaled += not torch.equal(q.global_scale.cpu(), shared)
             q, _ = _share_global_scale(q, shared)
         if plan.dequantized:
             out_tensors[name] = _dequantized_weight(name, t, q)
         else:
             out_tensors.update(_quantized_tensors(name, t, q, plan.export_format))
-            module = name.removesuffix(".weight")
             if module in plan.input_global_scales:
                 out_tensors[f"{module}.{INPUT_GLOBAL_SCALE_KEY}"] = plan.input_global_scales[module]
         tally.quantized.append(name)
@@ -796,6 +817,11 @@ def _log_export(tally: _ExportTally, fmt: str, *, verify: bool) -> None:
         f"quantized {len(tally.quantized)} weights to {fmt}; copied {tally.copied} tensors unchanged; "
         f"skipped {len(tally.skipped)} (contraction axis not divisible by {block})."
     )
+    if tally.gptq_rounded or tally.gptq_nearest:
+        logger.info(
+            f"  {tally.gptq_rounded} weights written from GPTQ's codes; {tally.gptq_nearest} rounded to nearest (experts "
+            f"the calibration pass saw too few tokens for)."
+        )
     if tally.rescaled:
         logger.info(
             f"  {tally.rescaled} nvfp4 weights written under their merged layer's shared global scale (the block "
@@ -843,11 +869,13 @@ def _write_manifest(
     compute_dtype: torch.dtype,
     merged_adapter: bool,
     input_scales: dict | None = None,
+    rounding: dict | None = None,
 ) -> None:
     """Copy every non-weight file and write a ``quantization_config.json`` describing the block-scaled scheme. Under
     compressed-tensors, ``config.json`` carries the config its loaders read over ``targets`` instead, and the manifest
     stays in the sidecar for Halo's tools and a re-export. ``input_scales``, the provenance of calibrated input
-    scales, declares the activations quantized under them (W4A4) and is recorded in the manifest."""
+    scales, declares the activations quantized under them (W4A4) and is recorded in the manifest. ``rounding``, the
+    provenance of GPTQ codes, is recorded too, and the note says the weights are not the QAT forward's."""
     compressed_tensors = export_format == COMPRESSED_TENSORS
     if compressed_tensors and not targets:
         raise RuntimeError("a compressed-tensors export needs the targets naming its quantized modules")
@@ -859,6 +887,15 @@ def _write_manifest(
         "halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale is the reciprocal of the stored "
         "weight_global_scale."
     )
+    if rounding is not None:
+        note = (
+            f"Rounded to {fmt} by GPTQ from the master's {compute} copy: the codes and block scales minimize each "
+            f"layer's output error over the calibration rows in rounding.dir, so they differ from the round-to-nearest "
+            f"weights a QAT forward (lowp_precision: {lowp_precision}) quantized, and an export of a QAT run does not "
+            f"reproduce its forward. A module whose experts received fewer than rounding.min_tokens calibration tokens "
+            "is rounded to nearest. Dequantize via halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale "
+            "is the reciprocal of the stored weight_global_scale."
+        )
     if merged_adapter:
         note += (
             " The source merged a LoRA adapter into its base: training computed Q(W)x + BAx with the adapter in bf16, "
@@ -889,6 +926,8 @@ def _write_manifest(
         "quantized_weights": names,
         # The calibration pass the static input scales came from (W4A4), or None for weight-only.
         "input_scales": input_scales,
+        # How the codes were chosen: round-to-nearest, or GPTQ with the pass it read.
+        "rounding": rounding or {"method": "rtn"},
         "note": note,
     }
     with open(os.path.join(output_dir, "quantization_config.json"), "w") as f:
@@ -928,6 +967,41 @@ def _reject_uncalibratable_export(fmt: str, export_format: ExportFormat, dequant
         )
 
 
+def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None) -> None:
+    """Refuse a ``--rounding`` the export cannot honor. Ahead of any read."""
+    if rounding not in ROUNDINGS:
+        raise ValueError(f"unknown rounding {rounding!r} (expected one of {list(ROUNDINGS)})")
+    if rounding == "gptq" and gptq_dir is None:
+        raise ValueError(
+            "--rounding gptq reads the codes a calibration pass rounded: pass --gptq_calibration, a directory "
+            "calibrate_lowp.py wrote with calibration_gptq_format."
+        )
+    if rounding != "gptq" and gptq_dir is not None:
+        raise ValueError("--gptq_calibration names GPTQ codes, which only --rounding gptq writes.")
+    if rounding == "gptq" and fmt not in GPTQ_FORMATS:
+        raise ValueError(f"--rounding gptq rounds {', '.join(GPTQ_FORMATS)}; {fmt} rounds to nearest.")
+
+
+def _selected_matrices(plan: _ExportPlan) -> list[str]:
+    """The modules whose 2-D weight ``plan`` block-scales, from headers; a selected fused 3-D bank is refused, as a
+    GPTQ pass writes per-expert rows."""
+    block = FORMAT_BLOCK_SIZE[plan.fmt]
+    modules = []
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
+        if not _plan_selects(name, header, plan):
+            continue
+        if header.dim() != 2:
+            raise ValueError(
+                f"{name!r} is a fused {header.dim()}-D expert bank, and --rounding gptq writes one expert's rows at a "
+                f"time. Un-fuse the checkpoint with scripts/after_training/unfuse_moe_experts.py first, or round to "
+                f"nearest."
+            )
+        if header.shape[DENSE_CONTRACTION_AXIS] % block == 0:
+            modules.append(name.removesuffix(".weight"))
+    return modules
+
+
 def quantize_checkpoint(
     input_dir: str,
     output_dir: str,
@@ -945,6 +1019,8 @@ def quantize_checkpoint(
     export_format: ExportFormat = DEFAULT_EXPORT_FORMAT,
     dequantized: bool = False,
     calibration_dir: str | None = None,
+    rounding: str = "rtn",
+    gptq_dir: str | None = None,
 ) -> None:
     """Write ``input_dir`` to ``output_dir`` with every weight the run's lowp scope quantized block-scaled to ``fmt``,
     from the ``compute_dtype`` copy the QAT forward quantized, and the rest copied unchanged. ``compute_dtype`` ``None``
@@ -956,11 +1032,13 @@ def quantize_checkpoint(
     ``export_format`` serves, the merged layers' shared nvfp4 scales included, so a bf16 forward over it is the export
     served with bf16 activations. ``calibration_dir``, a directory ``calibrate_lowp.py`` wrote, gives an nvfp4
     compressed-tensors export each quantized module's static ``input_global_scale`` and declares its activations
-    quantized (W4A4)."""
+    quantized (W4A4). ``rounding`` ``gptq`` writes each module from the codes the GPTQ pass ``gptq_dir`` rounded
+    instead of rounding it to nearest, and a module whose experts that pass saw too few tokens for to nearest."""
     if export_format not in get_args(ExportFormat):
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
     if calibration_dir is not None:
         _reject_uncalibratable_export(fmt, export_format, dequantized)
+    _reject_unroundable_export(fmt, rounding, gptq_dir)
     if compute_dtype is None:
         compute_dtype = _recorded_compute_dtype(input_dir, trust_remote_code=trust_remote_code)
     if compute_dtype == torch.float16:
@@ -1025,15 +1103,23 @@ def quantize_checkpoint(
             f"delta. To reproduce training, quantize the base the run loaded and serve the adapter beside it."
         )
     input_scales = None
+    restated_scope = {
+        "apply_dense_mlp": apply_dense_mlp,
+        "apply_moe_experts": apply_moe_experts,
+        "keep_first_blocks": keep_first_blocks,
+        "keep_last_blocks": keep_last_blocks,
+    }
     if calibration_dir is not None:
-        restated_scope = {
-            "apply_dense_mlp": apply_dense_mlp,
-            "apply_moe_experts": apply_moe_experts,
-            "keep_first_blocks": keep_first_blocks,
-            "keep_last_blocks": keep_last_blocks,
-        }
         scales, input_scales = calibrated_input_scales(calibration_dir, engine_modules, fmt=fmt, scope=restated_scope)
         plan = replace(plan, input_global_scales=scales)
+    if gptq_dir is not None:
+        rounded_modules = engine_modules if export_format == COMPRESSED_TENSORS else _selected_matrices(plan)
+        plan = replace(
+            plan,
+            gptq=read_gptq_weights(
+                gptq_dir, rounded_modules, fmt=fmt, scope=restated_scope, compute_dtype=plan.compute_dtype
+            ),
+        )
     # After the header-only refusals, since it reads the merged partitions' data.
     plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
     tally = _ExportTally()
@@ -1099,6 +1185,7 @@ def quantize_checkpoint(
             compute_dtype=plan.compute_dtype,
             merged_adapter=merged_adapter,
             input_scales=input_scales,
+            rounding=plan.gptq.provenance if plan.gptq is not None else None,
         )
     if input_scales is not None:
         logger.info(
