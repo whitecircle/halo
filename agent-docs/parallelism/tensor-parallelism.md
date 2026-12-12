@@ -186,7 +186,9 @@ names beside it, takes the TP group's first rank's copy of its input (`AgreeAcro
 forward and the identity in backward) before its router reads it, in every forward, a checkpoint's
 recompute and the no-grad passes included. Every partner then picks the same experts for every token,
 and the partners' residual streams differ by rounding only. Each MoE layer broadcasts one
-`[tokens, hidden]` tensor per forward.
+`[tokens, hidden]` tensor per forward. On B300 it cost Qwen3.5-35B-A3B at EP2 x TP2, a full fine-tune on
+four GPUs, about 2.3% of a step. A step took 459.6 ms with it and 449.1 ms without, the means of three runs a
+side after a warm-up.
 
 ## Local-shard linears
 

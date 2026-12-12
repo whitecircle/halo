@@ -96,7 +96,7 @@ The trainer builds one row per assistant turn from the engine's sampled ids ([Tr
 - Give every advertised tool call a result message. Set `max_tool_calls_per_turn` when the environment executes fewer calls than the model may request.
 - Return tool output as a message: `Message.tool(content, tool_call_id, name)`, or an `Observation: …` user turn for a text protocol. The loss mask comes from spans, not roles.
 - Keep `tool_calls` renderable. A trajectory the chat template cannot render, or whose turn spans cannot be located, is dropped as a masked row.
-- Rewrite earlier turns only in `observation_view`, and say so. The engine's prompt and the trainer's per-turn render both read it; one that rewrites earlier turns sets `rewrites_history_in_view = True` with it ([Single-row fallback](../objective.md#single-row-fallback)).
+- Rewrite earlier turns only in `observation_view`, and say so. The engine's prompt and the trainer's per-turn render both read it; one that rewrites earlier turns sets `rewrites_history_in_view = True` with it ([Single-row fallback](../objective.md#single-row-fallback)). The single re-tokenized row renders the turns the base `observation_view` shows (`shown_messages`), so a view that shows other turns, keeping one the base leaves out ([Unproductive turns](../episodes.md#unproductive-turns)) or leaving out one it keeps, sets the flag too.
 
 To log per-episode diagnostics, override `rollout_metrics(trajectory) -> dict[str, float]` and merge `super().rollout_metrics(trajectory)`; keys log under their full paths (`outcome/*`, `episode/*`). A string stamped under a slice name in `trajectory.info["slices"]` (`{"language": "cpp"}`) splits the `episode/*` keys as `<slice>/<value>/*` ([Logged metrics](../monitoring.md#logged-metrics)).
 
