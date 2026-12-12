@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from halo.configs.script_arguments import CommonScriptArguments
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
+from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer, pristine_model_max_length
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.distributed import fake_process_group_mesh
@@ -109,6 +110,7 @@ class _Fsdp2SaveTrainer:
         self.processing_class = tokenizer
         self.args = types.SimpleNamespace(output_dir=output_dir)
         self.parallelism_config = types.SimpleNamespace(
+            lowp=LowpSpec(),
             is_pp_mode=False,
             is_cp_mode=False,
             is_tp_mode=False,

@@ -28,6 +28,7 @@ from halo.checkpoint.format import (
     TRAINING_ARGS_FILE,
 )
 from halo.checkpoint.hub_layout import CheckpointNamespace
+from halo.checkpoint.lowp_record import recorded_lowp
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
     SAFETENSORS_FLOAT_TORCH_DTYPES,
@@ -835,6 +836,7 @@ def _write_manifest(
     lowp_precision: str,
     compute_dtype: torch.dtype,
     merged_adapter: bool,
+    activation_precision: str | None = None,
 ) -> None:
     """Copy every non-weight file and write a ``quantization_config.json`` describing the block-scaled scheme. Under
     compressed-tensors, ``config.json`` carries the config its loaders read over ``targets`` instead, and the manifest
@@ -850,6 +852,13 @@ def _write_manifest(
         "halo.kernels.lowp.quantization.dequantize, whose nvfp4 global scale is the reciprocal of the stored "
         "weight_global_scale."
     )
+    if activation_precision is None:
+        note += (
+            " The source records no lowp_activation_precision (it predates the record, or did not train in low "
+            "precision), so which activation operand the weights were trained against is unknown."
+        )
+    else:
+        note += f" Its QAT forward's activation operand: lowp_activation_precision {activation_precision!r}."
     if merged_adapter:
         note += (
             " The source merged a LoRA adapter into its base: training computed Q(W)x + BAx with the adapter in bf16, "
@@ -944,6 +953,10 @@ def quantize_checkpoint(
     # input is rejected before the output exists, which the lazy walks below would do only after.
     checkpoint_shard_files(input_dir)
     reject_quantized_source(input_dir, remedy=_QUANTIZED_SOURCE_REMEDY)
+    # Not a flag: the run wrote it beside its weights. Read before any write, so a malformed record stops the export
+    # with the output untouched; a source without one leaves the mode unknown.
+    record = recorded_lowp(input_dir)
+    activation_precision = None if record is None else record["lowp_activation_precision"]
     view = _resolve_model_view(input_dir, trust_remote_code=trust_remote_code)
     family = view.family
     kept_blocks = _resolve_kept_blocks(input_dir, inc, exc, view.block_count, keep_first_blocks, keep_last_blocks)
@@ -1023,6 +1036,7 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
         "kept_blocks": sorted(kept_blocks),
     }
+    scope["activation_precision"] = activation_precision
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
         # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an
@@ -1049,5 +1063,6 @@ def quantize_checkpoint(
             lowp_precision=lowp_precision,
             compute_dtype=plan.compute_dtype,
             merged_adapter=merged_adapter,
+            activation_precision=activation_precision,
         )
     _log_export(tally, fmt, verify=verify)

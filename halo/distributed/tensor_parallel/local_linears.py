@@ -116,7 +116,7 @@ def _local_matmul(linear: nn.Linear, name: str):
     """``linear``'s own ``x @ weight.T + bias`` over local operands: the fake-quant one for a low-precision
     projection, which quantizes each rank's shard as it quantized the DTensor's."""
     if isinstance(linear, LowPrecisionLinear):
-        return partial(lowp_linear, quant_format=linear.quant_format)
+        return partial(lowp_linear, quant_format=linear.quant_format, activation_quant=linear.activation_quant)
     if type(linear).forward is not nn.Linear.forward:
         raise TypeError(
             f"{name} is a {type(linear).__name__} with a forward of its own; the local-shard TP forward "

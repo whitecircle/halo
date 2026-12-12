@@ -9,7 +9,13 @@ from halo.distributed.expert_parallel.config import EPBufferBackend, MoEBackend
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import AXES, EPScope, PPSchedule, reject_cross_domain_determinism
 from halo.env import env_str
-from halo.kernels.lowp.spec import LowpBackend, LowpBackwardPrecision, LowpPrecision, LowpSpec
+from halo.kernels.lowp.spec import (
+    LowpActivationPrecision,
+    LowpBackend,
+    LowpBackwardPrecision,
+    LowpPrecision,
+    LowpSpec,
+)
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
 from halo.models.moe.family_specs import INKLING2_PRE_524_ATTENTION_NAMES, MUSE_SPARK_ATTENTION_TARGETS
 from halo.runtime.ranks import is_global_main_process
@@ -125,6 +131,16 @@ class ParallelismArguments(ValidatedConfig):
         metadata={
             "help": "Precision of the expert backward GEMMs (dgrad and wgrad): 'bf16' or 'fp8' (e4m3, the gradient "
             "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only)."
+        },
+    )
+    lowp_activation_precision: LowpActivationPrecision = field(
+        default=LowpSpec.activation_precision,
+        metadata={
+            "help": "The low-precision GEMMs' activation operand: 'match' (the weight's own format, W8A8 or W4A4), "
+            "'bf16' (unquantized, W8A16 or W4A16, the numerics a weight-only export serves) or 'fp8' (e4m3 with a "
+            "power-of-two scale per 1x128 block, the cast native DeepGEMM gives its activations: W4A8 for 'fp4' and "
+            "'mxfp4'). 'fp8' is refused beside lowp_precision 'fp8', 'bf16' under lowp_backend 'native'. "
+            "See agent-docs/optimization/low-precision-moe-kernels.md#activation-precision."
         },
     )
     lowp_apply_dense_mlp: bool = field(

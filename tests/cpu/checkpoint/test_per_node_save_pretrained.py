@@ -14,6 +14,7 @@ from transformers.models.llama.modeling_llama import LlamaModel
 
 from halo.checkpoint.format import SAFETENSORS_FAMILY_GLOB
 from halo.checkpoint.parallel.writing import save_pretrained_on_save_rank
+from halo.kernels.lowp.spec import LowpSpec
 from halo.trainers.embedding.preloaded_transformer import PreloadedTransformer
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from tests.common.gloo import run_gloo_ranks
@@ -99,7 +100,7 @@ class _Trainer(CheckpointingMixin, _BaseTrainer):
         self.args = types.SimpleNamespace(output_dir=output_dir, should_save=True)
         self.model = LlamaForCausalLM(LlamaConfig(**_TINY))
         self._pristine_special_token_ids = []
-        self.parallelism_config = types.SimpleNamespace(is_pp_mode=False)
+        self.parallelism_config = types.SimpleNamespace(is_pp_mode=False, lowp=LowpSpec())
 
     def _top_level_model(self):
         return self.model

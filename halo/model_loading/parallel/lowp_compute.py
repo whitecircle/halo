@@ -12,13 +12,16 @@ from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES, _get_pa
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.mesh import model_tp_mesh
 from halo.distributed.tensor_parallel.local_linears import LINEAR_TP_STYLES, install_local_forward
+from halo.kernels.lowp.activation import FP8_ACTIVATION_BLOCK
 from halo.kernels.lowp.deepgemm import verify_finite_mxfp4_weights
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE
 from halo.kernels.lowp.spec import (
+    FP8_ACTIVATION_QUANT,
     LOWP_RECIPES,
     MLP_CONTAINERS,
     MLP_PROJECTIONS,
+    ActivationQuant,
     LowpSpec,
     QuantFormat,
     is_dense_mlp_projection,
@@ -88,42 +91,70 @@ def _verify_block_aligned(
     )
 
 
-def _verify_block_aligned_experts(name: str, layer: EPMoELayerBase, precision: str, quant_format: QuantFormat) -> None:
+def _verify_fp8_activations_aligned(subject: str, contraction: int, *, split_by: str | None, opt_out: str) -> None:
+    """Raise unless ``contraction`` splits into the fp8 activation cast's 1x128 blocks: the weight's own blocks may
+    divide an axis this one does not."""
+    if contraction % FP8_ACTIVATION_BLOCK == 0:
+        return
+    lower_split = (
+        f"lower {split_by} (it shards this axis) so each rank's shard is a multiple of {FP8_ACTIVATION_BLOCK}, "
+        if split_by
+        else ""
+    )
+    raise ValueError(
+        f"lowp_activation_precision='fp8' cannot run {subject}: it contracts over {contraction}, which the fp8 "
+        f"activation cast does not split into 1x{FP8_ACTIVATION_BLOCK} blocks. To run it, {lower_split}set "
+        f"lowp_activation_precision to 'match' or 'bf16', or set {opt_out}: false."
+    )
+
+
+def _verify_block_aligned_experts(
+    name: str, layer: EPMoELayerBase, precision: str, quant_format: QuantFormat, *, fp8_activations: bool
+) -> None:
     """Check every grouped-GEMM expert weight; stored ``[E, K, N]``, contraction on dim 1; LoRA and biases exempt."""
     adapters = {adapter for adapter, _ in layer.expert_lora_named_params()}
     for weight_name, weight in layer.expert_named_params():
         if weight_name in adapters or weight.ndim != 3:
             continue
         etp_sharded = layer.expert_tp_size > 1 and layer.EXPERT_TP_SHARD_DIMS.get(weight_name) == 1
+        subject = f"{name} expert weight {weight_name} {tuple(weight.shape)}"
+        split_by = "expert_tensor_parallel_size" if etp_sharded else None
         _verify_block_aligned(
-            f"{name} expert weight {weight_name} {tuple(weight.shape)}",
-            weight.shape[1],
-            precision,
-            quant_format,
-            split_by="expert_tensor_parallel_size" if etp_sharded else None,
-            opt_out="lowp_apply_moe_experts",
+            subject, weight.shape[1], precision, quant_format, split_by=split_by, opt_out="lowp_apply_moe_experts"
         )
+        if fp8_activations:
+            _verify_fp8_activations_aligned(
+                subject, weight.shape[1], split_by=split_by, opt_out="lowp_apply_moe_experts"
+            )
 
 
-def _verify_block_aligned_dense(name: str, linear: nn.Linear, precision: str, quant_format: QuantFormat) -> None:
+def _verify_block_aligned_dense(
+    name: str, linear: nn.Linear, precision: str, quant_format: QuantFormat, *, fp8_activations: bool
+) -> None:
     """Check one dense projection. Its contraction is the weight's last axis as this rank holds it: whole under
     colwise TP, sharded under rowwise, where the fake-quant blocks the local shard."""
     contraction = to_local(linear.weight).shape[-1]
+    subject = f"{name} {tuple(linear.weight.shape)}"
+    split_by = "tensor_parallel_size" if contraction != linear.weight.shape[-1] else None
     _verify_block_aligned(
-        f"{name} {tuple(linear.weight.shape)}",
-        contraction,
-        precision,
-        quant_format,
-        split_by="tensor_parallel_size" if contraction != linear.weight.shape[-1] else None,
-        opt_out="lowp_apply_dense_mlp",
+        subject, contraction, precision, quant_format, split_by=split_by, opt_out="lowp_apply_dense_mlp"
     )
+    if fp8_activations:
+        _verify_fp8_activations_aligned(subject, contraction, split_by=split_by, opt_out="lowp_apply_dense_mlp")
 
 
-def _convert_dense_linear(linear: nn.Linear, name: str, quant_format: QuantFormat, tp_plan: dict, tp_mesh) -> None:
+def _convert_dense_linear(
+    linear: nn.Linear,
+    name: str,
+    quant_format: QuantFormat,
+    activation_quant: ActivationQuant | None,
+    tp_plan: dict,
+    tp_mesh,
+) -> None:
     """Retype one dense projection in place. TP installs its transforms as an instance ``forward`` a class retype
     cannot reach, so strip it, retype, and re-install the local-shard forward."""
     if "forward" not in vars(linear):
-        LowPrecisionLinear.convert_(linear, quant_format)
+        LowPrecisionLinear.convert_(linear, quant_format, activation_quant)
         return
     style_name = _get_parameter_plan(name, tp_plan, is_weight=False) if tp_plan else None
     if style_name is None or tp_mesh is None:
@@ -134,7 +165,7 @@ def _convert_dense_linear(linear: nn.Linear, name: str, quant_format: QuantForma
             f"computing in bf16 while lowp_precision reports it converted."
         )
     del linear.forward
-    LowPrecisionLinear.convert_(linear, quant_format)
+    LowPrecisionLinear.convert_(linear, quant_format, activation_quant)
     if style_name in LINEAR_TP_STYLES:
         install_local_forward(linear, style_name, name=name)
     else:
@@ -142,7 +173,12 @@ def _convert_dense_linear(linear: nn.Linear, name: str, quant_format: QuantForma
 
 
 def _convert_dense_mlps(
-    model: nn.Module, precision: str, quant_format: QuantFormat, kept: set[int], backbone_prefix: str | None
+    model: nn.Module,
+    precision: str,
+    quant_format: QuantFormat,
+    activation_quant: ActivationQuant | None,
+    kept: set[int],
+    backbone_prefix: str | None,
 ) -> int:
     """Retype the dense MLP and shared-expert projections of the text backbone outside the ``kept`` blocks and return
     how many. An EP layer's own children are its router and expert banks, so only its shared expert is reached."""
@@ -166,8 +202,10 @@ def _convert_dense_mlps(
             if not isinstance(child, nn.Linear):
                 raw_weights.append(path)
                 continue
-            _verify_block_aligned_dense(path, child, precision, quant_format)
-            _convert_dense_linear(child, path, quant_format, tp_plan, tp_mesh)
+            _verify_block_aligned_dense(
+                path, child, precision, quant_format, fp8_activations=activation_quant == FP8_ACTIVATION_QUANT
+            )
+            _convert_dense_linear(child, path, quant_format, activation_quant, tp_plan, tp_mesh)
             converted += 1
     if raw_weights:
         logger.warning(
@@ -209,6 +247,8 @@ def apply_lowp_compute(model: nn.Module, lowp: LowpSpec, *, expert_weight_cachea
     if not lowp.enabled:
         return {"precision": "bf16", "moe_layers": 0, "dense_linears": 0, "kept_blocks": []}
     precision, quant_format = lowp.precision, LOWP_RECIPES[lowp.precision].quant_format
+    # The native kernels cast their activations themselves, padding K to the 128 tile.
+    fp8_activations = lowp.activation_quant == FP8_ACTIVATION_QUANT and not lowp.native
 
     backbone_prefix = text_backbone_prefix(model)
     block_indices = {
@@ -224,7 +264,9 @@ def apply_lowp_compute(model: nn.Module, lowp: LowpSpec, *, expert_weight_cachea
             if isinstance(module, EPMoELayerBase) and decoder_layer_index(name, backbone_prefix) not in kept:
                 moe_count += 1
                 if module.set_lowp_compute(lowp, weight_cacheable=expert_weight_cacheable):
-                    _verify_block_aligned_experts(name, module, precision, quant_format)
+                    _verify_block_aligned_experts(
+                        name, module, precision, quant_format, fp8_activations=fp8_activations
+                    )
                     grouped.append((name, module))
                 else:
                     loop_path_layers += 1
@@ -240,7 +282,7 @@ def apply_lowp_compute(model: nn.Module, lowp: LowpSpec, *, expert_weight_cachea
 
     dense_count = 0
     if lowp.apply_dense_mlp:
-        dense_count = _convert_dense_mlps(model, precision, quant_format, kept, backbone_prefix)
+        dense_count = _convert_dense_mlps(model, precision, quant_format, lowp.activation_quant, kept, backbone_prefix)
         if dense_count == 0:
             _warn_if_dense_mlp_unmatched(model, precision, backbone_prefix)
 
@@ -317,11 +359,12 @@ def apply_lowp_compute(model: nn.Module, lowp: LowpSpec, *, expert_weight_cachea
         model._lowp_finite_weight_hook = grouped[-1][1].register_forward_hook(verify)
 
     logger.info(
-        "Mixed-precision compute enabled: precision=%s backend=%s backward=%s | MoE layers=%d, dense MLP linears=%d, "
-        "blocks kept in bf16=%s (master weights remain bf16/fp32)",
+        "Mixed-precision compute enabled: precision=%s backend=%s backward=%s activations=%s | MoE layers=%d, dense MLP "
+        "linears=%d, blocks kept in bf16=%s (master weights remain bf16/fp32)",
         precision,
         lowp.backend,
         lowp.backward_precision,
+        lowp.activation_precision,
         moe_count,
         dense_count,
         sorted(kept),

@@ -16,7 +16,9 @@ import datasets
 import transformers
 from transformers import set_seed
 
-from halo.checkpoint.format import REFERENCE_CACHE_DIR_NAME, RUN_PLAN_FILE
+from halo.checkpoint.format import LOWP_TRAINING_FILE, REFERENCE_CACHE_DIR_NAME, RUN_PLAN_FILE
+from halo.checkpoint.lowp_record import read_lowp_record, reject_lowp_resume_mismatch
+from halo.checkpoint.parallel.reading import consensus_read
 from halo.checkpoint.parallel.resume_source import resolve_resume_checkpoint, resolve_resume_weights_source
 from halo.configs.parser import is_true_string
 from halo.data.pipeline.coordinated_map import ensure_cache_dir
@@ -153,8 +155,18 @@ def resume_checkpoint_from_config(training_config, *, overwrite_output_dir: bool
 def prepare_distributed_resume(
     training_config, model_config, parallelism_config, *, overwrite_output_dir: bool
 ) -> tuple[str | None, str]:
-    """COLLECTIVE: ``(resume_checkpoint, policy_weights_source)`` before the model loads."""
+    """COLLECTIVE: ``(resume_checkpoint, policy_weights_source)`` before the model loads. A resume under other
+    low-precision numerics than the checkpoint's is refused here, as an EP, CP or TP resume builds its model from the
+    checkpoint before the trainer's own check runs."""
     checkpoint = resume_checkpoint_from_config(training_config, overwrite_output_dir=overwrite_output_dir)
+    if checkpoint is not None:
+        record, _ = consensus_read(
+            os.path.join(checkpoint, LOWP_TRAINING_FILE),
+            read_lowp_record,
+            what=LOWP_TRAINING_FILE,
+            checkpoint=checkpoint,
+        )
+        reject_lowp_resume_mismatch(record, parallelism_config, checkpoint)
     weights_source = resolve_resume_weights_source(checkpoint, model_config, parallelism_config)
     return checkpoint, weights_source
 

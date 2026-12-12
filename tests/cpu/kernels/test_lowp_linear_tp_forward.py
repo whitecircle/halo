@@ -87,14 +87,14 @@ def test_convert_refuses_a_shadowing_instance_forward():
     x = torch.randn(4, WIDTH)
 
     with pytest.raises(TypeError, match="instance-level forward"):
-        LowPrecisionLinear.convert_(linear, "mxfp8")
+        LowPrecisionLinear.convert_(linear, "mxfp8", "mxfp8")
     assert type(linear) is nn.Linear, "a refused conversion must not half-retype the module"
 
     # Under the shadow a bare retype computes bf16.
     linear.__class__ = LowPrecisionLinear
     linear.quant_format = "mxfp8"
     assert torch.equal(linear(x), F.linear(x, linear.weight))
-    assert not torch.equal(linear(x), lowp_linear(x, linear.weight, quant_format="mxfp8"))
+    assert not torch.equal(linear(x), lowp_linear(x, linear.weight, quant_format="mxfp8", activation_quant="mxfp8"))
 
 
 def test_apply_refuses_a_shadow_it_cannot_reinstall():
@@ -129,7 +129,7 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
             # ``to_local()`` is differentiable, so a plain clone stays attached and accumulates a second time. On a
             # 1-rank mesh the shard is the full weight.
             weight = module.weight.to_local().detach()
-            expected = lowp_linear(x, weight, quant_format=quant_format)
+            expected = lowp_linear(x, weight, quant_format=quant_format, activation_quant=quant_format)
             assert not torch.equal(expected, F.linear(x, weight)), "premise: fake-quant changes the numerics"
 
             out = module(x)
@@ -140,7 +140,7 @@ def test_apply_reinstalls_the_tp_transforms_around_lowp_linear(precision):
 
             module(x).sum().backward()
             reference = weight.clone().requires_grad_()
-            lowp_linear(x, reference, quant_format=quant_format).sum().backward()
+            lowp_linear(x, reference, quant_format=quant_format, activation_quant=quant_format).sum().backward()
             assert isinstance(module.weight.grad, DTensor)
             assert torch.allclose(module.weight.grad.to_local(), reference.grad)
 
@@ -173,7 +173,7 @@ def test_the_refusal_guards_a_rowwise_matmul_that_fails(rank):
             torch.randn(4, MISALIGNED_INTERMEDIATE), weight.device_mesh, [Shard(-1)], src_data_rank=None
         )
         with pytest.raises(ValueError, match="not divisible by block_size 32"):
-            lowp_linear(x, weight, quant_format="mxfp8")
+            lowp_linear(x, weight, quant_format="mxfp8", activation_quant="mxfp8")
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -189,9 +189,10 @@ def test_apply_converts_rowwise_shards_its_format_blocks(intermediate, precision
         down_proj = model.layers[0].mlp.down_proj
         weight = down_proj.weight.to_local().detach()
         x = torch.randn(4, intermediate // 2)
+        fmt = LOWP_RECIPES[precision].quant_format
         with torch.no_grad():
             out = down_proj(x)
-        assert torch.equal(out, lowp_linear(x, weight, quant_format=LOWP_RECIPES[precision].quant_format))
+        assert torch.equal(out, lowp_linear(x, weight, quant_format=fmt, activation_quant=fmt))
 
 
 def test_apply_refuses_a_whole_axis_without_the_tp_remedy():
@@ -230,7 +231,9 @@ def test_lowp_linear_quantizes_dtensor_operands_shard_locally(quant_format):
         with fake_process_group_mesh(rank, tp_size) as mesh:
             x_shard = distribute_tensor(x_full, mesh, [Shard(-1)], src_data_rank=None)
             w_shard = distribute_tensor(w_full, mesh, [Shard(-1)], src_data_rank=None)
-            partial = lowp_linear(x_shard, w_shard, quant_format=quant_format).to_local()
+            partial = lowp_linear(
+                x_shard, w_shard, quant_format=quant_format, activation_quant=quant_format
+            ).to_local()
             expected = F.linear(
                 fake_quant(x_full, quant_format, axis=-1).chunk(tp_size, dim=-1)[rank],
                 fake_quant(w_full, quant_format, axis=-1).chunk(tp_size, dim=-1)[rank],
@@ -239,7 +242,7 @@ def test_lowp_linear_quantizes_dtensor_operands_shard_locally(quant_format):
 
             x_rep = distribute_tensor(x_full, mesh, [Replicate()], src_data_rank=None)
             w_rows = distribute_tensor(w_full, mesh, [Shard(0)], src_data_rank=None)
-            local = lowp_linear(x_rep, w_rows, quant_format=quant_format).to_local()
+            local = lowp_linear(x_rep, w_rows, quant_format=quant_format, activation_quant=quant_format).to_local()
             expected = F.linear(
                 fake_quant(x_full, quant_format, axis=-1),
                 fake_quant(w_full, quant_format, axis=-1).chunk(tp_size, dim=0)[rank],
