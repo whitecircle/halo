@@ -317,7 +317,8 @@ replay and the family's shared expert stay on Halo's path.
   Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch
   shorter than the budget pays for the whole of it, and a larger evaluation or precompute batch is paid on every
   training step (the config warns). A forward past the budget on any rank raises on every rank of the group, which
-  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. A packed GRPO micro-batch carries several rows, so a
+  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. Under
+  `HALO_EP_CAPACITY_DEDUP=0` the group agrees it in every MoE layer. A packed GRPO micro-batch carries several rows, so a
   `packed_microbatch_tokens` past the budget is refused at construction, and a round whose rows fit no
   `steps_per_generation` bins of the budget raises on every rank when it is planned. The loss forward of a slot
   carries its bin's rows only, so no bin within the budget passes it.
