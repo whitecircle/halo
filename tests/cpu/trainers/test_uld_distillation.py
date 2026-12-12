@@ -462,6 +462,7 @@ def test_the_gpu_rows_run_every_aligned_loss_on_both_paths_under_each_mode():
         argv = shlex.split(args)
         launched[argv[argv.index("--mode") + 1], "--chunked" in argv].append(argv[argv.index("--loss") + 1])
     modes = {mode for mode, _ in launched}
+    assert modes, "the ULD GPU row launches nothing"
     assert {key: sorted(losses) for key, losses in launched.items()} == {
         (mode, chunked): sorted(get_args(AlignedGroupDistillLoss)) for mode in modes for chunked in (False, True)
     }
