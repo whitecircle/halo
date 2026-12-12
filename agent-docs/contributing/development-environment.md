@@ -21,9 +21,10 @@ Python is pinned to 3.12 (`requires-python = ">=3.12,<3.13"`), the image's inter
 resolves `torch 2.11.0+cu130`, `transformers`, `trl`, `accelerate`, `peft`, `datasets`, `ray`, and
 `halo` editable, enough for Pylance across the tree.
 
-It does not resolve `flash_attn`, `deep_ep` or `deep_gemm`, which the `Dockerfile` installs outside
+It does not resolve `flash_attn`, `deep_ep`, `deep_gemm` or `mok`, which the `Dockerfile` installs outside
 `[project.dependencies]`. Blackwell takes FA2 from the NGC base and FA4 from a prebuilt wheel, Hopper
-source-builds FA2 and FA3, DeepEP is source-built in both, and DeepGEMM only in the Blackwell image.
+source-builds FA2 and FA3, DeepEP is source-built in both, and DeepGEMM and Mixture-of-Kittens only in the
+Blackwell image.
 Navigation elsewhere is unaffected because they are imported behind optional-dependency guards. vLLM
 and SGLang are never imported into the training env: each runs in its own container, reached over HTTP
 and the weight-sync clients (`halo/weight_sync/`).
@@ -96,6 +97,8 @@ and cache variables are cataloged in
 | `HF_TOKEN` | Gated HuggingFace model/dataset access | `.env` | — |
 | `AWS_DEFAULT_REGION` | Region for your S3 bucket / ECR registry | `.env` (commented out in the template: set it only with a value) | [AWS Auth](../infrastructure/aws-auth.md) |
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `BRAVE_API_KEY`, `KEENABLE_API_KEY` | External LLM + web-search backends | `.env` | [Native Tool-Use](../training-methods/async-grpo/environments/protocols/native-tool-use.md) |
+| `WHITECIRCLE_API_KEY` | White Circle policy reward terms | `.env` | [White Circle](../training-methods/grpo/rewards/whitecircle.md) |
+| `GITHUB_PERSONAL_ACCESS_TOKEN`, `SLACK_BOT_TOKEN`, `SLACK_TEAM_ID` | The `github` and `slack` MCP servers an MCP environment spawns | `.env` | [MCP](../training-methods/async-grpo/environments/protocols/mcp.md) |
 | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | Modal Sandboxes code-execution backend. `~/.modal.toml` holds the same credentials, and a container reads it only when the launch mounts it ([Modal credentials in Docker](../training-methods/async-grpo/environments/sandbox.md#modal)) | `.env` | [Code Execution Sandboxes](../training-methods/async-grpo/environments/sandbox.md#modal) |
 | `BASETEN_API_KEY` | Baseten Sandboxes code-execution backend | `.env` | [Code Execution Sandboxes](../training-methods/async-grpo/environments/sandbox.md#baseten-sandboxes) |
 | `DAYTONA_API_KEY`, `DAYTONA_API_URL`, `DAYTONA_TARGET` | Daytona Sandboxes code-execution backend (key; API URL and region, both optional) | `.env` | [Code Execution Sandboxes](../training-methods/async-grpo/environments/sandbox.md#daytona-sandboxes) |

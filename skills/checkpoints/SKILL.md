@@ -56,6 +56,7 @@ Read the script's `--help` before running it — don't guess the flags.
 | PP | per-stage parts + merged index under the hub's names, loadable and servable as the EP-gathered save | per-node output FS: each node holds its own stages' parts | use directly; per-node directories **`merge_pp_stages.py`** first |
 
 Other tools: `convert_to_bf16.py`, `quantize_to_lowp.py` (an artifact tool, not a speedup),
+`calibrate_lowp.py` (nvfp4's static input scales and an export's loss over fixed rows; no export reads them yet),
 `reset_sinks.py`, `unfuse_moe_experts.py` (only for a per-expert-only serving loader),
 `merge_models.py`, `reattach_vision_tower.py`, `export_engine_adapter.py` (a saved adapter as the directory a
 rollout engine loads by path, the serving route where no merge exists: Inkling 2) — what each does and refuses:

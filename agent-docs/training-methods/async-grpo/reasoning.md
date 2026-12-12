@@ -51,6 +51,7 @@ Each family's page says where its file renders otherwise than its hub template.
 | [Step-3.7 Flash](../../models/step3p7.md#rl-chat-template) | `step3p7/step3.7-reasoning-effort.jinja` | native: `Reasoning: <level>` | refused: always reasons |
 | [LFM-2 MoE](../../models/lfm2.md#rl-chat-template) | `lfm2/lfm2-reasoning-effort.jinja` | below | refused: never reasons |
 | [Ling 2.0](../../models/bailing.md#rl-chat-template) | `ling/ling-reasoning-effort.jinja` | below | refused: never reasons |
+| [Muse Glimmer](../../models/muse-glimmer.md#recipe-settings) | `muse-glimmer/muse-glimmer-reasoning-effort.jinja` | native: `Reasoning strength: <level>.` | refused: the level is its one reasoning switch |
 
 A run that carries no reasoning sets `rollout_chat_template_kwargs: {preserve_thinking: false}` on the files that
 otherwise render an empty block on a past turn (Qwen3.5, Qwen3.6, Qwen3.8, GLM-5.3, Laguna, Step-3.7): with reasoning

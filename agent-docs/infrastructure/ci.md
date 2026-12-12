@@ -47,7 +47,7 @@ setup), GitGuardian and CodeRabbit report on every PR from outside `.github/work
 
 Blocking is the `main` ruleset's **required status checks** (`ruff`, `actionlint`, `build`); a red check
 outside that set still lets a PR merge. `conventions` and `sensitive-label` block
-once a repo admin adds them to the set and creates the `sensitive` label.
+once a repo admin adds them to the set.
 
 `.pre-commit-config.yaml` mirrors the ruff gates on the host at commit time, plus whitespace fixers and
 a 1 MB file-size cap (optional: `pipx install pre-commit`, then `pre-commit install`).
@@ -108,27 +108,26 @@ still skip. A test that loads a new repo names it in `tests/common/models.py` so
 
 ## Release validation
 
-The scope Halo 1.2.0 is validated on:
+Halo 1.3.1 was validated with these runs, the GPU ones on 8× B300 machines:
 
-- **GPU:** 8× B300 machines: the core and pipeline tiers, both rollout-server tiers (vLLM 0.32.0,
-  SGLang 0.5.22) and the EP and CP bit-for-bit equivalence gates (`make verify-ep` / `make verify-cp`).
-- **Throughput band** (`make bench BAND=1`; [gates](../contributing/README.md#dev-loop)): on a second
-  B300 machine, 8 of 9 rows sat within band over three repeats, and no median moved more than 1.7% from the
-  [benchmark table](../optimization/throughput-benchmarks.md). FSDP2 read under on its mean, from a slow first
-  repeat on a cold node; its second and third repeats are within band.
-- **Multi-node:** two 8-GPU machines ran node-local `ep8` with DP through a per-node save, resume and
-  evaluation, cross-node `ep16` through a gathered save and reload, cross-node weight sync on both
-  engines, and the two PP recipes (training; the Qwen3-8B one also a per-node save, resume, merge
-  and load). The other multi-node shapes run as a two-node simulation on one host
-  ([Verified topologies](../parallelism/multi-node.md#verified-topologies)).
-- **Model size:** full-size checkpoints ran up to GLM-5.3-Flash (321B): `ep8` LoRA on one machine, `ep16` and
-  `pp2 × ep8` full fine-tunes on two 8-GPU machines. Also Qwen3.6-35B-A3B (`ep8`), Nemotron 3.5 Super VL at `ep8`
-  for 5 to 20 steps per recipe, a few full-depth `ep8` LoRA steps of Qwen3.8-Flash-Next, and Step-3.7 Flash as a weight
-  push at `ep2` and one expert-LoRA step at `ep4`. gpt-oss-120b and Qwen3.5-122B-A10B at `ep8` last ran on earlier code.
-- **Upgrades:** checkpoints written by 1.1.0 resume with the optimizer restored (step counters continue, every
-  second moment carries over, losses continue), and export and merge: FSDP2 full fine-tuning, LoRA adapters, EP
-  gathered saves, EP sharded saves after `merge_ep_shards.py`, and async GRPO whose prefetched rounds hold plain
-  prompts and answers.
+- **CPU tier:** 28,187 tests passed, 707 skipped and none failed on a release candidate.
+- **GPU core tier:** 473 one- and two-GPU launches passed on a release candidate's training image, and the 42
+  four-GPU launches on an earlier candidate.
+- **Other GPU rows:** 1,362 launches of `-m "gpu and not core"` on the released images, the rollout-server rows
+  against the vLLM 0.32.0 and SGLang 0.5.22 images included. All pass but the Step-3.7 vLLM weight-sync end-to-end
+  row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`), which holds one probe position to
+  0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and server image see the trainer and the
+  server up to 0.36 nats apart on identical weights
+  ([Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)).
+- **Throughput against 1.3.0:** Qwen3-8B FSDP2 runs within 0.2% a step, gpt-oss-20b EP8 0.4% slower and
+  Qwen3.5-35B-A3B EP8 about 2% slower, with the cause not found. These are 20-step launches on one machine, two to
+  four a side, with Transformers 5.26.0 installed over the 1.3.0 image.
+- **Full-size checkpoints:** the pages of the three families 1.3.1 adds give their runs on the released checkpoints:
+  [Qwen4-35B-A3B](../models/qwen4_exp.md#qwen4-35b-a3b), [Muse Glimmer 30B](../models/muse-glimmer.md#status) and
+  [Muse Spark Open](../models/muse-spark.md#measured-on-the-release).
+
+The runs on more than one machine are listed in
+[Verified topologies](../parallelism/multi-node.md#verified-topologies).
 
 ## Contribution gate
 

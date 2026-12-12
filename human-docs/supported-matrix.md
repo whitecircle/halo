@@ -233,10 +233,10 @@ advanced parallelism. What each family is for:
 | Model family | EP | ETP | CP | TP | PP | Notes |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | Qwen3 (dense) | — | — | Yes | Yes | Yes | reference dense family; PP refuses the tied 0.6B, 1.7B and 4B checkpoints |
-| Qwen3 MoE | Yes | Yes | Yes | Yes | Yes | broadest coverage; PP on tiny models and one 20-step Qwen3-30B-A3B run at `pp2` × `ep4`, with `moe_balancing: none` |
+| Qwen3 MoE | Yes | Yes | Yes | Yes | Yes | broadest coverage; PP on tiny models and one 20-step Qwen3-30B-A3B run at `pp2` × `ep4`, with `moe_balancing: none`; pure EP can run on Mixture-of-Kittens' kernels on B300 ([`moe_backend: mok`](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
 | Qwen3-VL (text) | — | — | Yes | No | No | CP on text rows only; SFT and SMPO refuse an image run under CP |
 | Qwen3.5 / Qwen3.6 / Qwen3.8-27B (dense) | — | — | Yes (CP2 SFT) | Yes | Yes | [Hybrid CP restrictions](../agent-docs/parallelism/context-parallelism.md#dense-hybrid-sft) ↗; the 9B image recipes train on plain FSDP with `flash_attention_2`; PP takes the text tower |
-| Qwen3.5 / Qwen3.6 MoE | Yes | Yes | No | Yes | Yes | TP up to 2; the MoE-VL checkpoints train with EP; PP takes the text tower, with `moe_balancing: none` |
+| Qwen3.5 / Qwen3.6 MoE | Yes | Yes | No | Yes | Yes | TP up to 2; the MoE-VL checkpoints train with EP; PP takes the text tower, with `moe_balancing: none`; pure EP can run on Mixture-of-Kittens' kernels on B300 ([`moe_backend: mok`](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
 | Qwen3-Next | Yes | Yes | No | No | No | tiny models only |
 | Qwen3.8-Flash-Next | Yes | Yes | No | No | Yes | experimental, text rows: EP8 ran the LoRA and full fine-tuning recipes on the whole text tower (14 steps each), PP ran the whole text tower for 13 steps with checkpointing on, the rest runs on tiny models; full fine-tuning or LoRA; PP takes the text tower, full fine-tuning with `moe_balancing: none`; the 95 GiB n-gram table stays in host memory; `expert_parallel_size: 1` loads about 235 GiB on every GPU ([details](../agent-docs/models/qwen4_exp.md) ↗) |
 | Qwen4-35B-A3B | Yes | Yes | No | No | Yes | experimental; text rows set `text_only_model: true` and `tokenizer_subfolder: tokenizer-compat`, and image rows train the whole model, with no PP ([image rows](../agent-docs/models/qwen4_exp.md#image-rows) ↗); EP8 ran the LoRA and full fine-tuning recipes on one node (30 steps each, with a resume) and the one-GPU LoRA recipe ran 10 steps, the rest runs on tiny models; ETP has run on tiny models only; PP takes the text tower, full fine-tuning with `moe_balancing: none`, on tiny models only; the 38 GiB n-gram table stays in host memory; a DPO or KTO reference, a distillation teacher and a KL reference load the whole model beside the policy, run on tiny models and, for DPO, at EP8 on the release; environment and online GRPO run against this repo's vLLM image, and environment GRPO against its SGLang image ([details](../agent-docs/models/qwen4_exp.md#qwen4-35b-a3b) ↗) |
@@ -272,7 +272,7 @@ mode: the [model pages](../agent-docs/models/README.md) ↗.
 | LoRA | supported except under TP, EP+TP, PP and hybrid CP; expert-projection adapters also refused when `expert_tensor_parallel_size > 1`. LoRA ran on release checkpoints for GPT-OSS 20B, Qwen3-30B, Qwen3-0.6B, Qwen3.6-35B-A3B, Ring-mini-linear-2.0, Gemma 4 26B, Nemotron 3.5 Super VL, GLM-5.3-Flash, Muse Glimmer 30B, Muse Spark Open (at EP8), Qwen4-35B-A3B and Inkling-2-Small (over its frozen quantized experts) and, for a few steps or one, Qwen3.8-Flash-Next and Step-3.7 Flash's experts. The other families' LoRA ran on tiny models. |
 | QLoRA | DDP, FSDP and non-hybrid CP only, with the 4-bit base replicated; ran on dense Qwen3 and on gpt-oss-20b with stock experts; rejected by both online RL methods and by offline GRPO under CP |
 | Adapter merge | `halo run merge-peft-adapters` writes a standalone checkpoint, native EP expert LoRA included (on GPT-OSS: a BF16 base); `merge_expert_lora_on_save: true` merges at save time instead. An adapter on Inkling 2's packed experts has no merged export; `halo run export-engine-adapter` writes a saved adapter as the directory a rollout server loads ([Checkpoints](checkpoints.md#serving-the-result)) |
-| FP8 / FP4 MoE QAT and export | experimental: simulated backend for QAT, `quantize-to-lowp` for export; `--export_format compressed-tensors` writes the layout vLLM 0.32.0's compressed-tensors loader reads, for dense models and MoE checkpoints that store one tensor per gated expert (fused-expert families and Nemotron-H's gateless experts are refused); `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, SFT only, no expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗) |
+| FP8 / FP4 MoE QAT and export | experimental: simulated backend for QAT, `quantize-to-lowp` for export; `--export_format compressed-tensors` writes the layout vLLM 0.32.0's compressed-tensors loader reads, for dense models and MoE checkpoints that store one tensor per gated expert (fused-expert families and Nemotron-H's gateless experts are refused); `lowp_backend: native` runs the MoE experts on DeepGEMM for `fp8` and `mxfp4`, SFT only, no expert TP, on a Blackwell image with DeepGEMM 2.8.2 ([Serving the export with vLLM](../agent-docs/optimization/low-precision-moe-kernels.md#serving-the-export-with-vllm) ↗); under `moe_backend: mok` it runs Mixture-of-Kittens' MXFP8 kernels instead, `fp8` forward and backward only ([Mixture-of-Kittens backend](../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend) ↗) |
 | FP8 rollouts (`rollout_weight_precision: fp8_block`) | online GRPO on vLLM and async GRPO on either engine, on Qwen3.5/3.6 MoE only; ran on Qwen3.5-35B-A3B; refused beside adapter sync and QLoRA ([FP8 rollouts](../agent-docs/infrastructure/rollout-servers.md#fp8-rollouts) ↗) |
 | Muon, FlashAdamW | supported optimizer options, except under PP |
 | HuggingFace, local and `s3://` datasets | supported; offline tokenize, pack and shard with `halo run prepare-dataset` |
@@ -286,17 +286,11 @@ What each mode writes, and which resumes are exact:
 
 ## Validation
 
-The GPU tests run on 8× B300 machines. Two 8-GPU machines ran node-local `ep8`
-with DP through a per-node save, resume and evaluation, cross-node `ep16` through
-a gathered save and reload, cross-node weight sync on both engines, and the two
-pipeline-parallel recipes, the Qwen3-8B one through a per-node save, resume and
-merge. At four GPUs a machine, two machines also ran an MTP head under node-local EP
-and plain FSDP2, and gpt-oss-20b at `ep2` with ETP4. The other multi-node shapes run
-as a two-node simulation on one host.
-Checkpoints written by Halo 1.1.0 resume and export; a sharded EP save needs
-`merge-ep-shards` first.
-The full scope: [Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗
-and [Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗.
+The GPU tests run on 8× B300 machines.
+[Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗ lists the runs
+the current release was validated with, and
+[Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗ the runs
+on more than one machine.
 
 ## Limits
 

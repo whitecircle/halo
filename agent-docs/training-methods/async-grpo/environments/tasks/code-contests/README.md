@@ -106,13 +106,19 @@ earlier turn's reasoning (`carry_reasoning` stays off): the notes carry what lat
 the empty think block (`preserve_thinking: false`, [RL chat template](../../../../../models/qwen3_5.md#rl-chat-template)),
 and the judge reads `notes-thinking.txt` as its context.
 
+`qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml` keeps the 35B recipe's economy on the dense Qwen3.8-27B,
+with its own [effort template](../../../reasoning.md#effort-templates), and sizes the run apart. Its
+`max_concurrent_rollouts: 16` runs a rank's 48 train rows 16 at a time, where the 35B recipe's 96 runs them at once,
+and its eval round is 16 rows a rank. Its packing bins hold 32,768 tokens, and its timeouts are
+`request_timeout: 2000` and `episode_timeout: 5400`.
+
 Every notes recipe grades with `stop_on_first_failure: true`, since grading a wrong program to the end would use the
 [grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`, which a
 slow but correct Python program on a large pool needs. Stages 2 and 3 of the no-thinking curriculum give medium and high
 effort 10 and 12 test runs (stage 1 gives both 8) and raise `max_turns` to 22.
 
 Every stage of the no-thinking curriculum samples at `rollout_temperature: 0.7`: a notes-SFT policy sampled at 1.0
-derails programs mid-line, and so does a policy trained at 0.7. Every stage, and the thinking notes recipe, runs 288
+derails programs mid-line, and so does a policy trained at 0.7. Every stage, and both thinking notes recipes, run 288
 episodes a step with `prefetch_depth: 2` on 96 Ray actors. Each actor is a process with its own sandbox gate, so the
 launch sets `HALO_SANDBOX_MAX_CONCURRENCY=1` and the host runs at most 96 jails
 ([Concurrency and sizing](../../sandbox.md#concurrency-and-sizing)).

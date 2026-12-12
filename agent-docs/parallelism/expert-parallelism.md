@@ -32,7 +32,7 @@ the gather and in `merge_ep_shards.py` alike. Callers reach the layers through `
 | Qwen3 MoE | `Qwen3MoeSparseMoeBlock` | `EPQwen3MoELayer` | [qwen3.md](../models/qwen3.md#qwen3-moe) |
 | Qwen3.5 / Qwen3.6 MoE | `Qwen3_5MoeSparseMoeBlock` | `EPQwen3_5MoELayer` | [qwen3_5.md](../models/qwen3_5.md) |
 | Qwen3-Next | `Qwen3NextSparseMoeBlock` | `EPQwen3NextMoELayer` (subclasses `EPQwen3_5MoELayer`) | [qwen3-next.md](../models/qwen3-next.md) |
-| Qwen3.8-Flash-Next | `Qwen4ExpTextSparseMoeBlock` | `EPQwen4ExpMoELayer` (subclasses `EPQwen3NextMoELayer`) | [qwen4_exp.md](../models/qwen4_exp.md) |
+| Qwen3.8-Flash-Next / Qwen4-35B-A3B | `Qwen4ExpTextSparseMoeBlock`, `Qwen4MoeTextSparseMoeBlock` (Qwen4) | `EPQwen4ExpMoELayer` (subclasses `EPQwen3NextMoELayer`) | [qwen4_exp.md](../models/qwen4_exp.md) |
 | GLM-4 MoE Lite | `Glm4MoeLiteMoE` | `EPGlm4MoELayer` | [glm4.md](../models/glm4.md) |
 | Laguna | `LagunaSparseMoeBlock` | `EPLagunaMoELayer` (subclasses `EPGlm4MoELayer`) | [laguna.md](../models/laguna.md) |
 | Inkling | `InklingMoE` | `EPInklingMoELayer` | [inkling.md](../models/inkling.md) |
@@ -68,9 +68,10 @@ explicit import of every family class.
 ### Per-family EP restrictions
 
 A family declares ten capabilities, nine on its `MoEFamilySpec` and one on its EP layer, all on by
-default; a family turning one off is the whole restriction. Every family absent from the table inherits the defaults and runs the full
-EP surface. The table is pinned against the specs and classes by
-`tests/cpu/parallelism/test_docs_limitation_tables.py`.
+default; a family turning one off is the whole restriction. Every family absent from the table inherits the
+defaults and runs the full EP surface but `moe_backend: mok`, which is off unless a family declares
+`supports_mok`, as Qwen3 MoE and Qwen3.5/3.6 MoE do ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
+The table is pinned against the specs and classes by `tests/cpu/parallelism/test_docs_limitation_tables.py`.
 
 | Family | Restricted capability | Declaration |
 |---|---|---|
@@ -189,12 +190,12 @@ The recipe pins the per-expert loop for its own ep16; at ep8 grouped GEMM is fas
 
 EP patching and gradient sync are automatic. Programmatically, pass
 `parallelism_config=ParallelismConfig(ep_size=8)`; `trainer.save_model()` gathers expert slices, and
-`trainer.cleanup_ep()` destroys DeepEP buffers before exit.
+`trainer.cleanup_ep()` destroys DeepEP buffers (MoK's workspaces under `moe_backend: mok`) before exit.
 
 ## Configuration
 
 The EP flags (`expert_parallel_size`, `ep_scope`, `nvlink_domain_size`, `use_grouped_gemm`,
-`ep_buffer_backend`, the `fp32_*` masters, `fp32_grad_reduce`) and their defaults:
+`ep_buffer_backend`, `moe_backend`, the `fp32_*` masters, `fp32_grad_reduce`) and their defaults:
 [Configuration reference → ParallelismConfig](../reference/configuration-reference.md#parallelismconfig);
 `save_sharded_ep`:
 [checkpoint flags](../reference/configuration-reference.md#model-checkpoint-and-from-scratch-flags).
@@ -294,8 +295,8 @@ replay and the family's shared expert stay on Halo's path.
   TP, expert TP, CP, PP, expert LoRA, `fp32_experts`, `use_grouped_gemm: false`, a non-default `ep_buffer_backend`,
   FSDP2-managed experts (`expert_parallel_size: 1` needs `fsdp_shard_ep1_experts: false`), a run that declares no
   token budget, online SDPG whose hint template inserts the answer, which no field bounds, and any low precision on
-  the experts but MoK's MXFP8 recipe below. Several EP groups in one NVLink
-  domain are refused as under DeepEP: no MoK test runs them, and the remedy is one group (`expert_parallel_size` at
+  the experts but MoK's MXFP8 recipe below. Several EP groups in the one NVLink domain of a single-domain job
+  are refused as under DeepEP: no MoK test runs them, and the remedy is one group (`expert_parallel_size` at
   the domain's size, or a job of that many GPUs).
 - **MXFP8.** `lowp_precision: fp8`, `lowp_backend: native`, `lowp_backward_precision: fp8` (and
   `lowp_apply_dense_mlp: false`) run MoK's MXFP8 kernels for the forward, dgrad and wgrad: e4m3 with an e8m0 scale per
@@ -317,7 +318,8 @@ replay and the family's shared expert stay on Halo's path.
   Padding rows carry zero router weight and move no output or gradient, but they are dispatched and computed: a batch
   shorter than the budget pays for the whole of it, and a larger evaluation or precompute batch is paid on every
   training step (the config warns). A forward past the budget on any rank raises on every rank of the group, which
-  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. A packed GRPO micro-batch carries several rows, so a
+  agrees the largest count once per forward; an unscheduled `evaluate()` on a larger batch is one. Under
+  `HALO_EP_CAPACITY_DEDUP=0` the group agrees it in every MoE layer. A packed GRPO micro-batch carries several rows, so a
   `packed_microbatch_tokens` past the budget is refused at construction, and a round whose rows fit no
   `steps_per_generation` bins of the budget raises on every rank when it is planned. The loss forward of a slot
   carries its bin's rows only, so no bin within the budget passes it.
@@ -330,20 +332,21 @@ replay and the family's shared expert stay on Halo's path.
 - **Costs Halo adds:** MoK always runs a shared expert, which Halo gives zero weights (about 1/top-k more expert FLOPs);
   in bf16 the expert banks are transposed to MoK's layout and back on every call
   (`halo/kernels/batched_transpose.py`), and under MXFP8 only the weight gradients transpose back, as each bank is
-  cast once per optimizer step.
-- **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. Its first forward runs one zero token
-  forward and backward through MoK before the `ep.mok` span, so the transposes compile and MoK's kernels load outside
-  it, and `cleanup_ep` releases MoK's workspaces.
+  cast once per optimizer step. MoK's backward returns every bank's weight gradient and Halo transposes each back on
+  every call, whether or not the bank trains, so frozen experts, as under attention-only LoRA, do not skip that work.
+- **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. It holds no parameter and MoK
+  computes from the layer's own expert banks, so saves, merges, weight sync and resume read the same tensors as on the
+  DeepEP path. Its first forward runs one zero token forward and backward through MoK before the `ep.mok` span, so the
+  transposes compile and MoK's kernels load outside it, and `cleanup_ep` releases MoK's workspaces.
 - **Communication SMs** each way follow the expert width (`_mok_config`): 48 up to an intermediate size of 1024, 42 up
   to 2048, 36 past it, as narrow experts are communication-bound. MoK's default 40/28 is 4-14% slower on B300.
 - **Measured** in Halo's EP4 layer on B300 (one MoE layer forward and backward, DeepEP bf16 as the baseline): MoK bf16 runs
   Qwen3-30B-A3B's experts at 0.81×, 0.90× and 0.98× DeepEP bf16 at 4,096, 8,192 and 16,384 tokens per GPU; on a Qwen3
   block at a gpt-oss-like (3072/3072, 32 experts) and DeepSeek-V3's shape it runs 0.78-0.87× and 0.61-0.82×.
+  These ratios leave out gradient checkpointing, whose recompute runs MoK's whole forward again, exchange included,
+  where DeepEP replays its dispatch and combine ([Gradient-checkpoint dispatch replay](#gradient-checkpoint-dispatch-replay)).
 - **Install.** The Blackwell image builds it at `f3a8bd2` for SM103 (`MOK_ARCH`, one arch per build), so `mok`
-  is refused on B200 (SM100). Its build refuses an nvcc that is not torch's CUDA (13.0)
-  while the image ships the 13.2 toolkit, so the Dockerfile installs the 13.0 compiler for that step and removes it
-  again; `--no-deps` keeps the locked NCCL, which pip would replace with torch's metadata pin and DeepEP's build does
-  not link against.
+  is refused on B200 (SM100) ([Docker](../infrastructure/docker.md#building)).
 
 ## Gradient synchronization
 
@@ -490,7 +493,9 @@ measurable on top of it on EP MoE ([torch.compile](../optimization/torch-compile
 Whichever kernel a family resolves, a layer with a real dispatch group (`ep_size > 1`) traces it on
 its first forward, before that forward's dispatch (`_warm_expert_kernels`): one grad-enabled
 pass with a backward and one under `no_grad`, outside inference mode, so a first forward under
-`torch.inference_mode()` still warms the backward kernels a later training forward runs.
+`torch.inference_mode()` still warms the backward kernels a later training forward runs. A layer under
+`moe_backend: mok` runs none of this warm-up and warms MoK's kernels instead
+([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
 
 Every grouped-GEMM path,
 at any `ep_size`, also runs the routing sort, forward and backward, at the layer's `top_k` and local expert count
@@ -500,7 +505,9 @@ size: the kernels take their row, block and slot counts with `do_not_specialize`
 binary per class of them (1, a multiple of 16, neither). The routing sort is the counting sort at every `ep_size`
 on CUDA, sized by the receive counts or, at `ep_size` 1, by every slot: the torch construction's argsort picks its
 kernels by the slot count. The weighted unpermute's backward takes its routing-weight-gradient switch the same way, so the one warm
-compile also serves routing weights that need no gradient.
+compile also serves routing weights that need no gradient. Under `lowp_backend: native` the warm-up also runs the
+padded sort, with the host readback an `ep_size` 1 layer sizes it by, and the permute's padded gather
+([Grouped GEMM](../optimization/grouped-gemm.md)).
 
 A first launch also loads its kernel (CUDA lazy loading).
 `index_select` takes a separate kernel for an index of up to 16 rows, so the routing sort's backward reads the
@@ -514,8 +521,10 @@ which follow the routing; the small tile serves 128 rows or fewer
 expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
-receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
-also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
+receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` the pass runs the FFN a third time, at 128
+rows per local expert, the last of them a padding row, in the layout the padded sort passes to the GEMMs
+(`seed_aligned_layout`). With `lowp_backward_precision: fp8` it also warms DeepGEMM's weight-gradient kernel for each
+trainable expert bank (`warm_fp8_wgrad`).
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.
@@ -692,8 +701,9 @@ each of them ([Per-family EP restrictions](#per-family-ep-restrictions)). Matrix
 restrictions. A `ep_group_size > 1` run on a dense model or a MoE with no family spec is refused at load,
 before the process groups (`reject_ep_without_family`), and one that still patches zero MoE layers raises.
 
-**Axis combinations.** EP composes with one of TP, CP, ETP or PP; the allowlist and the topology rules
-on top of it: [Supported combinations](README.md#supported-combinations).
+**Axis combinations.** EP composes with one of TP, CP, ETP or PP, and with none of them under
+`moe_backend: mok`; the allowlist and the topology rules on top of it:
+[Supported combinations](README.md#supported-combinations).
 
 **Kernel warm-up.** GptOss's expert-bias gradient is one cuBLAS GEMM contracting over the receive, whose kernel cuBLAS
 picks by the receive's length, so the [warm-up](#kernels) runs it at its own receive sizes only and a rank can still
@@ -727,7 +737,7 @@ the training scripts seed it. A Python-API run that seeds ranks differently trai
 | `use_liger_kernel` | supported. `swiglu`/`geglu` default off only for an **upstream** applier, whose expert-FFN swap the EP layers replace (an explicit `liger_kernel_config` request is honored but inert there). A toolkit spec patches the dense and shared-expert MLPs, which the EP layers adopt unchanged, so its fused GLU stays on. RMSNorm, RoPE and CE/FLCE are unaffected by EP | `halo/model_loading/liger/dispatch.py` |
 | `moe_balancing` | `aux_loss` is inert on families whose EP layer severs the aux path (warned); `bias_update` raises where nothing carries the bias, and also where the family has no checkpoint slot to export it (Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE — `bias_update_transient` is the trainer-only opt-in there, and its bias reaches no export); both bias modes are downgraded to `none` under on-policy weight-sync RL | `callbacks/balancing.py` |
 | `full_determinism` | supported within one NVLink domain ([Determinism](#determinism)); rejected for an EP group spanning domains | `parallelism_rules.py` |
-| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP | — |
+| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP, except that `moe_backend: mok` refuses every low-precision recipe on the experts but MXFP8 forward and backward ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | — (`_reject_mok` under `moe_backend: mok`) |
 
 ## Troubleshooting
 

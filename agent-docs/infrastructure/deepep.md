@@ -2,8 +2,9 @@
 
 DeepEP provides the all-to-all GPU kernels (dispatch and combine) for MoE Expert Parallelism. EP has no
 NCCL fallback: without DeepEP, `DeepEPDispatcher.__init__` raises an `ImportError` pointing here. Every
-other mode runs without it. The images ship it; this page is the from-source runbook and the runtime
-reference.
+other mode runs without it, and so does EP under
+[`moe_backend: mok`](../parallelism/expert-parallelism.md#mixture-of-kittens-backend), which builds no DeepEP
+dispatcher. The images ship it; this page is the from-source runbook and the runtime reference.
 
 The images pin DeepEP V2 at commit `af9a040`, built with `TORCH_CUDA_ARCH_LIST=9.0+PTX` on both. That
 list governs only the ahead-of-time `legacy` (V1) kernels in `deep_ep._C`. The `elastic` V2

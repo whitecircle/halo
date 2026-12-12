@@ -46,7 +46,7 @@ changes.
 |---|---|
 | `halo/distributed/{parallelism_config,parallelism_rules}.py` | `agent-docs/parallelism/*`, `agent-docs/reference/configuration-reference.md` |
 | `halo/distributed/expert_parallel/` | `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/parallelism/expert-tensor-parallelism.md`, `agent-docs/optimization/grouped-gemm.md`, `agent-docs/infrastructure/deepep.md`, `agent-docs/models/adding-a-model.md`, `agent-docs/reference/architecture.md` |
-| `halo/distributed/expert_parallel/mok.py`, `halo/kernels/batched_transpose.py` | `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/reference/configuration-reference.md` |
+| `halo/distributed/expert_parallel/mok.py`, `halo/kernels/batched_transpose.py` | `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `agent-docs/optimization/low-precision-moe-kernels.md`, `agent-docs/reference/scale-and-limitations.md` |
 | `halo/distributed/expert_parallel/deepep/`, `halo/distributed/rank_uniform_env.py` | `agent-docs/infrastructure/deepep.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/moe/expert_lora_spec.py` | `agent-docs/optimization/peft.md`, `agent-docs/models/adding-a-model.md` |
 | `halo/models/moe/expert_layout.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/models/adding-a-model.md` |
@@ -57,6 +57,7 @@ changes.
 | `halo/model_loading/parallel/lazy_plan.py`, `halo/model_loading/parallel/expert_fuser.py`, `halo/model_loading/parallel/ep.py`, `halo/model_loading/parallel/lazy_load.py`, `halo/models/gradient_checkpointing.py` | `agent-docs/parallelism/expert-parallelism.md` |
 | `halo/model_loading/parallel/pp.py` | `agent-docs/parallelism/pipeline-parallelism.md` |
 | `halo/model_loading/parallel/keyed_init.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/optimization/mtp-heads.md` |
+| `halo/model_loading/parallel/sharded_init.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/parallelism/expert-tensor-parallelism.md` |
 | `halo/distributed/{group_layout,mesh}.py` | `agent-docs/parallelism/multi-node.md`, `agent-docs/parallelism/data-parallelism.md`, `agent-docs/reference/architecture.md` |
 | `halo/subclass_registry.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/reference/architecture.md` |
 | `halo/weight_sync/transport/nccl_library.py` | `agent-docs/infrastructure/docker.md`, `agent-docs/infrastructure/rollout-servers.md` |
@@ -277,7 +278,7 @@ changes.
 | `scripts/after_training/export_engine_adapter.py`, `halo/entrypoints/engine_adapter_export.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/models/inkling2.md`, `agent-docs/infrastructure/rollout-servers.md`, `human-docs/checkpoints.md` |
 | `scripts/after_training/merge_pp_stages.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/pipeline-parallelism.md` |
 | `scripts/after_training/quantize_to_lowp.py`, `halo/checkpoint/tools/lowp_export.py`, `halo/checkpoint/tools/compressed_tensors_layout.py` | `agent-docs/optimization/low-precision-moe-kernels.md` |
-| `scripts/after_training/calibrate_lowp.py`, `halo/entrypoints/lowp_calibration.py`, `halo/checkpoint/tools/lowp_calibration.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Calibrating nvfp4 input scales), `agent-docs/reference/scripts-reference.md` |
+| `scripts/after_training/calibrate_lowp.py`, `halo/entrypoints/lowp_calibration.py`, `halo/checkpoint/tools/lowp_calibration.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Calibrating nvfp4 input scales), `agent-docs/reference/scripts-reference.md`; its fields also `agent-docs/reference/configuration-reference.md` (CalibrationArguments) |
 | `scripts/after_training/convert_to_bf16.py`, `halo/checkpoint/tools/bf16_conversion.py` | `agent-docs/reference/scripts-reference.md`, `agent-docs/reference/checkpoints.md` |
 | `scripts/after_training/merge_models.py`, `halo/checkpoint/tools/model_merge.py` | `agent-docs/reference/model-merging.md`, `agent-docs/reference/scripts-reference.md` |
 | `Dockerfile*`, `docker-compose*`, `docker/*/verify_*.py`, `docker/sglang/patches/` | `agent-docs/infrastructure/docker.md`; `Dockerfile.vllm`/`Dockerfile.sglang` + their compose files and server patches also `agent-docs/infrastructure/rollout-servers.md` |

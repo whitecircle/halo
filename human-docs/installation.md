@@ -82,8 +82,12 @@ To build from source (no token or registry login):
 make build-blackwell     # or: make build-hopper
 ```
 
-The first build is slow: DeepEP, DeepGEMM (Blackwell) and Flash Attention
-(Hopper) compile from source.
+The first build is slow: DeepEP compiles from source in both images, DeepGEMM
+and Mixture-of-Kittens in the Blackwell one and Flash Attention in the Hopper one.
+Mixture-of-Kittens, the kernels
+behind `moe_backend: mok`, is not in the published images of 1.3.1 and earlier,
+and it is built for B300 alone, so that setting needs B300 GPUs and an image you
+built yourself.
 
 ## 3. Create a `.env` file
 
