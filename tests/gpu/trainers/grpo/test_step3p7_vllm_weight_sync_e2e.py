@@ -61,7 +61,8 @@ MATCH_TOL = 0.06
 # A push that misses a group leaves the whole of the trainer's move between the two stacks, and one that misses part of
 # it leaves that part. A landed push leaves only the stacks' bf16 gap, which grows as the perturbations widen the
 # logits, so it is bounded as a share of the move rather than in nats. The early layers carry most of the move, so a
-# miss confined to the last layer stays under the share; the push-exact rows' --reach checks each pushed name.
+# miss of a few late-layer tensors (one projection of the last two layers, the last layer's norms or one of its
+# experts) can stay under the share.
 MAX_UNCARRIED = 0.25
 NOISE_STD = 0.05
 # The attention norms' weights are offsets from 1, which a 0.05 draw moves too little to clear that gap.
