@@ -142,15 +142,12 @@ def pad_routing_groups(
     offs: torch.Tensor,
     inv_map: torch.Tensor,
     align: int,
-    counts: tuple[int, ...] | None,
+    counts: tuple[int, ...],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The padded layout the counting sort places, built in torch from an unpadded sort's outputs: each expert's group
     zero-padded to a multiple of ``align`` rows, a padding row holding token -1, weight 0 and expert -1, ``offs`` the
     padded group ends and ``inv_map`` pointing each slot at its padded row, the padded row count as its sentinel.
-    ``counts`` (host-side) sizes the output; None reads the group ends back."""
-    if counts is None:
-        ends = offs.tolist()
-        counts = tuple(b - a for a, b in zip([0, *ends[:-1]], ends, strict=True))
+    ``counts`` (host-side) sizes the output."""
     segments = [-(-c // align) * align for c in counts]
     rows = sum(segments)
     n_sorted = sorted_token_idx.shape[0]
@@ -182,8 +179,8 @@ def padded_argsort(experts, weights, local_experts, counts):
 
 def counting_sort_mismatches(device) -> list[str]:
     """Every :data:`CASES` output and gradient where the counting sort differs from torch's, unpadded and with each
-    group padded to :data:`GROUP_ROW_ALIGN` rows (a receive with counts; at ``ep_size`` 1 the padding follows the sort), and
-    each case that exercised less than it claims."""
+    group padded to :data:`GROUP_ROW_ALIGN` rows (a receive with counts), and each case that exercised less than it
+    claims."""
     findings = []
     for index, case in enumerate(CASES):
         inputs = receive(case, device, seed=index)

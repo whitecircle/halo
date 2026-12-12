@@ -40,14 +40,13 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("host_counts", [True, False], ids=["ep_counts", "ep1_readback"])
 @pytest.mark.parametrize("case", CASES)
-def test_each_slot_keeps_its_token_weight_and_expert_at_its_padded_row(case, host_counts):
+def test_each_slot_keeps_its_token_weight_and_expert_at_its_padded_row(case):
     counts = CASES[case]
     experts, weights = _routing(counts, top_k=4, seed=0)
     routing = sort_routing_by_expert(experts, weights, LOCAL, counts)
     idx, w, eids, offs, inv = routing
-    p_idx, p_w, p_eids, p_offs, p_inv = pad_routing_groups(*routing, GROUP_ROW_ALIGN, counts if host_counts else None)
+    p_idx, p_w, p_eids, p_offs, p_inv = pad_routing_groups(*routing, GROUP_ROW_ALIGN, counts)
 
     segments = [-(-c // GROUP_ROW_ALIGN) * GROUP_ROW_ALIGN for c in counts]
     assert p_offs.tolist() == torch.tensor(segments).cumsum(0).tolist()
