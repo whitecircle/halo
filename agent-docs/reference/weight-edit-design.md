@@ -65,3 +65,9 @@ raises.
 - Saving the edited adapters, a held-out set, resume, a config class, a launch script and an example YAML.
 - Distributed runs: no `torchrun`, no FSDP2, EP, TP, CP or PP, and no collective.
 - The stock `Trainer` constructor and training arguments.
+
+## Version three
+
+V3 keeps this hill climb, proves the loop on stand-in tensors, then runs a real model and writes an adapter a later
+run can load. The work, the verdict on each item in the out-of-scope list, and the choices still open are in
+[Weight-edit V3 scope](weight-edit-v3-scope.md).
