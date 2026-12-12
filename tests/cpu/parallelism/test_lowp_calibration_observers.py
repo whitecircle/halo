@@ -1,8 +1,8 @@
 """halo/entrypoints/lowp_calibration.py: the observers a pass attaches to an EP layer's grouped projections, for each
-way a family stores them, and to a low-precision linear, what a rank's statistics look like at their global expert
-indices, and the refusals. The EP layers are real ones over stubbed groups, their grouped GEMM a per-group matmul so
-the grouped path runs on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce on two gloo ranks,
-and the pass itself over a stub trainer."""
+way a family stores them, to a low-precision linear and to a tiny model's shared expert, what a rank's statistics look
+like at their global expert indices, and the refusals. The EP layers are real ones over stubbed groups, their grouped
+GEMM a per-group matmul on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce and a missing
+baseline on two gloo ranks, and the pass itself over a stub trainer."""
 
 import logging
 from contextlib import contextmanager
@@ -32,6 +32,8 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.entrypoints import lowp_calibration
 from halo.entrypoints.lowp_calibration import (
     _LABEL_FIELDS,
@@ -46,6 +48,7 @@ from halo.entrypoints.lowp_calibration import (
 )
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LowpSpec
+from halo.model_loading.parallel.lowp_compute import apply_lowp_compute
 from scripts.after_training import calibrate_lowp
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.gloo import run_gloo_ranks
@@ -55,6 +58,8 @@ from tests.common.models import (
     TINY_QWEN3_MOE_CONFIG,
     TINY_QWEN35_MOE_CONFIG,
 )
+from tests.common.parallelism import single_process_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 EXPERTS = TINY_QWEN3_MOE_CONFIG["num_experts"]
 HIDDEN = TINY_QWEN3_MOE_CONFIG["hidden_size"]
@@ -226,6 +231,34 @@ def test_the_per_expert_loop_refuses_an_observer():
     with pytest.raises(ValueError, match="per-expert loop"):
         layer.set_expert_input_observer(lambda *_: None)
     layer.set_expert_input_observer(None)
+
+
+def test_an_ep_layers_shared_expert_sees_each_token_once():
+    """A real model's EP layer runs its shared expert beside the routed dispatch, its projections dense sites: each
+    sees every token of the layer's input once, the gate and up projections that input itself. The experts take the
+    per-expert loop here, which observes no expert site."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_5_moe_text"]).eval()
+    apply_ep_layers(model, single_process_ep_config())
+    apply_lowp_compute(model, LowpSpec(precision="fp4"), expert_weight_cacheable=False)
+    layers = named_ep_layers(model)
+    assert layers, "the EP patch wrapped no MoE block"
+    layer_inputs = {}
+    for path, layer in layers:
+        layer.register_forward_pre_hook(lambda _module, args, path=path: layer_inputs.setdefault(path, args[0]))
+    input_ids = torch.randint(
+        0, TINY_QWEN35_MOE_CONFIG["vocab_size"], (2, 8), generator=torch.Generator().manual_seed(0)
+    )
+    with observed_inputs(model) as observed, torch.no_grad():
+        model(input_ids=input_ids, use_cache=False)
+        sites = {name: (kind, amax, count) for name, kind, amax, count in observed._local_sites(CPU)}
+    for path, _ in layers:
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            kind, _, count = sites[f"{path}.shared_expert.{projection}"]
+            assert kind == DENSE_SITE and count.tolist() == [input_ids.numel()], (path, projection)
+        layer_amax = layer_inputs[path].abs().max().float().item()
+        for projection in ("gate_proj", "up_proj"):
+            assert sites[f"{path}.shared_expert.{projection}"][1].tolist() == [layer_amax], (path, projection)
 
 
 @dataclass
