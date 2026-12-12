@@ -2931,6 +2931,12 @@ MANIFEST: dict[str, TestSpec] = {
                 nproc=4,
                 markers=("gpu", "full", "4gpu", "ep", "etp", "moe", "qwen3", "glm4"),
             ),
+            # The head's MoE layer on MoK, as the trunk's.
+            Row(
+                "--family qwen3_5_moe_text --mode mok --gc",
+                nproc=4,
+                markers=("gpu", "full", "4gpu", "ep", "moe", "qwen3"),
+            ),
         ),
         timeout=900,
     ),

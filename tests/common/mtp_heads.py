@@ -45,6 +45,7 @@ MTP_TINY_FAMILIES = {
 }
 # The GPU rows' shard layouts, each with the ranks it runs on. ``fsdp`` leaves a MoE's experts as its class builds them,
 # ``fsdp_zero3`` and ``ep1`` take the EP layer at one rank per group, and all three hold every parameter as a DTensor.
+# ``mok`` declares one row of 512 tokens, MoK's smallest buffer, which holds any row the scripts train.
 MTP_GPU_MODES: dict[str, tuple[dict, int]] = {
     "single": ({}, 1),
     "fsdp": ({"use_grouped_gemm": False}, 2),
@@ -60,6 +61,7 @@ MTP_GPU_MODES: dict[str, tuple[dict, int]] = {
     "ep1": ({}, 2),
     "ep1_ignored": ({"fsdp_shard_ep1_experts": False}, 2),
     "ep1_fp32_router": ({"ep_fp32_router": True}, 2),
+    "mok": ({"ep_size": 4, "moe_backend": "mok", "ep_rows_per_device": 1, "ep_declared_max_length": 512}, 4),
 }
 # The CPU named in place of the GPU: the loader's device map and a frozen model's (an image run's teacher takes the
 # local rank), the process group's backend and the shard mesh. The one script serves one process and gloo ranks.
