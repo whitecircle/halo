@@ -41,6 +41,7 @@ from halo.trainers.grpo.rounds.packed_rules import reject_undispatchable_budget,
 from halo.trainers.preference.dpo import DistributedDPOTrainer
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.gloo import run_gloo_ranks
+from tests.common.mok_runs import MOK_MXFP8
 from tests.common.parallelism import create_config
 
 BUDGET = {"ep_rows_per_device": 2, "ep_declared_max_length": 4096}
@@ -59,16 +60,13 @@ def _mok(**kw):
     return create_config(moe_backend="mok", **{"world_size": 4, "gpus_per_node": 4, "ep_size": 4, **BUDGET, **kw})
 
 
-MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8", apply_dense_mlp=False)
-
-
 @pytest.mark.parametrize(
     "overrides",
     [{}, {"ep_size": 1, "fsdp_shard_ep1_experts": False}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
 )
 @pytest.mark.parametrize(
     "lowp",
-    [LowpSpec(), MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
+    [LowpSpec(), MOK_MXFP8, LowpSpec(precision="fp8", apply_moe_experts=False)],
     ids=["bf16", "mxfp8", "simulated_on_the_dense_mlps_alone"],
 )
 def test_pure_node_local_ep_with_a_budget_is_accepted(overrides, lowp):
@@ -197,9 +195,10 @@ def mok_import():
     mok._mok.cache_clear()
 
 
-def test_an_absent_package_reads_as_unavailable(mok_import):
+def test_an_absent_package_is_refused_as_not_installed(mok_import):
     sys.modules["mok"] = None  # the import system's marker for a module that is not there
-    assert not mok.is_mok_available()
+    with pytest.raises(RuntimeError, match="needs the mok package"):
+        mok.require_mok()
 
 
 def test_an_installed_package_that_does_not_import_raises(mok_import):
@@ -208,7 +207,7 @@ def test_an_installed_package_that_does_not_import_raises(mok_import):
     package.__path__ = []  # installed, with a ``functional`` that fails to import
     sys.modules["mok"] = package
     with pytest.raises(ImportError):
-        mok.is_mok_available()
+        mok.require_mok()
 
 
 def test_a_gpu_the_image_does_not_build_mok_for_is_refused(mok_import, monkeypatch):
@@ -380,8 +379,10 @@ def test_an_eval_batch_no_larger_than_the_training_one_warns_nothing(caplog):
     assert not caplog.records
 
 
-def _qwen3_block(intermediate: int) -> nn.Module:
-    return Qwen3MoeSparseMoeBlock(Qwen3MoeConfig(hidden_size=256, moe_intermediate_size=intermediate, num_experts=4))
+def _qwen3_block(intermediate: int, *, hidden: int = 256, hidden_act: str = "silu") -> nn.Module:
+    return Qwen3MoeSparseMoeBlock(
+        Qwen3MoeConfig(hidden_size=hidden, moe_intermediate_size=intermediate, num_experts=4, hidden_act=hidden_act)
+    )
 
 
 def _gpt_oss_block() -> nn.Module:
@@ -403,8 +404,10 @@ def test_a_supported_block_builds(monkeypatch):
     [
         (EPGptOssMoELayer, _gpt_oss_block, "EPGptOssMoELayer's family does not declare supports_mok"),
         (EPQwen3MoELayer, lambda: _qwen3_block(192), "intermediate 192 not multiples of 256"),
+        (EPQwen3MoELayer, lambda: _qwen3_block(256, hidden=192), "hidden 192 / intermediate 256 not multiples of 256"),
+        (EPQwen3MoELayer, lambda: _qwen3_block(256, hidden_act="gelu"), "activation GELUActivation is not SiLU"),
     ],
-    ids=["biased-clamped-experts", "misaligned-intermediate"],
+    ids=["biased-clamped-experts", "misaligned-intermediate", "misaligned-hidden", "gelu-experts"],
 )
 def test_experts_mok_would_compute_wrong_are_refused_at_build(monkeypatch, layer_cls, block, message):
     with pytest.raises(ValueError, match=message):
@@ -454,7 +457,7 @@ def test_mxfp8_under_mok_needs_no_deep_gemm(monkeypatch):
     """MoK's own kernels run the native recipe; the DeepGEMM gate is for the DeepEP path."""
     monkeypatch.setattr(deepgemm, "_deep_gemm", lambda: None)
     layer = _build(EPQwen3MoELayer, _qwen3_block(256), monkeypatch)
-    assert layer.set_lowp_compute(MXFP8, weight_cacheable=True) and layer._lowp is MXFP8
+    assert layer.set_lowp_compute(MOK_MXFP8, weight_cacheable=True) and layer._lowp is MOK_MXFP8
 
 
 def test_the_mxfp8_cast_is_redone_after_a_write_to_a_bank_and_only_then(monkeypatch):
@@ -709,6 +712,7 @@ def test_every_rank_raises_when_one_ranks_forward_passes_the_capacity():
 
 
 def _first_layer_forward_on_rank(rank: int) -> None:
+    torch.cuda.is_available = lambda: False  # the rank's own no_visible_gpu: a spawned process misses the fixture
     mok._mok = object
     mok._MoKFn.apply = lambda x, *args: x
     layer = stubbed_rank_ep_layer(EPQwen3MoELayer, _qwen3_block(256), 2, 2, rank, grouped=True, moe_backend="mok")
@@ -751,7 +755,7 @@ def test_the_warm_up_launches_the_recipe_the_run_trains(monkeypatch, mxfp8):
     assert launched == [mxfp8]
 
 
-@pytest.mark.parametrize("lowp", [None, MXFP8], ids=["bf16", "mxfp8"])
+@pytest.mark.parametrize("lowp", [None, MOK_MXFP8], ids=["bf16", "mxfp8"])
 def test_a_layers_forward_launches_its_recipe_in_the_warm_up_and_the_run(monkeypatch, lowp):
     """The layer reads the recipe off its low-precision spec and hands it to the warm-up and to the forward, which
     passes it past its capacity check to the kernels."""

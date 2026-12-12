@@ -223,6 +223,9 @@ are enforced by `tests/cpu/conventions/`.
 - A gloo group a test destroys is freed in the test's own process. `tests/cpu/conftest.py` collects garbage
   after any test that leaves more gloo work-loop threads than it started with: a forked `datasets` map worker that
   freed such a group would hang in its destructor.
+- A test leaves its worker no child subreaper. A CPU launch of the reference driver makes its process one for
+  good, so `tests/cpu/benchmarks/conftest.py` puts the flag back after each test there: a bubblewrap run keeps a
+  flag its process already holds, and a later sandbox test in that worker would find it set.
 - An oracle a test loads itself is finalized as production loads are. `finalize_loaded_model` runs once its
   weights sit on their device: transformers 5 leaves a remote-code family's rotary table as uninitialized memory,
   and a bare oracle reads that noise as the parallel run's error. `tests/cpu/model_loading/test_load_finalization.py`

@@ -1,17 +1,21 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and Mini's
+message read run inside the looped layer that takes it."""
 
 from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -31,6 +35,17 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+
+@dataclass(frozen=True)
+class _PendingMessages:
+    """A later pass's message read for one looped layer, not yet run: ``read(block_states, partial_block_states,
+    queries)``."""
+
+    read: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+    block_states: torch.Tensor
+    partial_block_states: torch.Tensor
+    queries: torch.Tensor
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -77,17 +92,59 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
-def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+def _message_read(self, block_states, partial_block_states, queries):
+    """A looped layer's four ``queries`` (query, key, value, MLP) attend over the previous pass's block states, as
+    :func:`_block_attention_residual_forward`."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
-    queries = self.query[loop_layer_idx].float()
+    queries = queries.float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
+    """Inkling-2-Mini's messages, read as matmuls. Upstream hands them to the attention interface, which under
+    ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    return _message_read(self, block_states, partial_block_states, self.query[loop_layer_idx])
+
+
+def _deferred_message_read_forward(self, block_states, partial_block_states, loop_layer_idx):
+    """With gradient enabled, the read unrun, for the looped layer to run inside its own checkpoint: run here, outside
+    every checkpoint, it keeps its fp32 block stack, the stack's norm and four fp32 messages for the backward at each
+    looped layer of every later pass. Without gradient, the messages."""
+    if not torch.is_grad_enabled():
+        return _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx)
+    # Indexed inside this module's call, where anything scoped to the call reaches the parameter: PEFT's adapter on
+    # ``query`` applies only for the length of it.
+    queries = self.query[loop_layer_idx]
+    return _PendingMessages(functools.partial(_message_read, self), block_states, partial_block_states, queries)
+
+
+def _looped_layer_call(self, *args, **kwargs):
+    """A looped layer handed :class:`_PendingMessages` takes the read's three inputs as positional arguments in its
+    place: a reentrant checkpoint returns gradients to its positional tensors only, none to a tensor inside an
+    object."""
+    if len(args) > 2 and isinstance(args[2], _PendingMessages):
+        pending = args[2]
+        args = (*args[:2], pending.block_states, pending.partial_block_states, pending.queries, *args[3:])
+        kwargs["message_read"] = pending.read
+    return GradientCheckpointingLayer.__call__(self, *args, **kwargs)
+
+
+def _looped_layer_forward(upstream):
+    """Runs the message read :func:`_looped_layer_call` passes in, inside the checkpoint around this forward, so the
+    checkpoint keeps the read's three inputs and the backward recomputes the read with the layer."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, block_states, *args, message_read=None, **kwargs):
+        if message_read is not None:
+            previous_block_states, previous_hidden_states, queries, *args = args
+            args = (message_read(previous_block_states, previous_hidden_states, queries), *args)
+        return upstream(self, hidden_states, block_states, *args, **kwargs)
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -328,24 +385,48 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
+    looped_layers = tuple(
+        getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
+        for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer")
+    )
+    # Keyed on the looped layers, whose forward a second run would wrap again.
+    if looped_layers[0].__call__ is _looped_layer_call:
+        return
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
-    if message_residual.forward is not _message_attention_residual_forward:
+    verify_upstream_parameters(
+        message_residual.forward,
+        ("self", "block_states", "partial_block_states", "loop_layer_idx"),
+        "_message_attention_residual_forward",
+    )
+    verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
+    for layer in looped_layers:
         verify_upstream_parameters(
-            message_residual.forward,
-            ("self", "block_states", "partial_block_states", "loop_layer_idx"),
-            "_message_attention_residual_forward",
+            layer.forward,
+            (
+                "self",
+                "hidden_states",
+                "block_states",
+                "messages",
+                "attention_mask",
+                "relative_distance",
+                "conv_mask",
+                "cache",
+                "cache_offset",
+                "kwargs",
+            ),
+            "_looped_layer_forward",
         )
-        verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
     _patch_module(
         inkling2_loop_modeling,
         "Inkling2Loop",
         ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
     )
-    if message_residual.forward is not _message_attention_residual_forward:
-        patch_layer_forward(message_residual, _message_attention_residual_forward)
-        patch_layer_forward(message_gate, _message_gate_forward)
-    # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
-    # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
-    for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
-        setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    patch_layer_forward(message_residual, _deferred_message_read_forward)
+    patch_layer_forward(message_gate, _message_gate_forward)
+    for layer in looped_layers:
+        patch_layer_forward(layer, _looped_layer_forward(layer.forward))
+        layer.__call__ = _looped_layer_call
+        # A forward without gradient hands each looped layer of a later pass its messages as an fp32 positional input,
+        # which one process keeps fp32. The FSDP2 wrap's forward-input cast would round them to the run dtype.
+        setattr(layer, FP32_INTERLAYER_RESIDUAL_ATTR, True)

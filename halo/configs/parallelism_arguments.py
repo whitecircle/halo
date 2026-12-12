@@ -124,7 +124,8 @@ class ParallelismArguments(ValidatedConfig):
         default=LowpSpec.backward_precision,
         metadata={
             "help": "Precision of the expert backward GEMMs (dgrad and wgrad): 'bf16' or 'fp8' (e4m3, the gradient "
-            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only)."
+            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only). Under "
+            "moe_backend 'mok', 'fp8' is MoK's MXFP8 backward (e4m3 with an e8m0 scale per 32 elements)."
         },
     )
     lowp_apply_dense_mlp: bool = field(
@@ -450,9 +451,15 @@ def parallelism_config_from_args(
     if not trainer_cls.SUPPORTS_LOWP_PRECISION:
         _reject_unsupported_lowp(lowp, trainer_cls)
     elif lowp.native and not trainer_cls.SUPPORTS_NATIVE_LOWP:
+        # MoK's one low-precision recipe is the native one, so the simulated backend is no remedy there.
+        kernels, remedy = (
+            ("MoK's MXFP8 kernels", "Remove the lowp_* settings to train MoK's bf16 kernels")
+            if dist_args.moe_backend == "mok"
+            else ("DeepGEMM's kernels", "Set lowp_backend='simulated'")
+        )
         raise ValueError(
-            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on DeepGEMM's "
-            "kernels. Set lowp_backend='simulated', or train with the SFT script."
+            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on {kernels}. "
+            f"{remedy}, or train with the SFT script."
         )
 
     # Only SFT threads init_from_scratch into the loader; elsewhere the run would fine-tune pretrained weights.

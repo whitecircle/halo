@@ -1,7 +1,7 @@
 """The DPO / KTO ``precompute_ref_log_probs`` resume body. A Path-B resume builds the policy from the checkpoint first,
 so TRL's sweep would score trained weights and zero every log-ratio; checkpoints carry the untrained columns
 (``reference_logps.pt``) instead. A control not told the checkpoint must rederive different columns; a missing
-sidecar must refuse."""
+sidecar must refuse. The ``mok`` layout sizes MoK's buffers from the trainer's config as the entry scripts do."""
 
 import argparse
 import math
@@ -16,6 +16,7 @@ from transformers import AutoTokenizer
 
 from halo.checkpoint.format import REFERENCE_LOGPS_FILE
 from halo.checkpoint.parallel.resume_source import resolve_resume_weights_source
+from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.consensus import barrier_on_exit
@@ -25,6 +26,7 @@ from tests.common.distributed import shared_scratch_dir
 from tests.common.dp_layout import dp_layout_checks, probe_forward
 from tests.common.memory import cleanup_memory, finish_phase
 from tests.common.models import QWEN3_0_6B
+from tests.common.mok_runs import MOK_TINY_OVERRIDES, MoKLaunches
 from tests.common.preference_precompute import TRAINERS, column
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, shared_tiny_family_checkpoint
@@ -46,6 +48,7 @@ MODES = {
     "ep2dp2": (4, {"ep_size": 2}),
     "ep2x2dom": (4, {"ep_size": 2, "gpus_per_node": 2}),
     "tp2dp2": (4, {"tp_size": 2}),
+    "mok": (4, {"ep_size": 4, "moe_backend": "mok"}),
 }
 DENSE = "dense"
 # KTO's own loss computes a KL term from mismatched completions; ``apo_zero_unpaired`` has none.
@@ -180,12 +183,18 @@ def run_precompute_resume(
     if chunked_dpo and (kind != "dpo" or peft or (family, mode) not in ((DENSE, "dp2"), ("qwen3_moe", "ep2"))):
         raise ValueError("The bounded DPO lifecycle rows cover dense DP2 and Qwen3-MoE EP2, without adapters.")
     tiny = TINY_DENSE_FAMILY if family == DENSE else TINY_MOE_FAMILIES[family]
+    mok = config_fields(mode).get("moe_backend") == "mok"
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     label = f"{kind}_{family}_{mode}{'_lora' if peft else ''}{'_' + kto_loss if kind == 'kto' else ''}"
     shared = shared_scratch_dir(f"pref_precompute_resume_{label}")
     tiny_dir = shared_tiny_family_checkpoint(
-        ctx, tiny, f"pref_precompute_resume_{label}_tiny_model", AutoTokenizer.from_pretrained(QWEN3_0_6B), SEED
+        ctx,
+        tiny,
+        f"pref_precompute_resume_{label}_tiny_model",
+        AutoTokenizer.from_pretrained(QWEN3_0_6B),
+        SEED,
+        overrides=MOK_TINY_OVERRIDES if mok else None,
     )
     dataset_dirs = {name: os.path.join(shared, f"dataset_{name}") for name in ("train", *EVAL_SPLITS)}
     train_out = os.path.join(shared, "train_out")
@@ -202,7 +211,17 @@ def run_precompute_resume(
             Dataset.from_dict(build_text_rows(kind, n, start)).save_to_disk(dataset_dirs[name])
             start += n
     ctx.barrier()
-    pc = ParallelismConfig(**config_fields(mode))
+    if mok:
+        # As the entry scripts build it: the token budget it derives from the trainer's config sizes MoK's buffers,
+        # for the reference sweep too.
+        pc = parallelism_config_from_args(
+            ParallelismArguments(expert_parallel_size=config_fields(mode)["ep_size"], moe_backend="mok"),
+            trainer_cls=TRAINERS[kind][0],
+            training_config=_training_args(kind, train_out, save_at=SAVE_AT_STEP, kto_loss=kto_loss),
+        )
+    else:
+        pc = ParallelismConfig(**config_fields(mode))
+    mok_launches = MoKLaunches().install() if mok else None
     log(f"  {label}: {pc.mode_string or 'dp'}, data_parallel_size={pc.data_parallel_size}")
     first_resumed_step = SAVE_AT_STEP + 1
 
@@ -255,6 +274,9 @@ def run_precompute_resume(
     )
     built.train()
     continuous = _losses_by_step(built)
+    if mok:
+        # The sweep in the constructor and the steps: every EP layer's no-grad and training forwards ran on MoK.
+        checks |= mok_launches.checks(built.model, mxfp8=False, device=ctx.device)
     if chunked_dpo:
         evaluation = built.evaluate()
         checks["bounded_eval_loss_is_finite"] = all(

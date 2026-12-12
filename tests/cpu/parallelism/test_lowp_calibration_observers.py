@@ -1,10 +1,13 @@
 """halo/entrypoints/lowp_calibration.py: the observers a pass attaches to an EP layer's grouped projections, for each
-way a family stores them, and to a low-precision linear, what a rank's statistics look like at their global expert
-indices, and the refusals. The EP layers are real ones over stubbed groups, their grouped GEMM a per-group matmul so
-the grouped path runs on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce on two gloo ranks,
-and the pass itself over a stub trainer."""
+way a family stores them, to a low-precision linear and to a tiny model's shared expert, what a rank's statistics look
+like at their global expert indices, and the refusals. The EP layers are real ones over stubbed groups, their grouped
+GEMM a per-group matmul on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce and a missing
+baseline on two gloo ranks, and the pass itself over a stub trainer."""
 
+import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,9 +22,10 @@ from transformers.models.qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
+from transformers.trainer_pt_utils import AcceleratorConfig
 from trl import SFTConfig
 
-from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, read_calibration
+from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, CalibrationSite, read_calibration
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import SFTScriptArguments
@@ -29,6 +33,8 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.qwen3 import EPQwen3MoELayer
 from halo.distributed.expert_parallel.families.qwen3_5 import EPQwen3_5MoELayer
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.entrypoints import lowp_calibration
 from halo.entrypoints.lowp_calibration import (
     _LABEL_FIELDS,
@@ -38,10 +44,12 @@ from halo.entrypoints.lowp_calibration import (
     reject_unsupported_calibration,
     rows_fingerprint,
     run_lowp_calibration,
+    scored_labels,
     select_calibration_rows,
 )
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LowpSpec
+from halo.model_loading.parallel.lowp_compute import apply_lowp_compute
 from scripts.after_training import calibrate_lowp
 from tests.common.ep_stubs import stubbed_rank_ep_layer
 from tests.common.gloo import run_gloo_ranks
@@ -51,12 +59,15 @@ from tests.common.models import (
     TINY_QWEN3_MOE_CONFIG,
     TINY_QWEN35_MOE_CONFIG,
 )
+from tests.common.parallelism import single_process_ep_config
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 EXPERTS = TINY_QWEN3_MOE_CONFIG["num_experts"]
 HIDDEN = TINY_QWEN3_MOE_CONFIG["hidden_size"]
 # Tokens per global expert; expert 5 receives none.
 RECEIVED = (3, 1, 4, 2, 6, 0, 2, 5)
 CPU = torch.device("cpu")
+TEMPLATE = "<|im_start|>assistant\n"
 
 
 def _per_group_matmul(mat_a, mat_b, *, offs=None, lowp=True):
@@ -223,6 +234,34 @@ def test_the_per_expert_loop_refuses_an_observer():
     layer.set_expert_input_observer(None)
 
 
+def test_an_ep_layers_shared_expert_sees_each_token_once():
+    """A real model's EP layer runs its shared expert beside the routed dispatch, its projections dense sites: each
+    sees every token of the layer's input once, the gate and up projections that input itself. The experts take the
+    per-expert loop here, which observes no expert site."""
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["qwen3_5_moe_text"]).eval()
+    apply_ep_layers(model, single_process_ep_config())
+    apply_lowp_compute(model, LowpSpec(precision="fp4"), expert_weight_cacheable=False)
+    layers = named_ep_layers(model)
+    assert layers, "the EP patch wrapped no MoE block"
+    layer_inputs = {}
+    for path, layer in layers:
+        layer.register_forward_pre_hook(lambda _module, args, path=path: layer_inputs.setdefault(path, args[0]))
+    input_ids = torch.randint(
+        0, TINY_QWEN35_MOE_CONFIG["vocab_size"], (2, 8), generator=torch.Generator().manual_seed(0)
+    )
+    with observed_inputs(model) as observed, torch.no_grad():
+        model(input_ids=input_ids, use_cache=False)
+        sites = {name: (kind, amax, count) for name, kind, amax, count in observed._local_sites(CPU)}
+    for path, _ in layers:
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            kind, _, count = sites[f"{path}.shared_expert.{projection}"]
+            assert kind == DENSE_SITE and count.tolist() == [input_ids.numel()], (path, projection)
+        layer_amax = layer_inputs[path].abs().max().float().item()
+        for projection in ("gate_proj", "up_proj"):
+            assert sites[f"{path}.shared_expert.{projection}"][1].tolist() == [layer_amax], (path, projection)
+
+
 @dataclass
 class _ScriptArgs:
     token_sources: list | None = field(default=None)
@@ -232,15 +271,26 @@ class _ScriptArgs:
 
 # What the refusals and the pass read off each parsed config; the stubs above and below stand in for them.
 _READ_FROM = {
-    SFTScriptArguments: ("token_sources", "dataset", "generate_eval_examples", *_LABEL_FIELDS),
-    SFTConfig: ("padding_free", "per_device_eval_batch_size", "pad_to_multiple_of"),
+    SFTScriptArguments: (
+        "token_sources",
+        "dataset",
+        "generate_eval_examples",
+        *_LABEL_FIELDS,
+        "assistant_message_template",
+    ),
+    SFTConfig: (
+        "padding_free",
+        "per_device_eval_batch_size",
+        "pad_to_multiple_of",
+        "torch_compile",
+        "accelerator_config",
+    ),
 }
 
 
 @pytest.mark.parametrize("config_class", _READ_FROM, ids=lambda config_class: config_class.__name__)
 def test_the_fields_the_pass_reads_live_where_it_reads_them(config_class):
-    """The stubs would pass on a field the real config does not hold, as ``generate_eval_examples`` read off
-    ``SFTConfig`` did until the GPU row ran it."""
+    """The stubs would pass on a field the real config does not hold."""
     names = {f.name for f in fields(config_class)}
     assert set(_READ_FROM[config_class]) <= names
 
@@ -251,18 +301,26 @@ def _refusal(
     padding_free=False,
     pad_to_multiple_of=None,
     generate_eval_examples=False,
+    torch_compile=False,
     use_peft=False,
     token_sources=None,
+    rows=8,
+    loader=None,
     **parallelism,
 ):
     training_config = SimpleNamespace(
-        padding_free=padding_free, per_device_eval_batch_size=eval_batch_size, pad_to_multiple_of=pad_to_multiple_of
+        padding_free=padding_free,
+        per_device_eval_batch_size=eval_batch_size,
+        pad_to_multiple_of=pad_to_multiple_of,
+        torch_compile=torch_compile,
+        accelerator_config=AcceleratorConfig(**(loader or {})),
     )
     reject_unsupported_calibration(
         _ScriptArgs(token_sources=token_sources, generate_eval_examples=generate_eval_examples),
         training_config,
         ModelArguments(model_name_or_path="m", use_peft=use_peft),
         ParallelismArguments(**parallelism),
+        rows=rows,
     )
 
 
@@ -270,7 +328,6 @@ def test_the_supported_passes_are_not_refused():
     _refusal(lowp_precision="fp4")
     _refusal(lowp_precision="bf16", expert_parallel_size=2)
     _refusal(lowp_precision="fp4", eval_batch_size=8, padding_free=True)
-    _refusal(lowp_precision="fp4", eval_batch_size=8, padding_free=True, pad_to_multiple_of=64)
     _refusal(lowp_precision="fp4", lowp_keep_first_blocks=1, lowp_apply_dense_mlp=False)
 
 
@@ -288,8 +345,18 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp4", "use_peft": True}, "use_peft"),
         ({"lowp_precision": "fp4", "token_sources": [{"path": "x"}]}, "token_sources"),
         ({"lowp_precision": "fp4", "eval_batch_size": 2}, "padded positions"),
-        ({"lowp_precision": "fp4", "pad_to_multiple_of": 64}, "pad_to_multiple_of=64 without padding_free"),
+        ({"lowp_precision": "fp4", "pad_to_multiple_of": 64}, "pad_to_multiple_of=64 pads every row"),
+        # The collator refuses this pair after the model load.
+        (
+            {"lowp_precision": "fp4", "eval_batch_size": 8, "padding_free": True, "pad_to_multiple_of": 64},
+            "pad_to_multiple_of=64 pads every row",
+        ),
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
+        ({"lowp_precision": "fp4", "torch_compile": True}, "Set torch_compile: false"),
+        ({"lowp_precision": "bf16", "torch_compile": True}, "Set torch_compile: false"),
+        ({"lowp_precision": "fp4", "loader": {"split_batches": True}}, "split_batches must stay off"),
+        ({"lowp_precision": "bf16", "loader": {"dispatch_batches": True}}, "split_batches must stay off"),
+        ({"lowp_precision": "fp4", "loader": {"even_batches": False}}, "split_batches must stay off"),
     ),
 )
 def test_unsupported_passes_are_refused_before_a_load(overrides, message):
@@ -313,6 +380,17 @@ def test_a_presharded_dataset_is_refused_before_a_load(monkeypatch):
     assert asked == [("rows", 2)]
 
 
+def test_rows_that_leave_a_short_batch_are_refused_before_a_load(monkeypatch):
+    """Every rank is a data-parallel rank, so the world size and the eval batch give the whole step before a load."""
+    monkeypatch.setattr(lowp_calibration, "is_presharded_dataset_load_across_ranks", lambda *_: False)
+    monkeypatch.setattr(lowp_calibration, "get_global_world_size", lambda: 3)
+    _refusal(lowp_precision="fp4", rows=6)
+    _refusal(lowp_precision="fp4", rows=12, eval_batch_size=2, padding_free=True)
+    for rows, eval_batch_size in ((8, 1), (9, 2)):
+        with pytest.raises(ValueError, match="does not fill whole evaluation batches on each of the 3"):
+            _refusal(lowp_precision="fp4", rows=rows, eval_batch_size=eval_batch_size, padding_free=True)
+
+
 def _rows(count: int = 12) -> Dataset:
     return Dataset.from_dict({"input_ids": [list(range(index, index + 3 + index % 4)) for index in range(count)]})
 
@@ -327,6 +405,13 @@ def test_calibration_rows_are_a_seeded_draw():
         select_calibration_rows(dataset, 13, seed=0)
     with pytest.raises(TypeError, match="sized, indexable"):
         select_calibration_rows(iter(()), 1, seed=0)
+
+
+def test_a_split_without_token_ids_is_refused_where_every_rank_draws():
+    """Raw image rows reach the collator untokenized, and the fingerprint rank 0 alone takes reads token ids."""
+    raw_images = Dataset.from_dict({"history": ["a", "b"], "tools_json": ["", ""]})
+    with pytest.raises(ValueError, match=r"holds none \(columns \['history', 'tools_json'\]\).*prepare_dataset"):
+        select_calibration_rows(raw_images, 1, seed=0)
 
 
 def test_the_fingerprint_follows_the_rows_and_their_boundaries():
@@ -349,7 +434,9 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
         calibration_rows=8, calibration_seed=3, calibration_baseline="baseline"
     )
     sft_config = SimpleNamespace(eval_strategy="no", report_to=["wandb"], output_dir="out")
-    args = SimpleNamespace(train_on_completions_only=True, train_on_last_assistant_only=False)
+    args = SimpleNamespace(
+        train_on_completions_only=True, train_on_last_assistant_only=False, assistant_message_template="<|reply|>"
+    )
     model_config, dist_args = object(), object()
     trainer = SimpleNamespace(cleanup_ep=lambda: calls.append(("cleanup",)))
 
@@ -361,7 +448,9 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
         calibrate_lowp, "parse_script_args", lambda *_classes: (calibration, args, sft_config, model_config, dist_args)
     )
     monkeypatch.setattr(
-        calibrate_lowp, "reject_unsupported_calibration", lambda *given: calls.append(("refusals", given))
+        calibrate_lowp,
+        "reject_unsupported_calibration",
+        lambda *given, **named: calls.append(("refusals", given, named)),
     )
     monkeypatch.setattr(calibrate_lowp, "build_trainer", build)
     monkeypatch.setattr(
@@ -370,7 +459,7 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
     calibrate_lowp.main()
     parsed = (args, sft_config, model_config, dist_args)
     assert calls == [
-        ("refusals", parsed),
+        ("refusals", parsed, {"rows": 8}),
         ("build", parsed, True, []),
         (
             "pass",
@@ -380,7 +469,11 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
                 "seed": 3,
                 "output_dir": "out",
                 "model_source": "checkpoint",
-                "labels": {"train_on_completions_only": True, "train_on_last_assistant_only": False},
+                "labels": {
+                    "train_on_completions_only": True,
+                    "train_on_last_assistant_only": False,
+                    "assistant_message_template": "<|reply|>",
+                },
                 "baseline_dir": "baseline",
             },
         ),
@@ -449,9 +542,8 @@ def _row_input(input_ids: list[int]) -> torch.Tensor:
 
 
 class _StubTrainer:
-    """What ``run_lowp_calibration`` reads off an SFT trainer: its layout and lowp, its args, its train split, an
-    evaluation loader that batches rows, and an evaluation that runs one low-precision linear over every row and
-    reports a loss that depends on the precision."""
+    """What ``run_lowp_calibration`` reads off an SFT trainer: its layout and lowp, its args, its train split and an
+    evaluation that runs one low-precision linear over every row and reports a loss that depends on the precision."""
 
     def __init__(self, lowp: LowpSpec, *, rows: int = 12, batch: int = 1):
         self.parallelism_config = SimpleNamespace(lowp=lowp, data_parallel_size=1, mode_string=None)
@@ -459,10 +551,6 @@ class _StubTrainer:
         self.train_dataset = _rows(rows)
         self.model = _Holder(nn.Identity(), LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4"))
         self.evaluated = []
-
-    def get_eval_dataloader(self, dataset):
-        batch = self.args.per_device_eval_batch_size
-        return [dataset[start : start + batch] for start in range(0, len(dataset), batch)]
 
     def evaluate(self, eval_dataset):
         self.evaluated.append(eval_dataset["input_ids"])
@@ -472,8 +560,18 @@ class _StubTrainer:
         return {"eval_loss": 2.25 if self.parallelism_config.lowp.enabled else 2.0}
 
 
-def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, **given) -> dict:
-    labels = {"train_on_completions_only": completions_only, "train_on_last_assistant_only": False}
+def _labels(completions_only: bool, template: str = TEMPLATE) -> dict:
+    return scored_labels(
+        SimpleNamespace(
+            train_on_completions_only=completions_only,
+            train_on_last_assistant_only=False,
+            assistant_message_template=template,
+        )
+    )
+
+
+def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, template=TEMPLATE, **given) -> dict:
+    labels = _labels(completions_only, template)
     return run_lowp_calibration(
         trainer,
         rows=given.pop("rows", 6),
@@ -483,6 +581,11 @@ def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, 
         labels=labels,
         **given,
     )
+
+
+def test_the_template_is_a_label_setting_only_where_completions_alone_are_scored():
+    assert _labels(False, "<|a|>") == _labels(False, "<|b|>")
+    assert _labels(True, "<|a|>") != _labels(True, "<|b|>")
 
 
 def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
@@ -503,23 +606,71 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert drawn == select_calibration_rows(_rows(12), 6, seed=0)["input_ids"]
     assert manifest["rows"]["count"] == 6 and manifest["rows"]["seed"] == 0
     assert manifest["rows"]["tokens"] == sum(len(row) for row in drawn)
-    assert manifest["rows"]["labels"] == {"train_on_completions_only": False, "train_on_last_assistant_only": False}
+    assert manifest["rows"]["labels"] == {
+        "train_on_completions_only": False,
+        "train_on_last_assistant_only": False,
+        "assistant_message_template": None,
+    }
     assert manifest["baseline"]["eval_loss"] == 2.0 and manifest["baseline"]["loss_increase"] == 0.25
     assert manifest["sites"] == {"dense": {"kind": DENSE_SITE, "groups": 1, "unreached": 0}}
     assert tensors["dense.input_amax"].tolist() == [max(row[0] for row in drawn) + 1.0]
     assert tensors["dense.input_tokens"].tolist() == [manifest["rows"]["tokens"]]
 
 
+def test_the_pass_warns_of_every_expert_input_that_takes_its_layers_scale(tmp_path, monkeypatch, caplog):
+    """An expert no row reached and one whose rows were all zero both take the layer's largest scale."""
+    sites = [
+        CalibrationSite("mlp.down_proj", EXPERTS_SITE, torch.tensor([2.0, 0.0, 0.0, 5.0]), torch.tensor([3, 0, 4, 1]))
+    ]
+
+    @contextmanager
+    def reduced(_model):
+        yield SimpleNamespace(reduce=lambda: sites)
+
+    monkeypatch.setattr(lowp_calibration, "observed_inputs", reduced)
+    with caplog.at_level(logging.WARNING, logger=lowp_calibration.__name__):
+        _pass(_StubTrainer(LowpSpec(precision="fp4")), tmp_path)
+    assert "2 expert inputs received no calibration token, or only zeros" in caplog.text
+
+
 @pytest.mark.parametrize(
-    ("baseline", "message"),
-    (({"rows": 8}, "scored other rows"), ({"completions_only": True}, "scored other tokens of the same rows")),
+    ("baseline", "scored", "message"),
+    (
+        ({"rows": 8}, False, "scored other rows"),
+        ({"completions_only": True}, False, "scored other tokens of the same rows"),
+        # Both score completions only, each marking a reply by its own template.
+        ({"completions_only": True, "template": "<|other|>"}, True, "scored other tokens of the same rows"),
+        # The same rows: eval_loss averages per batch, so a batch of two pools what batches of one weigh apart.
+        ({"batch": 2}, False, "per_device_eval_batch_size=2 and this pass at 1"),
+    ),
 )
-def test_a_baseline_over_other_rows_or_labels_is_refused(tmp_path, baseline, message):
-    _pass(_StubTrainer(LowpSpec(precision="bf16")), tmp_path / "bf16", **baseline)
+def test_a_baseline_that_scored_otherwise_is_refused(tmp_path, baseline, scored, message):
+    """``scored`` is whether the pass scores completions only, under its default template."""
+    given = dict(baseline)
+    _pass(_StubTrainer(LowpSpec(precision="bf16"), batch=given.pop("batch", 1)), tmp_path / "bf16", **given)
     trainer = _StubTrainer(LowpSpec(precision="fp4"))
     with pytest.raises(ValueError, match=message):
-        _pass(trainer, tmp_path / "fp4", baseline_dir=str(tmp_path / "bf16"))
+        _pass(trainer, tmp_path / "fp4", completions_only=scored, baseline_dir=str(tmp_path / "bf16"))
     assert not trainer.evaluated, "refused before the forward"
+
+
+def _missing_baseline_worker(rank: int, out_dir: str) -> None:
+    trainer = _StubTrainer(LowpSpec(precision="bf16"))
+    try:
+        _pass(trainer, f"{out_dir}/pass", baseline_dir=f"{out_dir}/missing")
+    except ValueError as error:
+        assert not trainer.evaluated, "refused before the forward"
+        Path(f"{out_dir}/rank{rank}.txt").write_text(str(error))
+        return
+    raise AssertionError("the pass ran against a missing baseline")
+
+
+def test_a_baseline_rank_0_cannot_read_is_refused_on_every_rank(tmp_path):
+    """Two gloo ranks: rank 0 alone reads the baseline, and a peer left out of its failure would wait in the next
+    collective."""
+    run_gloo_ranks(_missing_baseline_worker, 2, str(tmp_path))
+    for rank in (0, 1):
+        assert "holds no lowp_calibration.json" in (tmp_path / f"rank{rank}.txt").read_text(), rank
 
 
 @pytest.mark.parametrize(("rows", "batch", "data_parallel"), ((6, 4, 1), (3, 1, 2), (6, 2, 2)))
@@ -529,15 +680,6 @@ def test_rows_that_leave_a_short_batch_are_refused(tmp_path, rows, batch, data_p
     trainer.parallelism_config.data_parallel_size = data_parallel
     with pytest.raises(ValueError, match="does not fill whole evaluation batches"):
         _pass(trainer, tmp_path, rows=rows)
-
-
-def test_unequal_batch_counts_across_ranks_are_refused(tmp_path, monkeypatch):
-    """Where the ranks' batch counts differ the evaluation loop logs rank 0's shard as the loss."""
-    monkeypatch.setattr(lowp_calibration, "rank_max", lambda values: [values[0] + 1, values[1]])
-    trainer = _StubTrainer(LowpSpec(precision="fp4"))
-    with pytest.raises(ValueError, match="equal batch counts"):
-        _pass(trainer, tmp_path)
-    assert not trainer.evaluated
 
 
 if __name__ == "__main__":

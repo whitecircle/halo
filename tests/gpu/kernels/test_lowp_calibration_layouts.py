@@ -2,13 +2,15 @@
 """``scripts/after_training/calibrate_lowp.py`` end to end on a tiny checkpoint, each pass launched as a user launches
 it: the written input scales do not depend on the layout, and the loss report compares what it says it compares.
 
-One calibration pass per layout of the family (``--family qwen3_moe``: EP1 on one rank, EP2 and DP2 on two; ``--family
-qwen3``: one rank and DP2), all under ``lowp_precision: fp4`` over the same rows. Every layout must write the same
-sites and the same ``input_global_scale`` for each, bit for bit. The raw maxima and per-expert counts are not held
-equal: a token's bf16 activations may round differently when a grouped GEMM groups it with other tokens, and a routing
-tie may then break the other way, so their spread across the layouts is reported as metrics. What is held is each
-layout's bookkeeping: with no padded position, a dense input sees every token of the rows once and an EP layer's
-projection sees each ``num_experts_per_tok`` times.
+One calibration pass per layout of the family (``--family qwen3_moe``: EP1 on one rank, EP2 and DP2 on two, and EP2
+with ``padding_free`` at eval batch 2; ``--family qwen3``: one rank and DP2), all under ``lowp_precision: fp4`` over the
+same rows. Every layout must write the same sites, and every layout on the reference's attention kernel the same
+``input_global_scale`` for each, bit for bit; the ``padding_free`` layout needs a varlen kernel, so its scale spread is
+reported. The raw maxima and per-expert counts are not held equal: a token's bf16 activations may round differently
+when a grouped GEMM groups it with other tokens, and a routing tie may then break the other way, so their spread
+across the layouts is reported as metrics. What is held is each layout's bookkeeping: with no padded position and no
+repeated row, a dense input sees every token of the rows once and an EP layer's projection sees each
+``num_experts_per_tok`` times.
 
 Then the loss report on two ranks: the source scored in bf16, the export's weights written by ``quantize_to_lowp``'s
 ``dequantized`` mode and scored in bf16 against that pass, and a baseline over other rows refused before the forward.
@@ -52,7 +54,16 @@ FAMILIES = {"qwen3": TINY_DENSE_FAMILY, "qwen3_moe": TINY_MOE_FAMILIES["qwen3_mo
 # (ranks, expert_parallel_size) per layout; the first is the reference the others are held to.
 LAYOUTS = {
     "qwen3": {"one_rank": (1, 1), "dp2": (2, 1)},
-    "qwen3_moe": {"ep1": (1, 1), "ep2": (2, 2), "dp2": (2, 1)},
+    "qwen3_moe": {"ep1": (1, 1), "ep2": (2, 2), "ep2_padding_free": (2, 2), "dp2": (2, 1)},
+}
+# What a layout sets beside the shared config: two rows an eval batch, flattened into one, which only a varlen kernel
+# reads.
+LAYOUT_CONFIG = {
+    "ep2_padding_free": {
+        "padding_free": True,
+        "per_device_eval_batch_size": 2,
+        "attn_implementation": "flash_attention_2",
+    },
 }
 TINY_LAYERS = 2
 ROWS = 16
@@ -124,7 +135,9 @@ def run(ctx):
     manifests: dict[str, dict] = {}
     tensors: dict[str, dict[str, torch.Tensor]] = {}
     for name, layout in layouts.items():
-        launch, output = _launch(scratch, name, model=model, dataset=dataset, precision="fp4", layout=layout)
+        launch, output = _launch(
+            scratch, name, model=model, dataset=dataset, precision="fp4", layout=layout, **LAYOUT_CONFIG.get(name, {})
+        )
         checks[f"{name}_pass_exits_cleanly"] = launch.returncode == 0
         checks[f"{name}_writes_both_files"] = (output / CALIBRATION_MANIFEST_FILE).is_file() and (
             output / CALIBRATION_STATISTICS_FILE
@@ -147,6 +160,11 @@ def run(ctx):
             _site_shapes(manifests[name]["sites"]) == _site_shapes(sites) for name in others
         ),
         "every_layout_writes_the_same_keys": all(set(tensors[name]) == set(reference) for name in others),
+        "every_layout_ran_at_its_eval_batch": all(
+            manifests[name]["layout"]["per_device_eval_batch_size"]
+            == LAYOUT_CONFIG.get(name, {}).get("per_device_eval_batch_size", 1)
+            for name in layouts
+        ),
         "every_scale_is_a_finite_power_of_two": all(
             bool((torch.isfinite(scale) & (scale > 0) & (torch.log2(scale) == torch.log2(scale).round())).all())
             for key, scale in reference.items()
@@ -159,9 +177,10 @@ def run(ctx):
     amax_keys = [key for key in reference if key.endswith(INPUT_AMAX_SUFFIX)]
     token_keys = [key for key in reference if key.endswith(INPUT_TOKENS_SUFFIX)]
     seen_per_token = {DENSE_SITE: 1, EXPERTS_SITE: TOP_K}
+    same_kernel = [name for name in others if "attn_implementation" not in LAYOUT_CONFIG.get(name, {})]
     checks |= {
         "written_scales_match_across_layouts": all(
-            torch.equal(tensors[name][key], reference[key]) for name in others for key in scale_keys
+            torch.equal(tensors[name][key], reference[key]) for name in same_kernel for key in scale_keys
         ),
         "every_input_saw_every_token_of_the_rows": all(
             int(layout_tensors[f"{site}{INPUT_TOKENS_SUFFIX}"].sum()) == row_tokens * seen_per_token[entry["kind"]]
@@ -182,6 +201,10 @@ def run(ctx):
             int((tensors[name][key] - reference[key]).abs().max()) for key in token_keys
         )
         metrics[f"{name}_eval_loss_spread"] = abs(manifests[name]["eval_loss"] - reference_manifest["eval_loss"])
+        if name not in same_kernel:
+            metrics[f"{name}_scales_differing"] = sum(
+                not torch.equal(tensors[name][key], reference[key]) for key in scale_keys
+            )
 
     # The loss report, on the widest layout.
     launch, bf16_dir = _launch(scratch, "bf16", model=model, dataset=dataset, precision="bf16", layout=widest)

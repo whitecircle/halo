@@ -1,15 +1,15 @@
 # Inkling-2-Mini (24 layers, layers 6-17 looped three times) — LoRA SFT on one GPU, EP1, sized for a 96 GB card
-# (RTX 6000 Pro) and measured on an H200 capped at that card's budget.
+# (RTX 6000 Pro) and measured on a B300 capped at that card's budget.
 # The release loads through from_pretrained, which dequantizes its NVFP4/MXFP8 experts to bf16 (a 52.8 GB model), and
 # LoRA r16 trains the text tower's attention (7,716,864 parameters) with every expert frozen.
-# Measured on one H200 with the CUDA caching allocator capped at 94 GiB (the 96 GB card's budget), this config's model,
+# Measured on one B300 with the CUDA caching allocator capped at 94 GiB (the 96 GB card's budget), this config's model,
 # LoRA and checkpointing over packed rows, 4 steps each:
-#   rows of 6,382 tokens: peak 76.76 GiB allocated
-#   rows of 7,326 tokens: peak 81.48 GiB allocated
-#   rows of 9,843 tokens: peak 91.53 GiB allocated
-#   rows of ~12.8k tokens: out of memory (in the expert GLU)
-# This config as shipped, 4 steps of 16 packed rows of ultrachat under the same cap: peak 84.23 GiB allocated (87.80
-# reserved), about 50 s per step, loss 0.97 -> 1.03 at warm-up learning rates. Not run on an RTX 6000 Pro itself.
+#   rows of 6,382 tokens: peak 65.99 GiB allocated
+#   rows of 7,326 tokens: peak 68.47 GiB allocated
+#   rows of 9,843 tokens: peak 75.09 GiB allocated
+#   rows of 12,800 tokens: peak 82.86 GiB allocated
+# This config as shipped, 4 steps of 16 packed rows of ultrachat with no cap: peak 70.75 GiB allocated (74.49
+# reserved), about 43 s per step, loss 0.97 -> 1.03 at warm-up learning rates. Not run on an RTX 6000 Pro itself.
 # Launch:
 #   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py <this config>
 # agent-docs/models/inkling2.md#inkling-2-mini
