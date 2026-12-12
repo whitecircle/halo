@@ -653,30 +653,37 @@ def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
     return quantized, modules
 
 
-def _observed_module_names(plan: _ExportPlan, modules: list[str]) -> dict[str, str]:
-    """``{stored module: the name the loaded model, and so a calibration pass, gives it}`` where the two differ, as a
-    family's key conversion renames them (DeepSeek-V4 stores ``ffn.shared_experts.w1`` and loads
-    ``mlp.shared_experts.gate_proj``). An expert's projection keeps its stored index and projection under the layer
-    path of the bank it loads into, the EP layer the pass observed."""
-    containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
-    stored_expert = re.compile(rf"(?P<layer>.+)\.(?P<container>{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)")
-    live_layer = re.compile(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)")
-    observed = {}
-    for module in modules:
-        targets = plan.live_names.get(f"{module}.weight", ())
-        if not targets:
-            continue
-        expert = stored_expert.fullmatch(module)
-        if expert is None:
-            name = targets[0].removesuffix(".weight")
-        else:
-            layer = live_layer.match(targets[0])
-            if layer is None:
-                continue
-            name = f"{layer['layer']}.{expert['container']}.{expert['index']}.{expert['proj']}"
-        if name != module:
-            observed[module] = name
-    return observed
+def _loaded_module_names(plan: _ExportPlan, modules: list[str]) -> dict[str, str]:
+    """``{stored module: the module its weight loads into}``, the names a calibration pass gives its sites. A family's
+    key conversion may rename a module (DeepSeek-V4 stores ``ffn.shared_experts.w1`` and loads
+    ``mlp.shared_experts.gate_proj``) or load an expert's projection into its layer's bank."""
+    return {
+        module: targets[0].removesuffix(".weight")
+        for module in modules
+        if (targets := plan.live_names.get(f"{module}.weight", ()))
+    }
+
+
+def _left_out_modules(plan: _ExportPlan) -> list[str]:
+    """The modules whose weight the ``lowp_*`` scope covers and ``--include`` / ``--exclude`` keep in high precision:
+    training quantized them, and the export leaves them out. Headers only."""
+    include, exclude = re.compile(DEFAULT_INCLUDE), re.compile(DEFAULT_EXCLUDE)
+    left_out = []
+    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
+        header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
+        covered = _should_quantize(
+            name,
+            header,
+            include,
+            exclude,
+            live_names=plan.live_names[name],
+            kept_blocks=plan.kept_blocks,
+            apply_dense_mlp=plan.apply_dense_mlp,
+            apply_moe_experts=plan.apply_moe_experts,
+        )
+        if covered and not _plan_selects(name, header, plan):
+            left_out.append(name.removesuffix(".weight"))
+    return left_out
 
 
 def _merged_layer_key(name: str) -> str | None:
@@ -1051,19 +1058,21 @@ def quantize_checkpoint(
             f"delta. To reproduce training, quantize the base the run loaded and serve the adapter beside it."
         )
     input_scales = None
+    restated_scope = {
+        "apply_dense_mlp": apply_dense_mlp,
+        "apply_moe_experts": apply_moe_experts,
+        "keep_first_blocks": keep_first_blocks,
+        "keep_last_blocks": keep_last_blocks,
+    }
     if calibration_dir is not None:
-        restated_scope = {
-            "apply_dense_mlp": apply_dense_mlp,
-            "apply_moe_experts": apply_moe_experts,
-            "keep_first_blocks": keep_first_blocks,
-            "keep_last_blocks": keep_last_blocks,
-        }
+        left_out = _left_out_modules(plan)
         scales, input_scales = calibrated_input_scales(
             calibration_dir,
             engine_modules,
             fmt=fmt,
             scope=restated_scope,
-            observed_names=_observed_module_names(plan, engine_modules),
+            loaded_names=_loaded_module_names(plan, [*engine_modules, *left_out]),
+            left_out=left_out,
         )
         plan = replace(plan, input_global_scales=scales)
     # After the header-only refusals, since it reads the merged partitions' data.
@@ -1097,13 +1106,7 @@ def quantize_checkpoint(
     else:
         remove_stale_checkpoint_files(output_dir, keep={SAFETENSORS_WEIGHTS_FILE})
 
-    scope = {
-        "apply_dense_mlp": apply_dense_mlp,
-        "apply_moe_experts": apply_moe_experts,
-        "keep_first_blocks": keep_first_blocks,
-        "keep_last_blocks": keep_last_blocks,
-        "kept_blocks": sorted(kept_blocks),
-    }
+    scope = {**restated_scope, "kept_blocks": sorted(kept_blocks)}
     block = FORMAT_BLOCK_SIZE[fmt]
     if dequantized:
         # No manifest and no stamp: the output is a plain checkpoint of the source's dtype and config. A manifest an

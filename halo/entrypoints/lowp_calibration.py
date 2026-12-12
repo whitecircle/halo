@@ -16,6 +16,7 @@ from torch import nn
 from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
+    SCOPE_FIELDS,
     CalibrationSite,
     calibration_tensors,
     read_calibration_manifest,
@@ -39,7 +40,6 @@ logger = logging.getLogger(__name__)
 CALIBRATED_PRECISION = "fp4"
 # The split the rows are drawn from: an evaluation split stays held out for whoever scores the export.
 CALIBRATION_SPLIT = "train"
-_SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
 # Under train_on_completions_only the template marks where the scored completions start.
 _LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only", "assistant_message_template")
 
@@ -333,7 +333,7 @@ def run_lowp_calibration(
         "lowp_precision": lowp.precision,
         "format": LOWP_RECIPES[lowp.precision].quant_format if observes else None,
         # The export restates this scope; one that differs quantizes other modules than these statistics cover.
-        "scope": {f.name: getattr(lowp, f.name) for f in fields(LowpSpec) if f.name in _SCOPE_FIELDS},
+        "scope": {f.name: getattr(lowp, f.name) for f in fields(LowpSpec) if f.name in SCOPE_FIELDS},
         "model": model_source,
         "rows": {
             "split": CALIBRATION_SPLIT,

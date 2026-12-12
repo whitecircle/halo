@@ -42,12 +42,14 @@ from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
     CalibrationSite,
+    _expert_site,
     calibrated_input_scales,
     write_calibration,
 )
 from halo.checkpoint.tools.lowp_export import quantize_checkpoint
 from halo.kernels.lowp.quantization import E2M1_MAX, E4M3_MAX, fake_quant, quantize_nvfp4
 from halo.kernels.lowp.spec import QuantFormat
+from halo.models.moe.family_specs import experts_container_attrs
 from tests.common.block_scaled_decoding import e8m0_scales, unpack_e2m1
 from tests.common.fake_engines import FakeVLLMServer
 from tests.common.repo import REPO_ROOT, load_script_module
@@ -769,9 +771,46 @@ def test_calibration_where_no_engine_reads_an_input_scale_is_refused(tmp_path, f
     _refused(tmp_path, match, fmt=fmt, **kwargs)
 
 
-def test_a_pass_over_another_scope_is_refused(tmp_path):
-    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 1, "keep_last_blocks": 0}
-    _refused(tmp_path, r"measured under the lowp_\* scope .*'keep_first_blocks': 1", manifest={"scope": scope})
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("apply_dense_mlp", False), ("apply_moe_experts", False), ("keep_first_blocks", 1), ("keep_last_blocks", 1)],
+)
+def test_a_pass_over_another_scope_is_refused(tmp_path, field, value):
+    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0}
+    _refused(
+        tmp_path,
+        rf"measured under the lowp_\* scope .*'{field}': {value}",
+        manifest={"scope": {**scope, field: value}},
+    )
+
+
+@pytest.mark.parametrize("container", experts_container_attrs())
+def test_every_expert_container_spelling_reads_its_layers_site(container):
+    """GLM4-MoE-Lite and GLM-5 Next spell the container ``routed_experts``. The layer comes from the bank the module
+    loads into where its stored path differs."""
+    sites = {"m.layers.1.mlp.gate_up_proj": {}, "m.layers.1.mlp.down_proj": {}}
+    assert _expert_site(f"m.layers.1.mlp.{container}.3.up_proj", sites) == ("m.layers.1.mlp.gate_up_proj", 3)
+    loaded = f"m.layers.1.mlp.{container}.down_proj"
+    assert _expert_site(f"m.layers.1.ffn.{container}.2.down_proj", sites, loaded) == ("m.layers.1.mlp.down_proj", 2)
+
+
+def test_a_module_the_flags_keep_in_high_precision_exports_without_a_scale(tmp_path):
+    """The scope covers ``model.layers.0.mlp.down_proj`` and the pass observed it; ``--exclude`` keeps it in bf16. Its
+    site counts as read, so the export writes, and the module carries neither a scale nor quantized data."""
+    calibration = _calibration(tmp_path)
+    src, out = _write(tmp_path / "src", _calibrated_weights()), tmp_path / "out"
+    exclude = lowp_export.DEFAULT_EXCLUDE + r"|layers\.0\.mlp\.down_proj"
+    quantize_checkpoint(
+        src, str(out), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=calibration, exclude=exclude
+    )
+    saved = load_file(str(out / "model.safetensors"))
+    assert saved["model.layers.0.mlp.down_proj.weight"].dtype == torch.bfloat16
+    assert "model.layers.0.mlp.down_proj.input_global_scale" not in saved
+    assert all(
+        f"{module}.input_global_scale" in saved
+        for module in _calibrated_modules()
+        if "layers.0.mlp.down" not in module
+    )
 
 
 def test_a_pass_of_another_format_is_refused(tmp_path):
