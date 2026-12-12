@@ -332,15 +332,19 @@ replay and the family's shared expert stay on Halo's path.
 - **Costs Halo adds:** MoK always runs a shared expert, which Halo gives zero weights (about 1/top-k more expert FLOPs);
   in bf16 the expert banks are transposed to MoK's layout and back on every call
   (`halo/kernels/batched_transpose.py`), and under MXFP8 only the weight gradients transpose back, as each bank is
-  cast once per optimizer step.
-- **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. Its first forward runs one zero token
-  forward and backward through MoK before the `ep.mok` span, so the transposes compile and MoK's kernels load outside
-  it, and `cleanup_ep` releases MoK's workspaces.
+  cast once per optimizer step. MoK's backward returns every bank's weight gradient and Halo transposes each back on
+  every call, whether or not the bank trains, so frozen experts, as under attention-only LoRA, do not skip that work.
+- **Lifecycle.** The layer builds `MoKExperts` in place of its DeepEP dispatcher. It holds no parameter and MoK
+  computes from the layer's own expert banks, so saves, merges, weight sync and resume read the same tensors as on the
+  DeepEP path. Its first forward runs one zero token forward and backward through MoK before the `ep.mok` span, so the
+  transposes compile and MoK's kernels load outside it, and `cleanup_ep` releases MoK's workspaces.
 - **Communication SMs** each way follow the expert width (`_mok_config`): 48 up to an intermediate size of 1024, 42 up
   to 2048, 36 past it, as narrow experts are communication-bound. MoK's default 40/28 is 4-14% slower on B300.
 - **Measured** in Halo's EP4 layer on B300 (one MoE layer forward and backward, DeepEP bf16 as the baseline): MoK bf16 runs
   Qwen3-30B-A3B's experts at 0.81×, 0.90× and 0.98× DeepEP bf16 at 4,096, 8,192 and 16,384 tokens per GPU; on a Qwen3
   block at a gpt-oss-like (3072/3072, 32 experts) and DeepSeek-V3's shape it runs 0.78-0.87× and 0.61-0.82×.
+  These ratios leave out gradient checkpointing, whose recompute runs MoK's whole forward again, exchange included,
+  where DeepEP replays its dispatch and combine ([Gradient-checkpoint dispatch replay](#gradient-checkpoint-dispatch-replay)).
 - **Install.** The Blackwell image builds it at `f3a8bd2` for SM103 (`MOK_ARCH`, one arch per build), so `mok`
   is refused on B200 (SM100) ([Docker](../infrastructure/docker.md#building)).
 
