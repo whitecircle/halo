@@ -1,13 +1,17 @@
 """Native TP LoRA is admitted only for dense, unquantized SFT with one TP replica."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch.nn as nn
+from peft import LoraConfig, get_peft_model
+from trl import SFTTrainer
 
 from halo.trainers.distillation.self_distillation import DistributedSelfDistillationTrainer
 from halo.trainers.parallelism.adapter_rules import reject_tp_lora_scope
 from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.parallelism import make_parallelism_config
 
 
 def _model(*, experts=0):
@@ -56,6 +60,36 @@ def test_other_trainers_and_moe_are_refused():
 def test_self_distillation_does_not_inherit_sft_tp_lora_admission():
     assert DistributedSFTTrainer.SUPPORTS_TP_LORA
     assert not DistributedSelfDistillationTrainer.SUPPORTS_TP_LORA
+
+
+@pytest.mark.parametrize("prewrapped", [False, True], ids=["peft_config", "peft_model"])
+def test_sft_subclasses_must_declare_tp_lora_support(prewrapped):
+    class UndeclaredSFT(DistributedSFTTrainer):
+        pass
+
+    class OptedInSFT(DistributedSFTTrainer):
+        SUPPORTS_TP_LORA = True
+
+    def init_trl(self, model, **kwargs):
+        self.model = model
+        self.args = SimpleNamespace(optim="adamw_torch")
+
+    model = nn.Module()
+    model.q_proj = nn.Linear(8, 8)
+    adapter = LoraConfig(r=4, target_modules=["q_proj"])
+    with patch("halo.distributed.parallelism_config.validate_nvlink_domain_against_fabric"):
+        config = make_parallelism_config(world_size=2, gpus_per_node=2, tp_size=2)
+    kwargs = {"model": get_peft_model(model, adapter)} if prewrapped else {"model": model, "peft_config": adapter}
+    with (
+        patch.object(SFTTrainer, "__init__", init_trl),
+        patch("halo.trainers.distributed_trainer.agree_rank_uniform_env"),
+    ):
+        with pytest.raises(ValueError, match="LoRA/PEFT adapters are not supported with Tensor Parallelism"):
+            UndeclaredSFT(parallelism_config=config, **kwargs)
+        # Both trainers that opt in reach the mesh check on the same unsharded model.
+        for trainer in (DistributedSFTTrainer, OptedInSFT):
+            with pytest.raises(ValueError, match="named one-dimensional"):
+                trainer(parallelism_config=config, **kwargs)
 
 
 def test_model_id_and_quantized_base_are_refused():

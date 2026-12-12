@@ -10,7 +10,7 @@ from halo.checkpoint.parallel.adapters import live_adapter_tensors
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.fsdp import fsdp2_param_groups
-from halo.distributed.tensor_parallel.lora import validate_native_tp_lora_config, verify_native_tp_lora_model
+from halo.distributed.tensor_parallel.lora import reject_native_tp_lora_config, verify_native_tp_lora_model
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.tokenizer_setup import vocabulary_grown
@@ -207,7 +207,7 @@ def reject_tp_lora_request(model, peft_config, config, *, supports_tp_lora: bool
     reject_tp_lora_scope(model, config, supports_tp_lora=supports_tp_lora)
     if isinstance(model, PeftModel):
         raise ValueError("Pass either a PEFT-wrapped TP model or peft_config, not both.")
-    validate_native_tp_lora_config(model, peft_config, tp_size=config.tp_size)
+    reject_native_tp_lora_config(model, peft_config, tp_size=config.tp_size)
 
 
 def reject_lora_under_tp(model, config=None, *, supports_tp_lora: bool = False) -> None:

@@ -39,7 +39,7 @@ _CONFIG_FIELDS = frozenset(
 _NATIVE_STYLES = frozenset({"colwise", "rowwise"})
 
 
-def validate_native_tp_lora_config(model: nn.Module, peft_config: LoraConfig, *, tp_size: int | None = None) -> None:
+def reject_native_tp_lora_config(model: nn.Module, peft_config: LoraConfig, *, tp_size: int | None = None) -> None:
     """Reject unsupported adapter settings and live targets before PEFT injects them.
 
     This does not change the model, configuration, initialization or TP transforms. The caller

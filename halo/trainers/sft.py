@@ -141,7 +141,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             get_ctor_arg(args, kwargs, "model", _CTOR_POSITIONS),
             get_ctor_arg(args, kwargs, "peft_config", _CTOR_POSITIONS),
             self.parallelism_config,
-            supports_tp_lora=self.SUPPORTS_TP_LORA,
+            supports_tp_lora=vars(type(self)).get("SUPPORTS_TP_LORA", False),
         )
         args, kwargs, rows = _hand_trl_a_row_stand_in(args, kwargs)
         super().__init__(*args, **kwargs)

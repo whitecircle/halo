@@ -6,12 +6,9 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from types import MethodType, SimpleNamespace
 
-import peft
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-import transformers
-from packaging.version import Version
 from peft import LoraConfig, get_peft_model
 from peft.tuners.lora.layer import LoraLayer
 from torch.distributed.device_mesh import init_device_mesh
@@ -33,13 +30,7 @@ LORA_RANK = 4
 TARGETS = ("q_proj", "o_proj")
 
 
-def require_native_runtime() -> None:
-    assert Version(peft.__version__) >= Version("0.22.0"), "Native TP tests require PEFT >= 0.22.0"
-    assert Version(transformers.__version__) >= Version("5.17.0"), "Native TP tests require Transformers >= 5.17.0"
-
-
 def write_tiny_checkpoint(path: str) -> None:
-    require_native_runtime()
     torch.manual_seed(BASE_SEED)
     config = LlamaConfig(
         vocab_size=64,
@@ -69,7 +60,6 @@ def native_model(
     autocast_adapter_dtype: bool = True,
     device: torch.device | str = "cpu",
 ):
-    require_native_runtime()
     load_kwargs = {}
     if parallel:
         mesh = init_device_mesh(torch.device(device).type, (world_size,), mesh_dim_names=("tp",))

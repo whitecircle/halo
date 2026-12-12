@@ -123,7 +123,7 @@ def test_preflight_accepts_native_targets_without_mutation(preflight_model):
     config = _config()
     before_config = copy.deepcopy(vars(config))
     before_params = {name: id(param) for name, param in preflight_model.named_parameters()}
-    lora.validate_native_tp_lora_config(preflight_model, config, tp_size=2)
+    lora.reject_native_tp_lora_config(preflight_model, config, tp_size=2)
     assert vars(config) == before_config
     assert {name: id(param) for name, param in preflight_model.named_parameters()} == before_params
 
@@ -132,7 +132,7 @@ def test_preflight_resolves_all_linear_on_a_copy(preflight_model):
     config = _config()
     config.target_modules = "all-linear"
     config.exclude_modules = {"lm_head"}
-    lora.validate_native_tp_lora_config(preflight_model, config)
+    lora.reject_native_tp_lora_config(preflight_model, config)
     assert config.target_modules == "all-linear"
     assert config.exclude_modules == {"lm_head"}
 
@@ -140,7 +140,7 @@ def test_preflight_resolves_all_linear_on_a_copy(preflight_model):
 @pytest.mark.parametrize("initialization", [False, "gaussian", "orthogonal", "pissa"])
 def test_preflight_refuses_unvalidated_initializers(preflight_model, initialization):
     with pytest.raises(ValueError, match="init_lora_weights=True"):
-        lora.validate_native_tp_lora_config(preflight_model, _config(init_lora_weights=initialization))
+        lora.reject_native_tp_lora_config(preflight_model, _config(init_lora_weights=initialization))
 
 
 @pytest.mark.parametrize(
@@ -165,33 +165,33 @@ def test_preflight_refuses_unsupported_options(preflight_model, field, value):
     config = _config()
     setattr(config, field, value)
     with pytest.raises(ValueError, match=field):
-        lora.validate_native_tp_lora_config(preflight_model, config)
+        lora.reject_native_tp_lora_config(preflight_model, config)
 
 
 @pytest.mark.parametrize("style", [None, "colwise_gather_output", "packed_colwise", "rowwise_rep"])
 def test_preflight_refuses_unplanned_or_unsupported_tp_styles(preflight_model, style):
     preflight_model.tp_plan["q_proj"] = style
     with pytest.raises(ValueError, match="unsupported TP style"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 def test_preflight_refuses_plain_sharded_base(preflight_model):
     preflight_model.q_proj.weight = nn.Parameter(preflight_model.q_proj.weight.to_local().clone())
     with pytest.raises(ValueError, match="global base Linear geometry"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 def test_preflight_refuses_wrong_base_placement(preflight_model, mesh):
     preflight_model.q_proj.weight = _place(nn.Parameter(torch.zeros(8, 8)), mesh, Shard(1))
     with pytest.raises(ValueError, match="incorrect TP placement"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 def test_preflight_refuses_no_matching_targets(preflight_model):
     config = _config()
     config.target_modules = {"does_not_exist"}
     with pytest.raises(ValueError, match="matched no supported"):
-        lora.validate_native_tp_lora_config(preflight_model, config)
+        lora.reject_native_tp_lora_config(preflight_model, config)
 
 
 def test_preflight_refuses_an_output_head_even_with_literal_colwise_plan(preflight_model, mesh):
@@ -200,13 +200,13 @@ def test_preflight_refuses_an_output_head_even_with_literal_colwise_plan(preflig
     preflight_model.tp_plan["lm_head"] = "colwise"
     preflight_model.lm_head.weight = _place(preflight_model.lm_head.weight, mesh, Shard(0))
     with pytest.raises(ValueError, match="input/output embedding module"):
-        lora.validate_native_tp_lora_config(preflight_model, config)
+        lora.reject_native_tp_lora_config(preflight_model, config)
 
 
 def test_preflight_refuses_a_renamed_input_embedding_by_identity(preflight_model):
     preflight_model.embed_tokens = preflight_model.q_proj
     with pytest.raises(ValueError, match="input/output embedding module"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 @pytest.mark.parametrize("postflight", [False, True])
@@ -215,20 +215,20 @@ def test_requested_tp_size_must_match_native_mesh(preflight_model, postflight_mo
         if postflight:
             lora.verify_native_tp_lora_model(postflight_model, tp_size=4)
         else:
-            lora.validate_native_tp_lora_config(preflight_model, _config(), tp_size=4)
+            lora.reject_native_tp_lora_config(preflight_model, _config(), tp_size=4)
 
 
 def test_native_distributed_config_must_match_mesh(preflight_model):
     preflight_model.config.distributed_config.tp_size = 4
     with pytest.raises(ValueError, match="distributed_config.tp_size"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 @pytest.mark.parametrize("axis", ["fsdp_size", "pp_size"])
 def test_combined_native_axes_remain_refused(preflight_model, axis):
     setattr(preflight_model.config.distributed_config, axis, 2)
     with pytest.raises(ValueError, match="combined with TP"):
-        lora.validate_native_tp_lora_config(preflight_model, _config())
+        lora.reject_native_tp_lora_config(preflight_model, _config())
 
 
 def test_postflight_accepts_native_structure_without_mutation(postflight_model):

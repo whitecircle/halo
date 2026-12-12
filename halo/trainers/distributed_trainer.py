@@ -202,7 +202,7 @@ class DistributedTrainerMixin(
     SUPPORTS_CP: ClassVar[bool] = False
     SUPPORTS_HYBRID_CP: ClassVar[bool] = False
     SUPPORTS_TP_LORA: ClassVar[bool] = False
-    _native_tp_lora: ClassVar[bool] = False
+    _native_tp_lora: bool = False
     # Why this trainer refuses PP; None admits it.
     PP_REFUSAL: ClassVar[str | None] = (
         "a pipeline stage holds only a contiguous subset of the layers, so this trainer's "
@@ -390,11 +390,10 @@ class DistributedTrainerMixin(
         # scaffold needs it for the bucketed grad sweeps (TP replicated, QLoRA) over groups spanning OS nodes.
         agree_rank_uniform_env()
 
-        self._native_tp_lora = False
         # Validate the live adapter layout before any wrapping changes its parameter geometry.
         if config.is_tp_mode:
             model = self._top_level_model()
-            reject_lora_under_tp(model, config, supports_tp_lora=self.SUPPORTS_TP_LORA)
+            reject_lora_under_tp(model, config, supports_tp_lora=vars(type(self)).get("SUPPORTS_TP_LORA", False))
             self._native_tp_lora = find_peft_model(model) is not None
         if (peft_model := find_peft_model(self.model)) is not None:
             apply_expert_lora_trainability(peft_model)
