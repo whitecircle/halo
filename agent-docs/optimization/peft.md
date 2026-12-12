@@ -3,7 +3,7 @@
 LoRA trains small rank-decomposed adapter matrices while the base model stays frozen, eliminating optimizer
 states for frozen parameters.
 
-It runs under DDP/FSDP, EP, attention-only CP and pure ETP; TP, EP+TP and PP reject it, and QLoRA runs only
+It runs under DDP/FSDP, EP, attention-only CP, pure ETP and dense SFT with pure TP (DP=1); EP+TP and PP reject it, and QLoRA runs only
 under DDP/FSDP and attention-only CP on dense models (full matrix and reasons: [Parallelism compatibility](#parallelism-compatibility)).
 Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense hybrid SFT](../parallelism/context-parallelism.md#dense-hybrid-sft)).
 Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
@@ -269,9 +269,9 @@ own ([Data Parallelism](../parallelism/data-parallelism.md#fsdp2-strategy-by-mod
 | HSDP | Yes | No | None | Pure DP or CP only, so expert adapters train at `ep_size: 1`; every replica starts from the first one's adapters ([HSDP](../parallelism/data-parallelism.md#hsdp-hybrid-sharded-data-parallel)). QLoRA rejected: `use_hsdp` is refused under QLoRA, which skips FSDP2 ([QLoRA](#quantized-training-qlora)) |
 | EP | Yes | No | Attention + experts | Attention via PEFT; expert FFNs via native grouped adapters. QLoRA rejected: EP loaders materialize plain de-quantized weights, losing `Params4bit` |
 | CP | Yes* | Yes* | None | *Attention-only CP supports adapters; [dense Qwen3.5/3.6 hybrid CP2 SFT](../parallelism/context-parallelism.md#dense-hybrid-sft) rejects both LoRA and QLoRA. CP shards the sequence, not the weights, so supported adapters stay replicated; standard `from_pretrained` preserves `Params4bit`. QLoRA is only for attention-only CP on a **dense** model: an MoE takes the grouped-GEMM loader, which rejects a quantized base |
-| TP | **No** | No | — | Rejected: adapters are plain tensors outside the TP graph |
+| TP | Dense SFT only | No | Ordinary colwise/rowwise linear adapters | Native PEFT TP factors on a pure TP mesh with DP=1 require `lora_dropout: 0.0` (omitting it uses TRL's rejected 0.05 default); other trainers, MoE, and quantized bases remain rejected |
 | EP+CP | Yes | No | Attention + experts | Both active |
-| EP+TP | **No** | No | — | Both adapter kinds rejected: attention LoRA as under TP, native expert LoRA by the gate's `model_has_expert_lora` arm |
+| EP+TP | **No** | No | — | Both adapter kinds rejected; native TP LoRA is dense SFT with DP=1 only |
 | ETP | Yes | No | Attention only | Expert adapters rejected at config time by `ParallelismConfig` (`expert_tp_size > 1` gives the replicated adapter half a partial, never-synced gradient) |
 | EP+ETP | Yes | No | Attention only | Expert adapters rejected at config time, as under ETP |
 | PP | **No** | No | — | Rejected, as a `peft_config` or an already PEFT-wrapped model, since the adapter save and resume are not stage-aware ([PP rejected combinations](../parallelism/pipeline-parallelism.md#rejected-combinations)) |
@@ -285,17 +285,13 @@ The default save writes a standalone adapter; `merge_expert_lora_on_save: true` 
 base for a servable HF checkpoint instead, keeping the unmerged adapter beside it for resume
 ([Merging adapters](#merging-adapters)).
 
-**TP / EP+TP.** For a colwise-sharded base, `lora_B` becomes a per-rank output shard while `lora_A` stays
-replicated. Nothing broadcasts the replicated matrix (it diverges from init) and nothing distinguishes the
-sharded one from a replica (the TP replicated-grad sync averages and corrupts it), so the trained adapter is
-rank-inconsistent and will not reload onto a non-TP model. Use FSDP/DP, CP, or pure ETP instead.
-
-The gate is `reject_lora_under_tp` (`halo/trainers/parallelism/adapter_rules.py`) and it refuses both
-adapter kinds: a `PeftModel` or any PEFT tuner layer injected in place (read off the tuner layers, so a
-backbone's own `lora_*` weights stay base weights), and the native grouped expert adapters, checked first via
-`model_has_expert_lora`, which are no tuner layer and which the TP replicated-grad sweep skips by parameter
-identity. `expert_tp_size > 1` rejects expert LoRA earlier still, at config time in `ParallelismConfig`,
-before the checkpoint downloads.
+**TP / EP+TP.** Native PEFT LoRA runs only for dense SFT on a pure TP mesh with DP=1. Colwise and rowwise
+linear adapters use PEFT's TP-aware factors and forward path; Halo validates the live layout before training and
+keeps DTensor and plain adapter parameters in separate optimizer groups. Adapter-only checkpoints can be restored
+under the same TP layout and saved adapters remain portable to an unsharded base. Non-default initializers,
+quantized bases, unsupported adapter options, MoE, EP+TP, and every non-SFT trainer remain rejected by
+`reject_lora_under_tp` (`halo/trainers/parallelism/adapter_rules.py`). Native grouped expert adapters are still
+rejected under TP, as are expert adapters with `expert_tp_size > 1` at config time.
 
 ### Adapters must train
 
@@ -717,11 +713,13 @@ replaces them, and the adapter config lands in `original_adapter_config/`.
 ## Tests and benchmarks
 
 ```bash
-# LoRA SFT under one shape (ep / ep_cp / etp / cp / fsdp / dp_stock_experts, --qlora for a 4-bit base), the save
-# reloaded on a fresh base; LoRA under TP is refused at construction (tests/cpu/trainers/test_expert_lora_tp_gate.py),
+# LoRA SFT under one shape (ep / ep_cp / etp / cp / fsdp / dp_stock_experts / pure dense tp,
+# --qlora for a 4-bit base), the save reloaded on a fresh base; unsupported TP LoRA layouts are
+# refused at construction (tests/cpu/trainers/test_expert_lora_tp_gate.py),
 # adapters that left the wrap frozen likewise (tests/cpu/peft/test_adapters_trainable_check.py)
 torchrun --nproc_per_node=2 tests/gpu/trainers/lora/test_lora_sft_modes.py --model gpt_oss_20b --mode ep --save-reload
 torchrun --nproc_per_node=2 tests/gpu/trainers/lora/test_lora_sft_modes.py --model qwen3_0_6b --mode cp --save-reload --resume
+torchrun --nproc_per_node=2 tests/gpu/trainers/lora/test_lora_sft_modes.py --model qwen3_0_6b --mode tp --save-reload --resume
 # merge_expert_lora_on_save checkpoint: servable, and resumed exactly against an uninterrupted run
 torchrun --nproc_per_node=2 tests/gpu/trainers/lora/test_lora_merged_save_resume.py \
     --family gpt_oss --adapters mixed

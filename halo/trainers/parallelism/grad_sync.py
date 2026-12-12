@@ -18,6 +18,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.models.introspection.unwrapping import find_peft_model
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -296,8 +297,10 @@ class GradientSyncMixin:
 
         def build() -> set[int]:
             model = self._top_level_model()
-            names = set(per_head_norm_param_names(model))
-            ids = {id(param) for name, param in model.named_parameters() if name in names}
+            # PEFT adds name prefixes, but the TP loader registered these on the underlying HF model.
+            registered_model = peft.get_base_model() if (peft := find_peft_model(model)) is not None else model
+            names = set(per_head_norm_param_names(registered_model))
+            ids = {id(param) for name, param in registered_model.named_parameters() if name in names}
             if names and not ids:
                 raise RuntimeError(
                     f"TP registered {len(names)} per-head attention norms for the step-time gradient SUM, but "
