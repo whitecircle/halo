@@ -35,7 +35,8 @@ joined with `ray_address`, export the keys before `ray start` on each node: acto
 environment, not the trainer's.
 
 Export `RAY_prestart_worker_first_driver=0` before `ray start` too, or for the trainer when `ray_address` is
-unset. Without it each node starts one idle Ray worker per CPU when the first trainer rank joins, and on a many-core node those workers can use up the
+unset. Without it every Ray instance starts one idle worker per CPU it counts when the first trainer rank joins, and
+with `ray_address` unset each rank starts an instance of its own. On a many-core node those workers can use up the
 container's thread limit
 ([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗).
 
