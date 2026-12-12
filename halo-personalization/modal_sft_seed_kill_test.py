@@ -86,10 +86,17 @@ def _adapter_max_abs_diff(left: Path, right: Path) -> float:
     return max(float((a[k].float() - b[k].float()).abs().max()) for k in a)
 
 
-def _write_leaf_config(user: str, out_yaml: Path, *, max_steps: int, learning_rate: float) -> None:
+def _write_leaf_config(
+    user: str,
+    out_yaml: Path,
+    *,
+    output_dir: Path,
+    max_steps: int,
+    learning_rate: float,
+) -> None:
     cfg = yaml.safe_load(Path("/pkg/configs/cw-stb-u-leaf-halo-modal.yaml").read_text())
     cfg["dataset"] = [f"/pkg/data/train_{user}.jsonl"]
-    cfg["output_dir"] = f"/mnt/halo/outputs/cw-stb-{user}-sft-seed"
+    cfg["output_dir"] = str(output_dir)
     cfg["max_steps"] = max_steps
     cfg["seed"] = TRAIN_SEED
     cfg["learning_rate"] = learning_rate
@@ -132,9 +139,9 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
     os.environ["HALO_SEED_ADAPTER"] = str(residual)
 
     # lr=0 + one step: optimizer must not move weights away from the seeded residual.
-    step0_yaml = Path(f"/tmp/sft_seed_step0_{user}.yaml")
-    _write_leaf_config(user, step0_yaml, max_steps=1, learning_rate=0.0)
     step0_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed-step0")
+    step0_yaml = Path(f"/tmp/sft_seed_step0_{user}.yaml")
+    _write_leaf_config(user, step0_yaml, output_dir=step0_out, max_steps=1, learning_rate=0.0)
     if step0_out.exists():
         shutil.rmtree(step0_out)
     proc = subprocess.run(
@@ -153,9 +160,9 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
             f"seeded SFT init differs from residual for {user} (max |Δ| {max_diff:.3e})"
         )
 
-    leaf_yaml = Path(f"/tmp/sft_seed_{user}.yaml")
-    _write_leaf_config(user, leaf_yaml, max_steps=MAX_STEPS, learning_rate=1e-4)
     train_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed")
+    leaf_yaml = Path(f"/tmp/sft_seed_{user}.yaml")
+    _write_leaf_config(user, leaf_yaml, output_dir=train_out, max_steps=MAX_STEPS, learning_rate=1e-4)
     if train_out.exists():
         shutil.rmtree(train_out)
     proc = subprocess.run(
