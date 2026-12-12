@@ -9,7 +9,8 @@ prompt, and a preference prompt ending in such a turn renders it as history, as 
 tokenizes it, the replies after it trained after the served prompt. ``gemma4-chat.jinja`` is the hub template it was
 cut from, byte for byte with thinking on but for that last turn, which opens with the closed thought channel, and with
 thinking off the closed channel opens every model turn the hub leaves without one; either way it keeps open the model
-turn the hub closes before a generation prompt that continues it."""
+turn the hub closes before a generation prompt that continues it, and closes a Gemma-native turn holding its tool
+responses and an answer, as the hub does."""
 
 import copy
 import functools
@@ -51,6 +52,9 @@ REPLY = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "conte
 SECOND_REPLY = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
 CALL_TEXT = "Let me look it up."
 SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
+# Gemma's native form, a model turn holding its own tool responses and the answer to them, which only the chat template
+# renders.
+HUB_SHAPES = (*SHAPES, "native-tool-round")
 SWITCHES = ("off", "on", "unset")
 
 
@@ -107,6 +111,18 @@ def _conversation(shape: str, reasoning: bool) -> tuple[list[dict], dict]:
             [_user([{"type": "image"}, {"type": "text", "text": "What is this?"}]), _reply("A cat.", reasoning)],
             {},
         ),
+        "native-tool-round": (
+            [
+                tool_round[0],
+                _reply(
+                    "It is sunny.",
+                    reasoning,
+                    tool_calls=[CALL],
+                    tool_responses=[{"name": "get_weather", "response": "SUNNY"}],
+                ),
+            ],
+            {"tools": TOOLS},
+        ),
     }
     return rows[shape]
 
@@ -159,7 +175,7 @@ def _close_every_model_turn(text: str) -> str:
 
 @pytest.mark.parametrize("generation", [False, True], ids=["training", "generation"])
 @pytest.mark.parametrize("switch", SWITCHES)
-@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("shape", HUB_SHAPES)
 def test_the_chat_template_is_the_hub_template_but_the_closed_channel(shape, switch, generation):
     hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
     ours = CHAT_TEMPLATE.read_text()
