@@ -56,7 +56,7 @@ def main():
     calibration, args, sft_config, model_config, dist_args = parse_script_args(
         CalibrationArguments, SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
-    reject_unsupported_calibration(args, sft_config, model_config, dist_args)
+    reject_unsupported_calibration(args, sft_config, model_config, dist_args, rows=calibration.calibration_rows)
     # The pass is one evaluation: the collator and the row rules size for an eval batch only on a run that evaluates,
     # and no tracker run opens for it.
     sft_config.eval_strategy = IntervalStrategy.EPOCH

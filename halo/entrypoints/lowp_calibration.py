@@ -43,12 +43,24 @@ _SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "k
 _LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only")
 
 
-def reject_unsupported_calibration(args, training_config, model_config, dist_args) -> None:
-    """COLLECTIVE: refuse, before any load, what the pass has not been run under. TP, CP and expert TP hand one token's
-    input to several ranks, which the cross-rank sums would count once each. A pipeline stage holds part of the model.
-    Adapters and a from-scratch draw are not the weights an export quantizes. Padded positions run through every
-    quantized GEMM like tokens, so their count and inputs would follow how rows fall into batches. Generated tokens
-    would be observed beside the rows. A pre-sharded dataset gives each rank other rows than the manifest records."""
+def _reject_partial_eval_batches(rows: int, data_parallel_size: int, eval_batch: int) -> None:
+    """The evaluation loader fills a rank's short last batch with repeated rows, which the observers count twice."""
+    whole_step = data_parallel_size * eval_batch
+    if rows % whole_step:
+        raise ValueError(
+            f"calibration_rows={rows} does not fill whole evaluation batches on each of the {data_parallel_size} "
+            f"data-parallel ranks at per_device_eval_batch_size={eval_batch}, and the evaluation loader would fill "
+            f"the short batch with repeated rows, which the observers count twice. Use a multiple of {whole_step}."
+        )
+
+
+def reject_unsupported_calibration(args, training_config, model_config, dist_args, *, rows: int) -> None:
+    """COLLECTIVE: refuse, before any load, what the pass has not been run under, and ``rows`` that leave a short
+    evaluation batch. TP, CP and expert TP hand one token's input to several ranks, which the cross-rank sums would
+    count once each. A pipeline stage holds part of the model. Adapters and a from-scratch draw are not the weights an
+    export quantizes. Padded positions run through every quantized GEMM like tokens, so their count and inputs would
+    follow how rows fall into batches. Generated tokens would be observed beside the rows. A pre-sharded dataset gives
+    each rank other rows than the manifest records."""
     if not training_config.padding_free:
         if training_config.per_device_eval_batch_size != 1:
             raise ValueError(
@@ -87,6 +99,7 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     reject_non_default_args("A low-precision calibration pass (merge the adapter first)", model_config, "use_peft")
     reject_non_default_args("A low-precision calibration pass (rows come from dataset)", args, "token_sources")
     # With TP, CP, expert TP and PP refused, every rank is a data-parallel rank.
+    _reject_partial_eval_batches(rows, get_global_world_size(), training_config.per_device_eval_batch_size)
     if is_presharded_dataset_load_across_ranks(args.dataset, get_global_world_size()):
         raise ValueError(
             f"{args.dataset} is saved in shards, one per data-parallel rank, so each rank would draw its calibration "
@@ -264,14 +277,9 @@ def run_lowp_calibration(
             f"lowp_precision={lowp.precision!r} takes no static input scale; the calibration pass observes under "
             f"lowp_precision: {CALIBRATED_PRECISION} only."
         )
-    whole_step = trainer.parallelism_config.data_parallel_size * trainer.args.per_device_eval_batch_size
-    if rows % whole_step:
-        # The evaluation loader fills a rank's short last batch with repeated rows, which the observers count twice.
-        raise ValueError(
-            f"calibration_rows={rows} does not fill whole evaluation batches on each of the "
-            f"{trainer.parallelism_config.data_parallel_size} data-parallel ranks at per_device_eval_batch_size="
-            f"{trainer.args.per_device_eval_batch_size}. Use a multiple of {whole_step}."
-        )
+    _reject_partial_eval_batches(
+        rows, trainer.parallelism_config.data_parallel_size, trainer.args.per_device_eval_batch_size
+    )
     dataset = select_calibration_rows(trainer.train_dataset, rows, seed)
     fingerprint, tokens = rows_fingerprint(dataset) if is_global_main_process() else ("", 0)
     baseline = None

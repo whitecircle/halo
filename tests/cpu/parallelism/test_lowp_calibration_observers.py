@@ -254,6 +254,7 @@ def _refusal(
     generate_eval_examples=False,
     use_peft=False,
     token_sources=None,
+    rows=8,
     **parallelism,
 ):
     training_config = SimpleNamespace(
@@ -264,6 +265,7 @@ def _refusal(
         training_config,
         ModelArguments(model_name_or_path="m", use_peft=use_peft),
         ParallelismArguments(**parallelism),
+        rows=rows,
     )
 
 
@@ -314,6 +316,17 @@ def test_a_presharded_dataset_is_refused_before_a_load(monkeypatch):
     assert asked == [("rows", 2)]
 
 
+def test_rows_that_leave_a_short_batch_are_refused_before_a_load(monkeypatch):
+    """Every rank is a data-parallel rank, so the world size and the eval batch give the whole step before a load."""
+    monkeypatch.setattr(lowp_calibration, "is_presharded_dataset_load_across_ranks", lambda *_: False)
+    monkeypatch.setattr(lowp_calibration, "get_global_world_size", lambda: 3)
+    _refusal(lowp_precision="fp4", rows=6)
+    _refusal(lowp_precision="fp4", rows=12, eval_batch_size=2, padding_free=True)
+    for rows, eval_batch_size in ((8, 1), (9, 2)):
+        with pytest.raises(ValueError, match="does not fill whole evaluation batches on each of the 3"):
+            _refusal(lowp_precision="fp4", rows=rows, eval_batch_size=eval_batch_size, padding_free=True)
+
+
 def _rows(count: int = 12) -> Dataset:
     return Dataset.from_dict({"input_ids": [list(range(index, index + 3 + index % 4)) for index in range(count)]})
 
@@ -362,7 +375,9 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
         calibrate_lowp, "parse_script_args", lambda *_classes: (calibration, args, sft_config, model_config, dist_args)
     )
     monkeypatch.setattr(
-        calibrate_lowp, "reject_unsupported_calibration", lambda *given: calls.append(("refusals", given))
+        calibrate_lowp,
+        "reject_unsupported_calibration",
+        lambda *given, **named: calls.append(("refusals", given, named)),
     )
     monkeypatch.setattr(calibrate_lowp, "build_trainer", build)
     monkeypatch.setattr(
@@ -371,7 +386,7 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
     calibrate_lowp.main()
     parsed = (args, sft_config, model_config, dist_args)
     assert calls == [
-        ("refusals", parsed),
+        ("refusals", parsed, {"rows": 8}),
         ("build", parsed, True, []),
         (
             "pass",
