@@ -180,6 +180,10 @@ release read off `Dockerfile.vllm` / `Dockerfile.sglang` (`ARG VLLM_VERSION`, `A
   `aws-ofi-nccl` at the commit the EFA script pins, configured `--disable-tests` (its tests need `mpi.h`);
   `gdrcopy` at `GDRCOPY_COMMIT`. Blackwell's FA2 comes from `BASE_IMAGE` (default
   `nvcr.io/nvidia/pytorch:26.03-py3`).
+- **Mixture-of-Kittens build.** Its build refuses an nvcc other than torch's CUDA 13.0, and the base ships 13.2,
+  so the Blackwell build installs the 13.0 compiler and the CUDA headers torch's headers include for that step and
+  purges them after it; the extension links cudart statically. It installs with `--no-deps`, which keeps the
+  locked NCCL that DeepEP was built against, where pip would put torch's metadata pin.
 - **Hopper FA2 split-K stub.** CUDA 13.2 ptxas hangs on the 24 sm_90 split-K kernels, so the build
   swaps them for throw-stubs (`docker/training/flash_attn_split_stubs_hopper.cpp`) and pins the dense
   and varlen forwards to one split (`num_splits` 0 → 1 in `flash_api.cpp`, asserted in the build): their
