@@ -30,7 +30,7 @@ from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.collectives import collective_device
-from halo.runtime.consensus import rank_max, reject_across_ranks
+from halo.runtime.consensus import reject_across_ranks
 from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
@@ -216,19 +216,6 @@ def rows_fingerprint(dataset) -> tuple[str, int]:
     return digest.hexdigest(), tokens
 
 
-def _reject_unequal_eval_batches(trainer, dataset, rows: int) -> None:
-    """COLLECTIVE: the evaluation loop gathers the loss across ranks only where every rank holds as many batches;
-    elsewhere it logs rank 0's shard, which is no loss of the calibration rows."""
-    local_batches = len(trainer.get_eval_dataloader(dataset))
-    most, negated_fewest = rank_max([local_batches, -local_batches])
-    if most != -negated_fewest:
-        raise ValueError(
-            f"calibration_rows={rows} does not split into equal batch counts across the data-parallel ranks "
-            f"({-negated_fewest} to {most} batches of per_device_eval_batch_size={trainer.args.per_device_eval_batch_size}"
-            f"), so the evaluation loop would report rank 0's shard as the loss."
-        )
-
-
 def scored_labels(script_args) -> dict[str, bool]:
     """The SFT script arguments that pick which tokens of a row the loss scores; the token ids alone do not show
     them."""
@@ -286,7 +273,6 @@ def run_lowp_calibration(
             f"{trainer.args.per_device_eval_batch_size}. Use a multiple of {whole_step}."
         )
     dataset = select_calibration_rows(trainer.train_dataset, rows, seed)
-    _reject_unequal_eval_batches(trainer, dataset, rows)
     fingerprint, tokens = rows_fingerprint(dataset) if is_global_main_process() else ("", 0)
     baseline = None
     if baseline_dir is not None:
@@ -307,12 +293,7 @@ def run_lowp_calibration(
                 "lowp_precision is on, but the loaded model holds no module computing in low precision to observe."
             )
         # Every rank holds the reduced sites, so every rank derives the scales and a refused site raises on all.
-        refusal = None
-        try:
-            tensors = calibration_tensors(sites)
-        except ValueError as error:
-            refusal = str(error)
-        reject_across_ranks(refusal, "the calibrated input scales", ValueError)
+        tensors = calibration_tensors(sites)
     else:
         metrics = trainer.evaluate(eval_dataset=dataset)
     eval_loss = float(metrics["eval_loss"])

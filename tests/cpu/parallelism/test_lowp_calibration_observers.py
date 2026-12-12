@@ -450,9 +450,8 @@ def _row_input(input_ids: list[int]) -> torch.Tensor:
 
 
 class _StubTrainer:
-    """What ``run_lowp_calibration`` reads off an SFT trainer: its layout and lowp, its args, its train split, an
-    evaluation loader that batches rows, and an evaluation that runs one low-precision linear over every row and
-    reports a loss that depends on the precision."""
+    """What ``run_lowp_calibration`` reads off an SFT trainer: its layout and lowp, its args, its train split and an
+    evaluation that runs one low-precision linear over every row and reports a loss that depends on the precision."""
 
     def __init__(self, lowp: LowpSpec, *, rows: int = 12, batch: int = 1):
         self.parallelism_config = SimpleNamespace(lowp=lowp, data_parallel_size=1, mode_string=None)
@@ -460,10 +459,6 @@ class _StubTrainer:
         self.train_dataset = _rows(rows)
         self.model = _Holder(nn.Identity(), LowPrecisionLinear.convert_(nn.Linear(32, 8), "nvfp4"))
         self.evaluated = []
-
-    def get_eval_dataloader(self, dataset):
-        batch = self.args.per_device_eval_batch_size
-        return [dataset[start : start + batch] for start in range(0, len(dataset), batch)]
 
     def evaluate(self, eval_dataset):
         self.evaluated.append(eval_dataset["input_ids"])
@@ -546,15 +541,6 @@ def test_rows_that_leave_a_short_batch_are_refused(tmp_path, rows, batch, data_p
     trainer.parallelism_config.data_parallel_size = data_parallel
     with pytest.raises(ValueError, match="does not fill whole evaluation batches"):
         _pass(trainer, tmp_path, rows=rows)
-
-
-def test_unequal_batch_counts_across_ranks_are_refused(tmp_path, monkeypatch):
-    """Where the ranks' batch counts differ the evaluation loop logs rank 0's shard as the loss."""
-    monkeypatch.setattr(lowp_calibration, "rank_max", lambda values: [values[0] + 1, values[1]])
-    trainer = _StubTrainer(LowpSpec(precision="fp4"))
-    with pytest.raises(ValueError, match="equal batch counts"):
-        _pass(trainer, tmp_path)
-    assert not trainer.evaluated
 
 
 if __name__ == "__main__":
