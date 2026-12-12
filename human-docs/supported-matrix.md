@@ -286,17 +286,11 @@ What each mode writes, and which resumes are exact:
 
 ## Validation
 
-The GPU tests run on 8× B300 machines. Two 8-GPU machines ran node-local `ep8`
-with DP through a per-node save, resume and evaluation, cross-node `ep16` through
-a gathered save and reload, cross-node weight sync on both engines, and the two
-pipeline-parallel recipes, the Qwen3-8B one through a per-node save, resume and
-merge. At four GPUs a machine, two machines also ran an MTP head under node-local EP
-and plain FSDP2, and gpt-oss-20b at `ep2` with ETP4. The other multi-node shapes run
-as a two-node simulation on one host.
-Checkpoints written by Halo 1.1.0 resume and export; a sharded EP save needs
-`merge-ep-shards` first.
-The full scope: [Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗
-and [Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗.
+The GPU tests run on 8× B300 machines.
+[Release validation](../agent-docs/infrastructure/ci.md#release-validation) ↗ lists the runs
+the current release was validated with, and
+[Verified topologies](../agent-docs/parallelism/multi-node.md#verified-topologies) ↗ the runs
+on more than one machine.
 
 ## Limits
 
