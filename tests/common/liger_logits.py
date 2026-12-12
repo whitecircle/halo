@@ -90,6 +90,17 @@ def _loss_and_grads(model, rows, labels, *, liger: bool) -> tuple[torch.Tensor, 
     return out.loss.detach().float(), grads, out.logits.detach()
 
 
+def _scored_plane_findings(what: str, logits: torch.Tensor) -> list[str]:
+    """Liger ran once, on a copy of fp32 logits the forward returns, and on the upcast's own plane of 16-bit ones."""
+    if len(_scored) != 1:
+        return [f"{what} ran Liger's kernel {len(_scored)} times"]
+    if logits.dtype == torch.float32 and _scored[0] == logits.untyped_storage().data_ptr():
+        return [f"{what}: Liger scored the model's own fp32 logits"]
+    if logits.dtype != torch.float32 and _scored != _handed:
+        return [f"{what}: Liger scored a copy of the plane the upcast built"]
+    return []
+
+
 def _case_findings(name: str, family: TinyFamily, dtype: torch.dtype) -> list[str]:
     findings = []
     model = _model(family, dtype)
@@ -120,17 +131,6 @@ def _case_findings(name: str, family: TinyFamily, dtype: torch.dtype) -> list[st
     if not torch.equal(evaluated, clean):
         findings.append(f"{name}: the eval forward's logits are not a forward's without labels")
     return findings + _scored_plane_findings(f"{name}: the eval forward", evaluated)
-
-
-def _scored_plane_findings(what: str, logits: torch.Tensor) -> list[str]:
-    """Liger ran once, on a copy of fp32 logits the forward returns, and on the upcast's own plane of 16-bit ones."""
-    if len(_scored) != 1:
-        return [f"{what} ran Liger's kernel {len(_scored)} times"]
-    if logits.dtype == torch.float32 and _scored[0] == logits.untyped_storage().data_ptr():
-        return [f"{what}: Liger scored the model's own fp32 logits"]
-    if logits.dtype != torch.float32 and _scored != _handed:
-        return [f"{what}: Liger scored a copy of the plane the upcast built"]
-    return []
 
 
 def forward_findings() -> list[str]:
