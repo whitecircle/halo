@@ -1017,6 +1017,14 @@ MANIFEST: dict[str, TestSpec] = {
                     ("qwen3_moe", "tp2dp2", 4, ("gpu", "full", "4gpu", "tp", "moe", "qwen3")),
                 )
             ),
+            # MoK's buffers sized from the DPO config's budget, through the reference sweep and the resume.
+            *(
+                Row(f"--trainer dpo --family qwen3_moe --mode mok{peft}", nproc=4, markers=markers)
+                for peft, markers in (
+                    ("", ("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
+                    (" --peft", ("gpu", "full", "4gpu", "ep", "lora", "moe", "qwen3")),
+                )
+            ),
             # Attention LoRA under expert TP on the families whose projections the index cannot name.
             *(
                 Row(f"--trainer dpo --family {family} --mode {mode} --peft", nproc=nproc, markers=markers)
