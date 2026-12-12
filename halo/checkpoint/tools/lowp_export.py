@@ -662,6 +662,32 @@ def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
     return quantized, modules
 
 
+def _observed_module_names(plan: _ExportPlan, modules: list[str]) -> dict[str, str]:
+    """``{stored module: the name the loaded model, and so a calibration pass, gives it}`` where the two differ, as a
+    family's key conversion renames them (DeepSeek-V4 stores ``ffn.shared_experts.w1`` and loads
+    ``mlp.shared_experts.gate_proj``). An expert's projection keeps its stored index and projection under the layer
+    path of the bank it loads into, the EP layer the pass observed."""
+    containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
+    stored_expert = re.compile(rf"(?P<layer>.+)\.(?P<container>{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)")
+    live_layer = re.compile(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)")
+    observed = {}
+    for module in modules:
+        targets = plan.live_names.get(f"{module}.weight", ())
+        if not targets:
+            continue
+        expert = stored_expert.fullmatch(module)
+        if expert is None:
+            name = targets[0].removesuffix(".weight")
+        else:
+            layer = live_layer.match(targets[0])
+            if layer is None:
+                continue
+            name = f"{layer['layer']}.{expert['container']}.{expert['index']}.{expert['proj']}"
+        if name != module:
+            observed[module] = name
+    return observed
+
+
 def _merged_layer_key(name: str) -> str | None:
     """The merged layer an engine loads ``name`` into, for the projections vLLM fuses: a dense MLP's ``gate_proj`` and
     ``up_proj`` (``gate_up_proj``) and an expert's first two per-expert keys (``w13``). None for any other weight."""
@@ -1126,14 +1152,25 @@ def quantize_checkpoint(
         "keep_last_blocks": keep_last_blocks,
     }
     if calibration_dir is not None:
-        scales, input_scales = calibrated_input_scales(calibration_dir, engine_modules, fmt=fmt, scope=restated_scope)
+        scales, input_scales = calibrated_input_scales(
+            calibration_dir,
+            engine_modules,
+            fmt=fmt,
+            scope=restated_scope,
+            observed_names=_observed_module_names(plan, engine_modules),
+        )
         plan = replace(plan, input_global_scales=scales)
     if gptq_dir is not None:
         rounded_modules = engine_modules if export_format == COMPRESSED_TENSORS else _selected_matrices(plan)
         plan = replace(
             plan,
             gptq=read_gptq_weights(
-                gptq_dir, rounded_modules, fmt=fmt, scope=restated_scope, compute_dtype=plan.compute_dtype
+                gptq_dir,
+                rounded_modules,
+                fmt=fmt,
+                scope=restated_scope,
+                compute_dtype=plan.compute_dtype,
+                observed_names=_observed_module_names(plan, rounded_modules),
             ),
         )
     # After the header-only refusals, since it reads the merged partitions' data.

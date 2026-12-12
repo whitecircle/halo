@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import torch
@@ -163,9 +164,16 @@ def _site_index(calibration_dir: str, manifest: dict) -> dict[tuple[str, int], t
 
 
 def read_gptq_weights(
-    calibration_dir: str, modules: list[str], *, fmt: str, scope: dict, compute_dtype: torch.dtype
+    calibration_dir: str,
+    modules: list[str],
+    *,
+    fmt: str,
+    scope: dict,
+    compute_dtype: torch.dtype,
+    observed_names: Mapping[str, str] | None = None,
 ) -> GptqWeights:
-    """The GPTQ codes for each of ``modules``, the checkpoint modules an export quantizes, from the pass
+    """The GPTQ codes for each of ``modules``, the checkpoint modules an export quantizes, each looked up
+    under ``observed_names[module]`` (the name it loads into, as :func:`calibrated_input_scales` does), from the pass
     ``calibration_dir`` records. Refused before anything is written: a pass that rounded another format, under another
     ``lowp_*`` scope or from another compute dtype, a module no site covers, a site no module reads, a site counting
     other experts than the checkpoint holds, and starved experts other than the manifest counts."""
@@ -198,10 +206,12 @@ def read_gptq_weights(
     uncovered: list[str] = []
     read: dict[str, set[int]] = {}
     starved_experts: dict[str, set[int]] = {}
+    observed_names = observed_names or {}
     for module in modules:
-        site, expert, position = expert_site_position(module, sites)
+        observed = observed_names.get(module, module)
+        site, expert, position = expert_site_position(observed, sites)
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = module if site is None else site
+        site = observed if site is None else site
         entry = sites.get(site)
         if entry is None or entry["kind"] != kind or expert >= entry["groups"]:
             uncovered.append(module)

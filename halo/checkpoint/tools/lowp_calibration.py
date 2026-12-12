@@ -8,6 +8,7 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -168,12 +169,18 @@ def _expert_site(module: str, sites: dict) -> tuple[str | None, int]:
 
 
 def calibrated_input_scales(
-    calibration_dir: str, modules: list[str], *, fmt: str, scope: dict
+    calibration_dir: str,
+    modules: list[str],
+    *,
+    fmt: str,
+    scope: dict,
+    observed_names: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """``({module: its input_global_scale, shape [1]}, provenance)`` for each of ``modules``, the checkpoint modules an
-    export quantizes, from the pass ``calibration_dir`` records. A dense module reads the site of its own name. An
-    expert's projection reads its EP layer's site at its expert index, gate and up the same value when the layer
-    observed them as one. Refused before anything is written: a pass that observed another format or another
+    export quantizes, from the pass ``calibration_dir`` records. Each is looked up under ``observed_names[module]``,
+    the name the loaded model, and so the pass, gives it, its own where absent: a checkpoint may store a module under
+    another name than it loads into. A dense module reads the site of that name. An expert's projection reads its EP
+    layer's site at its expert index, gate and up the same value when the layer observed them as one. Refused before anything is written: a pass that observed another format or another
     ``lowp_*`` scope, a module no site of its kind covers, a site no module reads, and an expert site counting other
     experts than the checkpoint holds."""
     manifest, tensors = read_calibration(calibration_dir)
@@ -193,10 +200,12 @@ def calibrated_input_scales(
     scales: dict[str, torch.Tensor] = {}
     uncovered: list[str] = []
     read_by_site: dict[str, set[int]] = {}
+    observed_names = observed_names or {}
     for module in modules:
-        site, index = _expert_site(module, sites)
+        observed = observed_names.get(module, module)
+        site, index = _expert_site(observed, sites)
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = module if site is None else site
+        site = observed if site is None else site
         if sites.get(site, {}).get("kind") != kind:
             uncovered.append(module)
             continue

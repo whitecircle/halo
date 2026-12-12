@@ -27,6 +27,7 @@ from halo.entrypoints.lowp_gptq import GptqSettings, _Group, _Output, _Roster, r
 from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator
 from halo.kernels.lowp.quantization import dequantize
 from tests.common.repo import load_script_module
+from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
 
 _BLOCKS, _EXPERTS, _HIDDEN, _WIDTH = 3, 2, 64, 128
 _PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
@@ -249,6 +250,92 @@ def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
     weights = read_gptq_weights(gptq, _modules(), fmt="nvfp4", scope=_SCOPE, compute_dtype=torch.bfloat16)
     for module in _modules():
         assert torch.equal(twin[f"{module}.weight"], dequantize(weights.tensor(module))), module
+
+
+def test_each_module_reads_the_codes_of_the_name_it_loads_into(tmp_path):
+    """DeepSeek-V4 stores ``ffn.shared_experts.w1`` and ``ffn.experts.<i>.w1`` and loads them as
+    ``mlp.shared_experts.gate_proj`` and into the EP layer at ``mlp``, the names the pass gives its sites. A diagonal
+    pass over those names must export the round-to-nearest export bit for bit."""
+    src = tmp_path / "dsv4"
+    build_tiny_family_checkpoint(TINY_MOE_FAMILIES["deepseek_v4"], str(src), overrides={"num_hidden_layers": 2})
+    ckpt = {key: value for shard in src.glob("*.safetensors") for key, value in load_file(shard).items()}
+    experts = json.loads((src / "config.json").read_text())["n_routed_experts"]
+    groups = []
+    for block in range(2):
+        stored, live = f"model.layers.{block}.ffn", f"model.layers.{block}.mlp"
+        gate, up, down = (ckpt[f"{stored}.shared_experts.{w}.weight"] for w in ("w1", "w3", "w2"))
+        width = gate.shape[0]
+        groups.append(
+            _group(
+                DENSE_SITE,
+                (
+                    _Output(f"{live}.shared_experts.gate_proj", slice(0, width)),
+                    _Output(f"{live}.shared_experts.up_proj", slice(width, 2 * width)),
+                ),
+                (width, width),
+                torch.cat([gate, up])[None],
+                correlated=False,
+                tokens=[500],
+            )
+        )
+        groups.append(
+            _group(
+                DENSE_SITE,
+                (_Output(f"{live}.shared_experts.down_proj", slice(0, down.shape[0])),),
+                (down.shape[0],),
+                down[None],
+                correlated=False,
+                tokens=[500],
+            )
+        )
+
+        def bank(w: str, stored=stored) -> torch.Tensor:
+            return torch.stack([ckpt[f"{stored}.experts.{e}.{w}.weight"] for e in range(experts)])
+
+        glu = torch.cat([bank("w1"), bank("w3")], dim=1)
+        half = glu.shape[1] // 2
+        groups.append(
+            _group(
+                EXPERTS_SITE,
+                (_Output(f"{live}.gate_up_proj", slice(0, 2 * half)),),
+                (half, half),
+                glu,
+                correlated=False,
+                tokens=[500] * experts,
+            )
+        )
+        groups.append(
+            _group(
+                EXPERTS_SITE,
+                (_Output(f"{live}.down_proj", slice(0, bank("w2").shape[1])),),
+                (bank("w2").shape[1],),
+                bank("w2"),
+                correlated=False,
+                tokens=[500] * experts,
+            )
+        )
+    directory = str(tmp_path / "gptq")
+    gptq = round_and_write(_Roster(groups=groups), GptqSettings("nvfp4"), torch.bfloat16, directory, _GENERATION)
+    manifest = {
+        "lowp_precision": "bf16",
+        "format": None,
+        "scope": _SCOPE,
+        "model": "dsv4",
+        "rows": {"split": "train", "count": 8, "seed": 0, "tokens": 70, "max_length": 64, "fingerprint": "ab" * 32},
+        "layout": {"mode": "standard", "world_size": 1, "per_device_eval_batch_size": 1},
+        "eval_loss": 1.25,
+        "gptq": gptq,
+    }
+    write_calibration(directory, manifest, None, generation=_GENERATION)
+    nearest, rounded = tmp_path / "rtn", tmp_path / "gptq_out"
+    quantize_checkpoint(str(src), str(nearest), "nvfp4", export_format=COMPRESSED_TENSORS)
+    quantize_checkpoint(
+        str(src), str(rounded), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=directory
+    )
+    want, got = ({k: v for f in d.glob("*.safetensors") for k, v in load_file(f).items()} for d in (nearest, rounded))
+    assert set(got) == set(want)
+    assert all(torch.equal(got[key].view(torch.uint8), want[key].view(torch.uint8)) for key in want)
+    assert _manifest(rounded)["rounding"]["rounded_modules"] == 2 * 3 * (experts + 1)
 
 
 def _refused(tmp_path, match: str, *, fmt="nvfp4", gptq=None, ckpt=None, **kwargs) -> None:
