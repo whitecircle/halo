@@ -351,7 +351,7 @@ These are refused at config or load time:
 
 - any trainer but SFT and teacher distillation, which quantizes only the student ([QAD](../training-methods/distillation/teacher-distillation.md#quantization-aware-distillation));
 - `lowp_backend: native` on any trainer but SFT, as no test trains another on DeepGEMM's kernels;
-- under `moe_backend: mok`, any recipe on the experts but MXFP8 forward and backward, the one above
+- under `moe_backend: mok`, any low-precision recipe on the experts but MXFP8 forward and backward, the one above
   ([Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend));
 - a `quantization_config` (QLoRA/bitsandbytes, whose weights are not plain `nn.Linear`);
 - `fp16: true` masters;

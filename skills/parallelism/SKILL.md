@@ -106,8 +106,9 @@ On two 8-GPU nodes (world 16, domain 8) `pp_size=2` gives `dp_size` 8, `pp_size=
 - HSDP or an FSDP shaping knob outside its modes —
   [Data Parallelism → Limitations](../../agent-docs/parallelism/data-parallelism.md#limitations).
 - `moe_backend: mok` with any axis but EP, at an `expert_parallel_size` other than 1, 4 or 8, at 1 with
-  `fsdp_shard_ep1_experts` left on, across NVLink domains, or with several EP groups in a single-domain job (it
-  also needs Qwen3 or Qwen3.5/3.6 MoE, B300 and a Blackwell image built with it) —
+  `fsdp_shard_ep1_experts` left on, with an EP group that spans NVLink domains, or with several EP groups of 4 or 8
+  ranks on the one domain of a single-domain job (it also needs Qwen3 or Qwen3.5/3.6 MoE, B300 and a Blackwell
+  image built with it) —
   [Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend).
 - LoRA with TP, expert LoRA with ETP, offline GRPO adapters under CP —
   [TP](../../agent-docs/parallelism/tensor-parallelism.md#limitations),
