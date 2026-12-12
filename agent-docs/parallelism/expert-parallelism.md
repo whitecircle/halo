@@ -68,9 +68,10 @@ explicit import of every family class.
 ### Per-family EP restrictions
 
 A family declares ten capabilities, nine on its `MoEFamilySpec` and one on its EP layer, all on by
-default; a family turning one off is the whole restriction. Every family absent from the table inherits the defaults and runs the full
-EP surface. The table is pinned against the specs and classes by
-`tests/cpu/parallelism/test_docs_limitation_tables.py`.
+default; a family turning one off is the whole restriction. Every family absent from the table inherits the
+defaults and runs the full EP surface but `moe_backend: mok`, which is off unless a family declares
+`supports_mok`, as Qwen3 MoE and Qwen3.5/3.6 MoE do ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
+The table is pinned against the specs and classes by `tests/cpu/parallelism/test_docs_limitation_tables.py`.
 
 | Family | Restricted capability | Declaration |
 |---|---|---|
