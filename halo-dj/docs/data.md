@@ -27,4 +27,4 @@ Examples are about 1,500 tokens long (max 1,820).
 
 ## Models and limits
 
-JAMSessions requests were expanded by its authors with DeepSeek-R1-Distill-Qwen-7B; template requests and mood rules were written with Claude. Gold playlists come from tag rules, not human taste, and the model sees metadata only, not audio. The full data section has all details.
+JAMSessions requests were expanded by its authors with DeepSeek-R1-Distill-Qwen-7B; template request phrasings were written with Claude Opus 5.5 (Claude app); no model is called when the dataset is built. Gold playlists come from tag rules, not human taste, and the model sees metadata only, not audio. The full data section has all details.

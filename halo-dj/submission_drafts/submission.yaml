@@ -120,7 +120,7 @@ finetune:
   command: "halo launch grpo/offline dj/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none"           # the training command you ran. Its seed goes in result.seed.
   dataset: "TODO_HF_DATASET_REPO"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "dj/scripts/generation/build_dataset.py"      # path of the code that generated it
-  generated_with: ["JAMSessions authors: DeepSeek-R1-Distill-Qwen-7B (request expansion)", "Anthropic: Claude TODO_MODEL (template requests and mood rules)"]    # models that generated the data, each as "<service>: <model>"
+  generated_with: ["JAMSessions authors: DeepSeek-R1-Distill-Qwen-7B (request expansion)", "Anthropic: Claude Opus 5.5 (template request phrasings, Claude app)"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "bash dj/evaluation/run_eval.sh"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "TODO_HF_DATASET_REPO (eval_test.jsonl)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)

@@ -38,7 +38,7 @@ Artists are split 70 / 10 / 20 (test = the same 20% as before, so the test set d
   - *mood conflicts*: e.g. calm avoids energetic, party, dark…; christmas avoids summer (so "holiday" can't mean a summer holiday); kids avoid dark, horror, sexy.
   - *situation rules* from the user's own words: studying/sleep/focus/reading/yoga → no energetic, party, action, epic, dramatic…; workout/gym/running → no calm, slow, sad…; kids/family → no dark, horror; party/dance → no sad, slow; romantic/date → no horror, dark, funny. Only the user's words are read, so "…, nothing dance" never counts as a dance situation.
   - Each example stores its `avoid_tags`, and `eval.py` uses the same rule.
-- **User requests:** real user queries from JAMSessions (Melchiorre et al., RecSys 2025) first, **each used at most once per split**. A real query is only removed from the queue after its example was built; if building fails (e.g. the wished genre has too few songs for that mood), it is put back and retried up to 3 times, then logged as failed. When a mood's real queries are used up, template requests written with an LLM (Claude) are used instead.
+- **User requests:** real user queries from JAMSessions (Melchiorre et al., RecSys 2025) first, **each used at most once per split**. A real query is only removed from the queue after its example was built; if building fails (e.g. the wished genre has too few songs for that mood), it is put back and retried up to 3 times, then logged as failed. When a mood's real queries are used up, template requests written with Claude Opus 5.5 are used instead.
   - Train: 2,130 of 3,000 requests from JAM (71.0%). Val: 216 of 300 (72.0%). Test: 234 of 300 (78.0%).
   - The share is below 80% because rare moods run out of real queries (e.g. christmas: 12 real train queries). Reusing real queries was rejected, because a few requests would dominate those moods.
 - **Candidates:** always **exactly 30 different songs, never two versions of the same song** (same `dup_group`):
@@ -98,7 +98,7 @@ Song metadata from MTG-Jamendo is CC BY-NC-SA 4.0; JAMSessions queries (Zenodo r
 
 ## Models that generated data (needed for the submission)
 - JAM queries were expanded by the JAM authors with **DeepSeek-R1-Distill-Qwen-7B** (from real search queries + playlist titles).
-- Template requests and the keyword mood mapping were written with **Claude** (Anthropic).
+- Template request phrasings were written with **Claude Opus 5.5** (Anthropic, Claude app).
 
 ## Recommended order of work
 0. ✅ Data built and checked automatically; ⬜ human check of 50 gold playlists (split across the team).

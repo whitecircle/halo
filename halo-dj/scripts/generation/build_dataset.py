@@ -6,7 +6,7 @@ catalogue and must return the N best-fitting songs as JSON.
 Usage:  python build_dataset.py --catalogue jamendo_catalogue.jsonl --out data/
 Requests: real user queries from JAMSessions (filtered by jam_filter.py; JAM train split -> our train, JAM test
 split -> our test), each used at most once per split. When a mood's real queries are used up, template phrasings
-written with an LLM (Claude) are used instead.
+written with Claude Opus 5.5 are used instead.
 """
 import argparse, json, random, os, collections, re
 

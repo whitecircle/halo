@@ -100,7 +100,7 @@
   </table>
   <p class="muted">Examples are about 1,500 tokens long (max 1,820). Offline GRPO samples from 1,500 prompts of the training split (eval_train); validation picks checkpoints, test is scored once per model. The submitted model is trained on the 6,000-example train set. Its checkpoints were chosen on the validation split of that build and it is scored on that build's test split; no request, song or artist of its training set appears there.</p>
   <h3>Models and limits</h3>
-  <p>JAMSessions requests were expanded by its authors with DeepSeek-R1-Distill-Qwen-7B; template requests and mood rules were written with Claude. Gold playlists come from tag rules, not human taste, and the model sees metadata only, not audio. The full data section has all details: <a href="#">TODO link to the dataset card or repo doc</a>.</p>
+  <p>JAMSessions requests were expanded by its authors with DeepSeek-R1-Distill-Qwen-7B; template request phrasings were written with Claude Opus 5.5 (Claude app); no model is called when the dataset is built. Gold playlists come from tag rules, not human taste, and the model sees metadata only, not audio. The full data section has all details: <a href="#">TODO link to the dataset card or repo doc</a>.</p>
 </section>
 
 <section id="method">
@@ -220,7 +220,7 @@ halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 
     <li>Qwen/Qwen3-4B-Instruct-2507, Apache-2.0. <span class="todo" style="display:inline-block;padding:2px 8px">Hub revision</span></li>
     <li>MTG-Jamendo metadata, 18,486 tagged songs, CC BY-NC-SA 4.0.</li>
     <li>JAMSessions requests (RecSys 2025, <a href="https://zenodo.org/records/15968495">Zenodo record 15968495</a>), CC BY-SA 4.0; expanded by its authors with DeepSeek-R1-Distill-Qwen-7B.</li>
-    <li>Claude (Anthropic): template requests and mood rules. <span class="todo" style="display:inline-block;padding:2px 8px">model version</span></li>
+    <li>Claude Opus 5.5 (Anthropic, Claude app): wrote the template request phrasings.</li>
     <li>Halo 1.3.0 (whitecircle/halo, competition branch, commit d182836), Apache-2.0.</li>
     <li>General check only, not used in training: IFEval (Apache-2.0), MMLU (MIT), GSM8K (MIT), BFCL v4 (Apache-2.0).</li>
   </ul>
