@@ -66,7 +66,7 @@ def test_fp8_activations_beside_fp8_weights_are_refused():
 
 def test_bf16_activations_under_the_native_backend_are_refused():
     spec = LowpSpec(precision="mxfp4", backend="native", activation_precision="bf16", apply_dense_mlp=False)
-    with pytest.raises(ValueError, match=r"lowp_backend='native' casts the expert activations to fp8"):
+    with pytest.raises(ValueError, match=r"lowp_backend='native' casts the expert activations inside its kernels"):
         spec.validate()
     LowpSpec(precision="mxfp4", backend="native", activation_precision="fp8", apply_dense_mlp=False).validate()
 
