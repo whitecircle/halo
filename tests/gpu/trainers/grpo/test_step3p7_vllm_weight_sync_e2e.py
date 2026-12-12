@@ -13,8 +13,7 @@ Prerequisites (the server must own a GPU the trainer does not):
     docker run -d --gpus all -e CUDA_VISIBLE_DEVICES=7 --network host --ipc host -v $DIR:$DIR \\
         -e NCCL_IB_DISABLE=1 -e NCCL_P2P_LEVEL=NVL halo:vllm-0.32.0 $DIR --port 8000 \\
         --trust-remote-code --moe-backend triton --weight-transfer-config '{"backend": "nccl"}' \\
-        --return-tokens-as-token-ids --max-model-len 1024 --gpu-memory-utilization 0.2 \\
-        --max-logprobs 64 --enforce-eager
+        --return-tokens-as-token-ids --max-model-len 1024 --gpu-memory-utilization 0.2 --enforce-eager
     HALO_TEST_STEP3P7_MODEL=$DIR VLLM_SERVER_URL=http://localhost:8000 VLLM_GROUP_HOST=127.0.0.1 \\
         NCCL_IB_DISABLE=1 NCCL_NET=Socket CUDA_VISIBLE_DEVICES=6 torchrun --nproc_per_node=1 \\
         tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py
@@ -22,6 +21,7 @@ Prerequisites (the server must own a GPU the trainer does not):
 
 import argparse
 import json
+import math
 import shutil
 import sys
 import tempfile
@@ -240,7 +240,10 @@ def run(ctx) -> dict:
             served = served_logprobs(client, rows)
             left = logprob_difference(expected, served)
             metrics |= {f"{group}/gap_before": found, f"{group}/gap_after": left["mean"], f"{group}/max": left["max"]}
-            checks[f"{group}_push_carries_the_trainer_s_move"] = left["mean"] <= MAX_UNCARRIED * found
+            # A non-finite log-prob on either side makes the found gap inf, under which any left gap would pass.
+            checks[f"{group}_push_carries_the_trainer_s_move"] = (
+                math.isfinite(found) and left["mean"] <= MAX_UNCARRIED * found
+            )
             log(
                 f"  {group}: mean gap to the trainer {found:.4f} before the push, {left['mean']:.4f} after it "
                 f"(max {left['max']:.4f}, bar {MAX_UNCARRIED * found:.4f})"
