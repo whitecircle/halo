@@ -551,6 +551,11 @@ The template lands on the tokenizer and, for a VLM run, on its processor as well
 so the processor is what decides both the VLM rows and the exported `chat_template.jinja`. The same
 holds for `prepare_dataset.py --is_vlm` and `patch_vocab.py --chat_template`.
 
+A checkpoint that ships no template, such as a base release, renders a conversation only under `chat_template`.
+Without it the first row render raises (`render_chat_template`), naming `chat_template` and the raw-text path: a raw
+corpus trains with no template once `prepare_dataset.py --mode text` has tokenized it
+([Raw-text data preparation](../training-methods/pretraining.md#raw-text-data-preparation)).
+
 ### Tool-call arguments
 
 A tool call's `arguments` is a mapping or its JSON text (the OpenAI wire form). The text is parsed into the

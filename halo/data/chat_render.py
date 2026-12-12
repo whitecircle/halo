@@ -281,15 +281,28 @@ def render_chat_template(
     """The chat template's text for ``conversation`` under ``template_kwargs``, its tool calls' arguments as the
     template takes them (:func:`resolve_template_conversation`). ``turns_follow``, set where turns follow the
     conversation as completions follow a split prompt, reaches only a template that reads it: a processor logs every
-    variable its template does not read as a stray processor kwarg."""
+    variable its template does not read as a stray processor kwarg. Raises ``ValueError`` naming ``chat_template``
+    where the tokenizer or processor holds no template and none is passed."""
     if turns_follow and _uses_template_variable(tokenizer, "turns_follow"):
         template_kwargs["turns_follow"] = True
-    return tokenizer.apply_chat_template(
-        resolve_template_conversation(tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None),
-        tokenize=False,
-        add_generation_prompt=add_generation_prompt,
-        **template_kwargs,
+    conversation = resolve_template_conversation(
+        tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None
     )
+    try:
+        return tokenizer.apply_chat_template(
+            conversation, tokenize=False, add_generation_prompt=add_generation_prompt, **template_kwargs
+        )
+    except ValueError as exc:
+        # Read after the raise: a tokenizer rendering through no jinja template (mistral-common's) holds none either.
+        if getattr(tokenizer, "chat_template", "") is not None or template_kwargs.get("chat_template") is not None:
+            raise
+        source = getattr(getattr(tokenizer, "tokenizer", tokenizer), "name_or_path", "") or "The checkpoint"
+        raise ValueError(
+            f"{source} ships no chat template and chat_template is unset, so the run cannot render a conversation. "
+            f"Set chat_template to a .jinja file or a template string (for a base model, the template its chat "
+            f"release ships), or, for SFT on raw text, which needs no template, prepare the dataset with "
+            f"prepare_dataset.py --mode text and set train_on_completions_only: false."
+        ) from exc
 
 
 def render_conversation(
