@@ -424,8 +424,8 @@ def test_the_loss_and_its_terms_pool_every_compared_group_of_the_micro_batch(dis
 
 def _reference_generalized_jsd(student_logits, teacher_logits, temperature, jsd_beta):
     """GKD's generalized JSD (arXiv:2306.13649 Eq. 1), ``β·KL(q || M) + (1 - β)·KL(p || M)`` with
-    ``M = β·q + (1 - β)·p``, from the softened logits to the ``T**2`` rescale in one function, the exact forward and
-    reverse KL at ``β = 0`` and ``β = 1``."""
+    ``M = β·q + (1 - β)·p``, of the student's ``p`` and the teacher's ``q``, from the softened logits to the ``T**2``
+    rescale in one function, the exact forward and reverse KL at ``β = 0`` and ``β = 1``."""
     student_logprobs = softened_log_probs(student_logits, temperature)
     teacher_logprobs = softened_log_probs(teacher_logits.detach(), temperature)
     if jsd_beta == 0.0:
