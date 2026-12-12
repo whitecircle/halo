@@ -61,6 +61,7 @@ def _row(conversation) -> dict:
     return {
         "history": history,
         "images": [image.pixels for image in images],
+        "audios": [],
         "tools_json": None,
         "reasoning_effort": None,
     }

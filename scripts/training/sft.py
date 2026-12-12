@@ -442,7 +442,7 @@ def build_trainer(args, sft_config, model_config, dist_args):
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
     log_model_info(model, tokenizer)
     if args.tree_packing:
         install_tree_attention(model, args.tree_full_attention)

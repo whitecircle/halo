@@ -169,8 +169,13 @@ def test_images_field_declares_the_run_and_aliases_the_column(tmp_path):
     ids=["image_column", "images_field"],
 )
 def test_a_text_checkpoint_refuses_image_data_it_would_drop(tmp_path, dataset, yaml_body):
-    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
+    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares media data"):
         _run_rewards(tmp_path, dataset, yaml_body=yaml_body, model_type="qwen3")
+
+
+def test_the_reward_script_refuses_an_audios_column(tmp_path):
+    with pytest.raises(ValueError, match="Reward modeling does not feed audio clips"):
+        _run_rewards(tmp_path, _dataset({"audios": [[b"not even read"]]}))
 
 
 @pytest.mark.parametrize("modality", ["text", "image"])

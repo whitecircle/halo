@@ -370,7 +370,7 @@ def test_the_preference_maps_hand_their_renders_the_level_column(monkeypatch, tm
     assert {call.get("reasoning_effort") for call in generative.calls} == {"medium"}
 
 
-def _stub_process_vlm(conversation, system_prompt=None, model_supports_system_role=True):
+def _stub_process_vlm(conversation, system_prompt=None, model_supports_system_role=True, *, audio_count=0):
     return list(conversation), []
 
 

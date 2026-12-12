@@ -147,6 +147,18 @@ def test_is_vlm_model_probe_is_revision_pinned(subtests):
                 )
 
 
+def test_text_only_column_guards_cover_audio():
+    """Every method that refuses pruned image inputs also refuses the audio column its text pipeline would drop."""
+    guarded = []
+    for path in _TRAINING_SCRIPTS:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if not _named_calls(tree, "reject_image_columns"):
+            continue
+        guarded.append(path)
+        assert _named_calls(tree, "reject_audio_columns"), f"{path}: image inputs are refused but audios is pruned"
+    assert guarded, "No text-only image-column guard found; the audio-column contract is no longer tested."
+
+
 def test_is_vlm_model_probe_threads_trust_remote_code(subtests):
     """Left at its default the probe refuses a remote-code config the run trusted; forced on it executes code the
     run never trusted, on its first hub contact."""

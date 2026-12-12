@@ -67,7 +67,7 @@ def main():
         reject_unsupported_media_across_ranks(ds, ("prompt", "chosen", "rejected"), "DPO")
 
     models = load_preference_models(context, dpo_config, model_config, args, vlm_run=is_vlm_data, method="DPO")
-    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data)
+    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data, dataset=ds)
     tokenizer = models.tokenizer
 
     apply_text_path_padding_side(tokenizer, is_vlm_data)
