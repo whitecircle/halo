@@ -124,7 +124,8 @@ class ParallelismArguments(ValidatedConfig):
         default=LowpSpec.backward_precision,
         metadata={
             "help": "Precision of the expert backward GEMMs (dgrad and wgrad): 'bf16' or 'fp8' (e4m3, the gradient "
-            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only)."
+            "cast per 1x128 for the dgrad and per 128x1 for the wgrad; lowp_backend 'native' only). Under "
+            "moe_backend 'mok', 'fp8' is MoK's MXFP8 backward (e4m3 with an e8m0 scale per 32 elements)."
         },
     )
     lowp_apply_dense_mlp: bool = field(
