@@ -709,6 +709,7 @@ def test_every_rank_raises_when_one_ranks_forward_passes_the_capacity():
 
 
 def _first_layer_forward_on_rank(rank: int) -> None:
+    torch.cuda.is_available = lambda: False  # the rank's own no_visible_gpu: a spawned process misses the fixture
     mok._mok = object
     mok._MoKFn.apply = lambda x, *args: x
     layer = stubbed_rank_ep_layer(EPQwen3MoELayer, _qwen3_block(256), 2, 2, rank, grouped=True, moe_backend="mok")
