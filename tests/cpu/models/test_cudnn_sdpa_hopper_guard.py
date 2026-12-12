@@ -14,32 +14,22 @@ from transformers import LlamaConfig
 from halo.model_loading import model_preparation
 from halo.models.attention import backend_setup
 from halo.models.attention.backend_setup import ensure_cudnn_sdpa_off_on_affected_hopper
+from tests.common.fake_cuda import fake_cudnn_gpu
 
 # The images' cuDNN (torch 2.11.0), the last minor the bug holds for, and the release whose kernel the fix ships.
 _IMAGE_CUDNN, _LAST_AFFECTED_CUDNN, _FIXED_CUDNN = 91900, 92500, 92600
 
 
-class _CudnnSdpFlag:
-    def __init__(self):
-        self.enabled = True
-
-    def set(self, enabled: bool) -> None:
-        self.enabled = enabled
-
-
 @contextlib.contextmanager
-def _device(capability: tuple[int, int], cudnn: int | None, flag: _CudnnSdpFlag):
+def _device(capability: tuple[int, int], cudnn: int | None):
+    """``(cuDNN SDPA switch, the setters of the other three SDPA kernels)`` of a device under ``cudnn``."""
     with (
-        mock.patch.object(torch.cuda, "is_available", lambda: True),
-        mock.patch.object(torch.cuda, "get_device_capability", lambda *args: capability),
-        mock.patch.object(torch.backends.cudnn, "version", lambda: cudnn),
-        mock.patch.object(torch.backends.cuda, "cudnn_sdp_enabled", lambda: flag.enabled),
-        mock.patch.object(torch.backends.cuda, "enable_cudnn_sdp", flag.set),
+        fake_cudnn_gpu(capability, cudnn) as switch,
         mock.patch.object(torch.backends.cuda, "enable_flash_sdp") as flash,
         mock.patch.object(torch.backends.cuda, "enable_mem_efficient_sdp") as mem_efficient,
         mock.patch.object(torch.backends.cuda, "enable_math_sdp") as math,
     ):
-        yield flash, mem_efficient, math
+        yield switch, (flash, mem_efficient, math)
 
 
 @pytest.mark.parametrize(
@@ -62,10 +52,9 @@ def _device(capability: tuple[int, int], cudnn: int | None, flag: _CudnnSdpFlag)
     ],
 )
 def test_only_hopper_under_cudnn_926_loses_cudnn_sdpa(capability, cudnn, turned_off):
-    flag = _CudnnSdpFlag()
-    with _device(capability, cudnn, flag) as other_kernels:
+    with _device(capability, cudnn) as (switch, other_kernels):
         assert ensure_cudnn_sdpa_off_on_affected_hopper() is turned_off
-    assert flag.enabled is not turned_off
+    assert switch.enabled is not turned_off
     assert not any(setter.called for setter in other_kernels), "flash, mem-efficient and math SDPA stay as they were"
 
 
@@ -79,9 +68,8 @@ def test_no_gpu_leaves_the_flag_alone():
 
 
 def test_it_logs_once_with_the_issue_and_the_cudnn_that_lifts_it():
-    flag = _CudnnSdpFlag()
     with (
-        _device((9, 0), _IMAGE_CUDNN, flag),
+        _device((9, 0), _IMAGE_CUDNN),
         mock.patch.object(backend_setup, "is_global_main_process", lambda: True),
         mock.patch.object(backend_setup.logger, "warning") as warn,
     ):
@@ -93,14 +81,13 @@ def test_it_logs_once_with_the_issue_and_the_cudnn_that_lifts_it():
 
 
 def test_another_rank_turns_it_off_and_logs_nothing():
-    flag = _CudnnSdpFlag()
     with (
-        _device((9, 0), _IMAGE_CUDNN, flag),
+        _device((9, 0), _IMAGE_CUDNN) as (switch, _),
         mock.patch.object(backend_setup, "is_global_main_process", lambda: False),
         mock.patch.object(backend_setup.logger, "warning") as warn,
     ):
         assert ensure_cudnn_sdpa_off_on_affected_hopper() is True
-    assert not flag.enabled
+    assert not switch.enabled
     warn.assert_not_called()
 
 
