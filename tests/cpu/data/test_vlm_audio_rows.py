@@ -38,6 +38,7 @@ from halo.data.vlm_render import (
 )
 from halo.entrypoints.data_setup import resolve_preference_vlm_run, resolve_vlm_run
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from tests.common.models import TINY_GEMMA4_AUDIO_CONFIG
 from tests.common.vlm_fakes import FakeVLMProcessorBase, FakeVLMTokenizer
 
 VLM_CONFIG = CONFIG_MAPPING["gemma4_unified"](audio_config={"audio_embed_dim": 640})
@@ -166,6 +167,13 @@ def test_audio_is_admitted_by_the_model_config_not_the_processor():
         is_vlm_run_across_ranks(
             _args(), "google/gemma-4-26B-A4B-it", _audio_dataset(), config=CONFIG_MAPPING["gemma4_unified"]()
         )
+
+
+def test_audio_is_refused_where_its_clips_would_go_through_an_audio_encoder():
+    """Gemma 4 E2B and E4B: their processor takes audio and their audio_config is set, but it builds a conformer."""
+    config = CONFIG_MAPPING["gemma4"](audio_config=dict(TINY_GEMMA4_AUDIO_CONFIG))
+    with pytest.raises(ValueError, match="through a 1-layer audio encoder \\(Gemma4AudioConfig\\)"):
+        is_vlm_run_across_ranks(_args(), "google/gemma-4-E2B-it", _audio_dataset(), config=config)
 
 
 def test_the_offline_vlm_bake_refuses_an_audios_column_before_tokenizing():

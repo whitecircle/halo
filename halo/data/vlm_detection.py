@@ -393,14 +393,25 @@ def reject_unsupported_media_across_ranks(
 
 
 def reject_audio_unsupported_checkpoint_across_ranks(dataset, model_name_or_path: str, config) -> None:
-    """COLLECTIVE: refuse audio rows when the checkpoint whose forward receives them declares no audio tower."""
+    """COLLECTIVE: refuse audio rows unless the checkpoint's ``audio_config`` projects raw waveform frames straight
+    into the language model. An audio encoder's ``input_features`` path is not one the audio row path covers."""
     reason = None
-    if config is not None and carried_audio_columns(dataset) and getattr(config, "audio_config", None) is None:
-        reason = (
-            f"The dataset carries an audios column, but {model_name_or_path!r} has audio_config=None, so its model "
-            f"forward cannot consume audio even if its processor ships a feature extractor. Drop the audios column, "
-            f"or train a checkpoint whose config declares an audio tower."
-        )
+    audio_config = getattr(config, "audio_config", None)
+    if config is not None and carried_audio_columns(dataset):
+        if audio_config is None:
+            reason = (
+                f"The dataset carries an audios column, but {model_name_or_path!r} has audio_config=None, so its "
+                f"model forward cannot consume audio even if its processor ships a feature extractor. Drop the audios "
+                f"column, or train a checkpoint whose audio_config projects raw frames into the language model, as "
+                f"Gemma 4 12B's does."
+            )
+        elif getattr(audio_config, "num_hidden_layers", 0):
+            reason = (
+                f"The dataset carries an audios column, but {model_name_or_path!r} routes its clips through a "
+                f"{audio_config.num_hidden_layers}-layer audio encoder ({type(audio_config).__name__}). Audio rows "
+                f"train only where audio_config projects raw waveform frames straight into the language model, as "
+                f"Gemma 4 12B's does. Drop the audios column, or train Gemma 4 12B."
+            )
     reject_across_ranks(reason, f"{model_name_or_path} audio support", ValueError)
 
 

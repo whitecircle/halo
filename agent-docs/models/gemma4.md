@@ -67,7 +67,7 @@ that (`docker/sglang/patches/`). Gemma 4 has no routing replay on either engine
 
 Gemma 4 12B has no audio tower: its `audio_config` builds `embed_audio`, which projects raw waveform frames straight into the language model. Raw VLM SFT and distillation accept its bare audio parts beside an `audios` column of mono 16-bit PCM WAV clips at 16 kHz. Its `audio_seq_length=750` and `audio_ms_per_token=40` bound each clip to 480,000 samples (30 seconds); a longer clip is refused before training starts. The processor's audio tokens and the `<|audio>` / `<audio|>` markers around them do not train ([Dataset formats](../data/dataset-formats.md#sft-vlm)).
 
-A model with `audio_config=None` refuses audio rows even if its processor ships a feature extractor. Mixed audio and text ranks reduce `embed_audio` as mixed image ranks reduce a vision tower ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
+A model with `audio_config=None` refuses audio rows even if its processor ships a feature extractor. So do the dense E2B and E4B checkpoints: their processor takes audio, but their `audio_config` builds a conformer audio tower that the clips would pass through before `embed_audio`, and the audio row path covers only 12B's projection. Train them on image and text rows. Mixed audio and text ranks reduce `embed_audio` as mixed image ranks reduce a vision tower ([Data Parallelism → Shard groups](../parallelism/data-parallelism.md#shard-groups)).
 
 ## Configs
 
@@ -75,7 +75,7 @@ Gemma-4 26B-A4B (30 EP layers, `Gemma4ForConditionalGeneration`) trains text-onl
 
 `text_only_model` is refused for `gemma4`: transformers' CausalLM mapping names `Gemma4ForConditionalGeneration` itself, so no text-only sibling exists to drop the vision tower into (`resolve_auto_model_class`).
 
-The dense E2B and E4B checkpoints carry an audio tower beside the vision tower. Its class takes eager attention alone, so it builds on eager while the rest of the model takes the run's attention ([Flash Attention → Model-specific handling](../optimization/flash-attention.md#model-specific-handling)). The tower runs only on `input_features`, so text rows leave it idle.
+The dense E2B and E4B checkpoints carry an audio tower beside the vision tower. Its class takes eager attention alone, so it builds on eager while the rest of the model takes the run's attention ([Flash Attention → Model-specific handling](../optimization/flash-attention.md#model-specific-handling)). The tower runs only on `input_features`, so text rows leave it idle, and audio rows are refused ([Audio rows](#audio-rows)).
 
 The DPO and SMPO configs (`examples/preference/gemma4/`, EP=8 at 4,096 tokens) keep gradient checkpointing and reserved 47 and 62 GiB per GPU over three steps at a full-length chosen/rejected pair; without it they reserved 98 and 111 GiB. The reward config (`examples/reward/gemma4/`) trains without it, reserved 96 GiB and so needs B200/B300; on 80 GB parts pass `--gradient_checkpointing=true`. The 32k SFT config keeps it.
 
