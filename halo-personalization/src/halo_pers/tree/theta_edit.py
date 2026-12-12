@@ -14,7 +14,15 @@ from typing import Any
 import torch
 
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL
-from halo_pers.tree.gd import GD_LR, GD_MAX_LENGTH, GD_MAX_STEPS, GD_SEED, GD_WARMUP_STEPS
+from halo_pers.tree.gd import (
+    GD_LORA_ALPHA,
+    GD_LORA_DROPOUT,
+    GD_LR,
+    GD_MAX_LENGTH,
+    GD_MAX_STEPS,
+    GD_SEED,
+    GD_WARMUP_STEPS,
+)
 from halo_pers.tree.sft_edit import optimize_edit, seed_similarity
 from halo_pers.tree.theta_lora import (
     DEFAULT_LAPE_EMBED_MODEL,
@@ -32,6 +40,9 @@ from halo_pers.tree.theta_lora import (
 )
 
 THETA_LATENT_EDIT = "latent_edit"
+# Same latent parameterization as ``latent_edit`` with GD leaf SFT loss and PEFT hyperparams.
+THETA_LATENT_EDIT_GD_MATCHED = "latent_edit_gd_matched"
+THETA_LATENT_RECIPES = (THETA_LATENT_EDIT, THETA_LATENT_EDIT_GD_MATCHED)
 DEFAULT_PRESCALE = 10.0
 # ``LATENT_LR`` in WSL's train.ipynb for theta-200M.
 DEFAULT_EDIT_LR = 0.03
@@ -122,6 +133,8 @@ def export_theta_latent_edit(
     seed: int = GD_SEED,
     device: str = "cuda",
     batch_size: int = 16,
+    train_on_completions_only: bool = False,
+    gd_leaf_config: bool = False,
 ) -> dict[str, Any]:
     """Write ``seed + (dec(z) − dec(z0)) / K`` after ``steps`` latent-edit steps as a PEFT leaf.
 
@@ -144,6 +157,8 @@ def export_theta_latent_edit(
     adapter_config = load_adapter_config(seed_dir)
     if base_model:
         adapter_config = {**adapter_config, "base_model_name_or_path": base_model}
+    if gd_leaf_config:
+        adapter_config = {**adapter_config, "lora_alpha": GD_LORA_ALPHA, "lora_dropout": GD_LORA_DROPOUT}
 
     packed, transposed = pack_state_for_theta(seed_state)
     lape = build_lape(packed, embed_model=embed_model)
@@ -170,6 +185,7 @@ def export_theta_latent_edit(
             lr=lr,
             seed=seed,
             device=device,
+            train_on_completions_only=train_on_completions_only,
             log_extra=lambda: {"z_shift_rel": float((z - decoder.z0.to(device)).norm() / decoder.z0.norm())},
         )
         z = z.detach()
@@ -197,7 +213,9 @@ def export_theta_latent_edit(
     payload = {
         "kind": "theta",
         "method": "theta",
-        "recipe": THETA_LATENT_EDIT,
+        "recipe": THETA_LATENT_EDIT_GD_MATCHED if (train_on_completions_only or gd_leaf_config) else THETA_LATENT_EDIT,
+        "train_on_completions_only": train_on_completions_only,
+        "gd_leaf_config": gd_leaf_config,
         "base_model": base_model,
         "theta_repo": theta_repo,
         "embed_model": embed_model,

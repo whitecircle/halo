@@ -15,7 +15,14 @@ from typing import Any
 import torch
 
 from halo_pers.tree.editor import DEFAULT_BASE_MODEL, frobenius_norm_state, lora_delta_norm, lora_products
-from halo_pers.tree.gd import GD_MAX_LENGTH, GD_MAX_STEPS, GD_SEED, GD_WARMUP_STEPS, sft_texts
+from halo_pers.tree.gd import (
+    GD_MAX_LENGTH,
+    GD_MAX_STEPS,
+    GD_SEED,
+    GD_WARMUP_STEPS,
+    completion_label_ids,
+    sft_texts,
+)
 from halo_pers.tree.theta_lora import (
     load_adapter_config,
     load_adapter_state,
@@ -71,13 +78,15 @@ def optimize_edit(
     lr: float,
     seed: int,
     device: str,
+    train_on_completions_only: bool = False,
     log_extra: Callable[[], dict[str, float]] | None = None,
 ) -> list[dict[str, float]]:
     """Adam on ``params`` against the GD leaf's SFT texts (batch 1, warmup + cosine, same length).
 
     ``delta()`` maps ``params`` to per-key factor offsets from the seed; the LM and the
-    seed stay frozen. Returns one log row per step, with the product ‖ΔW‖ of the adapter
-    that step trained.
+    seed stay frozen. With ``train_on_completions_only``, labels match Halo's
+    ``train_on_completions_only`` + ``assistant_message_template`` (completion tokens only).
+    Returns one log row per step, with the product ‖ΔW‖ of the adapter that step trained.
     """
     from peft import PeftModel  # noqa: PLC0415
     from torch.func import functional_call  # noqa: PLC0415
@@ -99,10 +108,14 @@ def optimize_edit(
         raise RuntimeError(f"PEFT model has no parameters {absent[:3]}; seed adapter keys do not match the LM")
     seed_dev = {key: tensor.float().to(device) for key, tensor in seed_state.items()}
 
-    examples = [
-        tokenizer(text, truncation=True, max_length=GD_MAX_LENGTH, return_tensors="pt").input_ids
-        for text in sft_texts(train_data, tokenizer)
-    ]
+    rows: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for text in sft_texts(train_data, tokenizer):
+        if train_on_completions_only:
+            input_ids, labels = completion_label_ids(tokenizer, text, max_length=GD_MAX_LENGTH)
+            rows.append((input_ids.unsqueeze(0), labels.unsqueeze(0)))
+        else:
+            ids = tokenizer(text, truncation=True, max_length=GD_MAX_LENGTH, return_tensors="pt").input_ids
+            rows.append((ids, ids))
     generator = torch.Generator().manual_seed(seed)
     order: list[int] = []
     optimizer = torch.optim.Adam(params, lr=lr)
@@ -110,11 +123,14 @@ def optimize_edit(
     log: list[dict[str, float]] = []
     for step in range(steps):
         if not order:
-            order = torch.randperm(len(examples), generator=generator).tolist()
-        ids = examples[order.pop()].to(device)
+            order = torch.randperm(len(rows), generator=generator).tolist()
+        row_idx = order.pop()
+        ids, labels = rows[row_idx]
+        ids = ids.to(device)
+        labels = labels.to(device)
         offsets = delta()
         weights = {names[k]: seed_dev[k] + offsets[k].to(device) for k in seed_dev}
-        loss = functional_call(model, weights, args=(), kwargs={"input_ids": ids, "labels": ids}).loss
+        loss = functional_call(model, weights, args=(), kwargs={"input_ids": ids, "labels": labels}).loss
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()

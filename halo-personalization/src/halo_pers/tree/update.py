@@ -17,7 +17,14 @@ from typing import Any
 
 from halo_pers.tree.editor import export_editor_lora, load_editor_checkpoint
 from halo_pers.tree.gd import GD_LR, GD_MAX_STEPS, GD_SEED, train_gd_leaf
-from halo_pers.tree.theta_edit import DEFAULT_EDIT_LR, DEFAULT_PRESCALE, THETA_LATENT_EDIT, export_theta_latent_edit
+from halo_pers.tree.theta_edit import (
+    DEFAULT_EDIT_LR,
+    DEFAULT_PRESCALE,
+    THETA_LATENT_EDIT,
+    THETA_LATENT_EDIT_GD_MATCHED,
+    THETA_LATENT_RECIPES,
+    export_theta_latent_edit,
+)
 from halo_pers.tree.theta_lora import (
     DEFAULT_PREFERRED_LR,
     DEFAULT_PREFERRED_PASSES,
@@ -69,6 +76,8 @@ class LeafContext:
     theta_preferred_lr: float = DEFAULT_PREFERRED_LR
     theta_merged_shared: str | None = None
     theta_train_data: str | None = None
+    theta_train_on_completions_only: bool = False
+    theta_gd_leaf_config: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,13 +190,16 @@ def theta_writer(ctx: LeafContext) -> dict[str, Any]:
         kwargs["merged_shared"] = ctx.theta_merged_shared
     if train_data:
         kwargs["train_data"] = train_data
-    if ctx.theta_recipe == THETA_LATENT_EDIT:
+    matched = ctx.theta_recipe == THETA_LATENT_EDIT_GD_MATCHED
+    if ctx.theta_recipe in THETA_LATENT_RECIPES:
         payload = export_theta_latent_edit(
             **kwargs,
             prescale=ctx.theta_prescale,
             steps=ctx.theta_preferred_steps,
             lr=ctx.theta_edit_lr,
             seed=ctx.seed,
+            train_on_completions_only=ctx.theta_train_on_completions_only or matched,
+            gd_leaf_config=ctx.theta_gd_leaf_config or matched,
         )
     elif ctx.theta_recipe == THETA_ROUNDTRIP:
         payload = export_theta_lora(
@@ -200,9 +212,9 @@ def theta_writer(ctx: LeafContext) -> dict[str, Any]:
             preferred_lr=ctx.theta_preferred_lr,
         )
     else:
-        raise ValueError(
-            f"unknown theta_recipe {ctx.theta_recipe!r}; expected {THETA_LATENT_EDIT!r} or {THETA_ROUNDTRIP!r}"
-        )
+        known = (*THETA_LATENT_RECIPES, THETA_ROUNDTRIP)
+        expected = ", ".join(repr(name) for name in known)
+        raise ValueError(f"unknown theta_recipe {ctx.theta_recipe!r}; expected {expected}")
     return {
         "delta_lora": payload.get("adapter_out"),
         "energy": payload.get("energy"),
