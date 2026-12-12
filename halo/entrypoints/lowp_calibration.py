@@ -210,11 +210,19 @@ def observed_inputs(model: nn.Module) -> Iterator[ObservedInputs]:
 
 
 def select_calibration_rows(dataset, rows: int, seed: int):
-    """``rows`` rows of ``dataset`` drawn without replacement under ``seed``, the same on every rank."""
+    """``rows`` rows of ``dataset`` drawn without replacement under ``seed``, the same on every rank. A split without
+    token ids raises, since :func:`rows_fingerprint` reads them."""
     if not hasattr(dataset, "select") or not hasattr(dataset, "__len__"):
         raise TypeError(
             f"The calibration rows are drawn from a sized, indexable {CALIBRATION_SPLIT} split, and this run's is a "
             f"{type(dataset).__name__}. Calibrate on a dataset that is not streamed."
+        )
+    if "input_ids" not in dataset.column_names:
+        raise ValueError(
+            f"The calibration rows are fingerprinted by their input_ids, and this run's {CALIBRATION_SPLIT} split "
+            f"holds none (columns {sorted(dataset.column_names)}): the collator renders and tokenizes raw image rows "
+            f"batch by batch. Pre-process the dataset with scripts/before_training/prepare_dataset.py --is_vlm, "
+            f"whose rows carry their token ids."
         )
     if rows > len(dataset):
         raise ValueError(

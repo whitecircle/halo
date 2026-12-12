@@ -353,6 +353,13 @@ def test_calibration_rows_are_a_seeded_draw():
         select_calibration_rows(iter(()), 1, seed=0)
 
 
+def test_a_split_without_token_ids_is_refused_where_every_rank_draws():
+    """Raw image rows reach the collator untokenized, and the fingerprint rank 0 alone takes reads token ids."""
+    raw_images = Dataset.from_dict({"history": ["a", "b"], "tools_json": ["", ""]})
+    with pytest.raises(ValueError, match=r"holds none \(columns \['history', 'tools_json'\]\).*prepare_dataset"):
+        select_calibration_rows(raw_images, 1, seed=0)
+
+
 def test_the_fingerprint_follows_the_rows_and_their_boundaries():
     dataset = _rows()
     fingerprint, tokens = rows_fingerprint(dataset)
