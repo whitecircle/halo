@@ -243,14 +243,18 @@ def rows_fingerprint(dataset) -> tuple[str, int]:
     return digest.hexdigest(), tokens
 
 
-def scored_labels(script_args) -> dict[str, bool]:
-    """The SFT script arguments that pick which tokens of a row the loss scores; the token ids alone do not show
-    them."""
-    return {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
+def scored_labels(script_args) -> dict[str, bool | str | None]:
+    """The SFT script arguments that pick which tokens of a row the loss scores, which the token ids alone do not
+    show: the two flags, and under ``train_on_completions_only`` the template that marks where a reply starts."""
+    labels: dict[str, bool | str | None] = {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
+    labels["assistant_message_template"] = (
+        script_args.assistant_message_template if script_args.train_on_completions_only else None
+    )
+    return labels
 
 
 def _baseline_mismatch(
-    baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool], eval_batch: int
+    baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool | str | None], eval_batch: int
 ) -> str | None:
     """Why the pass ``baseline_dir`` records does not compare with one scoring ``labels`` over the rows of
     ``fingerprint`` in batches of ``eval_batch``, if so."""
@@ -283,7 +287,7 @@ def run_lowp_calibration(
     seed: int,
     output_dir: str,
     model_source: str,
-    labels: dict[str, bool],
+    labels: dict[str, bool | str | None],
     baseline_dir: str | None = None,
 ) -> dict:
     """COLLECTIVE: score ``rows`` rows of ``trainer``'s train split through its evaluation loop, under the forward its

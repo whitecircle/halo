@@ -41,6 +41,7 @@ from halo.entrypoints.lowp_calibration import (
     reject_unsupported_calibration,
     rows_fingerprint,
     run_lowp_calibration,
+    scored_labels,
     select_calibration_rows,
 )
 from halo.kernels.lowp.linear import LowPrecisionLinear
@@ -60,6 +61,7 @@ HIDDEN = TINY_QWEN3_MOE_CONFIG["hidden_size"]
 # Tokens per global expert; expert 5 receives none.
 RECEIVED = (3, 1, 4, 2, 6, 0, 2, 5)
 CPU = torch.device("cpu")
+TEMPLATE = "<|im_start|>assistant\n"
 
 
 def _per_group_matmul(mat_a, mat_b, *, offs=None, lowp=True):
@@ -235,7 +237,13 @@ class _ScriptArgs:
 
 # What the refusals and the pass read off each parsed config; the stubs above and below stand in for them.
 _READ_FROM = {
-    SFTScriptArguments: ("token_sources", "dataset", "generate_eval_examples", *_LABEL_FIELDS),
+    SFTScriptArguments: (
+        "token_sources",
+        "dataset",
+        "generate_eval_examples",
+        *_LABEL_FIELDS,
+        "assistant_message_template",
+    ),
     SFTConfig: ("padding_free", "per_device_eval_batch_size", "pad_to_multiple_of", "torch_compile"),
 }
 
@@ -381,7 +389,9 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
         calibration_rows=8, calibration_seed=3, calibration_baseline="baseline"
     )
     sft_config = SimpleNamespace(eval_strategy="no", report_to=["wandb"], output_dir="out")
-    args = SimpleNamespace(train_on_completions_only=True, train_on_last_assistant_only=False)
+    args = SimpleNamespace(
+        train_on_completions_only=True, train_on_last_assistant_only=False, assistant_message_template="<|reply|>"
+    )
     model_config, dist_args = object(), object()
     trainer = SimpleNamespace(cleanup_ep=lambda: calls.append(("cleanup",)))
 
@@ -414,7 +424,11 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
                 "seed": 3,
                 "output_dir": "out",
                 "model_source": "checkpoint",
-                "labels": {"train_on_completions_only": True, "train_on_last_assistant_only": False},
+                "labels": {
+                    "train_on_completions_only": True,
+                    "train_on_last_assistant_only": False,
+                    "assistant_message_template": "<|reply|>",
+                },
                 "baseline_dir": "baseline",
             },
         ),
@@ -501,8 +515,18 @@ class _StubTrainer:
         return {"eval_loss": 2.25 if self.parallelism_config.lowp.enabled else 2.0}
 
 
-def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, **given) -> dict:
-    labels = {"train_on_completions_only": completions_only, "train_on_last_assistant_only": False}
+def _labels(completions_only: bool, template: str = TEMPLATE) -> dict:
+    return scored_labels(
+        SimpleNamespace(
+            train_on_completions_only=completions_only,
+            train_on_last_assistant_only=False,
+            assistant_message_template=template,
+        )
+    )
+
+
+def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, template=TEMPLATE, **given) -> dict:
+    labels = _labels(completions_only, template)
     return run_lowp_calibration(
         trainer,
         rows=given.pop("rows", 6),
@@ -512,6 +536,11 @@ def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, 
         labels=labels,
         **given,
     )
+
+
+def test_the_template_is_a_label_setting_only_where_completions_alone_are_scored():
+    assert _labels(False, "<|a|>") == _labels(False, "<|b|>")
+    assert _labels(True, "<|a|>") != _labels(True, "<|b|>")
 
 
 def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
@@ -532,7 +561,11 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert drawn == select_calibration_rows(_rows(12), 6, seed=0)["input_ids"]
     assert manifest["rows"]["count"] == 6 and manifest["rows"]["seed"] == 0
     assert manifest["rows"]["tokens"] == sum(len(row) for row in drawn)
-    assert manifest["rows"]["labels"] == {"train_on_completions_only": False, "train_on_last_assistant_only": False}
+    assert manifest["rows"]["labels"] == {
+        "train_on_completions_only": False,
+        "train_on_last_assistant_only": False,
+        "assistant_message_template": None,
+    }
     assert manifest["baseline"]["eval_loss"] == 2.0 and manifest["baseline"]["loss_increase"] == 0.25
     assert manifest["sites"] == {"dense": {"kind": DENSE_SITE, "groups": 1, "unreached": 0}}
     assert tensors["dense.input_amax"].tolist() == [max(row[0] for row in drawn) + 1.0]
@@ -556,20 +589,23 @@ def test_the_pass_warns_of_every_expert_input_that_takes_its_layers_scale(tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("baseline", "message"),
+    ("baseline", "scored", "message"),
     (
-        ({"rows": 8}, "scored other rows"),
-        ({"completions_only": True}, "scored other tokens of the same rows"),
+        ({"rows": 8}, False, "scored other rows"),
+        ({"completions_only": True}, False, "scored other tokens of the same rows"),
+        # Both score completions only, each marking a reply by its own template.
+        ({"completions_only": True, "template": "<|other|>"}, True, "scored other tokens of the same rows"),
         # The same rows: eval_loss averages per batch, so a batch of two pools what batches of one weigh apart.
-        ({"batch": 2}, "per_device_eval_batch_size=2 and this pass at 1"),
+        ({"batch": 2}, False, "per_device_eval_batch_size=2 and this pass at 1"),
     ),
 )
-def test_a_baseline_that_scored_otherwise_is_refused(tmp_path, baseline, message):
+def test_a_baseline_that_scored_otherwise_is_refused(tmp_path, baseline, scored, message):
+    """``scored`` is whether the pass scores completions only, under its default template."""
     given = dict(baseline)
     _pass(_StubTrainer(LowpSpec(precision="bf16"), batch=given.pop("batch", 1)), tmp_path / "bf16", **given)
     trainer = _StubTrainer(LowpSpec(precision="fp4"))
     with pytest.raises(ValueError, match=message):
-        _pass(trainer, tmp_path / "fp4", baseline_dir=str(tmp_path / "bf16"))
+        _pass(trainer, tmp_path / "fp4", completions_only=scored, baseline_dir=str(tmp_path / "bf16"))
     assert not trainer.evaluated, "refused before the forward"
 
 
