@@ -490,7 +490,9 @@ measurable on top of it on EP MoE ([torch.compile](../optimization/torch-compile
 Whichever kernel a family resolves, a layer with a real dispatch group (`ep_size > 1`) traces it on
 its first forward, before that forward's dispatch (`_warm_expert_kernels`): one grad-enabled
 pass with a backward and one under `no_grad`, outside inference mode, so a first forward under
-`torch.inference_mode()` still warms the backward kernels a later training forward runs.
+`torch.inference_mode()` still warms the backward kernels a later training forward runs. A layer under
+`moe_backend: mok` runs none of this warm-up and warms MoK's kernels instead
+([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
 
 Every grouped-GEMM path,
 at any `ep_size`, also runs the routing sort, forward and backward, at the layer's `top_k` and local expert count
@@ -500,7 +502,9 @@ size: the kernels take their row, block and slot counts with `do_not_specialize`
 binary per class of them (1, a multiple of 16, neither). The routing sort is the counting sort at every `ep_size`
 on CUDA, sized by the receive counts or, at `ep_size` 1, by every slot: the torch construction's argsort picks its
 kernels by the slot count. The weighted unpermute's backward takes its routing-weight-gradient switch the same way, so the one warm
-compile also serves routing weights that need no gradient.
+compile also serves routing weights that need no gradient. Under `lowp_backend: native` the warm-up also runs the
+padded sort, with the host readback an `ep_size` 1 layer sizes it by, and the permute's padded gather
+([Grouped GEMM](../optimization/grouped-gemm.md)).
 
 A first launch also loads its kernel (CUDA lazy loading).
 `index_select` takes a separate kernel for an index of up to 16 rows, so the routing sort's backward reads the
@@ -514,8 +518,10 @@ which follow the routing; the small tile serves 128 rows or fewer
 expert adapters on even when that first forward has them off. Its backward takes the gradients of the expert
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
-receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
-also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
+receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` the pass runs the FFN a third time, at 128
+rows per local expert, the last of them a padding row, in the layout the padded sort passes to the GEMMs
+(`seed_aligned_layout`). With `lowp_backward_precision: fp8` it also warms DeepGEMM's weight-gradient kernel for each
+trainable expert bank (`warm_fp8_wgrad`).
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.
