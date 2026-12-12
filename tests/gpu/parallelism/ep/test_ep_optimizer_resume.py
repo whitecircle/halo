@@ -63,7 +63,6 @@ from halo.checkpoint.parallel.optimizer_meta import OptimizerStateFingerprint
 from halo.checkpoint.reading import load_full_state_dict
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.datasets import create_sft_dataset
@@ -139,6 +138,8 @@ def _parallelism_config(
     if mxfp8 and mode != "mok":
         raise ValueError("--mxfp8 is MoK's recipe, so it applies to --mode mok only")
     mok = {"moe_backend": "mok", "ep_rows_per_device": BATCH_SIZE, "ep_declared_max_length": MAX_SEQ_LENGTH}
+    if mxfp8:
+        mok["lowp"] = MOK_MXFP8
     return ParallelismConfig(
         **(mok if mode == "mok" else {}),
         ep_size=world_size if mode in ("ep", "ep_cp", "mok") else 1,
@@ -150,7 +151,6 @@ def _parallelism_config(
         ep_lazy_loading=not eager_loading,
         fsdp_shard_ep1_experts=not unsharded_ep1_experts,
         bf16_optimizer=False if fused_adamw else None,
-        lowp=MOK_MXFP8 if mxfp8 else LowpSpec(),
     )
 
 
