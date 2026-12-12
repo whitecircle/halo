@@ -305,8 +305,9 @@ hf jobs run --detach \
 
 Jobs in one network group (`--network-group`, `--network-alias`) reach each
 other on any port, so Halo's vLLM rollout server and the GRPO trainer run as
-two jobs side by side. The job runs your command in place of the image's
-default `CMD`, so pass the server flags the trainer needs yourself and start it with `vllm serve`
+two jobs side by side. The image's entrypoint is `vllm serve` and its `CMD`
+holds the default server flags. The job runs your command in place of both, so start it with
+`vllm serve` and pass the server flags the trainer needs yourself
 ([Rollout servers](rollout-servers.md#start-a-vllm-server)):
 
 ```bash
