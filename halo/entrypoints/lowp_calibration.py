@@ -61,19 +61,18 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
     export quantizes. Padded positions run through every quantized GEMM like tokens, so their count and inputs would
     follow how rows fall into batches. Generated tokens would be observed beside the rows. A pre-sharded dataset gives
     each rank other rows than the manifest records."""
-    if not training_config.padding_free:
-        if training_config.per_device_eval_batch_size != 1:
-            raise ValueError(
-                f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
-                f"each batch to its longest row, and the padded positions reach every observed input: the statistics "
-                f"would depend on which rows share a batch. Set per_device_eval_batch_size: 1 or padding_free: true."
-            )
-        if training_config.pad_to_multiple_of is not None:
-            raise ValueError(
-                f"pad_to_multiple_of={training_config.pad_to_multiple_of} without padding_free pads every row to that "
-                f"multiple, and the padded positions reach every observed input (routed to experts on a MoE). Remove "
-                f"pad_to_multiple_of or set padding_free: true."
-            )
+    if not training_config.padding_free and training_config.per_device_eval_batch_size != 1:
+        raise ValueError(
+            f"per_device_eval_batch_size={training_config.per_device_eval_batch_size} without padding_free pads "
+            f"each batch to its longest row, and the padded positions reach every observed input: the statistics "
+            f"would depend on which rows share a batch. Set per_device_eval_batch_size: 1 or padding_free: true."
+        )
+    if training_config.pad_to_multiple_of is not None:
+        raise ValueError(
+            f"pad_to_multiple_of={training_config.pad_to_multiple_of} pads every row to that multiple, and the padded "
+            f"positions reach every observed input (routed to experts on a MoE); beside padding_free or packing the "
+            f"collator refuses it. Remove pad_to_multiple_of."
+        )
     if args.generate_eval_examples:
         raise ValueError(
             "generate_eval_examples generates text inside the evaluation the pass observes, so every prompt and "

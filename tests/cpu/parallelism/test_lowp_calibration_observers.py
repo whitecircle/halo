@@ -273,7 +273,6 @@ def test_the_supported_passes_are_not_refused():
     _refusal(lowp_precision="fp4")
     _refusal(lowp_precision="bf16", expert_parallel_size=2)
     _refusal(lowp_precision="fp4", eval_batch_size=8, padding_free=True)
-    _refusal(lowp_precision="fp4", eval_batch_size=8, padding_free=True, pad_to_multiple_of=64)
     _refusal(lowp_precision="fp4", lowp_keep_first_blocks=1, lowp_apply_dense_mlp=False)
 
 
@@ -291,7 +290,12 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp4", "use_peft": True}, "use_peft"),
         ({"lowp_precision": "fp4", "token_sources": [{"path": "x"}]}, "token_sources"),
         ({"lowp_precision": "fp4", "eval_batch_size": 2}, "padded positions"),
-        ({"lowp_precision": "fp4", "pad_to_multiple_of": 64}, "pad_to_multiple_of=64 without padding_free"),
+        ({"lowp_precision": "fp4", "pad_to_multiple_of": 64}, "pad_to_multiple_of=64 pads every row"),
+        # The collator refuses this pair after the model load.
+        (
+            {"lowp_precision": "fp4", "eval_batch_size": 8, "padding_free": True, "pad_to_multiple_of": 64},
+            "pad_to_multiple_of=64 pads every row",
+        ),
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
     ),
 )
