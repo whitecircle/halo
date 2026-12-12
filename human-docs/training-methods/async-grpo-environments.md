@@ -34,10 +34,11 @@ their hosts need those terms' keys, a route to their services and a reward model
 joined with `ray_address`, export the keys before `ray start` on each node: actors take that daemon's
 environment, not the trainer's.
 
-Export `RAY_prestart_worker_first_driver=0` before `ray start` too, or for the trainer when `ray_address` is
-unset. Without it every Ray instance starts one idle worker per CPU it counts when the first trainer rank joins, and
-with `ray_address` unset each rank starts an instance of its own. On a many-core node those workers can use up the
-container's thread limit
+Export `RAY_prestart_worker_first_driver=0` in the shell that starts each Ray instance: before `ray start`, or for
+the trainer where no Ray runs on the host yet and `ray_address` is unset, so each rank starts an instance of its
+own. A Ray instance that is already running does not read the trainer's export. Without the setting every instance
+starts one idle worker per CPU it counts when the first trainer rank joins, and on a many-core node those workers
+can use up the container's thread limit
 ([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗).
 
 > [!WARNING]
