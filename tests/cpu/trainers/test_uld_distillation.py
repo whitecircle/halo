@@ -29,6 +29,8 @@ STUDENT_SPANS = [(0, 2), (2, 3), (3, 6), (6, 8), (8, 9), (9, 12), (12, 13)]
 TEACHER_SPANS = [(0, 2), (2, 4), (4, 6), (6, 9), (9, 10), (10, 13)]
 STUDENT_IDS = [3, 1, 4, 1, 5, 9, 2]
 TEACHER_IDS = [2, 7, 1, 8, 2, 8]
+# The same text cut so that the compared groups hold one, one, two and two student tokens.
+UNEVEN_TEACHER_SPANS = [(0, 2), (2, 3), (3, 5), (5, 6), (6, 9), (9, 13)]
 # (student id, teacher id) of the entries both vocabularies spell alike; adaptive weight 4 / TEACHER_VOCAB.
 MATCHED = [(4, 0), (1, 2), (7, 5), (9, 8)]
 # trl.experimental.gold.ULDLoss at TRL 1.19.0, uld_token_merge_strategy=bayesian, use_extended_uld=True, both
@@ -121,8 +123,8 @@ def _trainer(
     return trainer
 
 
-def _gold_batch() -> dict[str, torch.Tensor]:
-    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, TEACHER_SPANS)
+def _gold_batch(teacher_spans=TEACHER_SPANS) -> dict[str, torch.Tensor]:
+    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, teacher_spans)
     input_ids = torch.tensor([STUDENT_IDS])
     labels = input_ids.clone()
     labels[0, 0] = LABEL_IGNORE_INDEX
@@ -152,18 +154,18 @@ def test_the_loss_is_trl_gold_s_on_the_same_row(case, expected):
     assert trainer.model.logits.grad.abs().sum() > 0
 
 
-def _reference_loss(trainer) -> float:
-    """The mean over the GOLD row's compared groups, in fp64, one group at a time: each side's softened log-probs at
-    its group's last token plus those of its earlier tokens, then the L1 distance of the sorted probabilities, the
-    narrower side padded with zeros. A group holding a token at position 0 is not compared."""
-    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, TEACHER_SPANS)
+def _reference_terms(trainer, teacher_spans=TEACHER_SPANS) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(terms, student tokens)`` of the GOLD text's compared groups, in fp64, one group at a time: each side's
+    softened log-probs at its group's last token plus those of its earlier tokens, then the L1 distance of the sorted
+    probabilities, the narrower side padded with zeros. A group holding a token at position 0 is not compared."""
+    student_groups, teacher_groups = align_byte_spans(STUDENT_SPANS, teacher_spans)
 
     def merged(model, ids, groups, group):
         logprobs = torch.log_softmax(model.logits[0].detach().double() / TEMPERATURE, dim=-1)
         *earlier, last = [position for position, member in enumerate(groups) if member == group]
         return logprobs[last - 1] + sum(logprobs[position - 1, ids[position]] for position in earlier)
 
-    terms = []
+    terms, student_tokens = [], []
     for group in sorted(set(student_groups) - {-1}):
         if student_groups.index(group) == 0 or teacher_groups.index(group) == 0:
             continue
@@ -172,17 +174,29 @@ def _reference_loss(trainer) -> float:
         width = max(student.numel(), teacher.numel())
         padded = [nn.functional.pad(side, (0, width - side.numel())) for side in (student, teacher)]
         terms.append((padded[0] - padded[1]).abs().sum())
-    return torch.stack(terms).mean().item()
+        student_tokens.append(student_groups.count(group))
+    return torch.stack(terms), torch.tensor(student_tokens, dtype=torch.float64)
 
 
 def test_a_teacher_wider_than_the_student_adds_its_probabilities_past_the_student_s_width():
     """The recipes' teacher has the larger vocabulary. The reference reproduces GOLD's value on the row first."""
-    torch.testing.assert_close(
-        _reference_loss(_trainer()), GOLD_VALUES[("uld", 0.5, None, 1.0)][0], rtol=GOLD_RTOL, atol=0
-    )
+    terms, _ = _reference_terms(_trainer())
+    torch.testing.assert_close(terms.mean().item(), GOLD_VALUES[("uld", 0.5, None, 1.0)][0], rtol=GOLD_RTOL, atol=0)
     trainer = _trainer(teacher_vocab=STUDENT_VOCAB + 4)
     loss = trainer.compute_loss(trainer.model, _gold_batch())
-    torch.testing.assert_close(loss.item(), _reference_loss(trainer), rtol=GOLD_RTOL, atol=0)
+    terms, _ = _reference_terms(trainer)
+    torch.testing.assert_close(loss.item(), terms.mean().item(), rtol=GOLD_RTOL, atol=0)
+
+
+def test_the_loss_weighs_each_compared_group_once_whatever_its_student_tokens():
+    """Groups of one and of two student tokens, where a weight per student token moves the loss by more than 10%."""
+    trainer = _trainer()
+    terms, student_tokens = _reference_terms(trainer, UNEVEN_TEACHER_SPANS)
+    assert student_tokens.tolist() == [1, 1, 2, 2]
+    per_token = (terms * student_tokens).sum() / student_tokens.sum()
+    assert abs(per_token - terms.mean()) > 0.1 * terms.mean(), "the row must tell the two weightings apart"
+    loss = trainer.compute_loss(trainer.model, _gold_batch(UNEVEN_TEACHER_SPANS))
+    torch.testing.assert_close(loss.item(), terms.mean().item(), rtol=GOLD_RTOL, atol=0)
 
 
 def test_the_cross_entropy_term_trains_under_alpha_below_one():
