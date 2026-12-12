@@ -191,11 +191,11 @@ def hybrid_uld_comparison(
     )
 
 
-def _bind_uld(tokenizer, teacher_tokenizer, args, device) -> GroupComparison:
+def _build_uld_comparison(args, tokenizer, teacher_tokenizer, device) -> GroupComparison:
     return GroupComparison(terms=uld_terms, weights=(1.0,), metric_names=(), planes=_SORTED_CHUNK_PLANES)
 
 
-def _bind_hybrid_uld(tokenizer, teacher_tokenizer, args, device) -> GroupComparison:
+def _build_hybrid_uld_comparison(args, tokenizer, teacher_tokenizer, device) -> GroupComparison:
     student_ids, teacher_ids = build_vocabulary_map(tokenizer, teacher_tokenizer)
     return hybrid_uld_comparison(
         (torch.tensor(student_ids, device=device), torch.tensor(teacher_ids, device=device)),
@@ -206,7 +206,10 @@ def _bind_hybrid_uld(tokenizer, teacher_tokenizer, args, device) -> GroupCompari
 
 
 # Pinned by a test, with ``divergences.DIVERGENCES``, to TeacherDistillationConfig.distill_loss.
-GROUP_COMPARISONS: dict[str, Callable[..., GroupComparison]] = {"uld": _bind_uld, "uld_hybrid": _bind_hybrid_uld}
+GROUP_COMPARISONS: dict[str, Callable[..., GroupComparison]] = {
+    "uld": _build_uld_comparison,
+    "uld_hybrid": _build_hybrid_uld_comparison,
+}
 
 
 def build_group_comparison(args, tokenizer, teacher_tokenizer, device: torch.device | str) -> GroupComparison:
@@ -215,7 +218,7 @@ def build_group_comparison(args, tokenizer, teacher_tokenizer, device: torch.dev
     config only, so a script calls it before any weight loads."""
     if args.distill_loss not in GROUP_COMPARISONS:
         raise ValueError(f"Unsupported group comparison {args.distill_loss!r}. Available: {sorted(GROUP_COMPARISONS)}")
-    return GROUP_COMPARISONS[args.distill_loss](tokenizer, teacher_tokenizer, args, device)
+    return GROUP_COMPARISONS[args.distill_loss](args, tokenizer, teacher_tokenizer, device)
 
 
 def _earlier_token_logprobs(
