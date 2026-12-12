@@ -1076,6 +1076,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode fsdp --fp32-masters --fused-adamw",
             "--mode ep --fp32-masters --fused-adamw",
             Row("--mode mok", nproc=4, markers=("gpu", "core", "4gpu", "ep", "moe", "qwen3")),
+            Row("--mode mok --mxfp8", nproc=4, markers=("gpu", "core", "4gpu", "ep", "moe", "qwen3")),
         ),
         timeout=1200,
     ),
