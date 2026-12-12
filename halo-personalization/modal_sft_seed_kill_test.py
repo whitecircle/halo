@@ -139,12 +139,14 @@ def sft_seed_train(user: str, base_model: str = "Qwen/Qwen3-0.6B") -> dict:
     os.environ["HALO_SEED_ADAPTER"] = str(residual)
 
     # lr=0 + one step: optimizer must not move weights away from the seeded residual.
-    step0_dump = Path(f"/tmp/sft_seed_step0_dump_{user}")
-    if step0_dump.exists():
-        shutil.rmtree(step0_dump)
-    step0_yaml = Path(f"/tmp/sft_seed_step0_{user}.yaml")
     train_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed")
-    _write_leaf_config(user, step0_yaml, output_dir=train_out, max_steps=0, learning_rate=0.0)
+    step0_dump = Path(f"/tmp/sft_seed_step0_dump_{user}")
+    step0_verify_out = Path(f"/mnt/halo/outputs/cw-stb-{user}-sft-seed-verify")
+    for path in (step0_dump, step0_verify_out):
+        if path.exists():
+            shutil.rmtree(path)
+    step0_yaml = Path(f"/tmp/sft_seed_step0_{user}.yaml")
+    _write_leaf_config(user, step0_yaml, output_dir=step0_verify_out, max_steps=0, learning_rate=0.0)
     verify_env = {**os.environ, "HALO_DUMP_SEED_AFTER_RESTORE": str(step0_dump)}
     proc = subprocess.run(
         ["python", "/pkg/halo_sft_seed_adapter.py", str(step0_yaml)],
