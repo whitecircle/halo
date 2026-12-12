@@ -235,8 +235,7 @@ def select_calibration_rows(dataset, rows: int, seed: int):
         raise ValueError(
             f"The calibration rows are fingerprinted by their input_ids, and this run's {CALIBRATION_SPLIT} split "
             f"holds none (columns {sorted(dataset.column_names)}): the collator renders and tokenizes raw image rows "
-            f"batch by batch. Pre-process the dataset with scripts/before_training/prepare_dataset.py --is_vlm, "
-            f"whose rows carry their token ids."
+            f"batch by batch. Calibrate on a text dataset, whose rows are tokenized before the pass draws them."
         )
     if rows > len(dataset):
         raise ValueError(
