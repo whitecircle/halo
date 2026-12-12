@@ -87,11 +87,10 @@ def write_calibration(
         record["sites"] = {site.name: site.describe() for site in sites}
     os.makedirs(output_dir, exist_ok=True)
     if tensors is not None:
-        save_safetensors_file(
-            tensors,
-            os.path.join(output_dir, CALIBRATION_STATISTICS_FILE),
-            metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation},
-        )
+        with staged_file(output_dir, CALIBRATION_STATISTICS_FILE) as staged:
+            save_safetensors_file(
+                tensors, str(staged), metadata={**SAFETENSORS_METADATA, _GENERATION_METADATA_KEY: generation}
+            )
     with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)
 
