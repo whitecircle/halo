@@ -450,9 +450,15 @@ def parallelism_config_from_args(
     if not trainer_cls.SUPPORTS_LOWP_PRECISION:
         _reject_unsupported_lowp(lowp, trainer_cls)
     elif lowp.native and not trainer_cls.SUPPORTS_NATIVE_LOWP:
+        # MoK's one low-precision recipe is the native one, so the simulated backend is no remedy there.
+        kernels, remedy = (
+            ("MoK's MXFP8 kernels", "Remove the lowp_* settings to train MoK's bf16 kernels")
+            if dist_args.moe_backend == "mok"
+            else ("DeepGEMM's kernels", "Set lowp_backend='simulated'")
+        )
         raise ValueError(
-            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on DeepGEMM's "
-            "kernels. Set lowp_backend='simulated', or train with the SFT script."
+            f"lowp_backend='native' is not supported by {trainer_cls.__name__}: no test trains it on {kernels}. "
+            f"{remedy}, or train with the SFT script."
         )
 
     # Only SFT threads init_from_scratch into the loader; elsewhere the run would fine-tune pretrained weights.
