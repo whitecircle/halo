@@ -20,6 +20,8 @@ from tests.common.goldens import regen_main
 RECORD_PATH = Path(__file__).with_suffix(".json")
 # MX trains with both GEMM operands quantized; nvfp4 exports weight-only.
 PRESETS = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": "NVFP4A16"}
+# nvfp4 given calibrated static input scales: both operands quantized (W4A4).
+CALIBRATED_PRESETS = {"nvfp4": "NVFP4"}
 # Carried verbatim into each config, so the test hands the export the same targets.
 TARGETS = [r"re:(?:.*\.)?layers\.(?:0)\.mlp\.gate_proj$"]
 
@@ -44,6 +46,7 @@ def render_record() -> str:
         "compressed_tensors": importlib.metadata.version("compressed-tensors"),
         "targets": TARGETS,
         "presets": {fmt: _serialized_preset(preset) for fmt, preset in PRESETS.items()},
+        "calibrated_presets": {fmt: _serialized_preset(preset) for fmt, preset in CALIBRATED_PRESETS.items()},
     }
     return json.dumps(record, indent=2) + "\n"
 

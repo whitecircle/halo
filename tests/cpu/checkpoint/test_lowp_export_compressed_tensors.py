@@ -10,6 +10,8 @@ place of Halo's ``block_scaled`` manifest, which it refuses.
 - What an engine cannot load quantized is refused before any write. An nvfp4 pair whose shared scale rounds is
   written rounded, with the largest change logged, and refused only past the --verify tolerance.
 - ``--dequantized`` writes a plain checkpoint holding each quantized weight as those rules decode it from the export.
+- ``--calibration`` gives nvfp4 each module's static ``input_global_scale`` from a calibration pass under the NVFP4
+  preset (W4A4), and refuses a pass over another scope or module set before any write.
 The training image does not install compressed-tensors: the expected config is the library's own serialization,
 recorded in the upstream image ``Dockerfile.vllm`` builds on (``tests.common.compressed_tensors_presets``), and the
 decoders mirror its compressors."""
@@ -29,10 +31,19 @@ from safetensors.torch import load_file, save_file
 from halo.checkpoint.tools import lowp_export
 from halo.checkpoint.tools.compressed_tensors_layout import (
     BLOCK_SCALED,
+    CALIBRATED_INPUT_FORMATS,
     COMPRESSED_TENSORS,
     DEFAULT_EXPORT_FORMAT,
     ExportFormat,
     compressed_tensors_config,
+)
+from halo.checkpoint.tools.lowp_calibration import (
+    CALIBRATION_STATISTICS_FILE,
+    DENSE_SITE,
+    EXPERTS_SITE,
+    CalibrationSite,
+    calibrated_input_scales,
+    write_calibration,
 )
 from halo.checkpoint.tools.lowp_export import quantize_checkpoint
 from halo.kernels.lowp.quantization import E2M1_MAX, E4M3_MAX, fake_quant, quantize_nvfp4
@@ -295,6 +306,7 @@ def test_the_record_is_taken_in_the_vllm_release_the_image_builds():
         f"vllm/vllm-openai:v{FakeVLLMServer.VERSION} -m tests.common.compressed_tensors_presets --regen"
     )
     assert set(_RECORD["presets"]) == set(get_args(QuantFormat))
+    assert set(_RECORD["calibrated_presets"]) == {"nvfp4"}
 
 
 def test_targets_match_exactly_the_quantized_modules(tmp_path):
@@ -502,6 +514,279 @@ def test_the_script_passes_dequantized_through(tmp_path):
     assert torch.equal(load_file(out / "model.safetensors")[gate], fake_quant(source[gate], "nvfp4"))
     with mock.patch.object(sys, "argv", argv):
         assert script.parse_args().dequantized is False
+
+
+# --- ``--calibration``: nvfp4's static input scales from a calibrate_lowp.py directory (W4A4) ---
+
+_DENSE_BLOCK = 0
+
+
+def _calibrated_weights() -> dict[str, torch.Tensor]:
+    """Qwen3-MoE with ``mlp_only_layers``: a dense MLP in block 0 and per-expert MLPs in the others, as an EP run
+    holds them, each kind under its own observer."""
+    ckpt = _weights()
+    for block in range(_BLOCKS):
+        prefix = f"model.layers.{block}.mlp"
+        if block == _DENSE_BLOCK:
+            for key in [key for key in ckpt if key.startswith(f"{prefix}.experts.") or key == f"{prefix}.gate.weight"]:
+                del ckpt[key]
+        else:
+            for proj in _PROJECTIONS:
+                del ckpt[f"{prefix}.{proj}.weight"]
+    return ckpt
+
+
+def _calibrated_modules() -> list[str]:
+    dense = [f"model.layers.{_DENSE_BLOCK}.mlp.{proj}" for proj in _PROJECTIONS]
+    experts = [
+        f"model.layers.{block}.mlp.experts.{expert}.{proj}"
+        for block in range(_BLOCKS)
+        if block != _DENSE_BLOCK
+        for expert in range(_EXPERTS)
+        for proj in _PROJECTIONS
+    ]
+    return dense + experts
+
+
+def _calibration_sites(*, fused_glu: bool = True, experts: int = _EXPERTS) -> list[CalibrationSite]:
+    """The sites a pass over ``_calibrated_weights`` writes: the dense projections by name, each EP layer's grouped
+    projections with one abs-max per expert. Every abs-max is distinct, two octaves apart, so a scale read from the
+    wrong site or expert is another power of two."""
+    sites, octave = [], 0
+    for proj in _PROJECTIONS:
+        octave += 2
+        sites.append(
+            CalibrationSite(
+                f"model.layers.{_DENSE_BLOCK}.mlp.{proj}", DENSE_SITE, torch.tensor([2.0**octave]), torch.tensor([7])
+            )
+        )
+    attrs = ("gate_up_proj", "down_proj") if fused_glu else _PROJECTIONS
+    for block in range(_BLOCKS):
+        if block == _DENSE_BLOCK:
+            continue
+        for attr in attrs:
+            amax = []
+            for _expert in range(experts):
+                octave += 2
+                amax.append(2.0**octave)
+            tokens = torch.full((experts,), 5)
+            sites.append(CalibrationSite(f"model.layers.{block}.mlp.{attr}", EXPERTS_SITE, torch.tensor(amax), tokens))
+    return sites
+
+
+def _calibration(tmp_path, sites: list[CalibrationSite] | None = None, **manifest) -> str:
+    """A calibration directory as calibrate_lowp.py writes it after an fp4 pass under the default scope."""
+    directory = str(tmp_path / "calibration")
+    record = {
+        "lowp_precision": "fp4",
+        "format": "nvfp4",
+        "scope": {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0},
+        "model": "src",
+        "rows": {"split": "train", "count": 8, "seed": 0, "tokens": 70, "max_length": 64, "fingerprint": "ab" * 32},
+        "layout": {"mode": "standard", "world_size": 1, "per_device_eval_batch_size": 1},
+        "eval_loss": 1.25,
+        **manifest,
+    }
+    write_calibration(directory, record, _calibration_sites() if sites is None else sites)
+    return directory
+
+
+def _expected_input_scale(statistics: dict, module: str, *, fused_glu: bool = True) -> torch.Tensor:
+    """The value the pass derived for ``module``'s input: its own dense site, or its EP layer's site at its expert."""
+    if ".experts." not in module:
+        return statistics[f"{module}.input_global_scale"].reshape(1)
+    layer, rest = module.split(".experts.")
+    expert, proj = rest.split(".")
+    attr = "gate_up_proj" if fused_glu and proj in ("gate_proj", "up_proj") else proj
+    return statistics[f"{layer}.{attr}.input_global_scale"][int(expert)].reshape(1)
+
+
+@pytest.mark.parametrize("fused_glu", [True, False], ids=["fused_glu", "separate_glu"])
+def test_a_calibrated_export_writes_each_quantized_modules_input_scale(tmp_path, fused_glu):
+    """Every quantized module gets ``<module>.input_global_scale``, shape ``[1]``, the pass's value for its input: a
+    dense projection its own site's, an expert's projection its EP layer's at its expert index, gate and up one value
+    when the layer observed them as one. Nothing else changes."""
+    calibration = _calibration(tmp_path, _calibration_sites(fused_glu=fused_glu))
+    statistics = load_file(os.path.join(calibration, CALIBRATION_STATISTICS_FILE))
+    source, saved, _config, _manifest = _export(
+        tmp_path, "nvfp4", ckpt=_calibrated_weights(), calibration_dir=calibration
+    )
+    _source, weight_only, _config, _manifest = _export(tmp_path / "a16", "nvfp4", ckpt=_calibrated_weights())
+    modules = _calibrated_modules()
+    for module in modules:
+        written = saved[f"{module}.input_global_scale"]
+        assert written.dtype == torch.float32 and written.shape == (1,), module
+        assert torch.equal(written, _expected_input_scale(statistics, module, fused_glu=fused_glu)), module
+    assert len({saved[f"{module}.input_global_scale"].item() for module in modules}) == len(
+        {_expected_input_scale(statistics, module, fused_glu=fused_glu).item() for module in modules}
+    )
+    added = set(saved) - set(weight_only)
+    assert added == {f"{module}.input_global_scale" for module in modules}
+    assert all(torch.equal(saved[key], weight_only[key]) for key in weight_only), "the weights must not change"
+
+
+@pytest.mark.parametrize(
+    ("layer", "reads"),
+    [
+        # Nemotron-H: gateless, its EP layer keeps the per-expert names.
+        ("backbone.layers.1.mixer", {"up_proj": "up_proj", "down_proj": "down_proj"}),
+        # DeepSeek-V4 and LFM-2 write (gate, up, down) per expert as (w1, w3, w2), and their EP layers hold the GLU
+        # names, apart or fused.
+        ("model.layers.1.mlp", {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}),
+        ("model.layers.1.mlp", {"w1": "gate_up_proj", "w3": "gate_up_proj", "w2": "down_proj"}),
+    ],
+    ids=["gateless", "w_glu", "w_glu_fused"],
+)
+def test_each_per_expert_spelling_reads_the_site_its_ep_layer_observed(tmp_path, layer, reads):
+    """The pass names an EP layer's sites by the layer's own weights (``expert_projection_attrs``), and an export reads
+    them by the checkpoint's per-expert names: each spelling a family writes reaches its own site at its expert."""
+    experts = 3
+    sites = [
+        CalibrationSite(
+            f"{layer}.{attr}",
+            EXPERTS_SITE,
+            torch.tensor([2.0 ** (2 * (n * experts + e) + 2) for e in range(experts)]),
+            torch.full((experts,), 5),
+        )
+        for n, attr in enumerate(dict.fromkeys(reads.values()))
+    ]
+    calibration = _calibration(tmp_path, sites)
+    statistics = load_file(os.path.join(calibration, CALIBRATION_STATISTICS_FILE))
+    modules = [f"{layer}.experts.{e}.{proj}" for e in range(experts) for proj in reads]
+    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0}
+    scales, _provenance = calibrated_input_scales(calibration, modules, fmt="nvfp4", scope=scope)
+    assert set(scales) == set(modules)
+    for module in modules:
+        expert, proj = module.rsplit(".experts.", 1)[1].split(".")
+        expected = statistics[f"{layer}.{reads[proj]}.input_global_scale"][int(expert)].reshape(1)
+        assert torch.equal(scales[module], expected), module
+
+
+def test_a_calibrated_export_declares_the_nvfp4_w4a4_preset_and_records_its_pass(tmp_path):
+    """``config.json`` carries what compressed-tensors serializes for its NVFP4 preset, activations quantized under a
+    static global scale, and the sidecar names the pass the scales came from."""
+    calibration = _calibration(tmp_path)
+    _source, _saved, config, manifest = _export(
+        tmp_path, "nvfp4", ckpt=_calibrated_weights(), calibration_dir=calibration
+    )
+    preset = _RECORD["calibrated_presets"]["nvfp4"]
+    targets = config["config_groups"]["group_0"]["targets"]
+    assert config == {
+        **preset,
+        "config_groups": {"group_0": {**preset["config_groups"]["group_0"], "targets": targets}},
+    }
+    assert manifest["input_scales"] == {
+        "dir": calibration,
+        "model": "src",
+        "rows": 8,
+        "seed": 0,
+        "tokens": 70,
+        "fingerprint": "ab" * 32,
+        "eval_loss": 1.25,
+    }
+    _source, _saved, _config, weight_only = _export(tmp_path / "a16", "nvfp4", ckpt=_calibrated_weights())
+    assert weight_only["input_scales"] is None
+
+
+def test_the_w4a4_config_equals_compressed_tensors_own_serialization_of_nvfp4():
+    assert (
+        compressed_tensors_config("nvfp4", _RECORD["targets"], static_input_scales=True)
+        == _RECORD["calibrated_presets"]["nvfp4"]
+    )
+    assert set(_RECORD["calibrated_presets"]) == set(CALIBRATED_INPUT_FORMATS) == {"nvfp4"}
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4"])
+def test_a_format_scaled_at_run_time_declares_no_static_input_scale(fmt):
+    with pytest.raises(ValueError, match=f"{fmt} takes no static input scale"):
+        compressed_tensors_config(fmt, _RECORD["targets"], static_input_scales=True)
+
+
+def _refused(tmp_path, match: str, *, fmt: str = "nvfp4", sites=None, manifest=None, **kwargs) -> None:
+    """``--calibration`` refused with ``match`` before the output directory exists."""
+    calibration = _calibration(tmp_path, sites, **(manifest or {}))
+    src, out = _write(tmp_path / "src", _calibrated_weights()), tmp_path / "out"
+    kwargs = {"export_format": COMPRESSED_TENSORS, **kwargs}
+    with pytest.raises(ValueError, match=match):
+        quantize_checkpoint(src, str(out), fmt, calibration_dir=calibration, **kwargs)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "kwargs", "match"),
+    [
+        ("mxfp4", {}, "mxfp4 scales each activation block at run time"),
+        ("mxfp8", {}, "mxfp8 scales each activation block at run time"),
+        ("nvfp4", {"export_format": BLOCK_SCALED}, "No engine reads them from Halo's own block_scaled layout"),
+        ("nvfp4", {"dequantized": True}, "--dequantized writes the served weights"),
+    ],
+)
+def test_calibration_where_no_engine_reads_an_input_scale_is_refused(tmp_path, fmt, kwargs, match):
+    _refused(tmp_path, match, fmt=fmt, **kwargs)
+
+
+def test_a_pass_over_another_scope_is_refused(tmp_path):
+    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 1, "keep_last_blocks": 0}
+    _refused(tmp_path, r"measured under the lowp_\* scope .*'keep_first_blocks': 1", manifest={"scope": scope})
+
+
+def test_a_pass_of_another_format_is_refused(tmp_path):
+    _refused(tmp_path, "holds input statistics of a 'mxfp4' pass", manifest={"format": "mxfp4"})
+
+
+def test_a_scoring_only_pass_is_refused(tmp_path):
+    calibration = str(tmp_path / "calibration")
+    write_calibration(calibration, {"lowp_precision": "bf16", "format": None}, None)
+    src, out = _write(tmp_path / "src", _calibrated_weights()), tmp_path / "out"
+    with pytest.raises(ValueError, match="records a scoring-only pass"):
+        quantize_checkpoint(src, str(out), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=calibration)
+    assert not out.exists()
+
+
+def test_a_quantized_module_the_pass_did_not_observe_is_refused(tmp_path):
+    sites = [site for site in _calibration_sites() if site.name != "model.layers.2.mlp.down_proj"]
+    _refused(tmp_path, r"have no input statistics .*model\.layers\.2\.mlp\.experts\.0\.down_proj", sites=sites)
+
+
+def test_a_site_no_quantized_module_reads_is_refused(tmp_path):
+    extra = CalibrationSite("model.layers.0.self_attn.q_proj", DENSE_SITE, torch.tensor([1.0]), torch.tensor([3]))
+    _refused(tmp_path, r"no module of this export reads .*self_attn\.q_proj", sites=[*_calibration_sites(), extra])
+
+
+def test_a_site_of_the_other_kind_covers_nothing(tmp_path):
+    """A dense module never reads an expert site of its name, nor an expert projection a dense one."""
+    sites = [
+        CalibrationSite(site.name, EXPERTS_SITE, site.amax.repeat(_EXPERTS), site.tokens.repeat(_EXPERTS))
+        if site.kind == DENSE_SITE
+        else site
+        for site in _calibration_sites()
+    ]
+    _refused(tmp_path, r"have no input statistics .*model\.layers\.0\.mlp\.gate_proj", sites=sites)
+
+
+def test_an_expert_site_counting_other_experts_is_refused(tmp_path):
+    _refused(
+        tmp_path,
+        r"counts 3 experts at 'model\.layers\.1\.mlp\.down_proj', and the checkpoint holds 2",
+        sites=_calibration_sites(experts=3),
+    )
+
+
+def test_an_expert_beyond_the_sites_count_is_refused(tmp_path):
+    _refused(tmp_path, r"have no input statistics .*experts\.1\.", sites=_calibration_sites(experts=1))
+
+
+def test_the_script_passes_calibration_through(tmp_path):
+    script = load_script_module("scripts/after_training/quantize_to_lowp.py")
+    calibration = _calibration(tmp_path)
+    src, out = _write(tmp_path / "src", _calibrated_weights()), tmp_path / "out"
+    argv = ["quantize_to_lowp.py", "--input_dir", src, "--output_dir", str(out), "--format", "nvfp4"]
+    ct = ["--export_format", "compressed-tensors"]
+    with mock.patch.object(sys, "argv", [*argv, *ct, "--calibration", calibration]):
+        script.main()
+    assert "model.layers.0.mlp.gate_proj.input_global_scale" in load_file(out / "model.safetensors")
+    with mock.patch.object(sys, "argv", argv):
+        assert script.parse_args().calibration is None
 
 
 if __name__ == "__main__":

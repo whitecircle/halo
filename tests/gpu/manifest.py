@@ -687,6 +687,17 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    # GPTQ passes of `calibrate_lowp.py` on a tiny checkpoint, one per layout, and the export reading each back.
+    "kernels/test_lowp_gptq_layouts.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "qwen3"),
+        args_matrix=(
+            "--family qwen3",
+            Row("--family qwen3_moe", markers=("gpu", "core", "2gpu", "ep", "moe", "qwen3")),
+        ),
+        timeout=1800,
+        launcher="python",
+    ),
     # Passes of `calibrate_lowp.py` on a tiny checkpoint: one per layout, then the loss report's three.
     "kernels/test_lowp_calibration_layouts.py": TestSpec(
         nproc=2,

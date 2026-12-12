@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import fields
@@ -24,12 +26,14 @@ from halo.checkpoint.tools.lowp_calibration import (
 from halo.config_validation import reject_non_default_args
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.entrypoints.lowp_gptq import GptqSettings, expert_projection_attrs, observed_hessians, round_and_write
 from halo.kernels.lowp.calibration import InputStatistics
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.lowp_compute import lowp_computing_modules
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.runtime.collectives import collective_device
+from halo.runtime.collectives import broadcast_from_rank0, collective_device
 from halo.runtime.consensus import rank_max, reject_across_ranks
 from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 
@@ -40,7 +44,8 @@ CALIBRATED_PRECISION = "fp4"
 # The split the rows are drawn from: an evaluation split stays held out for whoever scores the export.
 CALIBRATION_SPLIT = "train"
 _SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
-_LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only")
+# Under train_on_completions_only the template marks where the scored completions start.
+_LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only", "assistant_message_template")
 
 
 def reject_unsupported_calibration(args, training_config, model_config, dist_args) -> None:
@@ -93,13 +98,6 @@ def reject_unsupported_calibration(args, training_config, model_config, dist_arg
             f"rows from its own shard and the manifest would record rank 0's only. Calibrate on one rank, or on a "
             f"dataset saved without num_shards."
         )
-
-
-def expert_projection_attrs(layer: EPMoELayerBase) -> list[str]:
-    """The ``weight_attr`` of each grouped projection ``layer`` computes: its 3-D expert weights, in the order its
-    family declares them, which every rank lists alike, whatever tokens it receives. A bias is 2-D."""
-    adapters = {name for name, _ in layer.expert_lora_named_params()}
-    return [name for name, param in layer.expert_named_params() if param.ndim == 3 and name not in adapters]
 
 
 class _ExpertLayerObserver:
@@ -206,13 +204,18 @@ def select_calibration_rows(dataset, rows: int, seed: int):
 
 
 def rows_fingerprint(dataset) -> tuple[str, int]:
-    """``(sha256 over every row's input_ids, total tokens)``: two passes scored the same rows exactly when it agrees."""
+    """``(sha256 over every row's input_ids and, where rows carry them, seq_lengths, total tokens)``: two passes scored
+    the same rows exactly when it agrees. The packing collator reads ``seq_lengths`` for each document's positions and
+    label mask, so the same tokens split into other documents score otherwise."""
     digest, tokens = hashlib.sha256(), 0
-    for input_ids in dataset["input_ids"]:
-        ids = torch.as_tensor(input_ids, dtype=torch.int64)
-        tokens += ids.numel()
-        digest.update(ids.numel().to_bytes(8, "little"))
-        digest.update(ids.numpy().tobytes())
+    columns = [name for name in ("input_ids", "seq_lengths") if name in dataset.column_names]
+    for row in dataset.select_columns(columns):
+        for name in columns:
+            values = torch.as_tensor(row[name], dtype=torch.int64)
+            if name == "input_ids":
+                tokens += values.numel()
+            digest.update(values.numel().to_bytes(8, "little"))
+            digest.update(values.numpy().tobytes())
     return digest.hexdigest(), tokens
 
 
@@ -229,13 +232,15 @@ def _reject_unequal_eval_batches(trainer, dataset, rows: int) -> None:
         )
 
 
-def scored_labels(script_args) -> dict[str, bool]:
-    """The SFT script arguments that pick which tokens of a row the loss scores; the token ids alone do not show
-    them."""
-    return {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
+def scored_labels(script_args) -> dict[str, bool | str | None]:
+    """The SFT script arguments that pick which tokens of a row the loss scores, which the token ids alone do not
+    show: the two flags and the assistant template."""
+    return {name: getattr(script_args, name) for name in _LABEL_FIELDS}
 
 
-def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool]) -> str | None:
+def _baseline_mismatch(
+    baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool | str | None]
+) -> str | None:
     """Why the pass ``baseline_dir`` records does not compare with one scoring ``labels`` over the rows of
     ``fingerprint``, if so."""
     if baseline["rows"]["fingerprint"] != fingerprint:
@@ -260,18 +265,25 @@ def run_lowp_calibration(
     seed: int,
     output_dir: str,
     model_source: str,
-    labels: dict[str, bool],
+    labels: dict[str, bool | str | None],
     baseline_dir: str | None = None,
+    gptq: GptqSettings | None = None,
 ) -> dict:
     """COLLECTIVE: score ``rows`` rows of ``trainer``'s train split through its evaluation loop, under the forward its
     ``lowp`` declares, and write the calibration directory from rank 0; returns the manifest. Under ``fp4`` every
     quantized module's input is observed as the simulated forward receives it, ahead of its fake-quant, and the
     statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass only scores,
     the reference a ``baseline_dir`` of a later pass names, which must agree on the rows and on ``labels``
-    (:func:`scored_labels`). The trainer wrapped the model when it was built, so the forward is the training one for
-    the layout, with no setup of its own."""
+    (:func:`scored_labels`). ``gptq`` (under ``bf16`` only) also takes each in-scope weight's Hessian from that forward
+    and writes GPTQ's codes for it, each rank its own (:mod:`halo.entrypoints.lowp_gptq`). The trainer wrapped the
+    model when it was built, so the forward is the training one for the layout, with no setup of its own."""
     lowp: LowpSpec = trainer.parallelism_config.lowp
     observes = lowp.enabled
+    if gptq is not None and observes:
+        raise ValueError(
+            f"calibration_gptq_format takes the Hessians of the bf16 forward, and lowp_precision={lowp.precision!r} "
+            f"quantizes it. Run the GPTQ pass under lowp_precision: bf16."
+        )
     if observes and lowp.precision != CALIBRATED_PRECISION:
         raise ValueError(
             f"lowp_precision={lowp.precision!r} takes no static input scale; the calibration pass observes under "
@@ -290,11 +302,16 @@ def run_lowp_calibration(
     fingerprint, tokens = rows_fingerprint(dataset) if is_global_main_process() else ("", 0)
     baseline = None
     if baseline_dir is not None:
-        # Before the forward, so a baseline that cannot be compared does not cost the pass; rank 0 reads it.
+        # Before the forward, so a baseline that cannot be compared does not cost the pass. Rank 0 reads it, and a
+        # baseline it cannot read is refused on every rank, like one that does not compare.
         mismatch = None
         if is_global_main_process():
-            baseline = read_calibration_manifest(baseline_dir)
-            mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
+            try:
+                baseline = read_calibration_manifest(baseline_dir)
+            except (OSError, ValueError) as error:
+                mismatch = str(error)
+            else:
+                mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
         reject_across_ranks(mismatch, "the calibration baseline", ValueError)
 
     sites = tensors = None
@@ -306,13 +323,19 @@ def run_lowp_calibration(
             raise RuntimeError(
                 "lowp_precision is on, but the loaded model holds no module computing in low precision to observe."
             )
-        # Every rank holds the reduced sites, so every rank derives the scales and a refused site raises on all.
-        refusal = None
-        try:
-            tensors = calibration_tensors(sites)
-        except ValueError as error:
-            refusal = str(error)
-        reject_across_ranks(refusal, "the calibrated input scales", ValueError)
+        # Every rank holds the same reduced sites, so every rank derives the same scales and a refused site raises on
+        # each of them by itself.
+        tensors = calibration_tensors(sites)
+    elif gptq is not None:
+        # The rank files carry the manifest's generation, so a reader refuses codes another pass left beside it.
+        generation = broadcast_from_rank0(uuid.uuid4().hex if is_global_main_process() else None)
+        started = time.perf_counter()
+        with observed_hessians(trainer.model, lowp, gptq) as roster:
+            metrics = trainer.evaluate(eval_dataset=dataset)
+        forward_seconds = time.perf_counter() - started
+        gptq_record = round_and_write(roster, gptq, resolve_training_dtype(trainer.args), output_dir, generation) | {
+            "forward_seconds": forward_seconds
+        }
     else:
         metrics = trainer.evaluate(eval_dataset=dataset)
     eval_loss = float(metrics["eval_loss"])
@@ -339,6 +362,8 @@ def run_lowp_calibration(
         },
         "eval_loss": eval_loss,
     }
+    if gptq is not None:
+        manifest["gptq"] = gptq_record
     if not is_global_main_process():
         return manifest
     if baseline is not None:
@@ -349,13 +374,24 @@ def run_lowp_calibration(
             "eval_loss": baseline["eval_loss"],
             "loss_increase": eval_loss - baseline["eval_loss"],
         }
-    write_calibration(output_dir, manifest, sites, tensors)
+    write_calibration(output_dir, manifest, sites, tensors, generation=generation if gptq is not None else None)
     logger.info(
         f"Calibration pass over {rows} rows ({tokens} tokens) under lowp_precision={lowp.precision}: "
         f"eval_loss {eval_loss:.6f}"
-        + (f", input statistics of {len(sites)} quantized GEMM inputs" if sites is not None else ", scoring only")
+        + (f", input statistics of {len(sites)} quantized GEMM inputs" if sites is not None else "")
+        + (f", GPTQ codes ({gptq.fmt}) for {len(manifest['gptq']['sites'])} sites" if gptq is not None else "")
+        + (", scoring only" if sites is None and gptq is None else "")
         + f". Written to {output_dir}."
     )
+    if gptq is not None:
+        record = manifest["gptq"]
+        logger.info(
+            f"GPTQ: {record['clips']} of {record['elements']} rounded elements saturated "
+            f"({record['clips'] / max(record['elements'], 1):.4%}); {record['starved_expert_layers']} of "
+            f"{record['expert_layers']} expert-layers received fewer than {gptq.min_tokens} tokens and keep "
+            f"round-to-nearest; Hessians {record['hessian_gib']:.2f} GiB on the busiest rank, forward "
+            f"{record['forward_seconds']:.0f} s, rounding {record['seconds']:.0f} s, peak {record['peak_gib']:.1f} GiB."
+        )
     if sites is not None:
         unreached = sum(int((site.tokens == 0).sum()) for site in sites if site.kind == EXPERTS_SITE)
         if unreached:

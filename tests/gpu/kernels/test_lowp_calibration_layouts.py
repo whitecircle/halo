@@ -10,6 +10,10 @@ tie may then break the other way, so their spread across the layouts is reported
 layout's bookkeeping: with no padded position, a dense input sees every token of the rows once and an EP layer's
 projection sees each ``num_experts_per_tok`` times.
 
+Then the export reads the reference pass back (``quantize_to_lowp --calibration``): every module it quantizes takes
+the input scale of its own input, a dense projection its site's and an expert's projection its EP layer's at its
+expert index, and the config declares the activations quantized (W4A4).
+
 Then the loss report on two ranks: the source scored in bf16, the export's weights written by ``quantize_to_lowp``'s
 ``dequantized`` mode and scored in bf16 against that pass, and a baseline over other rows refused before the forward.
 The row runs this file as one process (``launcher="python"``), which starts the ranks.
@@ -20,6 +24,7 @@ The row runs this file as one process (``launcher="python"``), which starts the 
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 import torch
@@ -32,6 +37,7 @@ from halo.checkpoint.tools.lowp_calibration import (
     DENSE_SITE,
     EXPERTS_SITE,
     INPUT_AMAX_SUFFIX,
+    INPUT_GLOBAL_SCALE_KEY,
     INPUT_GLOBAL_SCALE_SUFFIX,
     INPUT_TOKENS_SUFFIX,
 )
@@ -100,6 +106,25 @@ def _launch(scratch: Path, name: str, *, model: Path, dataset: Path, precision: 
 
 def _manifest(output: Path) -> dict:
     return json.loads((output / CALIBRATION_MANIFEST_FILE).read_text())
+
+
+def _exported_tensors(directory: Path) -> dict[str, torch.Tensor]:
+    return {
+        key: tensor for shard in sorted(directory.glob("*.safetensors")) for key, tensor in load_file(shard).items()
+    }
+
+
+def _site_value(statistics: dict[str, torch.Tensor], module: str) -> torch.Tensor | None:
+    """The scale the pass derived for ``module``'s input, read here by the sites' own naming: a dense projection's
+    site is its name, an expert projection's is its EP layer's grouped projection (``gate_up_proj`` when the layer
+    stores its GLU fused), indexed by expert."""
+    expert = re.fullmatch(r"(?P<layer>.+)\.experts\.(?P<index>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)", module)
+    if expert is None:
+        return statistics.get(f"{module}{INPUT_GLOBAL_SCALE_SUFFIX}")
+    fused = f"{expert['layer']}.gate_up_proj{INPUT_GLOBAL_SCALE_SUFFIX}"
+    attr = "gate_up_proj" if expert["proj"] != "down_proj" and fused in statistics else expert["proj"]
+    values = statistics.get(f"{expert['layer']}.{attr}{INPUT_GLOBAL_SCALE_SUFFIX}")
+    return None if values is None else values[int(expert["index"])].reshape(1)
 
 
 def _relative_spread(reference: torch.Tensor, other: torch.Tensor) -> float:
@@ -182,6 +207,30 @@ def run(ctx):
             int((tensors[name][key] - reference[key]).abs().max()) for key in token_keys
         )
         metrics[f"{name}_eval_loss_spread"] = abs(manifests[name]["eval_loss"] - reference_manifest["eval_loss"])
+
+    # The export reads the reference pass back.
+    w4a4 = scratch / "w4a4"
+    quantize_checkpoint(
+        str(model), str(w4a4), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=str(scratch / reference_name)
+    )
+    exported = _exported_tensors(w4a4)
+    quantized = sorted(key.removesuffix(".weight_packed") for key in exported if key.endswith(".weight_packed"))
+    written = {module: exported.get(f"{module}.{INPUT_GLOBAL_SCALE_KEY}") for module in quantized}
+    config = json.loads((w4a4 / "config.json").read_text())["quantization_config"]
+    checks |= {
+        "export_quantizes_modules": bool(quantized),
+        "export_writes_every_quantized_modules_input_scale": all(value is not None for value in written.values())
+        and sum(key.endswith(f".{INPUT_GLOBAL_SCALE_KEY}") for key in exported) == len(quantized),
+        "export_input_scales_are_their_inputs": all(
+            value is not None and torch.equal(value, _site_value(reference, module))
+            for module, value in written.items()
+            if _site_value(reference, module) is not None
+        )
+        and all(_site_value(reference, module) is not None for module in quantized),
+        "export_declares_quantized_activations": config["config_groups"]["group_0"]["input_activations"]["dynamic"]
+        == "local",
+    }
+    metrics["exported_input_scales"] = len(quantized)
 
     # The loss report, on the widest layout.
     launch, bf16_dir = _launch(scratch, "bf16", model=model, dataset=dataset, precision="bf16", layout=widest)
