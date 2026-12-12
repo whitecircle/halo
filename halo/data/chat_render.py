@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from transformers import PreTrainedTokenizer
+from transformers.utils.chat_template_utils import _get_template_variables
 
 from halo.data.conversation import (
     chat_template_kwargs,
@@ -261,11 +262,28 @@ def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: 
     return parse_tool_call_arguments(conversation)
 
 
+def _uses_template_variable(template_owner: Any, name: str) -> bool:
+    """Whether the chat template of ``template_owner`` reads the variable ``name``, any one of its templates where it
+    holds several."""
+    template = getattr(template_owner, "chat_template", None)
+    templates = template.values() if isinstance(template, dict) else [template]
+    return any(name in _get_template_variables(text) for text in templates)
+
+
 def render_chat_template(
-    tokenizer: PreTrainedTokenizer, conversation: Any, *, add_generation_prompt: bool = False, **template_kwargs
+    tokenizer: PreTrainedTokenizer,
+    conversation: Any,
+    *,
+    add_generation_prompt: bool = False,
+    turns_follow: bool = False,
+    **template_kwargs,
 ) -> str:
     """The chat template's text for ``conversation`` under ``template_kwargs``, its tool calls' arguments as the
-    template takes them (:func:`resolve_template_conversation`)."""
+    template takes them (:func:`resolve_template_conversation`). ``turns_follow``, set where turns follow the
+    conversation as completions follow a split prompt, reaches only a template that reads it: a processor logs every
+    variable its template does not read as a stray processor kwarg."""
+    if turns_follow and _uses_template_variable(tokenizer, "turns_follow"):
+        template_kwargs["turns_follow"] = True
     return tokenizer.apply_chat_template(
         resolve_template_conversation(tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None),
         tokenize=False,

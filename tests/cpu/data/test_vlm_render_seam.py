@@ -2,27 +2,39 @@
 """Every VLM render goes through ``render_vlm_text`` with ``add_generation_prompt=False``, and a mapped row declares
 its template variables through ``vlm_row_template_kwargs``, whose ``tools`` branch tells ``is None`` from falsiness.
 A re-spelled call opts out of both, so one conversation can tokenize differently in a preference pair than in SFT.
-Pins the conversation and kwargs of each render, which a stub can see."""
+Pins the conversation and kwargs of each render, which a stub can see, and that a split passes ``turns_follow`` only
+to a template that reads it, which a real processor's log shows."""
 
 import copy
+import logging
+from functools import partial
 
 import pytest
 from PIL import Image
 
+from halo.data.chat_render import render_chat_template
 from halo.data.pipeline.preferences import render_vlm_preference_row, tokenize_vlm_preference_row
+from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.vlm_render import render_vlm_text, vlm_row_template_kwargs
+from tests.common.models import QWEN3_5_9B
+from tests.common.tokenizers import load_cached_processor
 
 IMAGE_TOKEN = "<image>"
 # The prompt of :func:`_row` as the seam hands it over, its image a bare placeholder, then each side whole, its reply a
 # string as written.
 PROMPT = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe the picture"}]}]
 SIDES = [[*PROMPT, {"role": "assistant", "content": reply}] for reply in ("A red square", "A blue circle")]
+# A template that reads the split's variable, as Gemma 4's shipped ones do, and one that reads none of Halo's.
+READS_TURNS_FOLLOW = "{{ turns_follow }}"
+READS_MESSAGES = "{{ messages }}"
 
 
 class _RecordingProcessor:
-    """Records every ``apply_chat_template`` call's conversation and kwargs; renders a stable, prefix-safe string."""
+    """Records every ``apply_chat_template`` call's conversation and kwargs; renders a stable, prefix-safe string.
+    ``chat_template`` only declares the variables the template reads."""
 
-    def __init__(self):
+    def __init__(self, chat_template: str = READS_MESSAGES):
+        self.chat_template = chat_template
         self.calls: list[tuple[list[dict], dict]] = []
 
     def apply_chat_template(self, messages, **kwargs):
@@ -92,7 +104,7 @@ def test_the_preference_map_renders_through_the_seam():
 def test_the_smpo_vlm_row_renders_through_the_seam(monkeypatch):
     """Otherwise the prefix-strip invariant compares two dialects of one conversation. The prompt's render alone adds
     ``turns_follow``, as the sides follow it."""
-    processor = _RecordingProcessor()
+    processor = _RecordingProcessor(READS_TURNS_FOLLOW)
     contract = _seam_contract(processor)
     monkeypatch.setattr("halo.data.pipeline.preferences.resolve_tokenizer", lambda _p: _RecordingTokenizer())
 
@@ -108,6 +120,46 @@ def test_the_smpo_vlm_row_renders_through_the_seam(monkeypatch):
     assert processor.calls == [(PROMPT, {**contract, "turns_follow": True}), *[(side, contract) for side in SIDES]], (
         f"SMPO must render the prompt and each side through the seam, which passes {contract}"
     )
+
+
+@pytest.mark.parametrize("reads", [True, False], ids=["template-reads-it", "template-reads-none"])
+@pytest.mark.parametrize("renderer", [render_chat_template, render_vlm_text], ids=["text", "image"])
+def test_a_split_passes_turns_follow_only_to_a_template_that_reads_it(renderer, reads):
+    """``turns_follow`` is Halo's own variable, and a processor logs every variable its template does not read as a
+    stray processor kwarg. A variable the caller passes reaches the template either way."""
+    processor = _RecordingProcessor(READS_TURNS_FOLLOW if reads else READS_MESSAGES)
+
+    render_prompt_completions(
+        partial(renderer, processor, reasoning_effort="high"), PROMPT, [("chosen", SIDES[0][1:])]
+    )
+
+    (prompt_kwargs,) = processor.kwargs_rendering(PROMPT)
+    assert prompt_kwargs.get("turns_follow") is (True if reads else None)
+    assert prompt_kwargs["reasoning_effort"] == "high"
+
+
+def _stray_kwarg_warnings(caplog, render) -> int:
+    """How many times ``render()`` logs transformers' warning for a variable the processor's template does not read.
+    Captured on transformers' own logger, which stops its records from reaching the root one."""
+    caplog.clear()
+    library_logger = logging.getLogger("transformers")
+    library_logger.addHandler(caplog.handler)
+    try:
+        render()
+    finally:
+        library_logger.removeHandler(caplog.handler)
+    return sum("processor.__call__" in record.getMessage() for record in caplog.records)
+
+
+def test_a_split_through_a_processor_whose_template_reads_no_turns_follow_logs_no_stray_kwarg(caplog):
+    """Through Qwen3.5's processor, which reads no ``turns_follow``; a variable the caller passes still draws the
+    warning, so the capture sees it."""
+    processor = load_cached_processor(QWEN3_5_9B)
+    render = partial(render_vlm_text, processor)
+
+    assert _stray_kwarg_warnings(caplog, partial(render, PROMPT, unread_variable=True)) == 1
+    split = partial(render_prompt_completions, render, PROMPT, [("chosen", SIDES[0][1:])])
+    assert _stray_kwarg_warnings(caplog, split) == 0
 
 
 @pytest.mark.parametrize(
