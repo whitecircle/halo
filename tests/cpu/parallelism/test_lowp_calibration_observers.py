@@ -4,6 +4,7 @@ indices, and the refusals. The EP layers are real ones over stubbed groups, thei
 the grouped path runs on CPU. Then the tool's ``main`` over stubbed stages, the cross-rank reduce on two gloo ranks,
 and the pass itself over a stub trainer."""
 
+import json
 from dataclasses import dataclass, field, fields
 from types import SimpleNamespace
 
@@ -21,7 +22,12 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
 from trl import SFTConfig
 
-from halo.checkpoint.tools.lowp_calibration import DENSE_SITE, EXPERTS_SITE, read_calibration
+from halo.checkpoint.tools.lowp_calibration import (
+    CALIBRATION_MANIFEST_FILE,
+    DENSE_SITE,
+    EXPERTS_SITE,
+    read_calibration,
+)
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.sft import SFTScriptArguments
@@ -239,8 +245,7 @@ _READ_FROM = {
 
 @pytest.mark.parametrize("config_class", _READ_FROM, ids=lambda config_class: config_class.__name__)
 def test_the_fields_the_pass_reads_live_where_it_reads_them(config_class):
-    """The stubs would pass on a field the real config does not hold, as ``generate_eval_examples`` read off
-    ``SFTConfig`` did until the GPU row ran it."""
+    """Each field the pass reads is a field of the config it reads it from, which the stubs elsewhere cannot show."""
     names = {f.name for f in fields(config_class)}
     assert set(_READ_FROM[config_class]) <= names
 
@@ -341,6 +346,16 @@ def test_the_fingerprint_follows_the_rows_and_their_boundaries():
     assert rows_fingerprint(moved)[0] != rows_fingerprint(joined)[0]
 
 
+def test_the_fingerprint_follows_the_documents_a_packed_row_holds():
+    """The packing collator reads seq_lengths for each document's positions and label mask, so the same tokens split
+    into other documents score otherwise."""
+    one = Dataset.from_dict({"input_ids": [[0, 1, 2, 3]], "seq_lengths": [[2, 2]]})
+    other = Dataset.from_dict({"input_ids": [[0, 1, 2, 3]], "seq_lengths": [[1, 3]]})
+    assert rows_fingerprint(one)[1] == rows_fingerprint(other)[1] == 4
+    assert rows_fingerprint(one)[0] != rows_fingerprint(other)[0]
+    assert rows_fingerprint(one)[0] != rows_fingerprint(one.remove_columns("seq_lengths"))[0]
+
+
 def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
     """The refusals come before the build, the trainer is built for a run that evaluates and opens no tracker, since
     the collator and row rules size for an eval batch on such a run only, and the pass gets the config's values."""
@@ -349,7 +364,9 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
         calibration_rows=8, calibration_seed=3, calibration_baseline="baseline"
     )
     sft_config = SimpleNamespace(eval_strategy="no", report_to=["wandb"], output_dir="out")
-    args = SimpleNamespace(train_on_completions_only=True, train_on_last_assistant_only=False)
+    args = SimpleNamespace(
+        train_on_completions_only=True, train_on_last_assistant_only=False, assistant_message_template="<|assistant|>"
+    )
     model_config, dist_args = object(), object()
     trainer = SimpleNamespace(cleanup_ep=lambda: calls.append(("cleanup",)))
 
@@ -380,12 +397,33 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
                 "seed": 3,
                 "output_dir": "out",
                 "model_source": "checkpoint",
-                "labels": {"train_on_completions_only": True, "train_on_last_assistant_only": False},
+                "labels": {
+                    "train_on_completions_only": True,
+                    "train_on_last_assistant_only": False,
+                    "assistant_message_template": "<|assistant|>",
+                },
                 "baseline_dir": "baseline",
             },
         ),
         ("cleanup",),
     ]
+
+
+def test_the_script_refuses_an_image_run_before_the_pass(monkeypatch):
+    """Every rank holds the same is_vlm from the build, so every rank stops, where rank 0 would otherwise fail alone
+    fingerprinting rows that hold no input_ids."""
+    calibration = calibrate_lowp.CalibrationArguments(calibration_rows=8)
+    sft_config = SimpleNamespace(eval_strategy="no", report_to=[], output_dir="out")
+    ran = []
+    monkeypatch.setattr(
+        calibrate_lowp, "parse_script_args", lambda *_classes: (calibration, object(), sft_config, object(), object())
+    )
+    monkeypatch.setattr(calibrate_lowp, "reject_unsupported_calibration", lambda *given: None)
+    monkeypatch.setattr(calibrate_lowp, "build_trainer", lambda *given: (object(), object(), True))
+    monkeypatch.setattr(calibrate_lowp, "run_lowp_calibration", lambda *given, **kwargs: ran.append(given))
+    with pytest.raises(ValueError, match="does not take image rows"):
+        calibrate_lowp.main()
+    assert not ran
 
 
 def test_a_pass_over_no_rows_is_refused():
@@ -472,8 +510,14 @@ class _StubTrainer:
         return {"eval_loss": 2.25 if self.parallelism_config.lowp.enabled else 2.0}
 
 
-def _pass(trainer: _StubTrainer, output_dir, *, completions_only: bool = False, **given) -> dict:
-    labels = {"train_on_completions_only": completions_only, "train_on_last_assistant_only": False}
+def _pass(
+    trainer: _StubTrainer, output_dir, *, completions_only: bool = False, template: str | None = None, **given
+) -> dict:
+    labels = {
+        "train_on_completions_only": completions_only,
+        "train_on_last_assistant_only": False,
+        "assistant_message_template": template,
+    }
     return run_lowp_calibration(
         trainer,
         rows=given.pop("rows", 6),
@@ -503,7 +547,11 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert drawn == select_calibration_rows(_rows(12), 6, seed=0)["input_ids"]
     assert manifest["rows"]["count"] == 6 and manifest["rows"]["seed"] == 0
     assert manifest["rows"]["tokens"] == sum(len(row) for row in drawn)
-    assert manifest["rows"]["labels"] == {"train_on_completions_only": False, "train_on_last_assistant_only": False}
+    assert manifest["rows"]["labels"] == {
+        "train_on_completions_only": False,
+        "train_on_last_assistant_only": False,
+        "assistant_message_template": None,
+    }
     assert manifest["baseline"]["eval_loss"] == 2.0 and manifest["baseline"]["loss_increase"] == 0.25
     assert manifest["sites"] == {"dense": {"kind": DENSE_SITE, "groups": 1, "unreached": 0}}
     assert tensors["dense.input_amax"].tolist() == [max(row[0] for row in drawn) + 1.0]
@@ -512,13 +560,42 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
 
 @pytest.mark.parametrize(
     ("baseline", "message"),
-    (({"rows": 8}, "scored other rows"), ({"completions_only": True}, "scored other tokens of the same rows")),
+    (
+        ({"rows": 8}, "scored other rows"),
+        ({"completions_only": True}, "scored other tokens of the same rows"),
+        ({"template": "<|assistant|>"}, "scored other tokens of the same rows"),
+    ),
+    ids=["rows", "completions_only", "template"],
 )
 def test_a_baseline_over_other_rows_or_labels_is_refused(tmp_path, baseline, message):
     _pass(_StubTrainer(LowpSpec(precision="bf16")), tmp_path / "bf16", **baseline)
     trainer = _StubTrainer(LowpSpec(precision="fp4"))
     with pytest.raises(ValueError, match=message):
         _pass(trainer, tmp_path / "fp4", baseline_dir=str(tmp_path / "bf16"))
+    assert not trainer.evaluated, "refused before the forward"
+
+
+@pytest.mark.parametrize("damage", ["missing", "version"])
+def test_a_baseline_rank_0_cannot_read_is_refused_through_the_shared_verdict(tmp_path, monkeypatch, damage):
+    """Rank 0 reads the baseline alone, so its read error goes through reject_across_ranks like a mismatch, which
+    every rank raises."""
+    baseline = tmp_path / "bf16"
+    if damage == "version":
+        _pass(_StubTrainer(LowpSpec(precision="bf16")), baseline)
+        manifest = json.loads((baseline / CALIBRATION_MANIFEST_FILE).read_text())
+        (baseline / CALIBRATION_MANIFEST_FILE).write_text(json.dumps({**manifest, "version": -1}))
+    shared = []
+
+    def reject(reason, what, error_type):
+        shared.append(reason)
+        if reason is not None:
+            raise error_type(reason)
+
+    monkeypatch.setattr(lowp_calibration, "reject_across_ranks", reject)
+    trainer = _StubTrainer(LowpSpec(precision="fp4"))
+    with pytest.raises(ValueError, match=CALIBRATION_MANIFEST_FILE if damage == "missing" else "calibration version"):
+        _pass(trainer, tmp_path / "fp4", baseline_dir=str(baseline))
+    assert len(shared) == 1 and shared[0] is not None
     assert not trainer.evaluated, "refused before the forward"
 
 

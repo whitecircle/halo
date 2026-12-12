@@ -8,6 +8,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
+from halo.checkpoint.tools import lowp_calibration
 from halo.checkpoint.tools.lowp_calibration import (
     CALIBRATION_MANIFEST_FILE,
     CALIBRATION_STATISTICS_FILE,
@@ -93,6 +94,23 @@ def test_a_refused_site_leaves_no_file(tmp_path):
     with pytest.raises(ValueError, match="No calibration row reached 'model.layers.2.mlp.up_proj'"):
         write_calibration(str(target), MANIFEST, sites)
     assert not target.exists()
+
+
+def test_an_interrupted_statistics_write_publishes_no_file(tmp_path, monkeypatch):
+    """The statistics are staged and published whole, like the manifest: a write that dies partway leaves neither the
+    truncated file nor a manifest."""
+    real_save = lowp_calibration.save_safetensors_file
+
+    def dies_after_writing(tensors, path, **kwargs):
+        real_save(tensors, path, **kwargs)
+        with open(path, "r+b") as handle:
+            handle.truncate(16)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lowp_calibration, "save_safetensors_file", dies_after_writing)
+    with pytest.raises(OSError, match="disk full"):
+        write_calibration(str(tmp_path), MANIFEST, _sites())
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 
 def test_a_directory_without_a_manifest_is_refused(tmp_path):

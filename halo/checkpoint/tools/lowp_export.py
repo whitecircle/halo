@@ -38,6 +38,7 @@ from halo.checkpoint.reading import (
 )
 from halo.checkpoint.tools.compressed_tensors_layout import (
     BLOCK_SCALED,
+    CALIBRATED_INPUT_FORMATS,
     COMPRESSED_TENSORS,
     COMPRESSED_TENSORS_FORMAT,
     DEFAULT_EXPORT_FORMAT,
@@ -46,6 +47,7 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
     compressed_tensors_targets,
     reject_ambiguous_targets,
 )
+from halo.checkpoint.tools.lowp_calibration import INPUT_GLOBAL_SCALE_KEY, calibrated_input_scales
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     reject_in_place_conversion,
@@ -389,6 +391,8 @@ class _ExportPlan:
     # Write each selected weight back dequantized under its own name: the weights the export serves, loadable as a
     # plain checkpoint.
     dequantized: bool = False
+    # nvfp4 under compressed-tensors with a calibration directory: each quantized module's static input scale.
+    input_global_scales: dict[str, torch.Tensor] = field(default_factory=dict)
 
     @property
     def fused_expert_axis(self) -> int | None:
@@ -774,6 +778,9 @@ def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bo
             out_tensors[name] = _dequantized_weight(name, t, q)
         else:
             out_tensors.update(_quantized_tensors(name, t, q, plan.export_format))
+            module = name.removesuffix(".weight")
+            if module in plan.input_global_scales:
+                out_tensors[f"{module}.{INPUT_GLOBAL_SCALE_KEY}"] = plan.input_global_scales[module]
         tally.quantized.append(name)
         tally.weight_axes[name] = axis
         if verify:
@@ -835,10 +842,12 @@ def _write_manifest(
     lowp_precision: str,
     compute_dtype: torch.dtype,
     merged_adapter: bool,
+    input_scales: dict | None = None,
 ) -> None:
     """Copy every non-weight file and write a ``quantization_config.json`` describing the block-scaled scheme. Under
     compressed-tensors, ``config.json`` carries the config its loaders read over ``targets`` instead, and the manifest
-    stays in the sidecar for Halo's tools and a re-export."""
+    stays in the sidecar for Halo's tools and a re-export. ``input_scales``, the provenance of calibrated input
+    scales, declares the activations quantized under them (W4A4) and is recorded in the manifest."""
     compressed_tensors = export_format == COMPRESSED_TENSORS
     if compressed_tensors and not targets:
         raise RuntimeError("a compressed-tensors export needs the targets naming its quantized modules")
@@ -878,6 +887,8 @@ def _write_manifest(
         "compute_dtype": compute,
         "merged_adapter": merged_adapter,
         "quantized_weights": names,
+        # The calibration pass the static input scales came from (W4A4), or None for weight-only.
+        "input_scales": input_scales,
         "note": note,
     }
     with open(os.path.join(output_dir, "quantization_config.json"), "w") as f:
@@ -890,8 +901,31 @@ def _write_manifest(
     # config vLLM loads.
     config = read_checkpoint_config(output_dir, missing_ok=True)
     if config is not None:
-        config["quantization_config"] = compressed_tensors_config(fmt, targets) if compressed_tensors else manifest
+        config["quantization_config"] = (
+            compressed_tensors_config(fmt, targets, static_input_scales=input_scales is not None)
+            if compressed_tensors
+            else manifest
+        )
         write_config_json(output_dir, config)
+
+
+def _reject_uncalibratable_export(fmt: str, export_format: ExportFormat, dequantized: bool) -> None:
+    """Refuse a calibration directory where no engine reads an input scale. Ahead of any read."""
+    if fmt not in CALIBRATED_INPUT_FORMATS:
+        raise ValueError(
+            f"--calibration gives nvfp4 its static input scales, and {fmt} scales each activation block at run time, so "
+            f"it has none to write. Export {fmt} without --calibration."
+        )
+    if export_format != COMPRESSED_TENSORS:
+        raise ValueError(
+            f"--calibration writes the input scales an engine's W4A4 loads, under --export_format {COMPRESSED_TENSORS}. "
+            f"No engine reads them from Halo's own {export_format} layout."
+        )
+    if dequantized:
+        raise ValueError(
+            "--dequantized writes the served weights as a plain checkpoint, scored with bf16 activations, so it carries "
+            "no input scale. Drop --calibration to write it."
+        )
 
 
 def quantize_checkpoint(
@@ -910,6 +944,7 @@ def quantize_checkpoint(
     verify: bool = False,
     export_format: ExportFormat = DEFAULT_EXPORT_FORMAT,
     dequantized: bool = False,
+    calibration_dir: str | None = None,
 ) -> None:
     """Write ``input_dir`` to ``output_dir`` with every weight the run's lowp scope quantized block-scaled to ``fmt``,
     from the ``compute_dtype`` copy the QAT forward quantized, and the rest copied unchanged. ``compute_dtype`` ``None``
@@ -919,9 +954,13 @@ def quantize_checkpoint(
     ``dequantized`` writes a plain checkpoint instead: every weight the export would block-scale, read back from its
     quantized form under its own name and stored dtype, beside the source's config. It holds the weights
     ``export_format`` serves, the merged layers' shared nvfp4 scales included, so a bf16 forward over it is the export
-    served with bf16 activations."""
+    served with bf16 activations. ``calibration_dir``, a directory ``calibrate_lowp.py`` wrote, gives an nvfp4
+    compressed-tensors export each quantized module's static ``input_global_scale`` and declares its activations
+    quantized (W4A4)."""
     if export_format not in get_args(ExportFormat):
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
+    if calibration_dir is not None:
+        _reject_uncalibratable_export(fmt, export_format, dequantized)
     if compute_dtype is None:
         compute_dtype = _recorded_compute_dtype(input_dir, trust_remote_code=trust_remote_code)
     if compute_dtype == torch.float16:
@@ -985,6 +1024,16 @@ def quantize_checkpoint(
             f"bf16 beside it, and this export quantizes the merged weight, which rounds away part of a small adapter "
             f"delta. To reproduce training, quantize the base the run loaded and serve the adapter beside it."
         )
+    input_scales = None
+    if calibration_dir is not None:
+        restated_scope = {
+            "apply_dense_mlp": apply_dense_mlp,
+            "apply_moe_experts": apply_moe_experts,
+            "keep_first_blocks": keep_first_blocks,
+            "keep_last_blocks": keep_last_blocks,
+        }
+        scales, input_scales = calibrated_input_scales(calibration_dir, engine_modules, fmt=fmt, scope=restated_scope)
+        plan = replace(plan, input_global_scales=scales)
     # After the header-only refusals, since it reads the merged partitions' data.
     plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
     tally = _ExportTally()
@@ -1049,5 +1098,12 @@ def quantize_checkpoint(
             lowp_precision=lowp_precision,
             compute_dtype=plan.compute_dtype,
             merged_adapter=merged_adapter,
+            input_scales=input_scales,
+        )
+    if input_scales is not None:
+        logger.info(
+            f"wrote the static input_global_scale of {len(plan.input_global_scales)} modules from "
+            f"{input_scales['dir']} ({input_scales['rows']} rows, {input_scales['tokens']} tokens): the config "
+            f"declares {fmt} activations quantized under them (W4A4)."
         )
     _log_export(tally, fmt, verify=verify)

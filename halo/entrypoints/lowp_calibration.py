@@ -40,7 +40,8 @@ CALIBRATED_PRECISION = "fp4"
 # The split the rows are drawn from: an evaluation split stays held out for whoever scores the export.
 CALIBRATION_SPLIT = "train"
 _SCOPE_FIELDS = ("apply_dense_mlp", "apply_moe_experts", "keep_first_blocks", "keep_last_blocks")
-_LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only")
+# Under train_on_completions_only the template marks where the scored completions start.
+_LABEL_FIELDS = ("train_on_completions_only", "train_on_last_assistant_only", "assistant_message_template")
 
 
 def reject_unsupported_calibration(args, training_config, model_config, dist_args) -> None:
@@ -206,13 +207,18 @@ def select_calibration_rows(dataset, rows: int, seed: int):
 
 
 def rows_fingerprint(dataset) -> tuple[str, int]:
-    """``(sha256 over every row's input_ids, total tokens)``: two passes scored the same rows exactly when it agrees."""
+    """``(sha256 over every row's input_ids and, where rows carry them, seq_lengths, total tokens)``: two passes scored
+    the same rows exactly when it agrees. The packing collator reads ``seq_lengths`` for each document's positions and
+    label mask, so the same tokens split into other documents score otherwise."""
     digest, tokens = hashlib.sha256(), 0
-    for input_ids in dataset["input_ids"]:
-        ids = torch.as_tensor(input_ids, dtype=torch.int64)
-        tokens += ids.numel()
-        digest.update(ids.numel().to_bytes(8, "little"))
-        digest.update(ids.numpy().tobytes())
+    columns = [name for name in ("input_ids", "seq_lengths") if name in dataset.column_names]
+    for row in dataset.select_columns(columns):
+        for name in columns:
+            values = torch.as_tensor(row[name], dtype=torch.int64)
+            if name == "input_ids":
+                tokens += values.numel()
+            digest.update(values.numel().to_bytes(8, "little"))
+            digest.update(values.numpy().tobytes())
     return digest.hexdigest(), tokens
 
 
@@ -229,13 +235,15 @@ def _reject_unequal_eval_batches(trainer, dataset, rows: int) -> None:
         )
 
 
-def scored_labels(script_args) -> dict[str, bool]:
-    """The SFT script arguments that pick which tokens of a row the loss scores; the token ids alone do not show
-    them."""
-    return {name: bool(getattr(script_args, name)) for name in _LABEL_FIELDS}
+def scored_labels(script_args) -> dict[str, bool | str | None]:
+    """The SFT script arguments that pick which tokens of a row the loss scores, which the token ids alone do not
+    show: the two flags and the assistant template."""
+    return {name: getattr(script_args, name) for name in _LABEL_FIELDS}
 
 
-def _baseline_mismatch(baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool]) -> str | None:
+def _baseline_mismatch(
+    baseline_dir: str, baseline: dict, fingerprint: str, labels: dict[str, bool | str | None]
+) -> str | None:
     """Why the pass ``baseline_dir`` records does not compare with one scoring ``labels`` over the rows of
     ``fingerprint``, if so."""
     if baseline["rows"]["fingerprint"] != fingerprint:
@@ -260,7 +268,7 @@ def run_lowp_calibration(
     seed: int,
     output_dir: str,
     model_source: str,
-    labels: dict[str, bool],
+    labels: dict[str, bool | str | None],
     baseline_dir: str | None = None,
 ) -> dict:
     """COLLECTIVE: score ``rows`` rows of ``trainer``'s train split through its evaluation loop, under the forward its
@@ -290,11 +298,16 @@ def run_lowp_calibration(
     fingerprint, tokens = rows_fingerprint(dataset) if is_global_main_process() else ("", 0)
     baseline = None
     if baseline_dir is not None:
-        # Before the forward, so a baseline that cannot be compared does not cost the pass; rank 0 reads it.
+        # Before the forward, so a baseline that cannot be compared does not cost the pass. Rank 0 reads it, and a
+        # baseline it cannot read is refused on every rank, like one that does not compare.
         mismatch = None
         if is_global_main_process():
-            baseline = read_calibration_manifest(baseline_dir)
-            mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
+            try:
+                baseline = read_calibration_manifest(baseline_dir)
+            except (OSError, ValueError) as error:
+                mismatch = str(error)
+            else:
+                mismatch = _baseline_mismatch(baseline_dir, baseline, fingerprint, labels)
         reject_across_ranks(mismatch, "the calibration baseline", ValueError)
 
     sites = tensors = None
@@ -306,13 +319,9 @@ def run_lowp_calibration(
             raise RuntimeError(
                 "lowp_precision is on, but the loaded model holds no module computing in low precision to observe."
             )
-        # Every rank holds the reduced sites, so every rank derives the scales and a refused site raises on all.
-        refusal = None
-        try:
-            tensors = calibration_tensors(sites)
-        except ValueError as error:
-            refusal = str(error)
-        reject_across_ranks(refusal, "the calibrated input scales", ValueError)
+        # Every rank holds the same reduced sites, so every rank derives the same scales and a refused site raises on
+        # each of them by itself.
+        tensors = calibration_tensors(sites)
     else:
         metrics = trainer.evaluate(eval_dataset=dataset)
     eval_loss = float(metrics["eval_loss"])

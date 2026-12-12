@@ -65,7 +65,15 @@ def main():
     sft_config.eval_strategy = IntervalStrategy.EPOCH
     sft_config.report_to = []
 
-    trainer, context, _is_vlm = build_trainer(args, sft_config, model_config, dist_args)
+    trainer, context, is_vlm = build_trainer(args, sft_config, model_config, dist_args)
+    if is_vlm:
+        # Every rank holds the same is_vlm, so every rank stops here, before rank 0 fingerprints rows an image dataset
+        # does not tokenize into input_ids.
+        raise ValueError(
+            "The calibration pass does not take image rows (a raw image dataset, or a preprocessed one with "
+            "pixel_values): a raw image row holds no input_ids for the rows fingerprint, and no GPU row has run the "
+            "pass with a vision tower. Calibrate on a text dataset."
+        )
     run_lowp_calibration(
         trainer,
         rows=calibration.calibration_rows,
