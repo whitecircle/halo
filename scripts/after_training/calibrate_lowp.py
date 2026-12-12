@@ -15,7 +15,6 @@ Under ``lowp_precision: bf16`` the pass only scores. ``calibration_baseline`` na
 and adds the loss increase against it, which is how an export's cost is read: score the source in bf16, write the
 export's weights with ``quantize_to_lowp.py --dequantized``, and score those in bf16 against the first pass."""
 
-import logging
 from dataclasses import dataclass, field
 
 from transformers import IntervalStrategy
@@ -28,8 +27,6 @@ from halo.configs.sft import SFTScriptArguments
 from halo.entrypoints.lowp_calibration import reject_unsupported_calibration, run_lowp_calibration, scored_labels
 from halo.entrypoints.script import parse_script_args, with_distributed_teardown
 from scripts.training.sft import build_trainer
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass

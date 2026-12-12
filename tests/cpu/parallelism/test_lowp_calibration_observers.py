@@ -239,8 +239,7 @@ _READ_FROM = {
 
 @pytest.mark.parametrize("config_class", _READ_FROM, ids=lambda config_class: config_class.__name__)
 def test_the_fields_the_pass_reads_live_where_it_reads_them(config_class):
-    """The stubs would pass on a field the real config does not hold, as ``generate_eval_examples`` read off
-    ``SFTConfig`` did until the GPU row ran it."""
+    """The stubs would pass on a field the real config does not hold."""
     names = {f.name for f in fields(config_class)}
     assert set(_READ_FROM[config_class]) <= names
 

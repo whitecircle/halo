@@ -341,7 +341,8 @@ def _quantized_tensors(
 
 def _dequantized_weight(name: str, tensor: torch.Tensor, quantized: BlockScaledTensor) -> torch.Tensor:
     """``quantized`` read back at ``tensor``'s dtype. A block-scaled value is a code times its scales, at most six
-    significant bits, so the cast is exact at bf16 and wider; any other source dtype raises."""
+    significant bits, so the cast is exact at bf16 and wider; a value outside a narrower dtype's range (fp16's)
+    raises."""
     served = dequantize(quantized)
     cast = served.to(tensor.dtype)
     if not torch.equal(cast.to(served.dtype), served):
