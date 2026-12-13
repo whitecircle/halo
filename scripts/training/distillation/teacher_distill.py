@@ -3,6 +3,7 @@
 
 import logging
 import os
+from functools import partial
 
 from halo.configs.distillation import (
     TeacherDistillationConfig,
@@ -52,6 +53,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.distillation.divergences import reject_topk_covering_vocab, resolve_shared_vocab_width
 from halo.trainers.distillation.teacher_distillation import (
@@ -94,7 +96,7 @@ def _teacher_is_student_checkpoint(args, model_config) -> bool:
 
 
 def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset_presharded: bool):
-    """``args.teacher_targets`` once the run is one a cache serves, before any model loads."""
+    """COLLECTIVE: pin one cache manifest for all ranks before loading the student."""
     if is_vlm:
         raise ValueError(
             "teacher_targets serves text rows, and this run takes the VLM path. Distill an image run from a live "
@@ -106,7 +108,9 @@ def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset
             "rank. Prepare the dataset with --num_shards 1 for both the producer and the training run."
         )
     reject_unservable_by_teacher_targets(training_config)
-    teacher_targets = load_teacher_targets(args.teacher_targets)
+    teacher_targets = rank0_verdict(
+        partial(load_teacher_targets, args.teacher_targets), f"Loading teacher targets from {args.teacher_targets}"
+    )
     verify_teacher_targets_temperature(teacher_targets, training_config.distill_temperature)
     return teacher_targets
 

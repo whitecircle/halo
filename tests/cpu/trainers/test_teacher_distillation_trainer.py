@@ -38,7 +38,13 @@ from halo.trainers.distillation.divergences import (
     teacher_topk_loss,
 )
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
+from halo.trainers.distillation.teacher_targets import (
+    TEACHER_TARGETS_FORMAT,
+    TEACHER_TARGETS_VERSION,
+    write_teacher_targets_manifest,
+)
 from halo.trainers.distillation.uld import hybrid_uld_terms, uld_terms
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tiny_models import TINY_MOE_FAMILIES, byte_fallback_tokenizer, tiny_family_model
 from tests.common.tokenizers import load_cached_tokenizer
@@ -389,6 +395,34 @@ def test_embedding_padding_alone_is_compared_over_the_tokenizer_ids():
     reference.teacher_model.table = nn.Parameter(trainer.teacher_model.table.detach()[:, :VOCAB])
     torch.testing.assert_close(_loss(padded), _loss(reference))
     assert not trainer.teacher_model.table.requires_grad, "the teacher must come out frozen"
+
+
+def _read_cache_generation(rank, root):
+    with contextlib.chdir(root / str(rank)):
+        targets = teacher_distill_script._load_cached_teacher_targets(
+            types.SimpleNamespace(teacher_targets="."),
+            _args(distill_temperature=TEMPERATURE),
+            is_vlm=False,
+            dataset_presharded=False,
+        )
+    assert targets.num_samples == 5
+
+
+def test_training_ranks_pin_one_teacher_cache_manifest(tmp_path):
+    # Give each rank the manifest it would see on opposite sides of an overwrite.
+    for rank, num_samples in enumerate((5, 20)):
+        directory = tmp_path / str(rank)
+        directory.mkdir()
+        write_teacher_targets_manifest(
+            str(directory),
+            {
+                "format": TEACHER_TARGETS_FORMAT,
+                "version": TEACHER_TARGETS_VERSION,
+                "temperature": TEMPERATURE,
+                "num_samples": num_samples,
+            },
+        )
+    run_gloo_ranks(_read_cache_generation, 2, tmp_path)
 
 
 class _TeacherWeightsLoaded(Exception):
