@@ -107,6 +107,11 @@ class TeacherTargetShardWriter:
     def add_row(self, ids: torch.Tensor, counts: torch.Tensor, lengths: torch.Tensor, positions: torch.Tensor) -> None:
         """One row's :func:`draw_teacher_targets` output and the supervised positions, indices into the row's shifted
         labels, it was drawn at."""
+        if lengths.numel() != positions.numel():
+            raise ValueError(
+                f"A row holds targets for {lengths.numel()} positions and {positions.numel()} supervised positions: "
+                f"each supervised position needs its own targets, or every later row's positions would shift."
+            )
         self._rows.append(
             (ids.cpu().numpy(), counts.cpu().numpy(), lengths.cpu().numpy(), positions.cpu().numpy().astype(np.int32))
         )

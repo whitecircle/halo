@@ -59,6 +59,10 @@ from tests.common.tiny_models import word_level_tokenizer
 
 VOCAB = 7
 TEMPERATURE = 2.0
+SETTINGS = {"distill_temperature": 1.0, "max_length": 8, "logprob_precision": "torch.float32"}
+# Token 2 opens the assistant span, token 1 closes it and also pads. The last row has no assistant turn.
+SCORED_ROWS = Dataset.from_dict({"input_ids": [[4, 5, 2, 3, 1], [2, 1], [6, 4, 3, 2, 5, 1], [4, 6, 1]]})
+DRAW = {"vocab_width": VOCAB, "temperature": TEMPERATURE, "num_samples": 50, "seed": 0, "device": torch.device("cpu")}
 
 
 def _logits(rows: int, seed: int = 0) -> torch.Tensor:
@@ -237,11 +241,6 @@ def live_collator():
     return build_text_distill_collator(args, tokenizer, None, None)
 
 
-# Token 2 opens the assistant span, token 1 closes it and also pads. The last row has no assistant turn.
-SCORED_ROWS = Dataset.from_dict({"input_ids": [[4, 5, 2, 3, 1], [2, 1], [6, 4, 3, 2, 5, 1], [4, 6, 1]]})
-DRAW = {"vocab_width": VOCAB, "temperature": TEMPERATURE, "num_samples": 50, "seed": 0, "device": torch.device("cpu")}
-
-
 def _scored_cache(
     directory, world: int, teacher, collator, vocab_width=VOCAB, *, num_samples=DRAW["num_samples"]
 ) -> TeacherTargets:
@@ -322,18 +321,23 @@ def test_scored_draws_average_to_the_teacher_softened_at_distill_temperature(liv
     _assert_within_sampling_error(total / seeds, expected, DRAW["num_samples"] * seeds)
 
 
-def test_one_two_and_three_ranks_write_the_same_rows(tmp_path, live_collator, monkeypatch):
+def test_one_two_and_three_ranks_write_the_same_rows_at_any_chunk_size(tmp_path, live_collator, monkeypatch):
+    """One chunk per row at the default size; chunks of 2 split every supervised row, and on CPU one generator
+    drawing through the chunks gives the rows a single chunk gives."""
+    teacher = _StubTeacher(torch.randn(VOCAB, VOCAB, generator=torch.Generator().manual_seed(4)))
+    whole = _scored_cache(tmp_path / "whole", 1, teacher, live_collator).split_rows("train").to_dict()
+
     def draw_chunk(probs, num_samples, generator):
         assert probs.size(0) <= 2
         return draw_teacher_targets(probs, num_samples, generator)
 
     monkeypatch.setattr(teacher_target_scoring, "logit_chunk_rows", lambda _: 2)
     monkeypatch.setattr(teacher_target_scoring, "draw_teacher_targets", draw_chunk)
-    teacher = _StubTeacher(torch.randn(VOCAB, VOCAB, generator=torch.Generator().manual_seed(4)))
     rows = {
         world: _scored_cache(tmp_path / str(world), world, teacher, live_collator).split_rows("train").to_dict()
         for world in (1, 2, 3)
     }
+    assert rows[1] == whole
     assert rows[1] == rows[2]
     assert rows[1] == rows[3]
 
@@ -354,6 +358,16 @@ def test_overwriting_a_cache_keeps_an_open_readers_shards(tmp_path, live_collato
         counts = cache.split_rows("train")["teacher_target_counts"]
         assert cache.num_samples == expected
         assert [sum(position) for row in counts for position in row] == [expected] * 7
+
+
+def test_a_row_whose_targets_and_positions_differ_in_count_is_refused(tmp_path):
+    with TeacherTargetShardWriter(str(tmp_path / "s.arrow")) as writer, pytest.raises(ValueError, match="2 positions"):
+        writer.add_row(
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.tensor([3, 4], dtype=torch.uint8),
+            torch.tensor([1, 1]),
+            torch.tensor([0]),
+        )
 
 
 def test_a_failed_write_leaves_no_file_behind(tmp_path):
@@ -381,6 +395,11 @@ def test_node_local_output_across_nodes_is_refused_before_scoring(monkeypatch):
     _reject_per_node_output("/cache")
 
 
+def _args(**overrides):
+    defaults = {f.name: f.default for f in dataclasses.fields(TeacherDistillationConfig)}
+    return types.SimpleNamespace(**{**defaults, "bf16": False, "fp16": False, **overrides})
+
+
 def test_the_split_settings_read_the_training_config(tmp_path):
     config = TeacherDistillationConfig(output_dir=str(tmp_path), distill_temperature=2.0, max_length=64)
     assert teacher_target_settings(config) == {
@@ -389,11 +408,6 @@ def test_the_split_settings_read_the_training_config(tmp_path):
         "logprob_precision": "torch.float32",
     }
     assert teacher_target_settings(_args(bf16=True))["logprob_precision"] == "torch.bfloat16"
-
-
-def _args(**overrides):
-    defaults = {f.name: f.default for f in dataclasses.fields(TeacherDistillationConfig)}
-    return types.SimpleNamespace(**{**defaults, "bf16": False, "fp16": False, **overrides})
 
 
 def _cache(tmp_path, dataset: Dataset, settings: dict, *, rows=None, temperature=1.0, max_id=VOCAB - 1, tokens=None):
@@ -447,7 +461,6 @@ class _Tokenizer:
 
 
 TOKENS = _Tokenizer({f"t{i}": i for i in range(VOCAB)})
-SETTINGS = {"distill_temperature": 1.0, "max_length": 8, "logprob_precision": "torch.float32"}
 
 
 def _rows(n=5):
