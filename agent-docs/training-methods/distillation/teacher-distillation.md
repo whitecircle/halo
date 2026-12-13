@@ -106,6 +106,19 @@ The default path holds about three bf16 `[tokens, vocab]` planes beyond the mode
 
 On one RTX 5070 Ti (Qwen3.5-0.8B from Qwen3.5-2B, LoRA on `lm_head`) the chunked path fit 16,384-token rows where the default path stopped at 4,096. With every position supervised it ran 5–7% fewer tokens/s. With half of each row supervised, as `train_on_completions_only` leaves a prompt, it ran about 35% more, since prompt positions are never projected.
 
+## Cached teacher targets
+
+`scripts/before_training/score_teacher_targets.py` scores a teacher-distillation YAML's rows with its teacher once and writes the result as a cache. The cache follows Random Sampling KD ([Sparse Logit Sampling, arXiv:2503.16870](https://arxiv.org/abs/2503.16870)): at each supervised position the producer draws N tokens with replacement from the teacher's softmax at `distill_temperature` and keeps the distinct ids with their counts. `t = count / N` is an unbiased estimate of the teacher's probabilities, so a loss linear in them (`kl_divergence`, `soft_cross_entropy`) keeps full KD's expected gradient, where a top-k target is biased.
+
+```bash
+torchrun --nproc_per_node=8 scripts/before_training/score_teacher_targets.py <distill.yaml> \
+    --output_dir=<cache dir> --teacher_target_samples=50
+```
+
+The producer (`halo run score-teacher-targets` on one GPU) reads the same YAML and builds the rows exactly as the training script does. Each rank holds a whole copy of the teacher and scores a contiguous slice of each split, one row per forward, into its own Arrow shard in `output_dir`. `output_dir` must therefore be on a filesystem all ranks share. The draws of a row come from a generator seeded by `teacher_target_seed` and the row's token ids, so they do not depend on the rank count or the row order. `teacher_target_samples` (N) and `teacher_target_seed` are producer settings ([TeacherTargetScoringArguments](../../reference/configuration-reference.md#teachertargetscoringarguments)). Per split, it logs how many distinct tokens a position keeps (mean, p50/p90/p99, the single-token fraction), the teacher's mean entropy and its mean top-1 probability. A flatter teacher keeps more distinct tokens and needs a larger N for the same target noise. `teacher_targets.json` is written last, so a directory without it is an unfinished cache. The producer refuses, before any model loads, a YAML the cache could not serve: a `distill_loss` other than `kl_divergence` and `soft_cross_entropy`, `distill_topk`, `apply_hard_labels`, `use_chunked_distillation_loss`, an image run and a dataset saved in shards across ranks.
+
+Each split of the cache carries the identity a frozen-reference cache carries ([offline GRPO](../grpo/offline.md#reference-model)): the row count, `token_digest` of `input_ids`, and the settings a run recomputes (`distill_temperature`, `max_length`, the training dtype). Attaching a split checks it on every rank before it joins the shards to the rows by row order, and all ranks raise on a mismatch, so a cache never trains other rows. One cache serves any rank count. The collator checks that each row holds as many cached positions as it has supervised labels. The cache also records the teacher's name, revision and vocabulary size and a digest of its tokenizer's token-to-id map.
+
 ## Launch
 
 ```bash

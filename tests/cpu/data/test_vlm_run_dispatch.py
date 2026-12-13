@@ -37,7 +37,7 @@ from halo.data.vlm_detection import (
     is_vlm_run_across_ranks,
 )
 from halo.data.vlm_render import extract_conversation_images
-from halo.entrypoints import data_setup
+from halo.entrypoints import data_setup, distillation_teacher
 from halo.entrypoints.data_setup import resolve_vlm_run
 from halo.entrypoints.model_setup import apply_text_path_padding_side
 from tests.common.repo import load_script_module
@@ -244,7 +244,7 @@ def test_sft_refuses_an_image_run_under_context_parallelism_before_the_load(tmp_
 def test_the_teacher_takes_the_image_class_only_where_both_models_are_multimodal(
     monkeypatch, image_run, multimodal_student, multimodal_teacher, takes_image_class
 ):
-    module = _script_module("distillation/teacher_distill.py")
+    module = distillation_teacher
     probed = []
     monkeypatch.setattr(
         module,
@@ -254,20 +254,18 @@ def test_the_teacher_takes_the_image_class_only_where_both_models_are_multimodal
     args = _args(teacher_model="org/teacher", teacher_model_revision="abc")
     model_config = SimpleNamespace(trust_remote_code=False)
     assert (
-        module._teacher_takes_image_class(
-            args, model_config, image_run=image_run, multimodal_student=multimodal_student
-        )
+        module.uses_teacher_image_class(args, model_config, image_run=image_run, multimodal_student=multimodal_student)
         is takes_image_class
     )
     assert probed == [("org/teacher", "abc")], "the teacher's own checkpoint, at its own pin"
 
 
 def test_an_image_run_refuses_a_text_teacher_by_name(monkeypatch):
-    module = _script_module("distillation/teacher_distill.py")
+    module = distillation_teacher
     monkeypatch.setattr(module, "probe_checkpoint", lambda *a, **k: (None, False))
     args = _args(teacher_model="org/teacher", teacher_model_revision=None)
     with pytest.raises(ValueError, match="'org/teacher' is a text model"):
-        module._teacher_takes_image_class(
+        module.uses_teacher_image_class(
             args, SimpleNamespace(trust_remote_code=False), image_run=True, multimodal_student=True
         )
 

@@ -74,6 +74,34 @@ def is_reference_entry(entry: object) -> bool:
     )
 
 
+def identity_rows_mismatch(entry: object, identity: Mapping) -> str | None:
+    """Why a saved ``entry`` is not a split identity of ``identity``'s row count, ``None`` when it is."""
+    if not is_reference_entry(entry):
+        return f"its entry is not a saved reference split (expected {sorted(_IDENTITY_SCHEMA)})"
+    if entry["num_rows"] != identity["num_rows"]:
+        return (
+            f"it was saved for {entry['num_rows']} rows and this dataset has {identity['num_rows']} (a changed "
+            f"dataset or split, or a data prep that keeps other rows)"
+        )
+    return None
+
+
+def identity_content_mismatch(entry: Mapping, identity: Mapping, token_settings: str | None = None) -> str | None:
+    """Why ``entry``'s settings or token digests differ from ``identity``'s, ``None`` when neither does.
+    ``token_settings`` names the settings beyond the data, chat template and tokenizer that change the digests."""
+    if entry["settings"] != identity["settings"]:
+        return f"it was computed under {entry['settings']} and this run sets {identity['settings']}"
+    changed = sorted(
+        column for column, digest in identity["token_digests"].items() if entry["token_digests"].get(column) != digest
+    )
+    if changed:
+        causes = "a changed dataset, split, chat template or tokenizer"
+        if token_settings:
+            causes += f", or a changed {token_settings}"
+        return f"this dataset's {changed} differ from the saved run's ({causes})"
+    return None
+
+
 def reference_regeneration_steps(checkpoint: str) -> str:
     # Outside the run's own output_dir, whose rotation could otherwise delete this checkpoint.
     scratch = f"{os.path.dirname(os.path.abspath(checkpoint))}-reference-recovery"
@@ -194,28 +222,11 @@ class ReferenceLogpsMixin:
         return os.path.join(checkpoint, REFERENCE_LOGPS_FILE)
 
     def _reference_entry_mismatch(self, entry, dataset, needed, identity) -> str | None:
-        if not is_reference_entry(entry):
-            return f"its entry is not a saved reference split (expected {sorted(_IDENTITY_SCHEMA)})"
-        if entry["num_rows"] != identity["num_rows"]:
-            return (
-                f"it was saved for {entry['num_rows']} rows and this dataset has {identity['num_rows']} (a changed "
-                f"dataset or split, or a data prep that keeps other rows)"
-            )
-        if mismatch := self._reference_payload_mismatch(entry, dataset, needed):
-            return mismatch
-        if entry["settings"] != identity["settings"]:
-            return f"it was computed under {entry['settings']} and this run sets {identity['settings']}"
-        changed = sorted(
-            column
-            for column, digest in identity["token_digests"].items()
-            if entry["token_digests"].get(column) != digest
+        return (
+            identity_rows_mismatch(entry, identity)
+            or self._reference_payload_mismatch(entry, dataset, needed)
+            or identity_content_mismatch(entry, identity, self.REFERENCE_TOKEN_SETTINGS)
         )
-        if changed:
-            causes = "a changed dataset, split, chat template or tokenizer"
-            if self.REFERENCE_TOKEN_SETTINGS:
-                causes += f", or a changed {self.REFERENCE_TOKEN_SETTINGS}"
-            return f"this dataset's {changed} differ from the saved run's ({causes})"
-        return None
 
     def _validate_restored_reference_payload(self, name: str, entry: Mapping) -> None:
         """Optional rank-consistency check after all local payload validation has succeeded."""

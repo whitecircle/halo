@@ -61,8 +61,8 @@ _MAIN_STEPS = (
     "init_training_script",
     "load_script_datasets",
     "resolve_vlm_run",
-    "_load_teacher_metadata",
-    "_reject_neutralized_teacher_sinks",
+    "load_teacher_metadata",
+    "reject_neutralized_teacher_sinks",
     "default_padded_attn_implementation",
     "reject_fa4_varlen_request",
     "rows_reach_varlen_kernel",
@@ -78,11 +78,11 @@ _MAIN_STEPS = (
     "reject_token_loss_across_tokenizers",
     "resolve_shared_vocab_width",
     "reject_topk_covering_vocab",
-    "_load_distill_teacher",
-    "_teacher_takes_image_class",
+    "load_distill_teacher",
+    "uses_teacher_image_class",
     "log_model_info",
     "prepare_chat_text_split",
-    "_text_distill_collator",
+    "build_text_distill_collator",
     "log_script_dataset_examples",
     "configure_balancing_and_build_callbacks",
 )
@@ -97,7 +97,7 @@ def test_the_script_tells_the_builder_whether_the_teacher_is_the_student(teacher
         stubs["parse_script_args"].return_value = (args, mock.MagicMock(), model_config, None)
         stubs["load_script_datasets"].return_value = (None, False)
         stubs["resolve_vlm_run"].return_value = False
-        stubs["_load_teacher_metadata"].return_value = (None, None)
+        stubs["load_teacher_metadata"].return_value = (None, None)
         stubs["prepare_chat_text_split"].return_value = (None, None)
         stubs["configure_balancing_and_build_callbacks"].side_effect = _Stop
         with pytest.raises(_Stop):

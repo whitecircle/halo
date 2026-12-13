@@ -1,4 +1,5 @@
-"""Distillation arguments: the SDPG term, the self- and teacher-distillation script arguments and config."""
+"""Distillation arguments: the SDPG term, the self- and teacher-distillation script arguments and config, and the
+teacher-target producer's settings."""
 
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, Literal, get_args
@@ -27,6 +28,11 @@ TEMPERATURE_FREE_DISTILL_LOSSES = frozenset({"mse", "cosine_similarity"})
 # Reverse KL and JSD also weight by the student's, whose likely tokens may fall into the tail bin; slim weighs each
 # token by its gold label, which a bin no longer indexes; MSE and cosine compare raw logits, which can't be binned.
 TOPK_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
+# The losses a cached teacher target serves: linear in the teacher's probabilities, so a target of sampled draws gives
+# full KD's expected gradient.
+TEACHER_TARGET_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
+# Draw counts are stored as uint8, exact up to this many draws per position.
+MAX_TEACHER_TARGET_SAMPLES = 255
 # The teacher-distillation losses that read distill_jsd_beta.
 JSD_BETA_DISTILL_LOSSES = frozenset({"jensen_shannon", "uld_hybrid"})
 # The teacher-distillation losses that compare a teacher of another tokenizer on byte-aligned token groups, the keys
@@ -301,6 +307,35 @@ class TeacherDistillScriptArguments(VisionTrainingArguments, ConversationRenderA
         super()._validate_fields()
         if not self.teacher_model:
             raise ValueError("teacher_model must be specified for distillation")
+
+
+@dataclass
+class TeacherTargetScoringArguments(ValidatedConfig):
+    """The producer settings of ``scripts/before_training/score_teacher_targets.py``, beside the training YAML it
+    reads. Random Sampling KD (Anshumann et al., *Sparse Logit Sampling*, arXiv:2503.16870): N draws with replacement from
+    the teacher's softened distribution at each supervised position, stored as unique ids and their counts."""
+
+    teacher_target_samples: int = field(
+        default=50,
+        metadata={
+            "help": f"Draws N per supervised position, 1 to {MAX_TEACHER_TARGET_SAMPLES} (counts are stored as "
+            f"uint8). The target t = count / N is unbiased for the teacher's distribution; its noise falls as 1/N "
+            f"and grows with the teacher's entropy, which the producer logs with the unique tokens per position."
+        },
+    )
+    teacher_target_seed: int = field(
+        default=0,
+        metadata={
+            "help": "Seed of the draws. Each row's generator is seeded from this and the SHA-256 of the row's token "
+            "ids, so a row's draws do not depend on rank count or row order."
+        },
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        require_int(owner, ge=1, le=MAX_TEACHER_TARGET_SAMPLES, teacher_target_samples=self.teacher_target_samples)
+        require_int(owner, ge=0, le=2**63 - 1, teacher_target_seed=self.teacher_target_seed)
 
 
 @dataclass

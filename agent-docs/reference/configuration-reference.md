@@ -440,6 +440,15 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `assistant_message_template` | `str \| None` | `None` | The rendered assistant-turn prefix of the model's chat template; required when `train_on_completions_only` is on (no default fits every template — a missing or mismatched marker raises at startup) and refused when it is off. |
 | `interleaved_thinking` | `bool` | `False` | Pass `clear_thinking=False` to `apply_chat_template` (GLM-family templates). Text-only: the VLM path raises (no supported VLM template has the switch). |
 
+### TeacherTargetScoringArguments
+
+**Source:** `halo/configs/distillation.py`. Read by `scripts/before_training/score_teacher_targets.py` only, beside the teacher-distillation YAML's own configs ([Cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `teacher_target_samples` | `int` | `50` | N, the tokens drawn with replacement per supervised position; in `[1, 255]`, since counts are stored as uint8. A flatter teacher needs a larger N for the same target noise. |
+| `teacher_target_seed` | `int` | `0` | Seed of the draws, combined with each row's token ids; in `[0, 2**63 − 1]`. |
+
 ## ClassificationConfig
 
 `ClassificationTrainer`. **Source:** `halo/configs/classification.py`

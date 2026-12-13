@@ -1,0 +1,254 @@
+#!/usr/bin/env python
+"""Cached teacher targets (Random Sampling KD, arXiv:2503.16870): the draws are unbiased and independent of row order,
+the collator places each row's targets at its supervised positions, and the cache attaches only to the rows it was
+drawn for."""
+
+import dataclasses
+import json
+import types
+
+import numpy as np
+import pytest
+import torch
+from datasets import Dataset
+from torch.nn.functional import softmax
+
+from halo.configs.distillation import (
+    TeacherDistillationConfig,
+    TeacherTargetScoringArguments,
+)
+from halo.data.collators.teacher_targets import TeacherTargetsCollator
+from halo.entrypoints.teacher_target_scoring import _merge_split_stats
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.trainers.distillation.teacher_targets import (
+    TEACHER_TARGETS_FORMAT,
+    TEACHER_TARGETS_VERSION,
+    TeacherTargets,
+    TeacherTargetShardWriter,
+    attach_teacher_targets,
+    draw_teacher_targets,
+    reject_unservable_by_teacher_targets,
+    row_draw_seed,
+    token_ids_digest,
+    write_teacher_targets_manifest,
+)
+from halo.trainers.reference_logps import token_digest
+
+VOCAB = 7
+TEMPERATURE = 2.0
+
+
+def _logits(rows: int, seed: int = 0) -> torch.Tensor:
+    return torch.randn(rows, VOCAB, generator=torch.Generator().manual_seed(seed)) * 2
+
+
+def _dense(ids: torch.Tensor, counts: torch.Tensor, lengths: torch.Tensor, num_samples: int) -> torch.Tensor:
+    """``[P, VOCAB]`` probabilities ``count / N`` from the flat draws, spelled independently of the collator."""
+    probs = torch.zeros(lengths.numel(), VOCAB, dtype=torch.float64)
+    rows = torch.repeat_interleave(torch.arange(lengths.numel()), lengths)
+    probs[rows, ids.long()] = counts.double() / num_samples
+    return probs
+
+
+def _assert_within_sampling_error(mean, expected, draws, probs=None):
+    """Five standard errors of a mean of ``draws`` categorical samples: loose enough for any seed, tight enough
+    to catch a biased draw."""
+    probs = expected if probs is None else probs
+    bound = 5 * (probs.double() * (1 - probs.double()) / draws).sqrt() + 1e-6
+    assert ((mean.double() - expected.double()).abs() <= bound).all(), (mean - expected).abs().max()
+
+
+def test_draws_are_sorted_unique_ids_whose_counts_sum_to_n_and_average_to_the_teacher():
+    logits = _logits(3)
+    total = torch.zeros(3, VOCAB, dtype=torch.float64)
+    repeats = 4000
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(repeats):
+        ids, counts, lengths = draw_teacher_targets(softmax(logits / TEMPERATURE, -1), 50, generator)
+        assert ids.dtype == torch.int32 and counts.dtype == torch.uint8
+        for position in torch.split(ids, lengths.tolist()):
+            assert torch.equal(position, position.unique(sorted=True))
+        assert torch.equal(torch.segment_reduce(counts.float(), "sum", lengths=lengths), torch.full((3,), 50.0))
+        total += _dense(ids, counts, lengths, 50)
+    _assert_within_sampling_error(total / repeats, softmax(logits.double() / TEMPERATURE, -1), 50 * repeats)
+
+
+def test_a_rows_draws_follow_its_tokens_not_its_place_and_the_seed_changes_them():
+    row = [5, 1, 4, 1]
+    assert row_draw_seed(0, row) == row_draw_seed(0, np.asarray(row, dtype=np.int32))
+    assert row_draw_seed(0, row) != row_draw_seed(1, row) != row_draw_seed(0, row[::-1])
+    logits = _logits(4)
+
+    def draw(seed):
+        return draw_teacher_targets(softmax(logits, -1), 50, torch.Generator().manual_seed(row_draw_seed(seed, row)))
+
+    assert all(torch.equal(a, b) for a, b in zip(draw(0), draw(0), strict=True))
+    assert not torch.equal(draw(0)[0], draw(1)[0]) or not torch.equal(draw(0)[1], draw(1)[1])
+
+
+def test_counts_past_uint8_are_refused():
+    with pytest.raises(ValueError, match="uint8"):
+        draw_teacher_targets(softmax(_logits(1), -1), 256, torch.Generator())
+
+
+def test_the_collator_places_each_rows_targets_at_its_supervised_shifted_labels():
+    labels = torch.tensor(
+        [[LABEL_IGNORE_INDEX, LABEL_IGNORE_INDEX, 3, 4], [LABEL_IGNORE_INDEX, 6, LABEL_IGNORE_INDEX, 0]]
+    )
+
+    def inner(rows):
+        return {"input_ids": torch.tensor([row["input_ids"] for row in rows]), "labels": labels[: len(rows)]}
+
+    rows = [
+        {"input_ids": [1, 2, 3, 4], "teacher_target_ids": [[3], [1, 4]], "teacher_target_counts": [[5], [2, 3]]},
+        {"input_ids": [5, 6, 7, 0], "teacher_target_ids": [[6, 2], []], "teacher_target_counts": [[1, 4], []]},
+    ]
+    batch = TeacherTargetsCollator(inner)(rows)
+    assert batch["teacher_target_ids"].shape == (2, 3, 2) and batch["teacher_target_counts"].dtype == torch.uint8
+    assert batch["teacher_target_ids"][0].tolist() == [[0, 0], [3, 0], [1, 4]]
+    assert batch["teacher_target_counts"][0].tolist() == [[0, 0], [5, 0], [2, 3]]
+    assert batch["teacher_target_ids"][1].tolist() == [[6, 2], [0, 0], [0, 0]]
+    rows[1]["teacher_target_ids"].append([1])
+    rows[1]["teacher_target_counts"].append([5])
+    with pytest.raises(
+        ValueError, match="supervises 2 positions after collation but its cached teacher targets hold 3"
+    ):
+        TeacherTargetsCollator(inner)(rows)
+
+
+def _args(**overrides):
+    defaults = {f.name: f.default for f in dataclasses.fields(TeacherDistillationConfig)}
+    return types.SimpleNamespace(**{**defaults, "bf16": False, "fp16": False, **overrides})
+
+
+def _cache(tmp_path, dataset: Dataset, settings: dict, *, rows=None, temperature=1.0, max_id=VOCAB - 1, tokens=None):
+    """Write a two-shard cache for ``dataset`` the way the producer does: one row of targets per dataset row."""
+    split = tmp_path / "train"
+    split.mkdir(parents=True, exist_ok=True)
+    count = len(dataset) if rows is None else rows
+    shards = []
+    for shard, (start, stop) in enumerate(((0, count // 2), (count // 2, count))):
+        name = f"train/shard-{shard:05d}-of-00002.arrow"
+        with TeacherTargetShardWriter(str(tmp_path / name)) as writer:
+            for row in range(start, stop):
+                writer.add_row(
+                    torch.tensor([row % VOCAB], dtype=torch.int32),
+                    torch.tensor([7], dtype=torch.uint8),
+                    torch.tensor([1]),
+                )
+        shards.append(name)
+    entry = {
+        "num_rows": len(dataset),
+        "token_digests": {"input_ids": token_digest(dataset, "input_ids")},
+        "settings": settings,
+        "shards": shards,
+    }
+    write_teacher_targets_manifest(
+        str(tmp_path),
+        {
+            "format": TEACHER_TARGETS_FORMAT,
+            "version": TEACHER_TARGETS_VERSION,
+            "num_samples": 7,
+            "temperature": temperature,
+            "teacher": {"model": "stub", "vocab_size": VOCAB, "token_ids_sha256": token_ids_digest(tokens)},
+            "vocab_width": None,
+            "max_target_id": max_id,
+            "splits": {"train": entry},
+        },
+    )
+    return TeacherTargets(str(tmp_path), json.loads((tmp_path / "teacher_targets.json").read_text()))
+
+
+class _Tokenizer:
+    def __init__(self, vocab):
+        self.vocab = vocab
+
+    def get_vocab(self):
+        return dict(self.vocab)
+
+    def __len__(self):
+        return len(self.vocab)
+
+
+TOKENS = _Tokenizer({f"t{i}": i for i in range(VOCAB)})
+SETTINGS = {"distill_temperature": 1.0, "max_length": 8, "logprob_precision": "torch.float32"}
+
+
+def _rows(n=5):
+    return Dataset.from_dict({"input_ids": [[i, i + 1] for i in range(n)], "attention_mask": [[1, 1]] * n})
+
+
+def test_the_cache_attaches_by_row_order_to_the_rows_it_was_drawn_for(tmp_path):
+    dataset = _rows()
+    attached = attach_teacher_targets(dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS)
+    assert attached["input_ids"] == dataset["input_ids"]
+    assert attached["teacher_target_ids"] == [[[row % VOCAB]] for row in range(5)]
+    assert attached["teacher_target_counts"] == [[[7]]] * 5
+
+
+def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path):
+    """A filter leaves an indices mapping, and concatenating an indexed dataset would flatten the cache too."""
+    dataset = _rows(7).filter(lambda row: row["input_ids"][0] % 3 != 0)
+    attached = attach_teacher_targets(dataset, "train", _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS), SETTINGS)
+    assert attached["input_ids"] == dataset["input_ids"]
+    assert attached["teacher_target_ids"] == [[[row % VOCAB]] for row in range(len(dataset))]
+    assert sorted(path.name for path in (tmp_path / "train").iterdir()) == [
+        "shard-00000-of-00002.arrow",
+        "shard-00001-of-00002.arrow",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "settings", "match"),
+    [
+        (_rows(4), SETTINGS, "saved for 5 rows and this dataset has 4"),
+        (Dataset.from_dict({"input_ids": [[i, i + 2] for i in range(5)]}), SETTINGS, r"\['input_ids'\] differ"),
+        (_rows(), {**SETTINGS, "max_length": 16}, "computed under"),
+    ],
+    ids=["rows", "tokens", "settings"],
+)
+def test_the_cache_refuses_other_rows_or_settings(tmp_path, rows, settings, match):
+    cache = _cache(tmp_path, _rows(), SETTINGS, tokens=TOKENS)
+    with pytest.raises(ValueError, match=match):
+        attach_teacher_targets(rows, "train", cache, settings)
+    with pytest.raises(ValueError, match="holds no 'test' split"):
+        attach_teacher_targets(_rows(), "test", cache, SETTINGS)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"distill_loss": "reverse_kl"},
+        {"distill_topk": 3},
+        {"apply_hard_labels": True},
+        {"use_chunked_distillation_loss": True},
+    ],
+)
+def test_configs_a_sampled_cache_cannot_serve_are_refused(overrides):
+    reject_unservable_by_teacher_targets(_args(distill_loss="soft_cross_entropy"))
+    with pytest.raises(ValueError, match="cannot train from teacher_targets"):
+        reject_unservable_by_teacher_targets(_args(**overrides))
+
+
+def test_draw_counts_and_seeds_are_bounded():
+    with pytest.raises(ValueError, match="teacher_target_samples"):
+        TeacherTargetScoringArguments(teacher_target_samples=256)
+    with pytest.raises(ValueError, match="teacher_target_seed"):
+        TeacherTargetScoringArguments(teacher_target_seed=2**63)
+
+
+def test_the_split_log_reads_percentiles_off_the_unique_count_histogram():
+    parts = [
+        {"unique_counts": [0, 6, 2, 0, 1], "entropy": 3.0, "top1": 6.0, "max_target_id": 9},
+        {"unique_counts": [0, 2, 0, 0, 1], "entropy": 1.0, "top1": 2.0, "max_target_id": 11},
+    ]
+    stats = _merge_split_stats(parts)
+    assert stats["supervised_positions"] == 12
+    assert stats["unique_per_position_p50"] == 1 and stats["unique_per_position_p90"] == 4
+    assert stats["unique_per_position_max"] == 4 and stats["max_target_id"] == 11
+    assert stats["positions_single_token_fraction"] == pytest.approx(8 / 12)
+    assert stats["unique_per_position_mean"] == pytest.approx((8 * 1 + 2 * 2 + 2 * 4) / 12)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
