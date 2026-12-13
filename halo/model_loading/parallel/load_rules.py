@@ -96,7 +96,7 @@ def reject_unsupported_run(pc: ParallelismConfig, dtype: torch.dtype) -> None:
         raise ValueError(
             f"moe_backend='mok' cannot run a {dtype} run: MoK's kernels compute the routed experts in bf16 or MXFP8 "
             f"whatever the run's dtype, so the experts would train at another precision than the rest of the model. "
-            f"Train in bf16, or set moe_backend='deepep'."
+            f"Train in bf16."
         )
     # DeepEP's dispatch buffer is sized for 2-byte tokens, so fp32 trips a raw C++ assert naming neither fp32 nor the
     # config. Keyed on ep_size, as pure ETP folds into has_ep_group but never reaches the transport.

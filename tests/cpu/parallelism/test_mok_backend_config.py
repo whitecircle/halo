@@ -443,9 +443,11 @@ def test_an_unsupported_family_and_an_absent_package_are_refused_before_the_load
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 def test_a_run_dtype_other_than_bf16_is_refused_before_the_load(overrides, dtype):
-    """At ep8 fp32 the refusal names MoK, whose buffers are not DeepEP's 2-byte ones."""
-    with pytest.raises(ValueError, match=rf"moe_backend='mok' cannot run a {dtype} run"):
+    """At ep4 and ep8 fp32 the refusal names MoK, whose buffers are not DeepEP's 2-byte ones. It offers no DeepEP run:
+    at these layouts DeepEP refuses fp32 past one EP rank, and off bf16 the stock AdamW refuses their plain experts."""
+    with pytest.raises(ValueError, match=rf"moe_backend='mok' cannot run a {dtype} run") as refusal:
         load_rules.reject_unsupported_run(_mok(**overrides), dtype)
+    assert "deepep" not in str(refusal.value), str(refusal.value)
     load_rules.reject_unsupported_run(_mok(**overrides), torch.bfloat16)
 
 
