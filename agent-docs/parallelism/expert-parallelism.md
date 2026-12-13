@@ -285,7 +285,8 @@ combine over NVLink symmetric memory (`halo/distributed/expert_parallel/mok.py`)
 replay and the family's shared expert stay on Halo's path.
 
 - **Families** declare it on their spec (`MoEFamilySpec.supports_mok`): Qwen3 MoE and Qwen3.5/3.6 MoE. Any other
-  family, Qwen3-Next included, a model with no MoE block Halo wraps, a host without the `mok` package and a
+  family, Qwen3-Next included, a model with no MoE block Halo wraps, a host without the `mok` package, a run
+  dtype other than bf16 (MoK computes the routed experts in bf16 or MXFP8 whatever the run's dtype) and a
   plain `python` launch (it starts no process group; use `torchrun --nproc_per_node=1`) are refused before the
   checkpoint loads; experts whose hidden or intermediate size is not a multiple of 256 or whose activation is not SiLU
   are refused when the layer is built.

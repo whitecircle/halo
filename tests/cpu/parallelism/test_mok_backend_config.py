@@ -436,6 +436,19 @@ def test_an_unsupported_family_and_an_absent_package_are_refused_before_the_load
         load_rules.reject_mok_backend(_mok(), config, wraps_experts=True)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [{"ep_size": 1, "fsdp_shard_ep1_experts": False}, {}, {"world_size": 8, "gpus_per_node": 8, "ep_size": 8}],
+    ids=["ep1", "ep4", "ep8"],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_a_run_dtype_other_than_bf16_is_refused_before_the_load(overrides, dtype):
+    """At ep8 fp32 the refusal names MoK, whose buffers are not DeepEP's 2-byte ones."""
+    with pytest.raises(ValueError, match=rf"moe_backend='mok' cannot run a {dtype} run"):
+        load_rules.reject_unsupported_run(_mok(**overrides), dtype)
+    load_rules.reject_unsupported_run(_mok(**overrides), torch.bfloat16)
+
+
 def test_a_plain_python_launch_is_refused_before_the_load(monkeypatch):
     """``halo launch -n 1`` starts plain python, so no process group exists for MoK's first forward to read."""
     monkeypatch.setattr(mok, "_mok", object)
