@@ -390,7 +390,8 @@ def resolve_docker_endpoint(
     """Resolve the active Docker or Podman endpoint (socket, remote TCP/HTTPS, or daemonless Podman CLI).
 
     A Docker socket file that refuses the connect, stale or closed to this user, is a last resort: it is returned only
-    when no Docker socket accepts it and, under ``AUTO``, the Podman fallback finds nothing either.
+    when no Docker socket accepts it and, under ``AUTO``, the Podman fallback finds nothing either. Under ``AUTO`` the
+    ``podman`` CLI wins over stale Docker sockets even when a ``docker`` CLI (or the podman-docker shim) is installed.
     """
     source = os.environ if env is None else env
     tls_verify = source.get("DOCKER_TLS_VERIFY", "").strip().lower() in ("1", "true", "yes")
@@ -453,10 +454,10 @@ def resolve_docker_endpoint(
         for sock in _candidate_podman_sockets(source):
             if _unix_socket_answers(sock) is not False:
                 return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.PODMAN)
-        if shutil.which("docker") is None:
-            podman_bin = shutil.which("podman")
-            if podman_bin is not None:
-                return DaemonlessPodmanEndpoint(binary=Path(podman_bin))
+        podman_bin = shutil.which("podman")
+        docker_denied = any(_unix_socket_answers(sock) is None for sock in docker_sockets)
+        if podman_bin is not None and (shutil.which("docker") is None or not docker_denied):
+            return DaemonlessPodmanEndpoint(binary=Path(podman_bin))
 
     # A socket file left behind or closed to this user names that Docker daemon, so the error points at it.
     stale = next((sock for sock in docker_sockets if sock.exists()), DEFAULT_DOCKER_SOCKET)
