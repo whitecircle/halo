@@ -42,15 +42,15 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 - a start line with the model name, the LoRA adapters' rank and target modules, the conversation count, `steps`,
   `sigma`, `seed` and the starting score;
 - one line per step with the step, its seed, the score before and after, kept or undone, and the step's seconds;
-- a final line with the start and final score, the kept count over the steps tried, and the total seconds.
+- a final line with the start and final score, the kept count over the steps this call ran, and the total seconds.
 
-It returns `{start_score, final_score, kept, steps, history}`, where each `history` entry holds `step`, `seed`,
-`before`, `after`, `kept` and `seconds`.
+It returns `{start_score, final_score, kept, steps, history}`. `steps` is how many this call ran, and `kept` counts
+only those. Each `history` entry holds `step`, `seed`, `before`, `after`, `kept` and `seconds`.
 
 When `output_dir` is set and the model has `save_pretrained`, a kept step and the end of `train()` call that
 method, then write `weight_edit_state.json` in the same directory. The JSON is written last and holds the next
-step, the seed, sigma and the score. A module without `save_pretrained` writes nothing. The trainer does not
-call `save_model`.
+step, the seed, sigma, the score and the step history. A resume appends the steps this call ran to the history
+already in the file. A module without `save_pretrained` writes nothing. The trainer does not call `save_model`.
 
 ## Resume
 
@@ -78,8 +78,9 @@ subtracting the noise would not restore these weights, that a rising score keeps
 raises. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis size fails parsing and that world size
 2 raises before a process group exists.
 
-The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts), with an example under
-`examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
+The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It moves the loaded model
+onto this process's device before the trainer tokenizes, so the scored rows sit on that device. The example is
+under `examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## Out of scope
 

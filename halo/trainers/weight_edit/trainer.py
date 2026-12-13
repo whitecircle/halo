@@ -114,8 +114,9 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         if resume_from_checkpoint is None:
             start_step = 1
             start_score = self._checked_reward()
+            prior_history = []
         else:
-            start_step, start_score = self._read_resume(resume_from_checkpoint)
+            start_step, start_score, prior_history = self._read_resume(resume_from_checkpoint)
         logger.info(
             "weight edit: model %s, LoRA %s, %d conversations, %d steps, sigma %g, seed %d, start score %.6g",
             self._model_name(),
@@ -138,7 +139,6 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             kept = after > before
             if kept:
                 score = after
-                self._save_adapter(score, step + 1)
             else:
                 with torch.no_grad():
                     for name, param in self.lora_b.items():
@@ -148,6 +148,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             history.append(
                 {"step": step, "seed": step_seed, "before": before, "after": after, "kept": kept, "seconds": seconds}
             )
+            if kept:
+                self._save_adapter(score, step + 1, prior_history + history)
             logger.info(
                 "step %d/%d seed %d: score %.6g -> %.6g, %s, %.3fs",
                 step,
@@ -158,21 +160,21 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 "kept" if kept else "undone",
                 seconds,
             )
-        self._save_adapter(score, self.steps + 1)
+        self._save_adapter(score, self.steps + 1, prior_history + history)
         kept_count = sum(entry["kept"] for entry in history)
         logger.info(
             "weight edit done: score %.6g -> %.6g, kept %d/%d, %.2fs",
             start_score,
             score,
             kept_count,
-            self.steps,
+            len(history),
             time.perf_counter() - run_start,
         )
         return {
             "start_score": start_score,
             "final_score": score,
             "kept": kept_count,
-            "steps": self.steps,
+            "steps": len(history),
             "history": history,
         }
 
@@ -245,13 +247,19 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             raise RuntimeError(f"resolve_reward returned a non-finite score {score}; a step cannot be compared to it.")
         return score
 
-    def _save_adapter(self, score, next_step):
+    def _save_adapter(self, score, next_step, history):
         if self.output_dir is None or not hasattr(self.model, "save_pretrained"):
             return
         directory = Path(self.output_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(directory)
-        payload = {"next_step": next_step, "seed": self.seed, "sigma": self.sigma, "score": score}
+        payload = {
+            "next_step": next_step,
+            "seed": self.seed,
+            "sigma": self.sigma,
+            "score": score,
+            "history": history,
+        }
         (directory / STATE_FILENAME).write_text(json.dumps(payload) + "\n")
 
     def _read_resume(self, directory):
@@ -282,7 +290,10 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         score = state.get("score")
         if isinstance(score, bool) or not isinstance(score, int | float) or not math.isfinite(score):
             raise ValueError(f"{state_path} score={score!r} is not a finite number.")
-        return next_step, float(score)
+        history = state.get("history", [])
+        if not isinstance(history, list):
+            raise ValueError(f"{state_path} history={history!r} is not a list of steps.")
+        return next_step, float(score), history
 
     def _model_name(self):
         config = getattr(self.model, "config", None)

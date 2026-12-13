@@ -359,12 +359,10 @@ def test_a_saved_adapter_reloads_the_same_b_matrices(trainer, tmp_path):
     adapter_path = tmp_path / ADAPTER_FILENAME
     assert adapter_path.is_file() and state_path.is_file()
     state = json.loads(state_path.read_text())
-    assert state == {
-        "next_step": 3,
-        "seed": trainer.seed,
-        "sigma": trainer.sigma,
-        "score": result["final_score"],
-    }
+    assert state["next_step"] == 3
+    assert state["seed"] == trainer.seed and state["sigma"] == trainer.sigma
+    assert state["score"] == result["final_score"]
+    assert state["history"] == json.loads(json.dumps(result["history"]))
     base = AutoModelForCausalLM.from_config(trainer.model.config)
     loaded = PeftModel.from_pretrained(base, tmp_path)
     loaded_b = {name: param for name, param in loaded.named_parameters() if "lora_B" in name}
@@ -393,7 +391,7 @@ def _copy_weights(source, destination):
             param.copy_(source[name])
 
 
-def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_path):
+def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_path, caplog):
     _block_stock_train(monkeypatch)
     torch.manual_seed(0)
     origin = _LoraBStandIn()
@@ -412,6 +410,7 @@ def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_p
     first.train()
     state = json.loads((tmp_path / STATE_FILENAME).read_text())
     assert state["next_step"] == 3 and state["score"] == 1.0
+    assert [entry["kept"] for entry in state["history"]] == [True, False]
 
     resumed_module = module()
     _copy_weights(load_file(tmp_path / ADAPTER_FILENAME), resumed_module)
@@ -430,7 +429,12 @@ def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_p
     resumed.build_perturbation(3)
     (_step, reference) = resumed.drawn[0]
     resumed.drawn.clear()
-    resumed.train(resume_from_checkpoint=str(tmp_path))
+    with caplog.at_level("INFO"):
+        resumed_result = resumed.train(resume_from_checkpoint=str(tmp_path))
+    assert resumed_result["kept"] == 2 and resumed_result["steps"] == 2
+    assert "kept 2/2" in caplog.text
+    combined = json.loads((tmp_path / STATE_FILENAME).read_text())
+    assert [entry["kept"] for entry in combined["history"]] == [True, False, True, True]
     step, noise = resumed.drawn[0]
     assert step == 3
     assert all(torch.equal(noise[name], reference[name]) for name in reference)

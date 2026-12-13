@@ -51,6 +51,11 @@ def test_the_script_checks_the_world_size_before_it_loads():
     ]
     assert names[0] == "reject_multi_rank_weight_edit"
     assert names.index("reject_multi_rank_weight_edit") < names.index("load_weight_edit_model")
+    assert (
+        names.index("load_weight_edit_model")
+        < names.index("move_model_to_local_device")
+        < names.index("WeightEditTrainer")
+    )
     parse = next(
         node
         for node in ast.walk(main)

@@ -16,6 +16,7 @@ from halo.model_loading.dtype import DTYPE_BY_NAME, cast_parameters_to_run_dtype
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.model_preparation import auto_load_model
 from halo.model_loading.parallel.peft_setup import build_peft_model, configure_adapter_training
+from halo.model_loading.parallel.whole_model import move_model_to_local_device
 from halo.trainers.weight_edit.trainer import WeightEditTrainer, reject_multi_rank_weight_edit
 
 
@@ -94,6 +95,7 @@ def main() -> None:
             "Weight edit trains LoRA B matrices. Set use_peft: true and name the modules in lora_target_modules."
         )
     model = load_weight_edit_model(model_config, config)
+    model = move_model_to_local_device(model)
     tokenizer = AutoTokenizer.from_pretrained(
         model_config.model_name_or_path,
         trust_remote_code=model_config.trust_remote_code,
