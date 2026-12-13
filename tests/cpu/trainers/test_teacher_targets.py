@@ -21,11 +21,11 @@ from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.entrypoints import teacher_target_scoring
 from halo.entrypoints.distillation_teacher import build_text_distill_collator
 from halo.entrypoints.teacher_target_scoring import (
+    _generation_shards,
     _merge_split_stats,
     _reject_per_node_output,
     _score_rows,
     _score_shard,
-    _split_shards,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.divergences import softened_log_probs
@@ -36,6 +36,7 @@ from halo.trainers.distillation.teacher_targets import (
     TeacherTargetShardWriter,
     attach_teacher_targets,
     draw_teacher_targets,
+    load_teacher_targets,
     reject_unservable_by_teacher_targets,
     row_draw_seed,
     teacher_target_settings,
@@ -195,25 +196,33 @@ SCORED_ROWS = Dataset.from_dict({"input_ids": [[4, 5, 2, 3, 1], [2, 1], [6, 4, 3
 DRAW = {"vocab_width": VOCAB, "temperature": TEMPERATURE, "num_samples": 50, "seed": 0, "device": torch.device("cpu")}
 
 
-def _scored_cache(directory, world: int, teacher, collator, vocab_width=VOCAB) -> TeacherTargets:
+def _scored_cache(
+    directory, world: int, teacher, collator, vocab_width=VOCAB, *, num_samples=DRAW["num_samples"]
+) -> TeacherTargets:
+    shards = _generation_shards(["train"], world)["train"]
     for rank in range(world):
         _score_shard(
             teacher,
             SCORED_ROWS,
             collator,
-            directory=str(directory),
-            split="train",
+            path=str(directory / shards[rank]),
             rank=rank,
             world=world,
-            **{**DRAW, "vocab_width": vocab_width},
+            **{**DRAW, "vocab_width": vocab_width, "num_samples": num_samples},
         )
     entry = {
         "num_rows": len(SCORED_ROWS),
         "token_digests": {"input_ids": token_digest(SCORED_ROWS, "input_ids")},
         "settings": SETTINGS,
-        "shards": _split_shards("train", world),
+        "shards": shards,
     }
-    return TeacherTargets(str(directory), {"splits": {"train": entry}})
+    manifest = {
+        "format": TEACHER_TARGETS_FORMAT,
+        "version": TEACHER_TARGETS_VERSION,
+        "num_samples": num_samples,
+        "splits": {"train": entry},
+    }
+    return TeacherTargets(str(directory), manifest)
 
 
 @pytest.mark.parametrize("vocab_width", [None, VOCAB], ids=["full", "trimmed"])
@@ -281,6 +290,24 @@ def test_one_two_and_three_ranks_write_the_same_rows(tmp_path, live_collator, mo
     }
     assert rows[1] == rows[2]
     assert rows[1] == rows[3]
+
+
+def test_overwriting_a_cache_keeps_an_open_readers_shards(tmp_path, live_collator):
+    teacher = _StubTeacher(_logits(VOCAB))
+    old = _scored_cache(tmp_path, 2, teacher, live_collator, num_samples=5)
+    write_teacher_targets_manifest(str(tmp_path), old.manifest)
+    reader = load_teacher_targets(str(tmp_path))
+
+    replacement = _scored_cache(tmp_path, 2, teacher, live_collator, num_samples=20)
+    with pytest.raises(TypeError):
+        write_teacher_targets_manifest(str(tmp_path), {**replacement.manifest, "unserializable": object()})
+    assert load_teacher_targets(str(tmp_path)).manifest == reader.manifest
+    write_teacher_targets_manifest(str(tmp_path), replacement.manifest)
+
+    for cache, expected in ((reader, 5), (load_teacher_targets(str(tmp_path)), 20)):
+        counts = cache.split_rows("train")["teacher_target_counts"]
+        assert cache.num_samples == expected
+        assert [sum(position) for row in counts for position in row] == [expected] * 7
 
 
 def test_a_failed_write_leaves_no_file_behind(tmp_path):
