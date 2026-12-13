@@ -567,6 +567,23 @@ def test_a_pass_writes_its_scope_rows_statistics_and_baseline(tmp_path):
     assert tensors["dense.input_tokens"].tolist() == [manifest["rows"]["tokens"]]
 
 
+class _NaNTrainer(_StubTrainer):
+    """A pass whose dense input holds a NaN."""
+
+    def evaluate(self, eval_dataset):
+        self.evaluated.append(eval_dataset["input_ids"])
+        self.model.dense(torch.full((1, 3, 32), float("nan")))
+        return {"eval_loss": 2.25}
+
+
+def test_a_rank_other_than_0_refuses_a_non_finite_input_by_itself(tmp_path, monkeypatch):
+    """Every rank derives the scales from the same reduced sites, so a non-finite one raises on each, not on rank 0
+    alone while the others write nothing and wait."""
+    monkeypatch.setattr(lowp_calibration, "is_global_main_process", lambda: False)
+    with pytest.raises(ValueError, match="non-finite input"):
+        _pass(_NaNTrainer(LowpSpec(precision="fp4")), tmp_path)
+
+
 @pytest.mark.parametrize(
     ("baseline", "message"),
     (

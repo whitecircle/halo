@@ -26,13 +26,14 @@ CALIBRATION_STATISTICS_FILE = "lowp_calibration.safetensors"
 CALIBRATION_VERSION = 1
 INPUT_AMAX_SUFFIX = ".input_amax"
 INPUT_TOKENS_SUFFIX = ".input_tokens"
-INPUT_GLOBAL_SCALE_SUFFIX = ".input_global_scale"
 # The statistics file's metadata key naming the pass that wrote it, matched against the manifest's ``generation``.
 GENERATION_METADATA_KEY = "lowp_calibration_generation"
 DENSE_SITE = "dense"
 EXPERTS_SITE = "experts"
-# The key compressed-tensors' W4A4 nvfp4 schemes load a module's static input scale from, beside its weight.
+# The key compressed-tensors' W4A4 nvfp4 schemes load a module's static input scale from, beside its weight, and the
+# statistics file's suffix for the same value per site.
 INPUT_GLOBAL_SCALE_KEY = "input_global_scale"
+INPUT_GLOBAL_SCALE_SUFFIX = f".{INPUT_GLOBAL_SCALE_KEY}"
 # What an EP layer names its grouped projections, by position in a per-expert layout (gate, up, down): the pass names
 # its sites by the layer's own weights, and every layout an export can read holds these names (Nemotron-H's gateless
 # up_proj and down_proj at positions 1 and 2). A layer storing its GLU fused observes gate and up as one, since both
@@ -145,10 +146,11 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
     return manifest, tensors
 
 
-def expert_site_position(module: str, sites: dict) -> tuple[str | None, int, int]:
-    """``(site, expert index, position)`` of an expert's projection ``<layer>.<experts>.<i>.<proj>``: the EP layer
-    ``<layer>``'s grouped projection at the same position of the per-expert layout (gate, up, down), which a fused
-    ``gate_up_proj`` site holds for gate and up both. ``(None, 0, 0)`` for any other module."""
+def expert_site_position(module: str, sites: dict, loaded: str | None = None) -> tuple[str | None, int, int]:
+    """``(site, expert index, position)`` of an expert's projection ``<layer>.<experts>.<i>.<proj>``: the grouped
+    projection at the same position of the per-expert layout (gate, up, down), which a fused ``gate_up_proj`` site holds
+    for gate and up both, of the EP layer that holds the bank ``loaded`` names (the module's loaded name,
+    ``<layer>.<experts>.<bank>``), ``<layer>`` itself where None. ``(None, 0, 0)`` for any other module."""
     containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
     match = re.fullmatch(rf"(?P<layer>.+)\.(?:{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)", module)
     if match is None:
@@ -156,15 +158,17 @@ def expert_site_position(module: str, sites: dict) -> tuple[str | None, int, int
     layout = next((keys for keys in per_expert_layouts() if match["proj"] in keys), None)
     if layout is None:
         return None, 0, 0
+    bank = None if loaded is None else re.match(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)", loaded)
+    layer = match["layer"] if bank is None else bank["layer"]
     position = layout.index(match["proj"])
-    fused = f"{match['layer']}.{_EP_FUSED_GLU}"
-    site = fused if position < 2 and fused in sites else f"{match['layer']}.{_EP_PROJECTIONS[position]}"
+    fused = f"{layer}.{_EP_FUSED_GLU}"
+    site = fused if position < 2 and fused in sites else f"{layer}.{_EP_PROJECTIONS[position]}"
     return site, int(match["index"]), position
 
 
-def _expert_site(module: str, sites: dict) -> tuple[str | None, int]:
+def _expert_site(module: str, sites: dict, loaded: str | None = None) -> tuple[str | None, int]:
     """``(site, expert index)`` an expert's projection reads its input scale from (:func:`expert_site_position`)."""
-    site, index, _position = expert_site_position(module, sites)
+    site, index, _position = expert_site_position(module, sites, loaded)
     return site, index
 
 
@@ -174,15 +178,18 @@ def calibrated_input_scales(
     *,
     fmt: str,
     scope: dict,
-    observed_names: Mapping[str, str] | None = None,
+    loaded_names: Mapping[str, str] | None = None,
+    left_out: list[str] = (),
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """``({module: its input_global_scale, shape [1]}, provenance)`` for each of ``modules``, the checkpoint modules an
-    export quantizes, from the pass ``calibration_dir`` records. Each is looked up under ``observed_names[module]``,
-    the name the loaded model, and so the pass, gives it, its own where absent: a checkpoint may store a module under
-    another name than it loads into. A dense module reads the site of that name. An expert's projection reads its EP
-    layer's site at its expert index, gate and up the same value when the layer observed them as one. Refused before anything is written: a pass that observed another format or another
-    ``lowp_*`` scope, a module no site of its kind covers, a site no module reads, and an expert site counting other
-    experts than the checkpoint holds."""
+    export quantizes, from the pass ``calibration_dir`` records, which names its sites by the loaded model:
+    ``loaded_names[module]`` is the name a module loads into, its own where absent (DeepSeek-V4 stores
+    ``ffn.shared_experts.w1`` and loads ``mlp.shared_experts.gate_proj``). A dense module reads the site of that name.
+    An expert's projection reads the site of the EP layer its bank loads into, at its expert index, gate and up the
+    same value when the layer observed them as one. ``left_out`` are modules the scope covers that ``--include`` or
+    ``--exclude`` keep in high precision: the sites they would read count as read, and they get no scale. Refused before
+    anything is written: a pass that observed another format or another ``lowp_*`` scope, a module no site of its kind
+    covers, a site no module reads, and an expert site counting other experts than the checkpoint holds."""
     manifest, tensors = read_calibration(calibration_dir)
     if manifest.get("format") != fmt:
         raise ValueError(
@@ -200,21 +207,20 @@ def calibrated_input_scales(
     scales: dict[str, torch.Tensor] = {}
     uncovered: list[str] = []
     read_by_site: dict[str, set[int]] = {}
-    observed_names = observed_names or {}
-    for module in modules:
-        observed = observed_names.get(module, module)
-        site, index = _expert_site(observed, sites)
+    loaded_names = loaded_names or {}
+    skipped = set(left_out)
+    for module in [*modules, *left_out]:
+        loaded = loaded_names.get(module, module)
+        site, index = _expert_site(module, sites, loaded)
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = observed if site is None else site
-        if sites.get(site, {}).get("kind") != kind:
-            uncovered.append(module)
+        site = loaded if site is None else site
+        if sites.get(site, {}).get("kind") != kind or index >= sites[site]["groups"]:
+            if module not in skipped:
+                uncovered.append(module)
             continue
-        values = tensors[f"{site}{INPUT_GLOBAL_SCALE_SUFFIX}"]
-        if index >= values.numel():
-            uncovered.append(module)
-            continue
-        scales[module] = values[index].reshape(1).float().clone()
         read_by_site.setdefault(site, set()).add(index)
+        if module not in skipped:
+            scales[module] = tensors[f"{site}{INPUT_GLOBAL_SCALE_SUFFIX}"][index].reshape(1).float().clone()
     if uncovered:
         raise ValueError(
             f"{len(uncovered)} module(s) this export quantizes have no input statistics in {calibration_dir} (first "

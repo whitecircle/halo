@@ -21,7 +21,7 @@ from halo.checkpoint.tools.lowp_calibration import (
     EXPERTS_SITE,
     write_calibration,
 )
-from halo.checkpoint.tools.lowp_export import quantize_checkpoint
+from halo.checkpoint.tools.lowp_export import DEFAULT_EXCLUDE, quantize_checkpoint
 from halo.checkpoint.tools.lowp_gptq import GPTQ_DIRECTORY, read_gptq_weights
 from halo.entrypoints.lowp_gptq import GptqSettings, _Group, _Output, _Roster, round_and_write
 from halo.kernels.lowp.gptq import GPTQ_FORMATS, HessianAccumulator
@@ -241,6 +241,20 @@ def test_a_starved_expert_is_rounded_to_nearest(tmp_path):
     assert provenance["round_to_nearest_modules"] == 3 and provenance["rounded_modules"] == len(_modules()) - 3
 
 
+def test_a_module_the_flags_keep_in_high_precision_is_left_as_it_was(tmp_path):
+    """The pass rounded ``model.layers.0.mlp.down_proj`` and ``--exclude`` keeps it in bf16: its site counts as read,
+    and every other module is written from its codes."""
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, "nvfp4")
+    exclude = DEFAULT_EXCLUDE + r"|layers\.0\.mlp\.down_proj"
+    out = _export(
+        tmp_path, "out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq, exclude=exclude
+    )
+    assert torch.equal(out["model.layers.0.mlp.down_proj.weight"], ckpt["model.layers.0.mlp.down_proj.weight"])
+    rounding = _manifest(tmp_path / "out")["rounding"]
+    assert rounding["rounded_modules"] == len(_modules()) - 1 and rounding["round_to_nearest_modules"] == 0
+
+
 def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
     ckpt = _weights()
     gptq = _gptq(tmp_path, ckpt, "nvfp4")
@@ -421,12 +435,10 @@ def test_a_module_no_site_of_its_kind_covers_is_refused(tmp_path):
 
 
 def test_a_site_no_module_reads_is_refused(tmp_path):
-    """Leaving block 2 out of the export leaves its sites unread."""
-    _refused(
-        tmp_path,
-        r"no module of this export reads .*model\.layers\.2\.mlp",
-        exclude=r"(layers\.2\.|norm|embed|gate\.weight$)",
-    )
+    """A checkpoint without block 2's MLPs leaves the sites the pass rounded there unread. (Modules ``--exclude``
+    keeps in high precision still read theirs.)"""
+    other = {key: value for key, value in _weights().items() if not key.startswith("model.layers.2.mlp.")}
+    _refused(tmp_path, r"no module of this export reads .*model\.layers\.2\.mlp", ckpt=other)
 
 
 def test_a_site_counting_other_experts_is_refused(tmp_path):

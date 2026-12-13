@@ -170,11 +170,13 @@ def read_gptq_weights(
     fmt: str,
     scope: dict,
     compute_dtype: torch.dtype,
-    observed_names: Mapping[str, str] | None = None,
+    loaded_names: Mapping[str, str] | None = None,
+    left_out: list[str] = (),
 ) -> GptqWeights:
-    """The GPTQ codes for each of ``modules``, the checkpoint modules an export quantizes, each looked up
-    under ``observed_names[module]`` (the name it loads into, as :func:`calibrated_input_scales` does), from the pass
-    ``calibration_dir`` records. Refused before anything is written: a pass that rounded another format, under another
+    """The GPTQ codes for each of ``modules``, the checkpoint modules an export quantizes, from the pass
+    ``calibration_dir`` records, looked up as :func:`calibrated_input_scales` looks them up: under ``loaded_names``, the
+    name each loads into, and with ``left_out``, the modules ``--include`` or ``--exclude`` keep in high precision,
+    counted as reading their sites. Refused before anything is written: a pass that rounded another format, under another
     ``lowp_*`` scope or from another compute dtype, a module no site covers, a site no module reads, a site counting
     other experts than the checkpoint holds, and starved experts other than the manifest counts."""
     if fmt not in GPTQ_FORMATS:
@@ -206,15 +208,17 @@ def read_gptq_weights(
     uncovered: list[str] = []
     read: dict[str, set[int]] = {}
     starved_experts: dict[str, set[int]] = {}
-    observed_names = observed_names or {}
-    for module in modules:
-        observed = observed_names.get(module, module)
-        site, expert, position = expert_site_position(observed, sites)
+    loaded_names = loaded_names or {}
+    skipped = set(left_out)
+    for module in [*modules, *left_out]:
+        loaded = loaded_names.get(module, module)
+        site, expert, position = expert_site_position(module, sites, loaded)
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = observed if site is None else site
+        site = loaded if site is None else site
         entry = sites.get(site)
         if entry is None or entry["kind"] != kind or expert >= entry["groups"]:
-            uncovered.append(module)
+            if module not in skipped:
+                uncovered.append(module)
             continue
         partitions = entry["partitions"]
         partition = 0 if len(partitions) == 1 else position
@@ -222,8 +226,11 @@ def read_gptq_weights(
         read.setdefault(site, set()).add(expert)
         located = index.get((site, expert))
         if located is None:
-            starved.add(module)
             starved_experts.setdefault(site, set()).add(expert)
+            if module not in skipped:
+                starved.add(module)
+            continue
+        if module in skipped:
             continue
         entries[module] = _Entry(located[0], site, located[1], slice(start, start + partitions[partition]), partition)
     if uncovered:
