@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """A conversation rendered through a tokenizer or processor that holds no chat template raises naming the run's
-``chat_template`` field and the raw-text path, where transformers' message names only its own attribute. Every other
-render error passes through unchanged."""
+``chat_template`` field and the raw-text path, where transformers' message names only its own attribute. A render
+error passes through unchanged where a template is passed or held by the tokenizer, the processor or its tokenizer."""
 
 import pytest
 
@@ -50,6 +50,28 @@ def test_the_run_chat_template_renders_where_the_release_ships_none():
     tokenizer = _base_tokenizer()
     set_run_chat_template(tokenizer, _TEMPLATE)
     assert _sft_row(tokenizer) == "user: hi\nassistant: hello\n"
+
+
+def test_a_processor_whose_tokenizer_holds_a_template_keeps_transformers_error():
+    """The checkpoint ships a template, on its tokenizer, so a message saying it ships none would send the run to set
+    one again."""
+    processor = tiny_processor("qwen3_5_moe")
+    processor.tokenizer.chat_template = _TEMPLATE
+    processor.chat_template = None
+    with pytest.raises(ValueError, match="processor does not have a chat template"):
+        render_vlm_text(processor, [{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
+
+
+def test_an_error_rendering_a_passed_template_passes_through():
+    with pytest.raises(ValueError, match="continue_final_message") as raised:
+        render_chat_template(
+            _base_tokenizer(),
+            _TURNS,
+            add_generation_prompt=True,
+            chat_template=_TEMPLATE,
+            continue_final_message=True,
+        )
+    assert "chat_template is unset" not in str(raised.value)
 
 
 class _TemplateFreeTokenizer:

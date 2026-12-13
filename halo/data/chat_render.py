@@ -21,6 +21,7 @@ from halo.data.conversation import (
 )
 from halo.data.turn_markers import lacks_terminator
 from halo.log import warn_once
+from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -282,7 +283,7 @@ def render_chat_template(
     template takes them (:func:`resolve_template_conversation`). ``turns_follow``, set where turns follow the
     conversation as completions follow a split prompt, reaches only a template that reads it: a processor logs every
     variable its template does not read as a stray processor kwarg. Raises ``ValueError`` naming ``chat_template``
-    where the tokenizer or processor holds no template and none is passed."""
+    where neither ``tokenizer`` nor, for a processor, its tokenizer holds a template and none is passed."""
     if turns_follow and _uses_template_variable(tokenizer, "turns_follow"):
         template_kwargs["turns_follow"] = True
     conversation = resolve_template_conversation(
@@ -294,9 +295,12 @@ def render_chat_template(
         )
     except ValueError as exc:
         # Read after the raise: a tokenizer rendering through no jinja template (mistral-common's) holds none either.
-        if getattr(tokenizer, "chat_template", "") is not None or template_kwargs.get("chat_template") is not None:
+        text_tokenizer = resolve_tokenizer(tokenizer)
+        if template_kwargs.get("chat_template") is not None or any(
+            getattr(owner, "chat_template", "") is not None for owner in (tokenizer, text_tokenizer)
+        ):
             raise
-        source = getattr(getattr(tokenizer, "tokenizer", tokenizer), "name_or_path", "") or "The checkpoint"
+        source = getattr(text_tokenizer, "name_or_path", "") or "The checkpoint"
         raise ValueError(
             f"{source} ships no chat template and chat_template is unset, so the run cannot render a conversation. "
             f"Set chat_template to a .jinja file or a template string (for a base model, the template its chat "
