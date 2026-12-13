@@ -4,17 +4,19 @@ it, or under ``train_on_sampled_tokens`` one row per assistant turn over the eng
 import logging
 from collections.abc import Sequence
 from functools import cached_property
+from itertools import pairwise
 from typing import NamedTuple
 
 import torch
 
-from halo.data.chat_render import resolve_template_conversation
+from halo.data.chat_render import render_chat_template
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import (
     CONTEXT_OVERFLOW_KEY,
     EPISODE_INVALID_KEY,
     EPISODE_INVALID_REASON_KEY,
 )
+from halo.environments.episodes.messages import Message, is_silent_turn, shown_messages
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.environments.rollouts.episode_loop import RolloutResult
@@ -61,6 +63,16 @@ def rollout_template_kwargs(rollout_kwargs: dict, reasoning_effort: str | None) 
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
     return kwargs
+
+
+def _has_trained_retry_of_a_carried_thought(messages: Sequence[Message]) -> bool:
+    """Whether a trained turn retried a turn that showed only its carried reasoning: the retry's request held that
+    turn, while every later request, and so one render of the whole trajectory, leaves it out."""
+    turns = [m for m in messages if m.role == "assistant"]
+    return any(
+        is_silent_turn(turn, carried=False) and not is_silent_turn(turn, carried=True) and not retry.untrainable
+        for turn, retry in pairwise(turns)
+    )
 
 
 class TrajectoryTokenizeMixin:
@@ -236,14 +248,27 @@ class TrajectoryTokenizeMixin:
     def _tokenize_trajectory(self, result: RolloutResult) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The mask is 0 on env-injected tokens and untrainable turns, whose re-render is not what the engine emitted
         (a cut turn comes back closed by template tokens)."""
-        messages = result.trajectory.messages if result.trajectory else []
+        messages = shown_messages(result.trajectory.messages) if result.trajectory else []
         first_assistant_idx = next((i for i, m in enumerate(messages) if m.role == "assistant"), None)
         if first_assistant_idx is None:
             return self._masked_trajectory_tensors()
+        if self._carry_reasoning and _has_trained_retry_of_a_carried_thought(result.trajectory.messages):
+            self._invalidate_unrenderable_episode(
+                result,
+                "a cut or empty turn showed its retry only its carried reasoning and is left out of every later "
+                "request, and the single re-tokenized row renders what the later requests show, so it cannot train "
+                "the retry after the context it was sampled from; serve with --return-tokens-as-token-ids and "
+                "train_on_sampled_tokens: true to train each turn on the engine's own ids",
+            )
+            return self._masked_trajectory_tensors()
         template_kwargs = self._template_kwargs(result.trajectory)
 
-        def _render(msgs: Sequence, add_generation_prompt: bool, include_thinking: bool) -> list[int]:
-            return self._render_messages_to_ids(msgs, add_generation_prompt, template_kwargs, include_thinking)
+        def _render(
+            msgs: Sequence, add_generation_prompt: bool, include_thinking: bool, turns_follow: bool
+        ) -> list[int]:
+            return self._render_messages_to_ids(
+                msgs, add_generation_prompt, template_kwargs, include_thinking, turns_follow=turns_follow
+            )
 
         try:
             spans = locate_assistant_spans(_render, messages, first_assistant_idx)
@@ -293,17 +318,19 @@ class TrajectoryTokenizeMixin:
         add_generation_prompt: bool,
         template_kwargs: dict,
         include_thinking: bool = True,
+        *,
+        turns_follow: bool = False,
     ) -> list[int]:
-        """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT. A stored
-        call's wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
+        """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT; under
+        ``turns_follow`` a template that reads it renders the turns as a prefix that more turns follow. A stored call's
+        wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
         conversation = [m.to_dict(include_thinking=include_thinking) for m in msgs]
-        text = self.processing_class.apply_chat_template(
-            resolve_template_conversation(
-                self.processing_class, conversation, with_tools=self._tools_schema is not None
-            ),
-            tools=self._tools_schema,
-            tokenize=False,
+        text = render_chat_template(
+            self.processing_class,
+            conversation,
             add_generation_prompt=add_generation_prompt,
+            turns_follow=turns_follow,
+            tools=self._tools_schema,
             **template_kwargs,
         )
         # _tokenizer, not processing_class: a VLM processor's __call__ takes images positionally.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""Every effort template renders a tool loop as its hub template does from the first user turn on: two calls in one
-turn, consecutive replies, a nudge mid-loop, and arguments of every JSON kind, a program's newlines, quotes and
-backslashes included, which the server's tool parser reads back. Under thinking off, ``preserve_thinking: false`` changes
-nothing, since the closed block is what each turn was sampled after. Real tokenizers, through the trainer's argument
-resolution."""
+"""Every effort template renders a tool loop as its hub template does from the first user turn on, but where a hub
+breaks the turn its generation prompt continues (``HUB_DEPARTURES``): two calls in one turn, consecutive replies, a
+nudge mid-loop, and arguments of every JSON kind, a program's newlines, quotes and backslashes included, which the
+server's tool parser reads back. Under thinking off, ``preserve_thinking: false`` changes nothing, since the closed
+block is what each turn was sampled after. Real tokenizers, through the trainer's argument resolution."""
 
 import json
 import os
@@ -58,6 +58,9 @@ TEMPLATES = {
 PRESERVING_WITH_SWITCH = ("qwen3/qwen3.5-reasoning-effort.jinja", "qwen3/qwen3.6-reasoning-effort.jinja")
 # Qwen3.8's hub reads preserve_thinking itself, and the file renders it as the hub does under thinking off.
 QWEN3_8_FILE = "qwen3/qwen3.8-reasoning-effort.jinja"
+# Where a file departs from its hub on this loop, as (hub text, file text): Gemma 4's hub closes the model turn that its
+# own generation prompt then continues, after the replies to a call with text beside it.
+HUB_DEPARTURES = {"gemma4/gemma4-reasoning-effort.jinja": ("Next.<turn|>\n<|channel>", "Next.<|channel>")}
 PROBLEM = "PROBLEM-TEXT"
 PROGRAM = 'import sys\nprint("a\\tb", end="")\nsys.stdout.write("\\\\n")\n'
 TOOLS = [
@@ -148,6 +151,10 @@ def test_a_tool_loop_renders_as_the_hub_renders_it(path):
     template = (REPO_ROOT / "jinja-templates" / path).read_text()
     mine = _render(tokenizer, template, CONVERSATION, **ours)
     hub = _render(tokenizer, tokenizer.chat_template, CONVERSATION, **hubs)
+    if path in HUB_DEPARTURES:
+        hub_text, file_text = HUB_DEPARTURES[path]
+        assert hub.endswith(hub_text + "thought\n")
+        hub = hub.replace(hub_text, file_text)
     assert mine[mine.index(PROBLEM) :] == hub[hub.index(PROBLEM) :]
 
 

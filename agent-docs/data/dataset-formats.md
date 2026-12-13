@@ -311,6 +311,8 @@ On `allenai/llama-3.1-tulu-3-8b-preference-mixture` the filter drops 940 of 272,
 
 Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO tokenize those strings themselves, each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
 
+The prompt renders with the template variable `turns_follow` set, as completions follow it, so a template that renders a conversation's last turn otherwise can render the prompt's last turn as the history it is in the whole conversation; both shipped Gemma 4 templates do ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)). A pair whose full render still does not start with the prompt's render raises, quoting both renders where they part; offline GRPO groups split the same way. A prompt that ends in an assistant turn meets this under a template that opens the last assistant turn with an empty reasoning block and reads no `turns_follow`, as Qwen3's thinking templates do: store such a prompt up to the user or tool turn before that assistant turn, and open each completion with it.
+
 - DPO requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)).
 - SMPO is reference-model-free. Its VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape
   variants work) takes the same rows plus an optional `images`/`image` column. `DataCollatorForVLMSMPO` processes
@@ -545,7 +547,8 @@ upstream `*-native.jinja` templates (system messages, tools, thinking) for Qwen3
 GLM and Ling. GPT-OSS has `gpt-oss-harmony.jinja`, upstream's with [two deviations](../models/gpt-oss.md#chat-template),
 and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Gemma 4 26B-A4B and
 31B have `gemma4-chat.jinja`, their hub template with the closed thought channel its generation prompt writes in every
-model turn; E2B and E4B keep their stock template
+model turn and two tool-row changes ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)); E2B and E4B
+keep their stock template
 ([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
 
@@ -563,6 +566,12 @@ The template lands on the tokenizer and, for a VLM run, on its processor as well
 (`adopt_tokenizer_chat_template`): a processor renders and saves with a `chat_template` of its own,
 so the processor is what decides both the VLM rows and the exported `chat_template.jinja`. The same
 holds for `prepare_dataset.py --is_vlm` and `patch_vocab.py --chat_template`.
+
+A checkpoint that ships no template, such as a base release, renders a conversation only under `chat_template`.
+Without it the first row Halo renders raises (`render_chat_template`), naming `chat_template` and the raw-text path: a
+raw corpus trains with no template once `prepare_dataset.py --mode text` has tokenized it
+([Raw-text data preparation](../training-methods/pretraining.md#raw-text-data-preparation)). KTO rows, DPO image rows
+and reward-model text rows, which TRL renders, raise transformers' message instead.
 
 ### Tool-call arguments
 

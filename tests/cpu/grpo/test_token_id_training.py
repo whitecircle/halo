@@ -453,6 +453,7 @@ def _render_stub(render):
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _rollout_env=engine_view_env(False),
+        _carry_reasoning=False,
         _rows_over_cap=0,
         eos_token_id=2,
         pad_token_id=0,

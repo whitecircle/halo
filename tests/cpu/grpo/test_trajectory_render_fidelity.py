@@ -2,6 +2,7 @@
 """The env-GRPO trajectory row is one serving-template render, and the loss mask marks exactly the spans the policy
 generated. Real tokenizers on purpose: templates are not prefix-monotone, with ``google/gemma-3-4b-it`` the control."""
 
+import json
 import os
 import types
 from dataclasses import replace
@@ -10,13 +11,15 @@ import pytest
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+from halo.environments.episodes.episode_keys import EPISODE_INVALID_REASON_KEY
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence
 from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironmentalGRPOTrainer as Trainer
 from halo.trainers.grpo.environmental.trajectory_tokenize import rollout_template_kwargs
 from tests.common.env_grpo_batch import engine_view_env
-from tests.common.models import GEMMA3_4B_IT, GPT_OSS_20B_OPENAI, QWEN3_0_6B
+from tests.common.models import GEMMA3_4B_IT, GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, QWEN3_0_6B
+from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import try_cached_tokenizer
 
 # Distinctive, non-overlapping markers so a decode-based assertion names exactly one message.
@@ -105,6 +108,7 @@ def _stub(tok):
         _batch_errors=BatchBuildFence(),
         async_config=types.SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None),
         _rollout_env=engine_view_env(),
+        _carry_reasoning=False,
         _rows_over_cap=0,
         _warned_once=set(),
         # Named in the fall-back warning, whose remedy differs per engine.
@@ -413,8 +417,8 @@ def test_unlocatable_turn_span_is_reported_not_guessed(caplog):
     stub, messages, _ = _case(QWEN3_0_6B, "tool")
     real_render = stub._render_messages_to_ids
 
-    def _unanchorable(msgs, add_generation_prompt, template_kwargs, include_thinking=True):
-        ids = real_render(msgs, add_generation_prompt, template_kwargs, include_thinking)
+    def _unanchorable(msgs, add_generation_prompt, template_kwargs, include_thinking=True, **kwargs):
+        ids = real_render(msgs, add_generation_prompt, template_kwargs, include_thinking, **kwargs)
         # Full render untouched; every probe render gets a token prepended, so nothing anchors.
         return ids if len(msgs) == len(messages) and not add_generation_prompt else [0, *ids]
 
@@ -465,9 +469,9 @@ def test_every_render_path_restates_the_level_the_episode_ran_under():
     stub, messages, _ = _case(QWEN3_0_6B, "chat")
     render, seen = stub._render_messages_to_ids, []
 
-    def _recording(msgs, add_generation_prompt, template_kwargs, include_thinking=True):
+    def _recording(msgs, add_generation_prompt, template_kwargs, include_thinking=True, **kwargs):
         seen.append(dict(template_kwargs))
-        return render(msgs, add_generation_prompt, template_kwargs, include_thinking)
+        return render(msgs, add_generation_prompt, template_kwargs, include_thinking, **kwargs)
 
     stub._render_messages_to_ids = _recording
     expected = rollout_template_kwargs({}, "high")
@@ -481,6 +485,58 @@ def test_every_render_path_restates_the_level_the_episode_ran_under():
         trajectory.reasoning_effort = "high"
         tokenize(RolloutResult(prompt="task", trajectory=trajectory))
         assert seen and all(kwargs == expected for kwargs in seen), (tokenize.__name__, seen)
+
+
+GEMMA4_TEMPLATES = sorted((REPO_ROOT / "jinja-templates" / "gemma4").glob("*.jinja"))
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Weather for a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+
+
+def _weather_call(call_id, city):
+    return [
+        {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+        }
+    ]
+
+
+@pytest.mark.parametrize("path", GEMMA4_TEMPLATES, ids=lambda path: path.name)
+def test_a_gemma4_call_between_tool_replies_without_reasoning_trains_with_its_episode(path):
+    """With thinking on, both Gemma 4 templates open a render's last call after a tool reply with the closed thought
+    channel and render it as history where a later turn follows. The span locator's prefix ending on that call's reply
+    has to render it as the whole trajectory does, or the answer after it is unanchored and the episode drops."""
+    stub = _load(GEMMA4_26B_A4B)
+    if stub is None:
+        pytest.skip(f"{GEMMA4_26B_A4B} tokenizer unavailable")
+    stub._tokenizer.chat_template = path.read_text()
+    stub.async_config.rollout_chat_template_kwargs = {"enable_thinking": True}
+    stub._tools_schema = [WEATHER_TOOL]
+    messages = [
+        Message.user("Weather in Paris, then in Rome? USERAAA"),
+        Message.assistant("", tool_calls=_weather_call("c1", "Paris")),
+        Message.tool("TOOLAAA", tool_call_id="c1", name="get_weather"),
+        Message.assistant("", tool_calls=_weather_call("c2", "Rome")),
+        Message.tool("TOOLBBB", tool_call_id="c2", name="get_weather"),
+        Message.assistant("Sunny, then rainy. ANSWERAAA"),
+    ]
+
+    result, (prompt, completion, mask) = _row_with_result(stub, messages)
+
+    assert not result.trajectory.episode_invalid, result.trajectory.info.get(EPISODE_INVALID_REASON_KEY)
+    assert prompt + completion == stub._render_messages_to_ids(messages, False, {"enable_thinking": True})
+    assert len(_mask_spans(mask)) == 3
+    trained = stub._tokenizer.decode([token for token, kept in zip(completion, mask, strict=True) if kept])
+    assert "ANSWERAAA" in trained
+    for marker in ("USERAAA", "TOOLAAA", "TOOLBBB"):
+        assert marker not in trained, f"injected marker {marker} is trained"
 
 
 if __name__ == "__main__":

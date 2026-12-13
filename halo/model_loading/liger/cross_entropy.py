@@ -47,8 +47,8 @@ def liger_cross_entropy(
     label_smoothing: float = 0.0,
 ) -> torch.Tensor:
     """Drop-in ``F.cross_entropy`` backed by Liger; CPU tensors and deprecated ``size_average``/``reduce`` stay on
-    torch, as Liger is Triton/CUDA-only. Liger writes its gradient into the plane it scores, so a plane that needs one
-    and shares storage with a tensor the model handed its loss is copied first."""
+    torch, as Liger is Triton/CUDA-only. Liger writes into the plane it scores, so a plane that shares storage with a
+    tensor the model handed its loss is copied first."""
     if not input.is_cuda or size_average is not None or reduce is not None:
         return _TORCH_CROSS_ENTROPY(
             input,
@@ -61,9 +61,9 @@ def liger_cross_entropy(
             label_smoothing=label_smoothing,
         )
     storage = input.untyped_storage().data_ptr()
-    if input.requires_grad and any(held.untyped_storage().data_ptr() == storage for held in _loss_arguments.get()):
-        # Logits already fp32 pass transformers' upcast as they are, and the model returns them after the loss. With
-        # no gradient the kernel only zeroes the rows labeled -100, which the loss metrics mask.
+    if any(held.untyped_storage().data_ptr() == storage for held in _loss_arguments.get()):
+        # Logits already fp32 pass transformers' upcast as they are, and the model returns them after the loss. The
+        # kernel writes its gradient into them, and zeros over the rows labeled -100 even when no gradient is needed.
         input = input.clone(memory_format=torch.contiguous_format)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
