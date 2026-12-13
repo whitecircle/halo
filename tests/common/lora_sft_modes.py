@@ -67,6 +67,7 @@ MODELS = {
 }
 # ``dp_stock_experts`` leaves a MoE's experts on the stock modules, the one MoE shape QLoRA loads under.
 MODES = {
+    "tp": {"tp_size": 2},
     "ep": {"ep_size": 2},
     "ep_cp": {"ep_size": 2, "cp_size": 2},
     "etp": {"ep_size": 1, "expert_tp_size": 2},
@@ -128,16 +129,29 @@ def _adapter_restore_checks(trainer, save_dir: str) -> dict[str, bool]:
     with torch.no_grad():
         for _, param in adapter_param_items(peft_model):
             param.zero_()
-    restore_adapters(save_dir, trainer.model, is_cp_mode=trainer.parallelism_config.is_cp_mode)
+    if trainer.parallelism_config.is_tp_mode:
+        trainer._load_from_checkpoint(save_dir)
+    else:
+        restore_adapters(save_dir, trainer.model, is_cp_mode=trainer.parallelism_config.is_cp_mode)
     restored = {portable_adapter_key(name): t for name, t in snapshot_adapters(peft_model, expert_lora=False).items()}
     saved = load_file(os.path.join(save_dir, ADAPTER_SAFETENSORS_FILE))
     covered = bool(saved) and restored.keys() == saved.keys()
     log(f"  Restored {len(restored)} live adapters from {len(saved)} saved tensors")
-    return {
+    checks = {
         "restore_covers_saved_keys": covered,
         "restored_equal_saved": covered and all(torch.equal(restored[k].to(saved[k].dtype), saved[k]) for k in saved),
         "restored_nonzero": any(bool(tensor.abs().amax() > 0) for tensor in restored.values()),
     }
+    if trainer.parallelism_config.is_tp_mode:
+        with torch.no_grad():
+            for _, param in adapter_param_items(peft_model):
+                param.zero_()
+        trainer._load_from_checkpoint(save_dir, for_best_model=True)
+        best = {portable_adapter_key(name): t for name, t in snapshot_adapters(peft_model, expert_lora=False).items()}
+        checks["best_model_restored_equal_saved"] = best.keys() == saved.keys() and all(
+            torch.equal(best[key].to(saved[key].dtype), saved[key]) for key in saved
+        )
+    return checks
 
 
 def _params4bit_checks(model) -> dict[str, bool]:
@@ -202,10 +216,14 @@ def run_lora_sft(
     convergence: bool = False,
     save_reload: bool = False,
     resume: bool = False,
+    tp_size: int | None = None,
 ) -> dict:
     """Train ``model`` under ``mode`` with LoRA and return the harness result; ``convergence``, ``save_reload`` and
     ``resume`` add their checks."""
     spec = MODELS[model]
+    if tp_size is not None and mode != "tp":
+        raise ValueError("tp_size override is only for the dedicated TP lifecycle row")
+    axes = {**MODES[mode], **({"tp_size": tp_size} if tp_size is not None else {})}
     save_dir = os.path.join(shared_output_dir(ctx), "adapter") if save_reload else None
     suite = SFTSuite(
         model_name=spec.name,
@@ -218,7 +236,7 @@ def run_lora_sft(
         use_liger_kernel=not qlora,
     )
     sft_mode = SFTMode(
-        MODES[mode],
+        axes,
         attn_implementation=attn,
         adapters={"mode": "qlora" if qlora else "lora", "lora_target_modules": list(spec.lora_target_modules)},
         before_train=partial(
@@ -231,6 +249,6 @@ def run_lora_sft(
         ),
     )
     checks = {}
-    if qlora and MODES[mode].get("use_grouped_gemm") is False:
+    if qlora and axes.get("use_grouped_gemm") is False:
         checks |= qlora_grouped_gemm_refusal(spec.name, spec.attn_implementation)
     return {"checks": checks | run_sft_mode(ctx, suite, mode, sft_mode, load_suite_tokenizer(ctx, spec.name))}

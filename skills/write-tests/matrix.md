@@ -30,7 +30,7 @@ invariants); every refused one a rejection test (must raise). The cells live onc
 | PP + TP, PP + CP (`pp_size>1` with either) | raises at the allowlist — a per-backward all-reduce hook the schedule disables re-reduces accumulated history (TP); CP-scaled gradients with no error (CP) |
 | PP + EP + TP, PP + EP + CP, PP + EP + ETP (all three `>1`) | raises — outside the allowlist; FSDP mesh conflict (TP), CP-scaled expert gradients (CP), the expert-TP reduce cannot be deferred past the combine (ETP) |
 | QLoRA + EP | raises |
-| LoRA/PEFT + TP (`tp_size>1`), native EP expert LoRA included | raises at trainer construction — `reject_lora_under_tp` |
+| LoRA/PEFT + TP (`tp_size>1`) outside dense pure-TP SFT with DP=1; native EP expert LoRA included | raises at trainer construction — `reject_lora_under_tp` |
 | Multi-group >2-rank EP on one NVLink domain (`ep_size>2` with `nvlink_domain_size > ep_group_size`) | raises at config time (`_reject_single_domain_multigroup_ep`) — a CPU config test is enough |
 | `SUPPORTS_CP = False` trainer with `cp_size>1`, a `PP_REFUSAL` trainer with `pp_size>1` | rejects in `parallelism_config_from_args`, and at trainer `__init__` for a hand-built config |
 

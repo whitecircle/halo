@@ -12,6 +12,7 @@ import pytest
 import torch
 from trl import GRPOTrainer
 
+import halo.trainers.grpo.logprob_scoring as logprob_scoring
 import halo.trainers.grpo.online as online_module
 import halo.trainers.grpo.rounds.packed_rounds as packed_rounds
 from halo.diagnostics.phase_timers import PhaseTimers
@@ -136,11 +137,21 @@ def test_the_loss_forward_runs_the_slots_the_old_pass_binned(monkeypatch):
 
     monkeypatch.setattr(packed_rounds, "plan_round_microbatches", recording)
     calls = _counting_impl(monkeypatch)
+    carried = []
+    build_packed_rows = logprob_scoring.build_packed_rows
+
+    def counting_rows(input_ids, *args):
+        carried.append(input_ids.size(0))
+        return build_packed_rows(input_ids, *args)
+
+    monkeypatch.setattr(logprob_scoring, "build_packed_rows", counting_rows)
     train_online_window(_online_host(packed=True), _round())
     (plan,) = plans
     old_pass, loss_forward = calls[: plan.num_bins], calls[plan.num_bins :]
     assert sorted(old_pass) == sorted(plan.bin_sizes)
     assert loss_forward == [plan.rows_per_bin] * plan.num_bins, "one packed call per real slot, no-op slots run none"
+    assert len(set(plan.bin_sizes)) > 1, "bins of one size never show a slot's filler rows"
+    assert carried[plan.num_bins :] == plan.bin_sizes, "the backbone carries a slot's bin and none of its filler rows"
     assert plan.num_bins < _SLOTS
 
 
@@ -199,7 +210,7 @@ def _configured(trainer_cls, **overrides):
     host.model = tiny_llama(_VOCAB, 0)
     host.model.config._attn_implementation = "flash_attention_2"
     host.accelerator = single_process_accelerator()
-    host.parallelism_config = types.SimpleNamespace(ep_size=1, requires_rdma=False)
+    host.parallelism_config = types.SimpleNamespace(ep_size=1, requires_rdma=False, moe_backend="deepep")
     for name, value in overrides.items():
         setattr(host, name, value)
     return host

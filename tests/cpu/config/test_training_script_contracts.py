@@ -275,12 +275,12 @@ def test_sft_holds_the_preprocessed_rows_to_the_template_the_trainer_exports():
     checked = {kw.arg: kw.value for kw in check.keywords}.get("run_processing_class")
     assert isinstance(checked, ast.Name), "sft.py must pass the run's processing class as run_processing_class"
     checker = next(name for name, node in functions.items() if _named_calls(node, "verify_preprocessed_dataset"))
-    (trainer,) = _named_calls(functions["main"], "DistributedSFTTrainer")
+    (trainer,) = _named_calls(functions["build_trainer"], "DistributedSFTTrainer")
     exported = {kw.arg: kw.value for kw in trainer.keywords}["processing_class"].id
     for path in ("_prepare_text_data", "_prepare_vlm_data"):
         (inner,) = _named_calls(functions[path], checker)
         path_param = _passed_name(inner, functions[checker], checked.id)
-        (outer,) = _named_calls(functions["main"], path)
+        (outer,) = _named_calls(functions["build_trainer"], path)
         assert path_param is not None and _passed_name(outer, functions[path], path_param) == exported, (
             f"sft.py {path} checks another object than the processing_class the trainer exports"
         )
@@ -314,7 +314,7 @@ def test_sft_resolves_every_terminator_set_with_the_models_generation_config():
         len(call.args) == 3 and getattr(call.args[2], "id", None) == "generation_config" for call in calls
     ), "every resolve_eos_token_ids call in sft.py must pass the run's generation_config"
     for path in ("_prepare_text_data", "_prepare_vlm_data"):
-        (outer,) = _named_calls(functions["main"], path)
+        (outer,) = _named_calls(functions["build_trainer"], path)
         passed = _passed_value(outer, functions[path], "generation_config")
         assert passed is not None and ast.unparse(passed) == "model.generation_config", (
             f"sft.py main passes {path} another generation config than the model's"

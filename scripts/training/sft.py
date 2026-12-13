@@ -291,11 +291,9 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
-def main():
-    args, sft_config, model_config, dist_args = parse_script_args(
-        SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
-    )
-
+def build_trainer(args, sft_config, model_config, dist_args):
+    """COLLECTIVE: ``(trainer, context, is_vlm)`` of an SFT run from its parsed arguments: the refusals, the policy
+    load, the data preparation and the trainer, which wraps the model for its parallelism mode as it is built."""
     reject_unsupported_sft_data_options(sft_config, dist_args)
     token_run = args.token_sources is not None
     if token_run:
@@ -534,6 +532,14 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    return trainer, context, is_vlm
+
+
+def main():
+    args, sft_config, model_config, dist_args = parse_script_args(
+        SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
+    )
+    trainer, context, is_vlm = build_trainer(args, sft_config, model_config, dist_args)
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

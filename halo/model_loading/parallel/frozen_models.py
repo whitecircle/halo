@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 @dataclasses.dataclass(frozen=True)
 class ReferenceAlternatives:
-    """A caller's ways around a frozen reference; ``peft`` only where an adapter can train, as TP refuses LoRA."""
+    """Ways around a frozen reference; TP preference trainers still refuse LoRA."""
 
     always: str
     peft: str | None = None

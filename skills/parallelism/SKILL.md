@@ -105,7 +105,7 @@ On two 8-GPU nodes (world 16, domain 8) `pp_size=2` gives `dp_size` 8, `pp_size=
   [Trainer Compatibility](../../agent-docs/reference/trainer-architecture.md#trainer-compatibility).
 - HSDP or an FSDP shaping knob outside its modes —
   [Data Parallelism → Limitations](../../agent-docs/parallelism/data-parallelism.md#limitations).
-- LoRA with TP, expert LoRA with ETP, offline GRPO adapters under CP —
+- LoRA with TP outside dense pure-TP SFT at DP=1, expert LoRA with ETP, offline GRPO adapters under CP —
   [TP](../../agent-docs/parallelism/tensor-parallelism.md#limitations),
   [ETP](../../agent-docs/parallelism/expert-tensor-parallelism.md#limitations),
   [CP](../../agent-docs/parallelism/context-parallelism.md#limitations) limitations.

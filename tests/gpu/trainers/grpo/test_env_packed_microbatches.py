@@ -22,7 +22,16 @@ shuffle: no fp32 copy of an EP model):
 6. the packed recompute replays each row its own engine routing, and the window's gradient forwards consume each armed
    mask whole.
 
-    torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_env_packed_microbatches.py [--moe]
+``--uneven`` gives rank 1 two real rows and dummy rows after them, so the ranks' bins hold different row counts and
+rank 1 has an empty one: every slot's view still has the world's widest bin of rows, which TRL gathers per row, while
+each rank forwards its bin's rows only, or one inert row.
+
+``--mok`` runs the MoE arm on ``moe_backend: mok`` at ``ep_size = 4``, its buffers sized to the bin budget. Under
+``--uneven`` the odd ranks hold two rows that each fill those buffers, in slots as wide as the even ranks' 14-row bin:
+forwarded with its slot's filler rows, either would pass the buffers and MoK would raise.
+
+    torchrun --nproc_per_node=2 tests/gpu/trainers/grpo/test_env_packed_microbatches.py [--moe] [--uneven]
+    torchrun --nproc_per_node=4 tests/gpu/trainers/grpo/test_env_packed_microbatches.py --moe --uneven --mok
 """
 
 import argparse
@@ -37,7 +46,8 @@ from halo.model_loading.parallel.loader import load_distributed_model
 from halo.trainers.grpo.environmental.routing_replay import build_routing_replay_injector
 from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY
 from halo.trainers.grpo.rounds.microbatch_plan import agree_microbatch_geometry
-from tests.common.harness import gpu_test_main, record_check
+from halo.trainers.grpo.rounds.packed_rules import resolve_dispatch_ceiling
+from tests.common.harness import gpu_test_main, record_check, skip_unless_mok
 from tests.common.length_deal import (
     PACKED_DENSE_BUDGET,
     PACKED_DENSE_ROW_TOKENS,
@@ -53,7 +63,7 @@ from tests.common.length_deal import (
 from tests.common.models import QWEN3_0_6B
 from tests.common.packed_grad_floor import build_fp32_reference, judge_packed_grads
 from tests.common.rank_log import log, log_all
-from tests.common.rank_rounds import reversed_order_round
+from tests.common.rank_rounds import reversed_order_round, short_rank_round
 from tests.common.routing import (
     check_flips_are_near_ties,
     dense_rows,
@@ -72,16 +82,34 @@ ROW_MEAN_LOSS = "grpo"
 LOGP_MEAN_ABS_MAX = 1e-2
 MOE_FAMILY, MOE_WORDS, MOE_SEED = "qwen3_moe", 500, 0
 MOE_ROW_TOKENS, MOE_BUDGET = PACKED_MOE_ROW_TOKENS, PACKED_MOE_BUDGET
+# MoK takes experts in multiples of 256 and pads every forward to the budget: two rows that fill it, and 14 that share
+# one bin.
+MOK_OVERRIDES = {"moe_intermediate_size": 256, "max_position_embeddings": MOE_BUDGET}
+MOK_ROW_TOKENS = [64 + 4 * i for i in range(ROWS - 2)] + [MOE_BUDGET] * 2
 
 _PARSER = argparse.ArgumentParser(description=__doc__)
 _PARSER.add_argument("--moe", action="store_true", help="the EP-2 MoE arm under routing replay")
+_PARSER.add_argument("--uneven", action="store_true", help="rank 1 holds fewer real rows than the world has bins")
+_PARSER.add_argument("--mok", action="store_true", help="the MoE arm on moe_backend: mok at EP 4")
 ARGS = _PARSER.parse_args()
+UNEVEN_REAL_ROWS = 2
 
 
-def _plan(batch: dict, budget: int):
+def _round(ctx, row_tokens: list[int], vocab: int) -> tuple[dict, int]:
+    """``(round, real rows)``; the rows after the real ones are dummy rows, which hold no bin."""
+    if ARGS.uneven:
+        return short_rank_round(ctx, row_tokens, vocab, UNEVEN_REAL_ROWS)
+    return reversed_order_round(ctx, row_tokens, vocab), ROWS
+
+
+def _plan(batch: dict, budget: int, real_rows: int, ceiling: int | None = None):
     """COLLECTIVE."""
     lengths = (batch["prompt_mask"].sum(1) + batch["completion_mask"].sum(1)).clamp(min=2).tolist()
-    return agree_microbatch_geometry(lengths, budget, slots=SLOTS, ceiling=None, round_rows=ROWS)
+    plan = agree_microbatch_geometry(lengths[:real_rows], budget, slots=SLOTS, ceiling=ceiling, round_rows=ROWS)
+    if ARGS.uneven:
+        assert min(plan.bin_sizes) < plan.rows_per_bin, "every bin is the widest: no slot holds a filler row"
+        assert (0 in plan.bin_sizes) == (real_rows < plan.num_bins), "the short rank should hold an empty bin"
+    return plan
 
 
 def _window(model, batch: dict, *, plan=None, seed: int = SHUFFLE_SEED, scaled: bool = True, loss_type: str = "dapo"):
@@ -94,9 +122,8 @@ def _window(model, batch: dict, *, plan=None, seed: int = SHUFFLE_SEED, scaled: 
     return train_window(host, batch, plan, seed)
 
 
-def _check_window(model, reference_model, batch: dict, budget: int, checks: dict, metrics: dict) -> None:
+def _check_window(model, reference_model, batch: dict, plan, checks: dict, metrics: dict) -> None:
     """``reference_model`` is the fp32 copy the gradient floor is measured against, or ``None`` (the MoE arm)."""
-    plan = _plan(batch, budget)
     assert 1 < plan.num_bins < SLOTS, f"the budget should leave both bins and no-op slots, got {plan.num_bins}"
     loss_s, grads_s = _window(model, batch)
     loss_f, grads_f = _window(model, batch, seed=FLOOR_SEED)
@@ -144,12 +171,12 @@ def run_dense(ctx) -> dict:
         model, ctx.world_size, compute_dtype=torch.bfloat16, fp32_reduce=True, reshard_after_forward=True
     )
     model.train()
-    batch = reversed_order_round(ctx, ROW_TOKENS, DENSE_VOCAB)
+    batch, real_rows = _round(ctx, ROW_TOKENS, DENSE_VOCAB)
     ids, mask, keep = stacked(batch)
     checks, metrics = {}, {}
+    plan = _plan(batch, BUDGET, real_rows)
 
     def recompute_matches_per_row():
-        plan = _plan(batch, BUDGET)
         order = torch.tensor(plan.order, device=ctx.device)
         host = packed_host(model, slots=SLOTS, accelerator=world_accelerator())
         host.use_liger_kernel = False
@@ -165,33 +192,45 @@ def run_dense(ctx) -> dict:
         assert diff <= LOGP_MEAN_ABS_MAX, f"packed recompute strays {diff:.3e} nats from the per-row one"
 
     record_check(checks, "recompute_matches_per_row", recompute_matches_per_row)
-    _check_window(model, reference_model, batch, BUDGET, checks, metrics)
+    _check_window(model, reference_model, batch, plan, checks, metrics)
     return {"checks": checks, "metrics": metrics}
 
 
 def _load_moe_policy(ctx):
     tokenizer = word_level_tokenizer([f"w{i}" for i in range(MOE_WORDS)])
     family = TINY_MOE_FAMILIES[MOE_FAMILY]
-    checkpoint = shared_tiny_family_checkpoint(ctx, family, "packed_microbatch_qwen3_moe", tokenizer, MOE_SEED)
+    checkpoint = shared_tiny_family_checkpoint(
+        ctx,
+        family,
+        "packed_microbatch_qwen3_moe" + ("_mok" if ARGS.mok else ""),
+        tokenizer,
+        MOE_SEED,
+        overrides=MOK_OVERRIDES if ARGS.mok else None,
+    )
+    mok = {"moe_backend": "mok", "ep_rows_per_device": 1, "ep_declared_max_length": MOE_BUDGET} if ARGS.mok else {}
+    pc = ParallelismConfig(ep_size=ctx.world_size, **mok)
     model, _ = load_distributed_model(
         checkpoint,
-        ParallelismConfig(ep_size=ctx.world_size),
+        pc,
         torch.bfloat16,
         trust_remote_code=False,
         attn_implementation=ATTN,
     )
     ep_params = [param for _, layer in named_ep_layers(model) for param in layer.parameters()]
     apply_fsdp2_for_dp(model, ctx.world_size, compute_dtype=torch.bfloat16, fp32_reduce=True, ignored_params=ep_params)
-    return model.train(), len(tokenizer)
+    return model.train(), len(tokenizer), resolve_dispatch_ceiling(pc)
 
 
 def run_moe(ctx) -> dict:
-    model, vocab = _load_moe_policy(ctx)
+    model, vocab, ceiling = _load_moe_policy(ctx)
     injector = build_routing_replay_injector(model)
-    batch = reversed_order_round(ctx, MOE_ROW_TOKENS, vocab)
+    batch, real_rows = _round(ctx, MOK_ROW_TOKENS if ARGS.mok else MOE_ROW_TOKENS, vocab)
     ids, mask, keep = stacked(batch)
     checks, metrics = {}, {}
-    plan = _plan(batch, MOE_BUDGET)
+    plan = _plan(batch, MOE_BUDGET, real_rows, ceiling)
+    if ARGS.mok and ARGS.uneven and ctx.rank % 2:
+        tokens = [int(mask[list(rows)].sum()) for rows in plan.bins]
+        assert max(tokens) == ceiling and plan.rows_per_bin > 1, "no slot would pass MoK's buffers with its filler"
     order = torch.tensor(plan.order, device=ctx.device)
     log(f"  {MOE_FAMILY}: {plan.num_bins} bins of up to {plan.rows_per_bin} rows, {injector.num_ep_layers} EP layers")
 
@@ -229,6 +268,8 @@ def run_moe(ctx) -> dict:
             margins[..., layer_index][real[..., layer_index]] = router_margins(torch.cat(chunks), injector.top_k).to(
                 plain.device
             )
+        # Dummy rows hold no bin, so the packed pass captures no routing for them.
+        plain, captured, misrouted, margins = (rows[:real_rows] for rows in (plain, captured, misrouted, margins))
         stats = check_flips_are_near_ties(captured, plain, margins)
         metrics.update({f"r2_{key}": value for key, value in stats.items()})
         try:
@@ -265,14 +306,22 @@ def run_moe(ctx) -> dict:
 
     record_check(checks, "r2_capture_follows_each_row", r2_capture_follows_each_row)
     record_check(checks, "r3_replay_is_consumed_whole", r3_recompute_and_loss_forwards_consume_the_armed_masks)
-    _check_window(model, None, batch, MOE_BUDGET, checks, metrics)
+    _check_window(model, None, batch, plan, checks, metrics)
     return {"checks": checks, "metrics": metrics}
 
 
-@gpu_test_main(exact_world_size=2, prefix="env_packed_microbatches_moe" if ARGS.moe else "env_packed_microbatches")
+@gpu_test_main(
+    exact_world_size=4 if ARGS.mok else 2,
+    prefix="env_packed_microbatches"
+    + ("_moe" if ARGS.moe else "")
+    + ("_uneven" if ARGS.uneven else "")
+    + ("_mok" if ARGS.mok else ""),
+)
 def run(ctx) -> dict:
     return run_moe(ctx) if ARGS.moe else run_dense(ctx)
 
 
 if __name__ == "__main__":
+    if ARGS.mok:
+        skip_unless_mok()
     run()
