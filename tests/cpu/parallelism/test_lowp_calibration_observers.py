@@ -416,6 +416,14 @@ def test_a_split_without_token_ids_is_refused_where_every_rank_draws():
         select_calibration_rows(raw_images, 1, seed=0)
 
 
+def test_a_split_carrying_images_is_refused_where_every_rank_draws():
+    """A pre-processed image split carries its token ids, which two splits of other images with the same text share."""
+    baked_images = Dataset.from_dict({"input_ids": [[1, 2], [1, 2]], "pixel_values": [b"\x00", b"\x01"]})
+    assert rows_fingerprint(baked_images) == rows_fingerprint(baked_images.select([1, 0]))
+    with pytest.raises(ValueError, match=r"carries images \(\['pixel_values'\]\).*Calibrate on a text dataset"):
+        select_calibration_rows(baked_images, 1, seed=0)
+
+
 def test_the_fingerprint_follows_the_rows_and_their_boundaries():
     dataset = _rows()
     fingerprint, tokens = rows_fingerprint(dataset)

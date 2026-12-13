@@ -23,6 +23,7 @@ from halo.checkpoint.tools.lowp_calibration import (
 )
 from halo.config_validation import reject_non_default_args
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks
+from halo.data.vlm_detection import carried_image_columns
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.lowp.calibration import InputStatistics
 from halo.kernels.lowp.linear import LowPrecisionLinear
@@ -225,7 +226,7 @@ def observed_inputs(model: nn.Module) -> Iterator[ObservedInputs]:
 
 def select_calibration_rows(dataset, rows: int, seed: int):
     """``rows`` rows of ``dataset`` drawn without replacement under ``seed``, the same on every rank. A split without
-    token ids raises, since :func:`rows_fingerprint` reads them."""
+    token ids raises, since :func:`rows_fingerprint` reads them, and so does one carrying images, which it does not."""
     if not hasattr(dataset, "select") or not hasattr(dataset, "__len__"):
         raise TypeError(
             f"The calibration rows are drawn from a sized, indexable {CALIBRATION_SPLIT} split, and this run's is a "
@@ -236,6 +237,13 @@ def select_calibration_rows(dataset, rows: int, seed: int):
             f"The calibration rows are fingerprinted by their input_ids, and this run's {CALIBRATION_SPLIT} split "
             f"holds none (columns {sorted(dataset.column_names)}): the collator renders and tokenizes raw image rows "
             f"batch by batch. Calibrate on a text dataset, whose rows are tokenized before the pass draws them."
+        )
+    images = sorted(carried_image_columns(dataset))
+    if images:
+        raise ValueError(
+            f"The calibration rows are fingerprinted by their input_ids alone, and this run's {CALIBRATION_SPLIT} "
+            f"split carries images ({images}): a baseline over other images with the same text would compare as the "
+            f"same rows. Calibrate on a text dataset."
         )
     if rows > len(dataset):
         raise ValueError(
