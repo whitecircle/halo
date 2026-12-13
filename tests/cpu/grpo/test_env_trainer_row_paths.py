@@ -31,7 +31,7 @@ _END_TOKEN = 1000
 _REASONING_CLOSE = 77
 
 
-def _flat_render(msgs, add_generation_prompt, _template_kwargs, include_thinking=True):
+def _flat_render(msgs, add_generation_prompt, _template_kwargs, include_thinking=True, turns_follow=False):
     """A prefix-monotone template the span locator anchors by construction, so the whole-trajectory path runs."""
     ids = []
     for m in msgs:

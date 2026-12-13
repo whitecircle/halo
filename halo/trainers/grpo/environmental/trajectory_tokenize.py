@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import torch
 
-from halo.data.chat_render import resolve_template_conversation
+from halo.data.chat_render import render_chat_template
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import (
     CONTEXT_OVERFLOW_KEY,
@@ -263,8 +263,12 @@ class TrajectoryTokenizeMixin:
             return self._masked_trajectory_tensors()
         template_kwargs = self._template_kwargs(result.trajectory)
 
-        def _render(msgs: Sequence, add_generation_prompt: bool, include_thinking: bool) -> list[int]:
-            return self._render_messages_to_ids(msgs, add_generation_prompt, template_kwargs, include_thinking)
+        def _render(
+            msgs: Sequence, add_generation_prompt: bool, include_thinking: bool, turns_follow: bool
+        ) -> list[int]:
+            return self._render_messages_to_ids(
+                msgs, add_generation_prompt, template_kwargs, include_thinking, turns_follow=turns_follow
+            )
 
         try:
             spans = locate_assistant_spans(_render, messages, first_assistant_idx)
@@ -314,17 +318,19 @@ class TrajectoryTokenizeMixin:
         add_generation_prompt: bool,
         template_kwargs: dict,
         include_thinking: bool = True,
+        *,
+        turns_follow: bool = False,
     ) -> list[int]:
-        """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT. A stored
-        call's wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
+        """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT; under
+        ``turns_follow`` a template that reads it renders the turns as a prefix that more turns follow. A stored call's
+        wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
         conversation = [m.to_dict(include_thinking=include_thinking) for m in msgs]
-        text = self.processing_class.apply_chat_template(
-            resolve_template_conversation(
-                self.processing_class, conversation, with_tools=self._tools_schema is not None
-            ),
-            tools=self._tools_schema,
-            tokenize=False,
+        text = render_chat_template(
+            self.processing_class,
+            conversation,
             add_generation_prompt=add_generation_prompt,
+            turns_follow=turns_follow,
+            tools=self._tools_schema,
             **template_kwargs,
         )
         # _tokenizer, not processing_class: a VLM processor's __call__ takes images positionally.

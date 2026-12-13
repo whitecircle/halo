@@ -417,8 +417,8 @@ def test_unlocatable_turn_span_is_reported_not_guessed(caplog):
     stub, messages, _ = _case(QWEN3_0_6B, "tool")
     real_render = stub._render_messages_to_ids
 
-    def _unanchorable(msgs, add_generation_prompt, template_kwargs, include_thinking=True):
-        ids = real_render(msgs, add_generation_prompt, template_kwargs, include_thinking)
+    def _unanchorable(msgs, add_generation_prompt, template_kwargs, include_thinking=True, **kwargs):
+        ids = real_render(msgs, add_generation_prompt, template_kwargs, include_thinking, **kwargs)
         # Full render untouched; every probe render gets a token prepended, so nothing anchors.
         return ids if len(msgs) == len(messages) and not add_generation_prompt else [0, *ids]
 
@@ -469,9 +469,9 @@ def test_every_render_path_restates_the_level_the_episode_ran_under():
     stub, messages, _ = _case(QWEN3_0_6B, "chat")
     render, seen = stub._render_messages_to_ids, []
 
-    def _recording(msgs, add_generation_prompt, template_kwargs, include_thinking=True):
+    def _recording(msgs, add_generation_prompt, template_kwargs, include_thinking=True, **kwargs):
         seen.append(dict(template_kwargs))
-        return render(msgs, add_generation_prompt, template_kwargs, include_thinking)
+        return render(msgs, add_generation_prompt, template_kwargs, include_thinking, **kwargs)
 
     stub._render_messages_to_ids = _recording
     expected = rollout_template_kwargs({}, "high")

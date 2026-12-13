@@ -5,12 +5,12 @@ it, for a single turn, a system prompt, a multi-turn history, a tool round, a to
 beside it and an image row, with thinking off and no turn carrying reasoning, and with thinking on and every turn
 carrying its reasoning. With thinking off, the one render of a whole row starts with every one of its turns' generation
 prompts too, and under every switch a last turn without reasoning after a tool reply renders after its generation
-prompt, and a preference prompt ending in such a turn renders it as history, as Halo splits it and as TRL's KTO
-tokenizes it, the replies after it trained after the served prompt. ``gemma4-chat.jinja`` is the hub template it was
-cut from, byte for byte with thinking on but for that last turn, which opens with the closed thought channel, and with
-thinking off the closed channel opens every model turn the hub leaves without one; either way it keeps open the model
-turn the hub closes before a generation prompt that continues it, and closes a Gemma-native turn holding its tool
-responses and an answer, as the hub does."""
+prompt, also where its call's reply ends the row, and a preference prompt ending in such a turn renders it as history,
+as Halo splits it and as TRL's KTO tokenizes it, the replies after it trained after the served prompt.
+``gemma4-chat.jinja`` is the hub template it was cut from, byte for byte with thinking on but for that last turn, which
+opens with the closed thought channel, and with thinking off the closed channel opens every model turn the hub leaves
+without one; either way it keeps open the model turn the hub closes before a generation prompt that continues it, and
+closes a Gemma-native turn holding its tool responses and an answer, as the hub does."""
 
 import copy
 import functools
@@ -50,6 +50,8 @@ CALL = {"id": "call_0", "type": "function", "function": {"name": "get_weather", 
 SECOND_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}
 REPLY = {"role": "tool", "tool_call_id": "call_0", "name": "get_weather", "content": "SUNNY"}
 SECOND_REPLY = {**REPLY, "tool_call_id": "call_1", "content": "RAINY"}
+THIRD_CALL = {"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Oslo"}}}
+THIRD_REPLY = {**REPLY, "tool_call_id": "call_2", "content": "SNOWY"}
 CALL_TEXT = "Let me look it up."
 SHAPES = ("single", "system", "multi-turn", "tool-round", "tool-round-in-history", "text-beside-call", "image")
 # Gemma's native form, a model turn holding its own tool responses and the answer to them, which only the chat template
@@ -214,10 +216,39 @@ def test_an_unreasoned_last_turn_after_a_tool_reply_renders_after_its_generation
     )
 
 
+# Rows ending on the reply to their last call, which carries no reasoning and follows the reply to one earlier call or
+# to two.
+ENDING_ON_A_REPLY = {
+    "two-calls": [*UNREASONED_AFTER_REPLY["call"], SECOND_REPLY],
+    "three-calls": [
+        *UNREASONED_AFTER_REPLY["call"],
+        SECOND_REPLY,
+        _reply("", False, tool_calls=[THIRD_CALL]),
+        THIRD_REPLY,
+    ],
+}
+
+
+@pytest.mark.parametrize("switch", SWITCHES)
+@pytest.mark.parametrize("row", sorted(ENDING_ON_A_REPLY))
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda path: path.name)
+def test_a_row_ending_on_the_last_calls_reply_trains_that_call_after_its_generation_prompt(path, row, switch):
+    """The reply follows the call, but no assistant turn does, so the call is still the row's last trained turn; an
+    earlier call renders as the history its generation prompt holds."""
+    template = path.read_text()
+    variables, _ = _mode(template, switch)
+    messages = ENDING_ON_A_REPLY[row]
+    render = functools.partial(render_template, template, bos_token="<bos>", tools=TOOLS, **variables)
+    prompt = render(messages[:-2], add_generation_prompt=True)
+    assert render(messages).startswith(prompt), (
+        f"{path.name}: the row trains its last call after a prefix other than {prompt[-60:]!r}"
+    )
+
+
 @pytest.mark.parametrize("row", sorted(UNREASONED_AFTER_REPLY))
 def test_with_thinking_on_the_chat_template_adds_the_closed_channel_to_that_last_turn_alone(row):
-    """The same turn followed by its reply or a user turn sits in history and renders as the hub's, so a served prompt
-    holds no empty block."""
+    """The same turn followed by its reply and a generation prompt, or by a user turn, sits in history and renders as
+    the hub's, so a served prompt holds no empty block."""
     hub = stock_template(GEMMA4_26B_A4B, revision=HUB_REVISION)
     ours = CHAT_TEMPLATE.read_text()
     kwargs = {"bos_token": "<bos>", "tools": TOOLS, "enable_thinking": True}

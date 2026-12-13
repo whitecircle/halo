@@ -647,8 +647,8 @@ def _render_trainer():
     trainer._tokenizer = type("T", (), {"name_or_path": "fake"})()
     trainer.eos_token_id = 2
     trainer.pad_token_id = 0
-    trainer._render_messages_to_ids = lambda msgs, agp, _kwargs, include_thinking=True: _flat_render(
-        msgs, agp, include_thinking
+    trainer._render_messages_to_ids = (
+        lambda msgs, agp, _kwargs, include_thinking=True, turns_follow=False: _flat_render(msgs, agp, include_thinking)
     )
     return trainer
 
