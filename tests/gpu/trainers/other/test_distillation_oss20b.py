@@ -5,7 +5,8 @@
 At step 1 teacher and student compute one function, so the KL is zero up to kernel noise, and a mis-combined expert or
 mis-sharded projection shows far above it. Both keep pretrained sinks live: neutralized, the model is far off its
 trained function, and the same noise reaches half a nat per token. After training, the last batch scores alike on both
-loss paths.
+loss paths. ``--cached`` trains from a cache of the teacher's sampled targets instead, and pins step 1's loss to the
+unsharded checkpoint scoring the same batch against them.
 """
 
 import argparse
@@ -15,24 +16,29 @@ import random
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 from datasets import Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorForLanguageModeling
 
 import scripts.training.distillation.teacher_distill as teacher_distill
 from halo.configs.distillation import TeacherDistillationConfig
+from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_policy
 from halo.models.attention.selection import effective_attn_implementation
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from tests.common.checkpoint_io import loading_problems
-from tests.common.distributed import ensure_model_downloaded, shared_output_dir
+from tests.common.distributed import ensure_model_downloaded, shared_output_dir, world_mean
 from tests.common.dp_layout import dp_layout_checks, probe_forward
 from tests.common.harness import gpu_test_main
 from tests.common.models import GPT_OSS_20B
 from tests.common.parallel_shape import parallel_shape_checks
 from tests.common.rank_log import log
+from tests.common.teacher_target_cache import dense_teacher_targets, sampled_kl_per_token, write_teacher_target_cache
+from tests.common.tolerances import TOL
 from tests.common.training_checks import step_losses
 
 MODEL_NAME = GPT_OSS_20B
@@ -52,6 +58,10 @@ KL_MOVED_MIN = 0.05
 # The two paths differ only in the head GEMM's shape and the chunked reduction order: they agree to six digits on
 # every mode, so this leaves about two orders of margin.
 LOSS_PATHS_REL_TOL = 1e-4
+# Draws per supervised position in the cached targets.
+NUM_TARGET_SAMPLES = 32
+# The parallel student before its first update vs the unsharded checkpoint, each term apart.
+CACHED_STEP1_ABS_TOL = TOL.parallel_vs_baseline_loss_abs
 # Live and frozen, on both models.
 RESET_SINKS = False
 # Resolved per GPU at run time (:func:`sink_carrying_attention`).
@@ -72,7 +82,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--mode", choices=sorted(MODES), required=True)
 parser.add_argument("--gpus-per-node", type=int, default=0, help="simulated NVLink domain width (0: the launch's)")
 parser.add_argument("--chunked", action="store_true", help="use_chunked_distillation_loss: no [tokens, vocab] logits")
+parser.add_argument("--cached", action="store_true", help="train from cached sampled teacher targets, no teacher")
 ARGS = parser.parse_args()
+if ARGS.cached and ARGS.chunked:
+    parser.error("--cached refuses --chunked: the chunked loss does not carry sparse targets")
 WORLD_SIZE, MODE_FIELDS, ATTN_IMPL = MODES[ARGS.mode]
 FIELDS = {**MODE_FIELDS, **({"gpus_per_node": ARGS.gpus_per_node} if ARGS.gpus_per_node else {})}
 
@@ -125,7 +138,53 @@ def load_teacher(config: TeacherDistillationConfig, attn_implementation: str, lo
     )
 
 
-@gpu_test_main(exact_world_size=WORLD_SIZE, prefix=f"distill_oss20b_{ARGS.mode}{'_chunked' if ARGS.chunked else ''}")
+def cached_step1_checks(reference, batch: dict, logged: dict, config, device) -> tuple[dict, dict]:
+    """COLLECTIVE: ``(checks, metrics)`` of step 1's logged loss and terms against ``reference``, the unsharded
+    checkpoint the student starts from, scoring the same batch against the same cached targets; each rank's batch
+    weighs one in the world mean the trainer logs."""
+    with torch.no_grad():
+        logits = (
+            reference(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], use_cache=False)
+            .logits[:, :-1]
+            .float()
+        )
+    labels = batch["labels"][:, 1:]
+    supervised = labels != LABEL_IGNORE_INDEX
+    targets = dense_teacher_targets(
+        batch["teacher_target_ids"], batch["teacher_target_counts"], NUM_TARGET_SAMPLES, logits.size(-1)
+    )
+    temperature, alpha = config.distill_temperature, config.distill_alpha
+    sft = float(F.cross_entropy(logits[supervised], labels[supervised]))
+
+    def kl_against(targets) -> float:
+        return float(sampled_kl_per_token(logits, targets, temperature)[supervised].mean())
+
+    kl = kl_against(targets)
+    expected = {"loss": alpha * kl + (1 - alpha) * sft, "distillation_loss": kl, "sft_loss": sft}
+    checks, metrics = {}, {}
+    for key, local in expected.items():
+        want, got = world_mean(local, device), logged.get(key)
+        metrics[f"step1_{key}"], metrics[f"step1_{key}_reference"] = (got if got is not None else math.nan), want
+        checks[f"step1_{key}_matches_the_unsharded_checkpoint"] = got is not None and abs(got - want) < (
+            CACHED_STEP1_ABS_TOL
+        )
+    controls = {
+        # Each position scored against the targets drawn for the one before it.
+        "targets_shifted_one_position": alpha * kl_against(targets.roll(1, dims=1)) + (1 - alpha) * sft,
+        # Draw counts taken as probabilities.
+        "counts_not_divided_by_n": alpha * kl_against(targets * NUM_TARGET_SAMPLES) + (1 - alpha) * sft,
+    }
+    for name, value in controls.items():
+        gap = abs(logged["loss"] - world_mean(value, device))
+        metrics[f"control_{name}_gap"] = gap
+        checks[f"control_{name}_breaks_the_pin"] = gap > TOL.control_min_loss_shift(CACHED_STEP1_ABS_TOL)
+    return checks, metrics
+
+
+@gpu_test_main(
+    exact_world_size=WORLD_SIZE,
+    prefix=f"distill_oss20b_{ARGS.mode}{'_chunked' if ARGS.chunked else ''}{'_cached' if ARGS.cached else ''}",
+)
 def run(ctx) -> dict:
     pc = ParallelismConfig(**FIELDS)
     attn_implementation = sink_carrying_attention(ATTN_IMPL)
@@ -170,31 +229,53 @@ def run(ctx) -> dict:
         distill_alpha=0.5,
         use_chunked_distillation_loss=ARGS.chunked,
     )
+    # Under --cached the scorer of the cache, then step 1's unsharded reference.
     teacher_model = load_teacher(config, attn_implementation, ctx.local_rank)
     teacher_function = (stamped_sinks_policy(teacher_model), effective_attn_implementation(teacher_model.config))
     student_function = (stamped_sinks_policy(student_model), effective_attn_implementation(student_model.config))
     log(f"teacher (sinks, attention) {teacher_function}; student {student_function}")
+    collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
+    cache = None
+    if ARGS.cached:
+        teacher_model.to(ctx.device).eval().requires_grad_(False)
+        cache = write_teacher_target_cache(
+            os.path.join(shared_output_dir(ctx), "teacher_targets"),
+            teacher_model,
+            tokenizer,
+            train_dataset,
+            collator,
+            config,
+            teacher_name=MODEL_NAME,
+            num_samples=NUM_TARGET_SAMPLES,
+            seed=SEED,
+        )
     trainer = DistributedTeacherDistillationTrainer(
         student_model=student_model,
-        teacher_model=teacher_model,
-        teacher_tokenizer=tokenizer,
+        teacher_model=None if ARGS.cached else teacher_model,
+        teacher_tokenizer=None if ARGS.cached else tokenizer,
+        teacher_targets=cache,
         args=config,
         train_dataset=train_dataset,
-        data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
+        data_collator=TeacherTargetsCollator(collator) if ARGS.cached else collator,
         processing_class=tokenizer,
         parallelism_config=pc,
     )
     ctx.on_teardown(trainer.cleanup_ep)
     checks = parallel_shape_checks(trainer.model, pc)
-    checks["teacher_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
+    if ARGS.cached:
+        checks["no_teacher_loaded"] = trainer.teacher_model is None
+    else:
+        checks["teacher_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
     expected_function = (SinksPolicy.LIVE, attn_implementation)
     checks["teacher_runs_the_student_sinks_and_kernel"] = teacher_function == student_function == expected_function
 
-    last_batch: dict = {}
+    batches: dict[str, dict] = {}
     real_compute_loss = trainer.compute_loss
 
     def recording_compute_loss(model, inputs, *args, **kwargs):
-        last_batch.update({k: v.detach().clone() for k, v in inputs.items() if torch.is_tensor(v)})
+        batch = {k: v.detach().clone() for k, v in inputs.items() if torch.is_tensor(v)}
+        batches.setdefault("first", batch)
+        batches["last"] = batch
         return real_compute_loss(model, inputs, *args, **kwargs)
 
     trainer.compute_loss = recording_compute_loss
@@ -206,19 +287,27 @@ def run(ctx) -> dict:
     checks["steps_completed"] = result.global_step == NUM_TRAIN_STEPS and len(losses) == NUM_TRAIN_STEPS
     checks["losses_finite"] = math.isfinite(result.training_loss) and all(map(math.isfinite, losses))
     checks["kl_logged_every_step"] = len(kl) == NUM_TRAIN_STEPS and all(map(math.isfinite, kl))
-    checks["step1_kl_is_the_identical_teacher_zero"] = bool(kl) and abs(kl[0]) < STEP1_KL_ATOL
-    checks["kl_moved_off_zero_as_the_student_trained"] = len(kl) > 1 and kl[-1] > max(kl[0], 0.0) + KL_MOVED_MIN
-    checks["teacher_still_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
-    path_losses = {}
-    with torch.no_grad():
-        for chunked in (False, True):
-            trainer.args.use_chunked_distillation_loss = chunked
-            path_losses[chunked] = float(trainer.compute_loss(trainer.model, dict(last_batch)))
-    trainer.args.use_chunked_distillation_loss = ARGS.chunked
-    log(f"last batch: full-logits loss {path_losses[False]:.6f}, chunked loss {path_losses[True]:.6f}")
-    checks["chunked_loss_matches_the_full_logits_loss"] = abs(path_losses[True] - path_losses[False]) < (
-        LOSS_PATHS_REL_TOL * max(1.0, abs(path_losses[False]))
-    )
+    metrics = {"step1_kl": kl[0] if kl else math.nan}
+    if ARGS.cached:
+        step1 = next(e for e in trainer.state.log_history if "loss" in e)
+        cached_checks, cached_metrics = cached_step1_checks(teacher_model, batches["first"], step1, config, ctx.device)
+        checks |= cached_checks
+        metrics |= cached_metrics
+        log(f"step 1 against the unsharded checkpoint: {cached_metrics}")
+    else:
+        checks["step1_kl_is_the_identical_teacher_zero"] = bool(kl) and abs(kl[0]) < STEP1_KL_ATOL
+        checks["kl_moved_off_zero_as_the_student_trained"] = len(kl) > 1 and kl[-1] > max(kl[0], 0.0) + KL_MOVED_MIN
+        checks["teacher_still_frozen"] = not any(p.requires_grad for p in trainer.teacher_model.parameters())
+        path_losses = {}
+        with torch.no_grad():
+            for chunked in (False, True):
+                trainer.args.use_chunked_distillation_loss = chunked
+                path_losses[chunked] = float(trainer.compute_loss(trainer.model, dict(batches["last"])))
+        trainer.args.use_chunked_distillation_loss = ARGS.chunked
+        log(f"last batch: full-logits loss {path_losses[False]:.6f}, chunked loss {path_losses[True]:.6f}")
+        checks["chunked_loss_matches_the_full_logits_loss"] = abs(path_losses[True] - path_losses[False]) < (
+            LOSS_PATHS_REL_TOL * max(1.0, abs(path_losses[False]))
+        )
     checks |= dp_layout_checks(
         trainer.model,
         FIELDS,
@@ -237,7 +326,7 @@ def run(ctx) -> dict:
         problems = loading_problems(info)
         checks["saved_student_loads_every_weight"] = not problems
         log(f"saved student {export}: {problems or 'complete'}")
-    return {"checks": ctx.broadcast_checks(checks), "metrics": {"step1_kl": kl[0] if kl else math.nan}}
+    return {"checks": ctx.broadcast_checks(checks), "metrics": metrics}
 
 
 if __name__ == "__main__":

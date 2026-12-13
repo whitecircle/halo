@@ -342,8 +342,13 @@ class DistributedTeacherDistillationTrainer(
         vocab = max(model.config.get_text_config().vocab_size for model in models)
         if self._teacher_targets is not None:
             planes = _CACHED_TARGET_LOGITS_PLANES
+            # The cache refuses the chunked loss, so the student's own logits are the lever.
+            remedy = (
+                "Enable gradient checkpointing, train PEFT adapters, or lower max_length or the per-device batch size"
+            )
         else:
             planes = _ALIGNED_FULL_LOGITS_PLANES if self._aligned_groups else _FULL_LOGITS_PLANES
+            remedy = "Set use_chunked_distillation_loss: true to project the logits a chunk of positions at a time"
         warn_if_full_logits_large(
             args,
             LogitsWidth(args.max_length, "max_length"),
@@ -351,7 +356,7 @@ class DistributedTeacherDistillationTrainer(
             self.accelerator.device,
             bytes_per_logit=planes * resolve_training_dtype(args).itemsize,
             loss="distillation loss",
-            remedy="Set use_chunked_distillation_loss: true to project the logits a chunk of positions at a time",
+            remedy=remedy,
         )
 
     def _resolve_chunked_loss_modules(self) -> _ChunkedLossModules:

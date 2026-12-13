@@ -23,7 +23,9 @@ from transformers import PreTrainedTokenizerFast, Trainer
 import halo.kernels.logprobs as logprob_kernels
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
 import scripts.training.distillation.teacher_distill as teacher_distill_script
+from halo.callbacks.teacher_targets_checkpoint import TeacherTargetsCheckpointCallback
 from halo.configs.distillation import TeacherDistillationConfig
+from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.token_alignment import build_vocabulary_map
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -41,6 +43,7 @@ from halo.trainers.distillation.teacher_distillation import DistributedTeacherDi
 from halo.trainers.distillation.teacher_targets import (
     TEACHER_TARGETS_FORMAT,
     TEACHER_TARGETS_VERSION,
+    token_ids_digest,
     write_teacher_targets_manifest,
 )
 from halo.trainers.distillation.uld import hybrid_uld_terms, uld_terms
@@ -397,13 +400,17 @@ def test_embedding_padding_alone_is_compared_over_the_tokenizer_ids():
     assert not trainer.teacher_model.table.requires_grad, "the teacher must come out frozen"
 
 
+_CACHED_LABEL_ARGS = {"train_on_completions_only": False, "assistant_message_template": None}
+
+
 def _read_cache_generation(rank, root):
     with contextlib.chdir(root / str(rank)):
         targets = teacher_distill_script._load_cached_teacher_targets(
-            types.SimpleNamespace(teacher_targets="."),
+            types.SimpleNamespace(teacher_targets=".", **_CACHED_LABEL_ARGS),
             _args(distill_temperature=TEMPERATURE),
             is_vlm=False,
             dataset_presharded=False,
+            resume_checkpoint=None,
         )
     assert targets.num_samples == 5
 
@@ -420,6 +427,7 @@ def test_training_ranks_pin_one_teacher_cache_manifest(tmp_path):
                 "version": TEACHER_TARGETS_VERSION,
                 "temperature": TEMPERATURE,
                 "num_samples": num_samples,
+                "label_settings": _CACHED_LABEL_ARGS,
             },
         )
     run_gloo_ranks(_read_cache_generation, 2, tmp_path)
@@ -430,7 +438,15 @@ class _TeacherWeightsLoaded(Exception):
 
 
 def _run_teacher_script(
-    tmp_path, teacher_tokens, extra_yaml="", *, tokenizer=None, teacher_tokenizer=None, rows=VOCAB, **extra_stubs
+    tmp_path,
+    teacher_tokens,
+    extra_yaml="",
+    *,
+    tokenizer=None,
+    teacher_tokenizer=None,
+    rows=VOCAB,
+    source_yaml="teacher_model: stub/teacher\n",
+    **extra_stubs,
 ):
     """Drive the script's ``main()`` with every load stubbed, the teacher's tokenizer and config included."""
     student = _TokenTableModel(seed=0, rows=rows)
@@ -457,7 +473,7 @@ def _run_teacher_script(
     }
     config = tmp_path / "config.yaml"
     config.write_text(
-        f"model_name_or_path: stub/student\nteacher_model: stub/teacher\ndataset:\n- dummy/dataset\n"
+        f"model_name_or_path: stub/student\n{source_yaml}dataset:\n- dummy/dataset\n"
         f"output_dir: {tmp_path / 'out'}\nbf16: false\nuse_cpu: true\n{extra_yaml}"
     )
     with (
@@ -483,6 +499,116 @@ def test_the_script_refuses_a_topk_covering_the_vocabulary_before_any_teacher_we
         _run_teacher_script(tmp_path, TOKENS, f"distill_topk: {VOCAB}\n")
     with pytest.raises(_TeacherWeightsLoaded):
         _run_teacher_script(tmp_path, TOKENS, f"distill_topk: {VOCAB - 1}\n")
+
+
+class _TrainerBuilt(Exception):
+    """Raised by the stubbed trainer class once it records the keyword arguments the script built it with."""
+
+
+def _live_collator(rows):
+    return rows
+
+
+def _build_trainer(built: dict, **kwargs):
+    built.update(kwargs)
+    raise _TrainerBuilt
+
+
+class _StudentLoaded(Exception):
+    """Raised by the stubbed student load: the script got past every check before it."""
+
+
+def _write_script_cache(directory) -> None:
+    directory.mkdir(exist_ok=True)
+    write_teacher_targets_manifest(
+        str(directory),
+        {
+            "format": TEACHER_TARGETS_FORMAT,
+            "version": TEACHER_TARGETS_VERSION,
+            "num_samples": 5,
+            "temperature": 1.0,
+            "teacher": {
+                "model": "stub/teacher",
+                "vocab_size": VOCAB,
+                "token_ids_sha256": token_ids_digest(_Tokenizer(TOKENS)),
+            },
+            "vocab_width": None,
+            "max_target_id": VOCAB - 1,
+            "label_settings": {**_CACHED_LABEL_ARGS, "eos_token_ids": [1]},
+            "splits": {},
+        },
+    )
+
+
+def _run_cached_script(tmp_path, built=None, **stubs):
+    _write_script_cache(tmp_path / "cache")
+
+    def no_teacher_metadata(**kwargs):
+        raise AssertionError("a cached run reads no teacher repo")
+
+    built = {} if built is None else built
+    defaults = {
+        "load_teacher_metadata": no_teacher_metadata,
+        "resolve_eos_token_ids": lambda *a: frozenset({1}),
+        "prepare_chat_text_split": lambda *a, **k: ("train rows", None),
+        "build_text_distill_collator": lambda *a, **k: _live_collator,
+        "log_script_dataset_examples": lambda *a, **k: None,
+        "configure_balancing_and_build_callbacks": lambda *a, **k: [],
+        "barrier": lambda: None,
+        "DistributedTeacherDistillationTrainer": functools.partial(_build_trainer, built),
+    }
+    _run_teacher_script(
+        tmp_path,
+        TOKENS,
+        "train_on_completions_only: false\n",
+        source_yaml=f"teacher_targets: {tmp_path / 'cache'}\n",
+        **{**defaults, **stubs},
+    )
+
+
+def test_the_script_trains_from_a_cache_with_no_teacher_and_its_collator(tmp_path):
+    kwargs = {}
+    with pytest.raises(_TrainerBuilt):
+        _run_cached_script(tmp_path, kwargs)
+    assert kwargs["teacher_model"] is None and kwargs["teacher_tokenizer"] is None
+    assert kwargs["teacher_targets"].directory == str(tmp_path / "cache")
+    assert isinstance(kwargs["data_collator"], TeacherTargetsCollator)
+    assert kwargs["data_collator"].inner is _live_collator
+    assert [type(callback) for callback in kwargs["callbacks"]] == [TeacherTargetsCheckpointCallback]
+    assert kwargs["callbacks"][0].pin == kwargs["teacher_targets"].pin
+
+
+@pytest.mark.parametrize(
+    ("stubs", "match"),
+    [
+        ({"resolve_vlm_run": lambda *a, **k: True}, "serves text rows"),
+        ({"load_script_datasets": lambda *a, **k: (None, True)}, "disjoint shard per rank"),
+    ],
+    ids=["image", "presharded"],
+)
+def test_the_script_refuses_an_image_or_presharded_cached_run_before_the_student_loads(tmp_path, stubs, match):
+    def no_student(*args, **kwargs):
+        raise _StudentLoaded
+
+    with pytest.raises(ValueError, match=match):
+        _run_cached_script(tmp_path, load_policy_model=no_student, **stubs)
+
+
+def test_the_script_refuses_a_cache_of_another_label_setup_before_the_student_loads(tmp_path):
+    def no_student(*args, **kwargs):
+        raise _StudentLoaded
+
+    _write_script_cache(tmp_path / "cache")
+    with pytest.raises(ValueError, match="another label setup supervises"):
+        _run_teacher_script(
+            tmp_path,
+            TOKENS,
+            "train_on_completions_only: true\nassistant_message_template: '<a>'\n",
+            source_yaml=f"teacher_targets: {tmp_path / 'cache'}\n",
+            load_policy_model=no_student,
+        )
+    with pytest.raises(ValueError, match="eos_token_ids: \\[1\\] at the producer, \\[1, 2\\] here"):
+        _run_cached_script(tmp_path, resolve_eos_token_ids=lambda *a: frozenset({1, 2}))
 
 
 def test_the_text_collator_keeps_the_real_eos_label_when_pad_is_eos():

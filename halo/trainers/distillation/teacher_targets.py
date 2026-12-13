@@ -17,6 +17,7 @@ import pyarrow as pa
 import torch
 from datasets import Dataset, concatenate_datasets
 
+from halo.callbacks.teacher_targets_checkpoint import find_saved_teacher_targets
 from halo.checkpoint.atomic import staged_file
 from halo.configs.distillation import MAX_TEACHER_TARGET_SAMPLES, TEACHER_TARGET_DISTILL_LOSSES
 from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS
@@ -146,6 +147,16 @@ def teacher_target_settings(args) -> dict:
     }
 
 
+def teacher_target_label_settings(args, eos_token_ids) -> dict:
+    """The settings the collator builds labels from, which neither the token digest nor :func:`teacher_target_settings`
+    sees: what it supervises, the assistant marker and the eos set that ends a turn."""
+    return {
+        "train_on_completions_only": bool(args.train_on_completions_only),
+        "assistant_message_template": args.assistant_message_template,
+        "eos_token_ids": sorted(eos_token_ids),
+    }
+
+
 def write_teacher_targets_manifest(directory: str, manifest: Mapping) -> None:
     """Written last and published through :func:`staged_file`, so a directory holding it holds every shard it names."""
     with staged_file(directory, TEACHER_TARGETS_MANIFEST) as staged, open(staged, "w") as handle:
@@ -166,6 +177,17 @@ class TeacherTargets:
     @property
     def temperature(self) -> float:
         return self.manifest["temperature"]
+
+    @property
+    def pin(self) -> dict:
+        """What a checkpoint records of the cache it trained on: a digest of the whole manifest, which names the
+        generation's shards, N and the teacher, plus those for the message of a resume that finds another."""
+        return {
+            "directory": self.directory,
+            "manifest_sha256": hashlib.sha256(json.dumps(self.manifest, sort_keys=True).encode()).hexdigest(),
+            "num_samples": self.num_samples,
+            "teacher": self.manifest["teacher"]["model"],
+        }
 
     def split_rows(self, name: str) -> Dataset:
         """The ``name`` split's target rows, memory-mapped, in row order."""
@@ -238,6 +260,43 @@ def verify_teacher_targets_temperature(targets: TeacherTargets, temperature: flo
             f"were taken at, and sampled counts cannot be re-tempered. Set distill_temperature: "
             f"{targets.temperature}, or score the targets again at this temperature."
         )
+
+
+def verify_teacher_target_label_settings(targets: TeacherTargets, settings: Mapping) -> None:
+    """Raise where a setting in ``settings`` (:func:`teacher_target_label_settings`, or a part of it) differs from the
+    producer's: the run's labels would supervise other positions than the targets were drawn at."""
+    recorded = targets.manifest["label_settings"]
+    differ = {key: (recorded.get(key), value) for key, value in settings.items() if recorded.get(key) != value}
+    if differ:
+        found = ", ".join(f"{key}: {old!r} at the producer, {new!r} here" for key, (old, new) in differ.items())
+        raise ValueError(
+            f"teacher_targets={targets.directory!r} was drawn at the positions another label setup supervises "
+            f"({found}), so its targets would sit on other positions than this run trains. Set them as the "
+            f"producer had them. {_RESCORE}."
+        )
+
+
+def verify_resumed_teacher_targets(resume_checkpoint: str | None, targets: TeacherTargets) -> None:
+    """COLLECTIVE: raise on every rank where ``resume_checkpoint`` trained on another cache than ``targets``, or on
+    none: a cache scored again into its directory keeps the rows and moves the run onto other draws."""
+    if resume_checkpoint is None:
+        return
+    saved = find_saved_teacher_targets(resume_checkpoint)
+    live = targets.pin
+    failure = None
+    if saved is None:
+        failure = (
+            f"Checkpoint {resume_checkpoint} records no teacher targets, so it was trained from a live teacher or "
+            f"before the pin existed, and the cache it would continue on is unknown. Resume it with the "
+            f"teacher_model it trained with, or start a new run from teacher_targets."
+        )
+    elif saved["manifest_sha256"] != live["manifest_sha256"]:
+        failure = (
+            f"Checkpoint {resume_checkpoint} trained on the teacher targets {saved}, and teacher_targets now holds "
+            f"{live}: the cache was scored again since, and resuming would move the run onto other draws. Point "
+            f"teacher_targets at the cache the checkpoint trained on, or start a new run."
+        )
+    reject_across_ranks(failure, "Checking the resumed run's teacher targets", exc_type=ValueError)
 
 
 def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokenizer) -> int | None:

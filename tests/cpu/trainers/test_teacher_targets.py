@@ -620,10 +620,19 @@ def test_the_trainer_scores_the_cached_target_as_the_alpha_mix_of_pooled_token_m
     torch.testing.assert_close(loss.double(), 0.3 * per_token[kept].mean() + 0.7 * clm, rtol=1e-5, atol=1e-6)
 
 
-def test_the_trainer_builds_no_teacher_and_needs_one_source():
+def test_the_trainer_builds_no_teacher_and_needs_one_source(tmp_path):
     with pytest.raises(ValueError, match="exactly one of teacher_model"):
         DistributedTeacherDistillationTrainer(
             student_model=object(), teacher_model=None, args=_args(), processing_class=TOKENS
+        )
+    cache = _cache(tmp_path, _rows(), SETTINGS, tokens=TOKENS)
+    with pytest.raises(ValueError, match="exactly one of teacher_model"):
+        DistributedTeacherDistillationTrainer(
+            student_model=object(),
+            teacher_model=torch.nn.Linear(2, 2),
+            teacher_targets=cache,
+            args=_args(),
+            processing_class=TOKENS,
         )
 
 

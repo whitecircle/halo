@@ -18,6 +18,7 @@ from halo.configs.distillation import (
 )
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.entrypoints.data_setup import load_script_datasets, prepare_chat_text_split, resolve_vlm_run
 from halo.entrypoints.distillation_teacher import (
     build_text_distill_collator,
@@ -56,6 +57,7 @@ from halo.trainers.distillation.teacher_targets import (
     draw_teacher_targets,
     reject_unservable_by_teacher_targets,
     row_draw_seed,
+    teacher_target_label_settings,
     teacher_target_settings,
     token_ids_digest,
     write_teacher_targets_manifest,
@@ -199,6 +201,9 @@ def run_teacher_target_scoring(
         desc="Processing distillation dataset",
     )
     collator = build_text_distill_collator(args, tokenizer, student.config, student.generation_config)
+    label_settings = teacher_target_label_settings(
+        args, resolve_eos_token_ids(tokenizer, student.config, student.generation_config)
+    )
     multimodal_student = policy.is_vlm
     del policy, student
     gc.collect()
@@ -280,6 +285,7 @@ def run_teacher_target_scoring(
                     "token_ids_sha256": token_ids_digest(teacher_tokenizer),
                 },
                 "vocab_width": vocab_width,
+                "label_settings": label_settings,
                 "max_target_id": max(entry["stats"]["max_target_id"] for entry in splits.values()),
                 "splits": splits,
             },

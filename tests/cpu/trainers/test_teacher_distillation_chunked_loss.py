@@ -760,6 +760,8 @@ def test_cached_teacher_targets_weigh_only_the_students_head_and_two_planes(free
         )
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1 and f"× {2**16} vocab" in messages[0] and "× 4 B" in messages[0], messages
+    assert "use_chunked_distillation_loss" not in messages[0], "the cache refuses the chunked loss"
+    assert "gradient checkpointing" in messages[0] and "PEFT" in messages[0], messages
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,7 @@ import logging
 import os
 from functools import partial
 
+from halo.callbacks.teacher_targets_checkpoint import TeacherTargetsCheckpointCallback
 from halo.configs.distillation import (
     TeacherDistillationConfig,
     TeacherDistillScriptArguments,
@@ -16,6 +17,7 @@ from halo.data.collators.collator_rules import evaluation_batch_size, rows_reach
 from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.token_alignment import reject_tokenizer_without_byte_offsets
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -64,6 +66,9 @@ from halo.trainers.distillation.teacher_targets import (
     load_teacher_targets,
     reject_unservable_by_teacher_targets,
     resolve_teacher_targets_vocab_width,
+    teacher_target_label_settings,
+    verify_resumed_teacher_targets,
+    verify_teacher_target_label_settings,
     verify_teacher_targets_temperature,
 )
 from halo.trainers.distillation.uld import build_group_comparison, resolve_aligned_vocab_widths
@@ -95,8 +100,11 @@ def _teacher_is_student_checkpoint(args, model_config) -> bool:
     )
 
 
-def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset_presharded: bool):
-    """COLLECTIVE: pin one cache manifest for all ranks before loading the student."""
+def _load_cached_teacher_targets(
+    args, training_config, *, is_vlm: bool, dataset_presharded: bool, resume_checkpoint: str | None
+):
+    """COLLECTIVE: pin one cache manifest for all ranks before loading the student, refusing a cache whose label setup
+    or generation differs from this run's (the eos set waits for the tokenizer)."""
     if is_vlm:
         raise ValueError(
             "teacher_targets serves text rows, and this run takes the VLM path. Distill an image run from a live "
@@ -112,6 +120,14 @@ def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset
         partial(load_teacher_targets, args.teacher_targets), f"Loading teacher targets from {args.teacher_targets}"
     )
     verify_teacher_targets_temperature(teacher_targets, training_config.distill_temperature)
+    verify_teacher_target_label_settings(
+        teacher_targets,
+        {
+            "train_on_completions_only": bool(args.train_on_completions_only),
+            "assistant_message_template": args.assistant_message_template,
+        },
+    )
+    verify_resumed_teacher_targets(resume_checkpoint, teacher_targets)
     return teacher_targets
 
 
@@ -136,7 +152,13 @@ def main():
     if aligned_groups:
         _reject_unaligned_run(args, is_vlm=is_vlm)
     teacher_targets = (
-        _load_cached_teacher_targets(args, training_config, is_vlm=is_vlm, dataset_presharded=dataset_presharded)
+        _load_cached_teacher_targets(
+            args,
+            training_config,
+            is_vlm=is_vlm,
+            dataset_presharded=dataset_presharded,
+            resume_checkpoint=context.resume_checkpoint,
+        )
         if args.teacher_targets
         else None
     )
@@ -193,6 +215,12 @@ def main():
     teacher_model = None
     if teacher_targets is not None:
         resolve_teacher_targets_vocab_width(teacher_targets, student_model.config, tokenizer)
+        verify_teacher_target_label_settings(
+            teacher_targets,
+            teacher_target_label_settings(
+                args, resolve_eos_token_ids(tokenizer, student_model.config, student_model.generation_config)
+            ),
+        )
     elif aligned_groups:
         resolve_aligned_vocab_widths(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
         build_group_comparison(training_config, tokenizer, teacher_tokenizer, "cpu")
@@ -256,6 +284,8 @@ def main():
         context,
         teacher_is_student_checkpoint=_teacher_is_student_checkpoint(args, model_config),
     )
+    if teacher_targets is not None:
+        callbacks.append(TeacherTargetsCheckpointCallback(teacher_targets.pin))
 
     barrier()
 
