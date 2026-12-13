@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES, _get_parameter_plan
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.parallelize import is_moe_block
 from halo.distributed.mesh import model_tp_mesh
 from halo.distributed.tensor_parallel.local_linears import LINEAR_TP_STYLES, install_local_forward
 from halo.kernels.lowp.deepgemm import verify_deepgemm, verify_finite_mxfp4_weights
@@ -26,7 +27,7 @@ from halo.kernels.lowp.spec import (
 )
 from halo.models.introspection.module_tree import decoder_layer_index, text_backbone_prefix
 from halo.models.moe.config_fields import has_routed_experts
-from halo.models.moe.family_specs import experts_container_attrs, find_moe_family_spec_for_config, shared_expert_attrs
+from halo.models.moe.family_specs import find_moe_family_spec_for_config, shared_expert_attrs
 from halo.runtime.dtensor import to_local
 
 logger = logging.getLogger(__name__)
@@ -38,21 +39,13 @@ def _outside_backbone(name: str, backbone_prefix: str | None) -> bool:
     return backbone_prefix is not None and not name.startswith(f"{backbone_prefix}.")
 
 
-def _holds_routed_experts(module: nn.Module) -> bool:
-    """Whether ``module`` is a MoE block, an EP layer or a stock one holding its experts at a spelling a family spec
-    declares: its linears are a router and expert projections, never a dense MLP named another way."""
-    return isinstance(module, EPMoELayerBase) or any(
-        isinstance(getattr(module, attr, None), nn.Module) for attr in experts_container_attrs()
-    )
-
-
 def _warn_if_dense_mlp_unmatched(model: nn.Module, precision: str, backbone_prefix: str | None) -> None:
     """Warn when the text backbone names its MLP projections other than :data:`MLP_PROJECTIONS`; quiet for an
     all-MoE model, whose dense-MLP count is legitimately zero."""
     linears = {
         child_name
         for name, module in model.named_modules()
-        if not _holds_routed_experts(module)
+        if not is_moe_block(module)
         and not _outside_backbone(name, backbone_prefix)
         and name.rsplit(".", 1)[-1] in MLP_CONTAINERS
         for child_name, child in module.named_children()

@@ -4,11 +4,14 @@ MoE through the TP loaders (HF blocks and EP layers under pure TP, EP layers und
 noise to every decoder layer's input. Every MoE block must route on the first partner's copy in the training forward,
 its reentrant recompute and a no-grad pass, with one broadcast per block and pass and none in the backward, issued in
 the same order on both partners. On four ranks as two DP replicas of a TP pair, each on its own batch, every broadcast
-runs on the rank's TP group: partners route on their group's first copy, and each replica on its own batch."""
+runs on the rank's TP group: partners route on their group's first copy, and each replica on its own batch. A MoE
+config whose layers all build dense MLPs loads and trains with no agreement, and MoE blocks the EP roster does not
+claim are refused."""
 
 import contextlib
 import datetime
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,18 +26,20 @@ import halo.model_loading.parallel.tp as tp_loading
 import halo.model_loading.parallel.whole_model as whole_model
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
-from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks, install_moe_input_agreement
+from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks, install_moe_input_agreement, is_moe_block
 from halo.distributed.mesh import build_dp_tp_mesh, dp_group, tp_group
 from halo.model_loading.parallel.model_source import ModelSource
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.models.moe.config_fields import has_routed_experts
 from tests.common.collective_log import CollectiveLog
 from tests.common.distributed import group_max_abs_diff
 from tests.common.ep_stubs import gloo_ep_dispatch
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import (
-    TINY_DENSE_FAMILY,
     TINY_MOE_FAMILIES,
+    TINY_UNWRAPPED_COMPOSITE_FAMILIES,
+    TINY_UNWRAPPED_MOE_FAMILY,
     build_tiny_family_checkpoint,
     tiny_family_model,
 )
@@ -58,6 +63,21 @@ CHECKS = (
     "partners_issue_the_same_collectives",
     "the_load_agrees_each_block_once_and_a_second_install_adds_none",
 )
+# The TP-capable families whose config keeps its expert count while every layer builds a dense MLP.
+ALL_DENSE_LAYOUTS = {
+    "qwen3_moe": {"num_hidden_layers": 2, "decoder_sparse_step": 4},
+    "glm4_moe_lite": {"mlp_layer_types": ["dense", "dense"]},
+    "lfm2_moe": {"num_dense_layers": 4},
+    "mistral4": {"first_k_dense_replace": 4},
+    "cohere2_moe": {"mlp_layer_types": ["dense", "dense"], "prefix_dense_intermediate_size": 128},
+}
+DENSE_LAYOUT_CHECKS = (
+    "the_config_declares_routed_experts",
+    "the_model_holds_no_moe_block",
+    "no_module_holds_an_agreement_hook",
+    "no_pass_issues_a_broadcast",
+    "the_loss_is_finite",
+)
 REPLICA_CHECKS = (
     "partners_feed_their_blocks_apart",
     "replicas_feed_their_blocks_apart",
@@ -79,10 +99,10 @@ def _ep_config(mode: str, world_size: int) -> EPConfig:
     )
 
 
-def _load(checkpoint: str, mode: str, dp_size: int = 1):
+def _load(checkpoint: str, mode: str, dp_size: int = 1, family: str = FAMILY):
     """COLLECTIVE: the tiny model as ``mode``'s TP loader builds it, at ``dp_size`` replicas of the TP group."""
     kwargs = {"config": AutoConfig.from_pretrained(checkpoint), "dtype": torch.float32, "trust_remote_code": False}
-    source, load_class = ModelSource(checkpoint, None, checkpoint), TINY_MOE_FAMILIES[FAMILY].load_class
+    source, load_class = ModelSource(checkpoint, None, checkpoint), TINY_MOE_FAMILIES[family].load_class
     ep_config = _ep_config(mode, TP_SIZE * dp_size)
     pc = SimpleNamespace(
         ep_size=ep_config.ep_size,
@@ -188,6 +208,24 @@ def _worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> None:
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
+def _dense_layout_worker(rank: int, output_dir: str, checkpoint: str, mode: str, family: str) -> None:
+    with _on_cpu():
+        model = _load(checkpoint, mode, family=family).train()
+        ids = torch.randint(0, model.config.vocab_size, (1, TOKENS), generator=torch.Generator().manual_seed(SEED))
+        with CollectiveLog() as log:
+            logits = model(input_ids=ids).logits.float()
+            loss = F.cross_entropy(logits[0, :-1], ids[0, 1:])
+            loss.backward()
+    result = {
+        "the_config_declares_routed_experts": has_routed_experts(model.config),
+        "the_model_holds_no_moe_block": not any(is_moe_block(module) for module in model.modules()),
+        "no_module_holds_an_agreement_hook": _agreement_hooks(list(model.modules())) == 0,
+        "no_pass_issues_a_broadcast": not any(event[0] == "broadcast" for event in log.events),
+        "the_loss_is_finite": bool(torch.isfinite(loss)),
+    }
+    Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
+
+
 def _keep_hidden_states(kept: list[torch.Tensor]):
     """A block pre-hook keeping a copy of the hidden states the block is called with."""
 
@@ -229,13 +267,16 @@ def _replica_worker(rank: int, output_dir: str, checkpoint: str, mode: str) -> N
     Path(output_dir, f"rank{rank}.json").write_text(json.dumps(result))
 
 
-def _results(tmp_path: Path, worker, world_size: int, mode: str) -> list[dict]:
-    """``worker``'s verdicts on ``world_size`` gloo ranks loading the tiny checkpoint in ``mode``."""
+def _results(
+    tmp_path: Path, worker, world_size: int, *args, family: str = FAMILY, overrides: dict | None = None
+) -> list[dict]:
+    """``worker``'s verdicts on ``world_size`` gloo ranks loading ``family``'s tiny checkpoint, its config moved by
+    ``overrides``; ``args`` follow the checkpoint into the worker."""
     checkpoint = str(tmp_path / "checkpoint")
-    build_tiny_family_checkpoint(TINY_MOE_FAMILIES[FAMILY], checkpoint)
+    build_tiny_family_checkpoint(TINY_MOE_FAMILIES[family], checkpoint, overrides=overrides)
     output_dir = tmp_path / "out"
     output_dir.mkdir()
-    run_gloo_ranks(worker, world_size, str(output_dir), checkpoint, mode, pg_timeout=datetime.timedelta(seconds=120))
+    run_gloo_ranks(worker, world_size, str(output_dir), checkpoint, *args, pg_timeout=datetime.timedelta(seconds=120))
     return [json.loads(Path(output_dir, f"rank{rank}.json").read_text()) for rank in range(world_size)]
 
 
@@ -252,9 +293,32 @@ def test_dp_replicas_of_a_tp_pair_each_agree_within_their_pair_alone(tmp_path, m
     assert results == [dict.fromkeys(REPLICA_CHECKS, True)] * len(results), f"{mode}, by rank: {results}"
 
 
-def test_a_model_holding_no_moe_block_is_refused():
-    model = tiny_family_model(TINY_DENSE_FAMILY)
-    with pytest.raises(ValueError, match="holds no MoE block the EP roster claims"):
+@pytest.mark.parametrize("mode", ("tp_hf_blocks", "tp_ep_layers"))
+@pytest.mark.parametrize("family", sorted(ALL_DENSE_LAYOUTS))
+def test_a_moe_config_building_only_dense_mlps_trains_under_tp_with_no_agreement(tmp_path, family, mode):
+    """Its routed-expert count still sends it to the MoE TP loader, and nothing in it routes."""
+    results = _results(
+        tmp_path, _dense_layout_worker, TP_SIZE, mode, family, family=family, overrides=ALL_DENSE_LAYOUTS[family]
+    )
+    assert results == [dict.fromkeys(DENSE_LAYOUT_CHECKS, True)] * TP_SIZE, f"{family} {mode}, by rank: {results}"
+
+
+@pytest.mark.parametrize(
+    ("family", "first_block"),
+    [
+        (TINY_UNWRAPPED_MOE_FAMILY, "model.layers.0.mlp (MixtralSparseMoeBlock)"),
+        (
+            TINY_UNWRAPPED_COMPOSITE_FAMILIES["minimax_m3_vl"],
+            "model.language_model.layers.1.mlp (MiniMaxM3VLSparseMoeBlock)",
+        ),
+    ],
+    ids=("mixtral", "minimax_m3_vl"),
+)
+def test_moe_blocks_the_roster_does_not_claim_are_refused(family, first_block):
+    model = tiny_family_model(family)
+    with pytest.raises(
+        ValueError, match=rf"holds MoE blocks the EP roster does not claim \(first: {re.escape(first_block)};"
+    ):
         install_moe_input_agreement(model, None)
 
 

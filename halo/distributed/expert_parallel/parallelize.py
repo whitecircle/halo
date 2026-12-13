@@ -9,6 +9,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, install_input_agreement, named_ep_layers
+from halo.models.moe.family_specs import experts_container_attrs
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -18,6 +19,14 @@ logger = logging.getLogger(__name__)
 def ep_claimed_blocks(model: nn.Module) -> list[tuple[str, nn.Module]]:
     """``(path, block)`` for every MoE block :func:`apply_ep_layers` wraps, on a model not yet wrapped."""
     return [(path, module) for path, module in model.named_modules() if type(module).__name__ in MOE_LAYER_MAP]
+
+
+def is_moe_block(module: nn.Module) -> bool:
+    """Whether ``module`` holds routed experts: an EP layer, or a stock block holding its experts at a spelling a family
+    spec declares, whether or not the EP roster claims its class."""
+    return isinstance(module, EPMoELayerBase) or any(
+        isinstance(getattr(module, attr, None), nn.Module) for attr in experts_container_attrs()
+    )
 
 
 def _parent(model: nn.Module, path: str) -> nn.Module:
@@ -85,15 +94,21 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
 def install_moe_input_agreement(model: nn.Module, group) -> None:
     """Hook every MoE block of ``model``, an EP layer or the HF block one would wrap, and any router an EP layer names
     beside it, so the ranks of ``group`` route on its first rank's copy of each block's input: attention-TP partners
-    share a batch and each run, or dispatch, their own copy of every block. Idempotent; raises on a model that holds
-    no such block."""
+    share a batch and each run, or dispatch, their own copy of every block. Idempotent. A model holding no MoE block
+    (a MoE config whose layers all build dense MLPs) routes nothing and takes no hook; raises on a model holding MoE
+    blocks, none of them claimed."""
     blocks = [*named_ep_layers(model), *ep_claimed_blocks(model)]
     if not blocks:
-        raise ValueError(
-            f"{type(model).__name__} holds no MoE block the EP roster claims ({sorted(MOE_LAYER_MAP)}), so its "
-            f"tensor-parallel partners would route on their own copies of each MoE input. Register the family's EP "
-            f"layer, or run it without tensor parallelism."
+        unclaimed = (
+            f"{path} ({type(block).__name__})" for path, block in model.named_modules() if is_moe_block(block)
         )
+        if (first := next(unclaimed, None)) is not None:
+            raise ValueError(
+                f"{type(model).__name__} holds MoE blocks the EP roster does not claim (first: {first}; "
+                f"claimed classes: {sorted(MOE_LAYER_MAP)}), so its tensor-parallel partners would route on their own "
+                f"copies of each MoE input. Register the family's EP layer, or run it without tensor parallelism."
+            )
+        return
     for path, block in blocks:
         install_input_agreement(block, group)
         if isinstance(block, EPMoELayerBase):

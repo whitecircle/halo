@@ -190,6 +190,11 @@ and the partners' residual streams differ by rounding only. Each MoE layer broad
 four GPUs, about 2.3% of a step. A step took 459.6 ms with it and 449.1 ms without, the means of three runs a
 side after a warm-up.
 
+A config can keep its expert count while every layer builds a dense MLP (Qwen3 MoE with
+`decoder_sparse_step` past the depth, Mistral 4 with `first_k_dense_replace` at the depth). It still
+takes the pure-TP MoE load, routes nothing and gets no hook. A model holding MoE blocks (`is_moe_block`:
+experts held at a spelling a family spec declares) none of which the EP roster claims is refused at load.
+
 ## Local-shard linears
 
 Every TP linear of either mechanism computes `F.linear` on its local shards (`weight.to_local()`)
