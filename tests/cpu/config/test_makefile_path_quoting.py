@@ -88,20 +88,14 @@ def test_every_target_that_runs_the_image_is_checked():
     assert runners <= {target[0] for target in TARGETS}
 
 
-def test_a_tilde_left_in_a_credential_path_and_an_unset_home_fail_no_mount_silently():
+def test_a_tilde_left_in_a_path_and_an_unset_home_stop_the_run():
     """zsh passes ``AWS_DIR=~/creds`` through unexpanded, which the quoted mount would hand docker as a literal ``~``,
     and with HOME unset the default would mount ``/.aws``."""
-    home = SPACED["HOME"]
-    listing = makefile_dry_run(
-        "test-gpu-core",
-        "HALO_SCRATCH=/scratch",
-        "AWS_DIR=~/creds",
-        "ENV_FILE=~/halo.env",
-        env={"PATH": os.environ["PATH"], "HOME": home},
-    ).stdout
-    words = [word for command in shell_commands(listing) for word in command]
-    assert f"{home}/creds:/root/.aws" in words
-    assert f"{home}/halo.env" in words
+    env = {"PATH": os.environ["PATH"], "HOME": SPACED["HOME"]}
+    for override in ("AWS_DIR=~/creds", "ENV_FILE=~/halo.env", "AWS_DIR=~"):
+        refused = makefile_dry_run("test-gpu-core", "HALO_SCRATCH=/scratch", override, env=env, check=False)
+        assert refused.returncode != 0, override
+        assert "starts with ~" in refused.stderr, override
     homeless = makefile_dry_run(
         "test-gpu-core", "HALO_SCRATCH=/scratch", env={"PATH": os.environ["PATH"]}, check=False
     )
@@ -111,6 +105,20 @@ def test_a_tilde_left_in_a_credential_path_and_an_unset_home_fail_no_mount_silen
         "test-gpu-core", "HALO_SCRATCH=/scratch", "AWS_DIR=", env={"PATH": os.environ["PATH"]}
     )
     assert "/root/.aws" not in creds_free.stdout
+
+
+def test_a_credential_path_reaches_docker_as_the_text_it_was_given():
+    """Split into words, ``/etc/halo  env/.env`` would lose a space, and a ``~/`` after a space is no leading tilde."""
+    listing = makefile_dry_run(
+        "test-gpu-core",
+        "HALO_SCRATCH=/scratch",
+        "ENV_FILE=/etc/halo  env/.env",
+        "AWS_DIR=/srv/aws ~/creds",
+        env={"PATH": os.environ["PATH"], "HOME": SPACED["HOME"]},
+    ).stdout
+    words = [word for command in shell_commands(listing) for word in command]
+    assert "/etc/halo  env/.env" in words
+    assert "/srv/aws ~/creds:/root/.aws" in words
 
 
 if __name__ == "__main__":

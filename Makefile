@@ -47,8 +47,9 @@ scratch_dir = $(or $(HALO_SCRATCH),$(error HALO_SCRATCH is empty and no local mo
 ENV_FILE  ?= .env
 AWS_DIR   ?= $(or $(HOME),$(error HOME is unset: set AWS_DIR to the AWS config directory, or AWS_DIR= to mount none))/.aws
 MNT_MOUNT ?= -v "$(scratch_dir):$(scratch_dir)"
-# A leading ~ the caller's shell left in a value (zsh expands none after =), which the quotes below would keep literal.
-host_path = $(patsubst ~/%,$(HOME)/%,$(1))
+# A leading ~ the caller's shell left in a value (zsh expands none after =) would reach docker literally inside the
+# quotes below. The value passes through as text: a make function that splits it into words would drop spaces.
+host_path = $(if $(filter ~%,$(firstword $(1))),$(error '$(1)' starts with ~, which stays literal in the quoted docker argument: give the full path))$(1)
 
 # Shared GPU container settings for anything that needs the image. Host networking lets a job reach
 # a rollout server started by docker compose on the same host; $(CURDIR) is the Make builtin for the
