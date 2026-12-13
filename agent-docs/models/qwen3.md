@@ -15,7 +15,7 @@ Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no pa
 - CP wraps `Qwen3Attention` in the same `Qwen3MoeUlyssesAttention` as Qwen3 MoE and Qwen3-VL.
 - PP is registered for the dense family; the tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and
   up split ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
-- LoRA runs under FSDP/DP and CP and is rejected at construction under TP ([PEFT](../optimization/peft.md#parallelism-compatibility)).
+- LoRA runs under FSDP/DP and CP; native PEFT LoRA also runs under pure TP with DP=1 for dense SFT only ([PEFT](../optimization/peft.md#parallelism-compatibility)).
 
 ### Configs
 

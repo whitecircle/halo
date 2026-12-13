@@ -1,4 +1,5 @@
-"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims."""
+"""Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims, and the input
+agreement that makes tensor-parallel partners route alike on every MoE block."""
 
 import logging
 
@@ -7,7 +8,8 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, install_input_agreement, named_ep_layers
+from halo.models.moe.family_specs import experts_container_attrs
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
 
@@ -19,6 +21,18 @@ def ep_claimed_blocks(model: nn.Module) -> list[tuple[str, nn.Module]]:
     return [(path, module) for path, module in model.named_modules() if type(module).__name__ in MOE_LAYER_MAP]
 
 
+def is_moe_block(module: nn.Module) -> bool:
+    """Whether ``module`` holds routed experts: an EP layer, or a stock block holding its experts at a spelling a family
+    spec declares, whether or not the EP roster claims its class."""
+    return isinstance(module, EPMoELayerBase) or any(
+        isinstance(getattr(module, attr, None), nn.Module) for attr in experts_container_attrs()
+    )
+
+
+def _parent(model: nn.Module, path: str) -> nn.Module:
+    return model.get_submodule(path.rpartition(".")[0])
+
+
 def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False) -> nn.Module:
     """Replace every claimed MoE block of ``model`` with its family's EP layer, in place. ``weights_already_sharded``:
     the expert tensors already hold this rank's range (the lazy loader), so each layer adopts them."""
@@ -27,15 +41,18 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
 
     def build(path: str, block: nn.Module, layer_cls: type[EPMoELayerBase]) -> nn.Module:
         # recurse=True: only Gemma4 registers the expert tensors on the mapped class. Elsewhere they hang off a child
-        # module, so a shallow scan would pass the quantized checkpoints this rejects.
-        non_float = [n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point()]
+        # module, so a shallow scan would pass the quantized checkpoints this rejects. An fp8 tensor is a float to
+        # is_floating_point() and holds unscaled values all the same (an FP8 release from_pretrained left as is).
+        non_float = [
+            n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point() or p.element_size() == 1
+        ]
         if non_float:
             raise ValueError(
                 f"Expert Parallelism requires floating-point expert weights, but MoE layer '{path}' has non-float "
-                f"expert tensor(s) {non_float}: the whole-model load kept a natively quantized model's packed "
-                f"experts (gpt-oss's MXFP4, where transformers' MXFP4 kernels are installed). Of the layouts that reach "
-                f"this refusal, only the lazy EP loader decodes gpt-oss's MXFP4 release to bf16 as it reads it: an EP "
-                f"group (expert_parallel_size or "
+                f"or fp8 expert tensor(s) {non_float}: the whole-model load kept a natively quantized model's packed "
+                f"experts (gpt-oss's MXFP4, where transformers' MXFP4 kernels are installed, or an FP8 release). Of "
+                f"the layouts that reach this refusal, only the lazy EP loader decodes gpt-oss's MXFP4 release and "
+                f"Mistral Small 4's static-FP8 release to bf16 as it reads them: an EP group (expert_parallel_size or "
                 f"expert_tensor_parallel_size above 1) with ep_lazy_loading: true (the default). Every other layout "
                 f"(ep_lazy_loading: false, use_grouped_gemm with no EP group, context parallelism without one, TP-only "
                 f"MoE) loads the model whole and needs a BF16 checkpoint (e.g. 'unsloth/gpt-oss-20b-BF16' or a local "
@@ -47,7 +64,8 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         if is_global_main_process():
             logger.info(f"Patched {path} ({type(block).__name__}) -> {layer_cls.__name__}")
         layer = layer_cls(block, ep_config, weights_already_sharded=weights_already_sharded)
-        layer.install_sibling_router_agreement(model.get_submodule(path.rpartition(".")[0]))
+        if layer.expert_tp_size > 1:
+            layer.install_sibling_router_agreement(_parent(model, path), layer.expert_tp_group)
         return layer
 
     # No descent into a wrapped block: Gemma4 registers the expert tensors on the mapped class
@@ -74,3 +92,27 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model
+
+
+def install_moe_input_agreement(model: nn.Module, group) -> None:
+    """Hook every MoE block of ``model``, an EP layer or the HF block one would wrap, and any router an EP layer names
+    beside it, so the ranks of ``group`` route on its first rank's copy of each block's input: attention-TP partners
+    share a batch and each run, or dispatch, their own copy of every block. Idempotent. A model holding no MoE block
+    (a MoE config whose layers all build dense MLPs) routes nothing and takes no hook; raises on a model holding MoE
+    blocks, none of them claimed."""
+    blocks = [*named_ep_layers(model), *ep_claimed_blocks(model)]
+    if not blocks:
+        unclaimed = (
+            f"{path} ({type(block).__name__})" for path, block in model.named_modules() if is_moe_block(block)
+        )
+        if (first := next(unclaimed, None)) is not None:
+            raise ValueError(
+                f"{type(model).__name__} holds MoE blocks the EP roster does not claim (first: {first}; "
+                f"claimed classes: {sorted(MOE_LAYER_MAP)}), so its tensor-parallel partners would route on their own "
+                f"copies of each MoE input. Register the family's EP layer, or run it without tensor parallelism."
+            )
+        return
+    for path, block in blocks:
+        install_input_agreement(block, group)
+        if isinstance(block, EPMoELayerBase):
+            block.install_sibling_router_agreement(_parent(model, path), group)

@@ -206,7 +206,7 @@ def test_a_full_fine_tune_trains_the_tower_and_projector_from_image_rows_alone(p
     train, collator = _collated(processor, stock, tmp_path, ["one", "text"])
     model = _prepared(stock)
     args = SFTScriptArguments(dataset=["tiny/muse-glimmer-images"], train_on_completions_only=False)
-    apply_vision_options(args, model, ModelArguments(model_name_or_path="tiny"), processor, is_vlm=True)
+    apply_vision_options(args, model, ModelArguments(model_name_or_path="tiny"), processor, is_vlm=True, dataset=train)
     assert media_module_names(model) == MEDIA_MODULES
     model(**collator([train[1]]), use_cache=False).loss.backward()
     assert all(grad is None for grad in _media_grads(model).values())
@@ -240,7 +240,7 @@ def test_freeze_vision_tower_freezes_the_tower_and_the_projector(processor, stoc
     args = SFTScriptArguments(
         dataset=["tiny/muse-glimmer-images"], train_on_completions_only=False, freeze_vision_tower=True
     )
-    apply_vision_options(args, model, ModelArguments(model_name_or_path="tiny"), processor, is_vlm=True)
+    apply_vision_options(args, model, ModelArguments(model_name_or_path="tiny"), processor, is_vlm=True, dataset=train)
     frozen = {name for name, param in model.named_parameters() if not param.requires_grad}
     assert frozen == {name for name, _ in model.named_parameters() if name.startswith(tuple(MEDIA_MODULES))}
     batch = collator([train[0]])

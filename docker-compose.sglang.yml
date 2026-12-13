@@ -60,7 +60,7 @@ services:
     # last so a flag repeated there wins. Values per family: agent-docs/infrastructure/rollout-servers.md
     command: >
       python3 -m sglang.launch_server
-      --model-path ${SGLANG_MODEL:?set SGLANG_MODEL to a hub id or a local checkpoint dir}
+      --model-path "${SGLANG_MODEL:?set SGLANG_MODEL to a hub id or a local checkpoint dir}"
       --host 0.0.0.0
       --port ${SGLANG_PORT:-30000}
       --tp-size ${SGLANG_TP:-1}

@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """``jinja-templates/gemma4/gemma4-reasoning-effort.jinja`` states the episode's reasoning effort level and what it
 asks for in the system turn, never a token count, thinks unless ``enable_thinking`` is false, and otherwise renders the
-hub template token-for-token under the same switch on string content. A turn carrying no reasoning renders no thought
-channel with thinking on, and opens with the closed channel the generation prompt writes with thinking off."""
+hub template token-for-token on string content, but for a turn without reasoning, which opens with the closed channel
+under thinking off or as the last turn after a tool reply where no ``turns_follow`` is set, and a turn the hub closes
+before a prompt that continues it. A row's render starts with the prompt a server sends before its last turn."""
 
 import functools
 
@@ -208,6 +209,81 @@ def test_with_thinking_off_every_model_turn_opens_with_the_closed_channel(templa
     assert "<|turn>model\n<|channel>thought\n<channel|><|tool_call>call:run_code{" in ours
     assert ours == hub.replace("<|turn>model\n<|tool_call>", "<|turn>model\n<|channel>thought\n<channel|><|tool_call>")
     assert ours.count("<|channel>") == 1 + ours.endswith("<|turn>model\n<|channel>thought\n<channel|>")
+
+
+# The rows of issue 466: a turn with no reasoning after a tool reply, and text beside an earlier call.
+READ_FILE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        },
+    }
+]
+
+
+def _read_file(path: str) -> dict:
+    return {"type": "function", "function": {"name": "read_file", "arguments": {"path": path}}}
+
+
+REPORTED_ROWS = {
+    "unreasoned-after-reply": [
+        {"role": "user", "content": "Check the port."},
+        {"role": "assistant", "content": "", "tool_calls": [_read_file("/etc/a.conf")]},
+        {"role": "tool", "content": "port=80"},
+        {"role": "assistant", "content": "", "tool_calls": [_read_file("/etc/b.conf")]},
+    ],
+    "text-beside-call": [
+        {"role": "user", "content": "Check the port."},
+        {
+            "role": "assistant",
+            "content": "I'll start by reading the config.",
+            "tool_calls": [_read_file("/etc/a.conf")],
+        },
+        {"role": "tool", "content": "port=80"},
+        {"role": "assistant", "content": "Port is 80.", "reasoning_content": "Done."},
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "switch", [{}, {"enable_thinking": True}, {"enable_thinking": False}], ids=["unset", "on", "off"]
+)
+@pytest.mark.parametrize("row", sorted(REPORTED_ROWS))
+def test_a_reported_tool_row_trains_after_the_prompt_the_server_sends(template, row, switch):
+    """Through the tokenizer, as an SFT row renders: the row's render starts with the prompt a server on this template
+    sends before its last turn."""
+    tokenizer = load_cached_tokenizer(STOCK_TEMPLATE_REPO)
+    messages = REPORTED_ROWS[row]
+
+    def render(conversation, generation):
+        return tokenizer.apply_chat_template(
+            conversation,
+            tools=READ_FILE_TOOLS,
+            chat_template=template,
+            tokenize=False,
+            add_generation_prompt=generation,
+            **switch,
+        )
+
+    served = render(messages[:-1], True)
+    assert render(messages, False).startswith(served), served[-80:]
+    assert "<turn|>\n<|channel>" not in served
+
+
+def test_with_thinking_on_only_the_last_turn_after_a_reply_opens_the_closed_channel(template):
+    """The generation prompt after a tool reply opens the thought channel, so the last turn without reasoning there
+    opens with it closed; the same turn in history renders no channel, as the hub's, nor as the last turn of a prompt
+    that completions follow."""
+    trained = _render(template, REPORTED_ROWS["unreasoned-after-reply"], tools=READ_FILE_TOOLS)
+    assert "<tool_response|><|channel>thought\n<channel|><|tool_call>call:read_file" in trained
+    split = _render(template, REPORTED_ROWS["unreasoned-after-reply"], tools=READ_FILE_TOOLS, turns_follow=True)
+    assert split == trained.replace("<|channel>thought\n<channel|>", "")
+    history = [*REPORTED_ROWS["unreasoned-after-reply"], {"role": "tool", "content": "port=8080"}]
+    prompt = _render(template, history, tools=READ_FILE_TOOLS, add_generation_prompt=True)
+    assert prompt.count("<|channel>") == 1 and prompt.endswith("<tool_response|><|channel>thought\n")
 
 
 if __name__ == "__main__":

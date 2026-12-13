@@ -8,7 +8,8 @@ import weakref
 from dataclasses import dataclass
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, ProcessorMixin
+from transformers.utils.chat_template_utils import _get_template_variables
 
 from halo.data.conversation import (
     chat_template_kwargs,
@@ -20,6 +21,7 @@ from halo.data.conversation import (
 )
 from halo.data.turn_markers import lacks_terminator
 from halo.log import warn_once
+from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -157,15 +159,15 @@ def _probe_tool_round(arguments: Any) -> list[dict[str, Any]]:
     ]
 
 
-def render_tool_round_probe(template_owner: Any, arguments: Any, *, with_tools: bool, answer: str = "a") -> str | None:
+def render_tool_round_probe(
+    template_owner: Any, arguments: Any, *, with_tools: bool, answer: str | None = "a"
+) -> str | None:
     """The chat template's text for a user turn, one tool call carrying ``arguments``, its reply and the assistant's
-    ``answer``, declaring the tool under ``with_tools``; ``None`` where it raises. ``template_owner`` is the tokenizer
-    or processor whose template renders the rows."""
-    conversation = [
-        {"role": "user", "content": "q"},
-        *_probe_tool_round(arguments),
-        {"role": "assistant", "content": answer},
-    ]
+    ``answer`` (no turn after the reply under ``None``), declaring the tool under ``with_tools``; ``None`` where it
+    raises. ``template_owner`` is the tokenizer or processor whose template renders the rows."""
+    conversation = [{"role": "user", "content": "q"}, *_probe_tool_round(arguments)]
+    if answer is not None:
+        conversation.append({"role": "assistant", "content": answer})
     return _render_probe(template_owner, conversation, with_tools=with_tools)
 
 
@@ -261,17 +263,53 @@ def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: 
     return parse_tool_call_arguments(conversation)
 
 
+def _uses_template_variable(template_owner: Any, name: str) -> bool:
+    """Whether the chat template of ``template_owner`` reads the variable ``name``, any one of its templates where it
+    holds several."""
+    template = getattr(template_owner, "chat_template", None)
+    templates = template.values() if isinstance(template, dict) else [template]
+    return any(name in _get_template_variables(text) for text in templates)
+
+
 def render_chat_template(
-    tokenizer: PreTrainedTokenizer, conversation: Any, *, add_generation_prompt: bool = False, **template_kwargs
+    tokenizer: PreTrainedTokenizer,
+    conversation: Any,
+    *,
+    add_generation_prompt: bool = False,
+    turns_follow: bool = False,
+    **template_kwargs,
 ) -> str:
     """The chat template's text for ``conversation`` under ``template_kwargs``, its tool calls' arguments as the
-    template takes them (:func:`resolve_template_conversation`)."""
-    return tokenizer.apply_chat_template(
-        resolve_template_conversation(tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None),
-        tokenize=False,
-        add_generation_prompt=add_generation_prompt,
-        **template_kwargs,
+    template takes them (:func:`resolve_template_conversation`). ``turns_follow``, set where turns follow the
+    conversation as completions follow a split prompt, reaches only a template that reads it: a processor logs every
+    variable its template does not read as a stray processor kwarg. Raises ``ValueError`` naming ``chat_template``
+    where neither ``tokenizer`` nor, for a processor, its tokenizer holds a template and none is passed."""
+    if turns_follow and _uses_template_variable(tokenizer, "turns_follow"):
+        template_kwargs["turns_follow"] = True
+    conversation = resolve_template_conversation(
+        tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None
     )
+    try:
+        return tokenizer.apply_chat_template(
+            conversation, tokenize=False, add_generation_prompt=add_generation_prompt, **template_kwargs
+        )
+    except ValueError as exc:
+        # A tokenizer with a render of its own (mistral-common's) holds no jinja template and raises its own errors.
+        renders_itself = getattr(type(tokenizer), "apply_chat_template", None) not in (
+            PreTrainedTokenizerBase.apply_chat_template,
+            ProcessorMixin.apply_chat_template,
+        )
+        text_tokenizer = resolve_tokenizer(tokenizer)
+        holds_template = any(getattr(owner, "chat_template", "") is not None for owner in (tokenizer, text_tokenizer))
+        if renders_itself or holds_template or template_kwargs.get("chat_template") is not None:
+            raise
+        source = getattr(text_tokenizer, "name_or_path", "") or "The checkpoint"
+        raise ValueError(
+            f"{source} ships no chat template and chat_template is unset, so the run cannot render a conversation. "
+            f"Set chat_template to a .jinja file or a template string (for a base model, the template its chat "
+            f"release ships), or, for SFT on raw text, which needs no template, prepare the dataset with "
+            f"prepare_dataset.py --mode text and set train_on_completions_only: false."
+        ) from exc
 
 
 def render_conversation(

@@ -46,7 +46,7 @@ docker run -d --rm --name <job> --gpus all \
     --cap-add=SYS_PTRACE --env-file .env \
     -e HF_HOME="$D/hf" -e HF_DATASETS_CACHE="$D/hf/datasets" \
     -e TMPDIR="$D/tmp" -e HALO_DATA_ROOT="$D" \
-    -v $(pwd):/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
+    -v "$(pwd)":/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
     halo:blackwell \
     bash -lc "torchrun --nproc_per_node=8 scripts/training/sft.py <config> > \"$D/<job>.log\" 2>&1"
 ```
@@ -100,7 +100,7 @@ is unreachable.
 ```bash
 docker run -d --rm --name <job> \
     -e PYTHONPATH=/workspace -e HF_HOME="$D/hf" \
-    -v $(pwd):/workspace -v "$D:$D" -w /workspace \
+    -v "$(pwd)":/workspace -v "$D:$D" -w /workspace \
     halo:blackwell \
     bash -lc "pytest -m cpu tests/cpu > \"$D/<job>.log\" 2>&1"
 ```

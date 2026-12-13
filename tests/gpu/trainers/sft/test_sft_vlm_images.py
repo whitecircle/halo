@@ -33,11 +33,12 @@ from halo.configs.sft import SFTScriptArguments
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints.data_setup import apply_vision_options, prepare_raw_vlm_split
 from halo.entrypoints.model_setup import install_resolved_tokenizer, load_policy_model
+from halo.env import env_str
 from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.module_tree import embedding_module, media_module_names
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.distributed import shared_output_dir
-from tests.common.harness import gpu_test_main
+from tests.common.harness import gpu_test_main, skip_unless_local_checkpoint
 from tests.common.models import GEMMA4_26B_A4B_PATCHED, MUSE_GLIMMER_30B, QWEN3_5_2B, QWEN3_6_MOE_35B, QWEN3_VL_2B
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
 from tests.common.rank_log import log
@@ -51,7 +52,7 @@ FAMILIES = {
     "qwen3_vl": (QWEN3_VL_2B, 1),
     "qwen3_5": (QWEN3_5_2B, 1),
     "qwen3_5_moe": (QWEN3_6_MOE_35B, 2),
-    "gemma4": (GEMMA4_26B_A4B_PATCHED, 2),
+    "gemma4": (env_str("HALO_TEST_GEMMA4_MODEL", GEMMA4_26B_A4B_PATCHED), 2),
     "nemotron_h_omni": (None, 2),
     "muse_glimmer": (None, 1),
     "muse_glimmer_30b": (MUSE_GLIMMER_30B, 1),
@@ -173,7 +174,7 @@ def run(ctx):
     processor = install_resolved_tokenizer(policy.processing_class, policy.tokenizer)
     if ARGS.freeze_embedding:
         embedding_module(model, "input").requires_grad_(False)
-    apply_vision_options(args, model, model_config, processor, is_vlm=True)
+    apply_vision_options(args, model, model_config, processor, is_vlm=True, dataset=None)
 
     split = _rows(STEPS * ctx.world_size * 2)
     train_dataset, _, collator = prepare_raw_vlm_split(
@@ -239,4 +240,6 @@ def _materialized(param: torch.Tensor) -> torch.Tensor:
 
 
 if __name__ == "__main__":
+    if ARGS.family == "gemma4":
+        skip_unless_local_checkpoint(FAMILIES[ARGS.family][0], "HALO_TEST_GEMMA4_MODEL")
     run()

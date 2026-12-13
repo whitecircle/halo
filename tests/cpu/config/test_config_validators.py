@@ -10,7 +10,6 @@ import pytest
 
 from halo.configs.classification import ClassificationConfig
 from halo.configs.distillation import (
-    JSD_BETA_DISTILL_LOSSES,
     TOPK_DISTILL_LOSSES,
     TeacherDistillationConfig,
     TeacherDistillScriptArguments,
@@ -290,7 +289,7 @@ def test_distill_jsd_beta_that_is_not_a_number_raises(beta):
         TeacherDistillationConfig(**_CPU_OK, distill_loss="jensen_shannon", distill_jsd_beta=beta)
 
 
-@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name not in JSD_BETA_DISTILL_LOSSES])
+@pytest.mark.parametrize("loss", [name for name in _DISTILL_LOSSES if name not in ("jensen_shannon", "uld_hybrid")])
 def test_distill_jsd_beta_with_another_loss_raises(loss):
     """Only jensen_shannon and uld_hybrid read β, so a set β beside any other loss would be silently ignored."""
     with pytest.raises(ValueError, match=rf"distill_loss={loss} {_REFUSED}.*distill_jsd_beta"):

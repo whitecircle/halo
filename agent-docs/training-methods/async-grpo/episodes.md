@@ -101,6 +101,13 @@ What follows:
 - A turn past the cap, on the episode's last turn, or on the last turn the output budget affords ends the episode
   truncated, settled like a `max_turns` overflow.
 - Their rows train only under a negative advantage ([Untrainable turns](objective.md#untrainable-turns)).
+- The engine's next request leaves out a cut or empty turn that shows nothing (no visible text, no tool call, no
+  carried reasoning), since Mistral's templates raise on an empty assistant message; a nudge that then follows a user
+  turn joins it. The trajectory and the turn's row keep the turn. The
+  [single re-tokenized row](objective.md#single-row-fallback) renders what the request showed, so a later turn trains
+  after the context the engine read. Under carried reasoning a turn whose only output is a thought is in its retry's
+  request and out of every later one, so the single row invalidates the episode when that retry trains
+  ([Single-row fallback](objective.md#single-row-fallback)).
 
 The next turn runs under the same caps as any other. Under [carried reasoning](#carried-reasoning) a retry thinks on
 from where the cut stopped, so a per-turn cap binds only once `length_cutoff_penalty` charges cuts.

@@ -112,6 +112,7 @@ _PACKED_DEFAULT_FAMILIES = (
     "laguna",
     "lfm2_moe",
     "mistral4",
+    "muse_spark",
     "nemotron_h",
     "qwen3_5_moe_text",
     "qwen3_moe",
@@ -128,6 +129,7 @@ _PACKED_EP_FULL_FAMILIES = (
     "laguna",
     "lfm2_moe",
     "mistral4",
+    "muse_spark",
     "nemotron_h",
     "qwen3_next",
     "step3p7",
@@ -346,6 +348,7 @@ _LORA_SFT_ROWS = {
         "fsdp --qlora --save-reload",
         "cp --save-reload --resume",
         "cp --qlora --save-reload",
+        "tp --save-reload --resume",
     ),
 }
 
@@ -1017,6 +1020,14 @@ MANIFEST: dict[str, TestSpec] = {
                     ("qwen3_moe", "tp2dp2", 4, ("gpu", "full", "4gpu", "tp", "moe", "qwen3")),
                 )
             ),
+            # MoK's buffers sized from the DPO config's budget, through the reference sweep and the resume.
+            *(
+                Row(f"--trainer dpo --family qwen3_moe --mode mok{peft}", nproc=4, markers=markers)
+                for peft, markers in (
+                    ("", ("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
+                    (" --peft", ("gpu", "full", "4gpu", "ep", "lora", "moe", "qwen3")),
+                )
+            ),
             # Attention LoRA under expert TP on the families whose projections the index cannot name.
             *(
                 Row(f"--trainer dpo --family {family} --mode {mode} --peft", nproc=nproc, markers=markers)
@@ -1076,6 +1087,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode fsdp --fp32-masters --fused-adamw",
             "--mode ep --fp32-masters --fused-adamw",
             Row("--mode mok", nproc=4, markers=("gpu", "core", "4gpu", "ep", "moe", "qwen3")),
+            Row("--mode mok --mxfp8", nproc=4, markers=("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
         ),
         timeout=1200,
     ),
@@ -1225,6 +1237,22 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_native_mxfp4_roundtrip.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss"), timeout=1200
     ),
+    # The same life from a static-FP8 Mistral Small 4 release, and the release the gate refuses kept off EP as fp8.
+    "parallelism/ep/test_static_fp8_roundtrip.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "mistral4"), timeout=1200
+    ),
+    # The release against its bf16 conversion under the cookbook's other layouts.
+    "parallelism/ep/test_static_fp8_layouts.py": TestSpec(
+        nproc=4,
+        markers=("gpu", "full", "4gpu", "ep", "moe", "mistral4"),
+        timeout=1200,
+        args_matrix=(
+            Row("--layout ep2_cp2", nproc=2, markers=("gpu", "full", "2gpu", "ep", "cp", "moe", "mistral4")),
+            Row("--layout ep2_tp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "tp", "moe", "mistral4")),
+            Row("--layout etp2", nproc=2, markers=("gpu", "full", "2gpu", "etp", "moe", "mistral4")),
+            Row("--layout ep2_etp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "etp", "moe", "mistral4")),
+        ),
+    ),
     # The same life under the layouts with a load and save path of their own.
     "parallelism/ep/test_native_mxfp4_layouts.py": TestSpec(
         nproc=4,
@@ -1240,6 +1268,10 @@ MANIFEST: dict[str, TestSpec] = {
     # from_pretrained on rank 0.
     "parallelism/ep/test_gptoss_native_mxfp4_ep8.py": TestSpec(
         nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "gptoss"), timeout=2400
+    ),
+    # The static-FP8 Mistral Small 4 release at EP8, against the converter's output computed from it.
+    "parallelism/ep/test_mistral4_static_fp8_ep8.py": TestSpec(
+        nproc=8, markers=("gpu", "full", "8gpu", "ep", "moe", "mistral4"), timeout=3600
     ),
     "parallelism/ep/test_mok_backend.py": TestSpec(
         nproc=4,
@@ -2002,6 +2034,7 @@ MANIFEST: dict[str, TestSpec] = {
             "--mode dense",
             "--mode dense --chunked",
             "--mode dense --chunked --batch 1",
+            "--mode dense --group-contiguous",
             Row("--mode lora", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
             Row("--mode lora --chunked", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
             Row("--mode ep2", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
@@ -2346,8 +2379,13 @@ MANIFEST: dict[str, TestSpec] = {
     # Real checkpoints, so `full`.
     "trainers/lora/test_lora_sft_modes.py": TestSpec(
         nproc=2,
-        markers=("gpu", "full", "2gpu", "lora", "ep", "cp", "etp", "moe", "gptoss", "qwen3"),
+        markers=("gpu", "full", "2gpu", "lora", "ep", "cp", "tp", "etp", "moe", "gptoss", "qwen3"),
         args_matrix=tuple(f"--model {model} --mode {row}" for model, rows in _LORA_SFT_ROWS.items() for row in rows),
+        timeout=1500,
+    ),
+    "trainers/lora/test_lora_sft_tp4.py": TestSpec(
+        nproc=4,
+        markers=("gpu", "full", "4gpu", "lora", "tp", "qwen3"),
         timeout=1500,
     ),
     "trainers/lora/test_lora_sft_bailing.py": TestSpec(
@@ -3302,6 +3340,9 @@ MANIFEST: dict[str, TestSpec] = {
                 for case in cases
             ),
         ),
+    ),
+    "trainers/sft/test_sft_vlm_audio.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "vlm", "gemma4"), timeout=600
     ),
     "trainers/sft/test_sft_vlm.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "vlm", "qwen3"), timeout=600),
     "trainers/sft/test_sft_composite_text_rows_qwen3_5.py": TestSpec(

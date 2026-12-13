@@ -174,8 +174,8 @@ def _wrap(model: torch.nn.Module, ep_config: EPConfig, *, perturb: bool) -> None
 
 
 def _hook_effect(hook, param: torch.Tensor) -> str:
-    """What a hook does to a gradient of ones: each all-reduce (op, dtype, group ranks) and the scale, so hooks match
-    when they act alike."""
+    """What a hook does to a gradient of ones on an accumulation window's last step: each all-reduce (op, dtype, group
+    ranks) and the scale, so hooks match when they act alike."""
     probe = torch.zeros((), dtype=param.dtype, requires_grad=True)
     probe.grad = torch.ones((), dtype=param.dtype)
     reduces = []
@@ -184,7 +184,8 @@ def _hook_effect(hook, param: torch.Tensor) -> str:
         ranks = "default group" if group is None else dist.get_process_group_ranks(group)
         reduces.append(f"all_reduce({op}, {tensor.dtype}, {ranks})")
 
-    with patch.object(dist, "all_reduce", all_reduce):
+    # accelerate's sync flag is process-wide, and a train() that raised mid-accumulation leaves it False.
+    with patch.object(dist, "all_reduce", all_reduce), patch.object(GradientState(), "sync_gradients", True):
         hook(probe)
     return " ".join([*reduces, f"scale {probe.grad.item()!r}"])
 

@@ -110,7 +110,7 @@ On two 8-GPU nodes (world 16, domain 8) `pp_size=2` gives `dp_size` 8, `pp_size=
   ranks on the one domain of a single-domain job (it also needs Qwen3 or Qwen3.5/3.6 MoE, B300 and a Blackwell
   image built with it) —
   [Mixture-of-Kittens backend](../../agent-docs/parallelism/expert-parallelism.md#mixture-of-kittens-backend).
-- LoRA with TP, expert LoRA with ETP, offline GRPO adapters under CP —
+- LoRA with TP outside dense pure-TP SFT at DP=1, expert LoRA with ETP, offline GRPO adapters under CP —
   [TP](../../agent-docs/parallelism/tensor-parallelism.md#limitations),
   [ETP](../../agent-docs/parallelism/expert-tensor-parallelism.md#limitations),
   [CP](../../agent-docs/parallelism/context-parallelism.md#limitations) limitations.
