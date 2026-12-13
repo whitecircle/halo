@@ -492,6 +492,36 @@ def test_the_cache_refuses_other_rows_or_settings(tmp_path, rows, settings, matc
         attach_teacher_targets(_rows(), "test", cache, SETTINGS)
 
 
+@pytest.mark.parametrize(
+    ("teacher_rows", "saved_width", "student_rows", "expected_width", "error"),
+    [
+        (8, None, 8, None, None),
+        (8, 7, 7, 7, None),
+        (7, None, 8, 7, None),
+        (7, 7, 7, None, None),
+        (8, 7, 8, None, "sampled over 7 logits, but this student compares 8"),
+        (8, None, 7, None, "sampled over 8 logits, but this student compares 7"),
+    ],
+)
+def test_cached_draws_require_the_same_effective_vocab_width(
+    teacher_rows, saved_width, student_rows, expected_width, error
+):
+    cache = TeacherTargets(
+        "cache",
+        {
+            "teacher": {"vocab_size": teacher_rows, "token_ids_sha256": token_ids_digest(TOKENS)},
+            "vocab_width": saved_width,
+            "max_target_id": 6,
+        },
+    )
+    config = types.SimpleNamespace(get_text_config=lambda: types.SimpleNamespace(vocab_size=student_rows))
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            resolve_teacher_targets_vocab_width(cache, config, TOKENS)
+    else:
+        assert resolve_teacher_targets_vocab_width(cache, config, TOKENS) == expected_width
+
+
 def test_another_temperature_another_vocabulary_and_out_of_range_ids_are_refused(tmp_path):
     cache = _cache(tmp_path, _rows(), SETTINGS, temperature=2.0, max_id=VOCAB, tokens=TOKENS)
     with pytest.raises(ValueError, match="cannot be re-tempered"):

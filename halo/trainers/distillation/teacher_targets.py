@@ -241,9 +241,7 @@ def verify_teacher_targets_temperature(targets: TeacherTargets, temperature: flo
 
 
 def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokenizer) -> int | None:
-    """The compared width (:func:`~halo.trainers.distillation.divergences.resolve_vocab_width_of_rows`) between the
-    student and the teacher the cache recorded, which must map every token to the student's id and whose drawn ids
-    must all fall inside it."""
+    """Return the compared width, or None for all logits. Reject token or width mismatches and out-of-range IDs."""
     teacher = targets.manifest["teacher"]
     if token_ids_digest(tokenizer) != teacher["token_ids_sha256"]:
         raise ValueError(
@@ -254,6 +252,13 @@ def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokeniz
     student_rows = config.get_text_config().vocab_size
     width = resolve_vocab_width_of_rows(student_rows, teacher["vocab_size"], tokenizer)
     compared = student_rows if width is None else width
+    saved_width = targets.manifest["vocab_width"]
+    sampled = teacher["vocab_size"] if saved_width is None else saved_width
+    if sampled != compared:
+        raise ValueError(
+            f"{targets.directory} was sampled over {sampled} logits, but this student compares {compared}. "
+            f"Score the targets again for this student."
+        )
     if targets.manifest["max_target_id"] >= compared:
         raise ValueError(
             f"{targets.directory} holds a drawn token id {targets.manifest['max_target_id']}, outside the student's "
