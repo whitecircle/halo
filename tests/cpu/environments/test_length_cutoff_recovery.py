@@ -12,7 +12,7 @@ import pytest
 from huggingface_hub import try_to_load_from_cache
 
 from halo.environments.environment_base import EnvironmentBase
-from halo.environments.episodes.episode_keys import REWARD_COMPONENTS_KEY
+from halo.environments.episodes.episode_keys import EPISODE_INVALID_REASON_KEY, REWARD_COMPONENTS_KEY
 from halo.environments.episodes.messages import Message, Trajectory, engine_view
 from halo.environments.episodes.turn_recovery import TurnRecoveryMixin
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
@@ -699,6 +699,61 @@ def test_whole_trajectory_render_trains_the_answer_after_the_request_the_engine_
 
     assert row[:start] == _flat_render(env.observation_view(messages[:answer]), True, True)
     assert row[start:] == [*(ord(c) for c in "my final answer"), _END_TOKEN]
+
+
+def _cut_thought_episode(carry_reasoning: bool, retry: str):
+    """A turn cut inside its reasoning, then its retry: ``answer`` ends the episode, ``call`` runs a tool before the
+    answer, ``cut`` is cut again with visible text and ``empty`` ends on nothing before it, ``none`` is the episode
+    ending at the cut."""
+    env = _make_env(carry_reasoning=carry_reasoning, max_turns=2 if retry == "none" else 6)
+    eid = _reset(env)
+    if retry == "none":
+        _echo_call_step(env, eid)
+    step = env.step([eid], [""], [{"finish_reason": "length", "reasoning": "half a thought"}])[0]
+    if retry == "call":
+        _echo_call_step(env, eid)
+    elif retry == "cut":
+        env.step([eid], ["fragment"], [{"finish_reason": "length"}])
+    elif retry == "empty":
+        env.step([eid], [""], [{"finish_reason": "stop"}])
+    if retry != "none":
+        step = env.step([eid], ["my final answer"], [{"finish_reason": "stop"}])[0]
+    assert step.done
+    return env, step.trajectory
+
+
+@pytest.mark.parametrize("retry", ["answer", "call"])
+def test_whole_trajectory_render_drops_an_episode_whose_retry_read_a_carried_thought(retry):
+    """The retry's request showed the cut turn's thought, and the single row renders what the later requests show,
+    which leave the turn out: the episode leaves the group baseline, with the remedy."""
+    _env, traj = _cut_thought_episode(carry_reasoning=True, retry=retry)
+    trainer = _render_trainer()
+    trainer._carry_reasoning = True
+    _prompt, completion_ids, mask = trainer._tokenize_trajectory(SimpleNamespace(trajectory=traj))
+
+    assert mask.tolist() == [0] and completion_ids.numel() == 1
+    assert traj.episode_invalid
+    assert "train_on_sampled_tokens: true" in traj.info[EPISODE_INVALID_REASON_KEY]
+
+
+@pytest.mark.parametrize(
+    ("carry_reasoning", "retry"),
+    [(False, "answer"), (False, "call"), (True, "cut"), (True, "empty"), (True, "none")],
+)
+def test_whole_trajectory_render_trains_each_turn_after_its_request_around_a_cut_thought(carry_reasoning, retry):
+    """Without carried reasoning no request shows the cut turn; with it, an untrained retry or none leaves no trained
+    turn whose request held it. The episode stays, and each trained span follows its own request's render."""
+    env, traj = _cut_thought_episode(carry_reasoning, retry)
+    trainer = _render_trainer()
+    trainer._carry_reasoning = carry_reasoning
+    prompt, completion_ids, mask = trainer._tokenize_trajectory(SimpleNamespace(trajectory=traj))
+    row = prompt.tolist() + completion_ids.tolist()
+    weights = [0] * len(prompt) + mask.tolist()
+    contexts = [row[:i] for i in range(1, len(row)) if weights[i] and not weights[i - 1]]
+
+    assert not traj.episode_invalid
+    trained = [i for i, m in enumerate(traj.messages) if m.role == "assistant" and not m.untrainable]
+    assert contexts == [_flat_render(env.observation_view(traj.messages[:i]), True, True) for i in trained]
 
 
 def test_whole_trajectory_row_over_the_train_row_cap_is_one_masked_row():

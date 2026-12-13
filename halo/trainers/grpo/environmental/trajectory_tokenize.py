@@ -4,6 +4,7 @@ it, or under ``train_on_sampled_tokens`` one row per assistant turn over the eng
 import logging
 from collections.abc import Sequence
 from functools import cached_property
+from itertools import pairwise
 from typing import NamedTuple
 
 import torch
@@ -15,7 +16,7 @@ from halo.environments.episodes.episode_keys import (
     EPISODE_INVALID_KEY,
     EPISODE_INVALID_REASON_KEY,
 )
-from halo.environments.episodes.messages import shown_messages
+from halo.environments.episodes.messages import Message, is_silent_turn, shown_messages
 from halo.environments.registry import build_environment
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.environments.rollouts.episode_loop import RolloutResult
@@ -62,6 +63,16 @@ def rollout_template_kwargs(rollout_kwargs: dict, reasoning_effort: str | None) 
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
     return kwargs
+
+
+def _has_trained_retry_of_a_carried_thought(messages: Sequence[Message]) -> bool:
+    """Whether a trained turn retried a turn that showed only its carried reasoning: the retry's request held that
+    turn, while every later request, and so one render of the whole trajectory, leaves it out."""
+    turns = [m for m in messages if m.role == "assistant"]
+    return any(
+        is_silent_turn(turn, carried=False) and not is_silent_turn(turn, carried=True) and not retry.untrainable
+        for turn, retry in pairwise(turns)
+    )
 
 
 class TrajectoryTokenizeMixin:
@@ -240,6 +251,15 @@ class TrajectoryTokenizeMixin:
         messages = shown_messages(result.trajectory.messages) if result.trajectory else []
         first_assistant_idx = next((i for i, m in enumerate(messages) if m.role == "assistant"), None)
         if first_assistant_idx is None:
+            return self._masked_trajectory_tensors()
+        if self._carry_reasoning and _has_trained_retry_of_a_carried_thought(result.trajectory.messages):
+            self._invalidate_unrenderable_episode(
+                result,
+                "a cut or empty turn showed its retry only its carried reasoning and is left out of every later "
+                "request, and the single re-tokenized row renders what the later requests show, so it cannot train "
+                "the retry after the context it was sampled from; serve with --return-tokens-as-token-ids and "
+                "train_on_sampled_tokens: true to train each turn on the engine's own ids",
+            )
             return self._masked_trajectory_tensors()
         template_kwargs = self._template_kwargs(result.trajectory)
 

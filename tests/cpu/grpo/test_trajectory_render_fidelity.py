@@ -108,6 +108,7 @@ def _stub(tok):
         _batch_errors=BatchBuildFence(),
         async_config=types.SimpleNamespace(rollout_chat_template_kwargs={}, max_train_row_tokens=None),
         _rollout_env=engine_view_env(),
+        _carry_reasoning=False,
         _rows_over_cap=0,
         _warned_once=set(),
         # Named in the fall-back warning, whose remedy differs per engine.

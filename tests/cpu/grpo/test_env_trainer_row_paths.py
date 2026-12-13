@@ -250,6 +250,36 @@ def test_an_untrainable_turn_without_capture_does_not_force_the_fallback():
     assert SAMPLED_IDS_MISSING_WARNING not in trainer._warned_once
 
 
+def _carried_thought_result(sampled: list[int] | None) -> RolloutResult:
+    """A turn cut inside its reasoning, its nudge, and the trained retry whose ids are ``sampled``."""
+    cut = Message.assistant("", thinking="half a thought", truncated=True, token_ids=[5, 6], prompt_token_ids=[1, 2])
+    return _result(cut, Message.user("nudge"), _turn(sampled, prompt_len=4))
+
+
+@pytest.mark.parametrize("per_turn", [False, True], ids=["whole-trajectory", "per-turn-ids-missing"])
+def test_both_ways_into_the_single_row_drop_an_episode_whose_retry_read_a_carried_thought(per_turn):
+    trainer = _trainer(per_turn=per_turn)
+    trainer._rollout_env = engine_view_env(carry_reasoning=True)
+    result = _carried_thought_result(sampled=None)
+    [rows] = trainer._tokenize_step_rows([result])
+
+    assert len(rows) == 1 and rows[0].loss_mask.tolist() == [0]
+    assert result.trajectory.episode_invalid
+    assert (SAMPLED_IDS_MISSING_WARNING in trainer._warned_once) is per_turn
+
+
+def test_per_turn_rows_train_a_retry_that_read_a_carried_thought():
+    """Each row holds the engine's own prompt, so the retry trains and the episode stays."""
+    trainer = _trainer()
+    trainer._rollout_env = engine_view_env(carry_reasoning=True)
+    trainer._tokenize_trajectory = lambda result: pytest.fail("every turn is captured; no re-render")
+    result = _carried_thought_result(sampled=[7, 8])
+    [rows] = trainer._tokenize_step_rows([result])
+
+    assert [(row.completion_ids.tolist(), row.negative_only) for row in rows] == [([5, 6], True), ([7, 8], False)]
+    assert not result.trajectory.episode_invalid
+
+
 def test_untrainable_turns_that_became_no_row_are_counted():
     """Per-turn, the captured cut and empty turns became tagged rows and the uncaptured cut none, so one in three."""
     results = [

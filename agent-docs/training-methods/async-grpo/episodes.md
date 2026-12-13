@@ -105,7 +105,9 @@ What follows:
   carried reasoning), since Mistral's templates raise on an empty assistant message; a nudge that then follows a user
   turn joins it. The trajectory and the turn's row keep the turn. The
   [single re-tokenized row](objective.md#single-row-fallback) renders what the request showed, so a later turn trains
-  after the context the engine read.
+  after the context the engine read. Under carried reasoning a turn whose only output is a thought is in its retry's
+  request and out of every later one, which the single row does not follow
+  ([Single-row fallback](objective.md#single-row-fallback)).
 
 The next turn runs under the same caps as any other. Under [carried reasoning](#carried-reasoning) a retry thinks on
 from where the cut stopped, so a per-turn cap binds only once `length_cutoff_penalty` charges cuts.
