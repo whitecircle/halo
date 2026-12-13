@@ -6,7 +6,7 @@ import subprocess
 from tests.common.repo import REPO_ROOT
 
 
-def make_dry_run(
+def makefile_dry_run(
     *arguments: str, env: dict[str, str] | None = None, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
     """``make -n`` at the repo root on ``arguments``, its targets and ``NAME=value`` overrides."""

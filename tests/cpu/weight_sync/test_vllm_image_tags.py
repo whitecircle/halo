@@ -21,7 +21,7 @@ from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, veri
 from halo.weight_sync.clients.base import EngineImage
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
 from tests.common.fake_engines import FakeVLLMServer
-from tests.common.makefile import make_dry_run, shell_commands
+from tests.common.makefile import makefile_dry_run, shell_commands
 from tests.common.repo import REPO_ROOT, load_script_module
 
 DOCKERFILE = (REPO_ROOT / "Dockerfile.vllm").read_text(encoding="utf-8")
@@ -102,7 +102,7 @@ def _make_dry_run(
     """``make -n`` of one target on the scratch root ``/scratch``, with ``env`` in place of the caller's ``VLLM_*`` and
     ``INKLING2_*`` variables (the compose trainer exports ``VLLM_SERVER_URL``)."""
     inherited = {name: value for name, value in os.environ.items() if not name.startswith(("VLLM_", "INKLING2_"))}
-    return make_dry_run(target, "HALO_SCRATCH=/scratch", *overrides, check=check, env={**inherited, **(env or {})})
+    return makefile_dry_run(target, "HALO_SCRATCH=/scratch", *overrides, check=check, env={**inherited, **(env or {})})
 
 
 def _dry_run_inkling2(*overrides: str) -> tuple[str, str]:

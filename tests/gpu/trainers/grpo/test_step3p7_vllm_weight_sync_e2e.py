@@ -7,11 +7,11 @@ token rows, about a thousand positions, so a bf16 routing flip at one of them ad
 checkpoint fits vLLM: its clamp takes ``swiglu_limits`` of exactly 7, its image processor a 728/14 tower.
 
 Prerequisites (the server must own a GPU the trainer does not):
-    python tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py --write-checkpoint $DIR
+    python tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py --write-checkpoint "$DIR"
     # all GPUs visible, masked by CUDA_VISIBLE_DEVICES: NCCL P2P to the trainer's GPU needs the peer
     # device present in the server container (``--gpus device=7`` fails init with 'unhandled cuda error')
-    docker run -d --gpus all -e CUDA_VISIBLE_DEVICES=7 --network host --ipc host -v $DIR:$DIR \\
-        -e NCCL_IB_DISABLE=1 -e NCCL_P2P_LEVEL=NVL halo:vllm-0.32.0 $DIR --port 8000 \\
+    docker run -d --gpus all -e CUDA_VISIBLE_DEVICES=7 --network host --ipc host -v "$DIR:$DIR" \\
+        -e NCCL_IB_DISABLE=1 -e NCCL_P2P_LEVEL=NVL halo:vllm-0.32.0 "$DIR" --port 8000 \\
         --trust-remote-code --moe-backend triton --weight-transfer-config '{"backend": "nccl"}' \\
         --return-tokens-as-token-ids --max-model-len 1024 --gpu-memory-utilization 0.2 --enforce-eager
     HALO_TEST_STEP3P7_MODEL=$DIR VLLM_SERVER_URL=http://localhost:8000 VLLM_GROUP_HOST=127.0.0.1 \\

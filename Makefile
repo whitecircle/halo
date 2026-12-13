@@ -45,8 +45,10 @@ endif
 # in every recipe.
 scratch_dir = $(or $(HALO_SCRATCH),$(error HALO_SCRATCH is empty and no local mount besides / has 20 GB free: set it to a large host path (findmnt / df -h)))
 ENV_FILE  ?= .env
-AWS_DIR   ?= $(HOME)/.aws
+AWS_DIR   ?= $(or $(HOME),$(error HOME is unset: set AWS_DIR to the AWS config directory, or AWS_DIR= to mount none))/.aws
 MNT_MOUNT ?= -v "$(scratch_dir):$(scratch_dir)"
+# A leading ~ the caller's shell left in a value (zsh expands none after =), which the quotes below would keep literal.
+host_path = $(patsubst ~/%,$(HOME)/%,$(1))
 
 # Shared GPU container settings for anything that needs the image. Host networking lets a job reach
 # a rollout server started by docker compose on the same host; $(CURDIR) is the Make builtin for the
@@ -56,12 +58,12 @@ MNT_MOUNT ?= -v "$(scratch_dir):$(scratch_dir)"
 DOCKER_RUNTIME ?=
 DOCKER_RUN = docker run --rm $(if $(strip $(DOCKER_RUNTIME)),--runtime $(DOCKER_RUNTIME),) --gpus all --network host \
   --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 --shm-size=128g \
-  $(if $(strip $(ENV_FILE)),--env-file "$(ENV_FILE)",) \
+  $(if $(strip $(ENV_FILE)),--env-file "$(call host_path,$(ENV_FILE))",) \
   -e HF_HOME="$(scratch_dir)/hf" -e HF_DATASETS_CACHE="$(scratch_dir)/hf/datasets" \
   -e TMPDIR="$(scratch_dir)/tmp" -e HALO_DATA_ROOT="$(scratch_dir)" \
   -e PYTHONPATH=/workspace -e CUDA_DEVICE_MAX_CONNECTIONS=1 $(EFA_DOCKER_FLAGS) $(NCCL_PROTO_ENV) \
   $(SERVER_TIER_DOCKER_ENV) $(EQUIVALENCE_DOCKER_FLAGS) $(EXTRA_DOCKER_ENV) \
-  -v "$(CURDIR):/workspace" $(MNT_MOUNT) $(if $(strip $(AWS_DIR)),-v "$(AWS_DIR):/root/.aws",) -w /workspace \
+  -v "$(CURDIR):/workspace" $(MNT_MOUNT) $(if $(strip $(AWS_DIR)),-v "$(call host_path,$(AWS_DIR)):/root/.aws",) -w /workspace \
   $(IMAGE)
 # The server tiers' own flags, set per target (see test-gpu-vllm); kept apart from the caller's
 # EXTRA_DOCKER_ENV so a caller's flags add to them instead of replacing them.
@@ -245,7 +247,7 @@ verify-move verify-artifacts verify-ep verify-cp verify-efficiency bench-band: E
 verify-move: ## move kit: HEAD_REF only moves BASE's code (BASE=<sha> [RENAMES=<map.json>] [MOVE_ARGS=...])
 	@test -n "$(BASE)" || { echo "BASE=<commit> is required"; exit 1; }
 	$(DOCKER_RUN_CPU) python -m tests.common.equivalence.move_kit $(EQUIVALENCE_ARGS) \
-	  $(if $(RENAMES),--renames $(RENAMES)) $(MOVE_ARGS)
+	  $(if $(RENAMES),--renames "$(RENAMES)") $(MOVE_ARGS)
 
 verify-artifacts: ## checkpoint artifacts of every CPU saver mode, BASE vs HEAD_REF (BASE=<sha> [FAMILIES=...] [ACCEPT=...])
 	@test -n "$(BASE)" || { echo "BASE=<commit> is required"; exit 1; }
@@ -347,7 +349,7 @@ push-public-vllm-inkling2: ecr-public-login ## publish halo:vllm-$(VLLM_INKLING2
 push-public-all: push-public-blackwell push-public-hopper push-public-vllm push-public-vllm-inkling2 push-public-sglang ## publish all five to ECR Public
 
 train: ## run a training config: make train CONFIG=... [METHOD=sft] NPROC=8 EXTRA="--expert_parallel_size=8"
-	$(DOCKER_RUN) bash -lc "python -m halo.cli launch $(strip $(METHOD)) $(CONFIG) \
+	$(DOCKER_RUN) bash -lc "python -m halo.cli launch $(strip $(METHOD)) '$(CONFIG)' \
 	  --nproc $(NPROC) -- $(EXTRA)"
 
 # Inkling 2 under rollout_adapter_sync, on the Inkling 2 vLLM image (make build-vllm-inkling2): one release directory

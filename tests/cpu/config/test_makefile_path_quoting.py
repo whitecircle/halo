@@ -1,13 +1,14 @@
 #!/usr/bin/env python
-"""A checkout, scratch volume, HF cache, env file or home directory whose path holds a space reaches every command the
-``Makefile`` runs whole: the space moves no boundary between the words bash splits a recipe into."""
+"""A checkout, scratch volume, HF cache, env file, home directory, config or renames map whose path holds a space
+reaches every command the ``Makefile`` runs whole: the space moves no boundary between the words bash splits a recipe
+into."""
 
 import os
 import re
 
 import pytest
 
-from tests.common.makefile import make_dry_run, shell_commands
+from tests.common.makefile import makefile_dry_run, shell_commands
 from tests.common.repo import REPO_ROOT
 
 # Each host path a recipe expands, holding a space. HOME places the default AWS_DIR.
@@ -18,6 +19,8 @@ SPACED = {
     "HF_CACHE": "/mnt/hf cache",
     "ENV_FILE": "/etc/halo env/.env",
     "HOME": "/home/halo user",
+    "CONFIG": "/mnt/big disk/configs/sft.yaml",
+    "RENAMES": "/srv/halo checkout/renames.json",
 }
 PLAIN = {name: path.replace(" ", "-") for name, path in SPACED.items()}
 DOCKER_RUN = {"CURDIR", "HALO_SCRATCH", "ENV_FILE", "HOME"}
@@ -33,13 +36,13 @@ TARGETS = {
     ("test-gpu-sglang",): DOCKER_RUN,
     ("bench",): DOCKER_RUN,
     ("bench-band",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
-    ("verify-move",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
+    ("verify-move",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR", "RENAMES"},
     ("verify-artifacts",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
     ("verify-ep",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
     ("verify-ep", "TIER=gpu"): DOCKER_RUN | {"GIT_COMMON_DIR"},
     ("verify-cp",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
     ("verify-efficiency",): DOCKER_RUN_CPU | {"GIT_COMMON_DIR"},
-    ("train",): DOCKER_RUN,
+    ("train",): DOCKER_RUN | {"CONFIG"},
     ("up-vllm-inkling2",): DOCKER_RUN,
     ("train-inkling2",): DOCKER_RUN,
     ("clean",): {"HALO_SCRATCH"},
@@ -48,11 +51,10 @@ TARGETS = {
 
 def _commands(target: tuple[str, ...], paths: dict[str, str]) -> list[list[str]]:
     overrides = [f"{name}={path}" for name, path in paths.items() if name != "HOME"]
-    listing = make_dry_run(
+    listing = makefile_dry_run(
         *target,
         *overrides,
         "BASE=base",
-        "CONFIG=config.yaml",
         "IMAGE_ID=sha256:0",
         env={"PATH": os.environ["PATH"], "HOME": paths["HOME"]},
     ).stdout
@@ -84,6 +86,31 @@ def test_every_target_that_runs_the_image_is_checked():
     }
     assert "test-cpu" in runners, "the recipe scan lost its anchor"
     assert runners <= {target[0] for target in TARGETS}
+
+
+def test_a_tilde_left_in_a_credential_path_and_an_unset_home_fail_no_mount_silently():
+    """zsh passes ``AWS_DIR=~/creds`` through unexpanded, which the quoted mount would hand docker as a literal ``~``,
+    and with HOME unset the default would mount ``/.aws``."""
+    home = SPACED["HOME"]
+    listing = makefile_dry_run(
+        "test-gpu-core",
+        "HALO_SCRATCH=/scratch",
+        "AWS_DIR=~/creds",
+        "ENV_FILE=~/halo.env",
+        env={"PATH": os.environ["PATH"], "HOME": home},
+    ).stdout
+    words = [word for command in shell_commands(listing) for word in command]
+    assert f"{home}/creds:/root/.aws" in words
+    assert f"{home}/halo.env" in words
+    homeless = makefile_dry_run(
+        "test-gpu-core", "HALO_SCRATCH=/scratch", env={"PATH": os.environ["PATH"]}, check=False
+    )
+    assert homeless.returncode != 0
+    assert "HOME is unset" in homeless.stderr
+    creds_free = makefile_dry_run(
+        "test-gpu-core", "HALO_SCRATCH=/scratch", "AWS_DIR=", env={"PATH": os.environ["PATH"]}
+    )
+    assert "/root/.aws" not in creds_free.stdout
 
 
 if __name__ == "__main__":
