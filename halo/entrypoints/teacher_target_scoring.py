@@ -5,6 +5,8 @@ manifest holding each split's identity. Data-parallel over ranks with an unshard
 import gc
 import logging
 import os
+import uuid
+from collections.abc import Iterable
 
 import numpy as np
 import torch
@@ -33,7 +35,7 @@ from halo.entrypoints.model_setup import (
 )
 from halo.entrypoints.script import init_training_script
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows
-from halo.runtime.collectives import combine_across_ranks
+from halo.runtime.collectives import broadcast_from_rank0, combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import is_output_shared_filesystem
 from halo.runtime.ranks import get_global_rank, get_global_world_size, get_num_nodes, is_global_main_process
@@ -49,7 +51,6 @@ from halo.trainers.distillation.teacher_distillation import (
 from halo.trainers.distillation.teacher_targets import (
     TEACHER_TARGET_TOKEN_COLUMNS,
     TEACHER_TARGETS_FORMAT,
-    TEACHER_TARGETS_MANIFEST,
     TEACHER_TARGETS_VERSION,
     TeacherTargetShardWriter,
     draw_teacher_targets,
@@ -88,16 +89,19 @@ def _score_rows(teacher, rows, collator, writer, *, vocab_width, temperature, nu
     return {**totals, "unique_counts": unique_counts.tolist()}
 
 
-def _split_shards(split: str, world: int) -> list[str]:
-    return [os.path.join(split, f"shard-{shard:05d}-of-{world:05d}.arrow") for shard in range(world)]
+def _generation_shards(splits: Iterable[str], world: int) -> dict[str, list[str]]:
+    """COLLECTIVE: agree on a new set of shard paths for this scoring run, relative to the manifest."""
+    generation = broadcast_from_rank0(uuid.uuid4().hex if is_global_main_process() else None)
+    return {
+        split: [f"generation-{generation}/{split}/shard-{rank:05d}-of-{world:05d}.arrow" for rank in range(world)]
+        for split in splits
+    }
 
 
-def _score_shard(teacher, rows, collator, *, directory: str, split: str, rank: int, world: int, **draw) -> dict:
-    """Rank ``rank`` of ``world``'s contiguous share of ``rows``, drawn and written as its shard of ``split`` under
-    ``directory``; returns :func:`_score_rows`'s sums. ``draw`` holds its keyword settings."""
+def _score_shard(teacher, rows, collator, *, path: str, rank: int, world: int, **draw) -> dict:
+    """Write this rank's contiguous slice to ``path`` and return its scoring statistics."""
     start, stop = len(rows) * rank // world, len(rows) * (rank + 1) // world
-    os.makedirs(os.path.join(directory, split), exist_ok=True)
-    path = os.path.join(directory, _split_shards(split, world)[rank])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with TeacherTargetShardWriter(path) as writer, torch.no_grad():
         return _score_rows(teacher, rows.select(range(start, stop)), collator, writer, **draw)
 
@@ -216,25 +220,17 @@ def run_teacher_target_scoring(
     rank, world = get_global_rank(), get_global_world_size()
     directory = training_config.output_dir
     settings = teacher_target_settings(training_config)
-    # A manifest left by an earlier run would vouch for shards this run is about to replace.
-    run_on_rank0_raising_everywhere(
-        lambda: os.remove(manifest)
-        if os.path.exists(manifest := os.path.join(directory, TEACHER_TARGETS_MANIFEST))
-        else None,
-        lambda exc: f"Removing the stale {TEACHER_TARGETS_MANIFEST} from {directory} failed: {exc}",
-    )
+    rows_by_split = {name: rows for name, rows in (("train", train), ("test", test)) if rows is not None}
+    shards = _generation_shards(rows_by_split, world)
     splits = {}
-    for name, rows in (("train", train), ("test", test)):
-        if rows is None:
-            continue
+    for name, rows in rows_by_split.items():
         guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
         local = guard.run(
             lambda name=name, rows=rows: _score_shard(
                 teacher,
                 rows,
                 collator,
-                directory=directory,
-                split=name,
+                path=os.path.join(directory, shards[name][rank]),
                 rank=rank,
                 world=world,
                 vocab_width=vocab_width,
@@ -250,7 +246,7 @@ def run_teacher_target_scoring(
             "num_rows": len(rows),
             "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
             "settings": settings,
-            "shards": _split_shards(name, world),
+            "shards": shards[name],
             "stats": stats,
         }
         if is_global_main_process():
