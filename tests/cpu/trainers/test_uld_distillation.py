@@ -1,17 +1,20 @@
 #!/usr/bin/env python
 """``uld`` and ``uld_hybrid`` through the teacher-distillation trainer's ``compute_loss``: the values TRL 1.19.0's GOLD
 ``ULDLoss`` gives on the same row, the groups a micro-batch compares, a real tool-use row's, zero for one tokenizer on
-both sides, and ``jensen_shannon`` left bitwise as it was when its log-prob core was split out for the hybrid's matched
-term."""
+both sides, ``jensen_shannon`` left bitwise as it was when its log-prob core was split out for the hybrid's matched
+term, and the GPU rows that run every aligned loss."""
 
 import math
+import shlex
 import types
 from collections import defaultdict
+from typing import get_args
 
 import pytest
 import torch
 from torch import nn
 
+from halo.configs.distillation import AlignedGroupDistillLoss
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.pipeline.text_rows import build_chat_row_processor
@@ -22,6 +25,7 @@ from halo.trainers.distillation.teacher_distillation import DistributedTeacherDi
 from halo.trainers.distillation.uld import build_group_comparison, hybrid_uld_comparison, resolve_aligned_groups
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
+from tests.gpu.manifest import MANIFEST
 
 # One row of TRL's GOLD inputs: byte spans of a 13-byte text, the first token of each side the unsupervised prompt.
 STUDENT_VOCAB, TEACHER_VOCAB, TEMPERATURE = 11, 9, 2.0
@@ -352,56 +356,72 @@ def test_one_tokenizer_on_both_sides_with_equal_logits_scores_zero():
 
 
 # Compared groups per row, one token on each side each; the first token of a row is its unsupervised prompt.
-POOLED_ROW_GROUPS = (10, 3, 4)
+# (compared groups, student tokens per group) of each row; the teacher spells every group as one token.
+POOLED_ROWS = ((10, 1), (3, 2), (4, 1))
+_STUDENT_COLUMNS = ("input_ids", "attention_mask", "labels", "student_group_ids")
 
 
 def _pooled_batch() -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
-    """``(batch, student logits, teacher logits)`` of rows comparing :data:`POOLED_ROW_GROUPS` groups, right-padded."""
-    width = max(POOLED_ROW_GROUPS) + 1
-    group_ids = torch.full((len(POOLED_ROW_GROUPS), width), -1)
-    for row, groups in enumerate(POOLED_ROW_GROUPS):
-        group_ids[row, : groups + 1] = torch.arange(groups + 1)
-    attended = group_ids >= 0
+    """``(batch, student logits, teacher logits)`` of :data:`POOLED_ROWS`, right-padded. Each row's first token is a
+    group of its own that no logit predicts, so it is never compared."""
+    student_lengths = [1 + groups * tokens for groups, tokens in POOLED_ROWS]
+    student_groups = torch.full((len(POOLED_ROWS), max(student_lengths)), -1)
+    teacher_groups = torch.full((len(POOLED_ROWS), max(groups for groups, _ in POOLED_ROWS) + 1), -1)
+    for row, (groups, tokens) in enumerate(POOLED_ROWS):
+        student_groups[row, : student_lengths[row]] = torch.arange(groups + 1).repeat_interleave(
+            torch.tensor([1] + [tokens] * groups)
+        )
+        teacher_groups[row, : groups + 1] = torch.arange(groups + 1)
+    student_attended, teacher_attended = student_groups >= 0, teacher_groups >= 0
     generator = torch.Generator().manual_seed(0)
-    input_ids = torch.randint(0, STUDENT_VOCAB, group_ids.shape, generator=generator) * attended
-    labels = input_ids.masked_fill(~attended, LABEL_IGNORE_INDEX)
+    input_ids = torch.randint(0, STUDENT_VOCAB, student_groups.shape, generator=generator) * student_attended
+    labels = input_ids.masked_fill(~student_attended, LABEL_IGNORE_INDEX)
     labels[:, 0] = LABEL_IGNORE_INDEX
     batch = {
         "input_ids": input_ids,
-        "attention_mask": attended.long(),
+        "attention_mask": student_attended.long(),
         "labels": labels,
-        "teacher_input_ids": torch.randint(0, TEACHER_VOCAB, group_ids.shape, generator=generator) * attended,
-        "teacher_attention_mask": attended.long(),
-        "student_group_ids": group_ids,
-        "teacher_group_ids": group_ids.clone(),
+        "teacher_input_ids": torch.randint(0, TEACHER_VOCAB, teacher_groups.shape, generator=generator)
+        * teacher_attended,
+        "teacher_attention_mask": teacher_attended.long(),
+        "student_group_ids": student_groups,
+        "teacher_group_ids": teacher_groups,
     }
-    student_logits = 3 * torch.randn(*group_ids.shape, STUDENT_VOCAB, generator=generator)
-    teacher_logits = 3 * torch.randn(*group_ids.shape, TEACHER_VOCAB, generator=generator)
+    student_logits = 3 * torch.randn(*student_groups.shape, STUDENT_VOCAB, generator=generator)
+    teacher_logits = 3 * torch.randn(*teacher_groups.shape, TEACHER_VOCAB, generator=generator)
     return batch, student_logits, teacher_logits
 
 
 @pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
 def test_the_loss_and_its_terms_pool_every_compared_group_of_the_micro_batch(distill_loss):
-    """One mean over the micro-batch's groups: each row's own value, weighted by its group count, not a mean of the
-    rows' means, which differs here by more than the tolerance."""
+    """One mean over the micro-batch's groups: each row's own value weighted by its group count. A mean of the rows'
+    means, or a mean weighted by each row's student tokens, differs here by more than the tolerance."""
     batch, student_logits, teacher_logits = _pooled_batch()
     trainer = _trainer_on(student_logits, teacher_logits, distill_loss)
     loss = trainer.compute_loss(trainer.model, batch).item()
     pooled = {"loss": loss, **{name: trainer.stored[name].item() for name in trainer._group_comparison.metric_names}}
     per_row = defaultdict(list)
-    for row, groups in enumerate(POOLED_ROW_GROUPS):
-        length = groups + 1
-        row_batch = {key: value[row : row + 1, :length] for key, value in batch.items()}
-        row_trainer = _trainer_on(student_logits[row, :length], teacher_logits[row, :length], distill_loss)
+    for row, (groups, tokens) in enumerate(POOLED_ROWS):
+        student_length, teacher_length = 1 + groups * tokens, 1 + groups
+        row_batch = {
+            key: value[row : row + 1, : student_length if key in _STUDENT_COLUMNS else teacher_length]
+            for key, value in batch.items()
+        }
+        row_trainer = _trainer_on(
+            student_logits[row, :student_length], teacher_logits[row, :teacher_length], distill_loss
+        )
         per_row["loss"].append(row_trainer.compute_loss(row_trainer.model, row_batch).item())
         for name in row_trainer._group_comparison.metric_names:
             per_row[name].append(row_trainer.stored[name].item())
     assert pooled.keys() == per_row.keys() == ({"loss"} | set(trainer._group_comparison.metric_names))
-    total = sum(POOLED_ROW_GROUPS)
+    group_counts = [groups for groups, _ in POOLED_ROWS]
+    token_counts = [groups * tokens for groups, tokens in POOLED_ROWS]
     for name, values in per_row.items():
-        weighted = sum(groups * value for groups, value in zip(POOLED_ROW_GROUPS, values, strict=True)) / total
+        weighted = sum(count * value for count, value in zip(group_counts, values, strict=True)) / sum(group_counts)
         torch.testing.assert_close(pooled[name], weighted, rtol=1e-6, atol=0)
+        by_tokens = sum(count * value for count, value in zip(token_counts, values, strict=True)) / sum(token_counts)
         assert abs(sum(values) / len(values) - weighted) > 1e-3, f"{name}: the row means do not tell the two apart"
+        assert abs(by_tokens - weighted) > 1e-3, f"{name}: the student-token weights do not tell the two apart"
 
 
 def _jensen_shannon_before_the_split(student_logits, teacher_logits, temperature, jsd_beta):
@@ -433,6 +453,23 @@ def test_jensen_shannon_is_bitwise_what_it_was(beta, temperature, dtype):
     # Bitwise, a NaN where the old gradient had one: the floored -inf logits give reverse KL an overflowing gradient.
     torch.testing.assert_close(loss, reference, rtol=0, atol=0)
     torch.testing.assert_close(gradient, reference_gradient, rtol=0, atol=0, equal_nan=True)
+
+
+def test_the_gpu_rows_run_every_aligned_loss_in_every_mode_with_and_without_chunks():
+    """A loss added to ``AlignedGroupDistillLoss`` and missing from the manifest's rows would run on no GPU."""
+    launched = [
+        shlex.split(args) for args, _ in MANIFEST["trainers/other/test_uld_distillation_parallel.py"].launches()
+    ]
+    rows = [(args[args.index("--mode") + 1], args[args.index("--loss") + 1], "--chunked" in args) for args in launched]
+    modes = {mode for mode, _, _ in rows}
+    assert modes == {"ep2", "tp2", "single"}
+    expected = {
+        (mode, loss, chunked)
+        for mode in modes
+        for loss in get_args(AlignedGroupDistillLoss)
+        for chunked in (False, True)
+    }
+    assert sorted(rows) == sorted(expected)
 
 
 if __name__ == "__main__":

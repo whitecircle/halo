@@ -183,7 +183,7 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, student_model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     # Before any teacher weight loads (the trainer checks again).
     teacher_model = None
@@ -202,7 +202,9 @@ def main():
             model_config=model_config,
             training_config=training_config,
             requested_attn=attn_default,
-            is_vlm=uses_teacher_image_class(args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm),
+            is_vlm=uses_teacher_image_class(
+                args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm, dataset=ds
+            ),
             local_rank=context.local_rank,
         )
 

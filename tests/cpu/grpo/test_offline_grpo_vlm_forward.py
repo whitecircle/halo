@@ -183,11 +183,12 @@ def test_a_batch_holding_no_image_is_refused_through_the_chunked_path(monkeypatc
     image_batch, text_batch = _batches(processor, [True], [False])
     embedding_module(model, "input").requires_grad_(False)
     apply_vision_options(
-        SimpleNamespace(freeze_vision_tower=False, min_pixels=None, max_pixels=None),
+        SimpleNamespace(freeze_vision_tower=False, min_pixels=None, max_pixels=None, images_field="images"),
         model,
         SimpleNamespace(use_peft=False, lora_target_modules=None),
         None,
         is_vlm=True,
+        dataset=None,
     )
     wide_mesh = SimpleNamespace(mesh_info=SimpleNamespace(mesh=SimpleNamespace(size=lambda: 2)))
     monkeypatch.setattr(data_setup, "fsdp2_param_groups", lambda model: [wide_mesh])
