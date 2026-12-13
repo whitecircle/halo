@@ -12,8 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from accelerate.data_loader import prepare_data_loader
 from datasets import Dataset
 from torch import nn
+from torch.utils.data import DataLoader
 from transformers import NemotronHConfig
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssMLP
@@ -355,11 +357,25 @@ def test_the_supported_passes_are_not_refused():
         ({"lowp_precision": "fp4", "generate_eval_examples": True}, "generate_eval_examples"),
         ({"lowp_precision": "fp4", "torch_compile": True}, "Set torch_compile: false"),
         ({"lowp_precision": "bf16", "torch_compile": True}, "Set torch_compile: false"),
+    ),
+)
+def test_unsupported_passes_are_refused_before_a_load(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        _refusal(**overrides)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    (
         ({"lowp_precision": "fp4", "loader": {"split_batches": True}}, "Remove split_batches"),
         ({"lowp_precision": "bf16", "loader": {"dispatch_batches": True}}, "Remove dispatch_batches"),
     ),
 )
-def test_unsupported_passes_are_refused_before_a_load(overrides, message):
+def test_a_split_or_dispatched_batch_is_refused_on_more_than_one_rank(monkeypatch, overrides, message):
+    """One rank's loader is not sharded, so it reads whole batches either way."""
+    _refusal(**overrides)
+    monkeypatch.setattr(lowp_calibration, "is_presharded_dataset_load_across_ranks", lambda *_: False)
+    monkeypatch.setattr(lowp_calibration, "get_global_world_size", lambda: 2)
     with pytest.raises(ValueError, match=message):
         _refusal(**overrides)
 
@@ -389,6 +405,27 @@ def test_rows_that_leave_a_short_batch_are_refused_before_a_load(monkeypatch):
     for rows, eval_batch_size in ((8, 1), (9, 2)):
         with pytest.raises(ValueError, match="does not fill whole evaluation batches on each of the 3"):
             _refusal(lowp_precision="fp4", rows=rows, eval_batch_size=eval_batch_size, padding_free=True)
+
+
+@pytest.mark.parametrize(("world", "batch"), ((2, 1), (4, 3), (8, 2)))
+def test_even_batches_off_changes_no_rank_s_batches_over_whole_rounds(world, batch):
+    """The row-count rule leaves no short round, the one place ``even_batches`` decides what a rank reads, so the pass
+    lets it off. A row past whole rounds is the control that tells the two settings apart."""
+
+    def batches(rows: int, rank: int, even_batches: bool) -> list[list[int]]:
+        loader = prepare_data_loader(
+            DataLoader(list(range(rows)), batch_size=batch),
+            num_processes=world,
+            process_index=rank,
+            put_on_device=False,
+            even_batches=even_batches,
+        )
+        return [step.tolist() for step in loader]
+
+    whole = 3 * world * batch
+    for rank in range(world):
+        assert batches(whole, rank, True) == batches(whole, rank, False)
+    assert any(batches(whole + 1, rank, True) != batches(whole + 1, rank, False) for rank in range(world))
 
 
 def _rows(count: int = 12) -> Dataset:
