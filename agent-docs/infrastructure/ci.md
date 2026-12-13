@@ -115,9 +115,9 @@ Halo 1.3.1 was validated with these runs, the GPU ones on 8× B300 machines:
   four-GPU launches on an earlier candidate.
 - **Other GPU rows:** 1,362 launches of `-m "gpu and not core"` on the released images, the rollout-server rows
   against the vLLM 0.32.0 and SGLang 0.5.22 images included. All pass but the Step-3.7 vLLM weight-sync end-to-end
-  row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`), which holds one probe position to
-  0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and server image see the trainer and the
-  server up to 0.36 nats apart on identical weights
+  row (`tests/gpu/trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py`), which on that release held one probe
+  position to 0.06 nats, while the Step-3.7 push-exact rows on the same checkpoint and server image see the
+  trainer and the server up to 0.36 nats apart on identical weights
   ([Trainer and engine noise](../training-methods/async-grpo/objective.md#trainer-and-engine-noise)).
 - **Throughput against 1.3.0:** Qwen3-8B FSDP2 runs within 0.2% a step, gpt-oss-20b EP8 0.4% slower and
   Qwen3.5-35B-A3B EP8 about 2% slower, with the cause not found. These are 20-step launches on one machine, two to

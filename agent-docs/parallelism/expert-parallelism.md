@@ -70,7 +70,7 @@ explicit import of every family class.
 A family declares ten capabilities, nine on its `MoEFamilySpec` and one on its EP layer, all on by
 default; a family turning one off is the whole restriction. Every family absent from the table inherits the
 defaults and runs the full EP surface but `moe_backend: mok`, which is off unless a family declares
-`supports_mok`, as Qwen3 MoE and Qwen3.5/3.6 MoE do ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
+`supports_mok` ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)).
 The table is pinned against the specs and classes by `tests/cpu/parallelism/test_docs_limitation_tables.py`.
 
 | Family | Restricted capability | Declaration |
@@ -738,7 +738,7 @@ the training scripts seed it. A Python-API run that seeds ranks differently trai
 | `use_liger_kernel` | supported. `swiglu`/`geglu` default off only for an **upstream** applier, whose expert-FFN swap the EP layers replace (an explicit `liger_kernel_config` request is honored but inert there). A toolkit spec patches the dense and shared-expert MLPs, which the EP layers adopt unchanged, so its fused GLU stays on. RMSNorm, RoPE and CE/FLCE are unaffected by EP | `halo/model_loading/liger/dispatch.py` |
 | `moe_balancing` | `aux_loss` is inert on families whose EP layer severs the aux path (warned); `bias_update` raises where nothing carries the bias, and also where the family has no checkpoint slot to export it (Qwen3, Qwen3.5/3.6, Qwen3-Next, Qwen3.8-Flash-Next, Mistral4, Cohere2 MoE — `bias_update_transient` is the trainer-only opt-in there, and its bias reaches no export); both bias modes are downgraded to `none` under on-policy weight-sync RL | `callbacks/balancing.py` |
 | `full_determinism` | supported within one NVLink domain ([Determinism](#determinism)); rejected for an EP group spanning domains | `parallelism_rules.py` |
-| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP, except that `moe_backend: mok` refuses every low-precision recipe on the experts but MXFP8 forward and backward ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | — (`_reject_mok` under `moe_backend: mok`) |
+| `packing`, `padding_free`, `torch_compile`, `lowp_precision`, `dataset_num_proc` | not gated under EP; `moe_backend: mok` narrows `lowp_precision` ([Mixture-of-Kittens backend](#mixture-of-kittens-backend)) | — (`_reject_mok` under `moe_backend: mok`) |
 
 ## Troubleshooting
 

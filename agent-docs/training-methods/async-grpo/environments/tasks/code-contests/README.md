@@ -109,8 +109,8 @@ and the judge reads `notes-thinking.txt` as its context.
 `qwen3.8-27b-code-contests-notes-full-ep1-codeforces.yaml` keeps the 35B recipe's economy on the dense Qwen3.8-27B,
 with its own [effort template](../../../reasoning.md#effort-templates), and sizes the run apart. Its
 `max_concurrent_rollouts: 16` runs a rank's 48 train rows 16 at a time, where the 35B recipe's 96 runs them at once,
-and its eval round is 16 rows a rank. Its packing bins hold 32,768 tokens, and its timeouts are
-`request_timeout: 2000` and `episode_timeout: 5400`.
+and its eval round is 16 rows a rank. Its packing bins hold 32,768 tokens and its `request_timeout` is 2000;
+its `episode_timeout` and the watchdog it needs are in [Shipped recipes](../../../setup.md#shipped-recipes).
 
 Every notes recipe grades with `stop_on_first_failure: true`, since grading a wrong program to the end would use the
 [grading budget](grading.md#grading-budget) on tests already decided. The budget is `max_grading_seconds: 300`, which a

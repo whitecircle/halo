@@ -740,7 +740,7 @@ The fields `scripts/after_training/calibrate_lowp.py` parses beside an SFT confi
 |-----------|------|---------|-------------|
 | `calibration_rows` | `int` | `512` | Rows of the train split, after tokenization and packing, the pass runs, drawn without replacement. Must be `> 0`, at most the split's row count, and a multiple of the data-parallel rank count times `per_device_eval_batch_size`. |
 | `calibration_seed` | `int` | `0` | Seed of the draw that picks the rows. |
-| `calibration_baseline` | `str \| None` | `None` | Directory of an earlier pass; the loss increase against it is logged and recorded under `baseline`. Refused when its rows (`fingerprint`) or its label settings differ. |
+| `calibration_baseline` | `str \| None` | `None` | Directory of an earlier pass; the loss increase against it is logged and recorded under `baseline`. Refused when its rows (`fingerprint`), its label settings or its `per_device_eval_batch_size` differ, or when rank 0 cannot read it. |
 
 ## YAML shape
 
