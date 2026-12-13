@@ -206,7 +206,7 @@
   <h3>Sources</h3>
   <ul>
     <li><b>Songs:</b> 18,486 tagged songs from <a href="https://github.com/MTG/mtg-jamendo-dataset">MTG-Jamendo</a> (title, artist, mood and genre tags, no audio), CC BY-NC-SA 4.0.</li>
-    <li><b>Requests:</b> 22,338 real mood or situation requests from <a href="https://zenodo.org/records/15968495">JAMSessions</a> (RecSys 2025), filtered from 87,453, CC BY-SA 4.0.</li>
+    <li><b>Requests:</b> 22,338 real mood or situation requests from <a href="https://zenodo.org/records/15968495">JAMSessions</a> (RecSys 2025), filtered from its 87,453 unique requests, CC BY-SA 4.0.</li>
   </ul>
   <h3>How an example is built</h3>
   <p>For each request, <code>build_dataset.py</code> picks 30 candidates: songs that fit the mood, genre traps and wrong-mood distractors. The gold playlist follows fixed rules: right mood and situation, wished genre preferred, avoided genre never, at most 2 songs per artist. DPO pairs contrast the gold playlist with a copy broken in one way (wrong mood, duplicate, invented song, wrong count, too many songs by one artist).</p>

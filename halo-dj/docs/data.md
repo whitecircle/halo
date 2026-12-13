@@ -5,7 +5,7 @@ Each example pairs a real music request with 30 real candidate songs; the model 
 ## Sources
 
 - **Songs:** 18,486 tagged songs from [MTG-Jamendo](https://github.com/MTG/mtg-jamendo-dataset) (title, artist, mood and genre tags, no audio), CC BY-NC-SA 4.0.
-- **Requests:** 22,338 real mood or situation requests from [JAMSessions](https://zenodo.org/records/15968495) (RecSys 2025), filtered from 87,453, CC BY-SA 4.0.
+- **Requests:** 22,338 real mood or situation requests from [JAMSessions](https://zenodo.org/records/15968495) (RecSys 2025), filtered from its 87,453 unique requests, CC BY-SA 4.0.
 
 ## How an example is built
 
