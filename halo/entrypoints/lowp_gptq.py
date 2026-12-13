@@ -26,7 +26,15 @@ from halo.checkpoint.tools.lowp_gptq import (
     write_gptq_rank_file,
 )
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.kernels.lowp.gptq import GPTQ_DAMPING, GPTQ_FORMATS, GPTQ_LAZY_COLUMNS, HessianAccumulator, gptq_round
+from halo.kernels.lowp.calibration import expert_projection_attrs
+from halo.kernels.lowp.gptq import (
+    GPTQ_DAMPING,
+    GPTQ_FORMATS,
+    GPTQ_LAZY_COLUMNS,
+    GptqFormat,
+    HessianAccumulator,
+    gptq_round,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE
 from halo.kernels.lowp.spec import MLP_PROJECTIONS, LowpSpec, is_dense_mlp_projection, kept_block_indices
 from halo.models.introspection.module_tree import decoder_layer_index, text_backbone_prefix
@@ -35,7 +43,8 @@ from halo.models.moe.family_specs import shared_expert_attrs
 from halo.runtime.collectives import collective_device
 from halo.runtime.consensus import rank_max
 from halo.runtime.dtensor import to_local
-from halo.runtime.ranks import get_global_rank, get_global_world_size, is_multi_rank_run
+from halo.runtime.filesystem import is_output_shared_filesystem
+from halo.runtime.ranks import get_global_rank, get_global_world_size, get_num_nodes, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +63,7 @@ class GptqSettings:
     """``calibration_gptq_*``: the format the codes are rounded to, the calibration tokens an expert needs before
     GPTQ rounds it, and the Hessian memory a rank may hold."""
 
-    fmt: str
+    fmt: GptqFormat
     min_tokens: int = 128
     budget_gib: float = 24.0
 
@@ -68,16 +77,30 @@ class GptqSettings:
 
 
 def reject_unsupported_gptq(settings: GptqSettings | None, dist_args) -> None:
-    """Refuse, before any load, a GPTQ pass under a quantized forward: its Hessians are the bf16 model's, as the
-    pilot on issue #370 measured them."""
+    """Refuse, before any load, a GPTQ pass that cannot round what it claims: under a quantized forward (the Hessians
+    are the bf16 model's), under ``moe_backend: mok``, whose kernels compute the experts without the grouped
+    projections the observer reads, and across nodes that write to filesystems of their own, where rank 0's directory
+    would miss the other nodes' codes."""
     if settings is None:
         return
-    settings.validate()
     if dist_args.lowp_precision != "bf16":
         raise ValueError(
             f"calibration_gptq_format takes the Hessians of the bf16 forward, and lowp_precision="
             f"{dist_args.lowp_precision!r} quantizes it. Run the GPTQ pass under lowp_precision: bf16 with the run's "
             f"lowp_* scope; nvfp4's static input scales come from a separate pass under lowp_precision: fp4."
+        )
+    if dist_args.moe_backend == "mok":
+        raise ValueError(
+            "calibration_gptq_format reads each expert's input where the grouped GEMM runs, and moe_backend 'mok' "
+            "computes the experts in MoK's own kernels, which no observer sees: every expert would be rounded to "
+            "nearest. Run the GPTQ pass under moe_backend: deepep, which computes the same bf16 function."
+        )
+    if get_num_nodes() > 1 and not is_output_shared_filesystem():
+        raise ValueError(
+            f"calibration_gptq_format writes each rank's codes into output_dir, and these {get_num_nodes()} nodes write "
+            f"to filesystems of their own (DIST_OUTPUT_SHARED_FILESYSTEM=0), so rank 0's directory would miss the other "
+            f"nodes' codes and the export would refuse it. Point output_dir at a filesystem every node shares, or run "
+            f"the pass on one node."
         )
 
 
@@ -114,13 +137,6 @@ class _Roster:
     groups: list[_Group] = field(default_factory=list)
     layers: dict[str, EPMoELayerBase] = field(default_factory=dict)
     linears: dict[str, nn.Linear] = field(default_factory=dict)
-
-
-def expert_projection_attrs(layer: EPMoELayerBase) -> list[str]:
-    """The ``weight_attr`` of each grouped projection ``layer`` computes: its 3-D expert weights, in the order its
-    family declares them, which every rank lists alike, whatever tokens it receives. A bias is 2-D."""
-    adapters = {name for name, _ in layer.expert_lora_named_params()}
-    return [name for name, param in layer.expert_named_params() if param.ndim == 3 and name not in adapters]
 
 
 def _full(weight: torch.Tensor) -> torch.Tensor:
@@ -289,18 +305,21 @@ def _reject_unroundable(roster: _Roster, settings: GptqSettings) -> None:
             )
 
 
-def _reject_over_budget(roster: _Roster, settings: GptqSettings) -> int:
-    """COLLECTIVE: the largest Hessian memory any rank would hold, refused past the budget on every rank."""
+def _reject_over_budget(roster: _Roster, settings: GptqSettings) -> None:
+    """COLLECTIVE: refuse, on every rank, Hessians past the budget on the busiest rank. The experts' divide over the
+    ranks that hold them; every rank holds every dense projection's, so those cost the same at any rank count."""
+    dense = sum(group.hessian.nbytes() for group in roster.groups if group.layer is None)
     local = sum(group.hessian.nbytes() for group in roster.groups)
     (most,) = rank_max([local])
     if most > settings.budget_gib * _GIB:
         raise ValueError(
             f"GPTQ's Hessians take {most / _GIB:.1f} GiB on the busiest rank, past calibration_gptq_budget_gib="
             f"{settings.budget_gib:g}: every rounded input keeps a columns x columns fp32 matrix per local expert for "
-            f"the whole pass. Spread the experts over more ranks, narrow the lowp_* scope, or raise the budget if the "
-            f"GPU holds the model beside it. Qwen3-30B-A3B takes about 13.7 GiB a rank at expert_parallel_size 8."
+            f"the whole pass. {dense / _GIB:.1f} GiB of it are the dense projections', which every rank holds at any "
+            f"rank count (Qwen3-8B's take 22.5 GiB); more ranks divide only the experts'. Narrow the lowp_* scope, "
+            f"spread the experts over more ranks, or raise the budget if the GPU holds the model beside it. "
+            f"Qwen3-30B-A3B takes about 13.7 GiB a rank at expert_parallel_size 8."
         )
-    return most
 
 
 @contextmanager
@@ -429,12 +448,31 @@ def _starts(partitions: tuple[int, ...]) -> list[int]:
     return [sum(partitions[:i]) for i in range(len(partitions))]
 
 
+def _reject_unobserved(roster: _Roster) -> None:
+    """COLLECTIVE: refuse a pass in which no rank's forward reached a group's inputs at all, a dense projection's or
+    every expert of an EP layer's: its observer never ran (a path that skips the grouped projections), and GPTQ would
+    round nothing there while the export reports a GPTQ rounding."""
+    tokens = torch.tensor([int(group.hessian.tokens.sum()) for group in roster.groups], device=collective_device())
+    if is_multi_rank_run():
+        dist.all_reduce(tokens, op=dist.ReduceOp.SUM)
+    unobserved = [
+        group.outputs[0].site for group, count in zip(roster.groups, tokens.tolist(), strict=True) if not count
+    ]
+    if unobserved:
+        raise RuntimeError(
+            f"No calibration token reached {len(unobserved)} input(s) GPTQ rounds on any rank (first few: "
+            f"{unobserved[:4]}): their forward never reached the projection the observer reads. Check that the experts "
+            f"run on the grouped path, and that the rows reach these layers."
+        )
+
+
 def round_and_write(
     roster: _Roster, settings: GptqSettings, compute_dtype: torch.dtype, output_dir: str, generation: str
 ) -> dict:
     """COLLECTIVE: GPTQ over every group, a dense one on one rank in turn and an EP layer's experts on the rank holding
     them, each rank's codes written to its own file. Returns the manifest's ``gptq`` section, on every rank."""
     rank, world = get_global_rank(), get_global_world_size()
+    _reject_unobserved(roster)
     started = time.perf_counter()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()

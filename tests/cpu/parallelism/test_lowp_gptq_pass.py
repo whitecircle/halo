@@ -30,15 +30,19 @@ from halo.entrypoints import lowp_gptq
 from halo.entrypoints.lowp_calibration import run_lowp_calibration
 from halo.entrypoints.lowp_gptq import (
     GptqSettings,
+    _Group,
+    _Output,
+    _Roster,
     gptq_roster,
     observed_hessians,
     reject_unsupported_gptq,
     round_and_write,
 )
-from halo.kernels.lowp.gptq import gptq_round
+from halo.kernels.lowp.gptq import HessianAccumulator, gptq_round
 from halo.kernels.lowp.spec import LowpSpec
 from scripts.after_training import calibrate_lowp
 from tests.common.ep_stubs import stubbed_rank_ep_layer
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import (
     TINY_GPTOSS_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
@@ -322,13 +326,93 @@ def test_the_pass_writes_codes_an_export_reads_back(tmp_path):
         weights.verify("mlp.experts.0.gate_proj", -gate)
 
 
-def test_gptq_under_a_quantized_forward_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="takes the Hessians of the bf16 forward"):
-        _pass(_StubTrainer(LowpSpec(precision="fp4")), tmp_path, GptqSettings("nvfp4"))
-    with pytest.raises(ValueError, match="takes the Hessians of the bf16 forward"):
-        reject_unsupported_gptq(GptqSettings("nvfp4"), SimpleNamespace(lowp_precision="mxfp4"))
-    reject_unsupported_gptq(None, SimpleNamespace(lowp_precision="mxfp4"))
-    reject_unsupported_gptq(GptqSettings("mxfp4"), SimpleNamespace(lowp_precision="bf16"))
+def _gptq_args(**given) -> SimpleNamespace:
+    return SimpleNamespace(**{"lowp_precision": "bf16", "moe_backend": "deepep", **given})
+
+
+@pytest.mark.parametrize(
+    ("given", "message"),
+    (
+        ({"lowp_precision": "mxfp4"}, "takes the Hessians of the bf16 forward"),
+        ({"lowp_precision": "fp4"}, "takes the Hessians of the bf16 forward"),
+        ({"moe_backend": "mok"}, "MoK's own kernels, which no observer sees"),
+    ),
+)
+def test_a_pass_gptq_cannot_round_is_refused_before_the_load(given, message):
+    with pytest.raises(ValueError, match=message):
+        reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args(**given))
+    reject_unsupported_gptq(None, _gptq_args(**given))
+
+
+def test_nodes_writing_to_their_own_filesystems_are_refused(monkeypatch):
+    """Each rank writes its codes into output_dir, so rank 0's would miss the other nodes' on a filesystem of its own."""
+    monkeypatch.setattr(lowp_gptq, "get_num_nodes", lambda: 2)
+    monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: False)
+    with pytest.raises(ValueError, match="filesystems of their own"):
+        reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+    monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: True)
+    reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+
+
+def test_a_pass_no_token_reached_is_stopped_before_rounding(tmp_path):
+    """A forward that never reaches the grouped projections (MoK's kernels, say) leaves every Hessian empty; the pass
+    stops rather than write an export of round-to-nearest experts under a GPTQ rounding."""
+    holder = _Holder(_layer())
+    with observed_hessians(holder, BF16, GptqSettings("nvfp4")) as roster:
+        pass
+    with pytest.raises(RuntimeError, match="No calibration token reached"):
+        round_and_write(roster, GptqSettings("nvfp4"), torch.bfloat16, str(tmp_path), "g" * 32)
+    assert not (tmp_path / "lowp_gptq").exists()
+
+
+def _two_rank_worker(rank: int, out_dir: str) -> None:
+    """Three dense groups, the same weights on both ranks and a Hessian of each rank's own rows."""
+    torch.manual_seed(0)
+    weights = [torch.randn(1, 64, 128).bfloat16() for _ in range(3)]
+    torch.manual_seed(10 + rank)
+    groups = []
+    for index, weight in enumerate(weights):
+        rows = torch.randn(256, 128) @ (torch.eye(128) + 0.3 * torch.randn(128, 128))
+        accumulator = HessianAccumulator(1, 128)
+        accumulator.hessians, accumulator.tokens = (rows.T @ rows)[None], torch.tensor([256])
+        torch.save(accumulator.hessians, f"{out_dir}/h{rank}_{index}.pt")
+        groups.append(
+            _Group(
+                DENSE_SITE,
+                (_Output(f"d{index}.down_proj", slice(0, 64)),),
+                (64,),
+                lambda w=weight: w,
+                accumulator,
+                range(1),
+                1,
+            )
+        )
+    record = round_and_write(_Roster(groups=groups), GptqSettings("mxfp4"), torch.bfloat16, out_dir, "g" * 32)
+    torch.save(record, f"{out_dir}/record{rank}.pt")
+
+
+def test_two_ranks_round_each_dense_group_once_over_the_summed_hessian(tmp_path):
+    """The dense Hessians are summed across the ranks, the ranks take the groups in turn, each writes the codes it
+    rounded to its own file, and both return the same merged record."""
+    run_gloo_ranks(_two_rank_worker, 2, str(tmp_path))
+    records = [torch.load(tmp_path / f"record{rank}.pt") for rank in (0, 1)]
+    assert records[0] == records[1]
+    assert records[0]["files"] == [
+        "lowp_gptq/rank-00000-of-00002.safetensors",
+        "lowp_gptq/rank-00001-of-00002.safetensors",
+    ]
+    files = [load_file(tmp_path / relative) for relative in records[0]["files"]]
+    torch.manual_seed(0)
+    weights = [torch.randn(1, 64, 128).bfloat16() for _ in range(3)]
+    for index, weight in enumerate(weights):
+        owner = index % 2
+        key = f"d{index}.down_proj.weight_packed"
+        assert key in files[owner] and key not in files[1 - owner], index
+        own, other = (torch.load(tmp_path / f"h{rank}_{index}.pt") for rank in (owner, 1 - owner))
+        summed = gptq_round(weight.float(), own + other, "mxfp4").codes
+        alone = gptq_round(weight.float(), own, "mxfp4").codes
+        assert torch.equal(files[owner][key][0], (summed[..., 0::2] | (summed[..., 1::2] << 4))[0]), index
+        assert not torch.equal(summed, alone), "one rank's Hessian alone rounds otherwise"
 
 
 @pytest.mark.parametrize(

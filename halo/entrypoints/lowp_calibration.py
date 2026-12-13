@@ -27,8 +27,8 @@ from halo.checkpoint.tools.lowp_calibration import (
 from halo.config_validation import reject_non_default_args
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
-from halo.entrypoints.lowp_gptq import GptqSettings, expert_projection_attrs, observed_hessians, round_and_write
-from halo.kernels.lowp.calibration import InputStatistics
+from halo.entrypoints.lowp_gptq import GptqSettings, observed_hessians, round_and_write
+from halo.kernels.lowp.calibration import InputStatistics, expert_projection_attrs
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LOWP_RECIPES, LowpSpec
 from halo.model_loading.dtype import resolve_training_dtype
@@ -277,16 +277,12 @@ def run_lowp_calibration(
     quantized module's input is observed as the simulated forward receives it, ahead of its fake-quant, and the
     statistics are written beside the loss. Under ``bf16`` nothing is quantized or observed and the pass only scores,
     the reference a ``baseline_dir`` of a later pass names, which must agree on the rows and on ``labels``
-    (:func:`scored_labels`). ``gptq`` (under ``bf16`` only) also takes each in-scope weight's Hessian from that forward
+    (:func:`scored_labels`). ``gptq``, under ``bf16`` only (:func:`~halo.entrypoints.lowp_gptq.reject_unsupported_gptq`
+    refuses the rest before the load), also takes each in-scope weight's Hessian from that forward
     and writes GPTQ's codes for it, each rank its own (:mod:`halo.entrypoints.lowp_gptq`). The trainer wrapped the
     model when it was built, so the forward is the training one for the layout, with no setup of its own."""
     lowp: LowpSpec = trainer.parallelism_config.lowp
     observes = lowp.enabled
-    if gptq is not None and observes:
-        raise ValueError(
-            f"calibration_gptq_format takes the Hessians of the bf16 forward, and lowp_precision={lowp.precision!r} "
-            f"quantizes it. Run the GPTQ pass under lowp_precision: bf16."
-        )
     if observes and lowp.precision != CALIBRATED_PRECISION:
         raise ValueError(
             f"lowp_precision={lowp.precision!r} takes no static input scale; the calibration pass observes under "

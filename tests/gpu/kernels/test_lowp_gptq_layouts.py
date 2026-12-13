@@ -46,10 +46,9 @@ LAYOUTS = {
 TINY_LAYERS = 2
 ROWS = 16
 FORMAT = "nvfp4"
-# The share of codes two layouts must round alike. DP2 matched one rank exactly on Qwen3 (Dec 12). EP2 matched EP1 on
-# 97.8% of a tiny Qwen3-MoE's codes, the same experts rounded: a grouped GEMM groups a token with other tokens per
-# layout, so its bf16 activations round differently, and an expert that sees a few dozen tokens has a Hessian of low
-# rank, along which GPTQ carries a changed rounding the length of its row.
+# The share of codes two layouts must round alike. A grouped GEMM groups a token with other tokens per layout, so its
+# bf16 activations round differently, and an expert that sees a few dozen tokens has a Hessian of low rank, along which
+# GPTQ carries a changed rounding the length of its row. Each layout must still round the same experts.
 MIN_CODE_AGREEMENT = 0.95
 
 PARSER = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from itertools import groupby
 from operator import itemgetter
-from typing import get_args
+from typing import Literal, get_args
 
 import torch
 from huggingface_hub.errors import StrictDataclassError
@@ -111,7 +111,8 @@ _PER_EXPERT_SEGMENT = re.compile(rf"\b({'|'.join(experts_container_attrs())})\.\
 # layout's.
 _MERGED_PAIRS = tuple(dict.fromkeys((MLP_PROJECTIONS, *per_expert_layouts())))
 # How an export picks each weight's codes: round-to-nearest, as the QAT forward does, or a GPTQ pass's.
-ROUNDINGS = ("rtn", "gptq")
+Rounding = Literal["rtn", "gptq"]
+ROUNDINGS: tuple[Rounding, ...] = get_args(Rounding)
 _QUANTIZED_SOURCE_REMEDY = (
     "Export from the bf16 or fp32 checkpoint the training run saved, never from a quantized release or an earlier "
     "export."
@@ -766,7 +767,8 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
                 stepped_down.add(name)
     rounded, worst_change, worst_relative, worst_name = 0, 0.0, 0.0, None
     for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        if name not in stepped_down:
+        # A partition GPTQ covers is written from its codes: the shared scale is planned, and no codes are rounded here.
+        if name not in stepped_down or (plan.gptq is not None and name.removesuffix(".weight") in plan.gptq.entries):
             continue
         own = _quantize(reader.get_tensor(name), plan.fmt, DENSE_CONTRACTION_AXIS, plan.compute_dtype)
         served, n_rounded = _share_global_scale(own, shared[name])
@@ -994,7 +996,7 @@ def _reject_uncalibratable_export(fmt: str, export_format: ExportFormat, dequant
         )
 
 
-def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None) -> None:
+def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None, export_format: ExportFormat) -> None:
     """Refuse a ``--rounding`` the export cannot honor. Ahead of any read."""
     if rounding not in ROUNDINGS:
         raise ValueError(f"unknown rounding {rounding!r} (expected one of {list(ROUNDINGS)})")
@@ -1007,6 +1009,13 @@ def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None) ->
         raise ValueError("--gptq_calibration names GPTQ codes, which only --rounding gptq writes.")
     if rounding == "gptq" and fmt not in GPTQ_FORMATS:
         raise ValueError(f"--rounding gptq rounds {', '.join(GPTQ_FORMATS)}; {fmt} rounds to nearest.")
+    if rounding == "gptq" and fmt == "nvfp4" and export_format != COMPRESSED_TENSORS:
+        raise ValueError(
+            f"--rounding gptq rounds an nvfp4 gate and up under the larger of their global scales, as the "
+            f"{COMPRESSED_TENSORS} export writes a merged layer, and Halo's own {export_format} layout gives each its "
+            f"own: the stepped-down block scales would lose precision that layout keeps. Export nvfp4 GPTQ with "
+            f"--export_format {COMPRESSED_TENSORS}, or mxfp4 in either layout."
+        )
 
 
 def _verify_gptq_sources(plan: _ExportPlan) -> None:
@@ -1087,7 +1096,7 @@ def quantize_checkpoint(
         raise ValueError(f"unknown export_format {export_format!r} (expected one of {list(get_args(ExportFormat))})")
     if calibration_dir is not None:
         _reject_uncalibratable_export(fmt, export_format, dequantized)
-    _reject_unroundable_export(fmt, rounding, gptq_dir)
+    _reject_unroundable_export(fmt, rounding, gptq_dir, export_format)
     if compute_dtype is None:
         compute_dtype = _recorded_compute_dtype(input_dir, trust_remote_code=trust_remote_code)
     if compute_dtype == torch.float16:

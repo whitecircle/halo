@@ -6,6 +6,7 @@ Hessian, which spreads nothing, gives round-to-nearest bit for bit."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 import torch
 
@@ -21,7 +22,8 @@ from halo.kernels.lowp.quantization import (
     nvfp4_global_scale,
 )
 
-GPTQ_FORMATS = ("mxfp4", "nvfp4")
+GptqFormat = Literal["mxfp4", "nvfp4"]
+GPTQ_FORMATS: tuple[GptqFormat, ...] = get_args(GptqFormat)
 # Added to the Hessian's diagonal, as a fraction of its mean, before the Cholesky; raised tenfold while it fails.
 GPTQ_DAMPING = 0.01
 _DAMPING_ATTEMPTS = 6

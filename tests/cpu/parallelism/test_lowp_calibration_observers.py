@@ -45,7 +45,7 @@ from halo.entrypoints.lowp_calibration import (
     run_lowp_calibration,
     select_calibration_rows,
 )
-from halo.entrypoints.lowp_gptq import expert_projection_attrs
+from halo.kernels.lowp.calibration import expert_projection_attrs
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.spec import LowpSpec
 from scripts.after_training import calibrate_lowp

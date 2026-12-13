@@ -14,6 +14,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from halo.checkpoint.tools import lowp_export
 from halo.checkpoint.tools.compressed_tensors_layout import BLOCK_SCALED, COMPRESSED_TENSORS
 from halo.checkpoint.tools.lowp_calibration import (
     CALIBRATION_MANIFEST_FILE,
@@ -384,6 +385,22 @@ def test_a_rounding_without_its_codes_is_refused(tmp_path, kwargs, match):
     _refused(tmp_path, match, **kwargs)
 
 
+def test_nvfp4_in_halos_own_layout_is_refused(tmp_path):
+    """The pass rounds gate and up under their shared global scale, which only the compressed-tensors export writes."""
+    _refused(tmp_path, "Halo's own block_scaled layout gives each its own", export_format=BLOCK_SCALED)
+
+
+def test_the_shared_scale_pre_pass_rounds_nothing_gptq_covers(tmp_path, monkeypatch):
+    """Under compressed-tensors the pre-pass plans each pair's shared nvfp4 scale. For a partition the pass rounded it
+    rounds no codes of its own, so with every module covered nothing in the export rounds to nearest."""
+    gptq = _gptq(tmp_path, _weights(), "nvfp4")
+    calls = []
+    quantize = lowp_export._quantize
+    monkeypatch.setattr(lowp_export, "_quantize", lambda *args: calls.append(args) or quantize(*args))
+    _export(tmp_path, "out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq)
+    assert calls == []
+
+
 def test_a_format_gptq_does_not_round_is_refused(tmp_path):
     _refused(tmp_path, "--rounding gptq rounds mxfp4, nvfp4; mxfp8 rounds to nearest", fmt="mxfp8", gptq=str(tmp_path))
 
@@ -508,6 +525,7 @@ def test_a_fused_expert_bank_is_refused_in_halos_own_layout(tmp_path):
         tmp_path,
         "is a fused 3-D expert bank, and --rounding gptq writes one expert's rows",
         ckpt=ckpt,
+        fmt="mxfp4",
         export_format=BLOCK_SCALED,
     )
 
@@ -517,7 +535,8 @@ def test_the_script_passes_the_rounding_through(tmp_path):
     gptq = _gptq(tmp_path, _weights(), "nvfp4")
     src, out = _write(tmp_path / "src", _weights()), tmp_path / "out"
     argv = ["quantize_to_lowp.py", "--input_dir", src, "--output_dir", str(out), "--format", "nvfp4"]
-    with mock.patch.object(sys, "argv", [*argv, "--rounding", "gptq", "--gptq_calibration", gptq]):
+    ct = ["--export_format", "compressed-tensors"]
+    with mock.patch.object(sys, "argv", [*argv, *ct, "--rounding", "gptq", "--gptq_calibration", gptq]):
         script.main()
     assert _manifest(out)["rounding"]["method"] == "gptq"
     with mock.patch.object(sys, "argv", argv):

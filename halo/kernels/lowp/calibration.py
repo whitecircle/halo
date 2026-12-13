@@ -3,9 +3,22 @@ per expert, and the global scale an engine's W4A4 loads for it."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from halo.kernels.lowp.quantization import nvfp4_global_scale
+
+if TYPE_CHECKING:
+    from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+
+
+def expert_projection_attrs(layer: EPMoELayerBase) -> list[str]:
+    """The ``weight_attr`` of each grouped projection ``layer`` computes, which ``set_expert_input_observer`` hands an
+    observer: its 3-D expert weights, in the order its family declares them, which every rank lists alike, whatever
+    tokens it receives. A bias is 2-D."""
+    adapters = {name for name, _ in layer.expert_lora_named_params()}
+    return [name for name, param in layer.expert_named_params() if param.ndim == 3 and name not in adapters]
 
 
 class InputStatistics:
