@@ -1,5 +1,7 @@
 # Issue #3: dataset validation and preparation
 
+> **Scope:** this summary is of the first dataset build (2026-12-09). The builds used for training were rebuilt with stable artist IDs and have 0 shared requests, songs or artists between splits; the 2,326-row variant below was not used for training.
+
 PR #5's readiness claims were superseded after review found incorrect token counting, skipped DPO checks, false artist merges and a broken export command. The corrected [report](validation_report.md) and [JSON evidence](validation_report.json) validate the files used by the existing prepared training variant.
 
 ## Corrections

@@ -31,7 +31,7 @@ def main() -> None:
     args = parser.parse_args()
     base = args.data_dir or Path('data/processed') / args.split
     output = base / 'acousticbrainz.jsonl'
-    client = Client('data/raw/acousticbrainz/cache', 'HALO-DJ-Data/0.1 (https://github.com/suhaimz11/halo-dj)')
+    client = Client('data/raw/acousticbrainz/cache', 'HALO-DJ-Data/0.1 (https://github.com/gorovuha/halo)')
     # Last row per track, in case the MusicBrainz checkpoint was not compacted by a finished run.
     tracks = list({t['track_id']: t for t in read_jsonl(base / 'musicbrainz.jsonl')}.values())
     if any(track.get('split') != args.split for track in tracks):

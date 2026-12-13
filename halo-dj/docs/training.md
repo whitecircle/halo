@@ -1,66 +1,55 @@
-# Halo training and evaluation
+# Training and evaluation
 
-Training and evaluation commands. No language-model weights, GPU inference or training have been run. Independent dataset validation and a filtered local export are documented in [Jamendo validation](jamendo_validation.md). Tokenizer and frozen CPU sentence-encoder checks are complete; Halo runtime compatibility and competition licensing remain blockers.
+How the submitted model (`gorovuha/halo-dj-qwen3-4b`) was trained and scored. Every GPU step ran on Modal, one H100, on
+the Halo 1.3.0 image (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`), driven by `dj_modal/run_dj.py`. Results are in
+[results.md](results.md).
 
-Run Python module commands from the repository root on Windows or Linux. Bash launchers require Linux/Halo or WSL. Training requires the official Halo checkout/image and CUDA; this repository contains DJ code, not the Halo framework. Keep training dependencies separate from the Phase 1 environment.
+## Data
 
-Files: configs in `configs/training/`, evaluation scripts in `evaluation/`, checkpoint selection in `training/`, and builders in `scripts/generation/`. Data lives in `data/processed/jamendo/`, `data/synthetic/jamendo/` and `data/evaluation/jamendo/`.
-
-## Prepare training data
-
-Complete the reproducible audit/export commands in `docs/jamendo_validation.md` first. The SFT and DPO configs require `data/processed/jamendo/training_prepared/sft` and `dpo`, each containing a saved train/test DatasetDict. Its `test` split is the dedicated development validation set, never final test. Do not add `test_size`, which would re-split these rows. The prepared training variant has 2,326 rows; originals remain unchanged.
-
-General replay is not enabled in the SFT config because the file is absent. If adding it later, review its license and pin its revision first:
-
-```text
-python -m scripts.generation.make_general_replay --rows 600 --seed 42 --out data/synthetic/jamendo/sft_general.jsonl
-```
-
-The original `data/evaluation/jamendo/eval_train.jsonl` is stale and must not be used. The validated export supplies `data/processed/jamendo/training_prepared/eval_train.jsonl` for exactly the retained SFT prompts. To recreate missing original train metadata, use the pinned original generator recipe in [the full audit](jamendo_validation.md#reproduce). The current generator uses a different artist partition and cannot reconstruct metadata for the original splits merely by keeping seed 42. Do not rebuild held-out sets as part of this correction.
-
-Use the [corrected validation and export commands](validation/issue3_summary.md) to check the actual prepared training files. Auditing does not create a DatasetDict: `scripts.preprocessing.prepare_jamendo` performs the separate export.
-
-## Evaluate later
-
-GPU smoke test in the configured Halo environment:
+The 6,000-example build: [gorovuha/halo-dj-jamendo-6k](https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k)
+(SFT 6,000 / 300 / 300, DPO pairs, `eval_*` rows with candidates and gold playlists). Train, validation and test use
+different artists and share no song or request. The first runs used a 3,000-example build of the same pipeline; its
+splits divide artists differently, so each model is selected and scored only on its own build ([data.md](data.md)).
 
 ```bash
-bash evaluation/run_eval.sh --limit 20 --seeds 1
+modal volume put halo-runs <path to the 6k data folder> /dj6k/data
+DJ_DATASET=dj6k modal run dj_modal/run_dj.py::prepare
 ```
 
-Python equivalent on Windows/Linux with CUDA configured:
+## Steps (6k build, as run)
 
-```text
-python -m evaluation.generate_dj --data data/evaluation/jamendo/eval_val.jsonl --out reports/dj/val_seed1.jsonl --seed 1
-python -m evaluation.score_seeds --data data/evaluation/jamendo/eval_val.jsonl --out reports/dj/val_result.json reports/dj/val_seed1.jsonl
+```bash
+export DJ_DATASET=dj6k
+modal run dj_modal/run_dj.py::baseline                                  # untrained model on eval_test, 3 seeds
+modal run dj_modal/run_dj.py::train_sft                                 # SFT, configs/training/sft-qwen3-4b-dj-lora.yaml
+modal run dj_modal/run_dj.py::select --run sft                          # every checkpoint on eval_val: best 300 of 344
+modal run dj_modal/run_dj.py::train_dpo --checkpoint checkpoint-300     # DPO on the merged SFT model (not submitted)
+modal run dj_modal/run_dj.py::build_grpo --checkpoint checkpoint-300    # 1,500 prompts x 8 samples -> 414 groups
+modal run dj_modal/run_dj.py::train_grpo --checkpoint checkpoint-300    # offline GRPO, configs/training/offline-grpo-qwen3-4b-dj-lora.yaml
+modal run dj_modal/run_dj.py::select --run grpo                         # best 50 on eval_val (95.8)
+modal run dj_modal/run_dj.py::final_test --run grpo --checkpoint checkpoint-50
+modal run dj_modal/run_dj.py::general_check --adapter grpo/checkpoint-50 --name grpo6k-50
+modal run dj_modal/run_dj.py::merge_final --run grpo --checkpoint checkpoint-50 --sft-checkpoint checkpoint-300
 ```
 
-The Bash wrapper defaults to test data and seeds 1, 2 and 3. Use validation for development/checkpoint selection; reserve test for the final protocol. Default results go under `/tmp/dj_eval`. Use `--adapter <path>` or `--model <merged-path>` for a tuned model.
+Checkpoints are chosen on validation only (mean of "follows every rule", mood precision and reference overlap; greedy,
+1 seed); the chosen one is run on test once, 3 seeds, temperature 0.7, top-p 0.8. Training seed 42.
 
-## Training recipes
-
-These commands are future training recipes, not authorization to run training. First clear licensing, finish official competition setup in its own checkout, and verify parser, loader, collator and GPU memory in the matching image. The source review is pinned to Halo competition commit `f46dfdbb0bd1217101ed308fd449485d0602d01e` (1.3.1). Project folders and prepared data must be integrated into that checkout: `halo launch` resolves relative paths from its root.
+Without Modal, the same steps run in the Halo image:
 
 ```bash
 halo launch sft configs/training/sft-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
-bash training/select_checkpoint.sh checkpoints/sft-qwen3-4b-dj-lora
-```
-
-Merge the selected adapter with the official Halo utility (not included here), then optionally run DPO:
-
-```bash
-python scripts/after_training/merge_peft_adapters.py --adapter_dir checkpoints/sft-qwen3-4b-dj-lora/checkpoint-<best> --output_dir checkpoints/sft-qwen3-4b-dj-merged
-halo launch preference/dpo configs/training/dpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
-```
-
-Offline GRPO, only after matching train rows are rebuilt and checked:
-
-```bash
-python -m scripts.generation.build_offline_grpo --model checkpoints/sft-qwen3-4b-dj-merged --data data/processed/jamendo/training_prepared/eval_train.jsonl --training-data data/processed/jamendo/training_prepared/sft_train.jsonl --out data/synthetic/jamendo/grpo/offline_grpo.jsonl --k 8
+python -m scripts.generation.build_offline_grpo --model <merged SFT> --data <eval_train> --training-data <eval_train> --out offline_grpo.jsonl --k 8
 halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
-bash training/select_checkpoint.sh checkpoints/offline-grpo-qwen3-4b-dj-lora checkpoints/sft-qwen3-4b-dj-merged
 ```
 
-The GRPO builder checks input prompts against the current SFT training split before loading a model.
+## Score a model
 
-Preferred-genre reward (off by default): `--genre_weight 0.2` on the builder sets the reward of rows that name a genre to `0.8 * base + 0.2 * preferred_genre_precision`. `--rescore <earlier offline_grpo.jsonl>` recomputes rewards for completions already sampled, without a GPU. On Modal: `rescore_grpo --checkpoint checkpoint-125 --genre-weight 0.2`, then `train_grpo --checkpoint checkpoint-125 --genre-weight 0.2` (run name `grpo-genre0.2`, so earlier GRPO checkpoints are kept; score it with `select --run grpo-genre0.2`). General-performance evaluation, fresh held-out generation, source license clearance and GPU validation remain future work.
+One command, run on the base model and on ours (3 seeds, about 20 minutes on one H100):
+
+```bash
+bash evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k
+bash evaluation/run_eval.sh --model Qwen/Qwen3-4B-Instruct-2507 --data_repo gorovuha/halo-dj-jamendo-6k
+```
+
+General skills (IFEval, MMLU, GSM8K, BFCL): [general_check.md](general_check.md).

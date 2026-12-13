@@ -1,5 +1,7 @@
 # Jamendo validation for issue #3
 
+> **Scope:** this audit is of the first dataset build (2026-12-09). Its findings (one artist identity shared across splits, near-duplicate requests) were fixed in the builder, and the 3,000- and 6,000-example builds used for training were rebuilt with stable artist IDs: 0 shared requests, songs or artists between splits. The 2,326-row filtered variant described here was not used for training. The licensing blockers below are resolved: the organisers confirmed the non-commercial data licence is fine for the competition.
+
 Reviewed 2026-12-09. Data checks pass with the qualifications below. Competition training and release remain blocked by licensing clearance and a Halo runtime check. No LLM inference, model training, additional playlist collection or dataset publication was performed. The frozen sentence encoder ran on CPU solely to detect similar requests.
 
 Machine-readable evidence: [original audit](validation/jamendo_audit.json) and [prepared-data audit](validation/jamendo_prepared.json). They contain hashes, counts and row references, not source dataset examples. Full request-pair review stays local in `reports/jamendo_validation.semantic.jsonl`. Row numbers are one-based.

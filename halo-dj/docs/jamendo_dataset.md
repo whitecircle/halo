@@ -1,6 +1,6 @@
 # DJ model – dataset (Jamendo songs + real JAM user requests)
 
-**2026-12-09 audit:** see [validation results and blockers](jamendo_validation.md). Original datasets are preserved. A separate filtered variant has 2,326 training rows; it removes the shared artist identity and high-similarity requests. The older zero-artist-overlap claim below applied only to exact display names. Competition licensing and actual Halo runtime compatibility remain unverified.
+**Audit:** the first build was audited on 2026-12-09 ([validation](jamendo_validation.md)); the issues it found were fixed in the builder, and the 3,000- and 6,000-example builds used for training have 0 shared requests, songs or artists between splits. Licensing: the organisers confirmed the non-commercial data licence is fine for the competition.
 
 **Task:** a user asks for music ("calm songs for studying, no rock, 8 tracks"). The model gets exactly 30 candidate songs from the MTG-Jamendo catalogue and must return the best N as JSON. It may only pick from the candidates, so it can't invent songs.
 

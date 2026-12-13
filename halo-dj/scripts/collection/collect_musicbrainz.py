@@ -110,7 +110,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--split', choices=['dev', 'train', 'val', 'test'], default='dev')
     parser.add_argument('--data-dir', type=Path)
-    parser.add_argument('--user-agent', default=os.getenv('MUSICBRAINZ_USER_AGENT', 'HALO-DJ-Data/0.1 (https://github.com/suhaimz11/halo-dj)'))
+    parser.add_argument('--user-agent', default=os.getenv('MUSICBRAINZ_USER_AGENT', 'HALO-DJ-Data/0.1 (https://github.com/gorovuha/halo)'))
     args = parser.parse_args()
     base = args.data_dir or Path('data/processed') / args.split
     output = base / 'musicbrainz.jsonl'
