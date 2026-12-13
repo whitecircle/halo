@@ -89,7 +89,9 @@ def _engine_scores_of_the_trainer(model, rows, device) -> list[float]:
     """What the stand-in engine would score holding this model's push: its scores are no log-probs a forward could match."""
     recorder = RecordingSender(keep_values=True)
     weight_push_exact.sync_weights_to_client(model, recorder, True, True)
-    return weight_push_exact._score(_Engine({param.name: param.value for param in recorder.params}, "sglang"), rows)
+    return weight_push_exact.served_logprobs(
+        _Engine({param.name: param.value for param in recorder.params}, "sglang"), rows
+    )
 
 
 @pytest.fixture
@@ -106,9 +108,9 @@ def _row_runner(monkeypatch):
     as_served = {param.name: param.value for param in recorder.params}
     ctx = SimpleNamespace(rank=0, device="cpu", barrier=lambda: None, broadcast_checks=lambda checks: checks)
     monkeypatch.setattr(weight_push_exact, "load_policy", lambda *args, **kwargs: (model, None))
-    monkeypatch.setattr(weight_push_exact, "_token_rows", lambda checkpoint, limit: _ROWS)
+    monkeypatch.setattr(weight_push_exact, "token_rows", lambda checkpoint, limit: _ROWS)
     monkeypatch.setattr(weight_push_exact, "weight_transfer_port", lambda knob: 0)
-    monkeypatch.setattr(weight_push_exact, "_trainer_scores", _engine_scores_of_the_trainer)
+    monkeypatch.setattr(weight_push_exact, "trainer_logprobs", _engine_scores_of_the_trainer)
     monkeypatch.setattr(weight_push_exact, "_server_answers", lambda backend: True)
 
     def run(

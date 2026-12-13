@@ -14,7 +14,7 @@ Guidance for Claude Code and other AI agents working in this repository. These r
     --cap-add=SYS_PTRACE --env-file .env \
     -e HF_HOME="$D/hf" -e HF_DATASETS_CACHE="$D/hf/datasets" \
     -e TMPDIR="$D/tmp" -e HALO_DATA_ROOT="$D" \
-    -v $(pwd):/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
+    -v "$(pwd)":/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
     halo:blackwell \
     bash -lc "torchrun --nproc_per_node=8 <script> <config> > \"$D/<job>.log\" 2>&1"
   ```

@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import gc
 import math
 import threading
 import time
@@ -183,10 +184,16 @@ def test_timed_out_program_stops(run, code):
     """A timed-out program left running takes the GIL from the caller for the rest of the process, and an allocating
     one grows its memory: it must stop at its next iteration or call, whatever its ``try`` blocks catch."""
     before = set(threading.enumerate())
-    assert run(code, timeout=0.2) == "Error: execution exceeded 0.2s timeout"
-    started = set(threading.enumerate()) - before
-    for thread in started:
-        thread.join(timeout=5.0)
+    # A collection runs on whichever thread is executing when it comes due. On a worker parked at the recursion
+    # limit, a finalizer from another test's garbage runs out of frames, and so does pytest's hook reporting it.
+    gc.disable()
+    try:
+        assert run(code, timeout=0.2) == "Error: execution exceeded 0.2s timeout"
+        started = set(threading.enumerate()) - before
+        for thread in started:
+            thread.join(timeout=5.0)
+    finally:
+        gc.enable()
     assert not [thread for thread in started if thread.is_alive()]
 
 
