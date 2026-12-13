@@ -137,29 +137,73 @@ def test_the_expected_gradient_over_draws_is_full_kds_while_top_k_targets_miss_i
     assert (biased - full).abs().max() > 0.05
 
 
+def _collate(labels, rows, attention_mask=None):
+    def inner(examples):
+        batch = {"input_ids": torch.tensor([row["input_ids"] for row in examples]), "labels": labels[: len(examples)]}
+        if attention_mask is not None:
+            batch["attention_mask"] = attention_mask[: len(examples)]
+        return batch
+
+    return TeacherTargetsCollator(inner)(rows)
+
+
 def test_the_collator_places_each_rows_targets_at_its_supervised_shifted_labels():
     labels = torch.tensor(
         [[LABEL_IGNORE_INDEX, LABEL_IGNORE_INDEX, 3, 4], [LABEL_IGNORE_INDEX, 6, LABEL_IGNORE_INDEX, 0]]
     )
-
-    def inner(rows):
-        return {"input_ids": torch.tensor([row["input_ids"] for row in rows]), "labels": labels[: len(rows)]}
-
     rows = [
-        {"input_ids": [1, 2, 3, 4], "teacher_target_ids": [[3], [1, 4]], "teacher_target_counts": [[5], [2, 3]]},
-        {"input_ids": [5, 6, 7, 0], "teacher_target_ids": [[6, 2], []], "teacher_target_counts": [[1, 4], []]},
+        {
+            "input_ids": [1, 2, 3, 4],
+            "teacher_target_ids": [[3], [1, 4]],
+            "teacher_target_counts": [[5], [2, 3]],
+            "teacher_target_positions": [1, 2],
+        },
+        {
+            "input_ids": [5, 6, 7, 0],
+            "teacher_target_ids": [[6, 2], []],
+            "teacher_target_counts": [[1, 4], []],
+            "teacher_target_positions": [0, 2],
+        },
     ]
-    batch = TeacherTargetsCollator(inner)(rows)
+    batch = _collate(labels, rows)
     assert batch["teacher_target_ids"].shape == (2, 3, 2) and batch["teacher_target_counts"].dtype == torch.uint8
     assert batch["teacher_target_ids"][0].tolist() == [[0, 0], [3, 0], [1, 4]]
     assert batch["teacher_target_counts"][0].tolist() == [[0, 0], [5, 0], [2, 3]]
     assert batch["teacher_target_ids"][1].tolist() == [[6, 2], [0, 0], [0, 0]]
+    assert "teacher_target_positions" not in batch
     rows[1]["teacher_target_ids"].append([1])
     rows[1]["teacher_target_counts"].append([5])
-    with pytest.raises(
-        ValueError, match="supervises 2 positions after collation but its cached teacher targets hold 3"
-    ):
-        TeacherTargetsCollator(inner)(rows)
+    rows[1]["teacher_target_positions"].append(1)
+    with pytest.raises(ValueError, match="supervises 2 positions after collation, other than the 3"):
+        _collate(labels, rows)
+
+
+def test_targets_drawn_at_other_positions_of_the_same_count_are_refused():
+    """A changed assistant marker can move the supervised span and keep its length: the user turn [1, 2] scored, the
+    assistant turn [4, 5] trained."""
+    labels = torch.tensor([[LABEL_IGNORE_INDEX] * 4 + [4, 5, 6]])
+    row = {
+        "input_ids": [0, 1, 2, 3, 4, 5, 6],
+        "teacher_target_ids": [[1], [2], [3]],
+        "teacher_target_counts": [[4], [4], [4]],
+        "teacher_target_positions": [0, 1, 2],
+    }
+    with pytest.raises(ValueError, match="other than the 3 its cached teacher targets were drawn at"):
+        _collate(labels, [row])
+    row["teacher_target_positions"] = [3, 4, 5]
+    assert _collate(labels, [row])["teacher_target_ids"][0, 3:, 0].tolist() == [1, 2, 3]
+
+
+def test_a_left_padded_row_matches_the_positions_of_its_unpadded_self():
+    labels = torch.tensor([[LABEL_IGNORE_INDEX, LABEL_IGNORE_INDEX, LABEL_IGNORE_INDEX, 7]])
+    row = {
+        "input_ids": [0, 0, 6, 7],
+        "teacher_target_ids": [[7]],
+        "teacher_target_counts": [[2]],
+        "teacher_target_positions": [0],
+    }
+    batch = _collate(labels, [row], attention_mask=torch.tensor([[0, 0, 1, 1]]))
+    assert batch["teacher_target_ids"][0, 2, 0] == 7
 
 
 def _args(**overrides):
@@ -181,6 +225,7 @@ def _cache(tmp_path, dataset: Dataset, settings: dict, *, rows=None, temperature
                     torch.tensor([row % VOCAB], dtype=torch.int32),
                     torch.tensor([7], dtype=torch.uint8),
                     torch.tensor([1]),
+                    torch.tensor([0]),
                 )
         shards.append(name)
     entry = {
@@ -230,6 +275,7 @@ def test_the_cache_attaches_by_row_order_to_the_rows_it_was_drawn_for(tmp_path):
     assert attached["input_ids"] == dataset["input_ids"]
     assert attached["teacher_target_ids"] == [[[row % VOCAB]] for row in range(5)]
     assert attached["teacher_target_counts"] == [[[7]]] * 5
+    assert attached["teacher_target_positions"] == [[0]] * 5
 
 
 def test_filtered_rows_attach_in_order_without_copying_the_cache(tmp_path):

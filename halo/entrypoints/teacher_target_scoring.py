@@ -75,7 +75,7 @@ def _score_rows(teacher, rows, collator, writer, *, vocab_width, temperature, nu
         probs = logprobs.exp()
         generator = torch.Generator(device=device).manual_seed(row_draw_seed(seed, row["input_ids"]))
         ids, counts, lengths = draw_teacher_targets(probs, num_samples, generator)
-        writer.add_row(ids, counts, lengths)
+        writer.add_row(ids, counts, lengths, supervised)
         totals["entropy"] += float(-(probs * logprobs).sum())
         totals["top1"] += float(probs.max(-1).values.sum()) if probs.numel() else 0.0
         totals["max_target_id"] = max(totals["max_target_id"], int(ids.max()) if ids.numel() else -1)
