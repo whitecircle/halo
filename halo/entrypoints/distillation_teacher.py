@@ -50,7 +50,9 @@ def load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBas
     return hub_metadata_main_first("teacher_metadata", fetch)
 
 
-def uses_teacher_image_class(args, model_config, *, image_run: bool, multimodal_student: bool, dataset=None) -> bool:
+def resolve_teacher_image_class(
+    args, model_config, *, image_run: bool, multimodal_student: bool, dataset=None
+) -> bool:
     """COLLECTIVE: the image class refuses a text teacher's config, on a text run over a multimodal student too, while
     an image run has rows a text teacher cannot score."""
     teacher_config, teacher_is_multimodal = probe_checkpoint(

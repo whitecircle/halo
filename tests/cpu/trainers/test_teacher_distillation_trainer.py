@@ -592,7 +592,7 @@ def test_the_script_maps_rows_with_the_teacher_tokenizer_and_wraps_the_collator_
             teacher_tokenizer=teacher_tokenizer,
             rows=_REAL_ROWS,
             load_distill_teacher=lambda **kwargs: nn.Linear(1, 1),
-            uses_teacher_image_class=lambda *a, **k: False,
+            resolve_teacher_image_class=lambda *a, **k: False,
             build_text_distill_collator=lambda *a, **k: mock.Mock(),
             prepare_chat_text_split=split,
             log_model_info=lambda *a, **k: None,

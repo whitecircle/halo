@@ -27,7 +27,7 @@ from halo.entrypoints.distillation_teacher import (
     load_distill_teacher,
     load_teacher_metadata,
     reject_neutralized_teacher_sinks,
-    uses_teacher_image_class,
+    resolve_teacher_image_class,
 )
 from halo.entrypoints.model_setup import (
     apply_max_length,
@@ -161,7 +161,7 @@ def main():
         model_config=model_config,
         training_config=training_config,
         requested_attn=attn_default,
-        is_vlm=uses_teacher_image_class(
+        is_vlm=resolve_teacher_image_class(
             args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm, dataset=ds
         ),
         local_rank=context.local_rank,

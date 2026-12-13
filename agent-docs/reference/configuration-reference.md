@@ -446,7 +446,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `teacher_target_samples` | `int` | `50` | N, the tokens drawn with replacement per supervised position; in `[1, 255]`, since counts are stored as uint8. A flatter teacher needs a larger N for the same target noise. |
+| `teacher_target_samples` | `int` | `50` | N, the tokens drawn with replacement per supervised position; in `[1, 255]`, since counts are stored as uint8. |
 | `teacher_target_seed` | `int` | `0` | Seed of the draws, combined with each row's token ids; in `[0, 2**63 − 1]`. |
 
 ## ClassificationConfig

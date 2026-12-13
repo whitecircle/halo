@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,6 +17,7 @@ import pyarrow as pa
 import torch
 from datasets import Dataset, concatenate_datasets
 
+from halo.checkpoint.atomic import staged_file
 from halo.configs.distillation import MAX_TEACHER_TARGET_SAMPLES, TEACHER_TARGET_DISTILL_LOSSES
 from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS
 from halo.data.pipeline.coordinated_map import run_load_rank_first
@@ -84,16 +86,21 @@ def draw_teacher_targets(
 
 
 class TeacherTargetShardWriter:
-    """One rank's Arrow stream file of a split's rows, in row order, written under a temporary name and renamed into
-    place on a clean close, so a shard file present is a complete one."""
+    """One rank's Arrow stream file of a split's rows, in row order. A context manager over :func:`staged_file`: the
+    file is published on a clean exit only, so a shard file present is a complete one and a failed write leaves none."""
 
     def __init__(self, path: str):
         self.path = path
-        self._partial = f"{path}.partial"
-        self._sink = pa.OSFile(self._partial, "wb")
-        self._writer = pa.ipc.new_stream(self._sink, _SHARD_SCHEMA)
         self._rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         self._entries = 0
+
+    def __enter__(self) -> "TeacherTargetShardWriter":
+        with ExitStack() as stack:
+            staged = stack.enter_context(staged_file(os.path.dirname(self.path), os.path.basename(self.path)))
+            sink = stack.enter_context(pa.OSFile(str(staged), "wb"))
+            self._writer = stack.enter_context(pa.ipc.new_stream(sink, _SHARD_SCHEMA))
+            self._stack = stack.pop_all()
+        return self
 
     def add_row(self, ids: torch.Tensor, counts: torch.Tensor, lengths: torch.Tensor, positions: torch.Tensor) -> None:
         """One row's :func:`draw_teacher_targets` output and the supervised positions, indices into the row's shifted
@@ -104,6 +111,13 @@ class TeacherTargetShardWriter:
         self._entries += ids.numel()
         if len(self._rows) >= REFERENCE_SCAN_ROWS or self._entries >= _MAX_BATCH_ENTRIES:
             self._flush()
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if exc_type is not None:
+            return self._stack.__exit__(exc_type, exc, traceback)
+        with self._stack:
+            self._flush()
+        return False
 
     def _flush(self) -> None:
         if not self._rows:
@@ -120,22 +134,6 @@ class TeacherTargetShardWriter:
         self._rows.clear()
         self._entries = 0
 
-    def close(self) -> None:
-        self._flush()
-        self._writer.close()
-        self._sink.close()
-        os.replace(self._partial, self.path)
-
-    def __enter__(self) -> "TeacherTargetShardWriter":
-        return self
-
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        if exc_type is None:
-            self.close()
-            return
-        self._writer.close()
-        self._sink.close()
-
 
 def teacher_target_settings(args) -> dict:
     """The settings a split's identity holds, each read off the training config so producer and trainer agree:
@@ -148,11 +146,9 @@ def teacher_target_settings(args) -> dict:
 
 
 def write_teacher_targets_manifest(directory: str, manifest: Mapping) -> None:
-    """Written last, under a temporary name then renamed, so a directory holding it holds every shard it names."""
-    path = os.path.join(directory, TEACHER_TARGETS_MANIFEST)
-    with open(f"{path}.partial", "w") as handle:
+    """Written last and published through :func:`staged_file`, so a directory holding it holds every shard it names."""
+    with staged_file(directory, TEACHER_TARGETS_MANIFEST) as staged, open(staged, "w") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=True)
-    os.replace(f"{path}.partial", path)
 
 
 @dataclass(frozen=True)

@@ -18,8 +18,17 @@ from halo.configs.distillation import (
     TeacherTargetScoringArguments,
 )
 from halo.data.collators.teacher_targets import TeacherTargetsCollator
-from halo.entrypoints.teacher_target_scoring import _merge_split_stats
+from halo.entrypoints import teacher_target_scoring
+from halo.entrypoints.distillation_teacher import build_text_distill_collator
+from halo.entrypoints.teacher_target_scoring import (
+    _merge_split_stats,
+    _reject_per_node_output,
+    _score_rows,
+    _score_shard,
+    _split_shards,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.trainers.distillation.divergences import softened_log_probs
 from halo.trainers.distillation.teacher_targets import (
     TEACHER_TARGETS_FORMAT,
     TEACHER_TARGETS_VERSION,
@@ -29,10 +38,12 @@ from halo.trainers.distillation.teacher_targets import (
     draw_teacher_targets,
     reject_unservable_by_teacher_targets,
     row_draw_seed,
+    teacher_target_settings,
     token_ids_digest,
     write_teacher_targets_manifest,
 )
 from halo.trainers.reference_logps import token_digest
+from tests.common.tiny_models import word_level_tokenizer
 
 VOCAB = 7
 TEMPERATURE = 2.0
@@ -76,7 +87,8 @@ def test_draws_are_sorted_unique_ids_whose_counts_sum_to_n_and_average_to_the_te
 def test_a_rows_draws_follow_its_tokens_not_its_place_and_the_seed_changes_them():
     row = [5, 1, 4, 1]
     assert row_draw_seed(0, row) == row_draw_seed(0, np.asarray(row, dtype=np.int32))
-    assert row_draw_seed(0, row) != row_draw_seed(1, row) != row_draw_seed(0, row[::-1])
+    assert row_draw_seed(0, row) != row_draw_seed(1, row)
+    assert row_draw_seed(0, row) != row_draw_seed(0, row[::-1])
     logits = _logits(4)
 
     def draw(seed):
@@ -158,6 +170,152 @@ def test_a_left_padded_row_matches_the_positions_of_its_unpadded_self():
     }
     batch = _collate(labels, [row], attention_mask=torch.tensor([[0, 0, 1, 1]]))
     assert batch["teacher_target_ids"][0, 2, 0] == 7
+
+
+class _StubTeacher(torch.nn.Module):
+    """Logits that depend on the current token alone: ``table[input_ids]``."""
+
+    def __init__(self, table: torch.Tensor):
+        super().__init__()
+        self.table = table
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        return types.SimpleNamespace(logits=self.table[input_ids])
+
+
+@pytest.fixture
+def live_collator():
+    tokenizer = word_level_tokenizer(["assistant", "a", "b", "c", "d"])
+    args = types.SimpleNamespace(train_on_completions_only=True, assistant_message_template="assistant")
+    return build_text_distill_collator(args, tokenizer, None, None)
+
+
+# Token 2 opens the assistant span, token 1 closes it and also pads. The last row has no assistant turn.
+SCORED_ROWS = Dataset.from_dict({"input_ids": [[4, 5, 2, 3, 1], [2, 1], [6, 4, 3, 2, 5, 1], [4, 6, 1]]})
+DRAW = {"vocab_width": VOCAB, "temperature": TEMPERATURE, "num_samples": 50, "seed": 0, "device": torch.device("cpu")}
+
+
+def _scored_cache(directory, world: int, teacher, collator, vocab_width=VOCAB) -> TeacherTargets:
+    for rank in range(world):
+        _score_shard(
+            teacher,
+            SCORED_ROWS,
+            collator,
+            directory=str(directory),
+            split="train",
+            rank=rank,
+            world=world,
+            **{**DRAW, "vocab_width": vocab_width},
+        )
+    entry = {
+        "num_rows": len(SCORED_ROWS),
+        "token_digests": {"input_ids": token_digest(SCORED_ROWS, "input_ids")},
+        "settings": SETTINGS,
+        "shards": _split_shards("train", world),
+    }
+    return TeacherTargets(str(directory), {"splits": {"train": entry}})
+
+
+@pytest.mark.parametrize("vocab_width", [None, VOCAB], ids=["full", "trimmed"])
+def test_scored_rows_round_trip_through_shards_attach_and_a_padded_batch(tmp_path, live_collator, vocab_width):
+    """A peaked teacher draws its argmax N times, so each target's mode must be the live argmax at the position the
+    live collator supervises."""
+    table = torch.full((VOCAB, VOCAB), -30.0)
+    table[torch.arange(VOCAB), (torch.arange(VOCAB) * 3 + 1) % VOCAB] = 30.0
+    teacher_logits = table if vocab_width is None else torch.cat([table, torch.full((VOCAB, 1), 100.0)], dim=-1)
+    cache = _scored_cache(tmp_path, 2, _StubTeacher(teacher_logits), live_collator, vocab_width)
+    attached = attach_teacher_targets(SCORED_ROWS, "train", cache, SETTINGS)
+    assert attached["teacher_target_positions"] == [[1, 2, 3], [0], [2, 3, 4], []]
+    batch = TeacherTargetsCollator(live_collator)(list(attached))
+    live = live_collator(list(SCORED_ROWS))
+    supervised = live["labels"][:, 1:] != LABEL_IGNORE_INDEX
+    live_argmax = table[live["input_ids"][:, :-1]].argmax(-1)
+    assert supervised.sum() == 7
+    assert torch.equal(batch["teacher_target_ids"][..., 0][supervised], live_argmax[supervised])
+    assert (batch["teacher_target_counts"][..., 0][supervised] == DRAW["num_samples"]).all()
+    assert not batch["teacher_target_counts"][~supervised].any()
+
+
+class _RowsWriter:
+    def __init__(self):
+        self.rows = []
+
+    def add_row(self, ids, counts, lengths, positions):
+        self.rows.append((ids, counts, lengths, positions))
+
+
+def test_scored_draws_average_to_the_teacher_softened_at_distill_temperature(live_collator):
+    table = torch.randn(VOCAB, VOCAB, generator=torch.Generator().manual_seed(3)) * 2
+    teacher = _StubTeacher(table)
+    seeds = 300
+    total = None
+    for seed in range(seeds):
+        writer = _RowsWriter()
+        with torch.no_grad():
+            _score_rows(teacher, SCORED_ROWS, live_collator, writer, **{**DRAW, "seed": seed})
+        dense = torch.cat(
+            [_dense(ids, counts, lengths, DRAW["num_samples"]) for ids, counts, lengths, _ in writer.rows]
+        )
+        total = dense if total is None else total + dense
+    expected = torch.cat(
+        [
+            softened_log_probs(table[torch.tensor(row["input_ids"][:-1])][positions], TEMPERATURE).exp()
+            for row, (*_, positions) in zip(SCORED_ROWS, writer.rows, strict=True)
+        ]
+    )
+    assert expected.size(0) == 7
+    _assert_within_sampling_error(total / seeds, expected, DRAW["num_samples"] * seeds)
+
+
+def test_one_two_and_three_ranks_write_the_same_rows(tmp_path, live_collator, monkeypatch):
+    def draw_chunk(probs, num_samples, generator):
+        assert probs.size(0) <= 2
+        return draw_teacher_targets(probs, num_samples, generator)
+
+    monkeypatch.setattr(teacher_target_scoring, "logit_chunk_rows", lambda _: 2)
+    monkeypatch.setattr(teacher_target_scoring, "draw_teacher_targets", draw_chunk)
+    teacher = _StubTeacher(torch.randn(VOCAB, VOCAB, generator=torch.Generator().manual_seed(4)))
+    rows = {
+        world: _scored_cache(tmp_path / str(world), world, teacher, live_collator).split_rows("train").to_dict()
+        for world in (1, 2, 3)
+    }
+    assert rows[1] == rows[2]
+    assert rows[1] == rows[3]
+
+
+def test_a_failed_write_leaves_no_file_behind(tmp_path):
+    with pytest.raises(RuntimeError, match="scoring failed"), TeacherTargetShardWriter(str(tmp_path / "s.arrow")) as w:
+        w.add_row(
+            torch.tensor([1], dtype=torch.int32),
+            torch.tensor([5], dtype=torch.uint8),
+            torch.tensor([1]),
+            torch.tensor([0]),
+        )
+        raise RuntimeError("scoring failed")
+    with pytest.raises(TypeError):
+        write_teacher_targets_manifest(str(tmp_path), {"unserializable": object()})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_node_local_output_across_nodes_is_refused_before_scoring(monkeypatch):
+    monkeypatch.setattr(teacher_target_scoring, "get_num_nodes", lambda: 2)
+    monkeypatch.setattr(teacher_target_scoring, "is_output_shared_filesystem", lambda: True)
+    _reject_per_node_output("/cache")
+    monkeypatch.setattr(teacher_target_scoring, "is_output_shared_filesystem", lambda: False)
+    with pytest.raises(ValueError, match="DIST_OUTPUT_SHARED_FILESYSTEM=0"):
+        _reject_per_node_output("/cache")
+    monkeypatch.setattr(teacher_target_scoring, "get_num_nodes", lambda: 1)
+    _reject_per_node_output("/cache")
+
+
+def test_the_split_settings_read_the_training_config(tmp_path):
+    config = TeacherDistillationConfig(output_dir=str(tmp_path), distill_temperature=2.0, max_length=64)
+    assert teacher_target_settings(config) == {
+        "distill_temperature": 2.0,
+        "max_length": 64,
+        "logprob_precision": "torch.float32",
+    }
+    assert teacher_target_settings(_args(bf16=True))["logprob_precision"] == "torch.bfloat16"
 
 
 def _args(**overrides):

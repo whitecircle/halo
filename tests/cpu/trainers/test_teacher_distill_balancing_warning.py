@@ -79,7 +79,7 @@ _MAIN_STEPS = (
     "resolve_shared_vocab_width",
     "reject_topk_covering_vocab",
     "load_distill_teacher",
-    "uses_teacher_image_class",
+    "resolve_teacher_image_class",
     "log_model_info",
     "prepare_chat_text_split",
     "build_text_distill_collator",

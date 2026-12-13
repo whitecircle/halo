@@ -254,7 +254,9 @@ def test_the_teacher_takes_the_image_class_only_where_both_models_are_multimodal
     args = _args(teacher_model="org/teacher", teacher_model_revision="abc")
     model_config = SimpleNamespace(trust_remote_code=False)
     assert (
-        module.uses_teacher_image_class(args, model_config, image_run=image_run, multimodal_student=multimodal_student)
+        module.resolve_teacher_image_class(
+            args, model_config, image_run=image_run, multimodal_student=multimodal_student
+        )
         is takes_image_class
     )
     assert probed == [("org/teacher", "abc")], "the teacher's own checkpoint, at its own pin"
@@ -265,7 +267,7 @@ def test_an_image_run_refuses_a_text_teacher_by_name(monkeypatch):
     monkeypatch.setattr(module, "probe_checkpoint", lambda *a, **k: (None, False))
     args = _args(teacher_model="org/teacher", teacher_model_revision=None)
     with pytest.raises(ValueError, match="'org/teacher' is a text model"):
-        module.uses_teacher_image_class(
+        module.resolve_teacher_image_class(
             args, SimpleNamespace(trust_remote_code=False), image_run=True, multimodal_student=True
         )
 
@@ -276,7 +278,7 @@ def test_an_audio_run_refuses_an_audio_less_teacher(monkeypatch):
     args = _args(teacher_model="org/teacher", teacher_model_revision=None)
     dataset = _dataset([TEXT_TURNS], {"audios": [[b"clip"]]})
     with pytest.raises(ValueError, match="'org/teacher' has audio_config=None"):
-        module.uses_teacher_image_class(
+        module.resolve_teacher_image_class(
             args,
             SimpleNamespace(trust_remote_code=False),
             image_run=True,
