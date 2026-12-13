@@ -363,22 +363,28 @@ reward = −1 when the answer is not parseable JSON</code></pre>
 
 <section id="fails">
   <h2>Where it fails, by mood</h2>
-  <p>"Follows every rule" per requested mood, from the first build (3,000 examples, test split, seed 1). Per-mood numbers for the 6k model were not exported.</p>
+  <p>"Follows every rule" per requested mood on the test split, mean of 3 seeds.</p>
   <div class="scroll"><table>
-    <thead><tr><th>mood</th><th>requests</th><th>untrained</th><th>SFT-125</th><th>GRPO-225</th></tr></thead>
+    <thead><tr><th>mood</th><th>requests</th><th>untrained</th><th>SFT-300</th><th>submitted</th></tr></thead>
     <tbody>
-      <tr><td>Romantic</td><td>25</td><td>56.0</td><td>96.0</td><td class="best">100</td></tr>
-      <tr><td>Summer</td><td>16</td><td>75.0</td><td class="best">100</td><td class="best">100</td></tr>
-      <tr><td>Calm</td><td>35</td><td>82.9</td><td>88.6</td><td class="best">94.3</td></tr>
-      <tr><td>Christmas</td><td>21</td><td>66.7</td><td>57.1</td><td class="best">76.2</td></tr>
-      <tr><td>Energetic</td><td>20</td><td>25.0</td><td>60.0</td><td class="best">75.0</td></tr>
-      <tr><td>Kids</td><td>27</td><td>25.9</td><td>59.3</td><td class="best">74.1</td></tr>
-      <tr><td>Epic</td><td>22</td><td>31.8</td><td>50.0</td><td class="best">54.5</td></tr>
-      <tr><td>Happy</td><td>20</td><td class="best">35.0</td><td class="weak">25.0</td><td class="weak">20.0</td></tr>
+      <tr><td>Epic</td><td>24</td><td>45.8</td><td>73.6</td><td>72.2</td></tr>
+      <tr><td>Christmas</td><td>12</td><td>33.3</td><td>86.1</td><td>86.1</td></tr>
+      <tr><td>Energetic</td><td>20</td><td>45.0</td><td>86.7</td><td>86.7</td></tr>
+      <tr><td>Happy</td><td>25</td><td>53.3</td><td>86.7</td><td>86.7</td></tr>
+      <tr><td>Dark</td><td>23</td><td>40.6</td><td>89.9</td><td>89.9</td></tr>
+      <tr><td>Background</td><td>22</td><td>57.5</td><td>95.5</td><td>92.4</td></tr>
+      <tr><td>Calm</td><td>28</td><td>67.8</td><td>92.9</td><td>92.9</td></tr>
+      <tr><td>Romantic</td><td>24</td><td>59.7</td><td>95.8</td><td>95.8</td></tr>
+      <tr><td>Party</td><td>31</td><td>64.5</td><td>94.6</td><td>96.8</td></tr>
+      <tr><td>Summer</td><td>11</td><td>9.1</td><td>97.0</td><td>97.0</td></tr>
+      <tr><td>Inspiring</td><td>17</td><td>88.2</td><td>100</td><td class="best">100</td></tr>
+      <tr><td>Kids</td><td>18</td><td>33.3</td><td>100</td><td class="best">100</td></tr>
+      <tr><td>Sad</td><td>26</td><td>70.5</td><td>100</td><td class="best">100</td></tr>
+      <tr><td>Space</td><td>19</td><td>61.4</td><td>100</td><td class="best">100</td></tr>
     </tbody>
   </table></div>
-  <p class="muted">8 of 14 moods shown; all are in <code>results/*/result.json</code> under <code>by_mood</code>. Groups have 10 to 35 requests, so single rows are noisy.</p>
-  <p>GRPO gained most where SFT was weakest (Christmas, energetic, kids: +15 to +19 points over SFT). "Happy" got worse with training (35 → 20): the model gets the mood right (99.2% mood precision on happy requests) but breaks a rule on 16 of 20 of them. These requests are the clearest target for the next run.</p>
+  <p class="muted">Groups have 11 to 31 requests, so single rows are noisy.</p>
+  <p>Four moods reach 100%. The weakest is epic (72.2% of 24 requests), although its mood precision is 100%: every remaining failure of the model is the artist rule, since all other rules are met on 100% of test requests. More data fixed the worst mood of the first runs: on the 3,000-example build, "happy" playlists followed every rule in only 20% of requests (GRPO-225, seed 1); the submitted model reaches 86.7%. Epic requests are the clearest target for future work; we did not tune on them, since they were found on the test split.</p>
 </section>
 
 <section id="general">
