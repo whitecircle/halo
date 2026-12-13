@@ -37,7 +37,7 @@ finetune:
   generated_with: []
   eval_command: "modal run competition/modal_phase_e_grpo_b200.py"
   eval_data: ""           # Fill with public HF eval dataset repo
-  post: ""                # Required X post URL for final submission
+  post: "https://x.com/deadbydawn1o1/status/2131874501042565619"                # Required X post URL for final submission
 
 final_review: false
 trajectories: []
