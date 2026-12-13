@@ -165,7 +165,7 @@ reward = −1 when the answer is not parseable JSON</code></pre>
     <li>Full rule compliance goes from 55% to 92%. More training data is the largest single gain: SFT on 6,000 examples adds 37.7 points over the untrained model on its test split, SFT on 3,000 adds 15.7, and the best 3,000-example model with GRPO adds 21.6.</li>
     <li>On top of the 6k SFT model, neither DPO nor GRPO moves any metric beyond noise (92.4 against 92.6). With 3,000 examples GRPO added about 6 points; with 6,000 the SFT model is consistent enough that in 1,086 of 1,500 prompts all 8 sampled playlists tie, which leaves GRPO little to learn from.</li>
     <li>Mood fit (83 → 99) and reference overlap (62 → 96) are close to the ceiling. The artist rule is almost all of the remaining failures.</li>
-    <li>Preferred genre is the one metric training does not improve (70.9 untrained, 70.4 for the submitted model). The likely reason is that the reference playlists put mood first, and SFT copies that order. The highest score the candidate lists allow is about 71%. <span class="todo" style="display:inline-block;padding:2px 8px">Talha: confirm the 71% and say how it was computed.</span></li>
+    <li>Preferred genre is the one metric training does not improve (70.9 untrained, 70.4 for the submitted model). The likely reason is that the reference playlists put mood first, and SFT copies that order. The reference playlists themselves score 71.1% on it: the model already matches them. Using every wished-genre candidate while keeping the rules would allow 80.4%, but only by ignoring mood. Only 68 of the 300 test requests name a genre, so this metric is noisy.</li>
   </ul>
   <h3>Preferred-genre reward</h3>
   <p>The builder takes <code>--genre_weight w</code>: for requests that name a genre, reward = (1 − w) · reward + w · preferred-genre precision. With w=0.2 on the 1,148 groups of the 3k full build, preferred-genre precision on eval_val rises from 59.5 (GRPO-225) to at most 65.0 (steps 500 and 1,050), but the best eval_val score is 88.0 (step 250), below GRPO-225's 88.9, so the run was not used and not scored on eval_test. On the 6k model we sampled the groups again with the genre term (416 of 1,500 kept, against 414 without it: the 8 playlists of a prompt mostly agree on genre too). Its best checkpoint (step 50, eval_val 95.5, preferred genre 66.6 against 65.9) scores 70.7 ± 0.5 on preferred genre on eval_test against 70.4 ± 0.6 for the submitted model, and 91.9 ± 0.4 against 92.4 ± 0.2 on following every rule: no gain beyond noise, so it was not used.</p>
@@ -189,12 +189,45 @@ reward = −1 when the answer is not parseable JSON</code></pre>
 
 <section id="examples">
   <h2>Examples</h2>
-  <div class="card">
-    <b>Request</b>
-    <div class="todo">One eval_test request that names an avoided genre (user message only, candidate list shortened).</div>
-    <div class="ex" style="margin-top:12px">
-      <div><b>Untrained</b><pre><code>TODO: output from results/baseline_test preds, e.g. 3 tracks by one artist</code></pre></div>
-      <div><b>DJ model</b><pre><code>TODO: output from the 6k GRPO-50 preds for the same row</code></pre></div>
+  <p>Two test requests, seed 1 of the final test, with each song's moods and genres from the catalogue. ✗ marks a broken rule.</p>
+  <div class="card" style="margin-bottom:14px">
+    <b>Request</b> <span class="muted">(test row 1, real JAMSessions request; 30 candidates not shown)</span>
+    <p style="margin:6px 0 12px">“Melancholic songs blending sorrowful melodies with beautiful arrangements (please avoid rock). 6 songs.”</p>
+    <div class="ex">
+      <div><b>Untrained</b> <span class="muted">rock despite “avoid rock”; 2 of 6 match the reference</span><pre><code>Melanche — Steve Raphael  [melancholic, melodic | rock, soundtrack]  ✗ rock
+Tunele podswiadomości (Subconscious tunels) — Dieter Werner  [emotional | ambient, electronic, world]
+Effects of Elevation (Sevenless mix for Revolution Void) — Sevenless  [dramatic, emotional, epic, inspiring | ambient, electronic]
+e scape — Arnoldsrecords  [adventure, drama, emotional | ambient, lounge, soundtrack]
+Jours anciens — Arnoldsrecords  [meditative | ambient, electronic, electropop, soundtrack]
+Etude — Razvan Veina  [melancholic | classical]</code></pre></div>
+      <div><b>DJ model</b> <span class="muted">no rock, all 6 match the reference</span><pre><code>Candles In The Wind (Epic Inspiring Music) — Plastic3  [sad | dance, pop, synthpop]
+There&#x27;s A Child In The Corner — Robkay  [sad | 60s, blues, bluesrock, singersongwriter]
+Etude — Razvan Veina  [melancholic | classical]
+Emotional Epic — Sergey Gulevich  [emotional, epic, motivational, powerful, trailer | orchestral, soundtrack, symphonic]
+Tunele podswiadomości (Subconscious tunels) — Dieter Werner  [emotional | ambient, electronic, world]
+Dream III — Dave Imbernön  [emotional, relaxing | classical, soundtrack]</code></pre></div>
+    </div>
+  </div>
+  <div class="card" style="margin-bottom:14px">
+    <b>Request</b> <span class="muted">(test row 27, real JAMSessions request; 30 candidates not shown)</span>
+    <p style="margin:6px 0 12px">“Motivation for running, workout routine, fitness, crossfit, muscle building (please avoid house). Give me 8.”</p>
+    <div class="ex">
+      <div><b>Untrained</b> <span class="muted">3 songs by magagog; 2 of 8 match the reference</span><pre><code>Thank You !! — magagog  [energetic | techno, trance]  ✗ 3 songs by this artist
+AfTeR DaRK — magagog  [powerful | synthpop]  ✗ 3 songs by this artist
+TRANSFERTHERMIK — Guy Berrier  [energetic | electronic, hardrock, rock]
+Laser Tournament — Grégoire Lourme  [action | orchestral, soundtrack]
+Libra Makowski - Girlfriend experience (2015 year edition) — Libra Makowski  [action, happy | dance, electronic, trance]
+Impressions / Guitar and Flute — Michał Jałochowski  [energetic | ambient, classical]
+Bagatela para Dos Guitarras - mov II — Michał Jałochowski  [energetic | classical, pop, world]
+Ka-PoW !! — magagog  [powerful | no genre tag]  ✗ 3 songs by this artist</code></pre></div>
+      <div><b>DJ model</b> <span class="muted">at most 2 per artist, all 8 match the reference</span><pre><code>Extreme Energy Logo (30 sec) — Plastic3  [action, energetic, sport | rock]
+Rondo Contredanse / Piano II — Michał Jałochowski  [energetic, fast | classical, jazz, soundtrack]
+Valhalla Rising — Grace Valhalla  [energetic, epic | dance, pop, techno]
+Jealousy — Lilly Wolf  [energetic, upbeat | dance, pop]
+Fashion Funky Groove Logo (30 sec) — Plastic3  [background, energetic | funk, rock]
+TRANSFERTHERMIK — Guy Berrier  [energetic | electronic, hardrock, rock]
+Jazz Accordion Ballade 2014 — Michał Jałochowski  [energetic | classical, poprock, rock]
+AfTeR DaRK — magagog  [powerful | synthpop]</code></pre></div>
     </div>
   </div>
 </section>
@@ -211,13 +244,13 @@ halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 
 
 # or everything on Modal: dj_modal/run_dj.py (baseline, train_sft, select, build_grpo, train_grpo, final_test);
 # the 6k runs: DJ_DATASET=dj6k modal run dj_modal/run_dj.py::&lt;step&gt;, with the 6k data in /dj6k/data on the volume</code></pre>
-  <p class="muted">Seed 42 for training. <span class="todo" style="display:inline-block;padding:2px 8px">Links: public fork and branch, model on the Hub, dataset on the Hub.</span></p>
+  <p class="muted">Seed 42 for training. Code: <a href="https://github.com/gorovuha/halo/tree/work/halo-dj">github.com/gorovuha/halo</a> (branch <code>work</code>, folder <code>halo-dj/</code>). Model: <a href="https://huggingface.co/gorovuha/halo-dj-qwen3-4b">gorovuha/halo-dj-qwen3-4b</a>. Dataset: <a href="https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k">gorovuha/halo-dj-jamendo-6k</a>. The judged command: <code>bash halo-dj/evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k</code> (about 20 minutes on one H100, 3 seeds; it gives the numbers above).</p>
 </section>
 
 <section id="third-party">
   <h2>Third-party models and data</h2>
   <ul>
-    <li>Qwen/Qwen3-4B-Instruct-2507, Apache-2.0. <span class="todo" style="display:inline-block;padding:2px 8px">Hub revision</span></li>
+    <li>Qwen/Qwen3-4B-Instruct-2507, Apache-2.0, Hub revision <code>cdbee75f17c01a7cc42f958dc650907174af0554</code>.</li>
     <li>MTG-Jamendo metadata, 18,486 tagged songs, CC BY-NC-SA 4.0.</li>
     <li>JAMSessions requests (RecSys 2025, <a href="https://zenodo.org/records/15968495">Zenodo record 15968495</a>), CC BY-SA 4.0; expanded by its authors with DeepSeek-R1-Distill-Qwen-7B.</li>
     <li>Claude Opus 5.5 (Anthropic, Claude app): wrote the template request phrasings.</li>
@@ -229,14 +262,19 @@ halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 
 <section id="platforms">
   <h2>Platforms used</h2>
   <ul>
-    <li><b>Modal</b>: all GPU work on one H100 (baseline eval, SFT, DPO, GRPO sampling and training, checkpoint selection, final tests, general check), driven by <code>dj_modal/run_dj.py</code> with a Modal Volume for data and checkpoints. <span class="todo" style="display:inline-block;padding:2px 8px">GPU hours used</span></li>
+    <li><b>Modal</b>: all GPU work on one H100 (baseline eval, SFT, DPO, GRPO sampling and training, checkpoint selection, final tests, general check), driven by <code>dj_modal/run_dj.py</code> with a Modal Volume for data and checkpoints. About 20 H100-hours in total (about $85 at Modal's $4.29 per hour), including all runs of both data builds and the runs we did not use.</li>
   </ul>
 </section>
 
 <section id="team">
   <h2>Team</h2>
-  <p>Team lead: <span class="todo" style="display:inline-block;padding:2px 8px">@github-handle</span></p>
-  <div class="todo">Members and roles: data, training, evaluation, write-up.</div>
+  <p>Team lead: @gorovuha</p>
+  <ul>
+    <li><b>Suhaim Manna</b> (@suhaimz11): data pipeline, MTG-Jamendo and JAMSessions processing, dataset validation, MusicBrainz enrichment pilot.</li>
+    <li><b>Muhammad Talha Khan</b>: dataset validation, artist spelling and near-duplicate fixes, data documentation.</li>
+    <li><b>Areej Anjum</b>: general-skills check, preferred-genre reward, write-up page, submission drafts.</li>
+    <li><b>@gorovuha</b>: training on Modal (SFT, DPO, offline GRPO), checkpoint selection, final tests, evaluation runner, submission.</li>
+  </ul>
 </section>
 
 </main>

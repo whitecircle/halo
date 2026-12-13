@@ -53,8 +53,9 @@ tied with 6k DPO-50 on the eval_val score and ahead of it on reference overlap (
 build sampled 1,500 eval_train prompts with k=8; in 1,086 of them all 8 rewards tied, so 414 groups were kept
 (mean reward 0.985).
 
-Preferred genre is the weak metric. The team's estimate of the highest score the candidate lists allow is
-about 71%. The genre reward (w=0.2, 3k build) raised preferred-genre precision on eval_val from 59.5 to at most
+Preferred genre is the weak metric. On the 6k eval_test the reference playlists themselves score 71.1%, so the
+model (70.4) already matches them; using every wished-genre candidate while keeping the rules would allow 80.4%,
+but only by ignoring mood. Only 68 of the 300 test requests name a genre. The genre reward (w=0.2, 3k build) raised preferred-genre precision on eval_val from 59.5 to at most
 65.0, at a cost in the other metrics, so it was not used.
 On the 6k model (groups resampled with the genre term, 416 kept) its best checkpoint scores 70.7 ± 0.5 on
 preferred genre on eval_test against 70.4 ± 0.6 for the submitted model, and 91.9 ± 0.4 against 92.4 ± 0.2 on
