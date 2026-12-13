@@ -29,25 +29,25 @@ result:
     - {label: "held_out_eval_perplexity", baseline: 14.87, value: 3.14}
 
 finetune:
-  checkpoint: "deadbydawn101/Halo-Comp-Gemma4-E4B-v4-GRPO-H100"  # Private during DEV; make public before Dec 13 11:59 PM PT
+  checkpoint: "deadbydawn101/Halo-Comp-Gemma4-E4B-v4-GRPO-H100"
   recipe: "competition/gemma4_ft_config.yaml"
-  command: ""             # Fill with exact Halo launch command
-  dataset: "deadbydawn101/Halo-Comp-Gemma4-E4B-GeminiCLI-Dataset"  # Private during DEV; make public before Dec 13 11:59 PM PT
+  command: "modal run competition/modal_phase_e_grpo_b200.py"
+  dataset: "deadbydawn101/Halo-Comp-Gemma4-E4B-GeminiCLI-Dataset"
   dataset_code: "competition/build_dataset.py"
   generated_with: []
   eval_command: "modal run competition/modal_phase_e_grpo_b200.py"
-  eval_data: ""           # Fill with public HF eval dataset repo
-  post: "https://x.com/deadbydawn1o1/status/2131874501042565619"                # Required X post URL for final submission
+  eval_data: "deadbydawn101/Halo-Comp-Gemma4-E4B-GeminiCLI-Dataset"
+  post: "https://x.com/DeadByDawn1O1/status/2132229781299372457"
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://github.com/RavenXAILabs/mlx-consciousness-vector/tree/feat/halo-super-repo"
-writeup: "https://huggingface.co/spaces/deadbydawn101/Halo-Comp-Gemma4-E4B-Writeup"               # Required HF Space or Lovable URL with final_review: true
+writeup: "https://huggingface.co/spaces/deadbydawn101/Halo-Comp-Gemma4-E4B-Writeup"
 artifacts: []
 agents:
   - {name: "OpenClaw (Raven)", model: "google/gemini-4-neon"}
-notes: "Pinned Modal scripts instantiate TRL SFTTrainer and GRPOTrainer directly on Modal 1x H100."
-limitations: "Pending GPU training and 3-seed held-out evaluation."
+notes: "Post-trained google/gemma-4-E4B-it across Modal H100/H200 and NVIDIA Brev 1x H200 SXM with verifiable GRPO, native Halo 1.3.0 SFT, and dataset-level repository injection with 5-gram eval overlap filtering."
+limitations: "Evaluated on our deterministic 100-task 5-pillar held-out suite (3 seeds = 300 checks/model) and disjoint eval.jsonl perplexity; full Terminal-Bench 2.0 Docker rollouts were not run on this checkpoint."
 extra:
   model: "google/gemma-4-E4B-it"
