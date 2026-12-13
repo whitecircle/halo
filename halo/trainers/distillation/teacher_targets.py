@@ -17,7 +17,7 @@ import torch
 from datasets import Dataset, concatenate_datasets
 
 from halo.configs.distillation import MAX_TEACHER_TARGET_SAMPLES, TEACHER_TARGET_DISTILL_LOSSES
-from halo.data.collators.teacher_targets import TEACHER_TARGET_COLUMNS
+from halo.data.collators.teacher_targets import TEACHER_TARGET_CACHE_COLUMNS
 from halo.data.pipeline.coordinated_map import run_load_rank_first
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.runtime.consensus import DeferredRankFailure, reject_across_ranks
@@ -36,11 +36,15 @@ TEACHER_TARGETS_FORMAT = "teacher_targets"
 TEACHER_TARGETS_VERSION = 1
 # The token columns a split's identity digests: the text rows prepare_chat_text_split builds.
 TEACHER_TARGET_TOKEN_COLUMNS = ("input_ids",)
-_TARGET_IDS, _TARGET_COUNTS = TEACHER_TARGET_COLUMNS
+_TARGET_IDS, _TARGET_COUNTS, _TARGET_POSITIONS = TEACHER_TARGET_CACHE_COLUMNS
 # A record batch's list offsets are int32, so a batch holds fewer entries than 2**31.
 _MAX_BATCH_ENTRIES = 2**30
 _SHARD_SCHEMA = pa.schema(
-    [(_TARGET_IDS, pa.list_(pa.list_(pa.int32()))), (_TARGET_COUNTS, pa.list_(pa.list_(pa.uint8())))]
+    [
+        (_TARGET_IDS, pa.list_(pa.list_(pa.int32()))),
+        (_TARGET_COUNTS, pa.list_(pa.list_(pa.uint8()))),
+        (_TARGET_POSITIONS, pa.list_(pa.int32())),
+    ]
 )
 _RESCORE = "Score them again with scripts/before_training/score_teacher_targets.py under this run's YAML"
 
@@ -88,12 +92,15 @@ class TeacherTargetShardWriter:
         self._partial = f"{path}.partial"
         self._sink = pa.OSFile(self._partial, "wb")
         self._writer = pa.ipc.new_stream(self._sink, _SHARD_SCHEMA)
-        self._rows: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self._rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         self._entries = 0
 
-    def add_row(self, ids: torch.Tensor, counts: torch.Tensor, lengths: torch.Tensor) -> None:
-        """One row's :func:`draw_teacher_targets` output."""
-        self._rows.append((ids.cpu().numpy(), counts.cpu().numpy(), lengths.cpu().numpy()))
+    def add_row(self, ids: torch.Tensor, counts: torch.Tensor, lengths: torch.Tensor, positions: torch.Tensor) -> None:
+        """One row's :func:`draw_teacher_targets` output and the supervised positions, indices into the row's shifted
+        labels, it was drawn at."""
+        self._rows.append(
+            (ids.cpu().numpy(), counts.cpu().numpy(), lengths.cpu().numpy(), positions.cpu().numpy().astype(np.int32))
+        )
         self._entries += ids.numel()
         if len(self._rows) >= REFERENCE_SCAN_ROWS or self._entries >= _MAX_BATCH_ENTRIES:
             self._flush()
@@ -101,13 +108,14 @@ class TeacherTargetShardWriter:
     def _flush(self) -> None:
         if not self._rows:
             return
-        ids, counts, lengths = (np.concatenate(part) for part in zip(*self._rows, strict=True))
+        ids, counts, lengths, positions = (np.concatenate(part) for part in zip(*self._rows, strict=True))
         inner = pa.array(np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32))
         outer = pa.array(np.concatenate([[0], np.cumsum([row[2].size for row in self._rows])]).astype(np.int32))
         columns = [
             pa.ListArray.from_arrays(outer, pa.ListArray.from_arrays(inner, pa.array(values, type=value_type)))
             for values, value_type in ((ids, pa.int32()), (counts, pa.uint8()))
         ]
+        columns.append(pa.ListArray.from_arrays(outer, pa.array(positions, type=pa.int32())))
         self._writer.write_batch(pa.RecordBatch.from_arrays(columns, schema=_SHARD_SCHEMA))
         self._rows.clear()
         self._entries = 0
@@ -167,10 +175,14 @@ class TeacherTargets:
         shards = [
             Dataset.from_file(os.path.join(self.directory, shard)) for shard in self.manifest["splits"][name]["shards"]
         ]
-        rows = concatenate_datasets(shards) if shards else Dataset.from_dict({c: [] for c in TEACHER_TARGET_COLUMNS})
-        if rows.column_names != list(TEACHER_TARGET_COLUMNS):
+        rows = (
+            concatenate_datasets(shards)
+            if shards
+            else Dataset.from_dict({c: [] for c in TEACHER_TARGET_CACHE_COLUMNS})
+        )
+        if rows.column_names != list(TEACHER_TARGET_CACHE_COLUMNS):
             raise ValueError(
-                f"{self.directory}'s '{name}' shards hold {rows.column_names}, not {list(TEACHER_TARGET_COLUMNS)}"
+                f"{self.directory}'s '{name}' shards hold {rows.column_names}, not {list(TEACHER_TARGET_CACHE_COLUMNS)}"
             )
         return rows
 
