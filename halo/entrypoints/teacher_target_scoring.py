@@ -22,7 +22,7 @@ from halo.entrypoints.distillation_teacher import (
     load_distill_teacher,
     load_teacher_metadata,
     reject_neutralized_teacher_sinks,
-    uses_teacher_image_class,
+    resolve_teacher_image_class,
 )
 from halo.entrypoints.model_setup import (
     apply_max_length,
@@ -31,11 +31,12 @@ from halo.entrypoints.model_setup import (
     install_resolved_tokenizer,
     load_policy_model,
 )
-from halo.entrypoints.script import init_training_script, parse_script_args
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.entrypoints.script import init_training_script
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, logit_chunk_rows
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, run_on_rank0_raising_everywhere
-from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
+from halo.runtime.filesystem import is_output_shared_filesystem
+from halo.runtime.ranks import get_global_rank, get_global_world_size, get_num_nodes, is_global_main_process
 from halo.trainers.distillation.divergences import (
     logits_forward_inputs,
     resolve_shared_vocab_width,
@@ -71,16 +72,45 @@ def _score_rows(teacher, rows, collator, writer, *, vocab_width, temperature, nu
         batch = collator([row])
         supervised = (batch["labels"][0, 1:] != LABEL_IGNORE_INDEX).nonzero().squeeze(-1).to(device)
         inputs = logits_forward_inputs({key: value.to(device) for key, value in batch.items()})
-        logprobs = softened_log_probs(teacher(**inputs).logits[0, :-1, :vocab_width][supervised], temperature)
-        probs = logprobs.exp()
+        logits = teacher(**inputs).logits[0, :-1, :vocab_width]
         generator = torch.Generator(device=device).manual_seed(row_draw_seed(seed, row["input_ids"]))
-        ids, counts, lengths = draw_teacher_targets(probs, num_samples, generator)
+        parts = []
+        for positions in supervised.split(logit_chunk_rows(logits.size(-1))):
+            logprobs = softened_log_probs(logits[positions], temperature)
+            probs = logprobs.exp()
+            parts.append(draw_teacher_targets(probs, num_samples, generator))
+            totals["entropy"] += float(-(probs * logprobs).sum())
+            totals["top1"] += float(probs.max(-1).values.sum()) if probs.numel() else 0.0
+        ids, counts, lengths = (torch.cat(part) for part in zip(*parts, strict=True))
         writer.add_row(ids, counts, lengths, supervised)
-        totals["entropy"] += float(-(probs * logprobs).sum())
-        totals["top1"] += float(probs.max(-1).values.sum()) if probs.numel() else 0.0
         totals["max_target_id"] = max(totals["max_target_id"], int(ids.max()) if ids.numel() else -1)
         unique_counts += torch.bincount(lengths.cpu(), minlength=num_samples + 1)
     return {**totals, "unique_counts": unique_counts.tolist()}
+
+
+def _split_shards(split: str, world: int) -> list[str]:
+    return [os.path.join(split, f"shard-{shard:05d}-of-{world:05d}.arrow") for shard in range(world)]
+
+
+def _score_shard(teacher, rows, collator, *, directory: str, split: str, rank: int, world: int, **draw) -> dict:
+    """Rank ``rank`` of ``world``'s contiguous share of ``rows``, drawn and written as its shard of ``split`` under
+    ``directory``; returns :func:`_score_rows`'s sums. ``draw`` holds its keyword settings."""
+    start, stop = len(rows) * rank // world, len(rows) * (rank + 1) // world
+    os.makedirs(os.path.join(directory, split), exist_ok=True)
+    path = os.path.join(directory, _split_shards(split, world)[rank])
+    with TeacherTargetShardWriter(path) as writer, torch.no_grad():
+        return _score_rows(teacher, rows.select(range(start, stop)), collator, writer, **draw)
+
+
+def _reject_per_node_output(directory: str) -> None:
+    """Refuse node-local output across nodes before any model loads: rank 0 writes the manifest over every shard."""
+    if get_num_nodes() > 1 and not is_output_shared_filesystem():
+        raise ValueError(
+            f"The producer runs on {get_num_nodes()} nodes with node-local output (DIST_OUTPUT_SHARED_FILESYSTEM=0 "
+            f"or DIST_SHARED_FILESYSTEM=0), and global rank 0 publishes the manifest only once it sees every rank's "
+            f"shard under output_dir={directory!r}. Put output_dir on a filesystem every node mounts and set "
+            f"DIST_OUTPUT_SHARED_FILESYSTEM=1, or score on one node."
+        )
 
 
 def _merge_split_stats(parts: list[dict]) -> dict:
@@ -105,16 +135,15 @@ def _merge_split_stats(parts: list[dict]) -> dict:
     }
 
 
-def run_teacher_target_scoring() -> None:
-    """COLLECTIVE: parse the training YAML plus :class:`TeacherTargetScoringArguments`, score every split, and write
-    the cache into ``output_dir``, its manifest last."""
-    args, training_config, model_config, dist_args, scoring = parse_script_args(
-        TeacherDistillScriptArguments,
-        TeacherDistillationConfig,
-        ModelArguments,
-        ParallelismArguments,
-        TeacherTargetScoringArguments,
-    )
+def run_teacher_target_scoring(
+    args: TeacherDistillScriptArguments,
+    training_config: TeacherDistillationConfig,
+    model_config: ModelArguments,
+    dist_args: ParallelismArguments,
+    scoring: TeacherTargetScoringArguments,
+) -> None:
+    """COLLECTIVE: score every split of the training YAML's rows and write the cache into ``output_dir``, its manifest
+    last."""
     if args.teacher_targets:
         raise ValueError("The producer scores with teacher_model; unset teacher_targets in its YAML.")
     reject_unservable_by_teacher_targets(training_config)
@@ -127,13 +156,21 @@ def run_teacher_target_scoring() -> None:
         script_prefix="teacher-targets",
         trainer_cls=DistributedTeacherDistillationTrainer,
     )
+    _reject_per_node_output(training_config.output_dir)
     ds, dataset_presharded = load_script_datasets(
         args, context.parallelism_config, conversation_field=args.conversation_field
     )
     if dataset_presharded:
-        raise ValueError("The producer scores whole splits by row order; load the dataset whole on every rank.")
+        raise ValueError(
+            f"dataset={args.dataset!r} is a pre-processed dataset written with --num_shards above 1, which gives each "
+            f"data-parallel rank its own slice, and the producer scores whole splits in row order. Point dataset at "
+            f"one written with --num_shards 1 (prepare_dataset.py), for the producer and the training run alike."
+        )
     if resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model):
-        raise ValueError("Cached teacher targets serve text rows, and this run takes the VLM path.")
+        raise ValueError(
+            "This run's rows carry images, and cached teacher targets serve text rows only for now. Drop the image "
+            "data, or distill from a live teacher_model."
+        )
 
     teacher_tokenizer, teacher_config = load_teacher_metadata(args=args, model_config=model_config)
     reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
@@ -168,7 +205,7 @@ def run_teacher_target_scoring() -> None:
         model_config=model_config,
         training_config=training_config,
         requested_attn=attn_default,
-        is_vlm=uses_teacher_image_class(
+        is_vlm=resolve_teacher_image_class(
             args, model_config, image_run=False, multimodal_student=multimodal_student, dataset=ds
         ),
         local_rank=context.local_rank,
@@ -190,33 +227,30 @@ def run_teacher_target_scoring() -> None:
     for name, rows in (("train", train), ("test", test)):
         if rows is None:
             continue
-        shards = [os.path.join(name, f"shard-{shard:05d}-of-{world:05d}.arrow") for shard in range(world)]
-        start, stop = len(rows) * rank // world, len(rows) * (rank + 1) // world
         guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
-
-        def score(name=name, rows=rows, shards=shards, start=start, stop=stop) -> dict:
-            os.makedirs(os.path.join(directory, name), exist_ok=True)
-            with TeacherTargetShardWriter(os.path.join(directory, shards[rank])) as writer, torch.no_grad():
-                return _score_rows(
-                    teacher,
-                    rows.select(range(start, stop)),
-                    collator,
-                    writer,
-                    vocab_width=vocab_width,
-                    temperature=training_config.distill_temperature,
-                    num_samples=scoring.teacher_target_samples,
-                    seed=scoring.teacher_target_seed,
-                    device=device,
-                )
-
-        local = guard.run(score)
+        local = guard.run(
+            lambda name=name, rows=rows: _score_shard(
+                teacher,
+                rows,
+                collator,
+                directory=directory,
+                split=name,
+                rank=rank,
+                world=world,
+                vocab_width=vocab_width,
+                temperature=training_config.distill_temperature,
+                num_samples=scoring.teacher_target_samples,
+                seed=scoring.teacher_target_seed,
+                device=device,
+            )
+        )
         guard.store_reject(f"teacher_targets_{name}")
         stats = combine_across_ranks(local, _merge_split_stats, what=f"Gathering the '{name}' target statistics")
         splits[name] = {
             "num_rows": len(rows),
             "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
             "settings": settings,
-            "shards": shards,
+            "shards": _split_shards(name, world),
             "stats": stats,
         }
         if is_global_main_process():

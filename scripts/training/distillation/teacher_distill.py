@@ -28,7 +28,7 @@ from halo.entrypoints.distillation_teacher import (
     load_distill_teacher,
     load_teacher_metadata,
     reject_neutralized_teacher_sinks,
-    uses_teacher_image_class,
+    resolve_teacher_image_class,
 )
 from halo.entrypoints.model_setup import (
     apply_max_length,
@@ -103,7 +103,7 @@ def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset
     if dataset_presharded:
         raise ValueError(
             "teacher_targets attaches to the whole split by row order, and this dataset loads a disjoint shard per "
-            "rank. Load the dataset whole on every rank."
+            "rank. Prepare the dataset with --num_shards 1 for both the producer and the training run."
         )
     reject_unservable_by_teacher_targets(training_config)
     teacher_targets = load_teacher_targets(args.teacher_targets)
@@ -202,7 +202,7 @@ def main():
             model_config=model_config,
             training_config=training_config,
             requested_attn=attn_default,
-            is_vlm=uses_teacher_image_class(
+            is_vlm=resolve_teacher_image_class(
                 args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm, dataset=ds
             ),
             local_rank=context.local_rank,
