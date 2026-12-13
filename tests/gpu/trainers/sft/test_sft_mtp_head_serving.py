@@ -27,7 +27,12 @@ from transformers import AutoTokenizer
 
 from halo.env import env_str
 from tests.common.harness import gpu_test_main
-from tests.common.mtp_real_rows import prometheus_total, ultrachat_conversations
+from tests.common.mtp_real_rows import (
+    ULTRACHAT_DATASET,
+    is_ultrachat_cached,
+    prometheus_total,
+    ultrachat_conversations,
+)
 from tests.common.nemotron_h import NEMOTRON_RELEASES, release_model_id
 from tests.common.rank_log import log
 
@@ -163,6 +168,9 @@ def run(ctx) -> dict:
     cli = parser.parse_args()
     if cli.plain_url and cli.engine != "vllm":
         parser.error("--plain_url reads vLLM's completion logprobs.")
+    if not is_ultrachat_cached():
+        log(f"SKIP: {ULTRACHAT_DATASET} is not in the local Hub cache")
+        sys.exit(0)
 
     url = env_str(_URL_VARS[cli.engine]) or _DEFAULT_URLS[cli.engine]
     tokenizer = AutoTokenizer.from_pretrained(release_model_id(cli.release) if cli.release else _served_model(url))
