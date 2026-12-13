@@ -20,6 +20,7 @@ from halo.kernels.fp32_matmul import GEMM_ALIGNMENT
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import masked_matmul as kernel
+from halo.models.attention.backend_setup import CUDNN_SDPA_HOPPER_FIXED_VERSION
 from halo.models.attention.masked_matmul import (
     _MaskedMatmulAttention,
     _plan_tiles,
@@ -30,7 +31,7 @@ from halo.models.attention.masked_matmul import (
 )
 from halo.models.attention.tree import TreeAttentionRegistry
 from tests.common.distributed import fake_process_group_mesh
-from tests.common.fake_cuda import CudaBmm, CudaLike, efficient_attention, masked_softmax_backward
+from tests.common.fake_cuda import CudaBmm, CudaLike, efficient_attention, fake_cudnn_gpu, masked_softmax_backward
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 HEADS, SEQ, DIM = 4, 96, 16
@@ -631,25 +632,46 @@ def test_the_local_mapping_does_not_leak_into_the_library_registry(monkeypatch, 
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["spy_attention"] is stock
 
 
-@pytest.mark.parametrize("value", ["0", "false", "off"])
-def test_the_knob_off_restores_stock(monkeypatch, stock_registry, value):
-    monkeypatch.setenv("HALO_DSA_MATMUL", value)
-    apply_family_patches(_glm5_config(), "sdpa")
-    assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS
+# The GPUs are reported through torch itself, so the kernel's default and the cuDNN SDPA guard each read them through
+# their own predicates.
+_CAPABILITY = {"blackwell": (10, 0), "hopper": (9, 0), "other": (8, 0)}
+_GUARDED_CUDNN = CUDNN_SDPA_HOPPER_FIXED_VERSION - 700
 
 
-@pytest.mark.parametrize(("blackwell", "installed"), [(True, True), (False, False)])
-def test_the_knob_defaults_on_blackwell_only(monkeypatch, stock_registry, blackwell, installed):
+@pytest.mark.parametrize(
+    ("arch", "cudnn", "installed", "guarded"),
+    [
+        ("blackwell", _GUARDED_CUDNN, True, False),
+        ("blackwell", CUDNN_SDPA_HOPPER_FIXED_VERSION, True, False),
+        # Hopper under the cuDNN SDPA guard, where stock SDPA runs mem-efficient, and past it, where it runs cuDNN: the
+        # kernel's backward beats both, so the default does not read the guard.
+        ("hopper", _GUARDED_CUDNN, True, True),
+        ("hopper", CUDNN_SDPA_HOPPER_FIXED_VERSION, True, False),
+        ("other", _GUARDED_CUDNN, False, False),
+    ],
+    ids=["blackwell-guarded-cudnn", "blackwell-fixed-cudnn", "hopper-guarded-cudnn", "hopper-fixed-cudnn", "other"],
+)
+def test_the_knob_defaults_on_blackwell_and_hopper(monkeypatch, stock_registry, arch, cudnn, installed, guarded):
     monkeypatch.delenv("HALO_DSA_MATMUL", raising=False)
-    monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: blackwell)
-    apply_family_patches(_glm5_config(), "sdpa")
+    with fake_cudnn_gpu(_CAPABILITY[arch], cudnn) as cudnn_sdpa:
+        apply_family_patches(_glm5_config(), "sdpa")
+    assert cudnn_sdpa.enabled is not guarded, "the cuDNN SDPA guard reads the same GPU"
     assert (modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention) is installed
+
+
+@pytest.mark.parametrize("value", ["0", "false", "off"])
+@pytest.mark.parametrize("arch", ["hopper", "blackwell"])
+def test_the_knob_off_keeps_stock_where_the_kernel_defaults_on(monkeypatch, stock_registry, arch, value):
+    monkeypatch.setenv("HALO_DSA_MATMUL", value)
+    with fake_cudnn_gpu(_CAPABILITY[arch], CUDNN_SDPA_HOPPER_FIXED_VERSION):
+        apply_family_patches(_glm5_config(), "sdpa")
+    assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS
 
 
 def test_the_knob_turns_the_kernel_on_beside_a_gpu_it_does_not_default_to(monkeypatch, stock_registry):
     monkeypatch.setenv("HALO_DSA_MATMUL", "1")
-    monkeypatch.setattr(kernel, "is_blackwell_gpu", lambda: False)
-    apply_family_patches(_glm5_config(), "sdpa")
+    with fake_cudnn_gpu(_CAPABILITY["other"], CUDNN_SDPA_HOPPER_FIXED_VERSION):
+        apply_family_patches(_glm5_config(), "sdpa")
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention
 
 

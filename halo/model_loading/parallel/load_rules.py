@@ -12,6 +12,7 @@ from halo.distributed.expert_parallel.deepep.capacity import (
     ep_dispatch_capacity,
     reject_oversized_dispatch,
 )
+from halo.distributed.expert_parallel.mok import require_mok
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.parallelism_rules import reject_custom_parallelism_under_accelerate
 from halo.distributed.tensor_parallel.parallelize_attention import (
@@ -35,7 +36,8 @@ from halo.models.moe.config_fields import (
     resolve_expert_count,
     resolve_expert_ffn_width,
 )
-from halo.models.moe.family_specs import find_moe_family_spec_for_config
+from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec_for_config
+from halo.runtime.ranks import has_process_group
 
 # A config.json transformers' own save wrote for a remote-code class that declares no model_type carries none.
 _UNTYPED_CONFIG_REMEDY = (
@@ -87,8 +89,15 @@ def _reject_undispatchable_token_budget(pc: ParallelismConfig, model_config) -> 
 
 def reject_unsupported_run(pc: ParallelismConfig, dtype: torch.dtype) -> None:
     """Refuse EP/CP/TP/PP under ``accelerate launch`` (the trainer's own axis set, reached first so the
-    message can name the launcher), and fp32 training under Expert Parallelism."""
+    message can name the launcher), a run dtype other than bf16 under ``moe_backend: mok``, and fp32 training under
+    Expert Parallelism."""
     reject_custom_parallelism_under_accelerate(pc)
+    if pc.moe_backend == "mok" and dtype != torch.bfloat16:
+        raise ValueError(
+            f"moe_backend='mok' cannot run a {dtype} run: MoK's kernels compute the routed experts in bf16 or MXFP8 "
+            f"whatever the run's dtype, so the experts would train at another precision than the rest of the model. "
+            f"Train in bf16."
+        )
     # DeepEP's dispatch buffer is sized for 2-byte tokens, so fp32 trips a raw C++ assert naming neither fp32 nor the
     # config. Keyed on ep_size, as pure ETP folds into has_ep_group but never reaches the transport.
     if dtype == torch.float32 and pc.ep_size > 1:
@@ -119,7 +128,13 @@ def reject_unsupported_model(
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
-        reject_undecodable_quantization(None, config=model_config)
+        # The lazy EP loader, which decodes a static-FP8 release, reads the model under an EP group outside PP with
+        # ep_lazy_loading on. A release its gate turns away falls to the whole-model load, which refuses it in
+        # from_pretrained_verified. A run without an EP group or with ep_lazy_loading off loads it whole, and PP is
+        # outside this route, so those stop here.
+        reject_undecodable_quantization(
+            None, config=model_config, lazy_ep_load=pc.has_ep_group and not pc.is_pp_mode and pc.ep_lazy_loading
+        )
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:
@@ -198,6 +213,30 @@ def reject_unsupported_model(
             f"and documented to fail at the first dispatch (see its model page). Train it "
             f"experts-distributed in plain bf16 — AdamWBF16's stochastic rounding is the supported "
             f"precision floor there."
+        )
+
+
+def reject_mok_backend(pc: ParallelismConfig, model_config, *, wraps_experts: bool) -> None:
+    """Refuse ``moe_backend: mok`` before the checkpoint loads, at any EP size: on a model whose experts it would not
+    run, where its package is absent, and in a process with no process group."""
+    if pc.moe_backend != "mok":
+        return
+    if not wraps_experts:
+        raise ValueError(
+            f"moe_backend='mok' runs the routed experts of a MoE block Halo wraps, and "
+            f"{model_config.model_type!r} has none, so the setting would be ignored. Remove moe_backend."
+        )
+    if not find_moe_family_spec_for_config(model_config).supports_mok:
+        supported = sorted(s.model_types[0] for s in MOE_FAMILY_SPECS if s.supports_mok)
+        raise ValueError(
+            f"moe_backend='mok' cannot compute {model_config.model_type!r}'s experts: its family does not "
+            f"declare supports_mok ({', '.join(supported)} do). Use moe_backend='deepep'."
+        )
+    require_mok()
+    if not has_process_group():
+        raise ValueError(
+            "moe_backend='mok' builds its workspace on a process group, which a plain python launch does not "
+            "initialize. Launch it under torchrun --nproc_per_node=1."
         )
 
 

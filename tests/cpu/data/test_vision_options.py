@@ -45,7 +45,7 @@ def test_the_freeze_holds_exactly_what_lies_outside_the_text_tower(family):
     """Anything a text row never reaches would otherwise train only on some ranks, and anything it reaches must stay."""
     torch.manual_seed(0)
     model = tiny_family_model(_COMPOSITES[family])
-    apply_vision_options(_options(freeze_vision_tower=True), model, _no_adapters(), None, is_vlm=True)
+    apply_vision_options(_options(freeze_vision_tower=True), model, _no_adapters(), None, is_vlm=True, dataset=None)
 
     text_tower = _text_tower_names(model)
     frozen = {name for name, param in model.named_parameters() if not param.requires_grad}
@@ -55,21 +55,23 @@ def test_the_freeze_holds_exactly_what_lies_outside_the_text_tower(family):
 
 def test_a_full_fine_tune_keeps_training_its_tower():
     model = tiny_family_model(TINY_QWEN3_VL_FAMILY)
-    apply_vision_options(_options(), model, _no_adapters(), None, is_vlm=True)
+    apply_vision_options(_options(), model, _no_adapters(), None, is_vlm=True, dataset=None)
     assert all(param.requires_grad for param in model.parameters())
 
 
 def test_a_checkpoint_with_no_tower_refuses_the_freeze():
     model = tiny_family_model(TINY_DENSE_FAMILY)
     with pytest.raises(ValueError, match="holds no vision or audio tower"):
-        apply_vision_options(_options(freeze_vision_tower=True), model, _no_adapters(), None, is_vlm=False)
+        apply_vision_options(
+            _options(freeze_vision_tower=True), model, _no_adapters(), None, is_vlm=False, dataset=None
+        )
 
 
 def test_adapters_refuse_the_freeze():
     model = tiny_family_model(TINY_QWEN3_VL_FAMILY)
     with pytest.raises(ValueError, match="adapters"):
         apply_vision_options(
-            _options(freeze_vision_tower=True), model, SimpleNamespace(use_peft=True), None, is_vlm=True
+            _options(freeze_vision_tower=True), model, SimpleNamespace(use_peft=True), None, is_vlm=True, dataset=None
         )
 
 
@@ -123,7 +125,7 @@ def test_a_tokenizer_refuses_the_bounds():
 
 def test_a_text_run_refuses_the_bounds():
     with pytest.raises(ValueError, match="take"):
-        apply_vision_options(_options(max_pixels=10), None, _no_adapters(), None, is_vlm=False)
+        apply_vision_options(_options(max_pixels=10), None, _no_adapters(), None, is_vlm=False, dataset=None)
 
 
 def test_bounds_left_unset_touch_nothing():

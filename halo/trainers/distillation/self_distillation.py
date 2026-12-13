@@ -104,6 +104,7 @@ class DistributedSelfDistillationTrainer(
     HiddenStateForwardMixin, OPDTermMixin, StoredMetricsMixin, DistributedSFTTrainer
 ):
     SUPPORTS_CP = False  # privileged teacher uses a separate, longer sequence
+    SUPPORTS_TP_LORA = False
     SUPPORTS_LOWP_PRECISION = False
     # Unlike the SFT parent's CP-only opt-out, the SDPG objective is its own mean on every axis.
     LOSS_IS_OWN_MEAN = True

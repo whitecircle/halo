@@ -3,6 +3,7 @@ show up, and a raising control fails the verdict."""
 
 import pytest
 import torch
+from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer import grad_sync
@@ -210,8 +211,11 @@ def _local_average_hook(ep_config):
     return hook
 
 
-def test_a_router_hook_without_its_all_reduce_is_an_order_delta(monkeypatch, tmp_path):
-    """The same hook count, a different hook."""
+@pytest.mark.parametrize("sync_gradients", [True, False], ids=["sync_step", "mid_accumulation"])
+def test_a_router_hook_without_its_all_reduce_is_an_order_delta(monkeypatch, tmp_path, sync_gradients):
+    """The same hook count, a different hook, on whichever accumulation step an earlier ``train()`` left the
+    process."""
+    monkeypatch.setattr(GradientState(), "sync_gradients", sync_gradients)
     baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["in_backward_grad_sync"])
     monkeypatch.setattr(grad_sync, "build_dp_average_grad_hook", _local_average_hook)
 

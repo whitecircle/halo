@@ -20,9 +20,11 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraM
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
+from halo.distributed.expert_parallel.mok import MOK_ALIGN, MoKExperts, require_mok
 from halo.distributed.grad_reduce import AgreeAcrossGroup, SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.kernels.fused_glu import is_silu_activation
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -40,6 +42,21 @@ def _agree_call_inputs(args: tuple, kwargs: dict, group) -> tuple[tuple, dict]:
         return AgreeAcrossGroup.apply(value, group) if isinstance(value, torch.Tensor) else value
 
     return tuple(agreed(value) for value in args), {name: agreed(value) for name, value in kwargs.items()}
+
+
+def install_input_agreement(module: nn.Module, group) -> None:
+    """Hook ``module`` so every tensor argument of its call becomes ``group``'s first rank's copy, a collective over
+    ``group`` at each call; idempotent per group."""
+    if any(getattr(hook, "agreed_group", None) is group for hook in module._forward_pre_hooks.values()):
+        return
+
+    # A closure over the group, not a bound method: PEFT's modules_to_save deep-copies a router with its hooks, and
+    # deepcopy keeps a function whole where it would copy a bound layer and its process groups.
+    def agree_inputs(_module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        return _agree_call_inputs(args, kwargs, group)
+
+    agree_inputs.agreed_group = group
+    module.register_forward_pre_hook(agree_inputs, with_kwargs=True)
 
 
 class EPMoELayerBase(
@@ -77,8 +94,8 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
-    # An external router's attribute on the module holding both it and this layer, whose input expert-TP partners agree
-    # on (:meth:`install_sibling_router_agreement`); ``None`` when the router reads this layer's own input.
+    # An external router's attribute on the module holding both it and this layer, whose input expert-TP and attention-TP
+    # partners agree on (:meth:`install_sibling_router_agreement`); ``None`` when the router reads this layer's own input.
     _SIBLING_ROUTER_ATTR: ClassVar[str | None] = None
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
@@ -96,37 +113,28 @@ class EPMoELayerBase(
         self._finalize_expert_init()
         self._log_init_summary(*self._init_summary_extras(original_layer))
 
-    def install_sibling_router_agreement(self, parent: nn.Module) -> None:
-        """Under expert TP, hook the router ``_SIBLING_ROUTER_ATTR`` names on ``parent`` so its partners decide on the
-        group's first rank's input, as :meth:`__call__` makes a router inside the layer do; idempotent, and a no-op at
-        ``expert_tp_size == 1`` or for a router inside the layer. Raises if ``parent`` holds no such module."""
-        if self.expert_tp_size <= 1 or self._SIBLING_ROUTER_ATTR is None:
+    def install_sibling_router_agreement(self, parent: nn.Module, group) -> None:
+        """Hook the router ``_SIBLING_ROUTER_ATTR`` names on ``parent`` so the ranks of ``group`` decide on its first
+        rank's input, as the layer's own input is agreed; idempotent, and a no-op for a router inside the layer. Raises
+        if ``parent`` holds no such module."""
+        if self._SIBLING_ROUTER_ATTR is None:
             return
         router = getattr(parent, self._SIBLING_ROUTER_ATTR, None)
         if not isinstance(router, nn.Module):
             raise AttributeError(
                 f"{type(self).__name__} declares its router as the sibling '{self._SIBLING_ROUTER_ATTR}', but "
-                f"{type(parent).__name__} holds no such module: expert-TP partners would route on their own inputs "
-                f"and sum shares of different experts. Update _SIBLING_ROUTER_ATTR to the family's router attribute."
+                f"{type(parent).__name__} holds no such module: partners would route on their own inputs. Update "
+                f"_SIBLING_ROUTER_ATTR to the family's router attribute."
             )
-        group = self.expert_tp_group
-        if any(getattr(hook, "agreed_group", None) is group for hook in router._forward_pre_hooks.values()):
-            return
-
-        # A closure over the group, not a method of this layer: PEFT's modules_to_save deep-copies the router with its
-        # hooks, and deepcopy keeps a function whole where it would copy a bound layer and its process groups.
-        def agree_router_input(_router: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-            return _agree_call_inputs(args, kwargs, group)
-
-        agree_router_input.agreed_group = group
-        router.register_forward_pre_hook(agree_router_input, with_kwargs=True)
+        install_input_agreement(router, group)
 
     def __call__(self, *args, **kwargs):
-        """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: every tensor argument becomes the group's
-        first rank's copy before any hook or the forward runs. Partners sum their shares of the experts each picks, so
-        a near tie rounded apart on one partner would give a token shares of two different experts."""
+        """COLLECTIVE over the expert-TP group when ``expert_tp_size > 1``: the arguments :meth:`_agreed_call_inputs`
+        agrees become the group's first rank's copy before any hook or the forward runs. Partners sum their shares of
+        the experts each picks, so a near tie rounded apart on one partner would give a token shares of two different
+        experts."""
         if self.expert_tp_size > 1:
-            args, kwargs = _agree_call_inputs(args, kwargs, self.expert_tp_group)
+            args, kwargs = self._agreed_call_inputs(args, kwargs)
         return super().__call__(*args, **kwargs)
 
     @classmethod
@@ -154,6 +162,11 @@ class EPMoELayerBase(
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor, **kwargs): ...
+
+    def _agreed_call_inputs(self, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        """COLLECTIVE over the expert-TP group: ``args`` and ``kwargs`` with every tensor the group's first rank's copy.
+        A family whose call also takes values its sibling router computed from an agreed input narrows it."""
+        return _agree_call_inputs(args, kwargs, self.expert_tp_group)
 
     @classmethod
     def _find_experts_container(cls, layer: nn.Module) -> nn.Module:
@@ -197,7 +210,8 @@ class EPMoELayerBase(
         self.fp32_router = ep_config.fp32_router
         self.fp32_experts = ep_config.fp32_experts
 
-        self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim)
+        routed_experts = MoKExperts if ep_config.moe_backend == "mok" else DeepEPDispatcher
+        self.dispatcher = routed_experts(ep_config, self.num_experts, hidden_dim)
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
@@ -271,10 +285,33 @@ class EPMoELayerBase(
         """Device, expert LoRA, fp32 upcasts, grad-sync hooks. The upcast keeps the LoRA freeze's ``requires_grad`` and
         rebinds each tensor, so the hooks register after it."""
         self.to(self._resident_device())
+        if self._runs_mok:
+            self._verify_mok_experts()
         self._init_expert_lora()
         self._upcast_router_to_fp32()
         self._upcast_experts_to_fp32()
         self._install_gradient_sync_hooks()
+
+    @property
+    def _runs_mok(self) -> bool:
+        return isinstance(self.dispatcher, MoKExperts)
+
+    def _verify_mok_experts(self) -> None:
+        """Raise where MoK's fused SwiGLU kernels would compute something other than this layer's experts."""
+        require_mok()
+        if not self.FAMILY.supports_mok:
+            raise ValueError(
+                f"moe_backend='mok' cannot compute this model's experts: {type(self).__name__}'s family does not "
+                f"declare supports_mok, as its experts are not the bias-free SwiGLU MoK's kernels run."
+            )
+        intermediate = self.down_proj.shape[1]
+        refusals = []
+        if not is_silu_activation(self.act_fn):
+            refusals.append(f"its expert activation {type(self.act_fn).__name__} is not SiLU")
+        if self.hidden_dim % MOK_ALIGN or intermediate % MOK_ALIGN:
+            refusals.append(f"hidden {self.hidden_dim} / intermediate {intermediate} not multiples of {MOK_ALIGN}")
+        if refusals:
+            raise ValueError(f"moe_backend='mok' cannot compute this model's experts: {'; '.join(refusals)}.")
 
     def _resident_device(self) -> torch.device:
         """A layer materialized on CPU stays for the trainer to move; one with no real device goes to this rank's."""
@@ -356,16 +393,28 @@ class EPMoELayerBase(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
-        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
-        # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
-        # stalls every peer in DeepEP's barrier.
-        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
-
+        inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier. Under
+        ``moe_backend: mok`` the three run as MoK's fused kernels."""
         self._record_expert_load(experts)
 
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
             self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+
+        if self._runs_mok:
+            glu = (self.gate_up_proj,) if self._stores_fused_glu else (self.gate_proj, self.up_proj)
+            banks, mxfp8 = (*glu, self.down_proj), self._lowp is not None and self._lowp.native
+            if not self._expert_kernels_warmed:  # before the span: a first-call compile inside it stalls every peer
+                self._expert_kernels_warmed = True
+                self.dispatcher.warm(banks, experts.shape[1], mxfp8)
+            with self._perf("ep.mok"):
+                return self.dispatcher(
+                    self._rank_uniform_dispatch_input(flat, weights), experts, weights, banks, mxfp8
+                )
+
+        # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
+        # stalls every peer in DeepEP's barrier.
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
 
         if self.expert_tp_size > 1:
             # Both operands need the ETP backward sum; without either, the router and everything

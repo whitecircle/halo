@@ -178,7 +178,10 @@ def test_under_notes_a_cut_or_empty_turn_recovers_as_one_never_as_a_text_turn(ac
     env = _env(notes=True)
     ids, _ = _reset(env)
     step = env.step(ids, [action], [{"finish_reason": finish_reason}])[0]
-    assert not step.done and step.observation[-1]["content"] == nudge
+    assert not step.done and step.trajectory.messages[-1].content == nudge
+    # The empty turn shows nothing, so the request leaves it out and its nudge joins the task turn.
+    shown = step.observation[-1]["content"]
+    assert shown == nudge if action else shown.endswith(f"\n\n{nudge}")
     metrics = env.rollout_metrics(step.trajectory)
     assert metrics[counter] == 1.0 and metrics["episode/text_turns"] == 0.0
 

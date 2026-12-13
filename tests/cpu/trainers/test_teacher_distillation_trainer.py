@@ -15,16 +15,17 @@ from unittest import mock
 import pytest
 import torch
 from peft import LoraConfig
-from tokenizers import decoders, normalizers
+from tokenizers import Tokenizer, decoders, models, normalizers
 from torch import nn
 from torch.nn.functional import cross_entropy, log_softmax, softmax
-from transformers import Trainer
+from transformers import PreTrainedTokenizerFast, Trainer
 
 import halo.kernels.logprobs as logprob_kernels
 import halo.trainers.distillation.teacher_distillation as teacher_distillation
 import scripts.training.distillation.teacher_distill as teacher_distill_script
 from halo.configs.distillation import TeacherDistillationConfig
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
+from halo.data.token_alignment import build_vocabulary_map
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints.model_setup import PolicyLoad
 from halo.entrypoints.script import ScriptContext
@@ -37,7 +38,7 @@ from halo.trainers.distillation.divergences import (
     teacher_topk_loss,
 )
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
-from halo.trainers.distillation.uld import uld_terms
+from halo.trainers.distillation.uld import hybrid_uld_terms, uld_terms
 from tests.common.models import GLM4_FLASH, QWEN3_0_6B
 from tests.common.tiny_models import TINY_MOE_FAMILIES, byte_fallback_tokenizer, tiny_family_model
 from tests.common.tokenizers import load_cached_tokenizer
@@ -86,6 +87,7 @@ _LOSS_KNOBS = (
     "distill_loss",
     "apply_hard_labels",
     "distill_jsd_beta",
+    "distill_uld_matched_weight",
     "distill_topk",
     "use_chunked_distillation_loss",
 )
@@ -437,7 +439,7 @@ def _run_teacher_script(
 
 def test_the_script_refuses_a_teacher_tokenizer_before_any_teacher_weight_loads(tmp_path):
     """A wrong-family teacher must not be downloaded and loaded on every rank before it is refused."""
-    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld, which compares"):
+    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld or uld_hybrid"):
         _run_teacher_script(tmp_path, {**TOKENS, "t1": 2, "t2": 1})
     with pytest.raises(_TeacherWeightsLoaded):
         _run_teacher_script(tmp_path, TOKENS)
@@ -471,10 +473,13 @@ def _qwen_and_glm():
     return load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(GLM4_FLASH)
 
 
-def test_an_aligned_group_run_reaches_the_teacher_load_only_with_a_teacher_of_another_tokenizer(tmp_path):
+@pytest.mark.parametrize("distill_loss", ["uld", "uld_hybrid"])
+def test_an_aligned_group_run_reaches_the_teacher_load_only_with_a_teacher_of_another_tokenizer(
+    tmp_path, distill_loss
+):
     qwen, glm = _qwen_and_glm()
     run = functools.partial(
-        _run_teacher_script, tmp_path, TOKENS, "distill_loss: uld\n", tokenizer=qwen, rows=_REAL_ROWS
+        _run_teacher_script, tmp_path, TOKENS, f"distill_loss: {distill_loss}\n", tokenizer=qwen, rows=_REAL_ROWS
     )
     with pytest.raises(ValueError, match="The teacher's tokenizer has the student's vocabulary"):
         run(teacher_tokenizer=qwen)
@@ -520,6 +525,28 @@ def test_an_aligned_group_run_refuses_a_student_whose_decoder_strips_the_leading
         run(tokenizer=byte_fallback_tokenizer(decoders.Strip(" ", 1, 0)))
     with pytest.raises(_TeacherWeightsLoaded):
         run(tokenizer=byte_fallback_tokenizer())
+
+
+def test_a_hybrid_run_refuses_vocabularies_sharing_no_entry_before_the_teacher_loads(tmp_path):
+    """The student spells ``a``, ``b`` and ``<unk>``; the teacher ``c`` and ``d``, its ``<unk>`` a special token. ``uld``
+    compares the same pair through sorted probabilities alone and reaches the teacher load."""
+    backend = Tokenizer(
+        models.BPE(vocab={"c": 0, "d": 1, "<unk>": 2}, merges=[], byte_fallback=True, unk_token="<unk>")
+    )
+    backend.decoder = decoders.ByteFallback()
+    teacher = PreTrainedTokenizerFast(tokenizer_object=backend, name_or_path="org/teacher", unk_token="<unk>")
+    run = functools.partial(
+        _run_teacher_script,
+        tmp_path,
+        TOKENS,
+        tokenizer=byte_fallback_tokenizer(),
+        teacher_tokenizer=teacher,
+        rows=_REAL_ROWS,
+    )
+    with pytest.raises(ValueError, match="spell no entry with the same bytes, so distill_loss: uld_hybrid"):
+        run("distill_loss: uld_hybrid\n")
+    with pytest.raises(_TeacherWeightsLoaded):
+        run("distill_loss: uld\n")
 
 
 @pytest.mark.parametrize(
@@ -600,14 +627,28 @@ def test_an_aligned_group_trainer_keeps_the_teacher_columns_and_compares_each_to
     trainer = _aligned_construct("uld", glm)
     assert trainer.args.remove_unused_columns is False, "the trainer would strip the teacher's columns"
     assert trainer._vocab_widths == (len(qwen), len(glm))
-    assert trainer._group_comparison is uld_terms
+    comparison = trainer._group_comparison
+    assert comparison.terms is uld_terms and comparison.weights == (1.0,) and comparison.metric_names == ()
+
+
+@pytest.mark.parametrize("matched_weight", [None, 0.7])
+def test_a_hybrid_trainer_binds_its_vocabulary_map_beta_and_matched_weight(matched_weight):
+    qwen, glm = _qwen_and_glm()
+    trainer = _aligned_construct("uld_hybrid", glm, distill_jsd_beta=0.3, distill_uld_matched_weight=matched_weight)
+    comparison = trainer._group_comparison
+    student_ids, teacher_ids = comparison.terms.keywords["vocabulary_map"]
+    assert (student_ids.tolist(), teacher_ids.tolist()) == build_vocabulary_map(qwen, glm)
+    assert comparison.terms.func is hybrid_uld_terms and comparison.terms.keywords["jsd_beta"] == 0.3
+    expected = len(teacher_ids) / len(glm) if matched_weight is None else matched_weight
+    assert comparison.weights == (expected, 1 - expected)
+    assert comparison.metric_names == ("uld_matched_loss", "uld_unmatched_loss")
 
 
 def test_a_directly_built_trainer_refuses_a_loss_that_cannot_compare_its_teacher():
     qwen, glm = _qwen_and_glm()
     with pytest.raises(ValueError, match="The teacher's tokenizer has the student's vocabulary"):
         _aligned_construct("uld", qwen)
-    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld, which compares"):
+    with pytest.raises(ValueError, match="has another vocabulary. Set distill_loss: uld or uld_hybrid"):
         _aligned_construct("kl_divergence", glm)
 
 

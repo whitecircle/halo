@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Prompt+completion tokenization under the two length budgets, on fixtures recorded from SMPO's joint tokenizer and
-offline GRPO's per-completion one, both of which cut completions plainly at ``max_completion_length``."""
+offline GRPO's per-completion one, both of which cut completions plainly at ``max_completion_length``; and the split of
+rendered completions, which renders the prompt under ``turns_follow`` so a template can render its last turn as history,
+and refuses a prompt the template still renders otherwise with turns after it, naming the cause where the prompt ends in
+an assistant turn."""
 
 import copy
 
 import pytest
 
-from halo.data.pipeline.prompt_completion import tokenize_completions_jointly, tokenize_prompt_completions
+from halo.data.pipeline.prompt_completion import (
+    render_prompt_completions,
+    tokenize_completions_jointly,
+    tokenize_prompt_completions,
+)
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -195,6 +202,66 @@ def test_hf_tokenizer_fixture(kwargs, expected_prompt, expected_completions):
         QWEN_PROMPT, QWEN_COMPLETIONS, tokenizer, eos_token_ids=frozenset({QWEN_IM_END}), **kwargs
     )
     assert (prompt_ids, completion_ids) == (expected_prompt, expected_completions)
+
+
+def _render_with_last_turn_block(messages, turns_follow=False) -> str:
+    """A template opening the conversation's last assistant turn with an empty reasoning block, as Qwen3's thinking
+    template does and Gemma 4's shipped ones with thinking on after a tool reply, except where ``turns_follow`` is set,
+    as Gemma 4's read it."""
+    return "".join(
+        f"<{message['role']}>"
+        f"{'<think></think>' * (k == len(messages) - 1 and message['role'] == 'assistant' and not turns_follow)}"
+        f"{message['content']}</{message['role']}>"
+        for k, message in enumerate(messages)
+    )
+
+
+def _render_ignoring_turns_follow(messages, **_) -> str:
+    """The same template where it does not read ``turns_follow``, as Qwen3's."""
+    return _render_with_last_turn_block(messages)
+
+
+def _render_with_count(messages, **_) -> str:
+    """A template opening every render with its message count, so no render starts with a shorter one's."""
+    return f"{len(messages)}:" + "".join(f"<{message['role']}>{message['content']}" for message in messages)
+
+
+TOOL_LOOP = [
+    {"role": "user", "content": "q"},
+    {"role": "assistant", "content": "call a"},
+    {"role": "tool", "content": "reply a"},
+    {"role": "assistant", "content": "call b"},
+]
+CONTINUATION = [{"role": "tool", "content": "reply b"}, {"role": "assistant", "content": "answer"}]
+
+
+def test_a_prompt_ending_in_an_assistant_turn_renders_it_as_history_under_turns_follow():
+    prompt, (completion,) = render_prompt_completions(
+        _render_with_last_turn_block, TOOL_LOOP, [("chosen", CONTINUATION)]
+    )
+    assert prompt.endswith("<tool>reply a</tool><assistant>call b</assistant>")
+    # Only the prompt's render sets it: the completion's last turn renders as the conversation's last.
+    assert completion == "<tool>reply b</tool><assistant><think></think>answer</assistant>"
+
+
+def test_a_prompt_ending_in_an_assistant_turn_rendered_otherwise_as_last_is_refused_by_name():
+    with pytest.raises(ValueError, match="The prompt ends in an assistant turn") as refusal:
+        render_prompt_completions(_render_ignoring_turns_follow, TOOL_LOOP, [("chosen", CONTINUATION)])
+    assert "<tool>reply a</tool><assistant><think></think>call b" in str(refusal.value)
+    assert "under turns_follow" in str(refusal.value)
+    # The remedy: the prompt ends at the tool reply, and the completion opens with the assistant turn.
+    prompt, (completion,) = render_prompt_completions(
+        _render_ignoring_turns_follow, TOOL_LOOP[:-1], [("chosen", [TOOL_LOOP[-1], *CONTINUATION])]
+    )
+    assert prompt + completion == _render_with_last_turn_block(TOOL_LOOP + CONTINUATION)
+    assert completion.startswith("<assistant>call b")
+
+
+def test_any_other_prompt_the_template_renders_otherwise_is_refused_with_where_the_renders_part():
+    with pytest.raises(ValueError, match="cannot be split off") as refusal:
+        render_prompt_completions(_render_with_count, TOOL_LOOP[:-1], [("chosen", CONTINUATION)])
+    assert "the prompt alone renders '3:" in str(refusal.value)
+    assert "ends in an assistant turn" not in str(refusal.value)
 
 
 if __name__ == "__main__":

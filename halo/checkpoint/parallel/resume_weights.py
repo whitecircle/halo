@@ -348,6 +348,16 @@ def load_resume_weights(
     if ctx.fsdp_wrapped and not ctx.parallelism_config.is_tp_mode:
         return _load_fsdp2(ctx, checkpoint_dir, model, for_best_model=for_best_model)
     if ctx.parallelism_config.is_tp_mode:
+        whole_weights, adapter_weights = rank0_verdict(
+            partial(_weight_files_present, checkpoint_dir), f"Probing {checkpoint_dir} for TP weights"
+        )
+        if not whole_weights and adapter_weights and find_peft_model(model) is not None:
+            if ctx.fsdp_wrapped:
+                raise RuntimeError("TP+DP adapter reload is unsupported; native TP LoRA requires DP=1.")
+            if restore_adapters(checkpoint_dir, model, is_cp_mode=False) is None:
+                raise RuntimeError(f"TP adapter checkpoint at {checkpoint_dir} no longer holds adapter weights.")
+            barrier()
+            return True
         return _load_streamed(ctx, checkpoint_dir, model, for_best_model=for_best_model)
     # The base loader would reload an unsharded transformers model by raw key and an adapter-only checkpoint through an
     # fp32 recast; a reload it owns and a non-transformers model stay with it.

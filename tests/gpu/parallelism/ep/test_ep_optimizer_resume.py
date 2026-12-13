@@ -27,6 +27,11 @@ their moments are DTensor shards rather than the ``ep`` row's plain FSDP-ignored
 Different shard layout and a different save gather (``full_tensor()``, not an EP all-gather), same
 contract. No mismatch phase: save and resume run the same topology by construction.
 
+``--mode mok`` (4 GPUs) runs phases 1-3 at ``ep_size=4`` on ``moe_backend: mok``, the whole SFT step: MoK's kernels
+beside FSDP2's collectives and under the gradient-checkpointed recompute, with experts 256 wide as MoK takes them.
+After each phase every EP layer must have sent its forwards through MoK; ``--mxfp8`` trains MoK's MXFP8 recipe, which
+the loader sets on the layers, and every forward must have run it.
+
 ``--mode ep_cp`` overlays EP and CP on the same two ranks. ``--mode cp`` uses dense Qwen3 with
 cp_size=2, ``--mode tp`` uses dense Qwen3 with native TP2, and ``--mode fsdp`` uses FSDP2 alone.
 Each runs phases 1-3.
@@ -63,9 +68,10 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.datasets import create_sft_dataset
 from tests.common.distributed import pin_deterministic_ep_dispatch, world_all
 from tests.common.fp32_masters import fp32_master_groups
-from tests.common.harness import gpu_test_main
+from tests.common.harness import gpu_test_main, skip_unless_mok
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
+from tests.common.mok_runs import MOK_MXFP8, MoKLaunches
 from tests.common.numerics import max_or_nan, relative_l2
 from tests.common.optimizer_state import local_optimizer_state, optimizer_state_matches
 from tests.common.rank_log import log, logged_messages
@@ -74,13 +80,14 @@ from tests.common.tolerances import TOL
 from tests.common.training_checks import snapshot_trainable, step_losses
 
 # The only modes with expert weights to gather on save.
-MOE_MODES = ("ep", "ep1", "ep_cp")
+MOE_MODES = ("ep", "ep1", "ep_cp", "mok")
 # Each mode's groups keep fp32 masters under --fp32-masters. An ep1 row takes it only with --unsharded-ep1-experts:
 # FSDP-managed ep1 experts and fp32_non_ep_params refuse each other.
 FP32_MASTER_GROUPS = {
     "ep": {"expert", "router", "non_expert"},
     "ep1": {"expert", "router", "non_expert"},
     "ep_cp": {"expert", "router", "non_expert"},
+    "mok": set(),
     "cp": {"non_expert"},
     "tp": {"non_expert"},
     "fsdp": {"non_expert"},
@@ -99,7 +106,7 @@ LOSS_TOL = TOL.replayed_resume_loss_abs
 
 def optimizer_resume_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["ep", "ep1", "ep_cp", "cp", "tp", "fsdp"], default="ep")
+    parser.add_argument("--mode", choices=["ep", "ep1", "ep_cp", "mok", "cp", "tp", "fsdp"], default="ep")
     parser.add_argument("--fp32-masters", action="store_true", help="enable all three configured master flags")
     parser.add_argument("--eager-loading", action="store_true", help="load EP weights through from_pretrained")
     parser.add_argument(
@@ -108,6 +115,7 @@ def optimizer_resume_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fused-adamw", action="store_true", help="AdamWBF16 off: the grouped fused torch AdamW (with --fp32-masters)"
     )
+    parser.add_argument("--mxfp8", action="store_true", help="MoK's MXFP8 recipe (with --mode mok)")
     return parser
 
 
@@ -119,13 +127,22 @@ def _parallelism_config(
     eager_loading: bool = False,
     unsharded_ep1_experts: bool = False,
     fused_adamw: bool = False,
+    mxfp8: bool = False,
 ) -> ParallelismConfig:
     if unsharded_ep1_experts and mode != "ep1":
         raise ValueError("--unsharded-ep1-experts applies only to --mode ep1")
     if fused_adamw and not fp32_masters:
         raise ValueError("--fused-adamw needs --fp32-masters, the shape that builds the tensor-type-grouped optimizer")
+    if mode == "mok" and (fp32_masters or world_size != 4):
+        raise ValueError("--mode mok runs bf16 masters on exactly 4 GPUs")
+    if mxfp8 and mode != "mok":
+        raise ValueError("--mxfp8 is MoK's recipe, so it applies to --mode mok only")
+    mok = {"moe_backend": "mok", "ep_rows_per_device": BATCH_SIZE, "ep_declared_max_length": MAX_SEQ_LENGTH}
+    if mxfp8:
+        mok["lowp"] = MOK_MXFP8
     return ParallelismConfig(
-        ep_size=world_size if mode in ("ep", "ep_cp") else 1,
+        **(mok if mode == "mok" else {}),
+        ep_size=world_size if mode in ("ep", "ep_cp", "mok") else 1,
         cp_size=world_size if mode in ("cp", "ep_cp") else 1,
         tp_size=world_size if mode == "tp" else 1,
         ep_fp32_router=fp32_masters and mode in MOE_MODES,
@@ -314,7 +331,9 @@ def run(ctx):
 
     if ctx.rank == 0:
         release_tokenizer = AutoTokenizer.from_pretrained(QWEN3_0_6B, trust_remote_code=True)
-        build_tied_qwen3_checkpoint(tiny_dir, release_tokenizer, moe=mode in MOE_MODES, seed=SEED)
+        build_tied_qwen3_checkpoint(
+            tiny_dir, release_tokenizer, moe=mode in MOE_MODES, seed=SEED, expert_width=256 if mode == "mok" else None
+        )
     ctx.barrier()
 
     pc = _parallelism_config(
@@ -324,9 +343,11 @@ def run(ctx):
         eager_loading=args.eager_loading,
         unsharded_ep1_experts=args.unsharded_ep1_experts,
         fused_adamw=args.fused_adamw,
+        mxfp8=args.mxfp8,
     )
-    if pc.ep_size > 1:
+    if pc.ep_size > 1 and mode != "mok":
         pin_deterministic_ep_dispatch()
+    mok_launches = MoKLaunches().install() if mode == "mok" else None
     tokenizer = AutoTokenizer.from_pretrained(tiny_dir, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -340,6 +361,9 @@ def run(ctx):
     continuous_final = _trainable_weights(trainer.model)
     log(f"continuous losses: {[f'{loss:.4f}' for loss in continuous_losses]}")
     checks["continuous_ran_all_steps"] = len(continuous_losses) == TOTAL_STEPS
+    if mode == "mok":
+        checks["gradient_checkpointing_on"] = trainer.model.is_gradient_checkpointing
+        checks |= mok_launches.checks(trainer.model, mxfp8=args.mxfp8, device=device, prefix="continuous_")
     del trainer
     cleanup_memory()
     ctx.barrier()
@@ -349,6 +373,8 @@ def run(ctx):
     ctx.on_teardown(trainer.cleanup_ep)
     trainer.train()
     saved_losses = step_losses(trainer)
+    if mode == "mok":
+        checks |= mok_launches.checks(trainer.model, mxfp8=args.mxfp8, device=device, prefix="saved_")
     snapshot_ref = local_optimizer_state(trainer.model, trainer.optimizer)
     saved_weights = _trainable_weights(trainer.model)
     if args.fp32_masters:
@@ -392,6 +418,8 @@ def run(ctx):
     trainer.add_callback(_ResumeCapture(trainer_ref))
     trainer.train(resume_from_checkpoint=ckpt_dir)
     resumed_losses = step_losses(trainer)
+    if mode == "mok":
+        checks |= mok_launches.checks(trainer.model, mxfp8=args.mxfp8, device=device, prefix="resumed_")
     capture = trainer_ref["capture"]
     checks["resume_capture_fired"] = capture is not None
     if capture is not None:
@@ -478,4 +506,6 @@ def run(ctx):
 
 
 if __name__ == "__main__":
+    if optimizer_resume_parser().parse_args().mode == "mok":
+        skip_unless_mok()
     run()

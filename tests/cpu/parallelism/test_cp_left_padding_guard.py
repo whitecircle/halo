@@ -94,6 +94,7 @@ def _trainer_stub(trainer_cls, *, cp: bool):
         dataloader_drop_last=False,
         data_seed=None,
         seed=0,
+        group_contiguous_batches=False,
     )
     trainer._remove_unused_columns = lambda dataset, description=None: dataset
     trainer._get_train_sampler = lambda: SequentialSampler(trainer.train_dataset)

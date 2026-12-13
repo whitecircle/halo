@@ -46,7 +46,7 @@ docker run -d --rm --name <job> --gpus all \
     --cap-add=SYS_PTRACE --env-file .env \
     -e HF_HOME="$D/hf" -e HF_DATASETS_CACHE="$D/hf/datasets" \
     -e TMPDIR="$D/tmp" -e HALO_DATA_ROOT="$D" \
-    -v $(pwd):/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
+    -v "$(pwd)":/workspace -v "$D:$D" -v ~/.aws:/root/.aws -w /workspace \
     halo:blackwell \
     bash -lc "torchrun --nproc_per_node=8 scripts/training/sft.py <config> > \"$D/<job>.log\" 2>&1"
 ```
@@ -100,7 +100,7 @@ is unreachable.
 ```bash
 docker run -d --rm --name <job> \
     -e PYTHONPATH=/workspace -e HF_HOME="$D/hf" \
-    -v $(pwd):/workspace -v "$D:$D" -w /workspace \
+    -v "$(pwd)":/workspace -v "$D:$D" -w /workspace \
     halo:blackwell \
     bash -lc "pytest -m cpu tests/cpu > \"$D/<job>.log\" 2>&1"
 ```
@@ -125,6 +125,7 @@ docker run -d --rm --name <job> \
 | `flash-linear-attention` 0.6.0 + `causal-conv1d` 1.6.2.post1, built at `uv.lock`'s pins (FLA's Blackwell state-kernel restriction and its Hopper gated-backward refusal: [Qwen3.5](../models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)) | Yes | Yes |
 | FlashAdamW (`flashoptim==0.1.4`) | Yes | Yes |
 | DeepGEMM (2.8.2, commit `5081f85`; native fp8/fp4 grouped MoE GEMM behind `lowp_backend: native`; JIT-compiles at runtime) | No | Yes |
+| Mixture-of-Kittens (commit `f3a8bd2`, the fused MoE kernels behind `moe_backend: mok`) | No | Yes |
 | Gigatoken tokenizer backend (`gigatoken` 0.9.x, `tokenizer_backend: gigatoken`) | Yes | Yes |
 | uv 0.10.x, AWS CLI v2, bubblewrap (Claude Code via `INSTALL_CLAUDE_CODE=1`, off by default) | Yes | Yes |
 

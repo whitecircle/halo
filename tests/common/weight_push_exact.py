@@ -262,8 +262,9 @@ def _name_pattern(name: str) -> str:
     return _LAYER_INDEX.sub(".N", name)
 
 
-def _token_rows(checkpoint: str, limit: int | None) -> list[list[int]]:
-    """Whichever fit the server's window, leaving room for the one generated token vLLM insists on."""
+def token_rows(checkpoint: str, limit: int | None) -> list[list[int]]:
+    """Rows of the suite's prose and code, whichever fit the server's window, leaving room for the one generated token
+    vLLM insists on."""
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=True)
     ids = tokenizer(_TEXT * _TEXT_REPEATS, add_special_tokens=False)["input_ids"]
     return [
@@ -273,11 +274,12 @@ def _token_rows(checkpoint: str, limit: int | None) -> list[list[int]]:
     ]
 
 
-def _score(client, rows: list[list[int]]) -> list[float]:
+def served_logprobs(client, rows: list[list[int]]) -> list[float]:
+    """The served log-prob of every token of ``rows`` after each row's first, through the client's re-score."""
     return [value for row in rows for value in client.score_completion_logprobs(row[:1], row[1:])]
 
 
-def _difference(reference: list[float], scores: list[float]) -> dict[str, float]:
+def logprob_difference(reference: list[float], scores: list[float]) -> dict[str, float]:
     gaps = [abs(a - b) for a, b in zip(reference, scores, strict=True)]
     finite = all(math.isfinite(value) for value in (*reference, *scores))
     return {
@@ -288,8 +290,8 @@ def _difference(reference: list[float], scores: list[float]) -> dict[str, float]
 
 
 @torch.no_grad()
-def _trainer_scores(model, rows: list[list[int]], device) -> list[float]:
-    """COLLECTIVE: every rank forwards the same rows in the same order. The same positions ``_score`` reads."""
+def trainer_logprobs(model, rows: list[list[int]], device) -> list[float]:
+    """COLLECTIVE: every rank forwards the same rows in the same order. The same positions ``served_logprobs`` reads."""
     scores: list[float] = []
     for row in rows:
         ids = torch.tensor([row], device=device)
@@ -411,10 +413,10 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
         )
         client.init_communicator(device=ctx.device)
     window = broadcast_from_rank0(client.served_max_model_len() if ctx.rank == 0 else None)
-    rows = _token_rows(checkpoint, window)
+    rows = token_rows(checkpoint, window)
     if ctx.rank == 0:
-        baseline, *repeats = [_score(client, rows) for _ in range(_BASELINE_RUNS)]
-        noise = max(_difference(baseline, repeat)["max"] for repeat in repeats)
+        baseline, *repeats = [served_logprobs(client, rows) for _ in range(_BASELINE_RUNS)]
+        noise = max(logprob_difference(baseline, repeat)["max"] for repeat in repeats)
         bar = max(_NOISE_MARGIN * noise, _BAR_FLOOR)
         checks["baseline_is_finite"] = math.isfinite(noise)
         metrics |= {"noise": noise, "bar": bar, "positions": len(baseline)}
@@ -427,10 +429,10 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
         ctx.barrier()
         if ctx.rank != 0:
             return {}, None
-        scored = _score(client, rows)
-        moved = _difference(baseline, scored)
+        scored = served_logprobs(client, rows)
+        moved = logprob_difference(baseline, scored)
         short = slice(0, len(rows[0]) - 1)
-        moved["short_max"] = _difference(baseline[short], scored[short])["max"]
+        moved["short_max"] = logprob_difference(baseline[short], scored[short])["max"]
         metrics.update({f"{label}/{key}": value for key, value in moved.items()})
         metrics[f"{label}/forwarded"] = sender.forwarded
         log(f"  {label}: {moved} over {sender.forwarded} forwarded tensors, scaled {sender.scaled}")
@@ -493,7 +495,7 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
         # TP's replicated parameters take the trainer's gradient sweep, which this one step does not run.
         if row.tp_size == 1:
             model.eval()
-            before_step = _trainer_scores(model, rows, ctx.device)
+            before_step = trainer_logprobs(model, rows, ctx.device)
             trainable = [(name, param) for name, param in model.named_parameters() if param.requires_grad]
             stepped = trainable[::_REAL_STEP_STRIDE]
             saved = [(param, param.detach().clone()) for _, param in stepped]
@@ -504,18 +506,18 @@ def run_push_exactness(ctx: Ctx, row: argparse.Namespace) -> dict:
                 ctx.device,
                 _REAL_STEP_LEARNING_RATES.get(row.family, _REAL_STEP_LEARNING_RATE),
             )
-            after_step = _trainer_scores(model, rows, ctx.device)
+            after_step = trainer_logprobs(model, rows, ctx.device)
             moved, _ = pushed("after_a_real_step")
             if ctx.rank == 0:
-                floor = _difference(before_step, baseline)
-                stale = _difference(after_step, baseline)
-                served_scores = _score(client, rows)
-                served = _difference(after_step, served_scores)
+                floor = logprob_difference(before_step, baseline)
+                stale = logprob_difference(after_step, baseline)
+                served_scores = served_logprobs(client, rows)
+                served = logprob_difference(after_step, served_scores)
                 confident = [index for index, score in enumerate(served_scores) if score > _CONFIDENT_LOGPROB]
                 metrics |= {"trainer_gap/floor": floor["mean"], "trainer_gap/stale": stale["mean"]}
                 metrics["trainer_gap/after_push"] = served["mean"]
                 metrics["trainer_gap/after_push_confident"] = (
-                    _difference(
+                    logprob_difference(
                         [after_step[index] for index in confident], [served_scores[index] for index in confident]
                     )["mean"]
                     if confident

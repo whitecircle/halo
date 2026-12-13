@@ -190,6 +190,55 @@ async def test_rollout_manager_start_shutdown():
         ray.shutdown()
 
 
+def _raylet_workers() -> list[str]:
+    """Process titles of the workers this driver's raylet started, its agents left out."""
+    node_flag = f"--node_id={ray.get_runtime_context().get_node_id()}"
+    processes: dict[str, tuple[str, str]] = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().decode(errors="replace").replace("\0", " ").split()
+            with open(f"/proc/{pid}/stat") as f:
+                parent = f.read().rsplit(")", 1)[1].split()[1]
+        except OSError:
+            continue
+        if argv:
+            processes[pid] = (parent, " ".join(argv))
+    raylet = next(pid for pid, (_, cmdline) in processes.items() if node_flag in cmdline.split())
+    titles = [cmdline.split()[0] for parent, cmdline in processes.values() if parent == raylet]
+    return sorted(title for title in titles if not title.endswith("Agent"))
+
+
+@pytest.mark.parametrize("exported", [None, "1"], ids=["unset", "exported-on"])
+async def test_a_ray_instance_the_pool_starts_prestarts_no_idle_workers_unless_exported(monkeypatch, exported):
+    """Ray's default starts one idle worker per CPU it counts as the first driver joins, about 50 threads each: on a
+    many-core host that runs a container out of threads, and a rank whose ``ray.init`` cannot finish hangs."""
+    variable = ray_actors._RAY_FIRST_DRIVER_PRESTART
+    if exported is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, exported)
+    # Four CPUs whatever the host has, so the exported case prestarts four workers, not one per host core.
+    monkeypatch.setattr(ray_actors, "ray_init_kwargs", lambda **kwargs: ray_init_kwargs(num_cpus=4, **kwargs))
+    if ray.is_initialized():
+        ray.shutdown()
+    config = RolloutConfig(episode_timeout=120)
+    manager = RolloutManager(1, "react_math", {"max_turns": 3}, ["http://localhost:8000"], config, 1)
+    try:
+        await manager.start()
+        await manager._actor_pause_clock.paused_seconds.remote()  # the clock's worker is up too
+        assert os.environ.get(variable) == exported, "the start left its setting in this process's environment"
+
+        workers = _raylet_workers()
+        if exported is None:
+            assert workers == ["ray::EnginePauseClock", "ray::EnvironmentActor"]
+        else:
+            assert len(workers) > 2, f"an exported {variable}=1 must keep Ray's prestart: {workers}"
+        await manager.shutdown()
+    finally:
+        ray.shutdown()
+
+
 async def test_a_node_without_a_scorers_key_fails_the_pool_start(monkeypatch):
     """Built in the first settlement instead, the scorer would raise in every one, each losing its episode as an error
     row while the other nodes' episodes train."""

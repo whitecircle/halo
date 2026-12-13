@@ -88,6 +88,13 @@ def parse_args():
         "(per-expert MoE checkpoints only; default: %(default)s).",
     )
     p.add_argument(
+        "--dequantized",
+        action="store_true",
+        help="Write a plain checkpoint holding each quantized weight read back from its block-scaled form, the "
+        "weights --export_format serves: a bf16 forward over it is the export served with bf16 activations, which "
+        "calibrate_lowp.py scores against the source.",
+    )
+    p.add_argument(
         "--verify",
         action="store_true",
         help="Report the max round-trip dequant relerr, and fail when it exceeds the format's own error.",
@@ -116,6 +123,7 @@ def main() -> None:
         trust_remote_code=a.trust_remote_code,
         verify=a.verify,
         export_format=a.export_format,
+        dequantized=a.dequantized,
     )
 
 

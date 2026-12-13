@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""``tests.common.gloo.run_gloo_ranks`` keeps the rendezvous store up until every rank has exited, spawns each rank
-with the ``OMP_NUM_THREADS`` torchrun would, and kills a run once no rank works or at its ceiling, naming where each rank
-stood. A store dying with an early-exiting rank resets its peer's connection, a pool ``PartialState`` resized lets two
-forwards disagree on a loaded xdist host, a wall-clock bound kills a healthy run that the host starves, a rank waiting in
-gloo still uses CPU, a rank's stderr can be what holds it, and a signal sent to a rank waits for a main thread in D."""
+"""``tests.common.gloo.run_gloo_ranks`` keeps the store up until every rank exits, spawns each rank with torchrun's
+``OMP_NUM_THREADS`` and one work thread per gloo group, and kills a run once no rank works or at its ceiling, naming
+where each rank stood. A store dying with an early-exiting rank resets its peer's connection, a pool ``PartialState``
+resized lets two forwards disagree on a loaded xdist host, a wall-clock bound kills a healthy run the host starves, a
+rank waiting in gloo still uses CPU, a rank's stderr can hold it, and a signal waits for a main thread in D."""
 
 import contextlib
 import ctypes
@@ -28,6 +28,7 @@ from torch.distributed import distributed_c10d as c10d
 
 from tests.common import gloo
 from tests.common.gloo import run_gloo_ranks
+from tests.common.gloo_threads import gloo_work_loop_threads
 
 WORLD_SIZE = 2
 # Measured in this image: a rank waiting in gloo past init gains a CPU tick every 6 to 8 s, and a working rank, one of
@@ -40,6 +41,8 @@ _WORK_END_S = 10
 _CLONE_VFORK = 0x4000
 # How long a rank's main thread is held in D: past the 4 s stall bound and both ranks' stack reads.
 _HELD_IN_D_S = 20
+# Any timeout but the 30 minutes init_process_group gives a gloo group.
+_SET_PG_TIMEOUT = datetime.timedelta(seconds=77)
 
 
 def _store_after_rank0_exits(rank: int, tmp_dir: str) -> None:
@@ -85,6 +88,28 @@ def test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them
     records = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(world_size)]
     assert records == [{"before": threads, "after": threads, "omp": str(threads)}] * world_size, records
     assert os.environ.get("OMP_NUM_THREADS") == exported, "the spawn's export leaked into the calling process"
+
+
+def _work_loops_by_group_count(rank: int, tmp_dir: str) -> None:
+    """The work-loop threads with the default group alone, then with one new group beside it, and the default
+    group's timeout in seconds after ``_set_pg_timeout``. A work thread names itself only once it runs, before its
+    first work, so a barrier on each group comes before each count."""
+    dist.barrier()
+    alone = gloo_work_loop_threads()
+    group = gloo.new_groups(rank, [list(range(WORLD_SIZE))], datetime.timedelta(seconds=60))
+    dist.barrier(group=group)
+    with_group = gloo_work_loop_threads()
+    c10d._set_pg_timeout(_SET_PG_TIMEOUT)
+    timeout = dist.group.WORLD._get_backend(torch.device("cpu")).options._timeout
+    Path(tmp_dir, f"rank{rank}.json").write_text(json.dumps([alone, with_group, timeout.total_seconds()]))
+
+
+def test_each_gloo_group_of_a_rank_runs_its_works_on_one_thread(tmp_path):
+    """torch 2.11's two workers per group write its last-op name with no lock and free that string's buffer twice.
+    The group stays a ``ProcessGroupGloo`` to torch, so ``_set_pg_timeout`` still reaches it."""
+    run_gloo_ranks(_work_loops_by_group_count, WORLD_SIZE, str(tmp_path))
+    records = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(WORLD_SIZE)]
+    assert records == [[1, 2, _SET_PG_TIMEOUT.total_seconds()]] * WORLD_SIZE, records
 
 
 def _rank(

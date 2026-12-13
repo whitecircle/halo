@@ -1,4 +1,4 @@
-# Online GRPO smoke — Qwen3-4B on GSM8K, 3 steps; validates the vLLM NCCL weight-transfer round-trip.
+# Online GRPO smoke — Qwen3-4B on DAPO-Math-17k, 3 steps; validates the vLLM NCCL weight-transfer round-trip.
 # Launch: vllm-server with --weight-transfer-config '{"backend":"nccl"}' (GPU 0), then
 #   CUDA_VISIBLE_DEVICES=1,2,3 torchrun --nproc_per_node=3 scripts/training/grpo/online.py <this config>
 
@@ -7,11 +7,11 @@ model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
 attn_implementation: flash_attention_2
 
 # --- Dataset ---
-dataset: openai/gsm8k:main@train   # @train rather than the bare spec: with test_size set, a dataset
-                                   # that ships a 'test' split is concatenated and re-split, pulling
-                                   # GSM8K's held-out benchmark rows into training
-test_size: 0.01                    # 1% holdout carved out of train only
-prompt_field: question
+# Competition math, its integer answer in `solution`. This model answers GSM8K so reliably that its groups of four tie
+# at reward 1, and a tied group gives the step no gradient.
+dataset: open-r1/DAPO-Math-17k-Processed:en
+test_size: 0.01                    # 1% holdout carved out of train
+answer_field: solution
 system_prompt: "Solve the problem step by step and put your final numeric answer in \\boxed{}."
 
 # --- Rewards ---
@@ -35,7 +35,7 @@ max_steps: 3
 learning_rate: 1.0e-06
 lr_scheduler_type: constant
 max_prompt_length: 256
-max_completion_length: 128
+max_completion_length: 2048       # a completion cut before its \boxed{} scores 0
 
 # --- vLLM Generation ---
 use_vllm: true

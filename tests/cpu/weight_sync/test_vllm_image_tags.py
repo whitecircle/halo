@@ -21,6 +21,7 @@ from halo.trainers.grpo.rollout.engine_preflight import ServerRequirements, veri
 from halo.weight_sync.clients.base import EngineImage
 from halo.weight_sync.clients.vllm import _IDENTITY_KEY, VLLMWeightSyncClient
 from tests.common.fake_engines import FakeVLLMServer
+from tests.common.makefile import makefile_dry_run, shell_commands
 from tests.common.repo import REPO_ROOT, load_script_module
 
 DOCKERFILE = (REPO_ROOT / "Dockerfile.vllm").read_text(encoding="utf-8")
@@ -101,16 +102,18 @@ def test_the_mini_targets_reuse_the_shared_image_and_adapter_directory(port):
         _make_dry_run(target, f"VLLM_PORT={port}").stdout
         for target in ("up-vllm-inkling2-mini", "train-inkling2-mini")
     )
-    assert "hf download thinkingmachines/Inkling-2-Mini --local-dir /scratch/models/Inkling-2-Mini" in serve
     assert f"VLLM_IMAGE={INKLING2_TAG.tag}" in serve and "VLLM_TP=1" in serve
     assert "VLLM_CUDA_DEVICES=1" in serve and "-e CUDA_VISIBLE_DEVICES=0" in train
     assert "--nproc 1" in train and "inkling2-mini-exam-qa-attention-lora.yaml" in train
-    assert f"mkdir -p /scratch/adapters-vllm-{port}" in serve
-    assert f"--rollout_adapter_dir=/scratch/adapters-vllm-{port}" in train
+    adapter_dir = f"/scratch/adapters-vllm-{port}"
+    assert ["mkdir", "-p", adapter_dir] in shell_commands(serve)
+    assert _published_adapter_directories(train) == [adapter_dir]
     assert f"--rollout_server_url=http://localhost:{port}" in train
     assert f"make up-vllm-inkling2-mini VLLM_PORT={port} (it takes" in train
     small_serve, small_train = _dry_run_inkling2(f"VLLM_PORT={port}")
-    assert "hf download thinkingmachines/Inkling-2-Small --local-dir /scratch/models/Inkling-2-Small" in small_serve
+    for listing, model in ((serve, "Inkling-2-Mini"), (small_serve, "Inkling-2-Small")):
+        command = ["hf", "download", f"thinkingmachines/{model}", "--local-dir", f"/scratch/models/{model}", "--quiet"]
+        assert command in shell_commands(listing)
     assert f"make up-vllm-inkling2 INKLING2_LORA=attention VLLM_PORT={port} (it takes" in small_train
 
 
@@ -132,13 +135,7 @@ def _make_dry_run(
     """``make -n`` of one target on the scratch root ``/scratch``, with ``env`` in place of the caller's ``VLLM_*`` and
     ``INKLING2_*`` variables (the compose trainer exports ``VLLM_SERVER_URL``)."""
     inherited = {name: value for name, value in os.environ.items() if not name.startswith(("VLLM_", "INKLING2_"))}
-    return subprocess.run(
-        ["make", "-n", "-C", str(REPO_ROOT), target, "HALO_SCRATCH=/scratch", *overrides],
-        capture_output=True,
-        text=True,
-        check=check,
-        env={**inherited, **(env or {})},
-    )
+    return makefile_dry_run(target, "HALO_SCRATCH=/scratch", *overrides, check=check, env={**inherited, **(env or {})})
 
 
 def _dry_run_inkling2(*overrides: str) -> tuple[str, str]:
@@ -158,10 +155,17 @@ def test_the_inkling2_targets_size_the_server_and_trainer_by_their_device_lists(
     assert re.findall(r"-e CUDA_VISIBLE_DEVICES=(\S+)", train) == [trainer]
 
 
+def _published_adapter_directories(listing: str) -> list[str]:
+    """Each ``--rollout_adapter_dir`` the commands of a ``make -n`` listing pass."""
+    flag = "--rollout_adapter_dir="
+    return [word.removeprefix(flag) for words in shell_commands(listing) for word in words if word.startswith(flag)]
+
+
 def _adapter_directories(*overrides: str) -> tuple[list[str], list[str]]:
     """The adapter directory ``up-vllm-inkling2`` creates and the one ``train-inkling2`` publishes into."""
     serve, train = _dry_run_inkling2(*overrides)
-    return re.findall(r"^mkdir -p (\S+)$", serve, re.MULTILINE), re.findall(r"--rollout_adapter_dir=(\S+)", train)
+    created = [words[2] for words in shell_commands(serve) if words[:2] == ["mkdir", "-p"]]
+    return created, _published_adapter_directories(train)
 
 
 def test_each_inkling2_stack_on_a_host_publishes_into_its_own_adapter_directory():
@@ -192,7 +196,7 @@ def test_a_trainer_dialing_another_server_than_the_one_on_its_port_names_its_ada
         "directory": _make_dry_run("train-inkling2", url, "INKLING2_ADAPTER_DIR=/scratch/run-a"),
         "exported directory": _make_dry_run("train-inkling2", url, env={"INKLING2_ADAPTER_DIR": "/scratch/run-a"}),
     }
-    assert {case: re.findall(r"--rollout_adapter_dir=(\S+)", run.stdout) for case, run in accepted.items()} == {
+    assert {case: _published_adapter_directories(run.stdout) for case, run in accepted.items()} == {
         "port": ["/scratch/adapters-vllm-8001"],
         "directory": ["/scratch/run-a"],
         "exported directory": ["/scratch/run-a"],

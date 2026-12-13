@@ -185,12 +185,27 @@ A `{"bytes", "path"}` value that names a local file and holds no bytes is stored
 
 Hub datasets that store images in a separate column train via `images_field`, which injects the column into the first user turn. The paired `{user, assistant}` turn shape of the HuggingFaceM4 `texts` column is normalized to role/content messages ([SFT → Vision-language models](../training-methods/sft.md#vision-language-models)).
 
-A run takes the VLM data path only when both halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
+Audio rows leave bare `{"type": "audio"}` parts in the conversation and hold their clips in an `audios` column, one clip or a list of them per row, which the parts take by order. A clip is a WAV file's bytes, or a `{"path": ...}` dict naming the file, read relative to the working directory where the path is relative. JSON cannot hold bytes, so a JSON-lines dataset names each clip by path:
 
-A run declares images in any one of three ways:
+```json
+{"messages": [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Who is upset?"}]}, {"role": "assistant", "content": "The second speaker."}], "audios": [{"path": "clips/0001.wav"}]}
+```
+
+A hub `Audio` column, or a list of them, is cast to `Audio(decode=False)` at load, before any row access, so its storage bytes or paths are read without torchcodec. The row map keeps the clips as WAV bytes, and the collator decodes each one and hands the batch's clips to the processor's `audio=` as one list in row order (`run_vlm_processor`, `halo/data/vlm_render.py`).
+
+The map cache keys path-backed WAVs by their contents. Replacing a WAV between runs refreshes the affected split even if its path does not change. Keep the clips stable while dataset preparation runs. Every rank reads and hashes each path-backed clip on every run, cache hit or not, since a presharded load holds other clips per rank: at about 1.4 GiB/s on one core, 1,000 hours of 16 kHz mono audio (about 107 GiB) costs each rank about 75 s before the first step. Inline WAV bytes in a binary column cost nothing here, as the dataset fingerprint already covers them. A hub `Audio` column whose clips carry their bytes still reads every clip to skip it, at about 4 GiB/s on one core from a warm page cache, so the same 107 GiB costs each rank about 26 s, and more from a cold cache.
+
+The row map refuses a clip that is not a complete mono 16-bit PCM WAV file (`validate_wav_clip`), a part count that differs from the row's clip count and an audio part carrying a source of its own. The over-length filter then refuses a clip at another rate than the processor's `feature_extractor.sampling_rate`, since the feature extractor does not resample, and one longer than `audio_seq_length * audio_ms_per_token`, rather than relying on processor truncation. Both raise before the first step. The audio placeholder and the markers opening and closing its span never train.
+
+Audio trains only on the raw VLM path SFT and distillation share (`prepare_vlm_dataset`, `VLMDataCollator`). Both the processor's feature extractor and the checkpoint's `audio_config` must declare audio support, and that `audio_config` must project raw frames into the language model with no audio encoder, as Gemma 4 12B's does ([Gemma 4 → Audio rows](../models/gemma4.md#audio-rows)). Every other training method and offline VLM preprocessing refuse an `audios` column rather than dropping it or training its placeholders as text.
+
+A run takes the VLM data path only when both halves agree (`is_vlm_run_across_ranks`, `halo/data/vlm_detection.py`): the checkpoint is multimodal, and the run declares image or audio data. The model class follows the checkpoint alone, so a natively-multimodal checkpoint carrying text-only rows loads its multimodal class but trains through the text pipeline, packing included.
+
+A run declares media in any one of four ways:
 
 - `images_field` names the column.
 - The dataset carries an `images`, `image` or `pixel_values` column, which the map reads as if named.
+- The dataset carries an `audios` column.
 - The `conversation_field` column embeds `{"type": "image"}` content parts.
 
 The preference scripts have no `conversation_field`, so DPO declares by column only.
@@ -207,9 +222,9 @@ The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`),
 
 The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
 
-Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's text templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
+Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's text templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image or audio data of any declaration rather than drop it.
 
-The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
+The VLM path refuses an image part with no payload, and every path refuses video and `image_url` parts, which no collator hands a processor, and audio parts outside that raw VLM path. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
 
 Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
 
@@ -295,6 +310,8 @@ The filter covers DPO, SMPO and reward modeling, text and image rows alike. A re
 On `allenai/llama-3.1-tulu-3-8b-preference-mixture` the filter drops 940 of 272,898 pairs (25 chosen, 915 rejected). A checkpoint trained on a dataset with such pairs resumes on fewer rows and skips batches by index, so it continues on other rows than its run would have. How a `precompute_ref_log_probs` resume treats a changed row count: [DPO → Resuming a precompute run](../training-methods/preference/dpo.md#resuming-a-precompute-run).
 
 Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO tokenize those strings themselves, each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
+
+The prompt renders with the template variable `turns_follow` set, as completions follow it, so a template that renders a conversation's last turn otherwise can render the prompt's last turn as the history it is in the whole conversation; both shipped Gemma 4 templates do ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)). A pair whose full render still does not start with the prompt's render raises, quoting both renders where they part; offline GRPO groups split the same way. A prompt that ends in an assistant turn meets this under a template that opens the last assistant turn with an empty reasoning block and reads no `turns_follow`, as Qwen3's thinking templates do: store such a prompt up to the user or tool turn before that assistant turn, and open each completion with it.
 
 - DPO requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)).
 - SMPO is reference-model-free. Its VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape
@@ -530,7 +547,8 @@ upstream `*-native.jinja` templates (system messages, tools, thinking) for Qwen3
 GLM and Ling. GPT-OSS has `gpt-oss-harmony.jinja`, upstream's with [two deviations](../models/gpt-oss.md#chat-template),
 and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Gemma 4 26B-A4B and
 31B have `gemma4-chat.jinja`, their hub template with the closed thought channel its generation prompt writes in every
-model turn; E2B and E4B keep their stock template
+model turn and two tool-row changes ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)); E2B and E4B
+keep their stock template
 ([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
 
@@ -548,6 +566,12 @@ The template lands on the tokenizer and, for a VLM run, on its processor as well
 (`adopt_tokenizer_chat_template`): a processor renders and saves with a `chat_template` of its own,
 so the processor is what decides both the VLM rows and the exported `chat_template.jinja`. The same
 holds for `prepare_dataset.py --is_vlm` and `patch_vocab.py --chat_template`.
+
+A checkpoint that ships no template, such as a base release, renders a conversation only under `chat_template`.
+Without it the first row Halo renders raises (`render_chat_template`), naming `chat_template` and the raw-text path: a
+raw corpus trains with no template once `prepare_dataset.py --mode text` has tokenized it
+([Raw-text data preparation](../training-methods/pretraining.md#raw-text-data-preparation)). KTO rows, DPO image rows
+and reward-model text rows, which TRL renders, raise transformers' message instead.
 
 ### Tool-call arguments
 

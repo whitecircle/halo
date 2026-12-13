@@ -17,12 +17,15 @@ logger = logging.getLogger(__name__)
 
 
 class MultiGroupSampler(Sampler):
-    """Cut contiguously across DP ranks, then shuffled with a rank-independent seed. A group may straddle ranks:
+    """Cut contiguously across DP ranks, then shuffled with a rank-independent seed: row by row, or with
+    ``group_contiguous`` group by group, each group's rows kept together and in order. A group may straddle ranks:
     advantages are precomputed and the ``1/group_size`` weight rides each row. :class:`GroupedLoaderMixin` equalizes
     per-rank counts."""
 
-    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0):
+    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0, group_contiguous=False):
         self.shuffle = shuffle
+        self._group_ids = group_ids
+        self._group_contiguous = group_contiguous
         # Rank-independent seed: the ranks sharing one DP slice (TP/ETP/CP siblings, a pipeline chain) must
         # iterate it in identical order.
         self.seed = seed
@@ -36,7 +39,7 @@ class MultiGroupSampler(Sampler):
             start = rank * per_rank + min(rank, remainder)
             indices = indices[start : start + per_rank + (1 if rank < remainder else 0)]
         if shuffle:
-            random.Random(seed).shuffle(indices)
+            indices = self._shuffled(indices, seed)
         self.indices_sequence = indices
         if is_global_main_process():
             logger.info(
@@ -48,11 +51,22 @@ class MultiGroupSampler(Sampler):
         self._epoch = epoch
 
     def __iter__(self):
-        indices = self.indices_sequence.copy()
-        if self.shuffle:
-            # +1 offset so epoch 0 differs from the init shuffle.
-            random.Random(self.seed + self._epoch + 1).shuffle(indices)
-        return iter(indices)
+        if not self.shuffle:
+            return iter(self.indices_sequence)
+        # +1 offset so epoch 0 differs from the init shuffle.
+        return iter(self._shuffled(self.indices_sequence, self.seed + self._epoch + 1))
+
+    def _shuffled(self, indices: list[int], seed: int) -> list[int]:
+        if not self._group_contiguous:
+            shuffled = indices.copy()
+            random.Random(seed).shuffle(shuffled)
+            return shuffled
+        groups = defaultdict(list)
+        for idx in indices:
+            groups[self._group_ids[idx]].append(idx)
+        runs = list(groups.values())
+        random.Random(seed).shuffle(runs)
+        return [idx for run in runs for idx in run]
 
     def __len__(self):
         return len(self.indices_sequence)
@@ -125,6 +139,7 @@ class GroupedLoaderMixin:
             world_size=dp_size,
             shuffle=shuffle,
             seed=resolve_data_seed(self.args) if shuffle else 0,
+            group_contiguous=shuffle and self.args.group_contiguous_batches,
         )
         if get_global_world_size() > 1:
             # compute_loss gathers every batch: a rank with an extra batch blocks its peers.

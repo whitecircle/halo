@@ -45,8 +45,11 @@ endif
 # in every recipe.
 scratch_dir = $(or $(HALO_SCRATCH),$(error HALO_SCRATCH is empty and no local mount besides / has 20 GB free: set it to a large host path (findmnt / df -h)))
 ENV_FILE  ?= .env
-AWS_DIR   ?= ~/.aws
-MNT_MOUNT ?= -v $(scratch_dir):$(scratch_dir)
+AWS_DIR   ?= $(or $(HOME),$(error HOME is unset: set AWS_DIR to the AWS config directory, or AWS_DIR= to mount none))/.aws
+MNT_MOUNT ?= -v "$(scratch_dir):$(scratch_dir)"
+# A leading ~ the caller's shell left in a value (zsh expands none after =) would reach docker literally inside the
+# quotes below. The value passes through as text: a make function that splits it into words would drop spaces.
+host_path = $(if $(filter ~%,$(firstword $(1))),$(error '$(1)' starts with ~, which stays literal in the quoted docker argument: give the full path))$(1)
 
 # Shared GPU container settings for anything that needs the image. Host networking lets a job reach
 # a rollout server started by docker compose on the same host; $(CURDIR) is the Make builtin for the
@@ -56,12 +59,12 @@ MNT_MOUNT ?= -v $(scratch_dir):$(scratch_dir)
 DOCKER_RUNTIME ?=
 DOCKER_RUN = docker run --rm $(if $(strip $(DOCKER_RUNTIME)),--runtime $(DOCKER_RUNTIME),) --gpus all --network host \
   --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 --shm-size=128g \
-  $(if $(strip $(ENV_FILE)),--env-file $(ENV_FILE),) \
-  -e HF_HOME=$(scratch_dir)/hf -e HF_DATASETS_CACHE=$(scratch_dir)/hf/datasets \
-  -e TMPDIR=$(scratch_dir)/tmp -e HALO_DATA_ROOT=$(scratch_dir) \
+  $(if $(strip $(ENV_FILE)),--env-file "$(call host_path,$(ENV_FILE))",) \
+  -e HF_HOME="$(scratch_dir)/hf" -e HF_DATASETS_CACHE="$(scratch_dir)/hf/datasets" \
+  -e TMPDIR="$(scratch_dir)/tmp" -e HALO_DATA_ROOT="$(scratch_dir)" \
   -e PYTHONPATH=/workspace -e CUDA_DEVICE_MAX_CONNECTIONS=1 $(EFA_DOCKER_FLAGS) $(NCCL_PROTO_ENV) \
   $(SERVER_TIER_DOCKER_ENV) $(EQUIVALENCE_DOCKER_FLAGS) $(EXTRA_DOCKER_ENV) \
-  -v $(CURDIR):/workspace $(MNT_MOUNT) $(if $(strip $(AWS_DIR)),-v $(AWS_DIR):/root/.aws,) -w /workspace \
+  -v "$(CURDIR):/workspace" $(MNT_MOUNT) $(if $(strip $(AWS_DIR)),-v "$(call host_path,$(AWS_DIR)):/root/.aws",) -w /workspace \
   $(IMAGE)
 # The server tiers' own flags, set per target (see test-gpu-vllm); kept apart from the caller's
 # EXTRA_DOCKER_ENV so a caller's flags add to them instead of replacing them.
@@ -91,8 +94,8 @@ NCCL_PROTO_ENV = $(if $(strip $(NCCL_PROTO)),-e NCCL_PROTO=$(NCCL_PROTO),)
 HF_CACHE ?= $(scratch_dir)/hf
 check-lock: HF_CACHE =
 DOCKER_RUN_CPU = docker run --rm $(if $(strip $(DOCKER_RUNTIME)),--runtime $(DOCKER_RUNTIME),) \
-  $(if $(strip $(HF_CACHE)),-e HF_HOME=$(HF_CACHE) -v $(HF_CACHE):$(HF_CACHE),) \
-  -e PYTHONPATH=/workspace $(EQUIVALENCE_DOCKER_FLAGS) $(EXTRA_DOCKER_ENV) -v $(CURDIR):/workspace -w /workspace $(IMAGE)
+  $(if $(strip $(HF_CACHE)),-e HF_HOME="$(HF_CACHE)" -v "$(HF_CACHE):$(HF_CACHE)",) \
+  -e PYTHONPATH=/workspace $(EQUIVALENCE_DOCKER_FLAGS) $(EXTRA_DOCKER_ENV) -v "$(CURDIR):/workspace" -w /workspace $(IMAGE)
 # Set by the equivalence targets, which run git in the image as the caller (see verify-move).
 EQUIVALENCE_DOCKER_FLAGS =
 
@@ -170,7 +173,7 @@ test-gpu-vllm: SERVER_TIER_DOCKER_ENV = $(NO_FABRIC_ENV) \
 test-gpu-vllm: ## pytest the vLLM-server GPU tier (server on a GPU outside TRAINER_CUDA_DEVICES; SERVER_TIER picks the dense, the untied-dense or a MoE pass, see above; EFA=1 on an EFA host)
 	@curl -sf $(VLLM_SERVER_URL)/health >/dev/null || { echo "No vLLM server at $(VLLM_SERVER_URL). Start it on a \
 	  GPU the trainer does not use: make build-vllm (or set VLLM_IMAGE), then \
-	  HALO_SCRATCH=$(HALO_SCRATCH) VLLM_CUDA_DEVICES=7 VLLM_REASONING_PARSER=qwen3 docker compose -f docker-compose.vllm.yml up -d vllm-server \
+	  HALO_SCRATCH='$(HALO_SCRATCH)' VLLM_CUDA_DEVICES=7 VLLM_REASONING_PARSER=qwen3 docker compose -f docker-compose.vllm.yml up -d vllm-server \
 	  (the benchmarks need the reasoning parser: their per-effort CoT budget draws a 400 without one; \
 	  the gpt-oss pass serves VLLM_MODEL=unsloth/gpt-oss-20b-BF16 $(VLLM_GPTOSS_PARSERS) in its place, \
 	  the untied-dense pass VLLM_MODEL=Qwen/Qwen3-8B, \
@@ -184,7 +187,7 @@ test-gpu-sglang: SERVER_TIER_DOCKER_ENV = $(NO_FABRIC_ENV) \
 test-gpu-sglang: ## pytest the SGLang-server GPU tier (server on a GPU outside TRAINER_CUDA_DEVICES; SERVER_TIER picks the dense or a MoE pass, see above; EFA=1 on an EFA host)
 	@curl -sf $(SGLANG_SERVER_URL)/health >/dev/null || { echo "No SGLang server at $(SGLANG_SERVER_URL). Start it on a \
 	  GPU the trainer does not use: make build-sglang (or set SGLANG_IMAGE), then \
-	  SGLANG_CUDA_DEVICES=7 SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR=$(HALO_SCRATCH) docker compose -f docker-compose.sglang.yml up -d \
+	  SGLANG_CUDA_DEVICES=7 SGLANG_MODEL=Qwen/Qwen3-0.6B SGLANG_MODEL_DIR='$(HALO_SCRATCH)' docker compose -f docker-compose.sglang.yml up -d \
 	  (EFA=1: add -f docker-compose.sglang.efa.yml)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "pytest -m 'gpu and sglang_server and ($(SERVER_TIER))' $(GPU_TEST_DIR) $(PYTEST_ARGS)"
 
@@ -239,13 +242,13 @@ EQUIVALENCE_ARGS = --base-ref $(BASE) --head-ref $(HEAD_REF) --image "$(IMAGE)@$
 COMPARISON_ARGS = $(EQUIVALENCE_ARGS) $(if $(strip $(ACCEPT)),--accept $(ACCEPT))
 FAMILY_ARGS = $(if $(strip $(FAMILIES)),--families $(FAMILIES))
 verify-move verify-artifacts verify-ep verify-cp verify-efficiency bench-band: EQUIVALENCE_DOCKER_FLAGS = --user $(shell id -u):$(shell id -g) -e HOME=/tmp \
-  $(if $(GIT_COMMON_DIR),-v $(GIT_COMMON_DIR):$(GIT_COMMON_DIR):ro) \
+  $(if $(GIT_COMMON_DIR),-v "$(GIT_COMMON_DIR):$(GIT_COMMON_DIR):ro") \
   -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e 'GIT_CONFIG_VALUE_0=*'
 
 verify-move: ## move kit: HEAD_REF only moves BASE's code (BASE=<sha> [RENAMES=<map.json>] [MOVE_ARGS=...])
 	@test -n "$(BASE)" || { echo "BASE=<commit> is required"; exit 1; }
 	$(DOCKER_RUN_CPU) python -m tests.common.equivalence.move_kit $(EQUIVALENCE_ARGS) \
-	  $(if $(RENAMES),--renames $(RENAMES)) $(MOVE_ARGS)
+	  $(if $(RENAMES),--renames "$(RENAMES)") $(MOVE_ARGS)
 
 verify-artifacts: ## checkpoint artifacts of every CPU saver mode, BASE vs HEAD_REF (BASE=<sha> [FAMILIES=...] [ACCEPT=...])
 	@test -n "$(BASE)" || { echo "BASE=<commit> is required"; exit 1; }
@@ -347,7 +350,7 @@ push-public-vllm-inkling2: ecr-public-login ## publish halo:vllm-$(VLLM_INKLING2
 push-public-all: push-public-blackwell push-public-hopper push-public-vllm push-public-vllm-inkling2 push-public-sglang ## publish all five to ECR Public
 
 train: ## run a training config: make train CONFIG=... [METHOD=sft] NPROC=8 EXTRA="--expert_parallel_size=8"
-	$(DOCKER_RUN) bash -lc "python -m halo.cli launch $(strip $(METHOD)) $(CONFIG) \
+	$(DOCKER_RUN) bash -lc "python -m halo.cli launch $(strip $(METHOD)) '$(CONFIG)' \
 	  --nproc $(NPROC) -- $(EXTRA)"
 
 # Inkling 2 under rollout_adapter_sync, on the Inkling 2 vLLM image (make build-vllm-inkling2): one release directory
@@ -374,9 +377,9 @@ INKLING2_LORA_ARGS        = --enable-lora --max-loras 2 --max-cpu-loras 4 \
   $(if $(filter attention,$(INKLING2_LORA)),--max-lora-rank 16 --lora-target-modules qkvr wo_ud,--max-lora-rank 8)
 
 up-vllm-inkling2: ## download INKLING2_MODEL (Small by default) into INKLING2_DIR and serve it on INKLING2_SERVER_DEVICES (2,3), port VLLM_PORT
-	mkdir -p $(INKLING2_ADAPTER_DIR)
-	$(DOCKER_RUN) bash -lc "hf download $(INKLING2_MODEL) --local-dir $(INKLING2_DIR) --quiet"
-	HALO_SCRATCH=$(scratch_dir) VLLM_IMAGE=$(INKLING2_VLLM_IMAGE) VLLM_MODEL=$(INKLING2_DIR) \
+	mkdir -p "$(INKLING2_ADAPTER_DIR)"
+	$(DOCKER_RUN) bash -lc "hf download $(INKLING2_MODEL) --local-dir '$(INKLING2_DIR)' --quiet"
+	HALO_SCRATCH="$(scratch_dir)" VLLM_IMAGE=$(INKLING2_VLLM_IMAGE) VLLM_MODEL="$(INKLING2_DIR)" \
 	  VLLM_TP=$(call device_count,$(INKLING2_SERVER_DEVICES)) \
 	  VLLM_PORT=$(VLLM_PORT) VLLM_CUDA_DEVICES=$(INKLING2_SERVER_DEVICES) \
 	  VLLM_TOOL_PARSER=inkling VLLM_REASONING_PARSER=inkling \
@@ -395,7 +398,7 @@ train-inkling2: ## environmental GRPO on Inkling 2 against up-vllm-inkling2 at V
 	  $(INKLING2_SERVE_COMMAND) VLLM_PORT=$(VLLM_PORT) (it takes ~5 minutes to load)"; exit 1; }
 	$(DOCKER_RUN) bash -lc "halo launch grpo/environmental $(INKLING2_CONFIG) \
 	  --nproc $(call device_count,$(INKLING2_TRAINER_DEVICES)) \
-	  --model_name_or_path=$(INKLING2_DIR) --rollout_adapter_dir=$(INKLING2_ADAPTER_DIR) \
+	  --model_name_or_path='$(INKLING2_DIR)' --rollout_adapter_dir='$(INKLING2_ADAPTER_DIR)' \
 	  --rollout_server_url=$(VLLM_SERVER_URL) $(EXTRA)"
 
 up-vllm-inkling2-mini train-inkling2-mini: INKLING2_MODEL = thinkingmachines/Inkling-2-Mini
@@ -409,4 +412,4 @@ train-inkling2-mini: train-inkling2 ## train Mini attention LoRA at EP1 on INKLI
 # clean does not remove checkpoints/: it is the default output_dir of every shipped example.
 clean: ## prune wandb/, the ruff/pytest caches and $(HALO_SCRATCH) test scratch (leaves checkpoints/)
 	rm -rf wandb/ .ruff_cache .pytest_cache
-	$(if $(HALO_SCRATCH),rm -rf $(HALO_SCRATCH)/tmp/halo-test-* 2>/dev/null || true)
+	$(if $(HALO_SCRATCH),rm -rf "$(HALO_SCRATCH)"/tmp/halo-test-* 2>/dev/null || true)

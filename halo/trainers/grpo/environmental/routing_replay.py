@@ -31,6 +31,7 @@ from halo.trainers.grpo.environmental.rollout_routing import (
 from halo.trainers.grpo.environmental.step_batch import ROUTING_ROWS_KEY, StepRows
 from halo.trainers.grpo.environmental.trajectory_tokenize import TurnRow
 from halo.trainers.grpo.logprob_scoring import dense_row_spans, host_row_spans
+from halo.trainers.grpo.rounds.packed_rounds import BIN_ROWS_KEY
 from halo.trainers.grpo.row_span_stash import ROW_SPANS_KEY
 from halo.trainers.metrics.world_metrics import world_sums
 
@@ -386,18 +387,22 @@ class RoutingReplayMixin:
     def _arm_loss_forward_replay(self, inputs: dict) -> None:
         """Over the positions the gradient forward attends; the rest route naturally. That excludes padding and the
         completion of a row dropped from the loss, which this forward reads as attention padding, in a context other
-        than its mask's. A micro-batch pads its own rows of the round's routing from the host."""
+        than its mask's. A micro-batch pads its own rows of the round's routing from the host. A packed slot arms its
+        bin's rows, the ones its forward carries, and nothing where it holds none: its inert row routes naturally."""
         round_rows = inputs.get(ROUTING_ROWS_KEY)
         if round_rows is None:
             return
-        attended = torch.cat([inputs["prompt_mask"], inputs["completion_mask"]], dim=1)
+        carried = inputs.get(BIN_ROWS_KEY, round_rows.numel())
+        if not carried:
+            return
+        attended = torch.cat([inputs["prompt_mask"], inputs["completion_mask"]], dim=1)[:carried]
         stashed = inputs.get(ROW_SPANS_KEY)
         if not self._replay_row_spans:
             spans = None
         elif stashed is not None:
-            spans = host_row_spans(stashed)[0]
+            spans = host_row_spans(stashed)[0][:carried]
         else:
             spans = dense_row_spans(attended)[0]
         if self._rollout_routing is None:
             raise RuntimeError("the batch names routing rows but the trainer holds none for this round")
-        self._routing_injector.arm_rows(self._rollout_routing, round_rows.tolist(), attended, spans)
+        self._routing_injector.arm_rows(self._rollout_routing, round_rows[:carried].tolist(), attended, spans)
