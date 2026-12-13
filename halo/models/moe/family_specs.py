@@ -147,8 +147,13 @@ class MoEFamilySpec:
     text_only_layout: CompositeTextLayout | None = None
     supports_lazy_loading: bool = True
     # The release stores its experts in MXFP4 (``<proj>_blocks`` / ``<proj>_scales``), which the lazy loaders decode
-    # to bf16 while reading (``Mxfp4Decode``). Any other checkpoint-native quantization takes ``from_pretrained``.
+    # to bf16 while reading (``Mxfp4Decode``). Checkpoint-native quantization neither flag admits takes
+    # ``from_pretrained``.
     lazy_decodes_mxfp4: bool = False
+    # The release stores its weights in static FP8 (``quant_method: fp8``, no block grid: one ``<name>_scale_inv``
+    # per matrix, one per expert of a fused bank), which the lazy loaders decode to bf16 while reading
+    # (``StaticFp8Decode``).
+    lazy_decodes_static_fp8: bool = False
     supports_fp32_non_ep_params: bool = True
     supports_routing_replay: bool = True
     supports_gradient_checkpointing: bool = True
@@ -396,6 +401,8 @@ MISTRAL4 = MoEFamilySpec(
     # under it resolves to no family (:func:`find_moe_family_spec_for_config`).
     model_types=("mistral4", "mistral3"),
     shared_expert_attrs=("shared_experts",),
+    # mistralai/Mistral-Small-4-119B-2603, as published.
+    lazy_decodes_static_fp8=True,
     # Ministral 3 (tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3, Ministral 3 3B). Devstral Small 2
     # is the same tower, admitted by type with no row run on it.
     synced_dense_towers=("ministral3",),
