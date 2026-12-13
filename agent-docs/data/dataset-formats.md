@@ -553,9 +553,10 @@ so the processor is what decides both the VLM rows and the exported `chat_templa
 holds for `prepare_dataset.py --is_vlm` and `patch_vocab.py --chat_template`.
 
 A checkpoint that ships no template, such as a base release, renders a conversation only under `chat_template`.
-Without it the first row render raises (`render_chat_template`), naming `chat_template` and the raw-text path: a raw
-corpus trains with no template once `prepare_dataset.py --mode text` has tokenized it
-([Raw-text data preparation](../training-methods/pretraining.md#raw-text-data-preparation)).
+Without it the first row Halo renders raises (`render_chat_template`), naming `chat_template` and the raw-text path: a
+raw corpus trains with no template once `prepare_dataset.py --mode text` has tokenized it
+([Raw-text data preparation](../training-methods/pretraining.md#raw-text-data-preparation)). KTO rows, DPO image rows
+and reward-model text rows, which TRL renders, raise transformers' message instead.
 
 ### Tool-call arguments
 
