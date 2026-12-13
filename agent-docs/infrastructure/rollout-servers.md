@@ -357,8 +357,13 @@ Mini takes attention adapters only.
   default LoRA shrink kernel and zero with `split_k=1`. The default splits K 64 ways below 128 tokens and 8 ways
   at 128 tokens and above.
 
-  To use the rank-16 B200 table from that replay, run this block and then `make up-vllm-inkling2-mini` in the
-  same shell. Compose passes `VLLM_TUNED_CONFIG_FOLDER` through and mounts `HALO_SCRATCH` at the same path.
+  To use the rank-16 table from that replay, first export `HALO_SCRATCH` as the absolute path to a large writable
+  volume on the server host. Run this block and then `make up-vllm-inkling2-mini` in the same shell. Compose passes
+  `VLLM_TUNED_CONFIG_FOLDER` through and mounts `HALO_SCRATCH` at the same path.
+
+  The block writes one file per GPU model. vLLM replaces spaces and hyphens in the GPU name with underscores,
+  so `NVIDIA B300 SXM6 AC` needs `NVIDIA_B300_SXM6_AC_SHRINK.json`. If the file is missing, vLLM warns and keeps
+  the default split.
   vLLM looks up `max_loras`, `num_slices`, `m`, `k` and `n` in that order. It needs an exact key for each
   slice count (1, 4 and 6 for Inkling 2 attention) and takes the nearest key at the other levels.
 
@@ -367,6 +372,7 @@ Mini takes attention adapters only.
   python3 - <<'PY'
   import json
   import os
+  import subprocess
   from pathlib import Path
 
   folder = Path(os.environ["VLLM_TUNED_CONFIG_FOLDER"])
@@ -377,7 +383,10 @@ Mini takes attention adapters only.
                     num_ctas=1, group_size_m=8, num_stages=2, max_nreg=None)
       sizes[m] = {2304: {16: kernel}}
   table = {2: {slices: sizes for slices in (1, 4, 6)}}
-  (folder / "NVIDIA_B200_SHRINK.json").write_text(json.dumps(table))
+  names = subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True)
+  for name in set(names.splitlines()):
+      gpu = name.replace(" ", "_").replace("-", "_")
+      (folder / f"{gpu}_SHRINK.json").write_text(json.dumps(table))
   PY
   ```
 

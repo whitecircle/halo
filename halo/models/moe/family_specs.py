@@ -9,6 +9,7 @@ from functools import lru_cache
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.introspection.config_access import config_model_types, text_config
+from halo.models.introspection.loops import MESSAGE_GATE_SUFFIX
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_layout import (
     GLU_PROJECTIONS,
@@ -324,7 +325,7 @@ INKLING2_LOOP = replace(
     adapter_sync_backends=("vllm",),
     adapter_module_refusals=(
         (
-            "_message_gate",
+            MESSAGE_GATE_SUFFIX,
             "the engine's controllers are plain parameters and serve no LoRA on loop message-gate modules. "
             "Use attention projection targets instead",
         ),
