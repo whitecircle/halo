@@ -351,7 +351,7 @@ Without `lowp_backend: native` low precision runs the fake-quant oracle. The mas
 These are refused at config or load time:
 
 - any trainer but SFT and teacher distillation, which quantizes only the student ([QAD](../training-methods/distillation/teacher-distillation.md#quantization-aware-distillation));
-- `lowp_backend: native` on any trainer but SFT, as no test trains another on DeepGEMM's kernels;
+- `lowp_backend: native` on any trainer but SFT, as no test trains another on DeepGEMM's kernels or on MoK's MXFP8 ones (under `moe_backend: mok` the remedy is to drop the `lowp_*` settings and train MoK's bf16 kernels);
 - a `quantization_config` (QLoRA/bitsandbytes, whose weights are not plain `nn.Linear`);
 - `fp16: true` masters;
 - both `lowp_apply_dense_mlp` and `lowp_apply_moe_experts` false, which would apply low precision to nothing;

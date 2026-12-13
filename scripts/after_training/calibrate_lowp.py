@@ -43,7 +43,7 @@ class CalibrationArguments(ValidatedConfig):
         default=None,
         metadata={
             "help": "Directory of an earlier pass over the same rows; the loss increase against it is logged and "
-            "recorded. Refused when its rows differ."
+            "recorded. Refused when its rows, its label settings or its per_device_eval_batch_size differ."
         },
     )
 
