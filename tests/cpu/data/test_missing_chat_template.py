@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """A conversation rendered through a tokenizer or processor that holds no chat template raises naming the run's
 ``chat_template`` field and the raw-text path, where transformers' message names only its own attribute. A render
-error passes through unchanged where a template is passed or held by the tokenizer, the processor or its tokenizer."""
+error passes through unchanged where a template is passed or held by the tokenizer, the processor or its tokenizer, and
+where the tokenizer renders without transformers' jinja path."""
 
 import pytest
 
@@ -80,11 +81,19 @@ class _TemplateFreeTokenizer:
     chat_template = None
 
     def apply_chat_template(self, conversation, tokenize=False, add_generation_prompt=False, **kwargs):
+        if add_generation_prompt and conversation[-1]["role"] == "assistant":
+            raise ValueError("The last message in the conversation is already an assistant message.")
         return "".join(f"[{m['role']}]{m['content']}" for m in conversation)
 
 
 def test_a_tokenizer_rendering_without_a_jinja_template_is_not_refused():
     assert render_chat_template(_TemplateFreeTokenizer(), _TURNS) == "[user]hi[assistant]hello"
+
+
+def test_a_tokenizer_rendering_without_a_jinja_template_keeps_its_own_error():
+    with pytest.raises(ValueError, match="already an assistant message") as raised:
+        render_chat_template(_TemplateFreeTokenizer(), _TURNS, add_generation_prompt=True)
+    assert "chat_template is unset" not in str(raised.value)
 
 
 def test_another_template_error_passes_through():

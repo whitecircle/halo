@@ -8,7 +8,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils.chat_template_utils import _get_template_variables
 
 from halo.data.conversation import (
@@ -294,11 +294,14 @@ def render_chat_template(
             conversation, tokenize=False, add_generation_prompt=add_generation_prompt, **template_kwargs
         )
     except ValueError as exc:
-        # Read after the raise: a tokenizer rendering through no jinja template (mistral-common's) holds none either.
+        # A tokenizer with a render of its own (mistral-common's) holds no jinja template and raises its own errors.
+        renders_itself = getattr(type(tokenizer), "apply_chat_template", None) not in (
+            PreTrainedTokenizerBase.apply_chat_template,
+            ProcessorMixin.apply_chat_template,
+        )
         text_tokenizer = resolve_tokenizer(tokenizer)
-        if template_kwargs.get("chat_template") is not None or any(
-            getattr(owner, "chat_template", "") is not None for owner in (tokenizer, text_tokenizer)
-        ):
+        holds_template = any(getattr(owner, "chat_template", "") is not None for owner in (tokenizer, text_tokenizer))
+        if renders_itself or holds_template or template_kwargs.get("chat_template") is not None:
             raise
         source = getattr(text_tokenizer, "name_or_path", "") or "The checkpoint"
         raise ValueError(
