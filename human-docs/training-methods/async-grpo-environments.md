@@ -13,7 +13,9 @@ by hand ([Rollout Servers](../rollout-servers.md)).
 
 ![One async GRPO step: a weight push to every engine, episodes run over Ray actors and the servers until done or
 max_turns, the environment grades each one, every assistant turn becomes a training row sharing its episode's
-advantage, and the loss drives the optimizer step](../../agent-docs/assets/diagrams/batch_rollout_pipeline.png)
+advantage, and the loss drives the optimizer step. The engine generates each assistant turn, and the Ray actor
+parses its tool calls, runs them in the environment and adds the result to the
+history](../../agent-docs/assets/diagrams/batch_rollout_pipeline.png)
 
 ## The environments
 
