@@ -179,6 +179,9 @@
   .axis { display:grid; grid-template-columns:120px 1fr; gap:10px; font-size:.75rem; color:var(--muted); }
   .axis div { margin-right:44px; display:flex; justify-content:space-between; border-top:1px solid var(--line); padding-top:2px; }
   @media (max-width:720px){ .row, .axis { grid-template-columns:90px 1fr; } }
+  details.more { margin-top:22px; border:1px solid var(--line); border-radius:14px; background:var(--card); padding:4px 16px; }
+  details.more summary { cursor:pointer; padding:10px 0; color:var(--gold); font-weight:700; }
+  details.more[open] { padding-bottom:14px; }
   footer { max-width:960px; margin:0 auto; padding:26px 20px 48px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); text-align:center; }
   @media (max-width:720px){ .ex { grid-template-columns:1fr; } .hero { min-height:600px; padding-bottom:150px; } .stats { grid-template-columns:1fr 1fr; } .beam { width:120px; } }
   @media (prefers-reduced-motion:reduce){ *, *::before, *::after { animation:none !important; transition:none !important; } }
@@ -331,7 +334,7 @@ reward = −1 when the answer is not parseable JSON</code></pre>
       <div class="bar" title="6k GRPO-50: 92.4%"><i style="--c:var(--s1);width:92.4%"></i><b style="left:92.4%">92.4</b></div></div></div>
     <div class="axis"><span></span><div><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div></div>
   </div>
-  <p class="muted">"Follows every rule", each build on its own test split (3k numbers in the table below). The untrained model scores about the same on both splits (53.3 and 54.9), so the gains are comparable.</p>
+  <p class="muted">"Follows every rule", each build on its own test split. The untrained model scores about the same on both splits (53.3 and 54.9), so the gains are comparable.</p>
   <ul>
     <li>Doubling the data added 23.6 points to SFT. The best algorithm on 3k data (GRPO) added 5.9 points over its SFT model.</li>
     <li>GRPO learns from groups where the 8 sampled playlists get different rewards. After 3k SFT, 1,148 of 1,500 groups had that spread. After 6k SFT, only 414 did, and GRPO no longer moved test scores.</li>
@@ -342,7 +345,7 @@ reward = −1 when the answer is not parseable JSON</code></pre>
   <p>Training does not move preferred genre (70.9 untrained, 70.4 submitted). The reference playlists put mood first, and fewer than a third of the candidates (29.6%) carry the wished genre, so the references themselves reach 71.1%. Taking every wished-genre candidate while keeping the rules would reach 80.4%, but only by ignoring mood. Only 68 of 300 test requests name a genre, so this number is noisy.</p>
   <p>We tried a reward term for it (<code>--genre_weight 0.2</code>: reward = 0.8 · reward + 0.2 · preferred-genre precision). On 3k it raised validation genre precision from 59.5 to at most 65.0, but lowered the overall validation score (88.0 vs 88.9). On 6k its best checkpoint scored 70.7 ± 0.5 on test genre (vs 70.4 ± 0.6) and 91.9 ± 0.4 on all rules (vs 92.4 ± 0.2): no gain beyond noise, so it was not submitted.</p>
 
-  <h3>First runs: 3,000-example build, on its own test split</h3>
+  <details class="more"><summary>All metrics for the 3,000-example runs (each on its own test split)</summary>
   <div class="scroll"><table>
     <thead><tr><th>metric</th><th>untrained</th><th>SFT-125</th><th>SFT+DPO-150</th><th>SFT+GRPO-225</th></tr></thead>
     <tbody>
@@ -355,6 +358,7 @@ reward = −1 when the answer is not parseable JSON</code></pre>
       <tr><td>Preferred genre</td><td class="best">67.3 ± 0.2</td><td>63.3 ± 0.3</td><td>62.3 ± 0.3</td><td>62.5 ± 1.1</td></tr>
     </tbody>
   </table></div>
+  </details>
 </section>
 
 <section id="fails">
