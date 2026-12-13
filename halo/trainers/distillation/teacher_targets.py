@@ -21,6 +21,7 @@ from halo.data.collators.teacher_targets import TEACHER_TARGET_COLUMNS
 from halo.data.pipeline.coordinated_map import run_load_rank_first
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.runtime.consensus import DeferredRankFailure, reject_across_ranks
+from halo.trainers.distillation.divergences import resolve_vocab_width_of_rows
 from halo.trainers.reference_logps import (
     LOGPROB_PRECISION_KEY,
     REFERENCE_SCAN_ROWS,
@@ -219,6 +220,38 @@ def reject_unservable_by_teacher_targets(args) -> None:
             f"distribution, which the cache keeps only N draws of, and the chunked loss does not carry the sparse "
             f"targets. Unset them, or distill from a live teacher_model."
         )
+
+
+def verify_teacher_targets_temperature(targets: TeacherTargets, temperature: float) -> None:
+    """Raise unless ``temperature`` is the one the draws were softened at: counts cannot be re-tempered."""
+    if float(temperature) != targets.temperature:
+        raise ValueError(
+            f"distill_temperature={temperature} differs from the {targets.temperature} {targets.directory}'s draws "
+            f"were taken at, and sampled counts cannot be re-tempered. Set distill_temperature: "
+            f"{targets.temperature}, or score the targets again at this temperature."
+        )
+
+
+def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokenizer) -> int | None:
+    """The compared width (:func:`~halo.trainers.distillation.divergences.resolve_vocab_width_of_rows`) between the
+    student and the teacher the cache recorded, which must map every token to the student's id and whose drawn ids
+    must all fall inside it."""
+    teacher = targets.manifest["teacher"]
+    if token_ids_digest(tokenizer) != teacher["token_ids_sha256"]:
+        raise ValueError(
+            f"The student's tokenizer maps tokens to other ids than the teacher {targets.directory} was drawn from "
+            f"({teacher['model']}), so its targets would name other tokens. Use a student of the teacher's tokenizer, "
+            f"with no tokens added to one side only."
+        )
+    student_rows = config.get_text_config().vocab_size
+    width = resolve_vocab_width_of_rows(student_rows, teacher["vocab_size"], tokenizer)
+    compared = student_rows if width is None else width
+    if targets.manifest["max_target_id"] >= compared:
+        raise ValueError(
+            f"{targets.directory} holds a drawn token id {targets.manifest['max_target_id']}, outside the student's "
+            f"{compared} compared logit rows. Score the targets again for this student."
+        )
+    return width
 
 
 def attach_teacher_targets(dataset: Dataset, split: str, targets: TeacherTargets, settings: Mapping) -> Dataset:

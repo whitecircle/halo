@@ -110,14 +110,27 @@ On one RTX 5070 Ti (Qwen3.5-0.8B from Qwen3.5-2B, LoRA on `lm_head`) the chunked
 
 `scripts/before_training/score_teacher_targets.py` scores a teacher-distillation YAML's rows with its teacher once and writes the result as a cache. The cache follows Random Sampling KD ([Sparse Logit Sampling, arXiv:2503.16870](https://arxiv.org/abs/2503.16870)): at each supervised position the producer draws N tokens with replacement from the teacher's softmax at `distill_temperature` and keeps the distinct ids with their counts. `t = count / N` is an unbiased estimate of the teacher's probabilities, so a loss linear in them (`kl_divergence`, `soft_cross_entropy`) keeps full KD's expected gradient, where a top-k target is biased.
 
+`teacher_targets: <dir>` in place of `teacher_model` trains from the cache, so the run never loads the teacher. `kl_divergence` takes `T² · Σ t (log t − log p)` over the drawn ids and `soft_cross_entropy` takes `−T² · Σ t log p`, both over the student's full-vocabulary log-softmax, with gradient `T (p − t)`. Score the training YAML's own rows first, then train on them:
+
 ```bash
 torchrun --nproc_per_node=8 scripts/before_training/score_teacher_targets.py <distill.yaml> \
     --output_dir=<cache dir> --teacher_target_samples=50
+python scripts/training/distillation/teacher_distill.py <distill.yaml> \
+    --teacher_targets=<cache dir> --teacher_model=null
 ```
 
 The producer (`halo run score-teacher-targets` on one GPU) reads the same YAML and builds the rows exactly as the training script does. Each rank holds a whole copy of the teacher and scores a contiguous slice of each split, one row per forward, into its own Arrow shard in `output_dir`. `output_dir` must therefore be on a filesystem all ranks share. The draws of a row come from a generator seeded by `teacher_target_seed` and the row's token ids, so they do not depend on the rank count or the row order. `teacher_target_samples` (N) and `teacher_target_seed` are producer settings ([TeacherTargetScoringArguments](../../reference/configuration-reference.md#teachertargetscoringarguments)). Per split, it logs how many distinct tokens a position keeps (mean, p50/p90/p99, the single-token fraction), the teacher's mean entropy and its mean top-1 probability. A flatter teacher keeps more distinct tokens and needs a larger N for the same target noise. `teacher_targets.json` is written last, so a directory without it is an unfinished cache. The producer refuses, before any model loads, a YAML the cache could not serve: a `distill_loss` other than `kl_divergence` and `soft_cross_entropy`, `distill_topk`, `apply_hard_labels`, `use_chunked_distillation_loss`, an image run and a dataset saved in shards across ranks.
 
-Each split of the cache carries the identity a frozen-reference cache carries ([offline GRPO](../grpo/offline.md#reference-model)): the row count, `token_digest` of `input_ids`, and the settings a run recomputes (`distill_temperature`, `max_length`, the training dtype). Attaching a split checks it on every rank before it joins the shards to the rows by row order, and all ranks raise on a mismatch, so a cache never trains other rows. One cache serves any rank count. The collator checks that each row holds as many cached positions as it has supervised labels. The cache also records the teacher's name, revision and vocabulary size and a digest of its tokenizer's token-to-id map.
+Each split of the cache carries the identity a frozen-reference cache carries ([offline GRPO](../grpo/offline.md#reference-model)): the row count, `token_digest` of `input_ids`, and the settings a run recomputes (`distill_temperature`, `max_length`, the training dtype). Attaching a split checks it on every rank before it joins the shards to the rows by row order, and all ranks raise on a mismatch, so a cache never trains other rows. The trainer attaches its train and evaluation rows to the `train` and `test` splits this way at construction. One cache serves any rank count and is reused across epochs. The collator checks that each row holds as many cached positions as it has supervised labels. The cache also records the teacher's name, revision and vocabulary size and a digest of its tokenizer's token-to-id map. In place of the teacher's tokenizer check, the student's tokenizer must have the same digest, and the largest drawn id must fall inside the student's compared logit rows.
+
+Training from a cache stops before any model loads on everything the producer refuses, and also on:
+
+- a `distill_temperature` other than the producer's, since counts cannot be re-tempered
+- `teacher_model_revision` and `teacher_tokenizer_subfolder`, which have no teacher to read
+
+CP and PP stay refused as for a live teacher; EP, TP and ETP apply to the student. The default path holds two `[tokens, vocab]` planes instead of three: the student's logits and their gradient.
+
+On one RTX 5070 Ti, a Qwen3-0.6B-Base student trained one epoch from Qwen3-1.7B on UltraChat with N = 50 ended 0.1% behind live `kl_divergence` on held-out forward KL (three paired runs). It trained 1.8 times faster and used 1.8 GiB less memory. Reusing the cache for a second epoch cost 0.25%, and drawing a new cache for it cost 0.12%. On image chat (Qwen3.5-0.8B from Qwen3.5-2B, a flatter teacher, one seed) it ended 1.0% behind live at N = 50 and 0.3% at N = 200.
 
 ## Launch
 

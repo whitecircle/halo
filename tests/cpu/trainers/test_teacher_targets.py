@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Cached teacher targets (Random Sampling KD, arXiv:2503.16870): the draws are unbiased and independent of row order,
-the collator places each row's targets at its supervised positions, and the cache attaches only to the rows it was
-drawn for."""
+the sparse loss equals full forward KL on an exact target and keeps its expected gradient on sampled ones, the collator
+places each row's targets at its supervised positions, and the cache attaches only to the rows it was drawn for."""
 
 import dataclasses
 import json
@@ -11,15 +11,24 @@ import numpy as np
 import pytest
 import torch
 from datasets import Dataset
-from torch.nn.functional import softmax
+from torch.nn.functional import log_softmax, softmax
 
 from halo.configs.distillation import (
+    TEACHER_TARGET_DISTILL_LOSSES,
     TeacherDistillationConfig,
+    TeacherDistillScriptArguments,
     TeacherTargetScoringArguments,
 )
 from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.entrypoints.teacher_target_scoring import _merge_split_stats
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.trainers.distillation.divergences import (
+    SAMPLED_TARGET_DIVERGENCES,
+    forward_kl_loss,
+    sampled_forward_kl_loss,
+    sampled_soft_cross_entropy_loss,
+)
+from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distillation.teacher_targets import (
     TEACHER_TARGETS_FORMAT,
     TEACHER_TARGETS_VERSION,
@@ -28,8 +37,10 @@ from halo.trainers.distillation.teacher_targets import (
     attach_teacher_targets,
     draw_teacher_targets,
     reject_unservable_by_teacher_targets,
+    resolve_teacher_targets_vocab_width,
     row_draw_seed,
     token_ids_digest,
+    verify_teacher_targets_temperature,
     write_teacher_targets_manifest,
 )
 from halo.trainers.reference_logps import token_digest
@@ -89,6 +100,41 @@ def test_a_rows_draws_follow_its_tokens_not_its_place_and_the_seed_changes_them(
 def test_counts_past_uint8_are_refused():
     with pytest.raises(ValueError, match="uint8"):
         draw_teacher_targets(softmax(_logits(1), -1), 256, torch.Generator())
+
+
+def test_the_sparse_loss_on_an_exact_target_is_full_forward_kl_and_soft_ce_differs_by_its_entropy():
+    student = _logits(5, seed=1).requires_grad_()
+    teacher = _logits(5, seed=2)
+    ids = torch.arange(VOCAB).expand(5, VOCAB)
+    probs = softmax(teacher / TEMPERATURE, -1)
+    sparse = sampled_forward_kl_loss(student, ids, probs, TEMPERATURE)
+    full = forward_kl_loss(student, teacher, TEMPERATURE).sum(-1)
+    torch.testing.assert_close(sparse, full)
+    soft = sampled_soft_cross_entropy_loss(student, ids, probs, TEMPERATURE)
+    entropy = -(probs * probs.log()).sum(-1) * TEMPERATURE**2
+    torch.testing.assert_close(soft - entropy, sparse)
+    (grad_kl,) = torch.autograd.grad(sparse.sum(), student)
+    (grad_ce,) = torch.autograd.grad(soft.sum(), student)
+    torch.testing.assert_close(grad_kl, grad_ce)
+
+
+def test_the_expected_gradient_over_draws_is_full_kds_while_top_k_targets_miss_it():
+    student = _logits(4, seed=3).requires_grad_()
+    teacher = _logits(4, seed=4)
+    (full,) = torch.autograd.grad(forward_kl_loss(student, teacher, 1.0).sum(), student)
+    mean = torch.zeros_like(full)
+    generator, repeats = torch.Generator().manual_seed(1), 3000
+    for _ in range(repeats):
+        ids, counts, lengths = draw_teacher_targets(softmax(teacher, -1), 8, generator)
+        dense = _dense(ids, counts, lengths, 8).float()
+        loss = sampled_forward_kl_loss(student, torch.arange(VOCAB).expand(4, VOCAB), dense, 1.0)
+        mean += torch.autograd.grad(loss.sum(), student)[0] / repeats
+    # The gradient is p_student - t, so its mean misses full KD's by t's own sampling error.
+    _assert_within_sampling_error(mean, full, 8 * repeats, probs=softmax(teacher, -1))
+    top = softmax(teacher, -1).topk(2, -1)
+    truncated = sampled_forward_kl_loss(student, top.indices, top.values / top.values.sum(-1, keepdim=True), 1.0)
+    (biased,) = torch.autograd.grad(truncated.sum(), student)
+    assert (biased - full).abs().max() > 0.05
 
 
 def test_the_collator_places_each_rows_targets_at_its_supervised_shifted_labels():
@@ -215,6 +261,18 @@ def test_the_cache_refuses_other_rows_or_settings(tmp_path, rows, settings, matc
         attach_teacher_targets(_rows(), "test", cache, SETTINGS)
 
 
+def test_another_temperature_another_vocabulary_and_out_of_range_ids_are_refused(tmp_path):
+    cache = _cache(tmp_path, _rows(), SETTINGS, temperature=2.0, max_id=VOCAB, tokens=TOKENS)
+    with pytest.raises(ValueError, match="cannot be re-tempered"):
+        verify_teacher_targets_temperature(cache, 1.0)
+    config = types.SimpleNamespace(get_text_config=lambda: types.SimpleNamespace(vocab_size=VOCAB))
+    with pytest.raises(ValueError, match="outside the student's 7 compared logit rows"):
+        resolve_teacher_targets_vocab_width(cache, config, TOKENS)
+    swapped = _Tokenizer({**TOKENS.vocab, "t1": 2, "t2": 1})
+    with pytest.raises(ValueError, match="maps tokens to other ids"):
+        resolve_teacher_targets_vocab_width(cache, config, swapped)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -230,11 +288,98 @@ def test_configs_a_sampled_cache_cannot_serve_are_refused(overrides):
         reject_unservable_by_teacher_targets(_args(**overrides))
 
 
+def test_the_sampled_losses_are_exactly_the_cacheable_ones():
+    assert set(SAMPLED_TARGET_DIVERGENCES) == TEACHER_TARGET_DISTILL_LOSSES
+
+
+def test_script_args_take_exactly_one_teacher_source():
+    with pytest.raises(ValueError, match="exactly one of teacher_model"):
+        TeacherDistillScriptArguments()
+    with pytest.raises(ValueError, match="exactly one of teacher_model"):
+        TeacherDistillScriptArguments(teacher_model="t", teacher_targets="c")
+    with pytest.raises(ValueError, match="teacher_model_revision"):
+        TeacherDistillScriptArguments(teacher_targets="c", teacher_model_revision="abc")
+    assert TeacherDistillScriptArguments(teacher_targets="c").teacher_targets == "c"
+
+
 def test_draw_counts_and_seeds_are_bounded():
     with pytest.raises(ValueError, match="teacher_target_samples"):
         TeacherTargetScoringArguments(teacher_target_samples=256)
     with pytest.raises(ValueError, match="teacher_target_seed"):
         TeacherTargetScoringArguments(teacher_target_seed=2**63)
+
+
+def test_the_trainer_scores_the_cached_target_as_the_alpha_mix_of_pooled_token_means():
+    torch.manual_seed(0)
+    table = torch.randn(VOCAB, VOCAB)
+    input_ids = torch.tensor([[1, 4, 2, 6], [5, 5, 3, 0]])
+    labels = torch.tensor(
+        [[LABEL_IGNORE_INDEX, LABEL_IGNORE_INDEX, 2, 6], [LABEL_IGNORE_INDEX, 5, 3, LABEL_IGNORE_INDEX]]
+    )
+    ids = torch.zeros(2, 3, 2, dtype=torch.long)
+    counts = torch.zeros(2, 3, 2, dtype=torch.uint8)
+    ids[0, 1], counts[0, 1] = torch.tensor([2, 3]), torch.tensor([3, 1])
+    ids[0, 2], counts[0, 2] = torch.tensor([6, 0]), torch.tensor([4, 0])
+    ids[1, 0], counts[1, 0] = torch.tensor([5, 1]), torch.tensor([2, 2])
+    ids[1, 1], counts[1, 1] = torch.tensor([3, 0]), torch.tensor([4, 0])
+    trainer = object.__new__(DistributedTeacherDistillationTrainer)
+    trainer.model = types.SimpleNamespace(training=True)
+    model = lambda input_ids, attention_mask=None, use_cache=None: types.SimpleNamespace(logits=table[input_ids])  # noqa: E731
+    trainer.args = types.SimpleNamespace(
+        distill_alpha=0.3,
+        distill_temperature=TEMPERATURE,
+        apply_hard_labels=False,
+        use_chunked_distillation_loss=False,
+    )
+    trainer._aligned_groups = False
+    trainer._teacher_targets = types.SimpleNamespace(num_samples=4)
+    trainer.distillation_loss_fn = SAMPLED_TARGET_DIVERGENCES["kl_divergence"]
+    trainer._vocab_width = None
+    trainer._peft_has_been_casted_to_bf16 = False
+    trainer.accelerator = types.SimpleNamespace(device=torch.device("cpu"))
+    trainer._warned_empty_labels = True
+    trainer.eval_split_rows = lambda rows: rows
+    trainer.store_batch_metrics = lambda *a, **k: None
+    inputs = {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "labels": labels,
+        "teacher_target_ids": ids,
+        "teacher_target_counts": counts,
+    }
+    loss = trainer.compute_loss(model, inputs)
+
+    student = table[input_ids][:, :-1].double()
+    target = labels[:, 1:]
+    kept = target != LABEL_IGNORE_INDEX
+    logp = log_softmax(student / TEMPERATURE, -1)
+    probs = torch.zeros_like(logp).scatter_add(-1, ids, counts.double() / 4)
+    per_token = (torch.xlogy(probs, probs) - probs * logp).sum(-1) * TEMPERATURE**2
+    clm = torch.nn.functional.cross_entropy(student[kept], target[kept])
+    torch.testing.assert_close(loss.double(), 0.3 * per_token[kept].mean() + 0.7 * clm, rtol=1e-5, atol=1e-6)
+
+
+def test_the_trainer_builds_no_teacher_and_needs_one_source():
+    with pytest.raises(ValueError, match="exactly one of teacher_model"):
+        DistributedTeacherDistillationTrainer(
+            student_model=object(), teacher_model=None, args=_args(), processing_class=TOKENS
+        )
+
+
+def test_the_trainer_attaches_train_and_test_and_refuses_what_the_cache_cannot_serve(tmp_path):
+    dataset = _rows()
+    cache = _cache(tmp_path, dataset, SETTINGS, tokens=TOKENS)
+    args = _args(max_length=8)
+    train, evaluation = DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, None)
+    assert evaluation is None and train["teacher_target_counts"] == [[[7]]] * 5
+    with pytest.raises(ValueError, match="holds no 'test' split"):
+        DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset, dataset)
+    with pytest.raises(ValueError, match="one map-style train Dataset by row order, got IterableDataset"):
+        DistributedTeacherDistillationTrainer._attach_teacher_targets(cache, args, dataset.to_iterable_dataset(), None)
+    with pytest.raises(ValueError, match="cannot be re-tempered"):
+        DistributedTeacherDistillationTrainer._attach_teacher_targets(
+            cache, _args(max_length=8, distill_temperature=2.0), dataset, None
+        )
 
 
 def test_the_split_log_reads_percentiles_off_the_unique_count_histogram():

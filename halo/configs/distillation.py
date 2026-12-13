@@ -28,8 +28,8 @@ TEMPERATURE_FREE_DISTILL_LOSSES = frozenset({"mse", "cosine_similarity"})
 # Reverse KL and JSD also weight by the student's, whose likely tokens may fall into the tail bin; slim weighs each
 # token by its gold label, which a bin no longer indexes; MSE and cosine compare raw logits, which can't be binned.
 TOPK_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
-# The losses a cached teacher target serves: linear in the teacher's probabilities, so a target of sampled draws gives
-# full KD's expected gradient.
+# The losses a cached teacher target serves (teacher_targets): linear in the teacher's probabilities, so a target of
+# sampled draws gives full KD's expected gradient. Pinned to the trainer's SAMPLED_TARGET_DIVERGENCES by a test.
 TEACHER_TARGET_DISTILL_LOSSES = frozenset({"kl_divergence", "soft_cross_entropy"})
 # Draw counts are stored as uint8, exact up to this many draws per position.
 MAX_TEACHER_TARGET_SAMPLES = 255
@@ -281,7 +281,19 @@ class SelfDistillScriptArguments(
 class TeacherDistillScriptArguments(VisionTrainingArguments, ConversationRenderArguments, CommonScriptArguments):
     PROJECT_NAME: ClassVar[str] = "llm_distillation"
 
-    teacher_model: str | None = field(default=None, metadata={"help": "Name or path of the teacher model."})
+    teacher_model: str | None = field(
+        default=None,
+        metadata={"help": "Name or path of the teacher model. Leave unset when training from teacher_targets."},
+    )
+    teacher_targets: str | None = field(
+        default=None,
+        metadata={
+            "help": "Directory of cached teacher targets written by scripts/before_training/score_teacher_targets.py, "
+            "in place of teacher_model: the run loads no teacher and trains on N sampled tokens per supervised "
+            "position (Random Sampling KD, arXiv:2503.16870). kl_divergence and soft_cross_entropy only, text rows "
+            "only. See agent-docs/training-methods/distillation/teacher-distillation.md#cached-teacher-targets."
+        },
+    )
     teacher_model_revision: str | None = field(
         default=None,
         metadata={
@@ -303,10 +315,21 @@ class TeacherDistillScriptArguments(VisionTrainingArguments, ConversationRenderA
     )
 
     def _validate_fields(self) -> None:
-        """An empty ``teacher_model`` would reach the loader as a blank model id and only fail there."""
+        """An empty teacher source would reach the loader as a blank id and only fail there."""
         super()._validate_fields()
-        if not self.teacher_model:
-            raise ValueError("teacher_model must be specified for distillation")
+        if bool(self.teacher_model) == bool(self.teacher_targets):
+            raise ValueError(
+                "Set exactly one of teacher_model (a live teacher scores every batch) and teacher_targets (a cache "
+                f"scripts/before_training/score_teacher_targets.py wrote); got teacher_model={self.teacher_model!r} "
+                f"and teacher_targets={self.teacher_targets!r}."
+            )
+        if self.teacher_targets:
+            reject_non_default_args(
+                "Distillation from teacher_targets, which loads no teacher,",
+                self,
+                "teacher_model_revision",
+                "teacher_tokenizer_subfolder",
+            )
 
 
 @dataclass

@@ -91,7 +91,7 @@ _MAIN_STEPS = (
 @pytest.mark.parametrize(("teacher", "expected"), [("Zyphra/ZAYA1-8B", True), ("Qwen/Qwen3-30B-A3B", False)])
 def test_the_script_tells_the_builder_whether_the_teacher_is_the_student(teacher, expected):
     module = load_script_module("scripts/training/distillation/teacher_distill.py", "halo_test_teacher_distill_wiring")
-    args = mock.MagicMock(teacher_model=teacher)
+    args = mock.MagicMock(teacher_model=teacher, teacher_targets=None)
     model_config = SimpleNamespace(model_name_or_path="Zyphra/ZAYA1-8B")
     with mock.patch.multiple(module, **dict.fromkeys(_MAIN_STEPS, mock.DEFAULT)) as stubs:
         stubs["parse_script_args"].return_value = (args, mock.MagicMock(), model_config, None)

@@ -12,6 +12,7 @@ from halo.configs.distillation import (
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.collator_rules import evaluation_batch_size, rows_reach_varlen_kernel
+from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.collators.teacher_tokens import TeacherTokensCollator
 from halo.data.token_alignment import reject_tokenizer_without_byte_offsets
 from halo.entrypoints.data_setup import (
@@ -57,6 +58,12 @@ from halo.trainers.distillation.teacher_distillation import (
     DistributedTeacherDistillationTrainer,
     reject_token_loss_across_tokenizers,
 )
+from halo.trainers.distillation.teacher_targets import (
+    load_teacher_targets,
+    reject_unservable_by_teacher_targets,
+    resolve_teacher_targets_vocab_width,
+    verify_teacher_targets_temperature,
+)
 from halo.trainers.distillation.uld import build_group_comparison, resolve_aligned_vocab_widths
 
 logger = logging.getLogger(__name__)
@@ -81,7 +88,27 @@ def _reject_unaligned_run(args, *, is_vlm: bool) -> None:
 def _teacher_is_student_checkpoint(args, model_config) -> bool:
     """The same path once both resolve against the working directory, so ``ckpt`` and its absolute spelling match. Two
     hub ids resolve alike only when spelled alike."""
-    return os.path.abspath(args.teacher_model) == os.path.abspath(model_config.model_name_or_path)
+    return bool(args.teacher_model) and os.path.abspath(args.teacher_model) == os.path.abspath(
+        model_config.model_name_or_path
+    )
+
+
+def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset_presharded: bool):
+    """``args.teacher_targets`` once the run is one a cache serves, before any model loads."""
+    if is_vlm:
+        raise ValueError(
+            "teacher_targets serves text rows, and this run takes the VLM path. Distill an image run from a live "
+            "teacher_model."
+        )
+    if dataset_presharded:
+        raise ValueError(
+            "teacher_targets attaches to the whole split by row order, and this dataset loads a disjoint shard per "
+            "rank. Load the dataset whole on every rank."
+        )
+    reject_unservable_by_teacher_targets(training_config)
+    teacher_targets = load_teacher_targets(args.teacher_targets)
+    verify_teacher_targets_temperature(teacher_targets, training_config.distill_temperature)
+    return teacher_targets
 
 
 def main():
@@ -104,14 +131,23 @@ def main():
     aligned_groups = is_aligned_group_loss(training_config.distill_loss)
     if aligned_groups:
         _reject_unaligned_run(args, is_vlm=is_vlm)
+    teacher_targets = (
+        _load_cached_teacher_targets(args, training_config, is_vlm=is_vlm, dataset_presharded=dataset_presharded)
+        if args.teacher_targets
+        else None
+    )
 
-    teacher_tokenizer, teacher_config = load_teacher_metadata(args=args, model_config=model_config)
-    if aligned_groups:
-        reject_tokenizer_without_byte_offsets(teacher_tokenizer, "teacher")
-    reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
+    teacher_tokenizer = teacher_config = None
+    if teacher_targets is None:
+        teacher_tokenizer, teacher_config = load_teacher_metadata(args=args, model_config=model_config)
+        if aligned_groups:
+            reject_tokenizer_without_byte_offsets(teacher_tokenizer, "teacher")
+        reject_neutralized_teacher_sinks(teacher_config, reset_sinks=args.reset_sinks)
     # One request for both loads, so the forwards compared token by token take the same backend where both accept it.
     attn_default = default_padded_attn_implementation(
-        model_config, sinks_reset=args.reset_sinks, companion_configs=(teacher_config,)
+        model_config,
+        sinks_reset=args.reset_sinks,
+        companion_configs=() if teacher_config is None else (teacher_config,),
     )
     # More than one padded row per batch reaches the varlen call, in both models' forwards.
     varlen_rows = rows_reach_varlen_kernel(
@@ -128,15 +164,16 @@ def main():
         dtype=dtype,
         sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
     )
-    # The teacher resolves the same request against its own config, under the sinks policy its load takes.
-    reject_fa4_varlen_request(
-        model_config,
-        attn_default,
-        varlen_rows=varlen_rows,
-        dtype=dtype,
-        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
-        checkpoint_config=teacher_config,
-    )
+    if teacher_config is not None:
+        # The teacher resolves the same request against its own config, under the sinks policy its load takes.
+        reject_fa4_varlen_request(
+            model_config,
+            attn_default,
+            varlen_rows=varlen_rows,
+            dtype=dtype,
+            sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+            checkpoint_config=teacher_config,
+        )
     policy = load_policy_model(context, training_config, model_config, args, vlm_run=is_vlm, attn_default=attn_default)
     student_model = policy.model
     if is_vlm:
@@ -149,24 +186,28 @@ def main():
     apply_vision_options(args, student_model, model_config, processing_class, is_vlm=is_vlm)
 
     # Before any teacher weight loads (the trainer checks again).
-    if aligned_groups:
+    teacher_model = None
+    if teacher_targets is not None:
+        resolve_teacher_targets_vocab_width(teacher_targets, student_model.config, tokenizer)
+    elif aligned_groups:
         resolve_aligned_vocab_widths(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
         build_group_comparison(training_config, tokenizer, teacher_tokenizer, "cpu")
     else:
         reject_token_loss_across_tokenizers(training_config.distill_loss, tokenizer, teacher_tokenizer)
         vocab_width = resolve_shared_vocab_width(student_model.config, teacher_config, tokenizer, teacher_tokenizer)
         reject_topk_covering_vocab(training_config.distill_topk, vocab_width, student_model)
-    teacher_model = load_distill_teacher(
-        args=args,
-        model_config=model_config,
-        training_config=training_config,
-        requested_attn=attn_default,
-        is_vlm=uses_teacher_image_class(args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm),
-        local_rank=context.local_rank,
-    )
+    if teacher_targets is None:
+        teacher_model = load_distill_teacher(
+            args=args,
+            model_config=model_config,
+            training_config=training_config,
+            requested_attn=attn_default,
+            is_vlm=uses_teacher_image_class(args, model_config, image_run=is_vlm, multimodal_student=policy.is_vlm),
+            local_rank=context.local_rank,
+        )
 
     log_model_info(student_model, tokenizer)
-    if is_global_main_process():
+    if teacher_model is not None and is_global_main_process():
         teacher_params = sum(p.numel() for p in teacher_model.parameters()) / 1e9
         logger.info(f"Teacher model: {args.teacher_model} ({teacher_params:.2f}B params)")
 
@@ -197,6 +238,8 @@ def main():
         )
         if aligned_groups:
             data_collator = TeacherTokensCollator(data_collator)
+        if teacher_targets is not None:
+            data_collator = TeacherTargetsCollator(data_collator)
 
     log_script_dataset_examples({"train": train_dataset, "test": eval_dataset}, tokenizer, args, training_config)
 
@@ -214,6 +257,7 @@ def main():
         student_model=student_model,
         teacher_model=teacher_model,
         teacher_tokenizer=teacher_tokenizer,
+        teacher_targets=teacher_targets,
         args=training_config,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,

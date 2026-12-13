@@ -428,7 +428,8 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `teacher_model` | `str \| None` | `None` | Teacher model name or path. Required — an unset or blank value raises at parse time, not at model load. |
+| `teacher_model` | `str \| None` | `None` | Teacher model name or path. Exactly one of `teacher_model` and `teacher_targets` is set; neither, both or a blank value raises at parse time, not at model load. |
+| `teacher_targets` | `str \| None` | `None` | Directory of cached teacher targets that `scripts/before_training/score_teacher_targets.py` wrote, in place of `teacher_model`: the run loads no teacher ([Cached teacher targets](../training-methods/distillation/teacher-distillation.md#cached-teacher-targets)). Refuses `teacher_model_revision` and `teacher_tokenizer_subfolder`. |
 | `teacher_model_revision` | `str \| None` | `None` | Hub revision for the teacher. It is usually a different repo from the student, so it cannot share `model_revision` (one repo's commit sent to another 404s). `None` = the teacher repo's `main`. |
 | `teacher_tokenizer_subfolder` | `str \| None` | `None` | Load the teacher's tokenizer from this subfolder of `teacher_model`, at `teacher_model_revision`, for a release whose root tokenizer is remote code (a Qwen4 teacher: `tokenizer-compat`). Unset reads the teacher's root; the student's `tokenizer_subfolder` does not carry over ([Frozen references and teachers](../models/qwen4_exp.md#frozen-references-and-teachers)). |
 | `conversation_field` | `str` | `"messages"` | Dataset field with conversations; a null or blank value is refused. |

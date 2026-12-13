@@ -115,6 +115,8 @@ def run_teacher_target_scoring() -> None:
         ParallelismArguments,
         TeacherTargetScoringArguments,
     )
+    if args.teacher_targets:
+        raise ValueError("The producer scores with teacher_model; unset teacher_targets in its YAML.")
     reject_unservable_by_teacher_targets(training_config)
     training_config.resume_from_checkpoint = None
     context = init_training_script(
@@ -250,7 +252,7 @@ def run_teacher_target_scoring() -> None:
                 "splits": splits,
             },
         )
-        logger.info(f"Wrote teacher targets to {directory}")
+        logger.info(f"Wrote teacher targets to {directory}; train with teacher_targets: {directory}")
 
     run_on_rank0_raising_everywhere(
         publish, lambda exc: f"Publishing the teacher targets in {directory} failed: {exc}"
