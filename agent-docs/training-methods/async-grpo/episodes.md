@@ -102,7 +102,7 @@ What follows:
   truncated, settled like a `max_turns` overflow.
 - Their rows train only under a negative advantage ([Untrainable turns](objective.md#untrainable-turns)).
 - The engine's next request leaves out a cut or empty turn that shows nothing (no visible text, no tool call, no
-  carried reasoning), since Mistral's templates refuse an empty assistant message; a nudge that then follows a user
+  carried reasoning), since Mistral's templates raise on an empty assistant message; a nudge that then follows a user
   turn joins it. The trajectory and the turn's row keep the turn. The
   [single re-tokenized row](objective.md#single-row-fallback) renders what the request showed, so a later turn trains
   after the context the engine read.

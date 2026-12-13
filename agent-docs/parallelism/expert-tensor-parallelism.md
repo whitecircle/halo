@@ -58,7 +58,7 @@ expert-TP layer the group's first rank's copy (`AgreeAcrossGroup`) before any ho
 router, the experts and the shared expert of every partner read that one copy. A family whose router sits
 beside its EP layer names it (`_SIBLING_ROUTER_ATTR`, Gemma 4), and `apply_ep_layers` hooks that router's
 input the same way, through a closure over the group that a PEFT `modules_to_save` copy of the router keeps.
-Of its own call arguments, Gemma 4's EP layer agrees the hidden states alone (`_agreed_call_inputs`): the
+Of its own call arguments, Gemma 4's EP layer agrees the hidden states alone (`_agreed_call_inputs`). The
 picks and weights it is passed are that router's, computed from the agreed input, as a router inside an EP
 layer computes them.
 

@@ -532,7 +532,8 @@ upstream `*-native.jinja` templates (system messages, tools, thinking) for Qwen3
 GLM and Ling. GPT-OSS has `gpt-oss-harmony.jinja`, upstream's with [two deviations](../models/gpt-oss.md#chat-template),
 and `gpt-oss-multiturn.jinja`, the SFT form that terminates every assistant turn. Gemma 4 26B-A4B and
 31B have `gemma4-chat.jinja`, their hub template with the closed thought channel its generation prompt writes in every
-model turn; E2B and E4B keep their stock template
+model turn and two tool-row changes ([Gemma 4 → Tool-call rows](../models/gemma4.md#tool-call-rows)); E2B and E4B
+keep their stock template
 ([Gemma 4 → Training chat template](../models/gemma4.md#training-chat-template)). Pin a native
 template whenever the training render must match serving byte-for-byte.
 
