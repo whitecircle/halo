@@ -103,7 +103,7 @@ def main():
             reject_unpairable_replies(split, name)
 
     models = load_preference_models(context, kto_config, model_config, args, vlm_run=is_vlm_data, method="KTO")
-    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data)
+    apply_vision_options(args, models.model, model_config, models.processing_class, is_vlm=is_vlm_data, dataset=ds)
     # TRL keeps a completion's text past the prompt and full render's common prefix, so a gap trains silently.
     warn_if_reply_misses_generation_prompt(models.processing_class)
 

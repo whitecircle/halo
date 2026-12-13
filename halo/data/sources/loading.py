@@ -7,6 +7,7 @@ from collections.abc import Mapping
 
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
+from halo.data.audio_storage import cast_audio_to_storage
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
@@ -305,6 +306,8 @@ def _load_single(
     # Only a raw sharded load can return a partial DatasetDict (missing splits are skipped).
     reject_partial_splits(ds, path)
     content_sig = _content_signature(ds)
+    # Before the empty-conversation filter, which reads every column of a row.
+    ds = cast_audio_to_storage(ds)
     declared = resolve_declared_render_columns(
         conversation_knob, conversation_field if conversation_declared else None, template_columns
     )

@@ -15,7 +15,7 @@ from halo.data.conversation import reject_image_content
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.preferences import drop_empty_reply_pairs_from_splits
 from halo.data.render_columns import alias_images_column, alias_tools_column
-from halo.data.vlm_detection import reject_unsupported_media_across_ranks
+from halo.data.vlm_detection import reject_audio_columns_across_ranks, reject_unsupported_media_across_ranks
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -76,6 +76,7 @@ def main():
     # TRL's RewardTrainer renders the column literally named ``tools`` into the chat template and no
     # other, so a declared tools column is aliased onto that spelling rather than rendered toolless.
     ds = alias_tools_column(ds, args.tools_field, str(args.dataset))
+    reject_audio_columns_across_ranks(ds, "Reward modeling")
 
     # Before the load: a family with no score head fails inside Auto* resolution on every rank, naming no alternative.
     # After the distributed init, so the hub read is ordered main-rank-first.
@@ -112,7 +113,7 @@ def main():
     processing_class = tokenizer
     if is_vlm:
         processing_class = install_resolved_tokenizer(load_vlm_processor(model_config), tokenizer)
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm, dataset=ds)
 
     # No pre-tokenization on either branch: TRL tokenizes the raw columns and filters over-length rows, and the VLM
     # branch renders pairs in its own map. Neither template sees a pair with an empty reply.
