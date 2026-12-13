@@ -147,12 +147,11 @@ that turn open, as the turn after the replies continues it. `gemma4-chat.jinja` 
 holding its own `tool_responses` and an answer.
 
 With thinking on, the generation prompt after a tool reply opens the thought channel, `<|channel>thought\n`, while the
-hub template renders a turn there that carries no reasoning with no channel. Both shipped templates open the last
-assistant turn of a render after a tool reply, followed by nothing or by its calls' replies alone, with
-`<|channel>thought\n<channel|>` where it carries no reasoning, so a training row whose last assistant turn has none
-starts with the prompt a server sends. The same turn in history renders no channel, as the hub's, so a served prompt
-holds no empty block; an earlier turn of a row trained whole follows that history form. A preference or offline GRPO
-prompt that ends in such a turn renders it in that history form too, under the
+hub template renders a turn there that carries no reasoning with no channel. Both shipped templates open the last turn
+of a render after a tool reply with `<|channel>thought\n<channel|>` where it carries no reasoning, so a training row
+whose last turn has none starts with the prompt a server sends. The same turn in history renders no channel, as the
+hub's, so a served prompt holds no empty block; an earlier turn of a row trained whole follows that history form. A
+preference or offline GRPO prompt that ends in such a turn renders it in that history form too, under the
 `turns_follow` variable the split sets on the prompt's render
 ([Dataset Formats → Preference](../data/dataset-formats.md#preference-dposmpo)), so its completions train after the
 prompt a server sends.
