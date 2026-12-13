@@ -1,20 +1,17 @@
 ---
 title: HALO DJ
-emoji: 🎧
-colorFrom: indigo
-colorTo: pink
+emoji: 🪩
+colorFrom: pink
+colorTo: indigo
 sdk: static
 pinned: false
-license: apache-2.0
-short_description: A 4B playlist model post-trained with SFT, DPO and GRPO
+license: cc-by-nc-sa-4.0
+short_description: A 4B playlist model post-trained with Halo (SFT + GRPO)
 ---
 
-# HALO DJ write-up (draft)
+Write-up for the White Circle Halo Competition (track ft-hf): Qwen3-4B post-trained with Halo to build playlists from real candidate songs.
 
-Static Space: everything is in `index.html`. Nothing to install.
+- Model: [gorovuha/halo-dj-qwen3-4b](https://huggingface.co/gorovuha/halo-dj-qwen3-4b)
+- Dataset: [gorovuha/halo-dj-jamendo-6k](https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k)
 
-To publish later: create a Space with SDK "Static" on Hugging Face, then upload `README.md` and `index.html`
-(web upload, or `git clone https://huggingface.co/spaces/<team>/<name>` and push these two files).
-
-Before publishing, fill every block marked `TODO` in `index.html` (search for `TODO`) and confirm the
-GRPO numbers marked "to be confirmed".
+The page quotes MTG-Jamendo song metadata, so it is shared under CC BY-NC-SA 4.0.

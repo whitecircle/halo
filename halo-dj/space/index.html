@@ -5,56 +5,183 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HALO DJ: a 4B playlist model post-trained with SFT, DPO and GRPO</title>
 <style>
-  :root { --ink:#1d1d27; --muted:#5d6070; --line:#e3e4ea; --bg:#fafafc; --card:#fff; --accent:#4b4fd1; --good:#1e7a46; --bad:#b3261e; --todo:#fff6d6; }
+  :root {
+    --bg:#07060f; --bg2:#100d22; --ink:#f1eefc; --muted:#a9a3c4; --line:rgba(255,255,255,.10);
+    --card:rgba(255,255,255,.045); --pink:#ff3fd8; --violet:#8a5cff; --cyan:#33e6ff; --gold:#ffd25e; --lime:#b6ff4a;
+    --good:#6dffb0; --bad:#ff6b8b;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
-  header { background:linear-gradient(120deg,#23245a,#4b4fd1 60%,#a8458f); color:#fff; padding:56px 20px 44px; }
-  header .wrap { max-width:920px; margin:0 auto; }
-  header h1 { margin:0 0 8px; font-size:2.3rem; letter-spacing:-.02em; }
-  header p { margin:0; max-width:680px; opacity:.92; font-size:1.1rem; }
-  .pills { margin-top:18px; display:flex; flex-wrap:wrap; gap:8px; }
-  .pill { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.3); border-radius:99px; padding:3px 12px; font-size:.85rem; }
-  nav { position:sticky; top:0; background:rgba(250,250,252,.95); backdrop-filter:blur(6px); border-bottom:1px solid var(--line); z-index:2; }
-  nav .wrap { max-width:920px; margin:0 auto; padding:10px 20px; display:flex; gap:18px; flex-wrap:wrap; font-size:.92rem; }
-  nav a { color:var(--muted); text-decoration:none; } nav a:hover { color:var(--accent); }
-  main { max-width:920px; margin:0 auto; padding:12px 20px 80px; }
-  section { margin-top:44px; }
-  h2 { font-size:1.5rem; margin:0 0 12px; letter-spacing:-.01em; }
-  h3 { font-size:1.08rem; margin:22px 0 6px; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; font:16px/1.65 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink);
+    background:radial-gradient(1200px 600px at 15% 110%,rgba(138,92,255,.16),transparent 60%),
+               radial-gradient(900px 500px at 90% 60%,rgba(255,63,216,.10),transparent 60%), var(--bg);
+    background-attachment:fixed; }
+  a { color:var(--cyan); text-underline-offset:3px; } a:hover { color:var(--pink); }
+
+  /* ---------- hero: club stage ---------- */
+  .hero { position:relative; overflow:hidden; min-height:640px; padding:0 20px 190px; text-align:center; isolation:isolate;
+    background:radial-gradient(ellipse at 50% 30%,#1e1640 0%,#0b0918 55%,#05040b 100%); }
+  .beams { position:absolute; inset:0; z-index:-2; pointer-events:none; }
+  .beam { position:absolute; top:-10%; width:200px; height:125%; transform-origin:50% 0; filter:blur(10px); mix-blend-mode:screen; opacity:.55;
+    clip-path:polygon(42% 0,58% 0,100% 100%,0 100%); animation:sway 9s ease-in-out infinite alternate; }
+  .beam.b1 { left:2%;  background:linear-gradient(var(--gold),transparent 85%);   --r:-24deg; animation-duration:11s; }
+  .beam.b2 { left:18%; background:linear-gradient(var(--pink),transparent 85%);   --r:-12deg; animation-duration:8s; }
+  .beam.b3 { left:36%; background:linear-gradient(var(--violet),transparent 85%); --r:-4deg;  animation-duration:10s; }
+  .beam.b4 { right:36%;background:linear-gradient(var(--cyan),transparent 85%);   --r:4deg;   animation-duration:9s; }
+  .beam.b5 { right:18%;background:linear-gradient(var(--pink),transparent 85%);   --r:12deg;  animation-duration:12s; }
+  .beam.b6 { right:2%; background:linear-gradient(var(--gold),transparent 85%);   --r:24deg;  animation-duration:10s; }
+  @keyframes sway { from { transform:rotate(calc(var(--r) - 7deg)); } to { transform:rotate(calc(var(--r) + 7deg)); } }
+
+  .ball-wrap { position:relative; height:250px; display:flex; justify-content:center; }
+  .string { position:absolute; top:0; left:50%; width:2px; height:70px; background:linear-gradient(#000,#c9a64a); transform:translateX(-50%); }
+  .glow { position:absolute; top:-59px; left:calc(50% - 210px); width:420px; height:420px; z-index:-1; border-radius:50%;
+    background:repeating-conic-gradient(from 0deg,rgba(255,226,140,.30) 0 3deg,transparent 3deg 12deg);
+    -webkit-mask:radial-gradient(circle,#000 18%,transparent 68%); mask:radial-gradient(circle,#000 18%,transparent 68%);
+    animation:spin 40s linear infinite; }
+  .ball { position:absolute; top:66px; width:170px; height:170px; border-radius:50%; overflow:hidden;
+    box-shadow:0 0 50px 10px rgba(255,205,90,.45),0 0 140px 30px rgba(255,63,216,.18), inset -18px -22px 40px rgba(60,30,0,.75);
+    background:radial-gradient(circle at 32% 28%,#fff8d8 0 6%,#ffd768 22%,#c88d1d 55%,#5b3608 100%); }
+  .ball::before { content:""; position:absolute; inset:0; border-radius:50%;
+    background:repeating-linear-gradient(90deg,rgba(40,20,0,.55) 0 2px,transparent 2px 14px),
+               repeating-linear-gradient(0deg,rgba(40,20,0,.55) 0 2px,transparent 2px 14px);
+    animation:facets 6s linear infinite; }
+  .ball::after { content:""; position:absolute; inset:0; border-radius:50%; mix-blend-mode:screen;
+    background:radial-gradient(circle at 30% 30%,rgba(255,255,255,.9) 0 2%,transparent 3%),
+               radial-gradient(circle at 62% 44%,rgba(255,255,255,.8) 0 1.5%,transparent 2.5%),
+               radial-gradient(circle at 44% 70%,rgba(255,255,255,.7) 0 1.5%,transparent 2.5%),
+               radial-gradient(circle at 75% 24%,rgba(255,255,255,.6) 0 1%,transparent 2%);
+    animation:twinkle 2.2s ease-in-out infinite alternate; }
+  @keyframes facets { to { background-position:14px 0,0 0; } }
+  @keyframes twinkle { from { opacity:.35; } to { opacity:1; } }
+  @keyframes spin { to { transform:rotate(360deg); } }
+
+  .confetti { position:absolute; inset:0; z-index:-1; pointer-events:none; opacity:.85;
+    background:
+      radial-gradient(3px 3px at 12% 22%,var(--pink),transparent),radial-gradient(3px 3px at 22% 48%,var(--cyan),transparent),
+      radial-gradient(3px 3px at 31% 15%,var(--gold),transparent),radial-gradient(3px 3px at 41% 38%,var(--lime),transparent),
+      radial-gradient(3px 3px at 58% 18%,var(--violet),transparent),radial-gradient(3px 3px at 67% 42%,var(--pink),transparent),
+      radial-gradient(3px 3px at 76% 12%,var(--cyan),transparent),radial-gradient(3px 3px at 86% 34%,var(--gold),transparent),
+      radial-gradient(3px 3px at 93% 20%,var(--lime),transparent),radial-gradient(3px 3px at 6% 40%,var(--violet),transparent);
+    animation:drift 7s ease-in-out infinite alternate; }
+  @keyframes drift { to { transform:translateY(14px); } }
+
+  .hero .copy { position:relative; max-width:760px; margin:0 auto; padding-top:20px; }
+  .kicker { display:inline-block; font-size:.78rem; letter-spacing:.32em; text-transform:uppercase; color:var(--gold);
+    border:1px solid rgba(255,210,94,.45); border-radius:99px; padding:4px 14px; background:rgba(0,0,0,.35); }
+  .hero h1 { margin:14px 0 6px; font-size:clamp(3rem,9vw,5.6rem); line-height:1; letter-spacing:.04em; font-weight:900;
+    background:linear-gradient(90deg,var(--gold),var(--pink) 35%,var(--violet) 60%,var(--cyan) 85%);
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+    filter:drop-shadow(0 0 18px rgba(255,63,216,.45)); }
+  .hero p { margin:0 auto; max-width:640px; font-size:1.12rem; color:#e4dffa; }
+  .stats { display:flex; justify-content:center; gap:14px; flex-wrap:wrap; margin:22px 0 6px; }
+  .stat { min-width:170px; padding:12px 18px; border-radius:14px; background:rgba(10,8,24,.65); border:1px solid var(--line);
+    box-shadow:0 0 0 1px rgba(255,63,216,.15),0 10px 30px rgba(0,0,0,.4); backdrop-filter:blur(6px); }
+  .stat .n { font-size:1.7rem; font-weight:800; font-variant-numeric:tabular-nums; color:#fff; text-shadow:0 0 14px rgba(51,230,255,.6); }
+  .stat .n small { font-size:1rem; color:var(--muted); font-weight:600; }
+  .stat .l { font-size:.8rem; color:var(--muted); letter-spacing:.04em; }
+  .pills { margin-top:14px; display:flex; flex-wrap:wrap; gap:8px; justify-content:center; }
+  .pill { background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.18); border-radius:99px; padding:3px 12px; font-size:.82rem; color:#dcd6f5; }
+
+  .floor { position:absolute; left:-40%; right:-40%; bottom:0; height:190px; z-index:-1; perspective:260px; perspective-origin:50% 0; }
+  .floor::before { content:""; position:absolute; left:0; right:0; top:0; height:420px; transform:rotateX(70deg); transform-origin:50% 0;
+    background:repeating-conic-gradient(rgba(0,0,0,.82) 0 25%,transparent 0 50%) 0 0/70px 70px,
+               linear-gradient(90deg,var(--gold),var(--pink),var(--violet),var(--cyan),var(--lime),var(--pink),var(--gold));
+    background-size:70px 70px,300% 100%; animation:floor 10s linear infinite;
+    -webkit-mask:linear-gradient(transparent,#000 22%); mask:linear-gradient(transparent,#000 22%);
+    box-shadow:0 -30px 80px rgba(255,63,216,.25); }
+  @keyframes floor { to { background-position:0 0,300% 0; } }
+
+  /* ---------- nav ---------- */
+  nav { position:sticky; top:0; z-index:5; background:rgba(7,6,15,.82); backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line); box-shadow:0 1px 0 rgba(255,63,216,.25); }
+  nav .wrap { max-width:960px; margin:0 auto; padding:10px 20px; display:flex; gap:20px; flex-wrap:wrap; font-size:.9rem; }
+  nav a { color:var(--muted); text-decoration:none; letter-spacing:.02em; } nav a:hover { color:var(--gold); text-shadow:0 0 10px rgba(255,210,94,.6); }
+
+  /* ---------- content ---------- */
+  main { max-width:960px; margin:0 auto; padding:16px 20px 90px; }
+  section { margin-top:64px; scroll-margin-top:60px; }
+  h2 { font-size:1.7rem; margin:0 0 14px; letter-spacing:.01em; display:flex; align-items:center; gap:12px; }
+  h2::before { content:""; width:14px; height:14px; border-radius:50%; flex:none;
+    background:radial-gradient(circle at 35% 30%,#fff,var(--gold) 40%,#a26a0a); box-shadow:0 0 14px var(--gold); }
+  h3 { font-size:1.1rem; margin:26px 0 8px; color:var(--gold); }
+  p, li { color:#ddd8f2; }
+  strong, b { color:#fff; }
+  em { color:#ffe7a8; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px 20px;
+    backdrop-filter:blur(4px); transition:transform .2s, box-shadow .2s, border-color .2s; }
+  .card:hover { transform:translateY(-2px); border-color:rgba(255,63,216,.45); box-shadow:0 0 30px rgba(255,63,216,.15); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
-  .stage { border-top:4px solid var(--accent); }
+  .stage { position:relative; overflow:hidden; }
+  .stage::before { content:""; position:absolute; left:0; right:0; top:0; height:3px; background:linear-gradient(90deg,var(--pink),var(--violet),var(--cyan)); }
   .stage b { display:block; font-size:1.05rem; margin-bottom:4px; }
   .muted { color:var(--muted); font-size:.92rem; }
-  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; font-variant-numeric:tabular-nums; }
-  th, td { padding:9px 12px; border-bottom:1px solid var(--line); text-align:right; }
+  table { width:100%; border-collapse:separate; border-spacing:0; background:rgba(255,255,255,.035); border:1px solid var(--line);
+    border-radius:14px; overflow:hidden; font-variant-numeric:tabular-nums; margin:6px 0 10px; }
+  th, td { padding:10px 12px; border-bottom:1px solid var(--line); text-align:right; color:#e6e1f7; }
   th:first-child, td:first-child { text-align:left; }
-  thead th { background:#f1f1f7; font-size:.85rem; color:var(--muted); font-weight:600; }
+  thead th { background:linear-gradient(90deg,rgba(255,63,216,.18),rgba(138,92,255,.18),rgba(51,230,255,.14));
+    font-size:.8rem; color:#fff; font-weight:700; letter-spacing:.04em; text-transform:uppercase; }
+  tbody tr:hover td { background:rgba(255,255,255,.04); }
   tr:last-child td { border-bottom:none; }
-  td.best { font-weight:700; color:var(--good); }
+  td.best { font-weight:800; color:var(--good); text-shadow:0 0 10px rgba(109,255,176,.45); }
   td.weak { color:var(--bad); }
   .tbc { border-bottom:1px dashed var(--muted); cursor:help; }
-  .todo { background:var(--todo); border:1px dashed #d8b13a; border-radius:10px; padding:12px 16px; color:#6b5300; }
-  .todo::before { content:"TODO  "; font-weight:700; letter-spacing:.05em; }
-  pre { background:#15161f; color:#e6e6ef; border-radius:10px; padding:14px 16px; overflow-x:auto; font-size:.85rem; line-height:1.5; }
-  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  pre { background:#0d0b1c; color:#e9e5ff; border:1px solid rgba(138,92,255,.35); border-radius:12px; padding:14px 16px;
+    overflow-x:auto; font-size:.84rem; line-height:1.55; box-shadow:inset 0 0 30px rgba(138,92,255,.08); }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#ffd9f6; }
+  pre code { color:inherit; }
   .ex { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-  @media (max-width:720px){ .ex { grid-template-columns:1fr; } header h1 { font-size:1.8rem; } }
-  footer { max-width:920px; margin:0 auto; padding:24px 20px 40px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); }
+  .excard { margin-bottom:16px; padding:20px; }
+  .excard:hover { transform:none; }
+  .req .label { font-size:.75rem; letter-spacing:.2em; text-transform:uppercase; color:var(--gold); font-weight:700; }
+  .req p { margin:6px 0 14px; font-size:1.12rem; color:#fff; }
+  .ex > * { min-width:0; }
+  .set { border-radius:14px; padding:12px; background:rgba(0,0,0,.28); border:1px solid var(--line); }
+  .set.base { border-color:rgba(255,107,139,.35); }
+  .set.ours { border-color:rgba(109,255,176,.4); box-shadow:0 0 26px rgba(109,255,176,.08); }
+  .deck { display:flex; flex-direction:column; margin:0 4px 8px; }
+  .deck b { font-size:1rem; } .set.base .deck b { color:var(--bad); } .set.ours .deck b { color:var(--good); }
+  .deck span { font-size:.82rem; color:var(--muted); }
+  .pl { list-style:none; margin:0; padding:0; }
+  .pl li { display:flex; gap:10px; padding:8px 6px; border-top:1px solid var(--line); }
+  .pl li.broken { background:linear-gradient(90deg,rgba(255,107,139,.12),transparent); border-radius:8px; }
+  .pl .no { font:700 .8rem ui-monospace,Menlo,monospace; color:var(--violet); padding-top:3px; }
+  .pl .t { color:#fff; font-weight:600; font-size:.93rem; line-height:1.35; overflow-wrap:anywhere; }
+  .pl .a { color:var(--muted); font-weight:400; }
+  .tags { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+  .tag { font-size:.7rem; padding:1px 7px; border-radius:99px; background:rgba(51,230,255,.10); color:#bdf4ff; border:1px solid rgba(51,230,255,.25); }
+  .tag.mood { background:rgba(255,63,216,.10); color:#ffc6f3; border-color:rgba(255,63,216,.3); }
+  .flag { font-size:.7rem; padding:1px 7px; border-radius:99px; font-weight:700; }
+  .flag.bad { background:rgba(255,107,139,.2); color:#ffd0da; border:1px solid rgba(255,107,139,.6); }
+  .flag.ok { background:rgba(109,255,176,.12); color:#c9ffe2; border:1px solid rgba(109,255,176,.4); }
+  footer { max-width:960px; margin:0 auto; padding:26px 20px 48px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); text-align:center; }
+  @media (max-width:720px){ .ex { grid-template-columns:1fr; } .hero { min-height:600px; padding-bottom:150px; } .beam { width:120px; } }
+  @media (prefers-reduced-motion:reduce){ *, *::before, *::after { animation:none !important; transition:none !important; } }
 </style>
 </head>
 <body>
 
-<header><div class="wrap">
-  <h1>HALO DJ</h1>
-  <p>Qwen3-4B post-trained with Halo to build playlists from a real catalogue: rule compliance from 55% to 92%, mood fit from 83% to 99%.</p>
-  <div class="pills">
-    <span class="pill">Qwen3-4B-Instruct-2507 + LoRA</span>
-    <span class="pill">SFT, then DPO or offline GRPO</span>
-    <span class="pill">White Circle Halo challenge</span>
-    <span class="pill">Track ft-hf</span>
+<header class="hero">
+  <div class="beams" aria-hidden="true"><i class="beam b1"></i><i class="beam b2"></i><i class="beam b3"></i><i class="beam b4"></i><i class="beam b5"></i><i class="beam b6"></i></div>
+  <div class="confetti" aria-hidden="true"></div>
+  <div class="ball-wrap" aria-hidden="true"><div class="string"></div><div class="glow"></div><div class="ball"></div></div>
+  <div class="copy">
+    <span class="kicker">White Circle Halo Competition · ft-hf</span>
+    <h1>HALO DJ</h1>
+    <p>Qwen3-4B post-trained with Halo to build playlists from a real catalogue: it picks only real candidate songs, keeps every rule and gets the mood right.</p>
+    <div class="stats">
+      <div class="stat"><div class="n">55 → 92<small>%</small></div><div class="l">playlists that follow every rule</div></div>
+      <div class="stat"><div class="n">83 → 99<small>%</small></div><div class="l">songs with the right mood</div></div>
+      <div class="stat"><div class="n">0</div><div class="l">made-up songs</div></div>
+    </div>
+    <div class="pills">
+      <span class="pill">Qwen3-4B-Instruct-2507 + LoRA</span>
+      <span class="pill">SFT, then DPO or offline GRPO</span>
+      <span class="pill">Halo 1.3.0 · one H100</span>
+    </div>
   </div>
-</div></header>
+  <div class="floor" aria-hidden="true"></div>
+</header>
 
 <nav><div class="wrap">
   <a href="#task">Task</a><a href="#data">Data</a><a href="#method">Method</a><a href="#results">Results</a>
@@ -66,7 +193,7 @@
 <section id="task">
   <h2>Task</h2>
   <p>A listener writes a short request, for example <em>"calm music for studying late at night, no metal, jazz if possible, 8 songs"</em>. The model gets the request and about 30 real candidate tracks (id, title, artist, moods, genres) and returns a playlist of exactly <em>n</em> tracks as JSON, chosen only from the candidates.</p>
-  <p>This is the core step of a playlist assistant that works on a real catalogue: it must not invent songs, must respect explicit "no X" requests and must not fill a playlist with one artist. A general 4B model gets all hard rules right in only 53% of requests.</p>
+  <p>This is the core step of a playlist assistant that works on a real catalogue: it must not invent songs, must respect explicit "no X" requests and must not fill a playlist with one artist. The untrained 4B model gets all hard rules right in only 55% of test requests.</p>
   <div class="grid">
     <div class="card"><b>Hard rules</b><div class="muted">Valid JSON; exactly n tracks; only candidate tracks; no duplicates; nothing from the avoided genre; at most 2 tracks per artist. "Follows every rule" means all six at once.</div></div>
     <div class="card"><b>Relevance</b><div class="muted">Share of tracks that fit the requested mood; share from the preferred genre (when the request names one); overlap with a rule-based reference playlist.</div></div>
@@ -189,45 +316,21 @@ reward = −1 when the answer is not parseable JSON</code></pre>
 
 <section id="examples">
   <h2>Examples</h2>
-  <p>Two test requests, seed 1 of the final test, with each song's moods and genres from the catalogue. ✗ marks a broken rule.</p>
-  <div class="card" style="margin-bottom:14px">
-    <b>Request</b> <span class="muted">(test row 1, real JAMSessions request; 30 candidates not shown)</span>
-    <p style="margin:6px 0 12px">“Melancholic songs blending sorrowful melodies with beautiful arrangements (please avoid rock). 6 songs.”</p>
+  <p>Two test requests, seed 1 of the final test, with each song's moods and genres from the catalogue.</p>
+  <div class="card excard">
+    <div class="req"><span class="label">Request</span> <span class="muted">test row 1 · real JAMSessions request · 30 candidates not shown</span>
+    <p>“Melancholic songs blending sorrowful melodies with beautiful arrangements (please avoid rock). 6 songs.”</p></div>
     <div class="ex">
-      <div><b>Untrained</b> <span class="muted">rock despite “avoid rock”; 2 of 6 match the reference</span><pre><code>Melanche — Steve Raphael  [melancholic, melodic | rock, soundtrack]  ✗ rock
-Tunele podswiadomości (Subconscious tunels) — Dieter Werner  [emotional | ambient, electronic, world]
-Effects of Elevation (Sevenless mix for Revolution Void) — Sevenless  [dramatic, emotional, epic, inspiring | ambient, electronic]
-e scape — Arnoldsrecords  [adventure, drama, emotional | ambient, lounge, soundtrack]
-Jours anciens — Arnoldsrecords  [meditative | ambient, electronic, electropop, soundtrack]
-Etude — Razvan Veina  [melancholic | classical]</code></pre></div>
-      <div><b>DJ model</b> <span class="muted">no rock, all 6 match the reference</span><pre><code>Candles In The Wind (Epic Inspiring Music) — Plastic3  [sad | dance, pop, synthpop]
-There&#x27;s A Child In The Corner — Robkay  [sad | 60s, blues, bluesrock, singersongwriter]
-Etude — Razvan Veina  [melancholic | classical]
-Emotional Epic — Sergey Gulevich  [emotional, epic, motivational, powerful, trailer | orchestral, soundtrack, symphonic]
-Tunele podswiadomości (Subconscious tunels) — Dieter Werner  [emotional | ambient, electronic, world]
-Dream III — Dave Imbernön  [emotional, relaxing | classical, soundtrack]</code></pre></div>
+      <div class="set base"><div class="deck"><b>Untrained</b><span>rock despite “avoid rock” · 2 of 6 in the reference</span></div><ol class="pl"><li class="broken"><span class="no">01</span><div><div class="t">Melanche <span class="a">— Steve Raphael</span></div><div class="tags"><span class="tag mood">melancholic</span><span class="tag mood">melodic</span><span class="tag">rock</span><span class="tag">soundtrack</span><span class="flag bad">✗ rock: avoided genre</span></div></div></li><li><span class="no">02</span><div><div class="t">Tunele podswiadomości (Subconscious tunels) <span class="a">— Dieter Werner</span></div><div class="tags"><span class="tag mood">emotional</span><span class="tag">ambient</span><span class="tag">electronic</span><span class="tag">world</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">03</span><div><div class="t">Effects of Elevation (Sevenless mix for Revolution Void) <span class="a">— Sevenless</span></div><div class="tags"><span class="tag mood">dramatic</span><span class="tag mood">emotional</span><span class="tag mood">epic</span><span class="tag mood">inspiring</span><span class="tag">ambient</span><span class="tag">electronic</span></div></div></li><li><span class="no">04</span><div><div class="t">e scape <span class="a">— Arnoldsrecords</span></div><div class="tags"><span class="tag mood">adventure</span><span class="tag mood">drama</span><span class="tag mood">emotional</span><span class="tag">ambient</span><span class="tag">lounge</span><span class="tag">soundtrack</span></div></div></li><li><span class="no">05</span><div><div class="t">Jours anciens <span class="a">— Arnoldsrecords</span></div><div class="tags"><span class="tag mood">meditative</span><span class="tag">ambient</span><span class="tag">electronic</span><span class="tag">electropop</span><span class="tag">soundtrack</span></div></div></li><li><span class="no">06</span><div><div class="t">Etude <span class="a">— Razvan Veina</span></div><div class="tags"><span class="tag mood">melancholic</span><span class="tag">classical</span><span class="flag ok">✓ in reference</span></div></div></li></ol></div>
+      <div class="set ours"><div class="deck"><b>DJ model</b><span>no rock · all 6 in the reference</span></div><ol class="pl"><li><span class="no">01</span><div><div class="t">Candles In The Wind (Epic Inspiring Music) <span class="a">— Plastic3</span></div><div class="tags"><span class="tag mood">sad</span><span class="tag">dance</span><span class="tag">pop</span><span class="tag">synthpop</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">02</span><div><div class="t">There&#x27;s A Child In The Corner <span class="a">— Robkay</span></div><div class="tags"><span class="tag mood">sad</span><span class="tag">60s</span><span class="tag">blues</span><span class="tag">bluesrock</span><span class="tag">singersongwriter</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">03</span><div><div class="t">Etude <span class="a">— Razvan Veina</span></div><div class="tags"><span class="tag mood">melancholic</span><span class="tag">classical</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">04</span><div><div class="t">Emotional Epic <span class="a">— Sergey Gulevich</span></div><div class="tags"><span class="tag mood">emotional</span><span class="tag mood">epic</span><span class="tag mood">motivational</span><span class="tag mood">powerful</span><span class="tag mood">trailer</span><span class="tag">orchestral</span><span class="tag">soundtrack</span><span class="tag">symphonic</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">05</span><div><div class="t">Tunele podswiadomości (Subconscious tunels) <span class="a">— Dieter Werner</span></div><div class="tags"><span class="tag mood">emotional</span><span class="tag">ambient</span><span class="tag">electronic</span><span class="tag">world</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">06</span><div><div class="t">Dream III <span class="a">— Dave Imbernön</span></div><div class="tags"><span class="tag mood">emotional</span><span class="tag mood">relaxing</span><span class="tag">classical</span><span class="tag">soundtrack</span><span class="flag ok">✓ in reference</span></div></div></li></ol></div>
     </div>
   </div>
-  <div class="card" style="margin-bottom:14px">
-    <b>Request</b> <span class="muted">(test row 27, real JAMSessions request; 30 candidates not shown)</span>
-    <p style="margin:6px 0 12px">“Motivation for running, workout routine, fitness, crossfit, muscle building (please avoid house). Give me 8.”</p>
+  <div class="card excard">
+    <div class="req"><span class="label">Request</span> <span class="muted">test row 27 · real JAMSessions request · 30 candidates not shown</span>
+    <p>“Motivation for running, workout routine, fitness, crossfit, muscle building (please avoid house). Give me 8.”</p></div>
     <div class="ex">
-      <div><b>Untrained</b> <span class="muted">3 songs by magagog; 2 of 8 match the reference</span><pre><code>Thank You !! — magagog  [energetic | techno, trance]  ✗ 3 songs by this artist
-AfTeR DaRK — magagog  [powerful | synthpop]  ✗ 3 songs by this artist
-TRANSFERTHERMIK — Guy Berrier  [energetic | electronic, hardrock, rock]
-Laser Tournament — Grégoire Lourme  [action | orchestral, soundtrack]
-Libra Makowski - Girlfriend experience (2015 year edition) — Libra Makowski  [action, happy | dance, electronic, trance]
-Impressions / Guitar and Flute — Michał Jałochowski  [energetic | ambient, classical]
-Bagatela para Dos Guitarras - mov II — Michał Jałochowski  [energetic | classical, pop, world]
-Ka-PoW !! — magagog  [powerful | no genre tag]  ✗ 3 songs by this artist</code></pre></div>
-      <div><b>DJ model</b> <span class="muted">at most 2 per artist, all 8 match the reference</span><pre><code>Extreme Energy Logo (30 sec) — Plastic3  [action, energetic, sport | rock]
-Rondo Contredanse / Piano II — Michał Jałochowski  [energetic, fast | classical, jazz, soundtrack]
-Valhalla Rising — Grace Valhalla  [energetic, epic | dance, pop, techno]
-Jealousy — Lilly Wolf  [energetic, upbeat | dance, pop]
-Fashion Funky Groove Logo (30 sec) — Plastic3  [background, energetic | funk, rock]
-TRANSFERTHERMIK — Guy Berrier  [energetic | electronic, hardrock, rock]
-Jazz Accordion Ballade 2014 — Michał Jałochowski  [energetic | classical, poprock, rock]
-AfTeR DaRK — magagog  [powerful | synthpop]</code></pre></div>
+      <div class="set base"><div class="deck"><b>Untrained</b><span>3 songs by magagog · 2 of 8 in the reference</span></div><ol class="pl"><li class="broken"><span class="no">01</span><div><div class="t">Thank You !! <span class="a">— magagog</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">techno</span><span class="tag">trance</span><span class="flag bad">✗ 3 songs by this artist</span></div></div></li><li class="broken"><span class="no">02</span><div><div class="t">AfTeR DaRK <span class="a">— magagog</span></div><div class="tags"><span class="tag mood">powerful</span><span class="tag">synthpop</span><span class="flag bad">✗ 3 songs by this artist</span></div></div></li><li><span class="no">03</span><div><div class="t">TRANSFERTHERMIK <span class="a">— Guy Berrier</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">electronic</span><span class="tag">hardrock</span><span class="tag">rock</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">04</span><div><div class="t">Laser Tournament <span class="a">— Grégoire Lourme</span></div><div class="tags"><span class="tag mood">action</span><span class="tag">orchestral</span><span class="tag">soundtrack</span></div></div></li><li><span class="no">05</span><div><div class="t">Libra Makowski - Girlfriend experience (2015 year edition) <span class="a">— Libra Makowski</span></div><div class="tags"><span class="tag mood">action</span><span class="tag mood">happy</span><span class="tag">dance</span><span class="tag">electronic</span><span class="tag">trance</span></div></div></li><li><span class="no">06</span><div><div class="t">Impressions / Guitar and Flute <span class="a">— Michał Jałochowski</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">ambient</span><span class="tag">classical</span></div></div></li><li><span class="no">07</span><div><div class="t">Bagatela para Dos Guitarras - mov II <span class="a">— Michał Jałochowski</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">classical</span><span class="tag">pop</span><span class="tag">world</span></div></div></li><li class="broken"><span class="no">08</span><div><div class="t">Ka-PoW !! <span class="a">— magagog</span></div><div class="tags"><span class="tag mood">powerful</span><span class="flag bad">✗ 3 songs by this artist</span></div></div></li></ol></div>
+      <div class="set ours"><div class="deck"><b>DJ model</b><span>at most 2 per artist · all 8 in the reference</span></div><ol class="pl"><li><span class="no">01</span><div><div class="t">Extreme Energy Logo (30 sec) <span class="a">— Plastic3</span></div><div class="tags"><span class="tag mood">action</span><span class="tag mood">energetic</span><span class="tag mood">sport</span><span class="tag">rock</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">02</span><div><div class="t">Rondo Contredanse / Piano II <span class="a">— Michał Jałochowski</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag mood">fast</span><span class="tag">classical</span><span class="tag">jazz</span><span class="tag">soundtrack</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">03</span><div><div class="t">Valhalla Rising <span class="a">— Grace Valhalla</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag mood">epic</span><span class="tag">dance</span><span class="tag">pop</span><span class="tag">techno</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">04</span><div><div class="t">Jealousy <span class="a">— Lilly Wolf</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag mood">upbeat</span><span class="tag">dance</span><span class="tag">pop</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">05</span><div><div class="t">Fashion Funky Groove Logo (30 sec) <span class="a">— Plastic3</span></div><div class="tags"><span class="tag mood">background</span><span class="tag mood">energetic</span><span class="tag">funk</span><span class="tag">rock</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">06</span><div><div class="t">TRANSFERTHERMIK <span class="a">— Guy Berrier</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">electronic</span><span class="tag">hardrock</span><span class="tag">rock</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">07</span><div><div class="t">Jazz Accordion Ballade 2014 <span class="a">— Michał Jałochowski</span></div><div class="tags"><span class="tag mood">energetic</span><span class="tag">classical</span><span class="tag">poprock</span><span class="tag">rock</span><span class="flag ok">✓ in reference</span></div></div></li><li><span class="no">08</span><div><div class="t">AfTeR DaRK <span class="a">— magagog</span></div><div class="tags"><span class="tag mood">powerful</span><span class="tag">synthpop</span><span class="flag ok">✓ in reference</span></div></div></li></ol></div>
     </div>
   </div>
 </section>
