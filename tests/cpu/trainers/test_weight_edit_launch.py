@@ -1,6 +1,7 @@
 """The weight-edit launch parses no axis size and refuses a world size above one before any process group."""
 
 import ast
+import importlib.util
 
 import pytest
 import torch.distributed as dist
@@ -12,6 +13,36 @@ from halo.trainers.weight_edit.trainer import reject_multi_rank_weight_edit
 from tests.common.repo import REPO_ROOT
 
 _SCRIPT = REPO_ROOT / "scripts" / "training" / "weight_edit.py"
+
+
+def _launch_module():
+    spec = importlib.util.spec_from_file_location("weight_edit_launch", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_held_out_line_is_not_a_training_row(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text(
+        '{"prompt": "train", "completion": "yes"}\n'
+        '{"prompt": "hold", "completion": "no", "split": "held_out"}\n'
+        '{"prompt": "also", "completion": "train", "split": "train"}\n',
+        encoding="utf-8",
+    )
+
+    training, held_out = _launch_module().read_prompt_completion_rows(str(path))
+
+    assert [row["prompt"] for row in training] == ["train", "also"]
+    assert held_out == [{"prompt": "hold", "completion": "no"}]
+
+
+def test_an_unknown_split_raises(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"prompt": "train", "completion": "yes", "split": "test"}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="split"):
+        _launch_module().read_prompt_completion_rows(str(path))
 
 
 def test_an_axis_size_is_not_a_config_field(tmp_path):

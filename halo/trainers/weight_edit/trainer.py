@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 from transformers import Trainer
 
+from halo.env import env_str
 from halo.log import info_logger
 from halo.runtime.ranks import is_multi_rank_run, launcher_global_world_size
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -44,18 +45,20 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         model = kwargs.pop("model", None)
         processing_class = kwargs.pop("processing_class", None)
         conversations = kwargs.pop("conversations", None)
+        held_out = kwargs.pop("held_out", None)
+        dataset = kwargs.pop("dataset", None)
         steps = kwargs.pop("steps", 20)
         sigma = kwargs.pop("sigma", 1e-3)
         seed = kwargs.pop("seed", 0)
         output_dir = kwargs.pop("output_dir", None)
         if args or kwargs:
             raise NotImplementedError(
-                "WeightEditTrainer takes only model=, processing_class=, conversations=, steps=, sigma=, seed= and "
-                "output_dir= as keywords; training arguments and datasets are not wired "
+                "WeightEditTrainer takes only model=, processing_class=, conversations=, held_out=, dataset=, "
+                "steps=, sigma=, seed= and output_dir= as keywords; training arguments are not wired "
                 f"(got {len(args)} positional and {sorted(kwargs)} keyword arguments)."
             )
         # Neither tokenizer nor conversations: a subclass scores a stand-in module. One of the two still refuses.
-        stand_in = processing_class is None and conversations is None
+        stand_in = processing_class is None and conversations is None and not held_out
         if model is None or (not stand_in and (processing_class is None or not conversations)):
             raise ValueError(
                 "WeightEditTrainer needs model= (a module with a parameter named like 'lora_B'). To score tokens, "
@@ -72,6 +75,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         self.model = model
         self.processing_class = processing_class
         self.conversations = [] if stand_in else list(conversations)
+        self.held_out = [] if not held_out else list(held_out)
+        self.dataset = dataset
         self.steps = steps
         self.sigma = sigma
         self.seed = seed
@@ -84,9 +89,11 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             )
         if stand_in:
             self.scored_rows = []
+            self.held_out_rows = []
         else:
             device = next(model.parameters()).device
             self.scored_rows = [self._tokenize(conversation, device) for conversation in self.conversations]
+            self.held_out_rows = [self._tokenize(conversation, device) for conversation in self.held_out]
 
     def train(self, resume_from_checkpoint=None, *args, **kwargs):
         """Run ``steps`` nudge-score-keep rounds on one process and return the scores and per-step history.
@@ -117,15 +124,19 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             prior_history = []
         else:
             start_step, start_score, prior_history = self._read_resume(resume_from_checkpoint)
+        held_out_score = self._held_out_score()
         logger.info(
-            "weight edit: model %s, LoRA %s, %d conversations, %d steps, sigma %g, seed %d, start score %.6g",
+            "weight edit: model %s, LoRA %s, %d conversations, %d held-out, %d steps, sigma %g, seed %d, "
+            "start score %.6g%s",
             self._model_name(),
             self._lora_summary(),
             len(self.conversations),
+            len(self.held_out),
             self.steps,
             self.sigma,
             self.seed,
             start_score,
+            "" if held_out_score is None else f", held-out {held_out_score:.6g}",
         )
         score = start_score
         history = []
@@ -145,11 +156,20 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                         param.copy_(saved[name])
             seconds = time.perf_counter() - step_start
             step_seed = self._step_seed(step)
-            history.append(
-                {"step": step, "seed": step_seed, "before": before, "after": after, "kept": kept, "seconds": seconds}
-            )
+            held_out_score = self._held_out_score()
+            entry = {
+                "step": step,
+                "seed": step_seed,
+                "before": before,
+                "after": after,
+                "kept": kept,
+                "seconds": seconds,
+            }
+            if held_out_score is not None:
+                entry["held_out"] = held_out_score
+            history.append(entry)
             if kept:
-                self._save_adapter(score, step + 1, prior_history + history)
+                self._save_adapter(score, step + 1, prior_history + history, held_out_score)
             logger.info(
                 "step %d/%d seed %d: score %.6g -> %.6g, %s, %.3fs",
                 step,
@@ -160,15 +180,16 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 "kept" if kept else "undone",
                 seconds,
             )
-        self._save_adapter(score, self.steps + 1, prior_history + history)
+        self._save_adapter(score, self.steps + 1, prior_history + history, held_out_score)
         kept_count = sum(entry["kept"] for entry in history)
         logger.info(
-            "weight edit done: score %.6g -> %.6g, kept %d/%d, %.2fs",
+            "weight edit done: score %.6g -> %.6g, kept %d/%d, %.2fs%s",
             start_score,
             score,
             kept_count,
             len(history),
             time.perf_counter() - run_start,
+            "" if held_out_score is None else f", held-out {held_out_score:.6g}",
         )
         return {
             "start_score": start_score,
@@ -176,6 +197,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             "kept": kept_count,
             "steps": len(history),
             "history": history,
+            "held_out": held_out_score,
         }
 
     def build_perturbation(self, step):
@@ -187,16 +209,29 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         }
 
     def resolve_reward(self):
-        """The mean log-probability of every completion token, over one forward of every conversation.
+        """The mean log-probability of every training completion token, over one forward.
 
         Rows are padded to the longest. Pad positions are 0 in the attention mask and are left out of the mean.
-        The mean is the token-weighted mean across conversations. Raises when no conversation was tokenized.
+        The mean is the token-weighted mean across conversations. Held-out rows are not included. Raises when no
+        conversation was tokenized.
         """
         if not self.scored_rows:
             raise RuntimeError(
                 "resolve_reward scores tokenized conversations, and this trainer has none; pass processing_class= and "
                 "conversations=, or override resolve_reward."
             )
+        return self._mean_completion_logprob(self.scored_rows)
+
+    def _held_out_score(self):
+        """The same mean on the held-out rows, or ``None`` when the run has none. Not used for the keep."""
+        if not self.held_out_rows:
+            return None
+        score = float(self._mean_completion_logprob(self.held_out_rows))
+        if not math.isfinite(score):
+            raise RuntimeError(f"the held-out score is non-finite ({score}); a run cannot record it.")
+        return score
+
+    def _mean_completion_logprob(self, rows):
         pad_id = self.processing_class.pad_token_id
         if pad_id is None:
             pad_id = self.processing_class.eos_token_id
@@ -205,18 +240,18 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 "resolve_reward pads a batch to the longest conversation, and the tokenizer has neither "
                 "pad_token_id nor eos_token_id."
             )
-        device = self.scored_rows[0][0].device
-        lengths = [row.numel() for row, _prompt_length in self.scored_rows]
+        device = rows[0][0].device
+        lengths = [row.numel() for row, _prompt_length in rows]
         width = max(lengths)
-        input_ids = torch.full((len(self.scored_rows), width), pad_id, dtype=torch.long, device=device)
+        input_ids = torch.full((len(rows), width), pad_id, dtype=torch.long, device=device)
         attention_mask = torch.zeros_like(input_ids)
-        for index, (row, _prompt_length) in enumerate(self.scored_rows):
+        for index, (row, _prompt_length) in enumerate(rows):
             input_ids[index, : row.numel()] = row
             attention_mask[index, : row.numel()] = 1
         with torch.no_grad():
             logits = self.model(input_ids=input_ids, attention_mask=attention_mask).logits.float()
         total, count = 0.0, 0
-        for index, (_row, prompt_length) in enumerate(self.scored_rows):
+        for index, (_row, prompt_length) in enumerate(rows):
             length = lengths[index]
             # The last real logit predicts the last completion token. Positions past `length` are padding.
             row_logits = logits[index, prompt_length - 1 : length - 1]
@@ -247,7 +282,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             raise RuntimeError(f"resolve_reward returned a non-finite score {score}; a step cannot be compared to it.")
         return score
 
-    def _save_adapter(self, score, next_step, history):
+    def _save_adapter(self, score, next_step, history, held_out):
         if self.output_dir is None or not hasattr(self.model, "save_pretrained"):
             return
         directory = Path(self.output_dir)
@@ -259,6 +294,10 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             "sigma": self.sigma,
             "score": score,
             "history": history,
+            "held_out": held_out,
+            "device": str(next(self.model.parameters()).device),
+            "image": env_str("HALO_IMAGE") or None,
+            "dataset": self.dataset,
         }
         (directory / STATE_FILENAME).write_text(json.dumps(payload) + "\n")
 

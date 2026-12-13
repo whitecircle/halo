@@ -64,14 +64,18 @@ def load_weight_edit_model(model_config: ModelArguments, config: WeightEditConfi
     return model
 
 
-def read_prompt_completion_rows(path: str) -> list[dict[str, str]]:
-    """Objects with non-empty string ``prompt`` and ``completion`` fields, one per non-blank line."""
+def read_prompt_completion_rows(path: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Training rows and held-out rows from one JSONL file.
+
+    Each object has non-empty string ``prompt`` and ``completion`` fields. ``split`` is ``train`` when omitted,
+    or ``held_out``. The keep uses the training rows only.
+    """
     source = Path(path)
     if not source.is_file():
         raise FileNotFoundError(
             f"Weight edit reads a JSONL file of prompt and completion strings, and {source} is not a file."
         )
-    rows = []
+    training, held_out = [], []
     for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
@@ -81,10 +85,14 @@ def read_prompt_completion_rows(path: str) -> list[dict[str, str]]:
             raise ValueError(
                 f"{source} line {line_number} needs non-empty string prompt and completion fields, got {row!r}."
             )
-        rows.append({"prompt": prompt, "completion": completion})
-    if not rows:
-        raise ValueError(f"{source} has no prompt and completion rows.")
-    return rows
+        split = row.get("split", "train")
+        if split not in ("train", "held_out"):
+            raise ValueError(f"{source} line {line_number} split={split!r} is not 'train' or 'held_out'.")
+        pair = {"prompt": prompt, "completion": completion}
+        (held_out if split == "held_out" else training).append(pair)
+    if not training:
+        raise ValueError(f"{source} has no training rows. A held-out row is scored and does not decide the keep.")
+    return training, held_out
 
 
 def main() -> None:
@@ -101,10 +109,13 @@ def main() -> None:
         trust_remote_code=model_config.trust_remote_code,
         revision=model_config.model_revision,
     )
+    training, held_out = read_prompt_completion_rows(args.dataset)
     trainer = WeightEditTrainer(
         model=model,
         processing_class=tokenizer,
-        conversations=read_prompt_completion_rows(args.dataset),
+        conversations=training,
+        held_out=held_out,
+        dataset=args.dataset,
         steps=config.steps,
         sigma=config.sigma,
         seed=config.seed,

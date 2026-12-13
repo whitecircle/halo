@@ -348,6 +348,56 @@ def test_the_batched_score_is_the_token_weighted_mean(trainer):
     assert batched == pytest.approx(weighted)
 
 
+def test_a_falling_held_out_score_does_not_undo_a_rising_nudge(stand_in, monkeypatch):
+    trainer = _scripted(stand_in, itertools.count())
+    trainer.held_out_rows = [object()]
+    values = []
+
+    def falling():
+        values.append(-float(len(values) + 1))
+        return values[-1]
+
+    monkeypatch.setattr(trainer, "_held_out_score", falling)
+    result = trainer.train()
+
+    assert result["kept"] == _STEPS
+    assert result["held_out"] == values[-1]
+    assert [entry["held_out"] for entry in result["history"]] == values[1:]
+    assert all(entry["after"] > entry["before"] > entry["held_out"] for entry in result["history"])
+
+
+def test_held_out_rows_are_scored_on_the_model_device(trainer):
+    held = WeightEditTrainer(
+        model=trainer.model,
+        processing_class=trainer.processing_class,
+        conversations=_CONVERSATIONS,
+        held_out=[{"prompt": "name a city", "completion": "paris"}],
+        dataset="rows.jsonl",
+        steps=1,
+        output_dir=None,
+    )
+    row, _prompt_length = held.held_out_rows[0]
+    assert row.device == next(held.model.parameters()).device
+    assert held.resolve_reward() == trainer.resolve_reward()
+    before = held._held_out_score()
+    held.apply_edit({name: torch.ones_like(param) for name, param in held.lora_b.items()})
+    assert held._held_out_score() != before
+
+
+def test_the_state_file_records_the_device_image_and_dataset(trainer, tmp_path, monkeypatch):
+    monkeypatch.setenv("HALO_IMAGE", "hopper-1.3.0")
+    trainer.dataset = "rows.jsonl"
+    trainer.output_dir = str(tmp_path)
+    trainer.steps = 1
+    trainer.train()
+    state = json.loads((tmp_path / STATE_FILENAME).read_text())
+
+    assert state["device"] == str(next(trainer.model.parameters()).device)
+    assert state["image"] == "hopper-1.3.0"
+    assert state["dataset"] == "rows.jsonl"
+    assert state["held_out"] is None
+
+
 def test_a_saved_adapter_reloads_the_same_b_matrices(trainer, tmp_path):
     trainer.output_dir = str(tmp_path)
     trainer.sigma = 0.5

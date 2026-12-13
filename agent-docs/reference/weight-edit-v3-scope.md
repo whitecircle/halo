@@ -87,7 +87,7 @@ Held-out evaluation, distributed runs and the stock Trainer constructor stay def
 | Item | Verdict | Reason |
 | --- | --- | --- |
 | Saving the edited adapter | IN V3 | The kept B matrices are the artifact. A later load reads PEFT's adapter directory. |
-| Held-out set | DEFERRED | Train, resume and load do not need a second set, and a stop rule would change the loop the fast tests pin. |
+| Held-out set | IN | Scored with the same completion mean and recorded. The keep does not read it, and it does not stop the climb. |
 | Resume | IN V3 | An interrupted run continues from the last kept adapter and the next step of the same seed. There is no optimizer state. |
 | Config class | IN V3 | Steps, sigma and seed are per-run settings, so they belong on the config the script parses. |
 | Launch script and example YAML | IN V3 | The human-docs trainer table requires a script that constructs this trainer, and `halo launch` runs that script. |
@@ -104,9 +104,7 @@ Keep the pairs. The score, the CPU tests and the Qwen3-0.6B run are defined on t
 
 ### Held-out role
 
-The choices are to leave the second set out of V3, to report its mean and keep climbing, or to stop when that mean falls.
-
-Leave it out. If it is pulled into V3, report the second mean at the end and keep the climb on the training score. A stop rule needs a threshold this run has not set, and the fast tests would have to pin an early exit.
+A `held_out` split in the same JSONL is scored with the training mean and written to the state file. The keep compares the training score only, and a fall in the held-out score does not stop the climb. The behavior is on [Weight-Edit Trainer](weight-edit-design.md).
 
 ### Which matrices move
 

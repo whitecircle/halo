@@ -15,8 +15,11 @@ The constructor takes keywords only and refuses a positional argument or an unkn
   `lora_B` is edited, and a model with none raises.
 - `processing_class`: the model's tokenizer.
 - `conversations`: a non-empty list of `{"prompt": str, "completion": str}` dicts. The constructor tokenizes each
-  once: the prompt with the tokenizer's special tokens, the completion without, joined in that order. A prompt or
-  completion with no tokens raises.
+  once, on the device the model's parameters already occupy: the prompt with the tokenizer's special tokens, the
+  completion without, joined in that order. A prompt or completion with no tokens raises. These rows decide the keep.
+- `held_out`: the same shape of row, tokenized on that same device and scored with the same mean. The keep does not
+  read it. Omitted, the run records no held-out score.
+- `dataset`: the path of the file the rows came from, stored in the state file. Omitted, the file records none.
 - `steps`, `sigma` and `seed`: the number of steps, the noise's standard deviation and the run seed.
   A seed outside `[0, 2**32)` raises, since it fills the high half of each step's 64-bit generator seed.
   The YAML defaults are on [WeightEditConfig](configuration-reference.md#weighteditconfig).
@@ -31,8 +34,9 @@ The constructor takes keywords only and refuses a positional argument or an unkn
    Pad positions are 0 in the attention mask and are left out of the mean. The mean is the token-weighted
    mean of every completion token's log-probability, not the mean of the per-row means. `train()` puts the
    model in eval mode first, so dropout cannot score the same weights two ways.
-4. The noise stays if the score after is strictly higher than the score before. Otherwise the saved clones are
-   copied back. Copying restores the weights bit for bit, while subtracting the noise rounds away from them. The
+4. The noise stays if the training score after is strictly higher than the training score before. Otherwise the
+   saved clones are copied back. The held-out mean is recorded on the weights that remain and is not compared.
+   Copying restores the weights bit for bit, while subtracting the noise rounds away from them. The
    keep-if-not-worse rule, `after >= before`, would also keep an edit the score cannot see.
 
 ## Output
@@ -49,8 +53,10 @@ only those. Each `history` entry holds `step`, `seed`, `before`, `after`, `kept`
 
 When `output_dir` is set and the model has `save_pretrained`, a kept step and the end of `train()` call that
 method, then write `weight_edit_state.json` in the same directory. The JSON is written last and holds the next
-step, the seed, sigma, the score and the step history. A resume appends the steps this call ran to the history
-already in the file. A module without `save_pretrained` writes nothing. The trainer does not call `save_model`.
+step, the seed, sigma, the score, the step history, the held-out score of the saved weights, the parameter
+device, the dataset path and the image tag from `HALO_IMAGE` when that variable is set. A resume appends the steps
+this call ran to the history already in the file. A module without `save_pretrained` writes nothing. The trainer
+does not call `save_model`.
 
 ## Resume
 
@@ -79,12 +85,12 @@ raises. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis size
 2 raises before a process group exists.
 
 The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It moves the loaded model
-onto this process's device before the trainer tokenizes, so the scored rows sit on that device. The example is
-under `examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
+onto this process's device before the trainer tokenizes, so the training rows and the held-out rows sit on that
+device. A JSONL line with `split: held_out` is scored and left out of the keep. The example is under
+`examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## Out of scope
 
-- A held-out set.
 - Distributed runs: no `torchrun`, no FSDP2, EP, TP, CP or PP, and no collective.
 - The stock `Trainer` constructor and training arguments.
 
