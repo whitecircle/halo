@@ -220,9 +220,9 @@
   <table>
     <thead><tr><th>Split</th><th>Examples</th><th>Real requests</th></tr></thead>
     <tbody>
-      <tr><td>Train</td><td>6,000 (first runs: 3,000)</td><td>64.2% (71.8%)</td></tr>
-      <tr><td>Validation</td><td>300</td><td>80.7%</td></tr>
-      <tr><td>Test</td><td>300</td><td>79.0%</td></tr>
+      <tr><td>Train</td><td>6,000 (first runs: 3,000)</td><td>64.2% (81.5%)</td></tr>
+      <tr><td>Validation</td><td>300</td><td>80.7% (72.0%)</td></tr>
+      <tr><td>Test</td><td>300</td><td>79.0% (78.0%)</td></tr>
     </tbody>
   </table>
   <p class="muted">Examples are about 1,500 tokens long (max 1,820). Offline GRPO samples from 1,500 prompts of the training split (eval_train); validation picks checkpoints, test is scored once per model. The submitted model is trained on the 6,000-example train set. Its checkpoints were chosen on the validation split of that build and it is scored on that build's test split; no request, song or artist of its training set appears there.</p>

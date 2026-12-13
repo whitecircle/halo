@@ -26,9 +26,9 @@ For each request, `build_dataset.py` picks 30 candidates: songs that fit the moo
 
 | Split | Examples | Real requests |
 | --- | --- | --- |
-| Train | 3,000 (or 6,000) | 71.8% (64.2%) |
-| Validation | 300 | 80.7% |
-| Test | 300 | 79.0% |
+| Train | 3,000 (or 6,000) | 81.5% (64.2%) |
+| Validation | 300 | 72.0% (80.7%) |
+| Test | 300 | 78.0% (79.0%) |
 
 Examples are about 1,500 tokens long (max 1,820).
 
