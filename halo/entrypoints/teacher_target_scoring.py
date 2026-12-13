@@ -170,8 +170,9 @@ def run_teacher_target_scoring(
         )
     if resolve_vlm_run(args, model_config, ds, text_only_model=args.text_only_model):
         raise ValueError(
-            "This run's rows carry images, and cached teacher targets serve text rows only for now. Drop the image "
-            "data, or distill from a live teacher_model."
+            "This run takes the VLM path (its rows carry images or audio, or the YAML sets images_field), and cached "
+            "teacher targets serve text rows only for now. Drop the image and audio data and unset images_field, or "
+            "distill from a live teacher_model."
         )
 
     teacher_tokenizer, teacher_config = load_teacher_metadata(args=args, model_config=model_config)
@@ -282,7 +283,8 @@ def run_teacher_target_scoring(
                 "splits": splits,
             },
         )
-        logger.info(f"Wrote teacher targets to {directory}")
+        generation = next(iter(shards.values()))[0].split("/", 1)[0]
+        logger.info(f"Wrote teacher targets to {directory}, shards under {generation}/")
 
     run_on_rank0_raising_everywhere(
         publish, lambda exc: f"Publishing the teacher targets in {directory} failed: {exc}"
