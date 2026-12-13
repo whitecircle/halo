@@ -58,7 +58,7 @@ run:
   config: "halo-dj/configs/training/offline-grpo-qwen3-4b-dj-lora.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 15     # how long the command takes on that hardware
+  minutes: 20     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)

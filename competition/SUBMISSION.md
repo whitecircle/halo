@@ -40,7 +40,7 @@ Playlists that follow every rule, % of 300 test requests: **54.9 → 92.4** (bas
 bash halo-dj/evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k
 ```
 
-One H100, about 15 minutes for 3 seeds. For the base model: `--model Qwen/Qwen3-4B-Instruct-2507`.
+One H100, about 20 minutes for 3 seeds, including downloading the model and data from the Hub. For the base model: `--model Qwen/Qwen3-4B-Instruct-2507`.
 
 ## What it builds on
 
