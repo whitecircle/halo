@@ -8,7 +8,7 @@
   :root {
     --bg:#07060f; --bg2:#100d22; --ink:#f1eefc; --muted:#a9a3c4; --line:rgba(255,255,255,.10);
     --card:rgba(255,255,255,.045); --pink:#ff3fd8; --violet:#8a5cff; --cyan:#33e6ff; --gold:#ffd25e; --lime:#b6ff4a;
-    --good:#6dffb0; --bad:#ff6b8b;
+    --good:#6dffb0; --bad:#ff6b8b; --s1:#33e6ff; --s2:#ff3fd8;
   }
   * { box-sizing:border-box; }
   html { scroll-behavior:smooth; }
@@ -65,16 +65,16 @@
     animation:drift 7s ease-in-out infinite alternate; }
   @keyframes drift { to { transform:translateY(14px); } }
 
-  .hero .copy { position:relative; max-width:760px; margin:0 auto; padding-top:20px; }
+  .hero .copy { position:relative; max-width:980px; margin:0 auto; padding-top:20px; }
   .kicker { display:inline-block; font-size:.78rem; letter-spacing:.32em; text-transform:uppercase; color:var(--gold);
     border:1px solid rgba(255,210,94,.45); border-radius:99px; padding:4px 14px; background:rgba(0,0,0,.35); }
   .hero h1 { margin:14px 0 6px; font-size:clamp(3rem,9vw,5.6rem); line-height:1; letter-spacing:.04em; font-weight:900;
     background:linear-gradient(90deg,var(--gold),var(--pink) 35%,var(--violet) 60%,var(--cyan) 85%);
     -webkit-background-clip:text; background-clip:text; color:transparent;
     filter:drop-shadow(0 0 18px rgba(255,63,216,.45)); }
-  .hero p { margin:0 auto; max-width:640px; font-size:1.12rem; color:#e4dffa; }
-  .stats { display:flex; justify-content:center; gap:14px; flex-wrap:wrap; margin:22px 0 6px; }
-  .stat { min-width:170px; padding:12px 18px; border-radius:14px; background:rgba(10,8,24,.65); border:1px solid var(--line);
+  .hero p { margin:0 auto; max-width:680px; font-size:1.12rem; color:#e4dffa; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:22px 0 6px; }
+  .stat { padding:12px 14px; border-radius:14px; background:rgba(10,8,24,.65); border:1px solid var(--line);
     box-shadow:0 0 0 1px rgba(255,63,216,.15),0 10px 30px rgba(0,0,0,.4); backdrop-filter:blur(6px); }
   .stat .n { font-size:1.7rem; font-weight:800; font-variant-numeric:tabular-nums; color:#fff; text-shadow:0 0 14px rgba(51,230,255,.6); }
   .stat .n small { font-size:1rem; color:var(--muted); font-weight:600; }
@@ -154,8 +154,33 @@
   .flag { font-size:.7rem; padding:1px 7px; border-radius:99px; font-weight:700; }
   .flag.bad { background:rgba(255,107,139,.2); color:#ffd0da; border:1px solid rgba(255,107,139,.6); }
   .flag.ok { background:rgba(109,255,176,.12); color:#c9ffe2; border:1px solid rgba(109,255,176,.4); }
+  /* findings box */
+  .key { position:relative; padding:20px 24px; border-radius:18px; margin-top:40px;
+    background:linear-gradient(135deg,rgba(255,63,216,.10),rgba(138,92,255,.10) 50%,rgba(51,230,255,.08));
+    border:1px solid rgba(255,63,216,.35); box-shadow:0 0 40px rgba(138,92,255,.15); }
+  .key h2 { font-size:1.35rem; } .key ol { margin:0; padding-left:22px; } .key li { margin:8px 0; }
+  .key li::marker { color:var(--gold); font-weight:800; }
+  .scroll { overflow-x:auto; }
+  .links { margin-top:16px; display:flex; flex-wrap:wrap; gap:10px; justify-content:center; }
+  .links a { color:#fff; text-decoration:none; font-weight:700; font-size:.9rem; padding:6px 18px; border-radius:99px;
+    background:linear-gradient(90deg,rgba(255,63,216,.35),rgba(138,92,255,.35)); border:1px solid rgba(255,255,255,.3);
+    box-shadow:0 0 18px rgba(255,63,216,.25); }
+  .links a:hover { color:#fff; box-shadow:0 0 26px rgba(255,63,216,.55); }
+  /* chart */
+  .chart { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 20px; }
+  .legend { display:flex; gap:18px; flex-wrap:wrap; font-size:.86rem; color:var(--muted); margin-bottom:10px; }
+  .legend span::before { content:""; display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:-1px; background:var(--c); box-shadow:0 0 8px var(--c); }
+  .row { display:grid; grid-template-columns:120px 1fr; gap:10px; align-items:center; margin:10px 0; }
+  .row .name { font-size:.9rem; color:#e6e1f7; }
+  .bars { display:flex; flex-direction:column; gap:3px; margin-right:44px; }
+  .bar { position:relative; height:18px; background:rgba(255,255,255,.03); border-radius:0 4px 4px 0; }
+  .bar i { position:absolute; left:0; top:0; bottom:0; border-radius:0 4px 4px 0; background:var(--c); box-shadow:0 0 12px var(--c); }
+  .bar b { position:absolute; top:0; font-size:.8rem; font-weight:700; line-height:18px; padding-left:6px; color:#fff; white-space:nowrap; }
+  .axis { display:grid; grid-template-columns:120px 1fr; gap:10px; font-size:.75rem; color:var(--muted); }
+  .axis div { margin-right:44px; display:flex; justify-content:space-between; border-top:1px solid var(--line); padding-top:2px; }
+  @media (max-width:720px){ .row, .axis { grid-template-columns:90px 1fr; } }
   footer { max-width:960px; margin:0 auto; padding:26px 20px 48px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); text-align:center; }
-  @media (max-width:720px){ .ex { grid-template-columns:1fr; } .hero { min-height:600px; padding-bottom:150px; } .beam { width:120px; } }
+  @media (max-width:720px){ .ex { grid-template-columns:1fr; } .hero { min-height:600px; padding-bottom:150px; } .stats { grid-template-columns:1fr 1fr; } .beam { width:120px; } }
   @media (prefers-reduced-motion:reduce){ *, *::before, *::after { animation:none !important; transition:none !important; } }
 </style>
 </head>
@@ -172,31 +197,47 @@
     <div class="stats">
       <div class="stat"><div class="n">55 → 92<small>%</small></div><div class="l">playlists that follow every rule</div></div>
       <div class="stat"><div class="n">83 → 99<small>%</small></div><div class="l">songs with the right mood</div></div>
-      <div class="stat"><div class="n">0</div><div class="l">made-up songs</div></div>
+      <div class="stat"><div class="n">0</div><div class="l">made-up songs (was 1.4%)</div></div>
+      <div class="stat"><div class="n">no drop</div><div class="l">on IFEval, MMLU, GSM8K, BFCL</div></div>
     </div>
     <div class="pills">
       <span class="pill">Qwen3-4B-Instruct-2507 + LoRA</span>
       <span class="pill">SFT, then DPO or offline GRPO</span>
       <span class="pill">Halo 1.3.0 · one H100</span>
     </div>
+    <div class="links">
+      <a href="https://huggingface.co/gorovuha/halo-dj-qwen3-4b">Model</a>
+      <a href="https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k">Dataset</a>
+      <a href="https://github.com/gorovuha/halo/tree/work/halo-dj">Code</a>
+    </div>
   </div>
   <div class="floor" aria-hidden="true"></div>
 </header>
 
 <nav><div class="wrap">
-  <a href="#task">Task</a><a href="#data">Data</a><a href="#method">Method</a><a href="#results">Results</a>
-  <a href="#general">General skills</a><a href="#examples">Examples</a><a href="#reproduce">Reproduce</a><a href="#platforms">Platforms</a><a href="#team">Team</a>
+  <a href="#findings">Findings</a><a href="#task">Task</a><a href="#data">Data</a><a href="#method">Method</a><a href="#results">Results</a>
+  <a href="#fails">Failures</a><a href="#general">General skills</a><a href="#examples">Examples</a><a href="#reproduce">Reproduce</a><a href="#limits">Limits</a><a href="#team">Team</a>
 </div></nav>
 
 <main>
 
+<section class="key" id="findings">
+  <h2>What we found</h2>
+  <ol>
+    <li><b>Twice the data beat a better training algorithm.</b> On 3,000 examples, SFT reached 69.0% and GRPO lifted it to 74.9%. On 6,000 examples, SFT alone reached 92.6%.</li>
+    <li><b>GRPO only helps while the model still disagrees with itself.</b> After 6k SFT, all 8 sampled playlists got the same reward on 1,086 of 1,500 prompts, so GRPO had almost nothing to learn from and stayed within noise of SFT.</li>
+    <li><b>The "weak" genre score is already at the ceiling of our labels.</b> The reference playlists themselves score 71.1% on preferred genre; the model scores 70.4%.</li>
+    <li><b>No general-skills cost.</b> All four benchmark deltas are inside their sample noise.</li>
+  </ol>
+</section>
+
 <section id="task">
   <h2>Task</h2>
-  <p>A listener writes a short request, for example <em>"calm music for studying late at night, no metal, jazz if possible, 8 songs"</em>. The model gets the request and about 30 real candidate tracks (id, title, artist, moods, genres) and returns a playlist of exactly <em>n</em> tracks as JSON, chosen only from the candidates.</p>
-  <p>This is the core step of a playlist assistant that works on a real catalogue: it must not invent songs, must respect explicit "no X" requests and must not fill a playlist with one artist. The untrained 4B model gets all hard rules right in only 55% of test requests.</p>
+  <p>A listener writes a short request, for example <em>"motivation for running, workout routine (please avoid house). Give me 8."</em> The model gets the request and 30 real candidate songs (id, title, artist, moods, genres) and returns a playlist of exactly <em>n</em> songs as JSON, chosen only from the candidates.</p>
+  <p>This is the selection step of a playlist assistant on a licensed catalogue: a retriever proposes candidates, the model picks. It must not invent songs, must respect "no X" requests and must not fill a playlist with one artist. A small model that does this reliably is cheap enough to run on every request.</p>
   <div class="grid">
-    <div class="card"><b>Hard rules</b><div class="muted">Valid JSON; exactly n tracks; only candidate tracks; no duplicates; nothing from the avoided genre; at most 2 tracks per artist. "Follows every rule" means all six at once.</div></div>
-    <div class="card"><b>Relevance</b><div class="muted">Share of tracks that fit the requested mood; share from the preferred genre (when the request names one); overlap with a rule-based reference playlist.</div></div>
+    <div class="card"><b>Hard rules</b><div class="muted">Valid JSON; exactly n songs; only candidates; no duplicates; nothing from the avoided genre; at most 2 songs per artist. "Follows every rule" means all six at once on one request.</div></div>
+    <div class="card"><b>Quality</b><div class="muted">Share of songs with the requested mood; share from the preferred genre (when the request names one); overlap with a rule-based reference playlist.</div></div>
   </div>
 </section>
 
@@ -257,45 +298,83 @@ reward = −1 when the answer is not parseable JSON</code></pre>
 
 <section id="results">
   <h2>Results</h2>
-  <p class="muted">eval_test of the 6,000 build, 300 requests. Mean ± std over 3 seeds, temperature 0.7, top-p 0.8. Scores in %. Command: <code>bash evaluation/run_eval.sh --adapter &lt;adapter&gt;</code>.</p>
-  <table>
-    <thead><tr><th>metric</th><th>untrained</th><th>6k SFT-300</th><th>6k SFT+DPO-50</th><th>6k GRPO-50 (submitted)</th></tr></thead>
+  <p class="muted">Test split of the 6,000 build: 300 requests, artists never seen in training. Mean ± std over 3 seeds, temperature 0.7, top-p 0.8. Scores in %.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>metric</th><th>untrained</th><th>SFT-300</th><th>SFT+DPO-50</th><th>SFT+GRPO-50 (submitted)</th></tr></thead>
     <tbody>
-      <tr><td>Follows every rule</td><td>54.9 ± 1.9</td><td>92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
-      <tr><td>Max 2 tracks per artist</td><td>60.7 ± 1.2</td><td>92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
-      <tr><td>Avoids the unwanted genre</td><td>94.6 ± 0.5</td><td>100</td><td>100</td><td>100</td></tr>
-      <tr><td>No made-up tracks</td><td>98.6 ± 0.2</td><td>100</td><td>100</td><td>100</td></tr>
-      <tr><td>Valid JSON, exact count</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td></tr>
-      <tr><td>Right mood</td><td>83.4 ± 0.2</td><td>99.0 ± 0.1</td><td>98.8 ± 0.1</td><td>99.0 ± 0.1</td></tr>
-      <tr><td>Matches reference playlist</td><td>62.3 ± 0.2</td><td>96.0 ± 0.1</td><td>96.0 ± 0.1</td><td>96.0 ± 0.1</td></tr>
-      <tr><td>Preferred genre</td><td>70.9 ± 0.3</td><td>70.5 ± 0.5</td><td>70.6 ± 0.1</td><td>70.4 ± 0.6</td></tr>
+      <tr><td>Follows every rule</td><td>54.9 ± 1.9</td><td class="best">92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
+      <tr><td>Max 2 songs per artist</td><td>60.7 ± 1.2</td><td class="best">92.6 ± 0.2</td><td>92.4 ± 0.6</td><td>92.4 ± 0.2</td></tr>
+      <tr><td>Avoids the unwanted genre</td><td>94.6 ± 0.5</td><td class="best">100</td><td class="best">100</td><td class="best">100</td></tr>
+      <tr><td>No made-up songs</td><td>98.6 ± 0.2</td><td class="best">100</td><td class="best">100</td><td class="best">100</td></tr>
+      <tr><td>Valid JSON / exact count</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td><td>100 / 100</td></tr>
+      <tr><td>Right mood</td><td>83.4 ± 0.2</td><td class="best">99.0 ± 0.1</td><td>98.8 ± 0.1</td><td class="best">99.0 ± 0.1</td></tr>
+      <tr><td>Matches reference playlist</td><td>62.3 ± 0.2</td><td class="best">96.0 ± 0.1</td><td class="best">96.0 ± 0.1</td><td class="best">96.0 ± 0.1</td></tr>
+      <tr><td>Preferred genre (68 requests)</td><td>70.9 ± 0.3</td><td>70.5 ± 0.5</td><td>70.6 ± 0.1</td><td>70.4 ± 0.6</td></tr>
     </tbody>
-  </table>
-  <p class="muted">Submitted model: 6k GRPO-50, best on the 6k eval_val (95.8, tied with DPO-50 and ahead of it on reference overlap).</p>
-  <h3>First runs: 3,000-example build, on its own test split</h3>
-  <table>
-    <thead><tr><th>metric</th><th>untrained</th><th>3k SFT-125</th><th>3k SFT+DPO-150</th><th>3k GRPO-225</th></tr></thead>
-    <tbody>
-      <tr><td>Follows every rule</td><td>53.3 ± 1.0</td><td>69.0 ± 1.2</td><td>70.6 ± 0.8</td><td>74.9 ± 1.6</td></tr>
-      <tr><td>Max 2 tracks per artist</td><td>56.7 ± 1.2</td><td>69.9 ± 1.2</td><td>71.2 ± 0.8</td><td>75.7 ± 1.1</td></tr>
-      <tr><td>Avoids the unwanted genre</td><td>95.2 ± 0.2</td><td>98.7 ± 0.3</td><td>99.2 ± 0.2</td><td>98.9 ± 0.3</td></tr>
-      <tr><td>No made-up tracks</td><td>98.7 ± 0.3</td><td>100</td><td>100</td><td>100</td></tr>
-      <tr><td>Valid JSON, exact count</td><td>99.9 / 99.6</td><td>100 / 99.9</td><td>100 / 100</td><td>100 / 100</td></tr>
-      <tr><td>Right mood</td><td>82.8 ± 0.5</td><td>98.7 ± 0.1</td><td>98.8 ± 0.1</td><td>98.1 ± 0.3</td></tr>
-      <tr><td>Matches reference playlist</td><td>60.4 ± 0.2</td><td>88.5 ± 0.5</td><td>88.7 ± 0.1</td><td>88.0 ± 0.4</td></tr>
-      <tr><td>Preferred genre</td><td>67.3 ± 0.2</td><td>63.3 ± 0.2</td><td>62.3 ± 0.2</td><td>62.5 ± 1.1</td></tr>
-    </tbody>
-  </table>
-  <p class="muted">The two builds have different test splits, so compare the gains over each untrained row: the untrained model scores about the same on both (53.3 and 54.9 for "follows every rule").</p>
-  <h3>What the numbers say</h3>
+  </table></div>
+  <p class="muted">GRPO-50 was submitted because it scored best on validation (95.8 vs 95.4 for SFT). On test, the three trained models are within noise of each other.</p>
+
+  <h3>Data size against training method</h3>
+  <div class="chart" role="img" aria-label="Follows every rule on each build's own test split. 3,000 examples: untrained 53.3, SFT 69.0, SFT+DPO 70.6, SFT+GRPO 74.9. 6,000 examples: untrained 54.9, SFT 92.6, SFT+DPO 92.4, SFT+GRPO 92.4.">
+    <div class="legend"><span style="--c:var(--s2)">3,000 training examples</span><span style="--c:var(--s1)">6,000 training examples</span></div>
+    <div class="row"><div class="name">Untrained</div><div class="bars">
+      <div class="bar" title="3k build test: 53.3%"><i style="--c:var(--s2);width:53.3%"></i><b style="left:53.3%">53.3</b></div>
+      <div class="bar" title="6k build test: 54.9%"><i style="--c:var(--s1);width:54.9%"></i><b style="left:54.9%">54.9</b></div></div></div>
+    <div class="row"><div class="name">SFT</div><div class="bars">
+      <div class="bar" title="3k SFT-125: 69.0%"><i style="--c:var(--s2);width:69%"></i><b style="left:69%">69.0</b></div>
+      <div class="bar" title="6k SFT-300: 92.6%"><i style="--c:var(--s1);width:92.6%"></i><b style="left:92.6%">92.6</b></div></div></div>
+    <div class="row"><div class="name">SFT + DPO</div><div class="bars">
+      <div class="bar" title="3k DPO-150: 70.6%"><i style="--c:var(--s2);width:70.6%"></i><b style="left:70.6%">70.6</b></div>
+      <div class="bar" title="6k DPO-50: 92.4%"><i style="--c:var(--s1);width:92.4%"></i><b style="left:92.4%">92.4</b></div></div></div>
+    <div class="row"><div class="name">SFT + GRPO</div><div class="bars">
+      <div class="bar" title="3k GRPO-225: 74.9%"><i style="--c:var(--s2);width:74.9%"></i><b style="left:74.9%">74.9</b></div>
+      <div class="bar" title="6k GRPO-50: 92.4%"><i style="--c:var(--s1);width:92.4%"></i><b style="left:92.4%">92.4</b></div></div></div>
+    <div class="axis"><span></span><div><span>0</span><span>25</span><span>50</span><span>75</span><span>100%</span></div></div>
+  </div>
+  <p class="muted">"Follows every rule", each build on its own test split (3k numbers in the table below). The untrained model scores about the same on both splits (53.3 and 54.9), so the gains are comparable.</p>
   <ul>
-    <li>Full rule compliance goes from 55% to 92%. More training data is the largest single gain: SFT on 6,000 examples adds 37.7 points over the untrained model on its test split, SFT on 3,000 adds 15.7, and the best 3,000-example model with GRPO adds 21.6.</li>
-    <li>On top of the 6k SFT model, neither DPO nor GRPO moves any metric beyond noise (92.4 against 92.6). With 3,000 examples GRPO added about 6 points; with 6,000 the SFT model is consistent enough that in 1,086 of 1,500 prompts all 8 sampled playlists tie, which leaves GRPO little to learn from.</li>
-    <li>Mood fit (83 → 99) and reference overlap (62 → 96) are close to the ceiling. The artist rule is almost all of the remaining failures.</li>
-    <li>Preferred genre is the one metric training does not improve (70.9 untrained, 70.4 for the submitted model). The likely reason is that the reference playlists put mood first, and SFT copies that order. The reference playlists themselves score 71.1% on it: the model already matches them. Using every wished-genre candidate while keeping the rules would allow 80.4%, but only by ignoring mood. Only 68 of the 300 test requests name a genre, so this metric is noisy.</li>
+    <li>Doubling the data added 23.6 points to SFT. The best algorithm on 3k data (GRPO) added 5.9 points over its SFT model.</li>
+    <li>GRPO learns from groups where the 8 sampled playlists get different rewards. After 3k SFT, 1,148 of 1,500 groups had that spread. After 6k SFT, only 414 did, and GRPO no longer moved test scores.</li>
+    <li>The remaining failures are almost all the artist rule: "max 2 per artist" and "follows every rule" are both 92.4.</li>
   </ul>
-  <h3>Preferred-genre reward</h3>
-  <p>The builder takes <code>--genre_weight w</code>: for requests that name a genre, reward = (1 − w) · reward + w · preferred-genre precision. With w=0.2 on the 1,148 groups of the 3k full build, preferred-genre precision on eval_val rises from 59.5 (GRPO-225) to at most 65.0 (steps 500 and 1,050), but the best eval_val score is 88.0 (step 250), below GRPO-225's 88.9, so the run was not used and not scored on eval_test. On the 6k model we sampled the groups again with the genre term (416 of 1,500 kept, against 414 without it: the 8 playlists of a prompt mostly agree on genre too). Its best checkpoint (step 50, eval_val 95.5, preferred genre 66.6 against 65.9) scores 70.7 ± 0.5 on preferred genre on eval_test against 70.4 ± 0.6 for the submitted model, and 91.9 ± 0.4 against 92.4 ± 0.2 on following every rule: no gain beyond noise, so it was not used.</p>
+
+  <h3>Preferred genre: at the ceiling of the labels</h3>
+  <p>Training does not move preferred genre (70.9 untrained, 70.4 submitted). The reference playlists put mood first, and fewer than a third of the candidates (29.6%) carry the wished genre, so the references themselves reach 71.1%. Taking every wished-genre candidate while keeping the rules would reach 80.4%, but only by ignoring mood. Only 68 of 300 test requests name a genre, so this number is noisy.</p>
+  <p>We tried a reward term for it (<code>--genre_weight 0.2</code>: reward = 0.8 · reward + 0.2 · preferred-genre precision). On 3k it raised validation genre precision from 59.5 to at most 65.0, but lowered the overall validation score (88.0 vs 88.9). On 6k its best checkpoint scored 70.7 ± 0.5 on test genre (vs 70.4 ± 0.6) and 91.9 ± 0.4 on all rules (vs 92.4 ± 0.2): no gain beyond noise, so it was not submitted.</p>
+
+  <h3>First runs: 3,000-example build, on its own test split</h3>
+  <div class="scroll"><table>
+    <thead><tr><th>metric</th><th>untrained</th><th>SFT-125</th><th>SFT+DPO-150</th><th>SFT+GRPO-225</th></tr></thead>
+    <tbody>
+      <tr><td>Follows every rule</td><td>53.3 ± 1.0</td><td>69.0 ± 1.2</td><td>70.6 ± 0.8</td><td class="best">74.9 ± 1.6</td></tr>
+      <tr><td>Max 2 songs per artist</td><td>56.7 ± 1.2</td><td>69.9 ± 1.3</td><td>71.2 ± 0.9</td><td class="best">75.7 ± 1.2</td></tr>
+      <tr><td>Avoids the unwanted genre</td><td>95.2 ± 0.2</td><td>98.7 ± 0.4</td><td class="best">99.2 ± 0.2</td><td>98.9 ± 0.4</td></tr>
+      <tr><td>No made-up songs</td><td>98.7 ± 0.4</td><td class="best">100</td><td class="best">100</td><td class="best">100</td></tr>
+      <tr><td>Right mood</td><td>82.8 ± 0.5</td><td>98.7 ± 0.1</td><td class="best">98.8 ± 0.1</td><td>98.1 ± 0.3</td></tr>
+      <tr><td>Matches reference playlist</td><td>60.4 ± 0.3</td><td>88.5 ± 0.5</td><td class="best">88.7 ± 0.1</td><td>88.0 ± 0.4</td></tr>
+      <tr><td>Preferred genre</td><td class="best">67.3 ± 0.2</td><td>63.3 ± 0.3</td><td>62.3 ± 0.3</td><td>62.5 ± 1.1</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="fails">
+  <h2>Where it fails, by mood</h2>
+  <p>"Follows every rule" per requested mood, from the first build (3,000 examples, test split, seed 1). Per-mood numbers for the 6k model were not exported.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>mood</th><th>requests</th><th>untrained</th><th>SFT-125</th><th>GRPO-225</th></tr></thead>
+    <tbody>
+      <tr><td>Romantic</td><td>25</td><td>56.0</td><td>96.0</td><td class="best">100</td></tr>
+      <tr><td>Summer</td><td>16</td><td>75.0</td><td class="best">100</td><td class="best">100</td></tr>
+      <tr><td>Calm</td><td>35</td><td>82.9</td><td>88.6</td><td class="best">94.3</td></tr>
+      <tr><td>Christmas</td><td>21</td><td>66.7</td><td>57.1</td><td class="best">76.2</td></tr>
+      <tr><td>Energetic</td><td>20</td><td>25.0</td><td>60.0</td><td class="best">75.0</td></tr>
+      <tr><td>Kids</td><td>27</td><td>25.9</td><td>59.3</td><td class="best">74.1</td></tr>
+      <tr><td>Epic</td><td>22</td><td>31.8</td><td>50.0</td><td class="best">54.5</td></tr>
+      <tr><td>Happy</td><td>20</td><td class="best">35.0</td><td class="weak">25.0</td><td class="weak">20.0</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted">8 of 14 moods shown; all are in <code>results/*/result.json</code> under <code>by_mood</code>. Groups have 10 to 35 requests, so single rows are noisy.</p>
+  <p>GRPO gained most where SFT was weakest (Christmas, energetic, kids: +15 to +19 points over SFT). "Happy" got worse with training (35 → 20): the model gets the mood right (99.2% mood precision on happy requests) but breaks a rule on 16 of 20 of them. These requests are the clearest target for the next run.</p>
 </section>
 
 <section id="general">
@@ -337,17 +416,28 @@ reward = −1 when the answer is not parseable JSON</code></pre>
 
 <section id="reproduce">
   <h2>Reproduce</h2>
-  <pre><code># score a model (base: no --adapter); 3 seeds, T=0.7
-bash evaluation/run_eval.sh --adapter &lt;adapter dir&gt;
-
-# train, in the Halo image (Halo 1.3.0: public.ecr.aws/whitecircle/halo:hopper-1.3.0, competition commit d182836)
-halo launch sft configs/training/sft-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
+  <p>The judged command, about 20 minutes on one H100 for 3 seeds; it gives the main results table:</p>
+  <pre><code>bash halo-dj/evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k</code></pre>
+  <p>Training, in the Halo image (<code>public.ecr.aws/whitecircle/halo:hopper-1.3.0</code>, competition commit d182836):</p>
+  <pre><code>halo launch sft configs/training/sft-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
 python -m scripts.generation.build_offline_grpo --model &lt;merged SFT&gt; --data &lt;eval_train&gt; --training-data &lt;eval_train&gt; --out offline_grpo.jsonl --k 8
 halo launch grpo/offline configs/training/offline-grpo-qwen3-4b-dj-lora.yaml -n 1 --report_to=none
 
-# or everything on Modal: dj_modal/run_dj.py (baseline, train_sft, select, build_grpo, train_grpo, final_test);
-# the 6k runs: DJ_DATASET=dj6k modal run dj_modal/run_dj.py::&lt;step&gt;, with the 6k data in /dj6k/data on the volume</code></pre>
-  <p class="muted">Seed 42 for training. Code: <a href="https://github.com/gorovuha/halo/tree/work/halo-dj">github.com/gorovuha/halo</a> (branch <code>work</code>, folder <code>halo-dj/</code>). Model: <a href="https://huggingface.co/gorovuha/halo-dj-qwen3-4b">gorovuha/halo-dj-qwen3-4b</a>. Dataset: <a href="https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k">gorovuha/halo-dj-jamendo-6k</a>. The judged command: <code>bash halo-dj/evaluation/run_eval.sh --model gorovuha/halo-dj-qwen3-4b --data_repo gorovuha/halo-dj-jamendo-6k</code> (about 20 minutes on one H100, 3 seeds; it gives the numbers above).</p>
+# or every step on Modal (6k runs):
+DJ_DATASET=dj6k modal run dj_modal/run_dj.py::&lt;baseline|train_sft|select|build_grpo|train_grpo|final_test|general_check&gt;</code></pre>
+  <p class="muted">Code: <a href="https://github.com/gorovuha/halo/tree/work/halo-dj">gorovuha/halo</a> (folder <code>halo-dj/</code>). Model: <a href="https://huggingface.co/gorovuha/halo-dj-qwen3-4b">gorovuha/halo-dj-qwen3-4b</a> (merged bf16). Dataset: <a href="https://huggingface.co/datasets/gorovuha/halo-dj-jamendo-6k">gorovuha/halo-dj-jamendo-6k</a>.</p>
+  <h3>Cost</h3>
+  <p>About 20 H100-hours on Modal for everything, both data builds and the runs we did not use (about $85 at $4.29 per hour).</p>
+</section>
+
+<section id="limits">
+  <h2>Limits</h2>
+  <ul>
+    <li>Reference playlists come from tag rules, not human taste, so "matches reference" measures agreement with the rules, not musical quality. No human listening test was done.</li>
+    <li>The model sees metadata only, not audio, and was tested on English requests and the Jamendo catalogue only.</li>
+    <li>It needs the candidates in the prompt; retrieval is out of scope.</li>
+    <li>About 8% of test playlists still break the artist rule.</li>
+  </ul>
 </section>
 
 <section id="third-party">
