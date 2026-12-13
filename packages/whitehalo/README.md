@@ -2,7 +2,7 @@
 
 Lightweight, zero-torch launcher and agent-native Python SDK for [Halo](https://github.com/whitecircle/halo).
 
-`whitehalo` does **not** install or compile PyTorch, Flash Attention, DeepEP, DeepGEMM, or CUDA kernels on your host. Instead, it manages and launches prebuilt Halo Docker images (`public.ecr.aws/whitecircle/halo`) from the host, and runs Halo directly when it is executed inside a Halo container.
+`whitehalo` does **not** install or compile PyTorch, Flash Attention, DeepEP, DeepGEMM, or CUDA kernels on your host. Instead, it manages and launches prebuilt Halo Docker images (`cr.hf.co/whitecircle/halo`, with `public.ecr.aws/whitecircle/halo` as the fallback) from the host, and runs Halo directly when it is executed inside a Halo container.
 
 ## Install
 

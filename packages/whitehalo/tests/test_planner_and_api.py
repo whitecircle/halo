@@ -683,7 +683,7 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
             )
 
         def inspect_image(self, ref: ImageRef) -> InspectedImage | None:
-            if ref.registry == "public.ecr.aws":
+            if ref.registry == "cr.hf.co":
                 return InspectedImage(
                     image_id="sha256:abc",
                     size_bytes=100,
@@ -714,7 +714,7 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
             )
         )
         assert "--runtime" in dry_plan.argv and "nvidia" in dry_plan.argv
-        assert dry_plan.image is not None and dry_plan.image.registry == "public.ecr.aws"
+        assert dry_plan.image is not None and dry_plan.image.registry == "cr.hf.co"
         assert not any(w.startswith("Dry run without") for w in dry_plan.warnings)
 
     # Defect 9: failing nvidia-smi marks doctor NOT ready (ExitCode 13); low disk + missing image fails (ExitCode 21)
@@ -780,7 +780,7 @@ def test_review_defects_cpu_only_numa_mounts_redaction_dry_run_and_exit_codes(
             driver_major=580,
         )
         monkeypatch.setattr(api_mod, "probe_gpus", lambda: GpuProbeResult(devices=(b300, h200), nvidia_smi_found=True))
-        custom_img = ImageRef.parse("public.ecr.aws/whitecircle/halo:blackwell-1.3.0rc2")
+        custom_img = ImageRef.parse("cr.hf.co/whitecircle/halo:blackwell-1.3.0rc2")
         with HaloClient(
             mode=ExecutionMode.DOCKER, cwd=tmp_path, docker_client=_SysboxFakeClient(free_bytes=200 * 1024**3)
         ) as mixed_client:
