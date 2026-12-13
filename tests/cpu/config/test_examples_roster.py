@@ -198,6 +198,8 @@ def build_parallelism_config(config: Path, *, train_batch: int | None = None):
     ``parallelism_config_from_args``, its training arguments declaring the token budget. The world-size seams are the
     three ``halo.runtime.ranks`` readers, since a CPU tier has no launcher. ``train_batch`` overrides the batch."""
     script = script_for(config)
+    if script == "weight_edit.py":
+        pytest.skip("weight edit parses no axis sizes and runs on one process")
     parsed = parser_for(script).parse_yaml_file(str(config))
     if train_batch is not None:
         training_arguments(parsed).per_device_train_batch_size = train_batch
@@ -570,6 +572,8 @@ def test_example_balancing_mode_matches_the_family_export_contract(subtests):
     own ``model_type``."""
     for config in _EXAMPLES:
         with subtests.test(example_id(config)):
+            if script_for(config) == "weight_edit.py":
+                continue
             parsed = parser_for(script_for(config)).parse_yaml_file(str(config))
             mode = parsed_field(parsed, "moe_balancing")
             if mode not in BIAS_UPDATE_MODES:

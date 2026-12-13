@@ -17,17 +17,20 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 - `conversations`: a non-empty list of `{"prompt": str, "completion": str}` dicts. The constructor tokenizes each
   once: the prompt with the tokenizer's special tokens, the completion without, joined in that order. A prompt or
   completion with no tokens raises.
-- `steps` (20), `sigma` (1e-3) and `seed` (0): the number of steps, the noise's standard deviation and the run seed.
+- `steps`, `sigma` and `seed`: the number of steps, the noise's standard deviation and the run seed.
   A seed outside `[0, 2**32)` raises, since it fills the high half of each step's 64-bit generator seed.
+  The YAML defaults are on [WeightEditConfig](configuration-reference.md#weighteditconfig).
+- `output_dir`: where the adapter and `weight_edit_state.json` are written. Omitted, a run writes nothing.
 
 ## One step
 
 1. `build_perturbation(step)` draws one tensor of standard deviation `sigma` per B matrix from a CPU
    `torch.Generator` seeded with `(seed << 32) + step`, so a step replays exactly from its seed.
 2. `train()` clones the B matrices, and `apply_edit` adds the noise to them in place under `torch.no_grad()`.
-3. `resolve_reward()` scores the current weights: one no-grad forward per conversation, and the mean
-   log-probability of every completion token given the tokens before it, pooled over all conversations' completion
-   tokens. `train()` puts the model in eval mode first, so dropout cannot score the same weights two ways.
+3. `resolve_reward()` scores the current weights in one no-grad forward. Rows are padded to the longest.
+   Pad positions are 0 in the attention mask and are left out of the mean. The mean is the token-weighted
+   mean of every completion token's log-probability, not the mean of the per-row means. `train()` puts the
+   model in eval mode first, so dropout cannot score the same weights two ways.
 4. The noise stays if the score after is strictly higher than the score before. Otherwise the saved clones are
    copied back. Copying restores the weights bit for bit, while subtracting the noise rounds away from them. The
    keep-if-not-worse rule, `after >= before`, would also keep an edit the score cannot see.
@@ -44,30 +47,45 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 It returns `{start_score, final_score, kept, steps, history}`, where each `history` entry holds `step`, `seed`,
 `before`, `after`, `kept` and `seconds`.
 
+When `output_dir` is set and the model has `save_pretrained`, a kept step and the end of `train()` call that
+method, then write `weight_edit_state.json` in the same directory. The JSON is written last and holds the next
+step, the seed, sigma and the score. A module without `save_pretrained` writes nothing. The trainer does not
+call `save_model`.
+
+## Resume
+
+`train(resume_from_checkpoint=directory)` reads `weight_edit_state.json`, leaves the loaded B matrices in place
+and draws the next step from that file's next step on the same seed. There is no optimizer state. The saved
+seed and sigma have to match the trainer. `resume_from_checkpoint=True` stays refused. A directory without the
+JSON raises, and so does a JSON whose `adapter_model.safetensors` is missing.
+
 ## Refusals
 
-`train()` raises on a `resume_from_checkpoint` or any other argument, on a process group of more than one rank,
-and on a non-finite score. It never calls the stock training loop.
+`train()` raises on `resume_from_checkpoint=True`, on any other argument, on a process group of more than one
+rank, and on a non-finite score. It never calls the stock training loop.
 
 ## Tests
 
 `tests/cpu/trainers/test_weight_edit_trainer.py` builds a two-layer random Qwen3 from a config, wraps it with
 LoRA, gives it a word-level tokenizer and sets the B matrices to nonzero values. It checks that the score equals
 the completions' mean log-probability from the model's own masked loss, that it changes when the weights do, that a
-real run's kept scores only climb and its final score is that of its final weights, that under a score that never
+real run's kept scores only climb and its final score is that of its final weights, that a batched score matches
+the token-weighted mean of one row at a time, that a saved adapter reloads with `torch.equal` on every B matrix,
+that a resume continues the same seed stream and matches one uninterrupted run, that under a score that never
 rises every B matrix ends equal to its start with `torch.equal`, that an undo restores the last kept edit rather
 than the start, that each score after the first sees moved weights, that a step's noise replays from its seed, that
 subtracting the noise would not restore these weights, that a rising score keeps every edit, and that each refusal
-raises.
+raises. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis size fails parsing and that world size
+2 raises before a process group exists.
+
+The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts), with an example under
+`examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## Out of scope
 
-- Saving the edited adapters, a held-out set, resume, a config class, a launch script and an example YAML.
+- A held-out set.
 - Distributed runs: no `torchrun`, no FSDP2, EP, TP, CP or PP, and no collective.
 - The stock `Trainer` constructor and training arguments.
 
-## Version three
-
-V3 keeps this hill climb, proves the loop on stand-in tensors, then runs a real model and writes an adapter a later
-run can load. The work, the verdict on each item in the out-of-scope list, and the choices still open are in
-[Weight-edit V3 scope](weight-edit-v3-scope.md).
+The closed choices for the rows, the B matrices and the constructor are in
+[Weight-edit scope](weight-edit-v3-scope.md#decisions).

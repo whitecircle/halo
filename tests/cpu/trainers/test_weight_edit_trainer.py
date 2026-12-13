@@ -1,19 +1,23 @@
-"""The weight-edit trainer: seeded nudges on every LoRA B matrix, kept only when the completions' log-probability rises.
+"""The weight-edit trainer: seeded nudges on every LoRA B matrix, kept only when the score rises.
 
 A nudge the score does not favor has to be undone bit for bit, and the stock loop never runs.
+Scripted scores use a stand-in module; a real log-probability stays on the tiny Qwen3 model.
 """
 
 import itertools
+import json
 import math
+from pathlib import Path
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
+from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, Qwen3Config
 
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.weight_edit import trainer as weight_edit
-from halo.trainers.weight_edit.trainer import WeightEditTrainer
+from halo.trainers.weight_edit.trainer import ADAPTER_FILENAME, STATE_FILENAME, WeightEditTrainer
 from tests.common.tiny_models import word_level_tokenizer
 
 _STEPS = 4
@@ -24,12 +28,61 @@ _CONVERSATIONS = [
 _WORDS = sorted({word for row in _CONVERSATIONS for text in row.values() for word in text.split()})
 
 
-@pytest.fixture
-def trainer(monkeypatch):
+class _LoraBStandIn(torch.nn.Module):
+    """Four LoRA B matrices on CPU, named like ``lora_B.default.weight``."""
+
+    def __init__(self, dtype=torch.float32):
+        super().__init__()
+        self.lora_B = torch.nn.ModuleDict(
+            {
+                name: torch.nn.ParameterDict({"weight": torch.nn.Parameter(torch.empty(8, 32, dtype=dtype))})
+                for name in ("default", "q", "v", "o")
+            }
+        )
+
+    def save_pretrained(self, directory):
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        save_file({name: param.detach().cpu() for name, param in self.named_parameters()}, path / ADAPTER_FILENAME)
+
+
+def _block_stock_train(monkeypatch):
     def stock_train(*args, **kwargs):
         raise AssertionError("the stock training loop ran")
 
     monkeypatch.setattr(CheckpointingMixin, "train", stock_train)
+
+
+def _snapshot(trainer):
+    return {name: param.detach().clone() for name, param in trainer.lora_b.items()}
+
+
+def _unchanged(trainer, start):
+    return all(torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
+
+
+class _ScriptedWeightEdit(WeightEditTrainer):
+    """Returns the next scripted score and records the B matrices it scored."""
+
+    def __init__(self, scores, **kwargs):
+        super().__init__(**kwargs)
+        self._scores = iter(scores)
+        self.weights_at_score = []
+
+    def resolve_reward(self):
+        self.weights_at_score.append(_snapshot(self))
+        return next(self._scores)
+
+
+def _scripted(stand_in, scores, **overrides):
+    kwargs = {"model": stand_in.model, "steps": stand_in.steps, "sigma": stand_in.sigma, "seed": stand_in.seed}
+    kwargs.update(overrides)
+    return _ScriptedWeightEdit(scores, **kwargs)
+
+
+@pytest.fixture
+def trainer(monkeypatch):
+    _block_stock_train(monkeypatch)
     torch.manual_seed(0)
     config = Qwen3Config(
         hidden_size=32,
@@ -46,28 +99,32 @@ def trainer(monkeypatch):
     trainer = WeightEditTrainer(
         model=model, processing_class=word_level_tokenizer(_WORDS), conversations=_CONVERSATIONS, steps=_STEPS
     )
-    # Nonzero B, so an undo that subtracts the nudge rounds away from the start.
+    # PEFT zeros LoRA B; the climbing run nudges a nonzero draw.
     with torch.no_grad():
         for param in trainer.lora_b.values():
             param.normal_()
     return trainer
 
 
-def _snapshot(trainer):
-    return {name: param.detach().clone() for name, param in trainer.lora_b.items()}
-
-
-def _unchanged(trainer, start):
-    return all(torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
+@pytest.fixture
+def stand_in(monkeypatch):
+    _block_stock_train(monkeypatch)
+    torch.manual_seed(0)
+    module = _LoraBStandIn()
+    # Nonzero B, so an undo that subtracts the nudge rounds away from the start.
+    with torch.no_grad():
+        for param in module.parameters():
+            param.normal_()
+    return WeightEditTrainer(model=module, steps=_STEPS)
 
 
 def test_the_trainer_refuses_the_gradient_loop():
     assert WeightEditTrainer.SKIPS_GRADIENT_UPDATE is True
 
 
-def test_a_score_that_never_rises_undoes_every_nudge_bit_for_bit(trainer, monkeypatch):
+def test_a_score_that_never_rises_undoes_every_nudge_bit_for_bit(stand_in):
+    trainer = _scripted(stand_in, itertools.repeat(0.0))
     start = _snapshot(trainer)
-    monkeypatch.setattr(trainer, "resolve_reward", lambda: 0.0)
 
     result = trainer.train()
 
@@ -82,36 +139,40 @@ def test_a_score_that_never_rises_undoes_every_nudge_bit_for_bit(trainer, monkey
     )
 
 
-def test_an_undo_by_subtraction_would_not_restore_the_start(trainer):
-    perturbation = trainer.build_perturbation(1)
+def test_an_undo_by_subtraction_would_not_restore_the_start(stand_in):
+    perturbation = stand_in.build_perturbation(1)
 
     assert any(
         not torch.equal((param + perturbation[name]) - perturbation[name], param)
-        for name, param in trainer.lora_b.items()
+        for name, param in stand_in.lora_b.items()
     )
 
 
-def test_every_step_scores_a_landed_nudge(trainer, monkeypatch):
+def test_every_step_scores_a_landed_nudge(stand_in):
+    trainer = _scripted(stand_in, itertools.repeat(0.0))
     start = _snapshot(trainer)
-    moved = []
-
-    def record():
-        moved.append(not _unchanged(trainer, start))
-        return 0.0
-
-    monkeypatch.setattr(trainer, "resolve_reward", record)
     trainer.train()
+    moved = [not all(torch.equal(shot[name], start[name]) for name in start) for shot in trainer.weights_at_score]
 
     assert moved == [False] + [True] * _STEPS
 
 
-def test_a_step_replays_its_noise(trainer):
-    first, again, second = trainer.build_perturbation(1), trainer.build_perturbation(1), trainer.build_perturbation(2)
+def test_a_step_replays_its_noise(stand_in):
+    first, again, second = (
+        stand_in.build_perturbation(1),
+        stand_in.build_perturbation(1),
+        stand_in.build_perturbation(2),
+    )
 
-    assert first.keys() == trainer.lora_b.keys()
+    assert first.keys() == stand_in.lora_b.keys()
     assert all(torch.equal(first[name], again[name]) for name in first)
     assert all(not torch.equal(first[name], second[name]) for name in first)
-    assert all(noise.abs().max() > 0 and noise.std() < 10 * trainer.sigma for noise in first.values())
+    assert all(noise.abs().max() > 0 and noise.std() < 10 * stand_in.sigma for noise in first.values())
+
+
+def test_resolve_reward_raises_when_no_conversation_was_tokenized(stand_in):
+    with pytest.raises(RuntimeError, match="tokenized"):
+        stand_in.resolve_reward()
 
 
 def test_the_score_is_the_completions_mean_log_probability(trainer):
@@ -150,10 +211,9 @@ def test_a_real_run_only_climbs_and_ends_on_its_final_weights_score(trainer):
     assert result["final_score"] == kept_scores[-1] == trainer.resolve_reward()
 
 
-def test_a_rising_score_keeps_every_nudge(trainer, monkeypatch):
+def test_a_rising_score_keeps_every_nudge(stand_in):
+    trainer = _scripted(stand_in, itertools.count())
     start = _snapshot(trainer)
-    scores = itertools.count()
-    monkeypatch.setattr(trainer, "resolve_reward", lambda: float(next(scores)))
 
     result = trainer.train()
 
@@ -162,20 +222,12 @@ def test_a_rising_score_keeps_every_nudge(trainer, monkeypatch):
     assert all(not torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
 
 
-def test_an_undo_restores_the_last_kept_nudge_not_the_start(trainer, monkeypatch):
+def test_an_undo_restores_the_last_kept_nudge_not_the_start(stand_in):
+    trainer = _scripted(stand_in, (0.0, 1.0, 0.5), steps=2)
     start = _snapshot(trainer)
-    scored = []
-    scores = iter([0.0, 1.0, 0.5])
-
-    def record():
-        scored.append(_snapshot(trainer))
-        return next(scores)
-
-    monkeypatch.setattr(trainer, "resolve_reward", record)
-    trainer.steps = 2
     result = trainer.train()
 
-    after_keep, during_undone = scored[1], scored[2]
+    after_keep, during_undone = trainer.weights_at_score[1], trainer.weights_at_score[2]
     assert [entry["kept"] for entry in result["history"]] == [True, False]
     assert result["final_score"] == 1.0
     assert not _unchanged(trainer, start)
@@ -183,43 +235,66 @@ def test_an_undo_restores_the_last_kept_nudge_not_the_start(trainer, monkeypatch
     assert _unchanged(trainer, after_keep)
 
 
+def test_bf16_noise_that_rounds_to_nothing_is_not_kept(monkeypatch):
+    _block_stock_train(monkeypatch)
+    module = _LoraBStandIn(torch.bfloat16)
+    # The bf16 gap here is far wider than the default sigma, so every nudge rounds away.
+    with torch.no_grad():
+        for param in module.parameters():
+            param.fill_(2.0**120)
+    trainer = _ScriptedWeightEdit((0.0, 0.0), model=module, steps=1)
+    start = _snapshot(trainer)
+    perturbation = trainer.build_perturbation(1)
+
+    assert all(param.dtype == torch.bfloat16 for param in trainer.lora_b.values())
+    assert all(noise.abs().max() > 0 for noise in perturbation.values())
+    assert all(torch.equal(param + perturbation[name], param) for name, param in trainer.lora_b.items())
+
+    result = trainer.train()
+
+    assert [entry["kept"] for entry in result["history"]] == [False]
+    assert _unchanged(trainer, start)
+
+
 @pytest.mark.parametrize(
     "call",
-    [lambda t: t.train("checkpoint-10"), lambda t: t.train(None, "extra"), lambda t: t.train(trial=None)],
-    ids=["resume", "positional", "keyword"],
+    [
+        lambda t: t.train(resume_from_checkpoint=True),
+        lambda t: t.train(None, "extra"),
+        lambda t: t.train(trial=None),
+    ],
+    ids=["resume-true", "positional", "keyword"],
 )
-def test_train_refuses_an_argument_it_would_ignore(trainer, call):
+def test_train_refuses_an_argument_it_would_ignore(stand_in, call):
     with pytest.raises(NotImplementedError, match="takes no arguments"):
-        call(trainer)
+        call(stand_in)
 
 
-def test_a_non_finite_score_raises(trainer, monkeypatch):
-    monkeypatch.setattr(trainer, "resolve_reward", lambda: math.nan)
+def test_a_non_finite_score_raises(stand_in):
+    trainer = _scripted(stand_in, (math.nan,))
 
     with pytest.raises(RuntimeError, match="non-finite"):
         trainer.train()
 
 
-def test_a_multi_rank_run_raises(trainer, monkeypatch):
+def test_a_multi_rank_run_raises(stand_in, monkeypatch):
     monkeypatch.setattr(weight_edit, "is_multi_rank_run", lambda: True)
 
     with pytest.raises(RuntimeError, match="one process"):
-        trainer.train()
+        stand_in.train()
 
 
-def test_the_constructor_refuses_unknown_arguments(trainer):
+def test_the_constructor_refuses_unknown_arguments(stand_in):
     with pytest.raises(NotImplementedError, match="keywords"):
-        WeightEditTrainer(trainer.model, conversations=[])
+        WeightEditTrainer(stand_in.model, conversations=[])
     with pytest.raises(NotImplementedError, match="keywords"):
-        WeightEditTrainer(model=trainer.model, conversations=[], args=None)
+        WeightEditTrainer(model=stand_in.model, conversations=[], args=None)
 
 
 @pytest.mark.parametrize("seed", [-1, 2**32], ids=["negative", "past-32-bits"])
-def test_the_constructor_refuses_a_seed_torch_cannot_take(trainer, seed):
+def test_the_constructor_refuses_a_seed_torch_cannot_take(stand_in, seed):
     with pytest.raises(ValueError, match="seed"):
-        WeightEditTrainer(
-            model=trainer.model, processing_class=trainer.processing_class, conversations=_CONVERSATIONS, seed=seed
-        )
+        WeightEditTrainer(model=stand_in.model, seed=seed)
 
 
 @pytest.mark.parametrize(
@@ -231,9 +306,135 @@ def test_the_constructor_refuses_a_seed_torch_cannot_take(trainer, seed):
     ],
     ids=["no-tokenizer", "no-conversations", "empty-completion"],
 )
-def test_the_constructor_refuses_what_it_cannot_score(trainer, drop, conversations, match):
-    kwargs = {"model": trainer.model, "processing_class": trainer.processing_class, "conversations": conversations}
+def test_the_constructor_refuses_what_it_cannot_score(stand_in, drop, conversations, match):
+    kwargs = {
+        "model": stand_in.model,
+        "processing_class": word_level_tokenizer(_WORDS),
+        "conversations": conversations,
+    }
     kwargs.pop(drop, None)
 
     with pytest.raises(ValueError, match=match):
         WeightEditTrainer(**kwargs)
+
+
+def test_the_batched_score_is_the_token_weighted_mean(trainer):
+    """Two conversations of different lengths. A mean of per-row means, or a pad token in the mean, disagrees."""
+    lengths = [row.numel() - prompt_length for row, prompt_length in trainer.scored_rows]
+    assert len(lengths) >= 2 and min(lengths) != max(lengths)
+    saved = list(trainer.scored_rows)
+    means = []
+    for row in saved:
+        trainer.scored_rows = [row]
+        means.append(trainer.resolve_reward())
+    trainer.scored_rows = saved
+    weighted = sum(mean * length for mean, length in zip(means, lengths, strict=True)) / sum(lengths)
+    assert weighted != pytest.approx(sum(means) / len(means))
+
+    masks = []
+    inner = trainer.model.forward
+
+    def forward(*args, **kwargs):
+        masks.append(kwargs.get("attention_mask"))
+        return inner(*args, **kwargs)
+
+    trainer.model.forward = forward
+    try:
+        batched = trainer.resolve_reward()
+    finally:
+        trainer.model.forward = inner
+
+    assert len(masks) == 1 and masks[0] is not None and int((masks[0] == 0).sum()) > 0
+    assert batched == pytest.approx(weighted)
+
+
+def test_a_saved_adapter_reloads_the_same_b_matrices(trainer, tmp_path):
+    trainer.output_dir = str(tmp_path)
+    trainer.sigma = 0.5
+    trainer.steps = 2
+
+    result = trainer.train()
+
+    state_path = tmp_path / STATE_FILENAME
+    adapter_path = tmp_path / ADAPTER_FILENAME
+    assert adapter_path.is_file() and state_path.is_file()
+    state = json.loads(state_path.read_text())
+    assert state == {
+        "next_step": 3,
+        "seed": trainer.seed,
+        "sigma": trainer.sigma,
+        "score": result["final_score"],
+    }
+    base = AutoModelForCausalLM.from_config(trainer.model.config)
+    loaded = PeftModel.from_pretrained(base, tmp_path)
+    loaded_b = {name: param for name, param in loaded.named_parameters() if "lora_B" in name}
+    assert loaded_b.keys() == trainer.lora_b.keys()
+    assert all(torch.equal(param, loaded_b[name]) for name, param in trainer.lora_b.items())
+
+
+def test_resume_refuses_a_state_file_without_the_adapter(trainer, tmp_path):
+    trainer.output_dir = str(tmp_path)
+    trainer.steps = 1
+    trainer.train()
+    (tmp_path / ADAPTER_FILENAME).unlink()
+
+    with pytest.raises(FileNotFoundError, match=ADAPTER_FILENAME):
+        trainer.train(resume_from_checkpoint=str(tmp_path))
+
+
+def test_resume_refuses_a_directory_without_the_state_file(stand_in, tmp_path):
+    with pytest.raises(FileNotFoundError, match=STATE_FILENAME):
+        stand_in.train(resume_from_checkpoint=str(tmp_path))
+
+
+def _copy_weights(source, destination):
+    with torch.no_grad():
+        for name, param in destination.named_parameters():
+            param.copy_(source[name])
+
+
+def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_path):
+    _block_stock_train(monkeypatch)
+    torch.manual_seed(0)
+    origin = _LoraBStandIn()
+    with torch.no_grad():
+        for param in origin.parameters():
+            param.normal_()
+    initial = {name: param.detach().clone() for name, param in origin.named_parameters()}
+    scores = [0.0, 1.0, 0.0, 2.0, 3.0]
+
+    def module():
+        made = _LoraBStandIn()
+        _copy_weights(initial, made)
+        return made
+
+    first = _ScriptedWeightEdit(scores[:3], model=module(), steps=2, output_dir=str(tmp_path))
+    first.train()
+    state = json.loads((tmp_path / STATE_FILENAME).read_text())
+    assert state["next_step"] == 3 and state["score"] == 1.0
+
+    resumed_module = module()
+    _copy_weights(load_file(tmp_path / ADAPTER_FILENAME), resumed_module)
+
+    class _Drawn(_ScriptedWeightEdit):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.drawn = []
+
+        def build_perturbation(self, step):
+            noise = super().build_perturbation(step)
+            self.drawn.append((step, {name: tensor.clone() for name, tensor in noise.items()}))
+            return noise
+
+    resumed = _Drawn(scores[3:], model=resumed_module, steps=4, output_dir=str(tmp_path))
+    resumed.build_perturbation(3)
+    (_step, reference) = resumed.drawn[0]
+    resumed.drawn.clear()
+    resumed.train(resume_from_checkpoint=str(tmp_path))
+    step, noise = resumed.drawn[0]
+    assert step == 3
+    assert all(torch.equal(noise[name], reference[name]) for name in reference)
+
+    uninterrupted = _ScriptedWeightEdit(scores, model=module(), steps=4)
+    uninterrupted.train()
+    assert all(torch.equal(resumed.lora_b[name], uninterrupted.lora_b[name]) for name in resumed.lora_b)

@@ -188,7 +188,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 
 ## Trainer-to-config quick reference
 
-Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). All configs also accept standard `TrainingArguments` fields. Every script also parses `ModelArguments` and `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs), and all of a script's dataclasses draw from the one YAML. `ModelArguments` (`halo/configs/script_arguments.py`) is TRL's `ModelConfig` plus `trust_remote_code`, which TRL keeps on its trainer configs. It carries `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)), and keeps a one-entry `lora_target_modules` list a list where TRL would collapse it to a regex string.
+Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). Every config but [WeightEditConfig](#weighteditconfig) also accepts standard `TrainingArguments` fields. Every script parses `ModelArguments`. Every script but `scripts/training/weight_edit.py` also parses `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs). All of a script's dataclasses draw from the one YAML. `ModelArguments` (`halo/configs/script_arguments.py`) is TRL's `ModelConfig` plus `trust_remote_code`, which TRL keeps on its trainer configs. It carries `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)), and keeps a one-entry `lora_target_modules` list a list where TRL would collapse it to a regex string.
 
 | Trainer | Config Class | Script Arguments | Source |
 |---------|-------------|-----------------|--------|
@@ -205,8 +205,9 @@ Each trainer combines a **trainer config** (hyperparameters) with **script argum
 | `DistributedTeacherDistillationTrainer` | [TeacherDistillationConfig](#teacherdistillationconfig) | [TeacherDistillScriptArguments](#teacherdistillscriptarguments) | `distillation/teacher_distill.py` |
 | `DistributedSelfDistillationTrainer` (offline SDPG) | [SFTConfig](#trl-trainer-configs) (TRL) | [SelfDistillScriptArguments](#selfdistillscriptarguments) | `distillation/self_distill.py` |
 | `EmbeddingTrainer` | [EmbeddingConfig](#embeddingconfig) (extends `SentenceTransformerTrainingArguments`) | [EmbeddingScriptArguments](#other-script-arguments) | `embedding.py` |
+| `WeightEditTrainer` | [WeightEditConfig](#weighteditconfig) | [WeightEditScriptArguments](#weighteditscriptarguments) | `weight_edit.py` |
 
-All distributed trainers parse the [ParallelismConfig](#parallelismconfig) parameters, in the YAML or on the CLI. A trainer refuses, before any model loads, what it does not support: a `context_parallel_size` or `pipeline_parallel_size` above 1 where its class does not declare that axis, the `lowp_*` knobs outside SFT and teacher distillation, and `init_from_scratch` outside SFT.
+Every trainer but weight edit parses the [ParallelismConfig](#parallelismconfig) parameters, in the YAML or on the CLI. A trainer refuses, before any model loads, what it does not support: a `context_parallel_size` or `pipeline_parallel_size` above 1 where its class does not declare that axis, the `lowp_*` knobs outside SFT and teacher distillation, and `init_from_scratch` outside SFT. An axis size on a weight-edit config is an unknown key and the parse fails. The run is one process.
 
 ## TRL trainer configs
 
@@ -475,6 +476,26 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `batch_sampler` | `str` | `"batch_sampler"` | `batch_sampler`, `no_duplicates`, `no_duplicates_hashed` or `group_by_label` ([Embedding](../training-methods/embedding.md#configuration)). |
 | `dataloader_drop_last` | `bool` | `False` | Forced `True` by sentence-transformers on any multi-process launch ([Embedding](../training-methods/embedding.md#configuration)). |
 
+## WeightEditConfig
+
+`WeightEditTrainer`, one process. **Source:** `halo/configs/weight_edit.py`. The script also parses `ModelArguments` and no axis sizes. `dtype` left at its `ModelArguments` default loads in that dtype; the example sets `bfloat16`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `steps` | `int` | `20` | Nudge-score-keep steps, an integer `>= 1`. |
+| `sigma` | `float` | `1e-3` | Standard deviation of the Gaussian nudge on each LoRA B matrix, finite and `> 0`. |
+| `seed` | `int` | `0` | Run seed, an integer in `[0, 2**32)`. Each step draws from `(seed << 32) + step`. |
+| `output_dir` | `str` | `checkpoints/weight-edit` | Directory the adapter and `weight_edit_state.json` are written to. |
+| `resume_from_checkpoint` | `str \| None` | `None` | A saved weight-edit directory. `true` is refused: there is no search for a newest checkpoint. |
+
+### WeightEditScriptArguments
+
+**Source:** `halo/configs/weight_edit.py`. It does not extend `CommonScriptArguments`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `dataset` | `str` | required | JSONL file of objects with non-empty string `prompt` and `completion` fields, one object per line. |
+
 ## EnvironmentConfig
 
 Environment selection, reward terms and turn budget for Async GRPO with Environments. **Source:** `halo/configs/grpo_environmental.py`
@@ -727,7 +748,7 @@ These extend `CommonScriptArguments` with minimal additions:
 
 ## YAML shape
 
-A config is the method's fields plus any `TrainingArguments` field. `bf16: true`,
+A config is the method's fields plus any `TrainingArguments` field, except a weight-edit config, which is only [WeightEditConfig](#weighteditconfig), [WeightEditScriptArguments](#weighteditscriptarguments) and `ModelArguments`. `bf16: true`,
 `use_liger_kernel: true`, `logging_nan_inf_filter: false` and, with pinned batches,
 `accelerator_config.non_blocking: true` are toolkit defaults and need not be written.
 

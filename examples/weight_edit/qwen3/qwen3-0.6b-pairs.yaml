@@ -1,0 +1,14 @@
+# Weight edit — Qwen3-0.6B LoRA on one process. The rows are prompt and completion pairs in pairs.jsonl.
+# Launch: halo launch weight-edit examples/weight_edit/qwen3/qwen3-0.6b-pairs.yaml
+
+model_name_or_path: Qwen/Qwen3-0.6B
+dtype: bfloat16
+dataset: examples/weight_edit/qwen3/pairs.jsonl
+use_peft: true
+lora_r: 8
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- v_proj
+sigma: 0.01
+output_dir: checkpoints/weight-edit-qwen3-0.6b

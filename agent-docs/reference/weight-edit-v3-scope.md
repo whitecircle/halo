@@ -82,7 +82,7 @@ Sensitive: none. The trainer edits are the earlier items.
 
 ## Verdicts
 
-The list is the current out-of-scope list on [Weight-Edit Trainer](weight-edit-design.md). The train, resume and load rule puts saving, resume and the launch path in V3. A run that changes weights and writes nothing leaves nothing to load.
+Held-out evaluation, distributed runs and the stock Trainer constructor stay deferred. [Weight-Edit Trainer](weight-edit-design.md) lists them under out of scope. Saving, resume and the launch path are in. A run that changes weights and writes nothing leaves nothing to load.
 
 | Item | Verdict | Reason |
 | --- | --- | --- |
