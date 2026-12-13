@@ -29,9 +29,9 @@ Three init settings differ from Ray's defaults:
 
 - **No idle-worker prestart**: the rank starts or joins Ray through `ensure_ray_initialized`, which sets
   `RAY_prestart_worker_first_driver=0` for that `ray.init` call unless the variable is exported, so an instance the
-  rank starts runs one worker per actor and no idle ones. A raylet reads the setting from its own environment as it starts, so
-  like the dashboard setting it governs only the instances `ray.init` starts. [Multi-node](#multi-node) gives what the
-  prestart costs and the export a `ray start` raylet needs.
+  rank starts runs one worker per actor and no idle ones. A raylet reads the setting from its own environment as it
+  starts, so like the dashboard setting it governs only the instances `ray.init` starts. [Multi-node](#multi-node)
+  gives what the prestart costs and the export a `ray start` raylet needs.
 
 - **Temp-dir fallback**: Ray's object-store socket is an AF_UNIX path with a cap of about 107 bytes, so when
   Ray's temp root (`RAY_TMPDIR`, else `TMPDIR`) is longer than 40 characters, Ray gets a short link
