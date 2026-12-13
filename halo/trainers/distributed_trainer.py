@@ -6,6 +6,7 @@ from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+from torch.distributed.tensor import DTensor
 
 from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -46,10 +47,11 @@ from halo.models.introspection.config_access import (
     set_config_field_run_scoped,
     snapshot_config_fields,
 )
-from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.context_window import bounded_row_length, row_length_field
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -199,6 +201,8 @@ class DistributedTrainerMixin(
     # CP and PP are declare-to-enable: both fail silently on a loss nobody verified under them.
     SUPPORTS_CP: ClassVar[bool] = False
     SUPPORTS_HYBRID_CP: ClassVar[bool] = False
+    SUPPORTS_TP_LORA: ClassVar[bool] = False
+    _native_tp_lora: bool = False
     # Why this trainer refuses PP; None admits it.
     PP_REFUSAL: ClassVar[str | None] = (
         "a pipeline stage holds only a contiguous subset of the layers, so this trainer's "
@@ -227,6 +231,17 @@ class DistributedTrainerMixin(
         """The longest row one forward carries as the config bounds it, or ``None`` where it does not (the model's
         context window then bounds it); ``sources`` are further objects that carry the bound."""
         return bounded_row_length(training_config, *sources)
+
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        """The config field :meth:`declared_row_length` reads, as a refusal names it."""
+        return row_length_field(training_config, *sources)
+
+    @classmethod
+    def uncounted_row_tokens(cls, training_config, *sources) -> str | None:
+        """What a forward's rows carry past ``declared_row_length``, or None. A backend whose buffers cannot grow
+        refuses a run with any."""
+        return None
 
     @classmethod
     def reject_undeclared_axes(cls, *, cp_size: int, pp_size: int) -> None:
@@ -386,9 +401,11 @@ class DistributedTrainerMixin(
         # scaffold needs it for the bucketed grad sweeps (TP replicated, QLoRA) over groups spanning OS nodes.
         agree_rank_uniform_env()
 
-        # Before any wrapping: adapters sit outside the TP graph and would train rank-inconsistently.
+        # Validate the live adapter layout before any wrapping changes its parameter geometry.
         if config.is_tp_mode:
-            reject_lora_under_tp(self._top_level_model())
+            model = self._top_level_model()
+            reject_lora_under_tp(model, config, supports_tp_lora=vars(type(self)).get("SUPPORTS_TP_LORA", False))
+            self._native_tp_lora = find_peft_model(model) is not None
         if (peft_model := find_peft_model(self.model)) is not None:
             apply_expert_lora_trainability(peft_model)
             if self._find_cp_wrapper() is not None:
@@ -668,6 +685,8 @@ class DistributedTrainerMixin(
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
 
     def create_optimizer(self, model=None):  # base Trainer passes it; the mixin builds from self
+        if self._native_tp_lora and getattr(self, "optimizer_cls_and_kwargs", None) is not None:
+            raise ValueError("Native TP LoRA requires an optimizer selected through args.optim.")
         if self.optimizer is None:
             # An evaluate() before train() leaves FSDP2 modules gathered (reshard_after_forward=False), and param
             # groups built over their transient unsharded params update orphans the next unshard discards.
@@ -679,6 +698,7 @@ class DistributedTrainerMixin(
                 bf16_optimizer=self._bf16_optimizer,
                 config=self.parallelism_config,
                 has_ep_layers=bool(self._ep_layers()),
+                mixed_tp_lora=self._native_tp_lora,
                 get_optimizer_cls_and_kwargs=self.get_optimizer_cls_and_kwargs,
             )
             if self.optimizer is None:
@@ -686,6 +706,19 @@ class DistributedTrainerMixin(
                     optim_name(self.args.optim), self.parallelism_config, getattr(self.model, "config", None)
                 )
                 super().create_optimizer()
+
+        if self._native_tp_lora:
+            for group in self.optimizer.param_groups:
+                mixed = len({isinstance(param, DTensor) for param in group["params"]}) > 1
+                if (
+                    mixed
+                    and not isinstance(self.optimizer, AdamWBF16)
+                    and (group.get("foreach") is not False or group.get("fused") is not False)
+                ):
+                    raise ValueError(
+                        "Native TP LoRA needs separate DTensor and plain optimizer groups, or an explicit "
+                        "single-tensor optimizer step with foreach=False and fused=False."
+                    )
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
@@ -708,5 +741,5 @@ class DistributedTrainerMixin(
         # Layers already collected freed nothing (a finalizer must not run a collective); swept here instead.
         freed = free_unclaimed_ep_buffers()
         if (count > 0 or freed > 0) and is_global_main_process():
-            logger.info(f"✓ Released {count} DeepEP layers, freed {freed} buffers")
+            logger.info(f"✓ Released {count} EP layers, freed {freed} buffers")
         barrier()

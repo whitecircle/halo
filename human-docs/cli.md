@@ -83,7 +83,7 @@ tool's help, not the launcher's.
 | `patch-vocab` | add tokens to a model's vocabulary before training |
 | `export-block-fp8` | write the block-FP8 checkpoint a rollout server boots from under `rollout_weight_precision: fp8_block`; see [Rollout Servers](rollout-servers.md) |
 | `export-engine-adapter` | write a saved LoRA adapter as the directory a rollout server loads by path; see [Checkpoints](checkpoints.md) |
-| `convert-glm5-bf16` / `convert-mistral4-bf16` / `convert-deepseek-v4-bf16` | convert that family's low-precision Hub release to bf16, required before training it |
+| `convert-glm5-bf16` / `convert-mistral4-bf16` / `convert-deepseek-v4-bf16` | convert that family's low-precision Hub release to bf16, required before training it (Mistral 4 under expert parallelism with `ep_lazy_loading: true` and no pipeline parallelism loads its release as published) |
 | `prepare-dataset` / `s3` | tokenize SFT or pretraining data offline, optionally packed and sharded; move datasets to and from S3 |
 | `compact-code-tests` / `prepare-code-dataset` | build a code-contests pool: cap the test corpus, then build prompts, pack tests and checker, and publish rating bands |
 | `deduplicate-dataset` | deduplicate generated or collected data |

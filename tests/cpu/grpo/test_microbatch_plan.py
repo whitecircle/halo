@@ -2,6 +2,8 @@
 """The planner of packed GRPO micro-batches: bins within the budget, the world's agreed bin count and width, and the
 slot layout that leaves a window's last slot real."""
 
+import types
+
 import pytest
 import torch
 import trl.trainer.grpo_trainer as trl_grpo_trainer
@@ -15,6 +17,13 @@ from halo.trainers.grpo.rounds.microbatch_plan import (
     first_fit_decreasing,
     local_bin_count,
     partition_rows,
+)
+from halo.trainers.grpo.rounds.packed_rounds import (
+    BIN_ROWS_KEY,
+    SLOT_ACTIVE_KEY,
+    SLOT_IS_ACTIVE_KEY,
+    SLOT_ROWS_KEY,
+    PackedRoundMixin,
 )
 from tests.common.length_deal import (
     PACKED_DENSE_BUDGET,
@@ -35,15 +44,15 @@ class _World:
     """The two ``rank_max`` calls of ``agree_microbatch_geometry`` answered from every rank's lengths, so one rank's
     plan is computed as it would be beside its peers."""
 
-    def __init__(self, per_rank: list[list[int]], budget: int, ceiling: int | None):
-        self.per_rank, self.budget, self.ceiling = per_rank, budget, ceiling
+    def __init__(self, per_rank: list[list[int]], budget: int, ceiling: int | None, slots: int = SLOTS):
+        self.per_rank, self.budget, self.ceiling, self.slots = per_rank, budget, ceiling, slots
         self.calls = 0
         self.bins = 0
 
     def rank_max(self, values: list[int]) -> list[int]:
         self.calls += 1
         if self.calls == 1:
-            counts = [local_bin_count(lengths, self.budget, SLOTS, self.ceiling) for lengths in self.per_rank]
+            counts = [local_bin_count(lengths, self.budget, self.slots, self.ceiling) for lengths in self.per_rank]
             self.bins = max(max(counts), 1)
             return [max(counts), max(sum(lengths) for lengths in self.per_rank)]
         widest = [max(len(rows) for rows in partition_rows(l, self.bins, self.budget)) for l in self.per_rank]
@@ -130,9 +139,57 @@ def test_a_rank_past_every_slot_of_the_ceiling_raises_on_every_rank(monkeypatch)
             agree_microbatch_geometry(lengths, 1000, slots=SLOTS, ceiling=4096, round_rows=len(lengths))
 
 
+def test_balanced_bins_past_the_ceiling_raise_where_first_fit_needs_more_bins_than_slots(monkeypatch):
+    """Four 5,000-token rows in two slots balance into 10,000-token bins, which a ceiling of 8,192 (MoK's buffers at
+    that budget) cannot carry; with no ceiling the same rows are relaxed into those bins."""
+    lengths, budget, slots = [5000] * 4, 8192, 2
+    monkeypatch.setattr(plan_module, "rank_max", lambda values: values)
+    with pytest.raises(ValueError, match="micro-batches of at most 8192 tokens"):
+        agree_microbatch_geometry(lengths, budget, slots=slots, ceiling=8192, round_rows=4)
+    plan = agree_microbatch_geometry(lengths, budget, slots=slots, ceiling=None, round_rows=4)
+    assert [sum(lengths[row] for row in rows) for rows in plan.bins] == [10_000, 10_000]
+
+
 def _slot_chunks(rows: list[int], active: list[int], plan: MicrobatchPlan):
     width = plan.rows_per_bin
     return [(rows[i * width : (i + 1) * width], active[i * width : (i + 1) * width]) for i in range(plan.slots)]
+
+
+class _TokenCount:
+    """Stands in for the packed scorer: records the attended tokens of the rows it is handed."""
+
+    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+        self.carried.append(int(attention_mask.sum()))
+        return attention_mask.new_ones(input_ids.size(0), logits_to_keep, dtype=torch.float32), None
+
+
+class _SlotHost(PackedRoundMixin, _TokenCount):
+    pass
+
+
+@pytest.mark.parametrize(("slots", "budget"), [(2, 8192), (4, 4096), (8, 2048)])
+def test_a_slot_forwards_its_bins_rows_only_so_a_row_at_the_ceiling_fits(slots, budget, monkeypatch):
+    """One rank's row fills the ceiling (MoK's buffers) while the world's widest bin holds more rows: forwarded with
+    the 2-token filler rows that pad its slot to that width, the row would pack more tokens than the buffers hold."""
+    ceiling, lengths = 8192, [8192, 1000, 1000, 1000]
+    monkeypatch.setattr(plan_module, "rank_max", _World([lengths, [500, 500]], budget, ceiling, slots).rank_max)
+    plan = agree_microbatch_geometry(lengths, budget, slots=slots, ceiling=ceiling, round_rows=len(lengths))
+    assert (0,) in plan.bins and plan.rows_per_bin > 1
+    host = object.__new__(_SlotHost)
+    host.pad_token_id, host.loss_type, host.args = 0, "grpo", types.SimpleNamespace(steps_per_generation=slots)
+    host.carried, host._armed_candidate_ids = [], None
+    mask = torch.arange(max(lengths))[None] < torch.tensor(lengths)[:, None]
+    host._round_store = {"advantages": torch.zeros(len(lengths)), "prompt_mask": mask}
+    for rows, active in _slot_chunks(*build_slot_layout(plan), plan):
+        slot = {SLOT_ROWS_KEY: torch.tensor(rows), SLOT_ACTIVE_KEY: torch.tensor(active), "num_items_in_batch": 1}
+        view = host._build_slot_view(slot)
+        if not view[SLOT_IS_ACTIVE_KEY]:
+            continue
+        assert view["prompt_mask"].size(0) == plan.rows_per_bin, "TRL gathers per-row tensors of one length"
+        host._slot_rows = (view[BIN_ROWS_KEY], plan.rows_per_bin)
+        logps, _ = host._packed_logps(None, view["prompt_mask"].long(), view["prompt_mask"], 1, False, None)
+        assert logps[:, 0].tolist() == [1.0] * view[BIN_ROWS_KEY] + [0.0] * (plan.rows_per_bin - view[BIN_ROWS_KEY])
+    assert host.carried == [sum(lengths[row] for row in rows) for rows in plan.bins] and max(host.carried) == ceiling
 
 
 def _assert_last_slot_is_real(active: list[int], width: int) -> None:

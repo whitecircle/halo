@@ -407,7 +407,7 @@ class _VocabCountingVLMTokenizer(FakeVLMTokenizer):
 
 
 def test_image_token_ids_are_resolved_once_per_collator_not_per_batch():
-    """``resolve_image_token_ids`` unions the whole vocab dict, a per-step cost of ~150k entries for a verdict fixed
+    """``resolve_media_token_ids`` unions the whole vocab dict, a per-step cost of ~150k entries for a verdict fixed
     at construction."""
     tok = _VocabCountingVLMTokenizer()
     collator = VLMDataCollator(_FakeVLMProcessor(tok), tok, max_length=32, train_on_completions_only=False)

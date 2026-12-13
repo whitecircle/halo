@@ -27,15 +27,18 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
 
     def build(path: str, block: nn.Module, layer_cls: type[EPMoELayerBase]) -> nn.Module:
         # recurse=True: only Gemma4 registers the expert tensors on the mapped class. Elsewhere they hang off a child
-        # module, so a shallow scan would pass the quantized checkpoints this rejects.
-        non_float = [n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point()]
+        # module, so a shallow scan would pass the quantized checkpoints this rejects. An fp8 tensor is a float to
+        # is_floating_point() and holds unscaled values all the same (an FP8 release from_pretrained left as is).
+        non_float = [
+            n for n, p in block.named_parameters(recurse=True) if not p.is_floating_point() or p.element_size() == 1
+        ]
         if non_float:
             raise ValueError(
                 f"Expert Parallelism requires floating-point expert weights, but MoE layer '{path}' has non-float "
-                f"expert tensor(s) {non_float}: the whole-model load kept a natively quantized model's packed "
-                f"experts (gpt-oss's MXFP4, where transformers' MXFP4 kernels are installed). Of the layouts that reach "
-                f"this refusal, only the lazy EP loader decodes gpt-oss's MXFP4 release to bf16 as it reads it: an EP "
-                f"group (expert_parallel_size or "
+                f"or fp8 expert tensor(s) {non_float}: the whole-model load kept a natively quantized model's packed "
+                f"experts (gpt-oss's MXFP4, where transformers' MXFP4 kernels are installed, or an FP8 release). Of "
+                f"the layouts that reach this refusal, only the lazy EP loader decodes gpt-oss's MXFP4 release and "
+                f"Mistral Small 4's static-FP8 release to bf16 as it reads them: an EP group (expert_parallel_size or "
                 f"expert_tensor_parallel_size above 1) with ep_lazy_loading: true (the default). Every other layout "
                 f"(ep_lazy_loading: false, use_grouped_gemm with no EP group, context parallelism without one, TP-only "
                 f"MoE) loads the model whole and needs a BF16 checkpoint (e.g. 'unsloth/gpt-oss-20b-BF16' or a local "

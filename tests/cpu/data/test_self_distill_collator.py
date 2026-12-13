@@ -549,6 +549,7 @@ def test_the_vlm_length_filter_measures_the_hinted_teacher_branch():
         "history": [[{"role": "user", "content": "q q"}, {"role": "assistant", "content": "a"}]] * 2,
         "tools_json": [None, None],
         "answer": ["x", "x y z w"],
+        "audios": [[], []],
     }
     ds = DatasetDict({"train": Dataset.from_dict(rows)})
     plain = _filter_vlm_over_length(ds, _JoinProcessor(), _WordTokenizer(), 6, 1, None, frozenset())

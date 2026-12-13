@@ -12,7 +12,7 @@ from transformers.distributed.parallel_utils import ALL_PARALLEL_STYLES, _get_pa
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.mesh import model_tp_mesh
 from halo.distributed.tensor_parallel.local_linears import LINEAR_TP_STYLES, install_local_forward
-from halo.kernels.lowp.deepgemm import verify_deepgemm, verify_finite_mxfp4_weights
+from halo.kernels.lowp.deepgemm import verify_finite_mxfp4_weights
 from halo.kernels.lowp.linear import LowPrecisionLinear
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE
 from halo.kernels.lowp.spec import (
@@ -209,8 +209,6 @@ def apply_lowp_compute(model: nn.Module, lowp: LowpSpec, *, expert_weight_cachea
     if not lowp.enabled:
         return {"precision": "bf16", "moe_layers": 0, "dense_linears": 0, "kept_blocks": []}
     precision, quant_format = lowp.precision, LOWP_RECIPES[lowp.precision].quant_format
-    if lowp.native:
-        verify_deepgemm()
 
     backbone_prefix = text_backbone_prefix(model)
     block_indices = {

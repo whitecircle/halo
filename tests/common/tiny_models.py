@@ -32,6 +32,8 @@ from transformers import (
     Gemma4ForCausalLM,
     Gemma4ForConditionalGeneration,
     Gemma4TextConfig,
+    Gemma4UnifiedConfig,
+    Gemma4UnifiedForConditionalGeneration,
     GemmaConfig,
     GemmaForCausalLM,
     Glm4MoeLiteConfig,
@@ -357,13 +359,16 @@ def remote_config(repo: str, **overrides) -> PretrainedConfig:
     return AutoConfig.from_pretrained(repo, trust_remote_code=True, **overrides)
 
 
-def build_tied_qwen3_checkpoint(target_dir: str, tokenizer, *, moe: bool, seed: int) -> None:
-    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer.
-    Rank 0 only."""
+def build_tied_qwen3_checkpoint(
+    target_dir: str, tokenizer, *, moe: bool, seed: int, expert_width: int | None = None
+) -> None:
+    """Save a random-init :data:`TINY_TIED_QWEN3_CONFIG` model at ``tokenizer``'s padded vocab, with that tokenizer;
+    ``expert_width`` replaces the MoE's expert intermediate size. Rank 0 only."""
     torch.manual_seed(seed)
     fields = {**TINY_TIED_QWEN3_CONFIG, "vocab_size": padded_vocab_size(tokenizer)}
     if moe:
-        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**fields, **TINY_TIED_QWEN3_MOE_FIELDS))
+        width = {} if expert_width is None else {"moe_intermediate_size": expert_width}
+        model = Qwen3MoeForCausalLM(Qwen3MoeConfig(**{**fields, **TINY_TIED_QWEN3_MOE_FIELDS, **width}))
     else:
         model = Qwen3ForCausalLM(Qwen3Config(**fields))
     model.to(torch.bfloat16).save_pretrained(target_dir)
@@ -452,6 +457,40 @@ def _tiny_gemma4(overrides: dict) -> PreTrainedModel:
     config = {**TINY_GEMMA4_MOE_CONFIG, **overrides}
     config["vocab_size_per_layer_input"] = config["vocab_size"]
     return Gemma4ForCausalLM(Gemma4TextConfig(**config))
+
+
+def _tiny_gemma4_unified(overrides: dict) -> PreTrainedModel:
+    wrapper = {
+        name: overrides.pop(name, default)
+        for name, default in {
+            "boi_token_id": 120,
+            "eoi_token_id": 121,
+            "image_token_id": 122,
+            "video_token_id": 123,
+            "boa_token_id": 124,
+            "eoa_token_index": 125,
+            "audio_token_id": 126,
+        }.items()
+    }
+    text = {
+        "vocab_size": 128,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "head_dim": 8,
+        "global_head_dim": 16,
+        "num_global_key_value_heads": 2,
+        "attention_k_eq_v": True,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "sliding_window": 64,
+        "max_position_embeddings": 512,
+        **overrides,
+    }
+    return Gemma4UnifiedForConditionalGeneration(
+        Gemma4UnifiedConfig(text_config=text, vision_config=None, audio_config={}, **wrapper)
+    )
 
 
 def _tiny_zaya(overrides: dict) -> PreTrainedModel:
@@ -688,6 +727,11 @@ TINY_MOE_FAMILIES: dict[str, TinyFamily] = {
         attention_targets=("o_proj",),
     ),
 }
+TINY_GEMMA4_UNIFIED_FAMILY = TinyFamily(
+    _tiny_gemma4_unified,
+    load_class=AutoModelForImageTextToText,
+)
+
 # The multimodal wrappers a text tower ships under, keyed by the wrapper's ``model_type``; GLM-5 Next and Step-3.7
 # above are already wrappers. ``test_ep_hub_namespace_export.py`` holds both rosters to the EP registry.
 TINY_MOE_VLM_FAMILIES: dict[str, TinyFamily] = {
@@ -987,6 +1031,24 @@ def tiny_family_model(family: TinyFamily, tokenizer=None, *, overrides: dict | N
             "eos_token_id": tokenizer.eos_token_id,
         }
     return family.build(overrides)
+
+
+def tiny_gemma4_unified_model(processor) -> PreTrainedModel:
+    """The unified tiny model whose marker ids match ``processor``'s local tokenizer."""
+    tokenizer = processor.tokenizer
+    return tiny_family_model(
+        TINY_GEMMA4_UNIFIED_FAMILY,
+        tokenizer,
+        overrides={
+            "boi_token_id": tokenizer.convert_tokens_to_ids(processor.boi_token),
+            "eoi_token_id": tokenizer.convert_tokens_to_ids(processor.eoi_token),
+            "image_token_id": processor.image_token_id,
+            "video_token_id": processor.video_token_id,
+            "boa_token_id": tokenizer.convert_tokens_to_ids(processor.boa_token),
+            "eoa_token_index": tokenizer.convert_tokens_to_ids(processor.eoa_token),
+            "audio_token_id": processor.audio_token_id,
+        },
+    )
 
 
 def build_tiny_family_checkpoint(

@@ -192,6 +192,10 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             None,
         )
 
+    @classmethod
+    def row_length_field(cls, training_config, *sources) -> str:
+        return "max_train_row_tokens"
+
     def _configure_rollout_state(self) -> None:
         cfg = self.async_config
         if cfg.use_maxrl:

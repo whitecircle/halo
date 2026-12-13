@@ -56,7 +56,7 @@ from halo.data.render_columns import (
     render_column_checks_across_ranks,
 )
 from halo.data.sources.paths import TRAIN_TEST_SPLITS
-from halo.data.vlm_detection import reject_image_columns
+from halo.data.vlm_detection import reject_audio_columns, reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_tokenizer_window,
@@ -453,9 +453,10 @@ def main():
         conversation_field=args.prompt_field,
         conversation_knob="prompt_field",
     )
-    # process_dataset prunes to prompt/answer/context_fields, so an image column would vanish and train on text alone.
+    # process_dataset prunes to prompt/answer/context_fields, so a media column would vanish and train on text alone.
     with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
         reject_image_columns(ds, "Environmental GRPO")
+        reject_audio_columns(ds, "Environmental GRPO")
     reject_missing_carried_columns(args, ds, sharded=dataset_presharded)
 
     # Trajectories are collated into padded batches.
