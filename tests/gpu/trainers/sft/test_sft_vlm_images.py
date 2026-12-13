@@ -173,7 +173,7 @@ def run(ctx):
     processor = install_resolved_tokenizer(policy.processing_class, policy.tokenizer)
     if ARGS.freeze_embedding:
         embedding_module(model, "input").requires_grad_(False)
-    apply_vision_options(args, model, model_config, processor, is_vlm=True)
+    apply_vision_options(args, model, model_config, processor, is_vlm=True, dataset=None)
 
     split = _rows(STEPS * ctx.world_size * 2)
     train_dataset, _, collator = prepare_raw_vlm_split(

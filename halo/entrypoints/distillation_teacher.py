@@ -5,6 +5,7 @@ from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrained
 
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.padded import DataCollatorForCausalLMWithPadding
+from halo.data.vlm_detection import reject_audio_unsupported_checkpoint_across_ranks
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_auxiliary_model
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -49,14 +50,15 @@ def load_teacher_metadata(*, args, model_config) -> tuple[PreTrainedTokenizerBas
     return hub_metadata_main_first("teacher_metadata", fetch)
 
 
-def uses_teacher_image_class(args, model_config, *, image_run: bool, multimodal_student: bool) -> bool:
+def uses_teacher_image_class(args, model_config, *, image_run: bool, multimodal_student: bool, dataset=None) -> bool:
     """COLLECTIVE: the image class refuses a text teacher's config, on a text run over a multimodal student too, while
     an image run has rows a text teacher cannot score."""
-    _, teacher_is_multimodal = probe_checkpoint(
+    teacher_config, teacher_is_multimodal = probe_checkpoint(
         args.teacher_model,
         revision=args.teacher_model_revision or None,
         trust_remote_code=model_config.trust_remote_code,
     )
+    reject_audio_unsupported_checkpoint_across_ranks(dataset, args.teacher_model, teacher_config)
     if image_run and not teacher_is_multimodal:
         raise ValueError(
             f"teacher_model={args.teacher_model!r} is a text model, and this run's rows carry images it cannot score. "

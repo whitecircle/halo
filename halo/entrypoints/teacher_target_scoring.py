@@ -166,7 +166,9 @@ def run_teacher_target_scoring() -> None:
         model_config=model_config,
         training_config=training_config,
         requested_attn=attn_default,
-        is_vlm=uses_teacher_image_class(args, model_config, image_run=False, multimodal_student=multimodal_student),
+        is_vlm=uses_teacher_image_class(
+            args, model_config, image_run=False, multimodal_student=multimodal_student, dataset=ds
+        ),
         local_rank=context.local_rank,
     )
     device = torch.device("cuda", context.local_rank) if torch.cuda.is_available() else torch.device("cpu")

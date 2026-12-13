@@ -39,7 +39,7 @@ from halo.data.conversation import reject_unsupported_media_parts
 from halo.data.vlm_render import (
     extract_conversation_images,
     render_vlm_training_text,
-    resolve_image_token_ids,
+    resolve_media_token_ids,
     run_vlm_processor,
 )
 from halo.distributed.context_parallel import ulysses_attention
@@ -441,7 +441,7 @@ def test_an_image_row_renders_expands_and_masks_its_placeholders():
     start, end = ids.index(processor.image_start_token_id), ids.index(processor.image_end_token_id)
     assert ids[start + 1 : end] == [processor.image_token_id] * merged
     assert ids.count(processor.image_token_id) == merged
-    assert {processor.image_token_id, processor.video_token_id} <= resolve_image_token_ids(tokenizer, processor)
+    assert {processor.image_token_id, processor.video_token_id} <= resolve_media_token_ids(tokenizer, processor)
 
     torch.manual_seed(0)
     model = tiny_family_model(FAMILY, tokenizer).train()
