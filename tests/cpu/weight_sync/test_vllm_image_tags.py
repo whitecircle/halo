@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""``Dockerfile.vllm`` builds two tags: vLLM's release for every family but Inkling 2, and vLLM's Inkling 2 build for
-Inkling 2 alone. The client pins each tag's engine build, the image names its build on ``/server_info``, and a family
-on the other tag is refused before training."""
+"""``Dockerfile.vllm`` builds two tags. The Inkling 2 tag serves Inkling-2-Small and Inkling-2-Mini. The vLLM release
+tag serves every other family. The client pins each tag's engine build, the image names its build on ``/server_info``,
+and a family on the other tag is refused before training."""
 
 import ast
 import dataclasses

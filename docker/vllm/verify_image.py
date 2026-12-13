@@ -283,7 +283,7 @@ def check_qwen4_release_resolves(engine: str) -> None:
     """The release tag reads a Qwen4 checkpoint's config.json as the Flash-Next composite its classes rename, through the
     engine's own config parse, per-layer attention geometry and model registry: the base's transformers maps no
     ``qwen4_moe``, so without the source edit the server never starts. The parity gate holds no Qwen4 fixture, as it
-    runs on both tags, and the Inkling 2 tag serves Inkling 2 alone and carries no such edit."""
+    runs on both tags. The Inkling 2 tag serves Small and Mini without the Qwen4 edit."""
     if engine != RELEASE:
         print(f"Qwen4 release: not served on the {engine} tag")
         return

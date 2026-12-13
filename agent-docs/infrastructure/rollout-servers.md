@@ -362,8 +362,10 @@ Mini takes attention adapters only.
   `VLLM_TUNED_CONFIG_FOLDER` through and mounts `HALO_SCRATCH` at the same path.
 
   The block writes one file per GPU model. vLLM replaces spaces and hyphens in the GPU name with underscores,
-  so `NVIDIA B300 SXM6 AC` needs `NVIDIA_B300_SXM6_AC_SHRINK.json`. If the file is missing, vLLM warns and keeps
-  the default split.
+  so `NVIDIA B300 SXM6 AC` needs `NVIDIA_B300_SXM6_AC_SHRINK.json`. Check the server log for
+  `Using tuned LoRA kernel configs from` followed by the path to the `_SHRINK.json` file. A missing shrink file
+  leaves the default split in effect. vLLM can warn about a missing expand table even when the shrink table loaded.
+
   vLLM looks up `max_loras`, `num_slices`, `m`, `k` and `n` in that order. It needs an exact key for each
   slice count (1, 4 and 6 for Inkling 2 attention) and takes the nearest key at the other levels.
 

@@ -329,7 +329,6 @@ INKLING2_LOOP = replace(
     INKLING2,
     model_types=("inkling2_loop", "inkling2_loop_text"),
     hub_conversion_keys=("inkling2_loop",),
-    adapter_sync_backends=("vllm",),
     adapter_module_refusals=(
         (
             MESSAGE_GATE_SUFFIX,
