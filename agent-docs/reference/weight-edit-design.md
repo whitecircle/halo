@@ -108,9 +108,11 @@ scored and left out of the keep. Without that marker, a test or validation split
 `test_size` cuts, is the held-out set.
 
 The pairs example is under
-`examples/weight_edit/qwen3/`. `examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on one text
-quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row hash and
-the GPU name. The quest return of the written command is the accuracy reward, and that number decides the keep.
+`examples/weight_edit/qwen3/`. Its `rewards` entry is the accuracy reward, and that score decides the keep.
+`examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on
+one text quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row
+hash and the GPU name. The quest return of the written command is the accuracy reward, and that number decides
+the keep.
 The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## HoverAviary
