@@ -41,7 +41,9 @@ The per-method canonical examples (DPO, SMPO, KTO, reward, classification, disti
 - Routing: the gate returns `(logits, weights, experts)`; softmax + top-k.
 - Activation: `down(act(gate(x)) * up(x))`, where `act` is read off `Qwen3MoeExperts.act_fn` (the resolved `hidden_act`, SiLU on every released checkpoint) rather than assumed.
 - Storage: pre-fused `gate_up_proj [E, 2M, H]` + `down_proj [E, H, M]`, split at EP layer construction into separate `gate_proj` / `up_proj` / `down_proj` for sharding.
-- Compute: Grouped GEMM on SM90+, falling back to a per-expert loop with `index_add_`.
+- Compute: Grouped GEMM on SM90+, falling back to a per-expert loop with `index_add_`. On B300,
+  `moe_backend: mok` runs the exchange and the experts on Mixture-of-Kittens' fused kernels instead
+  ([Mixture-of-Kittens backend](../parallelism/expert-parallelism.md#mixture-of-kittens-backend)).
 - RL weight sync: `gather_expert_state_dict` emits the per-expert hub layout, which both pinned
   engines read: vLLM 0.32.0's `RoutedExperts` and SGLang 0.5.22's `qwen3_moe` loader
   (`make_expert_params_mapping`). Either `rollout_backend` takes the sync

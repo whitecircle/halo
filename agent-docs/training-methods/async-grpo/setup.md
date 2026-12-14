@@ -211,8 +211,8 @@ address differs per server.
 `examples/grpo/environmental/<family>/<backend>/`: `gemma4`, `gptoss` and `qwen3_5`, each with `vllm/` and `sglang/`
 (`sglang/` ships ep1 files only), plus `inkling2/vllm/`, `qwen4_exp/vllm/`, `qwen4/{vllm,sglang}/` and the dense
 `muse_glimmer/{vllm,sglang}/`. In a filename, `-lora-` / `-full-` is
-the adapter and `-ep<N>` the expert distribution (`-ep1` none, otherwise an N-rank DeepEP group: 2, 4 or 8; a dense
-recipe carries none). Each
+the adapter and `-ep<N>` the expert distribution (`-ep1` none, otherwise an N-rank DeepEP group: 2, 4 or 8; the dense
+Muse Glimmer recipes carry none, and the dense Qwen3.8-27B one carries `-ep1`). Each
 header carries its launch line and server flags. One template sits at the root:
 `environmental-grpo-template.yaml` (`react_math`). `code-contests-judge/` holds the audit judge's `context_file`s the
 code-contests recipes share ([Reward](environments/tasks/code-contests/reward.md)).
@@ -221,7 +221,8 @@ Start from `gptoss/vllm/gptoss-20b-code-contests-lora-ep1.yaml` for a tool-heavy
 `qwen3_5/vllm/qwen3.6-35b-a3b-react-math-full-ep4.yaml` for a light two-tool one.
 
 - Every family recipe runs `beta: 0`; the root template runs `0.01`.
-- The code-contests recipes drive two servers at `episode_timeout: 2700`; launch them with
+- The code-contests recipes drive two servers with prefetch on, at `episode_timeout: 2700`; launch them with
   `DIST_NCCL_TIMEOUT_MINUTES=60` ([timeout bounds](performance.md#sizing-a-run)). The Qwen3.6 curriculum stages and
-  the notes recipes run `episode_timeout: 3600` and need `DIST_NCCL_TIMEOUT_MINUTES=120`. The rest are single-server,
-  prefetch off.
+  the notes recipes run `episode_timeout: 3600` (the Qwen3.8-27B one `5400`) and need `DIST_NCCL_TIMEOUT_MINUTES=120`.
+  The Muse Glimmer recipes drive two servers with prefetch off. Every other recipe, the exam-QA and react-math ones and
+  the root template, runs one server with prefetch off.

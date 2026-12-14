@@ -41,7 +41,7 @@ offline GRPO is CPU-tested only. `examples/grpo/offline/` also holds the GPT-OSS
 Muse Glimmer, Muse Spark and Nemotron versions, with the same placeholder. Test a config first with
 `--max_steps=10 --save_strategy=no` on a slice of the data.
 
-Context and pipeline parallelism take full fine-tuning only, and pipeline parallelism needs
+Context and pipeline parallelism take full fine-tuning on text-only data, and pipeline parallelism needs
 `max_prompt_length` and `max_completion_length` set.
 
 - `advantage_method` turns the group's rewards into advantages; the default `quantile_norm` ranks them,

@@ -196,7 +196,7 @@ It commits only where the bias would land in exported state. GLM-4 MoE Lite, LFM
 
 Mistral4 and Cohere2 MoE have no slot and resolve to `none`, warning that `bias_update_transient` is the deliberate opt-in.
 
-`aux_loss` follows for the families whose `forward` declares the parameter: GPT-OSS, Qwen3, Qwen3.5/3.6 (multimodal and text-only), Qwen3-Next, Qwen3.8-Flash-Next, Laguna, GLM-5 Next. Where it does not and no EP layer accepts a bias either, the model has no balancing route at all, `auto` resolves to `none` with the reason, and an explicit `aux_loss` raises.
+`aux_loss` follows for the families whose `forward` declares the parameter: GPT-OSS, Qwen3, Qwen3.5/3.6 (multimodal and text-only), Qwen3-Next, Qwen3.8-Flash-Next, Qwen4, Laguna, GLM-5 Next. Where it does not and no EP layer accepts a bias either, the model has no balancing route at all, `auto` resolves to `none` with the reason, and an explicit `aux_loss` raises.
 
 That is also what `use_grouped_gemm: false` at `ep_size = 1` does to GLM-4 MoE Lite, LFM-2 and Step-3.7: with no EP layers to carry the bias, the run trains unbalanced.
 

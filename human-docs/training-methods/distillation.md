@@ -17,12 +17,13 @@ pipeline parallelism. The MoE recipes are under `examples/distillation/gptoss/` 
 ## Teacher distillation
 
 Data is the SFT conversation format, read from the `messages` column by default (`conversation_field`). Both models sit on every rank, the teacher as weights only, so
-memory is the binding constraint and the shipped recipe puts LoRA on the student. A teacher whose
+memory is the binding constraint and every shipped teacher recipe puts LoRA on the student. A teacher whose
 tokenizer maps every token to the student's id works with every `distill_loss` but `uld` and
 `uld_hybrid`. A teacher of another tokenizer works only with those two, which compare the two models on
 groups of tokens that spell the same text. The script checks this before any teacher weight loads.
 `examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-uld.yaml` distills LFM2.5-1.2B from Qwen3-4B
-this way.
+this way, and `examples/distillation/lfm2/distill-lfm2.5-1.2b-from-qwen3-4b-tools-uld-hybrid.yaml` does the
+same with `uld_hybrid` on multi-turn tool calls.
 
 ```bash
 halo launch teacher-distill \
