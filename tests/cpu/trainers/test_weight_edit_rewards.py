@@ -139,3 +139,7 @@ def test_a_rising_judge_score_is_kept_and_a_falling_one_is_undone(monkeypatch):
     assert result["final_score"] == 1.0
     assert _ScriptedJudge.seen[:3] == [r"\boxed{4}"] * 3
     assert any(not torch.equal(param, start[name]) for name, param in trainer.lora_b.items())
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

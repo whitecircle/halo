@@ -528,3 +528,7 @@ def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_p
     uninterrupted = _ScriptedWeightEdit(scores, model=module(), steps=4)
     uninterrupted.train()
     assert all(torch.equal(resumed.lora_b[name], uninterrupted.lora_b[name]) for name in resumed.lora_b)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

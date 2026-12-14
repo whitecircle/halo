@@ -82,3 +82,7 @@ def test_the_quest_keep_uses_the_return_and_records_the_run(monkeypatch, tmp_pat
         else "cpu"
     )
     assert Path(args.dataset).name == "quest.jsonl"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

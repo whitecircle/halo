@@ -170,3 +170,7 @@ def test_the_script_checks_the_world_size_before_it_loads():
         "WeightEditConfig",
         "ModelArguments",
     ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
