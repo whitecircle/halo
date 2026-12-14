@@ -189,6 +189,12 @@ class DistributedTeacherDistillationTrainer(
     ):
         if processing_class is None:
             raise ValueError("processing_class (tokenizer) must be provided")
+        if any(isinstance(callback, TeacherTargetsCheckpointCallback) for callback in callbacks or ()):
+            raise ValueError(
+                "callbacks holds a TeacherTargetsCheckpointCallback, and the trainer adds its own from teacher_targets: "
+                "a second one is saved as a list no resume reads, and one beside a live teacher pins a cache it never "
+                "trained on. Drop it from callbacks."
+            )
         if (teacher_model is None) == (teacher_targets is None):
             raise ValueError(
                 "Pass exactly one of teacher_model, a live teacher that scores every batch, and teacher_targets, a "
@@ -362,11 +368,14 @@ class DistributedTeacherDistillationTrainer(
             remedy=remedy,
         )
 
-    def _restore_trainer_sidecars(self, checkpoint: str) -> None:
-        """Also refuses a checkpoint whose recorded teacher targets are not this run's (another cache, a cache under a
-        live teacher, or none under a cache), on every rank together."""
-        verify_resumed_teacher_targets(checkpoint, self._teacher_targets)
-        super()._restore_trainer_sidecars(checkpoint)
+    def _load_from_checkpoint(
+        self, resume_from_checkpoint: str, model: nn.Module = None, *, for_best_model: bool = False
+    ) -> None:
+        """A resume first refuses, on every rank together and before any weight loads, a checkpoint whose recorded
+        teacher targets are not this run's: another cache, a cache under a live teacher, or none under a cache."""
+        if not for_best_model:
+            verify_resumed_teacher_targets(resume_from_checkpoint, self._teacher_targets)
+        super()._load_from_checkpoint(resume_from_checkpoint, model, for_best_model=for_best_model)
 
     def _resolve_chunked_loss_modules(self) -> _ChunkedLossModules:
         """Resolved once, as each lookup unwraps a model through its whole module tree. Raises where the projection

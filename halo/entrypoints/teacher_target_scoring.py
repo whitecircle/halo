@@ -142,6 +142,20 @@ def _merge_split_stats(parts: list[dict]) -> dict:
     }
 
 
+def _merge_split_parts(parts: list[dict]) -> dict:
+    """A split's identity and merged statistics; raises where the ranks hold different rows, since each scored its
+    slice of its own copy and the manifest names one."""
+    identities = [part["identity"] for part in parts]
+    differ = [rank for rank, identity in enumerate(identities) if identity != identities[0]]
+    if differ:
+        raise ValueError(
+            f"Ranks {differ} hold other rows than rank 0 for this split ({identities[0]} on rank 0), so their shards "
+            f"would hold targets for rows the manifest does not name. Give every rank the same dataset copy, or score "
+            f"on one node."
+        )
+    return {**identities[0], "stats": _merge_split_stats([part["stats"] for part in parts])}
+
+
 def write_teacher_targets(
     teacher,
     rows_by_split: Mapping[str, Dataset],
@@ -169,31 +183,31 @@ def write_teacher_targets(
     for name, rows in rows_by_split.items():
         guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
         local = guard.run(
-            lambda name=name, rows=rows: _score_shard(
-                teacher,
-                rows,
-                collator,
-                path=os.path.join(directory, shards[name][rank]),
-                rank=rank,
-                world=world,
-                vocab_width=vocab_width,
-                temperature=temperature,
-                num_samples=num_samples,
-                seed=seed,
-                device=device,
-            )
+            lambda name=name, rows=rows: {
+                "stats": _score_shard(
+                    teacher,
+                    rows,
+                    collator,
+                    path=os.path.join(directory, shards[name][rank]),
+                    rank=rank,
+                    world=world,
+                    vocab_width=vocab_width,
+                    temperature=temperature,
+                    num_samples=num_samples,
+                    seed=seed,
+                    device=device,
+                ),
+                "identity": {
+                    "num_rows": len(rows),
+                    "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
+                },
+            }
         )
         guard.store_reject(f"teacher_targets_{name}")
-        stats = combine_across_ranks(local, _merge_split_stats, what=f"Gathering the '{name}' target statistics")
-        splits[name] = {
-            "num_rows": len(rows),
-            "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
-            "settings": settings,
-            "shards": shards[name],
-            "stats": stats,
-        }
+        split = combine_across_ranks(local, _merge_split_parts, what=f"Gathering the '{name}' target statistics")
+        splits[name] = {**split, "settings": settings, "shards": shards[name]}
         if is_global_main_process():
-            logger.info(f"Teacher targets, '{name}' split: {stats}")
+            logger.info(f"Teacher targets, '{name}' split: {split['stats']}")
 
     def publish() -> None:
         missing = [

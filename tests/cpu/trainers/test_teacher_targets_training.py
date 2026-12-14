@@ -16,6 +16,7 @@ import pytest
 import torch
 from datasets import Dataset
 from safetensors.torch import load_file
+from torch.distributed.tensor import DTensor
 from torch.nn.functional import cross_entropy, log_softmax
 from transformers import AutoModelForCausalLM
 
@@ -114,13 +115,13 @@ def _collator(tokenizer, model_config):
     return build_text_distill_collator(LABEL_ARGS, tokenizer, model_config, None)
 
 
-def _write_cache(directory: str, *, seed: int = 0) -> None:
+def _write_cache(directory: str, *, seed: int = 0, train_rows: Dataset = TRAIN_ROWS) -> None:
     """COLLECTIVE: score both splits through the producer's own scoring and publish."""
     tokenizer = make_offline_tokenizer()
     student_config = _student().config
     write_teacher_targets(
         _Teacher(0),
-        {"train": TRAIN_ROWS, "test": TEST_ROWS},
+        {"train": train_rows, "test": TEST_ROWS},
         _collator(tokenizer, student_config),
         directory,
         teacher_name="stub/teacher",
@@ -139,7 +140,7 @@ def _write_cache(directory: str, *, seed: int = 0) -> None:
     )
 
 
-def _trainer(output_dir: str, cache_dir: str) -> DistributedTeacherDistillationTrainer:
+def _trainer(output_dir: str, cache_dir: str, callbacks=None) -> DistributedTeacherDistillationTrainer:
     tokenizer = make_offline_tokenizer()
     student = _student()
     targets = load_teacher_targets(cache_dir)
@@ -154,7 +155,15 @@ def _trainer(output_dir: str, cache_dir: str) -> DistributedTeacherDistillationT
             data_collator=TeacherTargetsCollator(_collator(tokenizer, student.config)),
             processing_class=tokenizer,
             parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1, rank=0),
+            callbacks=callbacks,
         )
+
+
+def _weights(model) -> dict[str, torch.Tensor]:
+    return {
+        key: (value.full_tensor() if isinstance(value, DTensor) else value).detach().clone()
+        for key, value in model.state_dict().items()
+    }
 
 
 def _train_worker(rank: int, root: str) -> None:
@@ -170,10 +179,15 @@ def _train_worker(rank: int, root: str) -> None:
     resumed.train(resume_from_checkpoint=f"{root}/whole/checkpoint-{SAVE_STEP}")
     _write_cache(cache, seed=1)
     rescored = _trainer(f"{root}/rescored", cache)
+    before = _weights(rescored.model)
     try:
         rescored.train(resume_from_checkpoint=f"{root}/whole/checkpoint-{SAVE_STEP}")
     except ValueError as exc:
         result["rescored_resume"] = str(exc)
+    after = _weights(rescored.model)
+    result["refused_resume_kept_weights"] = before.keys() == after.keys() and all(
+        torch.equal(before[key], after[key]) for key in before
+    )
     with open(f"{root}/result.json", "w", encoding="utf-8") as handle:
         json.dump(result, handle)
 
@@ -236,6 +250,7 @@ def test_a_trainer_built_from_a_producer_cache_trains_evaluates_saves_and_resume
         k: v for k, v in first.pin.items() if k != "manifest_sha256"
     }, "premise: scored again at the same N under the same teacher"
     assert "was scored again since" in result.get("rescored_resume", "")
+    assert result["refused_resume_kept_weights"], "the refused checkpoint's weights must not load"
     assert not (tmp_path / "rescored" / f"checkpoint-{MAX_STEPS}").exists()
 
 
@@ -248,6 +263,36 @@ def test_a_cached_resume_of_a_checkpoint_without_a_pin_is_refused(tmp_path):
     with pytest.raises(ValueError, match="records no teacher targets"):
         verify_resumed_teacher_targets(str(checkpoint), targets)
     verify_resumed_teacher_targets(None, targets)
+
+
+def test_a_caller_supplied_pin_callback_is_refused(tmp_path):
+    _write_cache(str(tmp_path / "cache"))
+    pin = load_teacher_targets(str(tmp_path / "cache")).pin
+    with pytest.raises(ValueError, match="the trainer adds its own from teacher_targets"):
+        _trainer(str(tmp_path / "out"), str(tmp_path / "cache"), callbacks=[TeacherTargetsCheckpointCallback(pin)])
+
+
+def _other_rows_worker(rank: int, root: str) -> None:
+    rows = TRAIN_ROWS
+    if rank == 1:
+        # Same lengths and supervised positions, one token changed.
+        ids = [list(row) for row in TRAIN_ROWS["input_ids"]]
+        ids[-1][0] = 3 if ids[-1][0] != 3 else 4
+        rows = Dataset.from_dict({"input_ids": ids, "attention_mask": TRAIN_ROWS["attention_mask"]})
+    try:
+        _write_cache(os.path.join(root, "cache"), train_rows=rows)
+    except RuntimeError as exc:
+        with open(os.path.join(root, f"rank-{rank}.refusal"), "w", encoding="utf-8") as handle:
+            handle.write(str(exc))
+
+
+def test_the_producer_refuses_to_publish_when_ranks_hold_other_rows(tmp_path):
+    """Each rank scores its slice of its own copy, so a copy that differs past the replica check's sample would put
+    another row's targets in its shard under a manifest naming rank 0's rows."""
+    run_gloo_ranks(_other_rows_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    for rank in range(2):
+        assert "Ranks [1] hold other rows than rank 0" in (tmp_path / f"rank-{rank}.refusal").read_text()
+    assert not (tmp_path / "cache" / TEACHER_TARGETS_MANIFEST).exists()
 
 
 def _unreadable_state_worker(rank: int, root: str) -> None:
