@@ -1,5 +1,6 @@
 """Off-policy teacher→student knowledge distillation: a separate frozen teacher scores fixed dataset completions, token
-by token against a teacher of the student's tokenizer, on byte-aligned token groups against one of another tokenizer.
+by token against a teacher of the student's tokenizer, on byte-aligned token groups against one of another tokenizer,
+or a cache of its sampled tokens stands in for it (Random Sampling KD, arXiv:2503.16870; ``teacher_targets``).
 EP/TP on the student; CP unsupported (would require wrapping both models)."""
 
 import functools
@@ -19,7 +20,9 @@ from transformers import (
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.trainer_callback import TrainerCallback
 
+from halo.callbacks.teacher_targets_checkpoint import TeacherTargetsCheckpointCallback
 from halo.configs.distillation import TeacherDistillationConfig, is_aligned_group_loss
+from halo.data.collators.teacher_targets import TEACHER_TARGET_COLUMNS
 from halo.data.collators.teacher_tokens import TEACHER_BATCH_COLUMNS
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -38,6 +41,7 @@ from halo.models.attention.gpt_oss_sinks import (
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distillation.divergences import (
+    SAMPLED_TARGET_DIVERGENCES,
     ProjectedTarget,
     hard_labels_coefficient,
     has_same_token_ids,
@@ -47,10 +51,20 @@ from halo.trainers.distillation.divergences import (
     projected_distillation_terms,
     reject_topk_covering_vocab,
     require_divergence,
+    sampled_target_terms,
     shifted_token_cross_entropy,
     token_divergence,
     token_divergence_and_cross_entropy,
     uses_hard_labels,
+)
+from halo.trainers.distillation.teacher_targets import (
+    TeacherTargets,
+    attach_teacher_targets,
+    reject_unservable_by_teacher_targets,
+    resolve_teacher_targets_vocab_width,
+    teacher_target_settings,
+    verify_resumed_teacher_targets,
+    verify_teacher_targets_temperature,
 )
 from halo.trainers.distillation.uld import (
     AlignedGroups,
@@ -77,6 +91,10 @@ logger = logging.getLogger(__name__)
 # gradient.
 _FULL_LOGITS_PLANES = 3
 _ALIGNED_FULL_LOGITS_PLANES = 5
+# Against cached targets only the student's logits and their gradient.
+_CACHED_TARGET_LOGITS_PLANES = 2
+# The batch columns no student forward takes.
+_NON_FORWARD_COLUMNS = frozenset(TEACHER_BATCH_COLUMNS) | frozenset(TEACHER_TARGET_COLUMNS)
 
 
 @dataclass(frozen=True)
@@ -125,12 +143,14 @@ class DistributedTeacherDistillationTrainer(
 ):
     """Loss is ``distill_alpha * L_distill + (1 - distill_alpha) * L_clm``, each term one mean over the micro-batch's
     supervised tokens (``L_distill`` over its compared groups under ``uld`` and ``uld_hybrid``). The teacher is not
-    parallelized and runs no-grad."""
+    parallelized and runs no-grad; given ``teacher_targets`` in its place, none loads and ``L_distill`` is scored
+    against each position's cached draws."""
 
     _tag_names = ["trl", "distillation", "knowledge-distillation"]
     LOSS_IS_OWN_MEAN = True
     _chunked_loss_modules: _ChunkedLossModules | None = None
     _aligned_groups = False
+    _teacher_targets: TeacherTargets | None = None
     # Quantization-aware distillation: the student loads through the SFT loader, which applies lowp; the teacher loads
     # frozen through a path that never does, and the constructor refuses one that holds a converted module.
     SUPPORTS_LOWP_PRECISION = True
@@ -139,16 +159,16 @@ class DistributedTeacherDistillationTrainer(
         "each microbatch needs a second forward through a distinct frozen teacher network whose "
         "FULL-vocabulary logits every distillation loss consumes (KL, JSD, MSE, cosine, SLIM and "
         "soft CE all read the whole [tokens, vocab] plane), and no single pipeline "
-        "stage holds a whole model to run it. A precomputed per-token target cannot stand in: the "
-        "exact cache is the full plane per row, and a top-k cache changes the objective. Supporting "
-        "it means a second, frozen, stage-split teacher pipeline whose last-stage logits feed the "
-        "student's last-stage loss"
+        "stage holds a whole model to run it. Cached sampled targets (teacher_targets) stand in for the "
+        "teacher under forward KL and soft CE, but the pipeline schedule does not carry them to the last "
+        "stage's loss yet. A live teacher needs a second, frozen, stage-split teacher pipeline whose "
+        "last-stage logits feed the student's last-stage loss"
     )
 
     def __init__(
         self,
         student_model: str | PreTrainedModel | nn.Module,
-        teacher_model: PreTrainedModel | nn.Module,
+        teacher_model: PreTrainedModel | nn.Module | None,
         args: TeacherDistillationConfig | None = None,
         data_collator: DataCollator | None = None,
         train_dataset: Dataset | IterableDataset | None = None,
@@ -163,28 +183,33 @@ class DistributedTeacherDistillationTrainer(
         save_sharded_ep: bool = False,
         dataset_presharded: bool = False,
         *,
-        teacher_tokenizer: PreTrainedTokenizerBase,
+        teacher_tokenizer: PreTrainedTokenizerBase | None = None,
+        teacher_targets: TeacherTargets | None = None,
         **kwargs,
     ):
         if processing_class is None:
             raise ValueError("processing_class (tokenizer) must be provided")
-
-        if isinstance(teacher_model, str):
-            raise TypeError(
-                "teacher_model must be an already-loaded module: a path handed here would be fetched without the "
-                "run's revision pin, dtype, sinks policy and VLM device placement, which load_frozen_auxiliary_model "
-                "resolves. Load the teacher with load_frozen_auxiliary_model and pass the module."
-            )
-        # Read off the load's stamp, not the tensors: a checkpoint trained without sinks holds them at the
-        # neutralized value and is a faithful teacher under a live policy.
-        if stamped_sinks_policy(teacher_model) is SinksPolicy.NEUTRALIZED:
+        if any(isinstance(callback, TeacherTargetsCheckpointCallback) for callback in callbacks or ()):
             raise ValueError(
-                f"The GptOss teacher was loaded with its attention sinks neutralized (reset_sinks=True), and "
-                f"{NEUTRALIZED_TEACHER_SINKS_COST}, so the student would fit a degenerate target. Load the teacher with "
-                f"reset_sinks=False (load_frozen_auxiliary_model), on a sink-carrying attention implementation "
-                f"({SINK_CARRYING_ATTN_HINT})."
+                "callbacks holds a TeacherTargetsCheckpointCallback, and the trainer adds its own from teacher_targets: "
+                "a second one is saved as a list no resume reads, and one beside a live teacher pins a cache it never "
+                "trained on. Drop it from callbacks."
             )
-        reject_lowp_teacher(teacher_model)
+        if (teacher_model is None) == (teacher_targets is None):
+            raise ValueError(
+                "Pass exactly one of teacher_model, a live teacher that scores every batch, and teacher_targets, a "
+                "cache of its sampled tokens (load_teacher_targets)."
+            )
+        if teacher_targets is not None:
+            train_dataset, eval_dataset = self._attach_teacher_targets(
+                teacher_targets, args, train_dataset, eval_dataset
+            )
+            callbacks = [*(callbacks or []), TeacherTargetsCheckpointCallback(teacher_targets.pin)]
+        elif teacher_tokenizer is None:
+            raise ValueError("teacher_tokenizer must be given with a teacher_model: the vocabulary checks compare it")
+        else:
+            self._verify_live_teacher(teacher_model)
+        self._teacher_targets = teacher_targets
         if isinstance(student_model, str) and parallelism_config is not None and parallelism_config.lowp.enabled:
             raise ValueError(
                 f"student_model is a path ({student_model!r}), and the trainer loads a path without "
@@ -209,9 +234,11 @@ class DistributedTeacherDistillationTrainer(
         )
 
         self._aligned_groups = is_aligned_group_loss(args.distill_loss)
-        if self._aligned_groups:
+        if self._aligned_groups or teacher_targets is not None:
             keep_all_dataset_columns(args)
-        else:
+        if teacher_targets is not None:
+            self.distillation_loss_fn = SAMPLED_TARGET_DIVERGENCES[args.distill_loss]
+        elif not self._aligned_groups:
             self.distillation_loss_fn = require_distill_loss(args)
 
         self.teacher_model = teacher_model
@@ -234,7 +261,10 @@ class DistributedTeacherDistillationTrainer(
 
         self._configure_distributed_modes()
         tokenizer = resolve_tokenizer(self.processing_class)
-        if self._aligned_groups:
+        if teacher_targets is not None:
+            self._vocab_width = resolve_teacher_targets_vocab_width(teacher_targets, self.model.config, tokenizer)
+            device = None
+        elif self._aligned_groups:
             device = self._configure_aligned_groups(tokenizer, teacher_tokenizer)
         else:
             reject_token_loss_across_tokenizers(self.args.distill_loss, tokenizer, teacher_tokenizer)
@@ -246,7 +276,51 @@ class DistributedTeacherDistillationTrainer(
             self._reject_unchunkable_loss()
         self._warn_if_full_logits_large()
         if is_global_main_process():
-            logger.info(f"Teacher model moved to {device} and set to eval mode")
+            if teacher_targets is None:
+                logger.info(f"Teacher model moved to {device} and set to eval mode")
+            else:
+                logger.info(
+                    f"Training from cached teacher targets at {teacher_targets.directory} "
+                    f"(N={teacher_targets.num_samples} draws per position); no teacher loaded"
+                )
+
+    @staticmethod
+    def _verify_live_teacher(teacher_model) -> None:
+        if isinstance(teacher_model, str):
+            raise TypeError(
+                "teacher_model must be an already-loaded module: a path handed here would be fetched without the "
+                "run's revision pin, dtype, sinks policy and VLM device placement, which load_frozen_auxiliary_model "
+                "resolves. Load the teacher with load_frozen_auxiliary_model and pass the module."
+            )
+        # Read off the load's stamp, not the tensors: a checkpoint trained without sinks holds them at the
+        # neutralized value and is a faithful teacher under a live policy.
+        if stamped_sinks_policy(teacher_model) is SinksPolicy.NEUTRALIZED:
+            raise ValueError(
+                f"The GptOss teacher was loaded with its attention sinks neutralized (reset_sinks=True), and "
+                f"{NEUTRALIZED_TEACHER_SINKS_COST}, so the student would fit a degenerate target. Load the teacher with "
+                f"reset_sinks=False (load_frozen_auxiliary_model), on a sink-carrying attention implementation "
+                f"({SINK_CARRYING_ATTN_HINT})."
+            )
+        reject_lowp_teacher(teacher_model)
+
+    @staticmethod
+    def _attach_teacher_targets(teacher_targets: TeacherTargets, args, train_dataset, eval_dataset):
+        """COLLECTIVE: ``(train, eval)`` with their cached target columns, the ``train`` and ``test`` splits the
+        producer scored, once the config is one the cache serves and each split's identity matches."""
+        reject_unservable_by_teacher_targets(args)
+        verify_teacher_targets_temperature(teacher_targets, args.distill_temperature)
+        for name, dataset in (("train", train_dataset), ("evaluation", eval_dataset)):
+            if dataset is not None and not isinstance(dataset, Dataset):
+                raise ValueError(
+                    f"teacher_targets attaches to one map-style {name} Dataset by row order, got "
+                    f"{type(dataset).__name__}."
+                )
+        settings = teacher_target_settings(args)
+        if train_dataset is not None:
+            train_dataset = attach_teacher_targets(train_dataset, "train", teacher_targets, settings)
+        if eval_dataset is not None:
+            eval_dataset = attach_teacher_targets(eval_dataset, "test", teacher_targets, settings)
+        return train_dataset, eval_dataset
 
     def _configure_aligned_groups(self, tokenizer, teacher_tokenizer) -> torch.device:
         """Place the teacher and bind the group comparison, its tensors on the student's device."""
@@ -271,20 +345,37 @@ class DistributedTeacherDistillationTrainer(
         if args.use_chunked_distillation_loss or not torch.cuda.is_available() or (args.max_length or 0) <= 0:
             return
         # Each model's forward returns all its head rows, more than the compared width when the two differ.
-        vocab = max(
-            model.config.get_text_config().vocab_size
-            for model in (self.accelerator.unwrap_model(self.model), self.teacher_model)
-        )
+        models = [self.accelerator.unwrap_model(self.model)]
+        if self._teacher_targets is None:
+            models.append(self.teacher_model)
+        vocab = max(model.config.get_text_config().vocab_size for model in models)
+        if self._teacher_targets is not None:
+            planes = _CACHED_TARGET_LOGITS_PLANES
+            # The cache refuses the chunked loss, so the student's own logits are the lever.
+            remedy = (
+                "Enable gradient checkpointing, train PEFT adapters, or lower max_length or the per-device batch size"
+            )
+        else:
+            planes = _ALIGNED_FULL_LOGITS_PLANES if self._aligned_groups else _FULL_LOGITS_PLANES
+            remedy = "Set use_chunked_distillation_loss: true to project the logits a chunk of positions at a time"
         warn_if_full_logits_large(
             args,
             LogitsWidth(args.max_length, "max_length"),
             vocab,
             self.accelerator.device,
-            bytes_per_logit=(_ALIGNED_FULL_LOGITS_PLANES if self._aligned_groups else _FULL_LOGITS_PLANES)
-            * resolve_training_dtype(args).itemsize,
+            bytes_per_logit=planes * resolve_training_dtype(args).itemsize,
             loss="distillation loss",
-            remedy="Set use_chunked_distillation_loss: true to project the logits a chunk of positions at a time",
+            remedy=remedy,
         )
+
+    def _load_from_checkpoint(
+        self, resume_from_checkpoint: str, model: nn.Module = None, *, for_best_model: bool = False
+    ) -> None:
+        """A resume first refuses, on every rank together and before any weight loads, a checkpoint whose recorded
+        teacher targets are not this run's: another cache, a cache under a live teacher, or none under a cache."""
+        if not for_best_model:
+            verify_resumed_teacher_targets(resume_from_checkpoint, self._teacher_targets)
+        super()._load_from_checkpoint(resume_from_checkpoint, model, for_best_model=for_best_model)
 
     def _resolve_chunked_loss_modules(self) -> _ChunkedLossModules:
         """Resolved once, as each lookup unwraps a model through its whole module tree. Raises where the projection
@@ -311,14 +402,19 @@ class DistributedTeacherDistillationTrainer(
         real_rows = self.eval_split_rows(hard_labels.size(0))
         supervised[real_rows:] = False
 
-        model_inputs = logits_forward_inputs({k: v for k, v in inputs.items() if k not in TEACHER_BATCH_COLUMNS})
+        model_inputs = logits_forward_inputs({k: v for k, v in inputs.items() if k not in _NON_FORWARD_COLUMNS})
         metrics = {}
         if self._aligned_groups:
             student_outputs, distillation_loss, sft_loss = self._aligned_group_losses(
                 model, inputs, model_inputs, hard_labels, supervised, metrics
             )
         else:
-            if self.args.use_chunked_distillation_loss:
+            if self._teacher_targets is not None:
+                student_outputs, distillation_loss, token_cross_entropy = self._cached_target_loss_terms(
+                    model, inputs, model_inputs, hard_labels
+                )
+                gate = None
+            elif self.args.use_chunked_distillation_loss:
                 student_outputs = CausalLMOutputWithPast()
                 distillation_loss, token_cross_entropy, gate = self._projected_loss_terms(
                     model, model_inputs, hard_labels, supervised
@@ -375,6 +471,31 @@ class DistributedTeacherDistillationTrainer(
             else None
         )
         return student_outputs, distillation_loss, token_cross_entropy, gate
+
+    def _cached_target_loss_terms(self, model, inputs, model_inputs, hard_labels):
+        """``(student outputs, distillation, cross-entropy)`` per position against the batch's cached targets, from the
+        student's full logits; a target ``t = count / N`` is zero off its supervised positions."""
+        missing = [name for name in TEACHER_TARGET_COLUMNS if name not in inputs]
+        if missing:
+            raise ValueError(
+                f"Training from teacher_targets needs the batch's {list(TEACHER_TARGET_COLUMNS)} and it lacks {missing}. "
+                f"Collate with TeacherTargetsCollator over the rows the trainer attached the cache to."
+            )
+        with peft_bf16_autocast(self._peft_has_been_casted_to_bf16, self.accelerator.device):
+            student_outputs = model(**model_inputs)
+        student_logits = student_outputs.logits[..., :-1, : self._vocab_width]
+        target_ids = inputs["teacher_target_ids"].to(student_logits.device)
+        target_probs = inputs["teacher_target_counts"].to(student_logits.device, torch.float32)
+        distillation_loss, token_cross_entropy = sampled_target_terms(
+            self.distillation_loss_fn,
+            student_logits,
+            target_ids,
+            target_probs / self._teacher_targets.num_samples,
+            self.args.distill_temperature,
+            hard_labels,
+            trains_cross_entropy=self.args.distill_alpha != 1.0,
+        )
+        return student_outputs, distillation_loss, token_cross_entropy
 
     def _projected_loss_terms(self, model, model_inputs, hard_labels, supervised):
         """``(distillation, cross-entropy, gate or None)`` per supervised position, the only ones projected, with no
