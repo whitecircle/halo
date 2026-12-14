@@ -267,10 +267,13 @@ def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
         assert torch.equal(twin[f"{module}.weight"], dequantize(weights.tensor(module))), module
 
 
-def test_each_module_reads_the_codes_of_the_name_it_loads_into(tmp_path):
+@pytest.mark.parametrize("excluded", [False, True], ids=["all", "layer-0-experts-excluded"])
+def test_each_module_reads_the_codes_of_the_name_it_loads_into(tmp_path, excluded):
     """DeepSeek-V4 stores ``ffn.shared_experts.w1`` and ``ffn.experts.<i>.w1`` and loads them as
     ``mlp.shared_experts.gate_proj`` and into the EP layer at ``mlp``, the names the pass gives its sites. A diagonal
-    pass over those names must export the round-to-nearest export bit for bit."""
+    pass over those names must export the round-to-nearest export bit for bit. With layer 0's routed experts kept in
+    bf16 by ``--exclude``, their sites count as read through the names they load into, which differ from the stored
+    ones here."""
     src = tmp_path / "dsv4"
     build_tiny_family_checkpoint(TINY_MOE_FAMILIES["deepseek_v4"], str(src), overrides={"num_hidden_layers": 2})
     ckpt = {key: value for shard in src.glob("*.safetensors") for key, value in load_file(shard).items()}
@@ -343,14 +346,23 @@ def test_each_module_reads_the_codes_of_the_name_it_loads_into(tmp_path):
     }
     write_calibration(directory, manifest, None, generation=_GENERATION)
     nearest, rounded = tmp_path / "rtn", tmp_path / "gptq_out"
-    quantize_checkpoint(str(src), str(nearest), "nvfp4", export_format=COMPRESSED_TENSORS)
+    exclude = DEFAULT_EXCLUDE + (r"|layers\.0\.ffn\.experts\." if excluded else "")
+    quantize_checkpoint(str(src), str(nearest), "nvfp4", export_format=COMPRESSED_TENSORS, exclude=exclude)
     quantize_checkpoint(
-        str(src), str(rounded), "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=directory
+        str(src),
+        str(rounded),
+        "nvfp4",
+        export_format=COMPRESSED_TENSORS,
+        rounding="gptq",
+        gptq_dir=directory,
+        exclude=exclude,
     )
     want, got = ({k: v for f in d.glob("*.safetensors") for k, v in load_file(f).items()} for d in (nearest, rounded))
     assert set(got) == set(want)
     assert all(torch.equal(got[key].view(torch.uint8), want[key].view(torch.uint8)) for key in want)
-    assert _manifest(rounded)["rounding"]["rounded_modules"] == 2 * 3 * (experts + 1)
+    assert _manifest(rounded)["rounding"]["rounded_modules"] == 2 * 3 * (experts + 1) - (
+        3 * experts if excluded else 0
+    )
 
 
 def _refused(tmp_path, match: str, *, fmt="nvfp4", gptq=None, ckpt=None, **kwargs) -> None:
@@ -466,6 +478,23 @@ def test_a_site_counting_other_experts_is_refused(tmp_path):
     _refused(
         tmp_path, r"counts 3 experts at 'model\.layers\.1\.mlp\.down_proj', and the checkpoint holds 2", gptq=gptq
     )
+
+
+def test_a_left_out_expert_beyond_the_sites_count_is_refused(tmp_path):
+    """A module ``--exclude`` keeps in bf16 takes no codes, but its expert index still counts: block 1's second expert
+    left out against a pass that counted one expert there is another model, not codes to skip."""
+    gptq = _edit_manifest(
+        _gptq(tmp_path, _weights(), "nvfp4"),
+        lambda m: [
+            m["gptq"]["sites"][f"model.layers.1.mlp.{attr}"].update(groups=1) for attr in ("gate_up_proj", "down_proj")
+        ],
+    )
+    left_out = [module for module in _modules() if module.startswith("model.layers.1.mlp.experts.1.")]
+    modules = [module for module in _modules() if module not in left_out]
+    with pytest.raises(
+        ValueError, match=r"counts 1 experts at 'model\.layers\.1\.mlp\.[a-z_]+', and the checkpoint holds 2"
+    ):
+        read_gptq_weights(gptq, modules, fmt="nvfp4", scope=_SCOPE, compute_dtype=torch.bfloat16, left_out=left_out)
 
 
 def test_a_starved_count_the_rank_files_do_not_match_is_refused(tmp_path):

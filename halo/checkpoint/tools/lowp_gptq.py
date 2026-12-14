@@ -216,14 +216,19 @@ def read_gptq_weights(
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
         site = loaded if site is None else site
         entry = sites.get(site)
-        if entry is None or entry["kind"] != kind or expert >= entry["groups"]:
+        if entry is None or entry["kind"] != kind:
+            if module not in skipped:
+                uncovered.append(module)
+            continue
+        # Read before the count check, so a left-out expert past the site's count still reaches the miscount below.
+        read.setdefault(site, set()).add(expert)
+        if expert >= entry["groups"]:
             if module not in skipped:
                 uncovered.append(module)
             continue
         partitions = entry["partitions"]
         partition = 0 if len(partitions) == 1 else position
         start = sum(partitions[:partition])
-        read.setdefault(site, set()).add(expert)
         located = index.get((site, expert))
         if located is None:
             starved_experts.setdefault(site, set()).add(expert)
