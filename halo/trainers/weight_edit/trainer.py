@@ -102,22 +102,39 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         sigma = kwargs.pop("sigma", 1e-3)
         seed = kwargs.pop("seed", 0)
         output_dir = kwargs.pop("output_dir", None)
+        rollout_score_fn = kwargs.pop("rollout_score_fn", None)
         if args or kwargs:
             raise NotImplementedError(
                 "WeightEditTrainer takes only model=, processing_class=, conversations=, held_out=, dataset=, "
-                "rewards=, model_revision=, steps=, sigma=, seed= and output_dir= as keywords; training arguments "
-                "are not wired "
+                "rewards=, model_revision=, steps=, sigma=, seed=, output_dir= and rollout_score_fn= as keywords; "
+                "training arguments are not wired "
                 f"(got {len(args)} positional and {sorted(kwargs)} keyword arguments)."
             )
         reward_funcs, reward_weights = _reward_functions(rewards)
-        # Neither tokenizer nor conversations: a subclass scores a stand-in module. One of the two still refuses.
-        stand_in = not reward_funcs and processing_class is None and conversations is None and not held_out
-        if model is None or (not reward_funcs and not stand_in and (processing_class is None or not conversations)):
+        if rollout_score_fn is not None and not callable(rollout_score_fn):
+            raise ValueError(f"rollout_score_fn must be callable or omitted, got {rollout_score_fn!r}.")
+        if rollout_score_fn is not None and reward_funcs:
+            raise ValueError(
+                "WeightEditTrainer refuses rollout_score_fn= with rewards=; the live rollout replaces the RLVR "
+                "reward mean, not the completion log-probability."
+            )
+        # Neither tokenizer nor conversations: a subclass or rollout_score_fn scores. One of the two still refuses.
+        stand_in = (
+            not reward_funcs
+            and processing_class is None
+            and conversations is None
+            and not held_out
+            and rollout_score_fn is None
+        )
+        has_rollout = rollout_score_fn is not None
+        if model is None or (
+            not reward_funcs and not stand_in and not has_rollout and (processing_class is None or not conversations)
+        ):
             raise ValueError(
                 "WeightEditTrainer needs model= (a module with a parameter named like 'lora_B'). To score tokens, "
                 "also pass processing_class= (its tokenizer) and conversations= (a non-empty list of "
                 "{'prompt', 'completion'} dicts); pass neither to skip tokenization. A rewards= list scores those "
-                "rows in place of the completion log-probability."
+                "rows in place of the completion log-probability. rollout_score_fn= scores a live rollout instead."
             )
         if reward_funcs and not conversations:
             raise ValueError(
@@ -137,7 +154,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             )
         self.model = model
         self.processing_class = processing_class
-        self.conversations = [] if stand_in else list(conversations)
+        self.conversations = [] if (stand_in or has_rollout) else list(conversations)
         self.held_out = [] if not held_out else list(held_out)
         self.dataset = dataset
         self.reward_funcs = reward_funcs
@@ -147,6 +164,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         self.sigma = sigma
         self.seed = seed
         self.output_dir = output_dir
+        self.rollout_score_fn = rollout_score_fn
         self.lora_b = {name: param for name, param in model.named_parameters() if "lora_B" in name}
         if not self.lora_b:
             raise ValueError(
@@ -159,7 +177,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             # The reward reads the row text. Tokenizing would demand a tokenizer the list does not use.
             self.scored_rows = []
             self.held_out_rows = []
-        elif stand_in:
+        elif has_rollout or stand_in:
             self.scored_rows = []
             self.held_out_rows = []
         else:
@@ -284,11 +302,14 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         """The score the keep compares.
 
         With ``rewards``, the mean over training rows of the weighted reward-function scores, the same functions
-        and weights online GRPO hands TRL. Otherwise the mean log-probability of every training completion token,
-        over one forward. Rows are padded to the longest. Pad positions are 0 in the attention mask and are left
-        out of the mean. The mean is the token-weighted mean across conversations. Held-out rows are not included.
-        Raises when no conversation was tokenized and no reward list was given.
+        and weights online GRPO hands TRL. With ``rollout_score_fn``, that callable's return value. Otherwise the
+        mean log-probability of every training completion token, over one forward. Rows are padded to the longest.
+        Pad positions are 0 in the attention mask and are left out of the mean. The mean is the token-weighted mean
+        across conversations. Held-out rows are not included. Raises when no conversation was tokenized and no
+        reward list or rollout hook was given.
         """
+        if self.rollout_score_fn is not None:
+            return float(self.rollout_score_fn())
         if self.reward_funcs:
             return self._mean_reward(self.conversations)
         if not self.scored_rows:

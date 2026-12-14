@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 yaml = ["PyYAML"]
 eval = ["transformers", "peft", "accelerate", "safetensors", "huggingface_hub"]
+textworld = ["textworld"]
 
 [project.scripts]
 halo-residual = "halo_pers.scripts.run_residual_compare:main"

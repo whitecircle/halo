@@ -1,0 +1,70 @@
+"""Live TextWorld env + rollout_score_fn on WeightEditTrainer (CPU)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, Qwen3Config
+
+_ROOT = Path(__file__).resolve().parents[1]
+_REPO = _ROOT.parent
+_SRC = _ROOT / "src"
+for path in (_REPO, _SRC):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+pytest.importorskip("textworld")
+
+from halo_pers.envs.textworld_two_room import QUEST_COMMANDS, run_episode  # noqa: E402
+
+from halo.trainers.weight_edit.trainer import WeightEditTrainer  # noqa: E402
+from tests.cpu.trainers.test_weight_edit_trainer import _block_stock_train, _snapshot, _unchanged  # noqa: E402
+
+
+def _tiny_lora():
+    config = Qwen3Config(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        intermediate_size=64,
+        vocab_size=256,
+    )
+    return get_peft_model(
+        AutoModelForCausalLM.from_config(config),
+        LoraConfig(target_modules=["q_proj", "v_proj"], r=4, lora_dropout=0.0),
+    )
+
+
+def test_walkthrough_scores_three():
+    def walk(_observation: str, step: int) -> str:
+        if step < len(QUEST_COMMANDS):
+            return QUEST_COMMANDS[step]
+        return "look"
+
+    assert run_episode(walk, seed=10) == 3
+
+
+def test_weight_edit_rollout_keep_and_undo(monkeypatch):
+    _block_stock_train(monkeypatch)
+    module = _tiny_lora()
+    scores = iter([1.0, 2.5, 2.0])
+    trainer = WeightEditTrainer(
+        model=module,
+        rollout_score_fn=lambda: next(scores),
+        steps=2,
+        sigma=0.01,
+        seed=0,
+    )
+    saved = _snapshot(trainer)
+    result = trainer.train()
+    assert result["start_score"] == 1.0 and result["final_score"] == 2.5
+    assert result["history"][0]["kept"] is True and result["history"][1]["kept"] is False
+    assert not _unchanged(trainer, saved)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

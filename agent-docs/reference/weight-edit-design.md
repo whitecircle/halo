@@ -28,6 +28,9 @@ The constructor takes keywords only and refuses a positional argument or an unkn
   The keep calls those functions, including `source: judge`, and uses their weighted mean. A veto judge (one listing
   `checks`) is refused. Each row then needs a prompt and a completion string; an `answer` is forwarded when the row
   has one, and a missing answer is an empty string. Omitted, the keep uses the completion log-probability.
+- `rollout_score_fn`: a zero-argument callable, or omitted. Set, `resolve_reward` returns its value and refuses
+  `rewards=`. The callable is expected to score the current weights (for example a live environment rollout). Omitted,
+  scoring stays on `rewards` or the completion log-probability.
 - `steps`, `sigma` and `seed`: the number of steps, the noise's standard deviation and the run seed.
   A seed outside `[0, 2**32)` raises, since it fills the high half of each step's 64-bit generator seed.
   The YAML defaults are on [WeightEditConfig](configuration-reference.md#weighteditconfig).
@@ -94,7 +97,8 @@ that a resume continues the same seed stream and matches one uninterrupted run, 
 rises every B matrix ends equal to its start with `torch.equal`, that an undo restores the last kept edit rather
 than the start, that each score after the first sees moved weights, that a step's noise replays from its seed, that
 subtracting the noise would not restore these weights, that a rising score keeps every edit, and that each refusal
-raises. `tests/cpu/trainers/test_weight_edit_rewards.py` checks that a `rewards` list parses with `parse_reward_terms`,
+raises. `tests/cpu/trainers/test_weight_edit_rollout_hook.py` checks that `rollout_score_fn` refuses `rewards=`, keeps when the
+callable's score rises, undoes when it does not, and reads the weights after each edit. `tests/cpu/trainers/test_weight_edit_rewards.py` checks that a `rewards` list parses with `parse_reward_terms`,
 that the keep uses the weighted mean of the functions `build_trl_reward_functions` builds, and that a rising judge
 score is kept while a falling one is undone. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis
 size fails parsing and that world size
