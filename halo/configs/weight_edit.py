@@ -31,9 +31,10 @@ class WeightEditScriptArguments(ValidatedConfig):
     test_size: float | None = field(
         default=None,
         metadata={
-            "help": "Test split proportion, like 0.05; unset keeps the dataset's own split. Set on a dataset that "
-            "already has a test split, it concatenates the two and re-splits. The test split is scored and does "
-            "not decide the keep. Ignored when a row's split field marks held_out."
+            "help": "Test split proportion, like 0.05; unset keeps the dataset's own split, and a train-only source "
+            "has no held-out rows. Set on a dataset that already has a test split, it concatenates the two and "
+            "re-splits. The test split is scored and does not decide the keep. Ignored when a row's split field "
+            "marks held_out."
         },
     )
     prompt_field: str = field(

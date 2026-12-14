@@ -73,3 +73,7 @@ def test_the_unedited_policy_starts_at_zero():
     policy = TiedHoverPolicy()
     assert policy.lora_B_tied.shape == (1, 12)
     assert float(policy.lora_B_tied.abs().sum()) == 0.0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -65,10 +65,6 @@ def load_weight_edit_model(model_config: ModelArguments, config: WeightEditConfi
     return model
 
 
-# The GRPO loader copies this many leading training rows into a placeholder test split when the source has none.
-_PLACEHOLDER_TEST_ROWS = 100
-
-
 def _dataset_label(dataset) -> str:
     if isinstance(dataset, list):
         return ", ".join(dataset)
@@ -96,15 +92,6 @@ def _one_row(row, args: WeightEditScriptArguments, label: str, index: int) -> di
 
 def _rows(dataset, args: WeightEditScriptArguments, label: str) -> list[dict]:
     return [_one_row(row, args, label, index) for index, row in enumerate(dataset)]
-
-
-def _is_placeholder_test(loaded) -> bool:
-    """The loader's stand-in test split, a copy of the training head, is not a held-out set."""
-    train, test = loaded["train"], loaded["test"]
-    width = min(_PLACEHOLDER_TEST_ROWS, len(train))
-    if len(test) != width:
-        return False
-    return test.to_list() == train.select(range(width)).to_list()
 
 
 def _uses_split_marker(dataset, label: str) -> bool:
@@ -135,14 +122,16 @@ def load_weight_edit_rows(args: WeightEditScriptArguments) -> tuple[list[dict], 
     """Training rows and held-out rows from the dataset loader online GRPO uses.
 
     ``load_script_datasets`` accepts a Hub id, an ``s3://`` URI, a ``save_to_disk`` directory and a data file.
-    A row ``split`` of ``held_out`` is scored and left out of the keep. Otherwise the source's test split is
-    the held-out set, and a placeholder test the loader invented is not.
+    ``placeholder_test=False`` leaves a train-only source without a test split, so ``dataset_ratio`` cannot
+    turn a prefix of the training rows into the held-out set. A row ``split`` of ``held_out`` is scored and
+    left out of the keep. Otherwise a test split the source ships, or the split ``test_size`` cuts, is held out.
     """
     loaded, _presharded = load_script_datasets(
         args,
         ParallelismConfig(world_size=1, gpus_per_node=1),
         conversation_field=args.prompt_field,
         conversation_knob="prompt_field",
+        placeholder_test=False,
     )
     label = _dataset_label(args.dataset)
     if any(term.reads_answer for term in args.reward_terms):
@@ -153,7 +142,7 @@ def load_weight_edit_rows(args: WeightEditScriptArguments) -> tuple[list[dict], 
     training = _rows(train, args, label)
     if not training:
         raise ValueError(f"{label} has no training rows. A held-out row is scored and does not decide the keep.")
-    if args.test_size is None and _is_placeholder_test(loaded):
+    if "test" not in loaded:
         return training, []
     return training, _rows(loaded["test"], args, label)
 

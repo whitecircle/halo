@@ -5,7 +5,7 @@ import importlib.util
 
 import pytest
 import torch.distributed as dist
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
@@ -53,6 +53,46 @@ def test_a_file_without_a_held_out_marker_has_no_held_out_rows(tmp_path):
     training, held_out = _launch_module().load_weight_edit_rows(WeightEditScriptArguments(dataset=str(path)))
 
     assert [row["prompt"] for row in training] == ["one", "two"]
+    assert held_out == []
+
+
+def test_a_train_only_file_with_a_ratio_has_no_held_out_rows(tmp_path):
+    """200 rows at ``dataset_ratio`` 0.5. A 100-row copy of the training head, subset on its own, is 50 rows."""
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(f'{{"prompt": "p{i}", "completion": "c{i}"}}\n' for i in range(200)), encoding="utf-8")
+    args = WeightEditScriptArguments(dataset=str(path), dataset_ratio=0.5)
+
+    training, held_out = _launch_module().load_weight_edit_rows(args)
+
+    assert len(training) == 100
+    assert held_out == []
+
+
+def test_a_saved_test_split_is_held_out(tmp_path):
+    directory = tmp_path / "rows"
+    DatasetDict(
+        {
+            "train": Dataset.from_list([{"prompt": "train", "completion": "a"}]),
+            "test": Dataset.from_list([{"prompt": "hold", "completion": "b"}]),
+        }
+    ).save_to_disk(str(directory))
+
+    training, held_out = _launch_module().load_weight_edit_rows(WeightEditScriptArguments(dataset=str(directory)))
+
+    assert training == [{"prompt": "train", "completion": "a"}]
+    assert held_out == [{"prompt": "hold", "completion": "b"}]
+
+
+def test_a_train_only_list_has_no_held_out_rows(tmp_path):
+    first = tmp_path / "a.jsonl"
+    second = tmp_path / "b.jsonl"
+    first.write_text("".join(f'{{"prompt": "a{i}", "completion": "c{i}"}}\n' for i in range(3)), encoding="utf-8")
+    second.write_text("".join(f'{{"prompt": "b{i}", "completion": "d{i}"}}\n' for i in range(3)), encoding="utf-8")
+    args = WeightEditScriptArguments(dataset=[str(first), str(second)])
+
+    training, held_out = _launch_module().load_weight_edit_rows(args)
+
+    assert sorted(row["prompt"] for row in training) == ["a0", "a1", "a2", "b0", "b1", "b2"]
     assert held_out == []
 
 
