@@ -213,6 +213,14 @@ def test_input_queue_full_skip_is_counted_not_silent():
     assert host._prefetch_inflight == 0
 
 
+@pytest.fixture
+def ray_starts(monkeypatch) -> list[str | None]:
+    """Each address the pool start reaches Ray at, with no Ray started."""
+    starts: list[str | None] = []
+    monkeypatch.setattr(async_mod, "ensure_ray_initialized", lambda address=None: starts.append(address))
+    return starts
+
+
 class _StubManager:
     max_concurrent = 4
     num_workers = 2
@@ -319,12 +327,12 @@ def test_a_group_formation_failure_is_joined_over_the_store_not_an_nccl_collecti
     assert joined == [("rollout/weight_sync_group", "RuntimeError: server 3 never loaded")]
 
 
+@pytest.mark.usefixtures("ray_starts")
 def test_generation_starts_only_after_the_resume_restore(monkeypatch):
     """``_init_async_components`` runs before the trainer restores ``resume_from_checkpoint``. A push there ships the
     pre-restore weights, on a resumed LoRA run the zero-init adapter merged into the base."""
     weight = torch.zeros(4)  # a freshly initialized adapter
     host = _LifecycleHost(weight)
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True, init=lambda **kw: None))
     monkeypatch.setattr(async_mod, "RolloutManager", lambda **kwargs: _StubManager())
 
     try:
@@ -442,14 +450,10 @@ def test_a_follower_restores_no_rounds_from_a_checkpoint_that_gave_it_some(tmp_p
     assert follower._resumed_prefetch_rounds == []
 
 
-def test_a_tp_follower_starts_no_ray_and_no_pool(monkeypatch):
+def test_a_tp_follower_starts_no_ray_and_no_pool(monkeypatch, ray_starts):
     host = _LifecycleHost(torch.zeros(1))
     host.follower = True
     host.tp_group_size = 4
-    ray_calls = []
-    monkeypatch.setattr(
-        async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: False, init=lambda **kw: ray_calls.append(kw))
-    )
 
     def refuse(**kwargs):
         raise AssertionError("a follower built a rollout manager")
@@ -458,30 +462,29 @@ def test_a_tp_follower_starts_no_ray_and_no_pool(monkeypatch):
     host._init_async_components()
     host.callbacks[0].on_train_begin(None, None, None)
 
-    assert ray_calls == [] and host._rollout_manager is None and host._loop is None
+    assert ray_starts == [] and host._rollout_manager is None and host._loop is None
     assert host.prefetch_starts == 0, "a follower started a prefetch worker"
     assert host.pushed == [0.0], "a follower must still join the weight push"
 
 
-def test_static_tool_environment_starts_without_discovery(monkeypatch):
+def test_static_tool_environment_starts_without_discovery(monkeypatch, ray_starts):
     host = _LifecycleHost(torch.zeros(1))
     discover = mock.AsyncMock(side_effect=AssertionError("static tools must not connect"))
     host._rollout_env = types.SimpleNamespace(TOOLS_ARRIVE_ON_RESET=False, discover_tools_schema=discover)
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True))
     monkeypatch.setattr(async_mod, "RolloutManager", lambda **kwargs: _StubManager())
 
     try:
         host._init_async_components()
-        assert host._rollout_manager is not None
+        assert host._rollout_manager is not None and ray_starts == [None]
         discover.assert_not_called()
     finally:
         host._loop.close()
 
 
+@pytest.mark.usefixtures("ray_starts")
 def test_a_second_component_init_without_a_cleanup_joins_no_collective_on_any_rank(monkeypatch):
     """A follower holds no manager, so the manager cannot tell it the components are up: the leader returning early
     while the follower re-formed the weight-sync group would hang the group."""
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True, init=lambda **kw: None))
     monkeypatch.setattr(async_mod, "RolloutManager", lambda **kwargs: _StubManager())
     for follower in (False, True):
         host = _LifecycleHost(torch.zeros(1))
@@ -493,18 +496,17 @@ def test_a_second_component_init_without_a_cleanup_joins_no_collective_on_any_ra
         assert formed == [1], f"a second init re-formed the group (follower={follower})"
 
 
-def test_a_tp_follower_still_builds_the_score_only_clients(monkeypatch):
+def test_a_tp_follower_still_builds_the_score_only_clients(ray_starts):
     host = _LifecycleHost(torch.zeros(1))
     host.follower = True
     host.async_config.isr_engine_reference = True
     host._build_engine_rescore_clients = lambda: ["client"]
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True))
     host._start_rank_rollout_components()
-    assert host._engine_rescore_clients == ["client"]
+    assert host._engine_rescore_clients == ["client"] and ray_starts == []
 
 
 @pytest.mark.parametrize(("group_size", "actors"), [(1, 8), (2, 16), (8, 64)])
-def test_a_shared_ray_cluster_splits_its_actor_budget_among_the_leaders(monkeypatch, group_size, actors):
+def test_a_shared_ray_cluster_splits_its_actor_budget_among_the_leaders(monkeypatch, ray_starts, group_size, actors):
     """Followers run no pool, so the budget a shared cluster divides is over the groups, else the cluster-wide pool
     would fall to ``group_size`` times less than ``rollout_actor_budget``."""
     host = _LifecycleHost(torch.zeros(1))
@@ -517,7 +519,8 @@ def test_a_shared_ray_cluster_splits_its_actor_budget_among_the_leaders(monkeypa
         built.update(kwargs)
         return _StubManager()
 
-    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(is_initialized=lambda: True, nodes=lambda: []))
+    # The node count reads the shared cluster's nodes.
+    monkeypatch.setattr(async_mod, "ray", types.SimpleNamespace(nodes=lambda: []))
     monkeypatch.setattr(async_mod, "RolloutManager", manager)
     monkeypatch.setattr(async_mod, "get_global_world_size", lambda: 8)
     monkeypatch.setattr(async_mod, "get_local_world_size", lambda: 8)
@@ -527,6 +530,7 @@ def test_a_shared_ray_cluster_splits_its_actor_budget_among_the_leaders(monkeypa
     finally:
         host._loop.close()
     assert built["num_workers"] == actors
+    assert ray_starts == ["auto"], "the pool start must join the cluster ray_address names"
 
 
 def _expected_order(depth: int, steps: int) -> list[str]:

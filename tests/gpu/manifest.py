@@ -758,7 +758,14 @@ MANIFEST: dict[str, TestSpec] = {
     "optimizers/test_muon_parallel.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "tp", "etp", "moe", "qwen3"),
-        args_matrix=("--mode ep2", "--mode tp2", "--mode etp2"),
+        args_matrix=(
+            "--mode ep2",
+            "--mode tp2",
+            "--mode etp2",
+            "--mode ep1",
+            "--mode ep1_whole",
+            Row("--mode ep2_dp2", nproc=4, markers=("gpu", "full", "4gpu", "ep", "moe", "qwen3")),
+        ),
         timeout=900,
     ),
     "optimizers/test_flash_adamw_parallel.py": TestSpec(
