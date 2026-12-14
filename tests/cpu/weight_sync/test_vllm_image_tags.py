@@ -373,7 +373,7 @@ def test_a_family_passes_the_preflight_on_its_own_tag(server, model_types):
     ],
 )
 def test_a_family_on_the_other_tag_is_refused_with_the_image_that_serves_it(server, model_types, served, remedy):
-    """The release has no Inkling 2 model, and no other family has run on the Inkling 2 build."""
+    """The release serves neither Inkling 2 Small nor Mini. No other family has run on the Inkling 2 build."""
     server.identity = f"{served.build}|{PATCHES}"
     with pytest.raises(ValueError) as refusal:
         _verify(server, model_types)

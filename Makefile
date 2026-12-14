@@ -11,7 +11,7 @@ IMAGE        ?= halo:blackwell
 # SemVer for the versioned image tags the push targets publish alongside the moving tags.
 VERSION      ?= 1.3.1
 # The engine release a server image builds, read off its Dockerfile ARG (the one place it is pinned).
-# Dockerfile.vllm builds two tags: vLLM $(VLLM_VERSION) for every family but Inkling 2, and vLLM's Inkling 2 build.
+# Dockerfile.vllm builds a shared tag for Inkling 2 Small and Mini. Other families use vLLM $(VLLM_VERSION).
 VLLM_VERSION   := $(shell sed -n 's/^ARG VLLM_VERSION=//p' Dockerfile.vllm)
 VLLM_INKLING2_VERSION := $(shell sed -n 's/^ARG VLLM_INKLING2_VERSION=//p' Dockerfile.vllm)
 SGLANG_VERSION := $(shell sed -n 's/^ARG SGLANG_VERSION=//p' Dockerfile.sglang)

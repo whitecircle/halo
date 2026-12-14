@@ -1499,8 +1499,7 @@ def test_native_expert_lora_is_served_only_where_the_engine_takes_it(family, cli
     ids=["inkling2-vllm", "mini-text-vllm", "mini-composite-vllm", "qwen3_moe-vllm", "inkling2-sglang"],
 )
 def test_an_unservable_adapted_module_names_the_server_the_model_needs(family, client_cls, server, monkeypatch):
-    """vLLM serves Inkling 2 from its own tag, so the refusal names that tag, not the release every other family
-    runs on."""
+    """The vLLM error names the Inkling 2 tag for Small and Mini. For other families it names the release tag."""
     model = _inkling2_peft(family, _attention_targets(family, ("q_proj",)))
     monkeypatch.setattr(adapter_sync, "_adapted_modules", lambda _: {"layers.0.mlp.gate": torch.nn.Linear(2, 2)})
     reasons = adapter_sync._unadaptable_reasons(model, _NO_PARALLELISM, client_cls)

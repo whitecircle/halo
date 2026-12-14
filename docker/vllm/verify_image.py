@@ -64,7 +64,7 @@ from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 
 from halo.weight_sync.transport.nccl_library import ncclUniqueId as shim_unique_id
 
-# Dockerfile.vllm's VLLM_ENGINE values: the release tag every family is served from, and the Inkling 2 tag.
+# Dockerfile.vllm sets VLLM_ENGINE to inkling2 for Inkling 2 Small and Mini, and to release for other families.
 RELEASE, INKLING2 = "release", "inkling2"
 # Request fields the Inkling 2 build declares beyond the release's; the client sends none of them.
 INKLING2_INIT_FIELDS = {"use_load_plan", "metadata"}

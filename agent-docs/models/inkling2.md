@@ -96,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental examples/grpo/environmen
   --nproc 2 --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
 ```
 
-The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
+Inkling-2-Small and Inkling-2-Mini share `halo:vllm-0.34.0rc1.dev1133`, the Inkling 2 tag built by `Dockerfile.vllm` ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)). Run `make up-vllm-inkling2` for Small or `make up-vllm-inkling2-mini` for Mini. Both targets set `VLLM_IMAGE` to that tag and pass the model's flags to `docker-compose.vllm.yml`. The release tag `halo:vllm-0.32.0` serves neither model.
 
 The configs set five things for this model:
 
