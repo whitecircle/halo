@@ -26,7 +26,7 @@ from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed import fsdp, mesh
 from halo.entrypoints.distillation_teacher import build_text_distill_collator
-from halo.entrypoints.teacher_target_scoring import write_teacher_targets
+from halo.entrypoints.teacher_target_scoring import run_teacher_target_scoring, write_teacher_targets
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distillation.teacher_targets import (
@@ -293,6 +293,37 @@ def test_the_producer_refuses_to_publish_when_ranks_hold_other_rows(tmp_path):
     for rank in range(2):
         assert "Ranks [1] hold other rows than rank 0" in (tmp_path / f"rank-{rank}.refusal").read_text()
     assert not (tmp_path / "cache" / TEACHER_TARGETS_MANIFEST).exists()
+
+
+def _own_directory_worker(rank: int, root: str) -> None:
+    try:
+        _write_cache(os.path.join(root, f"rank-{rank}"))
+    except RuntimeError as exc:
+        with open(os.path.join(root, f"rank-{rank}.refusal"), "w", encoding="utf-8") as handle:
+            handle.write(str(exc))
+
+
+def test_rank_0_publishes_no_manifest_over_a_shard_it_cannot_see(tmp_path):
+    """Each rank writes under its own directory, as on node-local storage, so rank 0 cannot see rank 1's shard."""
+    run_gloo_ranks(_own_directory_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    for rank in range(2):
+        assert "Rank 0 cannot see" in (tmp_path / f"rank-{rank}.refusal").read_text()
+    assert not (tmp_path / "rank-0" / TEACHER_TARGETS_MANIFEST).exists()
+
+
+def test_the_producer_refuses_a_yaml_that_sets_teacher_targets_before_the_run_starts():
+    config = types.SimpleNamespace(
+        distill_loss="kl_divergence",
+        distill_topk=None,
+        apply_hard_labels=False,
+        use_chunked_distillation_loss=False,
+        resume_from_checkpoint=None,
+    )
+    started = AssertionError("the producer started the run")
+    with patch("halo.entrypoints.teacher_target_scoring.init_training_script", side_effect=started) as init:
+        with pytest.raises(ValueError, match="The producer scores with teacher_model"):
+            run_teacher_target_scoring(types.SimpleNamespace(teacher_targets="cache"), config, None, None, None)
+    init.assert_not_called()
 
 
 def _unreadable_state_worker(rank: int, root: str) -> None:
