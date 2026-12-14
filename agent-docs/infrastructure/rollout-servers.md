@@ -3,8 +3,8 @@
 A rollout server is a **separate inference container**, vLLM 0.32.0 or SGLang 0.5.22, that generates
 the rollouts during RL. The trainer sends prompts over HTTP and pushes updated weights back over a
 per-server NCCL group through the clients in `halo/weight_sync/`; it never imports either engine
-(ABI-incompatible stacks). Inkling 2 is served from a second vLLM tag, `halo:vllm-0.34.0rc1.dev1133`, and
-takes adapters by path in place of a weight push ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only;
+(ABI-incompatible stacks). Inkling-2-Small and Inkling-2-Mini share a second vLLM tag, `halo:vllm-0.34.0rc1.dev1133`.
+Both load adapters by path and keep their launch weights ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only;
 [Async GRPO with Environments](../training-methods/async-grpo/README.md) selects the engine with
 `rollout_backend`. Every other server knob is engine-neutral:
 
@@ -955,7 +955,7 @@ docker run --gpus all --network=host --ipc=host \
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image compose runs; set it to the prebuilt `public.ecr.aws/whitecircle/halo:vllm-0.32.0`, or to `halo:vllm-0.34.0rc1.dev1133` for Inkling 2 (`make up-vllm-inkling2` sets it) |
+| `VLLM_IMAGE` | `halo:vllm-0.32.0` | The image Compose runs. For the prebuilt release, set it to `public.ecr.aws/whitecircle/halo:vllm-0.32.0`. Inkling-2-Small (`make up-vllm-inkling2`) and Inkling-2-Mini (`make up-vllm-inkling2-mini`) both use `halo:vllm-0.34.0rc1.dev1133` |
 | `VLLM_MODEL` | `Qwen/Qwen3-0.6B` | Hub id or local checkpoint |
 | `VLLM_PORT` | `8000` | Bound on the host; drives the serve command, the healthcheck, the container's `VLLM_SERVER_URL` and the Makefile's |
 | `VLLM_CUDA_DEVICES` | `7` | Server GPUs, disjoint from `TRAINER_CUDA_DEVICES` (default `0,1,2,3,4,5,6`; a rank cannot broadcast to itself). Selected via `CUDA_VISIBLE_DEVICES` in a container that sees every GPU: hiding devices instead (`--gpus device=N`) breaks the cross-container P2P import and `/init_weight_transfer_engine` fails with `unhandled cuda error` |

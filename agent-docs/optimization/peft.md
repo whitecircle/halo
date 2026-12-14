@@ -385,9 +385,10 @@ model, and the disabled adapter is the reference) or set `beta: 0` to hold none.
 
 ## Online RL — rollout-server weight sync
 
-Online and Async GRPO with Environments generate rollouts from a separate rollout server, vLLM or SGLang
-([Rollout Servers](../infrastructure/rollout-servers.md#weight-sync)), which loads no adapter unless
-`rollout_adapter_sync` serves the policy as one, on SGLang or, for Inkling 2, on vLLM ([Adapter sync](../infrastructure/rollout-servers.md#adapter-sync)).
+Online GRPO uses a separate vLLM [rollout server](../infrastructure/rollout-servers.md#weight-sync).
+Async GRPO with Environments can also use SGLang. In environmental GRPO,
+[`rollout_adapter_sync`](../infrastructure/rollout-servers.md#adapter-sync) serves LoRA adapters on SGLang.
+On vLLM it supports Inkling-2-Small and Inkling-2-Mini. Mini takes attention adapters only.
 
 Otherwise each NCCL weight sync forwards every base weight with its adapter folded in, under base-model parameter
 names (PEFT prefixes stripped, `lora_*` parameters skipped). Without the fold, the server would generate from the

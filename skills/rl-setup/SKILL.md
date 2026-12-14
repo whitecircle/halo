@@ -31,7 +31,15 @@ synced (its build gates). Concrete commands: [`wiring.md`](wiring.md).
 
 ## End-to-end wiring
 
-1. **Bring up the server.** `make build-vllm` (or `build-sglang`; Inkling 2 is served from `make build-vllm-inkling2`, `make up-vllm-inkling2`), or pull the public image and point
+For environmental GRPO on Inkling 2, run `make build-vllm-inkling2`. Both models use that vLLM image
+and load adapters without a base weight push.
+
+- For Inkling-2-Small, run `make up-vllm-inkling2` then `make train-inkling2`.
+- For Inkling-2-Mini (attention LoRA only), run `make up-vllm-inkling2-mini` then `make train-inkling2-mini`.
+
+For other families, follow these steps.
+
+1. **Bring up the server.** Run `make build-vllm` or `make build-sglang`, or pull the public image and point
    `VLLM_IMAGE` / `SGLANG_IMAGE` at it; then `docker-compose.vllm.yml` / `docker-compose.sglang.yml`, which
    refuse to start without `HALO_SCRATCH` (vLLM) / `SGLANG_MODEL_DIR` (SGLang): export them or set them in
    the repo-root `.env`. Server and trainer GPUs must be **disjoint** (`VLLM_CUDA_DEVICES` vs
