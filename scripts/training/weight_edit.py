@@ -89,6 +89,9 @@ def read_prompt_completion_rows(path: str) -> tuple[list[dict[str, str]], list[d
         if split not in ("train", "held_out"):
             raise ValueError(f"{source} line {line_number} split={split!r} is not 'train' or 'held_out'.")
         pair = {"prompt": prompt, "completion": completion}
+        answer = row.get("answer")
+        if answer is not None:
+            pair["answer"] = answer
         (held_out if split == "held_out" else training).append(pair)
     if not training:
         raise ValueError(f"{source} has no training rows. A held-out row is scored and does not decide the keep.")
@@ -116,6 +119,7 @@ def main() -> None:
         conversations=training,
         held_out=held_out,
         dataset=args.dataset,
+        rewards=args.rewards,
         steps=config.steps,
         sigma=config.sigma,
         seed=config.seed,

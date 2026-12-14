@@ -495,7 +495,8 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `dataset` | `str` | required | JSONL file of objects with non-empty string `prompt` and `completion` fields, one object per line. `split` is `train` when omitted, or `held_out`. The keep reads the training rows only. |
+| `dataset` | `str` | required | JSONL file of objects with non-empty string `prompt` and `completion` fields, one object per line. `split` is `train` when omitted, or `held_out`. The keep reads the training rows only. An `answer` field is forwarded to the reward when the row has one. |
+| `rewards` | `list[dict] \| None` | `None` | Online GRPO reward terms, each `{source, name?, weight?, exponent?, ...}`, parsed with `parse_reward_terms` and called through `build_trl_reward_functions`. Sources: `accuracy`, `format`, `judge` (a veto judge listing `checks` is refused), `reward_model`, `whitecircle`. Unset, the keep uses the completion log-probability. YAML-only. See [Reward Terms](../training-methods/grpo/rewards/README.md). |
 
 ## EnvironmentConfig
 

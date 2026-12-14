@@ -1,17 +1,47 @@
 """Weight-edit run settings. The script reads a JSONL of prompt and completion pairs on one process."""
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from halo.config_validation import ValidatedConfig, require_finite, require_int, require_text
+from halo.rewards.graders.verifiable import RLVR_REWARD_SOURCES
+from halo.rewards.terms import RewardTerm, parse_reward_terms, read_context_files, reject_veto_judges
 
 
 @dataclass
-class WeightEditScriptArguments:
-    """The JSONL of prompt and completion strings this run scores."""
+class WeightEditScriptArguments(ValidatedConfig):
+    """The JSONL of prompt and completion strings this run scores, and the optional GRPO reward list."""
 
     dataset: str = field(
         metadata={"help": "JSONL file of objects with string prompt and completion fields, one object per line."}
     )
+    rewards: list[dict[str, Any]] | None = field(
+        default=None,
+        metadata={
+            "help": "Reward terms, each {source, name?, weight?, exponent?, ...} and one reward function, parsed "
+            "like online GRPO: 'accuracy', 'format', 'judge' (a veto judge listing checks is refused), "
+            "'reward_model' or 'whitecircle'. Unset, the keep uses the completion log-probability. YAML-only. "
+            "See agent-docs/training-methods/grpo/rewards/README.md."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if self.rewards is not None:
+            self.rewards = read_context_files(self.rewards)
+        super().__post_init__()
+
+    @property
+    def reward_terms(self) -> tuple[RewardTerm, ...]:
+        """Empty when ``rewards`` is omitted. A veto judge is refused: the keep has no environment objective."""
+        if self.rewards is None:
+            return ()
+        terms = parse_reward_terms(self.rewards, RLVR_REWARD_SOURCES)
+        reject_veto_judges(terms, where="weight edit")
+        return terms
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        self.reward_terms  # noqa: B018  a bad list fails at parse, before the model loads
 
 
 @dataclass
