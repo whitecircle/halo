@@ -104,7 +104,10 @@ The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-
 `load_script_datasets`, the loader online GRPO uses, then moves the model onto this process's device before the
 trainer tokenizes, so the training rows and the held-out rows sit on that device. A row with `split: held_out` is
 scored and left out of the keep. Without that marker, the source's test split is the held-out set, and the
-placeholder test the loader adds when the source has none is not. The example is under `examples/weight_edit/qwen3/`.
+placeholder test the loader adds when the source has none is not. The pairs example is under
+`examples/weight_edit/qwen3/`. `examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on one text
+quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row hash and
+the GPU name. The quest return of the written command is the accuracy reward, and that number decides the keep.
 The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## HoverAviary
