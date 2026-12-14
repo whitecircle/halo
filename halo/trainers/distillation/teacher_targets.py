@@ -281,27 +281,41 @@ def verify_teacher_target_label_settings(targets: TeacherTargets, settings: Mapp
         )
 
 
-def verify_resumed_teacher_targets(resume_checkpoint: str | None, targets: TeacherTargets) -> None:
-    """COLLECTIVE: raise on every rank where ``resume_checkpoint`` trained on another cache than ``targets``, or on
-    none: a cache scored again into its directory keeps the rows and moves the run onto other draws."""
-    if resume_checkpoint is None:
-        return
+def _resumed_teacher_source_refusal(resume_checkpoint: str, targets: TeacherTargets | None) -> str | None:
     saved = find_saved_teacher_targets(resume_checkpoint)
-    live = targets.pin
-    failure = None
+    if targets is None:
+        if saved is None:
+            return None
+        return (
+            f"Checkpoint {resume_checkpoint} trained on the teacher targets {saved}, and this run distills from a live "
+            f"teacher_model. Its checkpoints would keep naming that cache, so a cached resume from one of them would "
+            f"pass its check. Resume it with teacher_targets set to that cache, or start a new run."
+        )
     if saved is None:
-        failure = (
+        return (
             f"Checkpoint {resume_checkpoint} records no teacher targets, so it was trained from a live teacher or "
             f"before the pin existed, and the cache it would continue on is unknown. Resume it with the "
             f"teacher_model it trained with, or start a new run from teacher_targets."
         )
-    elif saved["manifest_sha256"] != live["manifest_sha256"]:
-        failure = (
+    if saved["manifest_sha256"] != targets.pin["manifest_sha256"]:
+        return (
             f"Checkpoint {resume_checkpoint} trained on the teacher targets {saved}, and teacher_targets now holds "
-            f"{live}: the cache was scored again since, and resuming would move the run onto other draws. Point "
-            f"teacher_targets at the cache the checkpoint trained on, or start a new run."
+            f"{targets.pin}: the cache was scored again since, and resuming would move the run onto other draws. "
+            f"Point teacher_targets at the cache the checkpoint trained on, or start a new run."
         )
-    reject_across_ranks(failure, "Checking the resumed run's teacher targets", exc_type=ValueError)
+    return None
+
+
+def verify_resumed_teacher_targets(resume_checkpoint: str | None, targets: TeacherTargets | None) -> None:
+    """COLLECTIVE: raise on every rank where ``resume_checkpoint`` trained from another teacher source than this run:
+    another cache than ``targets``, a live teacher where ``targets`` is set, or a cache where it is None (a live
+    teacher). A cache scored again into its directory keeps the rows and moves the run onto other draws."""
+    if resume_checkpoint is None:
+        return
+    what = "Checking the resumed run's teacher targets"
+    read = DeferredRankFailure(what, exc_type=ValueError)
+    refusal = read.run(lambda: _resumed_teacher_source_refusal(resume_checkpoint, targets))
+    reject_across_ranks(read.reason or refusal, what, exc_type=ValueError)
 
 
 def resolve_teacher_targets_vocab_width(targets: TeacherTargets, config, tokenizer) -> int | None:

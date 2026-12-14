@@ -130,6 +130,8 @@ Training from a cache checks the same loss and dataset restrictions as scoring. 
 - a `train_on_completions_only` or `assistant_message_template` other than the producer's, which the manifest records with the eos set; the eos set is compared once the student's tokenizer loads, before any batch, and the collator's position check stays as the backstop
 - a resume from a checkpoint that trained on another cache, or on none: each checkpoint's `trainer_state.json` records a digest of the manifest it trained on (`TeacherTargetsCheckpointCallback`), so a cache scored again into the same directory stops the resume
 
+The reverse holds too: a live-teacher run refuses to resume a checkpoint that records a cache. Transformers keeps the entries of a resumed `trainer_state.json` that no live callback rewrites, so the pin would pass into checkpoints that trained on the live teacher.
+
 CP and PP stay refused as for a live teacher; EP, TP and ETP apply to the student. The default path holds two `[tokens, vocab]` planes instead of three: the student's logits and their gradient.
 
 These numbers come from the #97 prototype, which drew its targets the same way but trained through its own script. On one RTX 5070 Ti, a Qwen3-0.6B-Base student trained one epoch from Qwen3-1.7B on 6,487 UltraChat rows (`distill_alpha: 1`, T = 1, bf16, SDPA) with N = 50 ended 0.1% behind live `kl_divergence` on held-out forward KL (three paired runs). With the producer's 464 s scoring pass counted, the epoch took 1,277 s against 1,480 s live. The three cached runs peaked at 10.9 to 13.5 GiB against 15.3 GiB live. Reusing the cache for a second epoch cost 0.25%. With a flatter teacher (Qwen3.5-0.8B from Qwen3.5-2B on image chat, one seed), N = 50 ended 1.0% behind live and N = 200 0.3%.

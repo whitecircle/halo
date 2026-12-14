@@ -100,11 +100,9 @@ def _teacher_is_student_checkpoint(args, model_config) -> bool:
     )
 
 
-def _load_cached_teacher_targets(
-    args, training_config, *, is_vlm: bool, dataset_presharded: bool, resume_checkpoint: str | None
-):
+def _load_cached_teacher_targets(args, training_config, *, is_vlm: bool, dataset_presharded: bool):
     """COLLECTIVE: pin one cache manifest for all ranks before loading the student, refusing a cache whose label setup
-    or generation differs from this run's (the eos set waits for the tokenizer)."""
+    differs from this run's (the eos set waits for the tokenizer)."""
     if is_vlm:
         raise ValueError(
             "teacher_targets serves text rows, and this run takes the VLM path. Distill an image run from a live "
@@ -127,7 +125,6 @@ def _load_cached_teacher_targets(
             "assistant_message_template": args.assistant_message_template,
         },
     )
-    verify_resumed_teacher_targets(resume_checkpoint, teacher_targets)
     return teacher_targets
 
 
@@ -157,11 +154,11 @@ def main():
             training_config,
             is_vlm=is_vlm,
             dataset_presharded=dataset_presharded,
-            resume_checkpoint=context.resume_checkpoint,
         )
         if args.teacher_targets
         else None
     )
+    verify_resumed_teacher_targets(context.resume_checkpoint, teacher_targets)
 
     teacher_tokenizer = teacher_config = None
     if teacher_targets is None:

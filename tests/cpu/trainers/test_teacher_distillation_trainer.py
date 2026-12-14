@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import functools
 import inspect
+import json
 import sys
 import types
 from contextlib import contextmanager
@@ -410,7 +411,6 @@ def _read_cache_generation(rank, root):
             _args(distill_temperature=TEMPERATURE),
             is_vlm=False,
             dataset_presharded=False,
-            resume_checkpoint=None,
         )
     assert targets.num_samples == 5
 
@@ -609,6 +609,37 @@ def test_the_script_refuses_a_cache_of_another_label_setup_before_the_student_lo
         )
     with pytest.raises(ValueError, match="eos_token_ids: \\[1\\] at the producer, \\[1, 2\\] here"):
         _run_cached_script(tmp_path, resolve_eos_token_ids=lambda *a: frozenset({1, 2}))
+
+
+def _write_checkpoint_state(checkpoint, stateful_callbacks: dict) -> None:
+    checkpoint.mkdir(exist_ok=True)
+    (checkpoint / "trainer_state.json").write_text(json.dumps({"stateful_callbacks": stateful_callbacks}))
+
+
+def test_the_script_refuses_a_live_teacher_resume_of_a_cached_checkpoint_before_the_teacher_loads(tmp_path):
+    """Transformers keeps a resumed checkpoint's callback entries that no live callback rewrites, so a live run would
+    carry the cache pin into checkpoints that trained on the live teacher."""
+    checkpoint = tmp_path / "checkpoint-2"
+    pin = {"directory": "cache", "manifest_sha256": "0" * 64, "num_samples": 5, "teacher": "stub/teacher"}
+    _write_checkpoint_state(checkpoint, {TeacherTargetsCheckpointCallback.__name__: {"args": {"pin": pin}}})
+
+    def resumed(*args, **kwargs):
+        return ScriptContext(
+            parallelism_config=ParallelismConfig(),
+            local_rank=0,
+            resume_checkpoint=str(checkpoint),
+            model_source="stub/student",
+            trainer_cls=DistributedTeacherDistillationTrainer,
+        )
+
+    def no_teacher_metadata(**kwargs):
+        raise AssertionError("the resume is refused before the teacher repo is read")
+
+    with pytest.raises(ValueError, match="distills from a live teacher_model"):
+        _run_teacher_script(tmp_path, TOKENS, init_training_script=resumed, load_teacher_metadata=no_teacher_metadata)
+    _write_checkpoint_state(checkpoint, {})
+    with pytest.raises(_TeacherWeightsLoaded):
+        _run_teacher_script(tmp_path, TOKENS, init_training_script=resumed)
 
 
 def test_the_text_collator_keeps_the_real_eos_label_when_pad_is_eos():

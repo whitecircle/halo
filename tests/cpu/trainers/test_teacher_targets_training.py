@@ -262,5 +262,21 @@ def test_a_resume_onto_a_cache_scored_again_is_refused(tmp_path):
     verify_resumed_teacher_targets(None, load_teacher_targets(str(tmp_path / "cache")))
 
 
+def test_a_live_teacher_resume_of_a_pinned_checkpoint_and_an_unreadable_state_are_refused(tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    pin = {"directory": "cache", "manifest_sha256": "0" * 64, "num_samples": 8, "teacher": "teacher"}
+    state = {"stateful_callbacks": {TeacherTargetsCheckpointCallback.__name__: {"args": {"pin": pin}}}}
+    (checkpoint / "trainer_state.json").write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="distills from a live teacher_model"):
+        verify_resumed_teacher_targets(str(checkpoint), None)
+    (checkpoint / "trainer_state.json").write_text(json.dumps({"stateful_callbacks": {}}))
+    verify_resumed_teacher_targets(str(checkpoint), None)
+    # A read failure joins the collective as a reason, which names its type; a raw raise would strand the peers.
+    (checkpoint / "trainer_state.json").write_text("{")
+    with pytest.raises(ValueError, match="^JSONDecodeError: "):
+        verify_resumed_teacher_targets(str(checkpoint), None)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
