@@ -91,9 +91,35 @@ def _import_mapped_chain(func_name: str, package: str, internal_path: str | None
         return
 
 
+def _kernels_module_function(value, forward_code):
+    """The function a kernels wrapper module runs.
+
+    ``kernels`` replaces a decorated function with a module whose ``forward`` closes over that function, so the
+    module has no ``__code__``. ``forward_code`` is that ``forward``'s code, shared by every wrapper of the kind.
+    """
+    if forward_code is None:
+        return None
+    forward = getattr(type(value), "forward", None)
+    if type(forward) is not types.FunctionType or forward.__code__ is not forward_code:
+        return None
+    inner = inspect.getclosurevars(forward).nonlocals.get("func")
+    if type(inner) is not types.FunctionType:
+        return None
+    return inner
+
+
+def _decorated_kernel(value):
+    """The function behind ``value``: itself when it is a function, or the body of a kernels wrapper module."""
+    if type(value) is types.FunctionType:
+        return value
+    forward = getattr(type(value), "forward", None)
+    forward_code = forward.__code__ if type(forward) is types.FunctionType else None
+    return _kernels_module_function(value, forward_code)
+
+
 def _capture_fell_back(dispatched, torch_function) -> bool | None:
     """Best effort; None when unreadable."""
-    fn = dispatched
+    fn = _decorated_kernel(dispatched)
     for _ in range(4):
         if fn is None:
             return None
@@ -126,16 +152,28 @@ def _warn_if_torch_captured(dispatched, torch_function, func_name: str, package:
 def _redecorate_earlier_captures(original_factory, factory) -> None:
     """A modeling module decorates at its own import, so one imported ahead of ``halo`` would keep the CUDA-only
     package for every call. One re-decoration per capture keeps an imported name the same function as its source."""
-    capture_code = original_factory(_CAPTURE_PROBE, _CAPTURE_PROBE)(lambda: None).__code__
+    produced = original_factory(_CAPTURE_PROBE, _CAPTURE_PROBE)(lambda: None)
+    kernel = _decorated_kernel(produced)
+    if type(kernel) is not types.FunctionType:
+        raise RuntimeError(
+            "use_kernel_func_from_hub_with_fallback's capture has no function body, so a module imported ahead of "
+            f"halo cannot be re-decorated. The factory returned {type(produced).__name__}."
+        )
+    capture_code = kernel.__code__
+    forward = getattr(type(produced), "forward", None)
+    forward_code = None
+    if type(produced) is not types.FunctionType and type(forward) is types.FunctionType:
+        forward_code = forward.__code__
     redecorated = {}
     for module in list(sys.modules.values()):
         if not isinstance(module, types.ModuleType):
             continue
         for name, value in list(vars(module).items()):
-            if type(value) is not types.FunctionType or value.__code__ is not capture_code:
+            captured_fn = value if type(value) is types.FunctionType else _kernels_module_function(value, forward_code)
+            if type(captured_fn) is not types.FunctionType or captured_fn.__code__ is not capture_code:
                 continue
             if value not in redecorated:
-                captured = inspect.getclosurevars(value).nonlocals
+                captured = inspect.getclosurevars(captured_fn).nonlocals
                 redecorated[value] = factory(captured["func_name"], captured["package"])(captured["torch_function"])
             setattr(module, name, redecorated[value])
 
@@ -164,7 +202,9 @@ def ensure_device_aware_kernel_dispatch() -> None:
                     return torch_function(*args, **kwargs)
                 return dispatched(*args, **kwargs)
 
-            return device_aware
+            # ``use_kernelized_func`` accepts only what ``use_kernel_forward_from_hub`` returns. When hub kernels
+            # are off, that decorator is the identity and this is the plain function.
+            return hub_kernels.use_kernel_forward_from_hub(func_name)(device_aware)
 
         return decorator
 
