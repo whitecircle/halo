@@ -1005,12 +1005,26 @@ def _reject_unroundable_export(fmt: str, rounding: str, gptq_dir: str | None, ex
         raise ValueError("--gptq_calibration names GPTQ codes, which only --rounding gptq writes.")
     if rounding == "gptq" and fmt not in GPTQ_FORMATS:
         raise ValueError(f"--rounding gptq rounds {', '.join(GPTQ_FORMATS)}; {fmt} rounds to nearest.")
-    if rounding == "gptq" and fmt == "nvfp4" and export_format != COMPRESSED_TENSORS:
+
+
+def _reject_unshared_pair_scales(fmt: str, export_format: ExportFormat, modules: list[str]) -> None:
+    """Refuse nvfp4 GPTQ codes outside compressed-tensors where the export selects a gate and up pair: the pass rounds
+    a pair under the larger of their global scales, as compressed-tensors writes a merged layer, and Halo's own layout
+    gives each its own. A gateless family (up and down only) shares no scale and exports in either layout. Headers
+    only, ahead of the codes."""
+    if fmt != "nvfp4" or export_format == COMPRESSED_TENSORS:
+        return
+    halves: dict[str, list[str]] = {}
+    for module in modules:
+        if (key := _merged_layer_key(f"{module}.weight")) is not None:
+            halves.setdefault(key, []).append(module)
+    pair = next((sorted(found) for found in halves.values() if len(found) > 1), None)
+    if pair is not None:
         raise ValueError(
-            f"--rounding gptq rounds an nvfp4 gate and up under the larger of their global scales, as the "
-            f"{COMPRESSED_TENSORS} export writes a merged layer, and Halo's own {export_format} layout gives each its "
-            f"own: the stepped-down block scales would lose precision that layout keeps. Export nvfp4 GPTQ with "
-            f"--export_format {COMPRESSED_TENSORS}, or mxfp4 in either layout."
+            f"--rounding gptq rounds an nvfp4 gate and up ({pair[0]!r} with {pair[1]!r}) under the larger of their "
+            f"global scales, as the {COMPRESSED_TENSORS} export writes a merged layer, and Halo's own {export_format} "
+            f"layout gives each its own: the stepped-down block scales would lose precision that layout keeps. Export "
+            f"nvfp4 GPTQ with --export_format {COMPRESSED_TENSORS}, or mxfp4 in either layout."
         )
 
 
@@ -1193,6 +1207,7 @@ def quantize_checkpoint(
         plan = replace(plan, input_global_scales=scales)
     if gptq_dir is not None:
         rounded_modules = engine_modules if export_format == COMPRESSED_TENSORS else _selected_matrices(plan)
+        _reject_unshared_pair_scales(fmt, export_format, rounded_modules)
         plan = replace(
             plan,
             gptq=read_gptq_weights(

@@ -147,11 +147,22 @@ def _roster(ckpt, *, fused_glu: bool, correlated: bool, starved: int | None) -> 
 
 
 def _gptq(
-    tmp_path, ckpt, fmt: str, *, fused_glu=True, correlated=True, starved: int | None = None, scope=None, **record
+    tmp_path,
+    ckpt,
+    fmt: str,
+    *,
+    fused_glu=True,
+    correlated=True,
+    starved: int | None = None,
+    scope=None,
+    without: str | None = None,
+    **record,
 ) -> str:
-    """A calibration directory as calibrate_lowp.py writes it after a GPTQ pass over ``ckpt``."""
+    """A calibration directory as calibrate_lowp.py writes it after a GPTQ pass over ``ckpt``, the site ``without``
+    names left out."""
     directory = str(tmp_path / "gptq")
     roster = _roster(ckpt, fused_glu=fused_glu, correlated=correlated, starved=starved)
+    roster.groups = [group for group in roster.groups if all(out.site != without for out in group.outputs)]
     gptq = round_and_write(roster, GptqSettings(fmt), torch.bfloat16, directory, _GENERATION) | record
     manifest = {
         "lowp_precision": "bf16",
@@ -254,6 +265,34 @@ def test_a_module_the_flags_keep_in_high_precision_is_left_as_it_was(tmp_path):
     assert torch.equal(out["model.layers.0.mlp.down_proj.weight"], ckpt["model.layers.0.mlp.down_proj.weight"])
     rounding = _manifest(tmp_path / "out")["rounding"]
     assert rounding["rounded_modules"] == len(_modules()) - 1 and rounding["round_to_nearest_modules"] == 0
+
+
+def test_a_starved_expert_the_flags_keep_in_high_precision_is_not_rounded_to_nearest(tmp_path):
+    """Block 1's expert 1 received too few tokens, and ``--exclude`` keeps it in bf16: it is written as it was, so the
+    record counts no module rounded to nearest."""
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, "mxfp4", starved=1)
+    exclude = DEFAULT_EXCLUDE + r"|layers\.1\.mlp\.experts\.1\."
+    out = _export(
+        tmp_path, "out", "mxfp4", export_format=BLOCK_SCALED, rounding="gptq", gptq_dir=gptq, exclude=exclude
+    )
+    left_out = [module for module in _modules() if module.startswith("model.layers.1.mlp.experts.1.")]
+    assert all(torch.equal(out[f"{module}.weight"], ckpt[f"{module}.weight"]) for module in left_out)
+    rounding = _manifest(tmp_path / "out")["rounding"]
+    assert rounding["round_to_nearest_modules"] == 0 and rounding["rounded_modules"] == len(_modules()) - 3
+
+
+def test_a_module_the_flags_keep_in_high_precision_needs_no_site(tmp_path):
+    """A pass over a model without block 0's dense ``down_proj`` wrote no site for it, and ``--exclude`` keeps it in
+    bf16: the export writes every other module from its codes."""
+    ckpt = _weights()
+    gptq = _gptq(tmp_path, ckpt, "nvfp4", without="model.layers.0.mlp.down_proj")
+    exclude = DEFAULT_EXCLUDE + r"|layers\.0\.mlp\.down_proj"
+    out = _export(
+        tmp_path, "out", "nvfp4", export_format=COMPRESSED_TENSORS, rounding="gptq", gptq_dir=gptq, exclude=exclude
+    )
+    assert torch.equal(out["model.layers.0.mlp.down_proj.weight"], ckpt["model.layers.0.mlp.down_proj.weight"])
+    assert _manifest(tmp_path / "out")["rounding"]["rounded_modules"] == len(_modules()) - 1
 
 
 def test_the_dequantized_twin_holds_the_rounded_weights(tmp_path):
@@ -400,6 +439,30 @@ def test_a_rounding_without_its_codes_is_refused(tmp_path, kwargs, match):
 def test_nvfp4_in_halos_own_layout_is_refused(tmp_path):
     """The pass rounds gate and up under their shared global scale, which only the compressed-tensors export writes."""
     _refused(tmp_path, "Halo's own block_scaled layout gives each its own", export_format=BLOCK_SCALED)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "export_format", "projections", "refused"),
+    [
+        ("nvfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), True),
+        ("nvfp4", BLOCK_SCALED, ("up_proj", "down_proj"), False),
+        ("nvfp4", BLOCK_SCALED, ("gate_proj", "down_proj"), False),
+        ("nvfp4", COMPRESSED_TENSORS, ("gate_proj", "up_proj", "down_proj"), False),
+        ("mxfp4", BLOCK_SCALED, ("gate_proj", "up_proj", "down_proj"), False),
+    ],
+    ids=["gated-own-layout", "gateless-own-layout", "gate-without-up", "compressed-tensors", "mxfp4"],
+)
+def test_only_a_gate_and_up_pair_keeps_nvfp4_gptq_out_of_halos_own_layout(fmt, export_format, projections, refused):
+    """A gateless family (Nemotron-H's experts and shared experts hold up and down only) shares no global scale, so
+    its codes export in Halo's own layout as the round-to-nearest export does."""
+    modules = [
+        f"m.layers.{block}.mlp.experts.{e}.{proj}" for block in range(2) for e in range(2) for proj in projections
+    ]
+    if refused:
+        with pytest.raises(ValueError, match="rounds an nvfp4 gate and up"):
+            lowp_export._reject_unshared_pair_scales(fmt, export_format, modules)
+    else:
+        lowp_export._reject_unshared_pair_scales(fmt, export_format, modules)
 
 
 def test_the_shared_scale_pre_pass_rounds_nothing_gptq_covers(tmp_path, monkeypatch):

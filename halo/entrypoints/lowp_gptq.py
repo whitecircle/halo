@@ -448,10 +448,10 @@ def _starts(partitions: tuple[int, ...]) -> list[int]:
     return [sum(partitions[:i]) for i in range(len(partitions))]
 
 
-def _reject_unobserved(roster: _Roster) -> None:
-    """COLLECTIVE: refuse a pass in which no rank's forward reached a group's inputs at all, a dense projection's or
-    every expert of an EP layer's: its observer never ran (a path that skips the grouped projections), and GPTQ would
-    round nothing there while the export reports a GPTQ rounding."""
+def _verify_observed(roster: _Roster) -> None:
+    """COLLECTIVE: verify that some rank's forward reached each group's inputs, a dense projection's or any expert's of
+    an EP layer, summing the token counts over the ranks first. A group none reached had its observer never run (a path
+    that skips the grouped projections), and GPTQ would round nothing there while the export reports a GPTQ rounding."""
     tokens = torch.tensor([int(group.hessian.tokens.sum()) for group in roster.groups], device=collective_device())
     if is_multi_rank_run():
         dist.all_reduce(tokens, op=dist.ReduceOp.SUM)
@@ -472,7 +472,7 @@ def round_and_write(
     """COLLECTIVE: GPTQ over every group, a dense one on one rank in turn and an EP layer's experts on the rank holding
     them, each rank's codes written to its own file. Returns the manifest's ``gptq`` section, on every rank."""
     rank, world = get_global_rank(), get_global_world_size()
-    _reject_unobserved(roster)
+    _verify_observed(roster)
     started = time.perf_counter()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()

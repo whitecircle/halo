@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -15,12 +15,10 @@ from safetensors import safe_open
 from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.format import SAFETENSORS_METADATA
 from halo.checkpoint.tools.lowp_calibration import (
-    DENSE_SITE,
-    EXPERTS_SITE,
     GENERATION_METADATA_KEY,
     SCOPE_FIELDS,
-    expert_site_position,
     read_calibration_manifest,
+    read_sites,
 )
 from halo.kernels.lowp.gptq import GPTQ_FORMATS
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor
@@ -171,7 +169,7 @@ def read_gptq_weights(
     scope: dict,
     compute_dtype: torch.dtype,
     loaded_names: Mapping[str, str] | None = None,
-    left_out: list[str] = (),
+    left_out: Sequence[str] = (),
 ) -> GptqWeights:
     """The GPTQ codes for each of ``modules``, the checkpoint modules an export quantizes, from the pass
     ``calibration_dir`` records, looked up as :func:`calibrated_input_scales` looks them up: under ``loaded_names``, the
@@ -203,59 +201,35 @@ def read_gptq_weights(
         )
     sites = record["sites"]
     index = _site_index(calibration_dir, manifest)
+    reads = read_sites(
+        sites,
+        modules,
+        left_out=left_out,
+        loaded_names=loaded_names or {},
+        calibration_dir=calibration_dir,
+        holds="GPTQ codes",
+        verb="rounded",
+    )
     entries: dict[str, _Entry] = {}
     starved: set[str] = set()
-    uncovered: list[str] = []
-    read: dict[str, set[int]] = {}
     starved_experts: dict[str, set[int]] = {}
-    loaded_names = loaded_names or {}
-    skipped = set(left_out)
-    for module in [*modules, *left_out]:
-        loaded = loaded_names.get(module, module)
-        site, expert, position = expert_site_position(module, sites, loaded)
-        kind = EXPERTS_SITE if site is not None else DENSE_SITE
-        site = loaded if site is None else site
-        entry = sites.get(site)
-        if entry is None or entry["kind"] != kind:
-            if module not in skipped:
-                uncovered.append(module)
-            continue
-        # Read before the count check, so a left-out expert past the site's count still reaches the miscount below.
-        read.setdefault(site, set()).add(expert)
-        if expert >= entry["groups"]:
-            if module not in skipped:
-                uncovered.append(module)
-            continue
-        partitions = entry["partitions"]
-        partition = 0 if len(partitions) == 1 else position
-        start = sum(partitions[:partition])
-        located = index.get((site, expert))
+    for module, read in reads.items():
+        located = index.get((read.site, read.index))
         if located is None:
-            starved_experts.setdefault(site, set()).add(expert)
-            if module not in skipped:
+            starved_experts.setdefault(read.site, set()).add(read.index)
+            # A starved expert --exclude keeps in bf16 is written as it was, not rounded to nearest.
+            if not read.left_out:
                 starved.add(module)
             continue
-        if module in skipped:
+        if read.left_out:
             continue
-        entries[module] = _Entry(located[0], site, located[1], slice(start, start + partitions[partition]), partition)
-    if uncovered:
-        raise ValueError(
-            f"{len(uncovered)} module(s) this export quantizes have no GPTQ codes in {calibration_dir} (first few: "
-            f"{uncovered[:4]}). The pass rounded other modules: calibrate the checkpoint this export reads, under its "
-            f"scope."
+        partitions = sites[read.site]["partitions"]
+        partition = 0 if len(partitions) == 1 else read.position
+        start = sum(partitions[:partition])
+        entries[module] = _Entry(
+            located[0], read.site, located[1], slice(start, start + partitions[partition]), partition
         )
-    unread = sorted(set(sites) - set(read))
-    if unread:
-        raise ValueError(
-            f"{calibration_dir} holds GPTQ codes for {len(unread)} site(s) no module of this export reads (first few: "
-            f"{unread[:4]}): the pass rounded another model or another scope than this export quantizes."
-        )
-    for site, experts in read.items():
-        if experts != set(range(sites[site]["groups"])):
-            raise ValueError(
-                f"{calibration_dir} counts {sites[site]['groups']} experts at {site!r}, and the checkpoint holds "
-                f"{len(experts)} there: the codes come from another model."
-            )
+    for site in sorted({read.site for read in reads.values()}):
         if len(starved_experts.get(site, ())) != sites[site]["starved"]:
             raise ValueError(
                 f"{calibration_dir} records {sites[site]['starved']} starved experts at {site!r}, and its rank files "

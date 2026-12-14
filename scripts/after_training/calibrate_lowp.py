@@ -14,8 +14,9 @@ split go through the SFT trainer's evaluation loop, and ``output_dir`` receives:
 Under ``lowp_precision: bf16`` the pass scores, and with ``calibration_gptq_format`` it also rounds every weight the
 ``lowp_*`` scope quantizes by GPTQ, from the Hessians of that bf16 forward: each rank writes the codes of the weights
 it holds to ``lowp_gptq/``, which ``quantize_to_lowp.py --rounding gptq`` reads. ``calibration_baseline`` names an
-earlier pass over the same rows and adds the loss increase against it, which is how an export's cost is read: score the source in bf16, write the
-export's weights with ``quantize_to_lowp.py --dequantized``, and score those in bf16 against the first pass."""
+earlier pass over the same rows and adds the loss increase against it, which is how an export's cost is read: score
+the source in bf16, write the export's weights with ``quantize_to_lowp.py --dequantized``, and score those in bf16
+against the first pass."""
 
 from dataclasses import dataclass, field
 

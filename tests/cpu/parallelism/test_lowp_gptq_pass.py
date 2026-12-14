@@ -352,6 +352,10 @@ def test_nodes_writing_to_their_own_filesystems_are_refused(monkeypatch):
         reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
     monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: True)
     reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
+    # One node writes every rank's file to its own filesystem, which is the output.
+    monkeypatch.setattr(lowp_gptq, "get_num_nodes", lambda: 1)
+    monkeypatch.setattr(lowp_gptq, "is_output_shared_filesystem", lambda: False)
+    reject_unsupported_gptq(GptqSettings("nvfp4"), _gptq_args())
 
 
 def test_a_pass_no_token_reached_is_stopped_before_rounding(tmp_path):
@@ -413,6 +417,42 @@ def test_two_ranks_round_each_dense_group_once_over_the_summed_hessian(tmp_path)
         alone = gptq_round(weight.float(), own, "mxfp4").codes
         assert torch.equal(files[owner][key][0], (summed[..., 0::2] | (summed[..., 1::2] << 4))[0]), index
         assert not torch.equal(summed, alone), "one rank's Hessian alone rounds otherwise"
+
+
+def _one_observed_expert_worker(rank: int, out_dir: str) -> None:
+    """One EP layer of four experts over two ranks, two each, in which only expert 0, on rank 0, received tokens."""
+    torch.manual_seed(0)
+    weights = torch.randn(4, 64, 128).bfloat16()
+    accumulator = HessianAccumulator(2, 128)
+    rows = torch.randn(256, 128)
+    hessians = torch.zeros(2, 128, 128)
+    tokens = torch.zeros(2, dtype=torch.int64)
+    if rank == 0:
+        hessians[0], tokens[0] = rows.T @ rows, 256
+    accumulator.hessians, accumulator.tokens = hessians, tokens
+    experts = range(2 * rank, 2 * rank + 2)
+    group = _Group(
+        EXPERTS_SITE,
+        (_Output("mlp.down_proj", slice(0, 64)),),
+        (64,),
+        lambda: weights[experts.start : experts.stop],
+        accumulator,
+        experts,
+        4,
+        SimpleNamespace(),
+    )
+    record = round_and_write(_Roster(groups=[group]), GptqSettings("mxfp4"), torch.bfloat16, out_dir, "g" * 32)
+    torch.save(record, f"{out_dir}/record{rank}.pt")
+
+
+def test_an_expert_layer_one_rank_observed_goes_on_on_every_rank(tmp_path):
+    """The observed check sums each group's tokens over the ranks: rank 1's experts received none, but its layer's did,
+    so both ranks go on, where rank 1 alone would stop and leave rank 0 waiting in its next collective."""
+    run_gloo_ranks(_one_observed_expert_worker, 2, str(tmp_path))
+    records = [torch.load(tmp_path / f"record{rank}.pt") for rank in (0, 1)]
+    assert records[0] == records[1]
+    assert records[0]["sites"]["mlp.down_proj"]["rounded"] == 1
+    assert records[0]["sites"]["mlp.down_proj"]["starved"] == 3
 
 
 @pytest.mark.parametrize(
