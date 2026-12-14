@@ -115,7 +115,8 @@ def test_the_text_row_builder_warns_for_training_rows_only(caplog, add_generatio
             add_generation_prompt=add_generation_prompt,
             eos_token_ids=frozenset(),
         )
-    assert len(caplog.records) == (0 if add_generation_prompt else 1), caplog.text
+    warnings = [record for record in caplog.records if record.name == chat_render.logger.name]
+    assert len(warnings) == (0 if add_generation_prompt else 1), caplog.text
 
 
 @pytest.mark.parametrize("is_vlm_data", [False, True], ids=["text", "vlm"])
