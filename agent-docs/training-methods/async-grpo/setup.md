@@ -138,9 +138,9 @@ rollout_server_configs:
   ([One group over every server](../../infrastructure/rollout-servers.md#one-group-over-every-server)). `single_group` takes one
   `rollout_group_port` and no per-entry `group_port`. Online GRPO talks to one server and has no such field.
 - `rollout_adapter_sync: true` (LoRA) sends the adapter alone and pauses nothing: a round in flight finishes on the
-  adapter version it started with, and rounds drawn later name the newest. SGLang takes one base push first; vLLM
-  serves it for Inkling 2 with `rollout_adapter_dir` and takes no push
-  ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
+  adapter version it started with, and rounds drawn later name the newest. SGLang takes one base push first.
+  For Inkling-2-Small and Inkling-2-Mini, vLLM keeps the base it launched with and loads each adapter from
+  `rollout_adapter_dir` ([Adapter sync](../../infrastructure/rollout-servers.md#adapter-sync)).
 - Every push pauses all servers together, so one server overlaps a round with the update the way several do: the
   rounds in flight wait out the push, then resume under the new weights with the tokens they hold (vLLM freezes them,
   SGLang requeues them).

@@ -96,7 +96,7 @@ CUDA_VISIBLE_DEVICES=0,1 halo launch grpo/environmental examples/grpo/environmen
   --nproc 2 --model_name_or_path=<release dir> --rollout_adapter_dir=<adapter dir>
 ```
 
-The server is `halo:vllm-0.34.0rc1.dev1133`, the tag `Dockerfile.vllm` builds on vLLM's Inkling 2 build ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)), run by `docker-compose.vllm.yml`; `make up-vllm-inkling2` sets `VLLM_IMAGE` to it with the Inkling 2 flags. `halo:vllm-0.32.0`, the tag every other family is served from, has no Inkling 2 model.
+Inkling-2-Small and Inkling-2-Mini share `halo:vllm-0.34.0rc1.dev1133`, the Inkling 2 tag built by `Dockerfile.vllm` ([Rollout Servers](../infrastructure/rollout-servers.md#vllm)). Run `make up-vllm-inkling2` for Small or `make up-vllm-inkling2-mini` for Mini. Both targets set `VLLM_IMAGE` to that tag and pass the model's flags to `docker-compose.vllm.yml`. The release tag `halo:vllm-0.32.0` serves neither model.
 
 The configs set five things for this model:
 
@@ -169,7 +169,21 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 - **Message read.** A looped layer reads a later pass's messages inside its checkpoint, so the backward recomputes the read with the layer. In a forward with gradient `message_input` returns the read unrun (`_PendingMessages`), with the layer's slice of `query` taken in its own call, where a PEFT adapter on that parameter applies. The layer takes the read's three inputs, the previous pass's block states and output and that slice, as positional arguments, the only tensors a reentrant checkpoint returns gradients to. Read in the backbone, as upstream does, it keeps its fp32 block stack, the stack's norm and four fp32 messages for the backward, 1.64 GiB per 1,000 tokens more than the read inside the layer over the release's 24 later-pass calls, counted on CPU for a bf16 LoRA forward at its width and loop layout. At the release's width the loss matches that read bit for bit, and under reentrant checkpoints the gradients of one measured fp32 LoRA step on CPU differ from it by 2.4e-6 of a parameter's largest entry. A forward without gradient reads in the backbone.
 - **FSDP2.** A forward without gradient passes each looped layer of a later pass its messages as an fp32 positional input. The looped layer classes declare it (`_fp32_interlayer_residual`, as Zaya's layer does), so the wrap leaves its forward-input cast off and the messages stay fp32, as on one process. A ZeRO-2 unit never pairs a looped layer with an unlooped one, since its hooks gather at the first layer and reduce after the last. `tests/cpu/parallelism/test_fsdp2_inkling2_loop.py` checks both, and trains the read inside reentrant checkpoints on two gloo ranks under ZeRO-2 and ZeRO-3, text class and composite, against one process.
 - **Packing.** The relative-flex kernel and the convolution patches keep each packed document apart on Mini as on Small, and `inkling2_relative_flex` warms Mini's attention classes at load. `tests/cpu/models/test_inkling2_relative_flex.py` and its GPU row run both families.
-- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay and adapter sync are refused too: a replayed selection would need one per pass, and no engine run has served Mini's adapters. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay is refused because a replayed selection would need one per pass. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+
+Mini's attention LoRA uses environmental GRPO's `rollout_adapter_sync` on the same `halo:vllm-0.34.0rc1.dev1133` image as Small. The server keeps the release as its base and loads each adapter from the shared `rollout_adapter_dir`. Full-weight sync, online GRPO, SGLang and expert LoRA are refused. Loop message-gate LoRA (`q/k/v/mlp_message_gate.down_proj`) is refused by adapter sync and engine-adapter export because vLLM stores those controllers as plain parameters without LoRA wrappers. The attention targets and saved-adapter export follow [LoRA](#lora) and [Serving a saved adapter](#serving-a-saved-adapter).
+
+The [environmental-GRPO recipe](../../examples/grpo/environmental/inkling2/vllm/inkling2-mini-exam-qa-attention-lora.yaml) uses EP1 over bf16 experts and the release's fixed three passes. Download, serve and train through the existing Inkling 2 targets:
+
+```bash
+make build-vllm-inkling2        # the shared Small and Mini image
+make up-vllm-inkling2-mini     # download Mini once, serve on GPU 1
+make train-inkling2-mini       # attention LoRA at EP1 on GPU 0
+```
+
+`INKLING2_SERVER_DEVICES` and `INKLING2_TRAINER_DEVICES` override those separate devices on the corresponding target. The release and adapter directories, server port and shared mount follow [Rollouts](#rollouts). The B300 results in [Measured](#measured) cover Small only.
+
+Mini EP2 adapter sync over frozen quantized experts has not run.
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, the read inside each looped layer's checkpoint (the bytes the forward keeps, every gradient bit for bit that of the read in the backbone, and a PEFT adapter on `message_input.query` training under either checkpoint kind), one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 

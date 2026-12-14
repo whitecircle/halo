@@ -120,9 +120,15 @@ Qwen4's recipe is experimental. Qwen4 writes out its working, and the exam grade
 wrong, so the recipe asks for the final answer alone in `\boxed{}`. It ran for 24 steps: every step had
 some right answers, and 15 of them carried a gradient
 ([Qwen4 → Environment GRPO on vLLM](../../agent-docs/models/qwen4_exp.md#environment-grpo-on-vllm) ↗). Muse
-Glimmer's are not validated: on exam QA every reward was 0. Inkling 2 trains LoRA that its own vLLM tag loads as an adapter, with
-no weight push, so it starts with `make build-vllm-inkling2`, `make up-vllm-inkling2` and `make train-inkling2`
-instead of the commands under Run ([Inkling 2 → Rollouts](../../agent-docs/models/inkling2.md#rollouts) ↗).
+Glimmer's are not validated: on exam QA every reward was 0.
+
+Inkling-2-Small and Inkling-2-Mini share a vLLM image that keeps the base weights and loads each LoRA adapter.
+Build it with `make build-vllm-inkling2`. Use the commands for your model in place of those under [Run](#run).
+
+| Model | Start the server | Train |
+|---|---|---|
+| [Small](../../agent-docs/models/inkling2.md#rollouts) ↗ | `make up-vllm-inkling2` | `make train-inkling2` |
+| [Mini](../../agent-docs/models/inkling2.md#inkling-2-mini) ↗ (attention LoRA only) | `make up-vllm-inkling2-mini` | `make train-inkling2-mini` |
 
 - **Sampling** goes through the `rollout_*` fields. TRL's `top_p`, `top_k`, `min_p`,
   `repetition_penalty` and `generation_kwargs` reach no sampler here, and setting one raises at startup.

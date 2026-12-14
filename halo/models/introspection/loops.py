@@ -10,7 +10,7 @@ from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
 
 # The submodules of a looped layer that only the passes after the first run: they mix in the previous pass.
-_MESSAGE_GATE_SUFFIX = "_message_gate"
+MESSAGE_GATE_SUFFIX = "_message_gate"
 # The backbone's learned-query read of the previous pass, once per looped layer per later pass.
 _MESSAGE_INPUT_ATTR = "message_input"
 
@@ -51,7 +51,7 @@ def module_calls(model: nn.Module) -> dict[int, int]:
         if count == 1:
             continue
         for name, module in layer.named_modules():
-            in_gate = any(part.endswith(_MESSAGE_GATE_SUFFIX) for part in name.split("."))
+            in_gate = any(part.endswith(MESSAGE_GATE_SUFFIX) for part in name.split("."))
             calls[id(module)] = count - 1 if in_gate else count
     message_input = getattr(backbone, _MESSAGE_INPUT_ATTR, None)
     if isinstance(message_input, nn.Module):

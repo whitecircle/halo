@@ -124,15 +124,15 @@ def test_every_adapter_sync_backend_a_family_names_is_a_rollout_backend():
     )
 
 
-def test_adapter_sync_is_validated_for_inkling2_on_vllm_alone():
-    """Read off the registry: a family or engine added here ran its adapter sync against the engine."""
+def test_adapter_sync_is_validated_for_inkling2_and_mini_on_vllm_alone():
+    """The family registry admits attention adapter sync on vLLM while retaining the full-push refusal."""
     validated = {
         cls.__name__: cls.FAMILY.adapter_sync_backends
         for cls in set(MOE_LAYER_MAP.values())
         if cls.FAMILY.adapter_sync_backends
     }
-    assert validated == {"EPInkling2MoELayer": ("vllm",)}
-    for model_type in ("inkling2", "inkling2_text"):
+    assert validated == {"EPInkling2MoELayer": ("vllm",), "EPInkling2LoopMoELayer": ("vllm",)}
+    for model_type in ("inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"):
         # Routed experts, as the release's config has, so the dense-tower check passes it.
         config = SimpleNamespace(model_type=model_type, num_experts=384)
         assert serves_family_as_adapter(config, "vllm") and not serves_family_as_adapter(config, "sglang")

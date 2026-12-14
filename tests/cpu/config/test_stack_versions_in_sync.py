@@ -148,8 +148,7 @@ def _dockerfile_values(dockerfile: str, pattern: str) -> set[str]:
 
 
 def _vllm_tag_versions() -> set[str]:
-    """The engine version of each tag ``Dockerfile.vllm`` builds: the release every family but Inkling 2 is served
-    from, and vLLM's Inkling 2 build."""
+    """The two engine versions pinned in ``Dockerfile.vllm``. Small and Mini share the Inkling 2 tag."""
     return {
         _dockerfile_value("Dockerfile.vllm", r"^ARG VLLM_VERSION=(\S+)$"),
         _dockerfile_value("Dockerfile.vllm", r"^ARG VLLM_INKLING2_VERSION=(\S+)$"),
