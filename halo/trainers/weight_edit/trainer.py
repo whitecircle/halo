@@ -1,9 +1,13 @@
 """Weight-edit trainer. ``train`` nudges every LoRA B matrix with seeded noise and keeps a nudge the score favors.
 
 The shared loop is refused: it would run a backward pass and an optimizer step. With no tokenizer and no
-conversations, tokenization is skipped and the score comes from an override of ``resolve_reward``.
+conversations, tokenization is skipped and the score comes from an override of ``resolve_reward``. A ``rewards``
+list is parsed and called the way online GRPO calls it, and that number decides the keep.
 """
 
+import asyncio
+import hashlib
+import inspect
 import json
 import math
 import time
@@ -14,6 +18,9 @@ from transformers import Trainer
 
 from halo.env import env_str
 from halo.log import info_logger
+from halo.rewards.graders.verifiable import RLVR_GRADERS, RLVR_REWARD_SOURCES
+from halo.rewards.terms import parse_reward_terms, read_context_files, reject_veto_judges
+from halo.rewards.trl_reward_functions import build_trl_reward_functions
 from halo.runtime.ranks import is_multi_rank_run, launcher_global_world_size
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 
@@ -28,6 +35,48 @@ def reject_multi_rank_weight_edit() -> None:
     """Refuse a launch wider than one process. ``WORLD_SIZE`` is enough: no process group is started."""
     if is_multi_rank_run() or launcher_global_world_size() > 1:
         raise RuntimeError("WeightEditTrainer runs on one process; launch it with python, not torchrun.")
+
+
+def _reward_functions(rewards):
+    """The TRL reward functions and weights for a GRPO ``rewards`` list, or empty when the list is omitted.
+
+    A veto judge is refused: this keep has no environment objective for it to gate. The functions are the ones
+    ``build_trl_reward_functions`` builds for online GRPO, including ``source: judge``.
+    """
+    if rewards is None:
+        return [], []
+    terms = parse_reward_terms(read_context_files(rewards), RLVR_REWARD_SOURCES)
+    reject_veto_judges(terms, where="weight edit")
+    return build_trl_reward_functions(terms, RLVR_GRADERS, prompt_column="conversation", reference_column="answer")
+
+
+def _require_text_rows(rows, what: str) -> None:
+    for row in rows:
+        prompt, completion = row.get("prompt"), row.get("completion")
+        prompt_ok = (isinstance(prompt, str) and prompt) or (isinstance(prompt, list) and prompt)
+        if not prompt_ok or not isinstance(completion, str) or not completion:
+            raise ValueError(
+                f"Every {what} row needs a prompt and a non-empty completion string for the reward, got {row!r}."
+            )
+
+
+def hash_rows(training, held_out) -> str:
+    """SHA-256 of the training and held-out rows, stable under key order."""
+    payload = json.dumps(
+        {"train": list(training), "held_out": list(held_out)},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _invoke_reward(function, prompts, completions, columns):
+    """Call one reward function the way TRL does, running a judge's coroutine to completion."""
+    outcome = function(prompts=prompts, completions=completions, **columns)
+    if inspect.iscoroutine(outcome):
+        outcome = asyncio.run(outcome)
+    return outcome
 
 
 class WeightEditTrainer(DistributedTrainerMixin, Trainer):
@@ -47,6 +96,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         conversations = kwargs.pop("conversations", None)
         held_out = kwargs.pop("held_out", None)
         dataset = kwargs.pop("dataset", None)
+        rewards = kwargs.pop("rewards", None)
+        model_revision = kwargs.pop("model_revision", None)
         steps = kwargs.pop("steps", 20)
         sigma = kwargs.pop("sigma", 1e-3)
         seed = kwargs.pop("seed", 0)
@@ -54,16 +105,24 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         if args or kwargs:
             raise NotImplementedError(
                 "WeightEditTrainer takes only model=, processing_class=, conversations=, held_out=, dataset=, "
-                "steps=, sigma=, seed= and output_dir= as keywords; training arguments are not wired "
+                "rewards=, model_revision=, steps=, sigma=, seed= and output_dir= as keywords; training arguments "
+                "are not wired "
                 f"(got {len(args)} positional and {sorted(kwargs)} keyword arguments)."
             )
+        reward_funcs, reward_weights = _reward_functions(rewards)
         # Neither tokenizer nor conversations: a subclass scores a stand-in module. One of the two still refuses.
-        stand_in = processing_class is None and conversations is None and not held_out
-        if model is None or (not stand_in and (processing_class is None or not conversations)):
+        stand_in = not reward_funcs and processing_class is None and conversations is None and not held_out
+        if model is None or (not reward_funcs and not stand_in and (processing_class is None or not conversations)):
             raise ValueError(
                 "WeightEditTrainer needs model= (a module with a parameter named like 'lora_B'). To score tokens, "
                 "also pass processing_class= (its tokenizer) and conversations= (a non-empty list of "
-                "{'prompt', 'completion'} dicts); pass neither to skip tokenization."
+                "{'prompt', 'completion'} dicts); pass neither to skip tokenization. A rewards= list scores those "
+                "rows in place of the completion log-probability."
+            )
+        if reward_funcs and not conversations:
+            raise ValueError(
+                "WeightEditTrainer scores rewards= on conversations=, and none were passed. Each row needs a prompt "
+                "and a completion string."
             )
         if steps < 1 or not sigma > 0:
             raise ValueError(f"WeightEditTrainer needs steps >= 1 and sigma > 0, got steps={steps}, sigma={sigma}.")
@@ -72,11 +131,18 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             raise ValueError(f"WeightEditTrainer needs 0 <= seed < 2**32, got seed={seed}.")
         if output_dir is not None and (not isinstance(output_dir, str) or not output_dir.strip()):
             raise ValueError(f"WeightEditTrainer output_dir must be a directory path or omitted, got {output_dir!r}.")
+        if model_revision is not None and (not isinstance(model_revision, str) or not model_revision.strip()):
+            raise ValueError(
+                f"WeightEditTrainer model_revision must be a non-blank string or omitted, got {model_revision!r}."
+            )
         self.model = model
         self.processing_class = processing_class
         self.conversations = [] if stand_in else list(conversations)
         self.held_out = [] if not held_out else list(held_out)
         self.dataset = dataset
+        self.reward_funcs = reward_funcs
+        self.reward_weights = reward_weights
+        self.model_revision = model_revision
         self.steps = steps
         self.sigma = sigma
         self.seed = seed
@@ -87,7 +153,13 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
                 f"{type(model).__name__} has no parameter named like 'lora_B'; wrap the model with "
                 "peft.get_peft_model and a LoraConfig first."
             )
-        if stand_in:
+        if reward_funcs:
+            _require_text_rows(self.conversations, "conversations")
+            _require_text_rows(self.held_out, "held_out")
+            # The reward reads the row text. Tokenizing would demand a tokenizer the list does not use.
+            self.scored_rows = []
+            self.held_out_rows = []
+        elif stand_in:
             self.scored_rows = []
             self.held_out_rows = []
         else:
@@ -209,27 +281,60 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         }
 
     def resolve_reward(self):
-        """The mean log-probability of every training completion token, over one forward.
+        """The score the keep compares.
 
-        Rows are padded to the longest. Pad positions are 0 in the attention mask and are left out of the mean.
-        The mean is the token-weighted mean across conversations. Held-out rows are not included. Raises when no
-        conversation was tokenized.
+        With ``rewards``, the mean over training rows of the weighted reward-function scores, the same functions
+        and weights online GRPO hands TRL. Otherwise the mean log-probability of every training completion token,
+        over one forward. Rows are padded to the longest. Pad positions are 0 in the attention mask and are left
+        out of the mean. The mean is the token-weighted mean across conversations. Held-out rows are not included.
+        Raises when no conversation was tokenized and no reward list was given.
         """
+        if self.reward_funcs:
+            return self._mean_reward(self.conversations)
         if not self.scored_rows:
             raise RuntimeError(
                 "resolve_reward scores tokenized conversations, and this trainer has none; pass processing_class= and "
-                "conversations=, or override resolve_reward."
+                "conversations=, rewards=, or override resolve_reward."
             )
         return self._mean_completion_logprob(self.scored_rows)
 
     def _held_out_score(self):
-        """The same mean on the held-out rows, or ``None`` when the run has none. Not used for the keep."""
-        if not self.held_out_rows:
+        """The same score on the held-out rows, or ``None`` when the run has none. Not used for the keep."""
+        if self.reward_funcs:
+            if not self.held_out:
+                return None
+            score = float(self._mean_reward(self.held_out))
+        elif not self.held_out_rows:
             return None
-        score = float(self._mean_completion_logprob(self.held_out_rows))
+        else:
+            score = float(self._mean_completion_logprob(self.held_out_rows))
         if not math.isfinite(score):
             raise RuntimeError(f"the held-out score is non-finite ({score}); a run cannot record it.")
         return score
+
+    def _mean_reward(self, rows):
+        """Mean over ``rows`` of the weighted sum of reward-function scores.
+
+        A ``None`` from a function contributes nothing for that row, as TRL's ``nansum`` does with a missing verdict.
+        """
+        prompts = [row["prompt"] for row in rows]
+        completions = [row["completion"] for row in rows]
+        columns = {
+            "conversation": prompts,
+            "answer": ["" if row.get("answer") is None else str(row["answer"]) for row in rows],
+        }
+        per_row = [0.0] * len(rows)
+        for function, weight in zip(self.reward_funcs, self.reward_weights, strict=True):
+            scores = _invoke_reward(function, prompts, completions, columns)
+            if len(scores) != len(rows):
+                raise RuntimeError(
+                    f"reward function {getattr(function, '__name__', type(function).__name__)!r} returned "
+                    f"{len(scores)} scores for {len(rows)} rows."
+                )
+            for index, score in enumerate(scores):
+                if score is not None:
+                    per_row[index] += weight * float(score)
+        return sum(per_row) / len(per_row)
 
     def _mean_completion_logprob(self, rows):
         pad_id = self.processing_class.pad_token_id
@@ -296,8 +401,11 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             "history": history,
             "held_out": held_out,
             "device": str(next(self.model.parameters()).device),
+            "gpu_name": self._gpu_name(),
             "image": env_str("HALO_IMAGE") or None,
             "dataset": self.dataset,
+            "model_revision": self.model_revision,
+            "rows_hash": hash_rows(self.conversations, self.held_out),
         }
         (directory / STATE_FILENAME).write_text(json.dumps(payload) + "\n")
 
@@ -332,7 +440,25 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         history = state.get("history", [])
         if not isinstance(history, list):
             raise ValueError(f"{state_path} history={history!r} is not a list of steps.")
+        saved_hash = state.get("rows_hash")
+        if saved_hash is not None and saved_hash != hash_rows(self.conversations, self.held_out):
+            raise ValueError(
+                f"{state_path} rows_hash does not match the rows this trainer is scoring. Resume on the same rows."
+            )
+        saved_revision = state.get("model_revision")
+        if saved_revision is not None and self.model_revision is not None and saved_revision != self.model_revision:
+            raise ValueError(
+                f"{state_path} was saved with model_revision={saved_revision!r}, and this trainer has "
+                f"model_revision={self.model_revision!r}."
+            )
         return next_step, float(score), history
+
+    def _gpu_name(self) -> str:
+        """The card the parameters sit on. ``cpu`` when the forward does not run on a GPU."""
+        device = next(self.model.parameters()).device
+        if device.type != "cuda":
+            return "cpu"
+        return torch.cuda.get_device_name(device)
 
     def _model_name(self):
         config = getattr(self.model, "config", None)

@@ -4,6 +4,7 @@ A nudge the score does not favor has to be undone bit for bit, and the stock loo
 Scripted scores use a stand-in module; a real log-probability stays on the tiny Qwen3 model.
 """
 
+import hashlib
 import itertools
 import json
 import math
@@ -17,7 +18,7 @@ from transformers import AutoModelForCausalLM, Qwen3Config
 
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.weight_edit import trainer as weight_edit
-from halo.trainers.weight_edit.trainer import ADAPTER_FILENAME, STATE_FILENAME, WeightEditTrainer
+from halo.trainers.weight_edit.trainer import ADAPTER_FILENAME, STATE_FILENAME, WeightEditTrainer, hash_rows
 from tests.common.tiny_models import word_level_tokenizer
 
 _STEPS = 4
@@ -396,6 +397,41 @@ def test_the_state_file_records_the_device_image_and_dataset(trainer, tmp_path, 
     assert state["image"] == "hopper-1.3.0"
     assert state["dataset"] == "rows.jsonl"
     assert state["held_out"] is None
+    assert state["model_revision"] is None
+    assert state["gpu_name"] == "cpu"
+    assert state["rows_hash"] == hash_rows(trainer.conversations, trainer.held_out)
+
+
+def test_the_state_file_records_a_revision_and_the_row_hash(trainer, tmp_path):
+    trainer.model_revision = "c1899de289a04d12100db370d81485cdf75e47ca"
+    trainer.output_dir = str(tmp_path)
+    trainer.steps = 1
+    trainer.train()
+    state = json.loads((tmp_path / STATE_FILENAME).read_text())
+    payload = json.dumps(
+        {"train": trainer.conversations, "held_out": trainer.held_out},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    assert state["model_revision"] == trainer.model_revision
+    assert state["rows_hash"] == hashlib.sha256(payload.encode()).hexdigest()
+    assert state["gpu_name"] == (
+        torch.cuda.get_device_name(next(trainer.model.parameters()).device)
+        if next(trainer.model.parameters()).is_cuda
+        else "cpu"
+    )
+
+
+def test_resume_refuses_a_different_row_hash(trainer, tmp_path):
+    trainer.output_dir = str(tmp_path)
+    trainer.steps = 1
+    trainer.train()
+    trainer.conversations = [{"prompt": "other", "completion": "row"}]
+
+    with pytest.raises(ValueError, match="rows_hash"):
+        trainer.train(resume_from_checkpoint=str(tmp_path))
 
 
 def test_a_saved_adapter_reloads_the_same_b_matrices(trainer, tmp_path):
@@ -492,3 +528,7 @@ def test_resume_continues_the_seed_stream_and_matches_one_run(monkeypatch, tmp_p
     uninterrupted = _ScriptedWeightEdit(scores, model=module(), steps=4)
     uninterrupted.train()
     assert all(torch.equal(resumed.lora_b[name], uninterrupted.lora_b[name]) for name in resumed.lora_b)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

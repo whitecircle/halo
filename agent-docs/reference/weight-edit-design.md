@@ -14,12 +14,20 @@ The constructor takes keywords only and refuses a positional argument or an unkn
   `LoraConfig(target_modules=["q_proj", "v_proj"], r=8, lora_dropout=0)`. Every parameter whose name contains
   `lora_B` is edited, and a model with none raises.
 - `processing_class`: the model's tokenizer.
-- `conversations`: a non-empty list of `{"prompt": str, "completion": str}` dicts. The constructor tokenizes each
-  once, on the device the model's parameters already occupy: the prompt with the tokenizer's special tokens, the
-  completion without, joined in that order. A prompt or completion with no tokens raises. These rows decide the keep.
+- `conversations`: a non-empty list of rows. Without `rewards`, each is `{"prompt": str, "completion": str}` and
+  the constructor tokenizes it once, on the device the model's parameters already occupy: the prompt with the
+  tokenizer's special tokens, the completion without, joined in that order. A prompt or completion with no tokens
+  raises. With `rewards`, the prompt is a string or a conversation list and the completion is the string the reward
+  scores; an `answer` is forwarded when the row has one. These rows decide the keep.
 - `held_out`: the same shape of row, tokenized on that same device and scored with the same mean. The keep does not
   read it. Omitted, the run records no held-out score.
-- `dataset`: the path of the file the rows came from, stored in the state file. Omitted, the file records none.
+- `dataset`: the source string or list the rows were loaded from, stored in the state file. Omitted, the file records none.
+- `model_revision`: the Hub revision recorded in the state file. Omitted, the file records none.
+- `rewards`: the GRPO `rewards` list, or omitted. Set, it is parsed with `parse_reward_terms` over the online GRPO
+  sources and built with `build_trl_reward_functions` (`prompt_column="conversation"`, `reference_column="answer"`).
+  The keep calls those functions, including `source: judge`, and uses their weighted mean. A veto judge (one listing
+  `checks`) is refused. Each row then needs a prompt and a completion string; an `answer` is forwarded when the row
+  has one, and a missing answer is an empty string. Omitted, the keep uses the completion log-probability.
 - `steps`, `sigma` and `seed`: the number of steps, the noise's standard deviation and the run seed.
   A seed outside `[0, 2**32)` raises, since it fills the high half of each step's 64-bit generator seed.
   The YAML defaults are on [WeightEditConfig](configuration-reference.md#weighteditconfig).
@@ -30,7 +38,10 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 1. `build_perturbation(step)` draws one tensor of standard deviation `sigma` per B matrix from a CPU
    `torch.Generator` seeded with `(seed << 32) + step`, so a step replays exactly from its seed.
 2. `train()` clones the B matrices, and `apply_edit` adds the noise to them in place under `torch.no_grad()`.
-3. `resolve_reward()` scores the current weights in one no-grad forward. Rows are padded to the longest.
+3. `resolve_reward()` scores the current weights. With `rewards`, it calls each built function on the training
+   rows the way TRL calls a reward function (`prompts`, `completions`, and the `conversation` and `answer` columns)
+   and returns the mean over rows of the weighted sum. A `None` score contributes nothing for that row. A judge's
+   coroutine is run to completion. Without `rewards`, it is one no-grad forward. Rows are padded to the longest.
    Pad positions are 0 in the attention mask and are left out of the mean. The mean is the token-weighted
    mean of every completion token's log-probability, not the mean of the per-row means. `train()` puts the
    model in eval mode first, so dropout cannot score the same weights two ways.
@@ -54,9 +65,11 @@ only those. Each `history` entry holds `step`, `seed`, `before`, `after`, `kept`
 When `output_dir` is set and the model has `save_pretrained`, a kept step and the end of `train()` call that
 method, then write `weight_edit_state.json` in the same directory. The JSON is written last and holds the next
 step, the seed, sigma, the score, the step history, the held-out score of the saved weights, the parameter
-device, the dataset path and the image tag from `HALO_IMAGE` when that variable is set. A resume appends the steps
-this call ran to the history already in the file. A module without `save_pretrained` writes nothing. The trainer
-does not call `save_model`.
+device, the GPU name the parameters sit on (`cpu` when they do not sit on a GPU), the dataset source, the model
+revision (the commit the load stamped, otherwise the configured `model_revision`), a SHA-256 of the training and
+held-out rows, and the image tag from `HALO_IMAGE` when that variable is set. A resume appends the steps this
+call ran to the history already in the file, and refuses a saved row hash or model revision that does not match.
+A module without `save_pretrained` writes nothing. The trainer does not call `save_model`.
 
 ## Resume
 
@@ -81,13 +94,21 @@ that a resume continues the same seed stream and matches one uninterrupted run, 
 rises every B matrix ends equal to its start with `torch.equal`, that an undo restores the last kept edit rather
 than the start, that each score after the first sees moved weights, that a step's noise replays from its seed, that
 subtracting the noise would not restore these weights, that a rising score keeps every edit, and that each refusal
-raises. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis size fails parsing and that world size
+raises. `tests/cpu/trainers/test_weight_edit_rewards.py` checks that a `rewards` list parses with `parse_reward_terms`,
+that the keep uses the weighted mean of the functions `build_trl_reward_functions` builds, and that a rising judge
+score is kept while a falling one is undone. `tests/cpu/trainers/test_weight_edit_launch.py` checks that an axis
+size fails parsing and that world size
 2 raises before a process group exists.
 
-The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It moves the loaded model
-onto this process's device before the trainer tokenizes, so the training rows and the held-out rows sit on that
-device. A JSONL line with `split: held_out` is scored and left out of the keep. The example is under
-`examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
+The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It loads rows with
+`load_script_datasets`, the loader online GRPO uses, then moves the model onto this process's device before the
+trainer tokenizes, so the training rows and the held-out rows sit on that device. A row with `split: held_out` is
+scored and left out of the keep. Without that marker, the source's test split is the held-out set, and the
+placeholder test the loader adds when the source has none is not. The pairs example is under
+`examples/weight_edit/qwen3/`. `examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on one text
+quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row hash and
+the GPU name. The quest return of the written command is the accuracy reward, and that number decides the keep.
+The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## HoverAviary
 

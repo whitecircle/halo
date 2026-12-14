@@ -1,0 +1,23 @@
+# Weight edit on one text quest. Text in is the room, text out is the command, and the keep
+# calls the GRPO accuracy reward. For this quest that reward is the return: go north leaves the closet.
+# Launch from the repo root:
+#   python scripts/training/weight_edit.py examples/weight_edit/textworld/tiny-quest.yaml
+
+model_name_or_path: Qwen/Qwen3-0.6B
+model_revision: main
+dtype: bfloat16
+dataset: examples/weight_edit/textworld/quest.jsonl
+prompt_field: prompt
+answer_field: answer
+rewards:
+  - source: accuracy
+use_peft: true
+lora_r: 8
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - v_proj
+sigma: 0.01
+steps: 2
+seed: 0
+output_dir: checkpoints/weight-edit-textworld
