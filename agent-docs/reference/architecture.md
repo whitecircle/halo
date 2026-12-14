@@ -127,7 +127,7 @@ Every distributed trainer uses multiple inheritance: a base trainer (`trl.SFTTra
 methods (accelerator creation, dataloader sharding, gradient clipping, model saving) and delegates
 the rest.
 
-Thirteen trainers share this shape; which parallelism axes each supports, and why, is in
+Fourteen trainers share this shape; which parallelism axes each supports, and why, is in
 [Trainer Architecture](trainer-architecture.md#trainer-compatibility).
 
 Offline GRPO's frozen-reference scores span three modules: `halo/trainers/grpo/offline/reference_cache.py`

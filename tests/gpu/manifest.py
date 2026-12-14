@@ -2390,6 +2390,12 @@ MANIFEST: dict[str, TestSpec] = {
         timeout=1500,
         launcher="python",
     ),
+    "trainers/other/test_weight_edit_lora.py": TestSpec(
+        nproc=1,
+        markers=("gpu", "core", "1gpu", "qwen3", "lora"),
+        timeout=900,
+        launcher="python",
+    ),
     "trainers/other/test_reward.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "qwen3"),

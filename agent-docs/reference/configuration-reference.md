@@ -128,6 +128,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_EVAL_EXTRA_BODY` | unset | A JSON object the standalone eval and the environment playground lay over every chat request's body, for an endpoint's own options: on OpenRouter, `{"provider": {"order": [...], "allow_fallbacks": false}}` pins the providers a model is served from (some drop an optional tool argument such as `stdin`). Read once before an eval's first episode (on each Run click in the playground) and refused there when it is not a JSON object or when it sets a field the eval's requests write themselves, which the overlay would replace: `model`, `messages`, `tools`, `max_tokens`, the sampling fields (`temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`), the level (`reasoning_effort`) and, where the run sends them, the template variables (`chat_template_kwargs`), the stop (`stop_token_ids`), the reasoning cap (`thinking_token_budget`) and the capture fields. A `seed` is refused under `--num_samples` above 1, since every sample of a row would send the same request. |
 | `HALO_SCRATCH` | local mount with the most free space (`make`) | Host-side scratch root the Makefile, the devcontainer and the vLLM compose file read (never Python): bind-mounted into containers and deriving the in-container `HALO_DATA_ROOT`. Unset, `make` takes the local mount other than `/` with the most free space over 20 GB and stops a target that needs it when none qualifies; the devcontainer refuses to start, and so does every service of the vLLM compose file, `vllm-server` included (compose interpolates the whole file; set it once in the repo-root `.env`). |
 | `HALO_DATA_ROOT` | `~/.cache/halo` | Toolkit scratch root — the single knob for toolkit-owned caches and outputs. The S3 dataset cache (`<root>/s3_datasets`), profiler artifacts (`<root>/profiling`: torch traces, memory snapshots, py-spy captures) and the batched-generation resume store (`<root>/inference/resume`) derive from it. Point it at a verified large volume. HuggingFace caches are governed separately by `HF_HOME` / `HF_DATASETS_CACHE`. |
+| `HALO_IMAGE` | unset | Image tag a weight-edit run writes into `weight_edit_state.json` when the variable is set. Unset, or empty, the file records no image. |
 | `HALO_S3_DATASET_CACHE_DIR` | `$HALO_DATA_ROOT/s3_datasets` | Explicit override for the S3 dataset cache. A rank waits `DIST_STORE_TIMEOUT_HOURS` for the peer downloading the same entry. |
 | `HALO_S3_DEFAULT_BUCKET` | unset | Bucket for the key-only S3 helpers (`build_s3_uri`, a bucket-less `S3Client()`): a bare-key `--dataset` / `--output_path` of `openai_batched_generation.py` (a full `s3://` URI needs none) and `s3.py`'s `--bucket` default. A key-only path raises while it is unset. A training `dataset:` entry always needs a full `s3://` URI. |
 | `HALO_S3_MAX_FOLDER_CONCURRENCY` | `16` | Files transferred in parallel per S3 folder operation, clamped to `>= 1`. Each file above boto3's multipart threshold uses up to 5 connections from one 50-connection client pool, so large-file folders exceed the pool at the default (urllib3 warns `Connection pool is full`); `10` stays inside it. |
@@ -188,7 +189,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 
 ## Trainer-to-config quick reference
 
-Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). All configs also accept standard `TrainingArguments` fields. Every script also parses `ModelArguments` and `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs), and all of a script's dataclasses draw from the one YAML. `ModelArguments` (`halo/configs/script_arguments.py`) is TRL's `ModelConfig` plus `trust_remote_code`, which TRL keeps on its trainer configs. It carries `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)), and keeps a one-entry `lora_target_modules` list a list where TRL would collapse it to a regex string.
+Each trainer combines a **trainer config** (hyperparameters) with **script arguments** (dataset, tokenizer, infra). Every config but [WeightEditConfig](#weighteditconfig) also accepts standard `TrainingArguments` fields. Every script parses `ModelArguments`. Every script but `scripts/training/weight_edit.py` also parses `ParallelismArguments` (the [ParallelismConfig](#parallelismconfig) knobs). All of a script's dataclasses draw from the one YAML. `ModelArguments` (`halo/configs/script_arguments.py`) is TRL's `ModelConfig` plus `trust_remote_code`, which TRL keeps on its trainer configs. It carries `model_name_or_path`, `model_revision`, `dtype`, `attn_implementation`, `trust_remote_code` and the LoRA fields ([PEFT](../optimization/peft.md#configuration)), and keeps a one-entry `lora_target_modules` list a list where TRL would collapse it to a regex string.
 
 | Trainer | Config Class | Script Arguments | Source |
 |---------|-------------|-----------------|--------|
@@ -205,8 +206,9 @@ Each trainer combines a **trainer config** (hyperparameters) with **script argum
 | `DistributedTeacherDistillationTrainer` | [TeacherDistillationConfig](#teacherdistillationconfig) | [TeacherDistillScriptArguments](#teacherdistillscriptarguments) | `distillation/teacher_distill.py` |
 | `DistributedSelfDistillationTrainer` (offline SDPG) | [SFTConfig](#trl-trainer-configs) (TRL) | [SelfDistillScriptArguments](#selfdistillscriptarguments) | `distillation/self_distill.py` |
 | `EmbeddingTrainer` | [EmbeddingConfig](#embeddingconfig) (extends `SentenceTransformerTrainingArguments`) | [EmbeddingScriptArguments](#other-script-arguments) | `embedding.py` |
+| `WeightEditTrainer` | [WeightEditConfig](#weighteditconfig) | [WeightEditScriptArguments](#weighteditscriptarguments) | `weight_edit.py` |
 
-All distributed trainers parse the [ParallelismConfig](#parallelismconfig) parameters, in the YAML or on the CLI. A trainer refuses, before any model loads, what it does not support: a `context_parallel_size` or `pipeline_parallel_size` above 1 where its class does not declare that axis, the `lowp_*` knobs outside SFT and teacher distillation, and `init_from_scratch` outside SFT.
+Every trainer but weight edit parses the [ParallelismConfig](#parallelismconfig) parameters, in the YAML or on the CLI. A trainer refuses, before any model loads, what it does not support: a `context_parallel_size` or `pipeline_parallel_size` above 1 where its class does not declare that axis, the `lowp_*` knobs outside SFT and teacher distillation, and `init_from_scratch` outside SFT. An axis size on a weight-edit config is an unknown key and the parse fails. The run is one process.
 
 ## TRL trainer configs
 
@@ -475,6 +477,26 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `batch_sampler` | `str` | `"batch_sampler"` | `batch_sampler`, `no_duplicates`, `no_duplicates_hashed` or `group_by_label` ([Embedding](../training-methods/embedding.md#configuration)). |
 | `dataloader_drop_last` | `bool` | `False` | Forced `True` by sentence-transformers on any multi-process launch ([Embedding](../training-methods/embedding.md#configuration)). |
 
+## WeightEditConfig
+
+`WeightEditTrainer`, one process. **Source:** `halo/configs/weight_edit.py`. The script also parses `ModelArguments` and no axis sizes. `dtype` left at its `ModelArguments` default loads in that dtype; the example sets `bfloat16`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `steps` | `int` | `20` | Nudge-score-keep steps, an integer `>= 1`. |
+| `sigma` | `float` | `1e-3` | Standard deviation of the Gaussian nudge on each LoRA B matrix, finite and `> 0`. |
+| `seed` | `int` | `0` | Run seed, an integer in `[0, 2**32)`. Each step draws from `(seed << 32) + step`. |
+| `output_dir` | `str` | `checkpoints/weight-edit` | Directory the adapter and `weight_edit_state.json` are written to. |
+| `resume_from_checkpoint` | `str \| None` | `None` | A saved weight-edit directory. `true` is refused: there is no search for a newest checkpoint. |
+
+### WeightEditScriptArguments
+
+**Source:** `halo/configs/weight_edit.py`. It does not extend `CommonScriptArguments`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `dataset` | `str` | required | JSONL file of objects with non-empty string `prompt` and `completion` fields, one object per line. `split` is `train` when omitted, or `held_out`. The keep reads the training rows only. |
+
 ## EnvironmentConfig
 
 Environment selection, reward terms and turn budget for Async GRPO with Environments. **Source:** `halo/configs/grpo_environmental.py`
@@ -727,7 +749,7 @@ These extend `CommonScriptArguments` with minimal additions:
 
 ## YAML shape
 
-A config is the method's fields plus any `TrainingArguments` field. `bf16: true`,
+A config is the method's fields plus any `TrainingArguments` field, except a weight-edit config, which is only [WeightEditConfig](#weighteditconfig), [WeightEditScriptArguments](#weighteditscriptarguments) and `ModelArguments`. `bf16: true`,
 `use_liger_kernel: true`, `logging_nan_inf_filter: false` and, with pinned batches,
 `accelerator_config.non_blocking: true` are toolkit defaults and need not be written.
 

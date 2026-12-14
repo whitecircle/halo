@@ -114,8 +114,9 @@ them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
 | `DistributedTeacherDistillationTrainer` | `Trainer` | No | No |
 | `DistributedSelfDistillationTrainer` | `DistributedSFTTrainer` | No | No |
 | `EmbeddingTrainer` | `SentenceTransformerTrainer` | No | No |
+| `WeightEditTrainer` | `Trainer` | No | No |
 
-No trainer refuses EP, TP or ETP. GPU rows run all three under SFT, DPO, offline, online and async GRPO,
+Weight edit runs on one process, and an axis size in its YAML is an unknown key. Every other trainer runs EP, TP and ETP. GPU rows run all three under SFT, DPO, offline, online and async GRPO,
 SDPG, reward, classification, SMPO and teacher and self distillation; KTO and embedding are verified under EP
 and TP. A **No** PP trainer is refused at config time; see
 [Pipeline Parallelism](../parallelism/pipeline-parallelism.md).
@@ -513,6 +514,19 @@ the eval loss and `compute_metrics` values it logs are then rank 0's shard, not 
 named splits gets this verdict split by split.
 
 ## Training loop integration
+
+`SKIPS_GRADIENT_UPDATE` defaults to false on `DistributedTrainerMixin`. A trainer that edits weights
+sets it and applies the edit from its own `train()`. The shared loop then refuses to run:
+`_inner_training_loop` and `_run_epoch` raise before the stock body, which runs the backward pass
+and the optimizer step together. `WeightEditTrainer` sets the flag. Its `train()` runs on one process:
+each step `build_perturbation` draws seeded noise for every LoRA B matrix, `apply_edit` adds it, and the edit
+stays only if `resolve_reward` scores higher, otherwise the saved B matrices are copied back.
+`resolve_reward` scores every conversation in one forward. Pad positions stay out of the attention mask and
+out of the mean, and the mean is over completion tokens, weighted by token. A kept step and the end of
+`train()` write the adapter with the model's `save_pretrained`, then a JSON state file in the same directory.
+`train(resume_from_checkpoint=directory)` reads that file, leaves the loaded B matrices in place and continues
+the seed stream ([Weight-Edit Trainer](weight-edit-design.md)). Every other trainer leaves the flag false and
+still enters the stock loop.
 
 HuggingFace's `_inner_training_loop` calls `accelerator.prepare(model)`, which normally wraps in
 DDP. `AcceleratorMixin` replaces `prepare()` with `no_wrap_prepare` for model/optimizer/scheduler when
