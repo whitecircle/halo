@@ -1,9 +1,13 @@
 # Weight edit — Qwen3-0.6B LoRA on one process. The rows are prompt and completion pairs in pairs.jsonl.
-# Launch: halo launch weight-edit examples/weight_edit/qwen3/qwen3-0.6b-pairs.yaml
+# The keep calls the accuracy reward on each completion against its answer.
+# From the repo root, launch and print the state file:
+#   halo launch weight-edit examples/weight_edit/qwen3/qwen3-0.6b-pairs.yaml && cat checkpoints/weight-edit-qwen3-0.6b/weight_edit_state.json
 
 model_name_or_path: Qwen/Qwen3-0.6B
 dtype: bfloat16
 dataset: examples/weight_edit/qwen3/pairs.jsonl
+rewards:
+  - source: accuracy
 use_peft: true
 lora_r: 8
 lora_dropout: 0.0

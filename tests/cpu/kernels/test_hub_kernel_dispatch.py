@@ -4,6 +4,7 @@ every CPU forward of a conv/linear-attention family raises ``Expected x.is_cuda(
 import os
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -217,6 +218,57 @@ print("FINDINGS:" + "|".join(findings))
 """
     findings = probe_findings(script, "FINDINGS:")
     assert not findings, "\n".join(findings)
+
+
+def _kernels_module(func_name, package, torch_function):
+    """A stand-in for the module ``kernels`` substitutes for a decorated function."""
+
+    def wrapped(*args, **kwargs):
+        return func_name, package, torch_function(*args, **kwargs)
+
+    func = wrapped
+
+    class Func(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            return func(*args, **kwargs)
+
+    return Func()
+
+
+def test_a_kernels_module_capture_is_redecorated():
+    """transformers 5.26's factory returns a module, which has no ``__code__``."""
+    seen = {}
+
+    def torch_function(x):
+        return x + 1
+
+    def original_factory(func_name, package, internal_path=None):
+        def decorate(fn):
+            return _kernels_module(func_name, package, fn)
+
+        return decorate
+
+    def factory(func_name, package, internal_path=None):
+        def decorate(fn):
+            def device_aware(*args, **kwargs):
+                seen["called"] = (func_name, package)
+                return fn(*args, **kwargs)
+
+            return device_aware
+
+        return decorate
+
+    module = types.ModuleType("halo_kernel_capture_probe")
+    module.captured = original_factory("causal_conv1d_fn", "causal_conv1d")(torch_function)
+    sys.modules[module.__name__] = module
+    try:
+        hub_kernel_dispatch._redecorate_earlier_captures(original_factory, factory)
+        out = module.captured(torch.zeros(1))
+    finally:
+        sys.modules.pop(module.__name__, None)
+
+    assert seen["called"] == ("causal_conv1d_fn", "causal_conv1d")
+    assert torch.equal(out, torch.ones(1))
 
 
 if __name__ == "__main__":
