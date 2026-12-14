@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed import distributed_c10d
 
 from tests.common.ports import free_port
 
@@ -41,6 +42,8 @@ _STEP_KEY = "run_gloo_ranks/{step}/{rank}"
 # sizes a gloo rank's pool past one thread: on a loaded xdist host two identical forwards in one rank can disagree, and
 # several one-rank spawns of an 8-CPU container each start a pool the size of the host.
 TORCHRUN_OMP_NUM_THREADS = "1"
+# torch's own initializer, which _one_worker_gloo_init calls once patch_gloo_to_one_worker has replaced it.
+_STOCK_GLOO_INIT = distributed_c10d.ProcessGroupGloo.__init__
 
 
 def _cpu_ticks(pid: int) -> int | None:
@@ -138,6 +141,23 @@ def _all_ranks_reach(store: dist.Store, step: str, rank: int, nprocs: int) -> No
     store.wait([_STEP_KEY.format(step=step, rank=peer) for peer in range(nprocs)])
 
 
+def _one_worker_gloo_init(self, store: dist.Store, rank: int, size: int, timeout: datetime.timedelta) -> None:
+    """``ProcessGroupGloo.__init__`` with one work thread where torch's runs two. In torch 2.11 both threads write the
+    group's last-op name with no lock (pytorch/pytorch#179848) and can free that string's buffer twice."""
+    options = distributed_c10d.ProcessGroupGloo._Options()
+    options._timeout = timeout
+    options._devices = [distributed_c10d.ProcessGroupGloo.create_default_device()]
+    options._threads = 1
+    _STOCK_GLOO_INIT(self, store, rank, size, options)
+
+
+def patch_gloo_to_one_worker() -> None:
+    """Build every gloo group this process creates from here on with :func:`_one_worker_gloo_init`. The class keeps
+    its identity: a subclass would fail torch's ``isinstance`` checks on a backend C++ hands back, and
+    ``_set_pg_timeout`` would skip the group."""
+    distributed_c10d.ProcessGroupGloo.__init__ = _one_worker_gloo_init
+
+
 def _gloo_rank(
     rank: int,
     worker: Callable[..., object],
@@ -161,6 +181,7 @@ def _gloo_rank(
         LOCAL_WORLD_SIZE=str(nprocs),
     )
     os.environ.update(env)
+    patch_gloo_to_one_worker()
     # STORE_TIMEOUT in place of pg_timeout.
     store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=STORE_TIMEOUT)
     # Spawn and import skew is waited out here under STORE_TIMEOUT, not in init's rendezvous, which ``pg_timeout``

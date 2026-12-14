@@ -1,12 +1,17 @@
 #!/usr/bin/env python
-"""DPO / KTO ``precompute_ref_log_probs`` resumed on every EP MoE family and the dense model; body and phases in
-``tests/common/preference_precompute_e2e.py``.
+"""DPO / KTO ``precompute_ref_log_probs`` resumed on every EP MoE family, the dense model and ``moe_backend: mok``; body
+and phases in ``tests/common/preference_precompute_e2e.py``.
 
 ``tests/cpu/conventions/test_tiny_family_roster.py`` holds the rows to the registry.
 """
 
-from tests.common.harness import gpu_test_main
-from tests.common.preference_precompute_e2e import precompute_resume_parser, run_precompute_resume, world_size
+from tests.common.harness import gpu_test_main, skip_unless_mok
+from tests.common.preference_precompute_e2e import (
+    config_fields,
+    precompute_resume_parser,
+    run_precompute_resume,
+    world_size,
+)
 
 ARGS = precompute_resume_parser().parse_args()
 
@@ -21,4 +26,6 @@ def run(ctx):
 
 
 if __name__ == "__main__":
+    if config_fields(ARGS.mode).get("moe_backend") == "mok":
+        skip_unless_mok()
     run()

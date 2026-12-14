@@ -6,8 +6,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-# (messages, add_generation_prompt, include_thinking) -> token ids
-RenderFn = Callable[[Sequence[Any], bool, bool], list[int]]
+# (messages, add_generation_prompt, include_thinking, turns_follow) -> token ids
+RenderFn = Callable[[Sequence[Any], bool, bool, bool], list[int]]
 
 
 class TemplateSpanError(ValueError):
@@ -30,13 +30,13 @@ class _SpanLocator:
         self._messages = list(messages)
         self._first = first_assistant_idx
         try:
-            self._full = list(render(self._messages, False, True))
+            self._full = list(render(self._messages, False, True, False))
         except Exception as e:
             # A raw template rejection escapes on one rank alone; converting lets the caller turn it
             # into a rank-uniform TemplateSpanError.
             raise TemplateSpanError(f"the chat template cannot render this trajectory: {type(e).__name__}: {e}") from e
-        # index -> (block start, the include_thinking flag whose render pinned it), or None.
-        self._anchors: dict[int, tuple[int, bool] | None] = {}
+        # index -> (block start, the include_thinking and turns_follow flags whose render pinned it), or None.
+        self._anchors: dict[int, tuple[int, bool, bool] | None] = {}
         # Probe the reasoning-carrying render first; ``False`` is what a template hiding prior-turn CoT emits.
         self._anchor_flag_order = (True, False)
         # The end of the last message's block is the end of the render, the one free boundary.
@@ -74,7 +74,7 @@ class _SpanLocator:
     def _generation_start(self, index: int) -> int:
         """Where the generation prompt stops agreeing with the render; raises without an anchored context."""
         anchored = self._anchor(index)
-        prompt = None if anchored is None else self._try_render(self._messages[:index], True, anchored[1])
+        prompt = None if anchored is None else self._try_render(self._messages[:index], True, anchored[1], False)
         if anchored is None or prompt is None:
             raise TemplateSpanError(
                 f"turn {index}: its context does not render as a prefix of the full render, so the "
@@ -103,9 +103,9 @@ class _SpanLocator:
     def _block_len(self, index: int) -> int:
         """Measured by duplicating the message against the nearest anchor above: both sides end on the same message, so
         the delta is the extra copy rendered non-finally."""
-        stop, base, include_thinking = self._next_anchor_above(index)
+        stop, base, include_thinking, turns_follow = self._next_anchor_above(index)
         duplicated = [*self._messages[: index + 1], *self._messages[index:stop]]
-        rendered = self._try_render(duplicated, False, include_thinking)
+        rendered = self._try_render(duplicated, False, include_thinking, turns_follow)
         if rendered is None or len(rendered) <= base:
             raise TemplateSpanError(
                 f"message {index}: the render does not grow when this message is duplicated, so its "
@@ -113,30 +113,33 @@ class _SpanLocator:
             )
         return len(rendered) - base
 
-    def _next_anchor_above(self, index: int) -> tuple[int, int, bool]:
-        """``(message count, its anchored length, its include_thinking flag)`` for the shortest anchored prefix
-        containing message ``index``. The whole list always qualifies, as the render is a prefix of itself."""
+    def _next_anchor_above(self, index: int) -> tuple[int, int, bool, bool]:
+        """``(message count, its anchored length, its include_thinking and turns_follow flags)`` for the shortest
+        anchored prefix containing message ``index``. The whole list always qualifies, as the render is a prefix of
+        itself."""
         for stop in range(index + 1, len(self._messages)):
             anchored = self._anchor(stop)
             if anchored is not None:
-                return stop, anchored[0], anchored[1]
-        return len(self._messages), len(self._full), True
+                return stop, anchored[0], anchored[1], anchored[2]
+        return len(self._messages), len(self._full), True, False
 
-    def _anchor(self, index: int) -> tuple[int, bool] | None:
-        """The render's length when ``messages[:index]`` is an exact prefix of the full render, with the flag that
+    def _anchor(self, index: int) -> tuple[int, bool, bool] | None:
+        """The render's length when ``messages[:index]`` is an exact prefix of the full render, with the flags that
         produced it."""
         if index not in self._anchors:
             self._anchors[index] = self._resolve_anchor(index)
         return self._anchors[index]
 
-    def _resolve_anchor(self, index: int) -> tuple[int, bool] | None:
+    def _resolve_anchor(self, index: int) -> tuple[int, bool, bool] | None:
         # Whichever flag last anchored is tried first (a template is consistent, so the winner repeats);
-        # both orders agree on the answer, so this only skips the other flag's render.
+        # both orders agree on the answer, so this only skips the other flag's render. More turns follow a prefix, which
+        # ``turns_follow`` tells a template rendering a last turn otherwise (Gemma 4's call after a tool reply).
         for include_thinking in self._anchor_flag_order:
-            rendered = self._try_render(self._messages[:index], False, include_thinking)
-            if rendered is not None and self._full[: len(rendered)] == list(rendered):
-                self._anchor_flag_order = (include_thinking, not include_thinking)
-                return len(rendered), include_thinking
+            for turns_follow in (False, True):
+                rendered = self._try_render(self._messages[:index], False, include_thinking, turns_follow)
+                if rendered is not None and self._full[: len(rendered)] == list(rendered):
+                    self._anchor_flag_order = (include_thinking, not include_thinking)
+                    return len(rendered), include_thinking, turns_follow
         return None
 
     def _common_prefix_len(self, rendered: Sequence[int]) -> int:
@@ -147,12 +150,12 @@ class _SpanLocator:
         return matched
 
     def _try_render(
-        self, messages: Sequence[Any], add_generation_prompt: bool, include_thinking: bool
+        self, messages: Sequence[Any], add_generation_prompt: bool, include_thinking: bool, turns_follow: bool
     ) -> list[int] | None:
         """``None`` when the template rejects the probe (strict role alternation, a tool result without its call): the
         probe is unavailable, not the trajectory invalid."""
         try:
-            return self._render(messages, add_generation_prompt, include_thinking)
+            return self._render(messages, add_generation_prompt, include_thinking, turns_follow)
         except Exception:
             return None
 

@@ -20,10 +20,12 @@ from halo.environments.episodes.episode_keys import (
 from halo.environments.episodes.episode_scoring import REWARD_ERRORS_KEY, REWARD_PENDING_KEY, EpisodeGrade
 from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
+from halo.environments.protocols.react import ReActEnvironment
 from halo.environments.registry import build_environment
 from halo.environments.rollouts.episode_loop import EpisodeDispatcher, TurnGeneration, step_context_from_generation
 from halo.environments.tasks.coding.code_contests import CodeContestsEnvironment
 from halo.environments.tasks.coding.code_contests_prompts import AUDIT_CHECKS
+from halo.environments.tasks.coding.swe import SweEnvironment
 from halo.environments.tools.definitions import NativeToolRegistry
 from halo.inference.response import FINISH_REASON_LENGTH
 from halo.rewards import composer as scorers_module
@@ -31,6 +33,7 @@ from halo.rewards.samples import CUT_CALL_NOTE, CUT_TOOL_CALLS_KEY, render_trans
 from halo.rewards.scorers.base import Scorer, ScoreResult
 from halo.rewards.scorers.judge import action_text, grading_prompt
 from halo.rewards.terms import OBJECTIVE_REWARD_KEY, JudgeTerm, OnError
+from tests.common.code_contests import StubSandbox
 
 JUDGE = {
     "source": "judge",
@@ -552,6 +555,37 @@ def test_a_shaping_component_declared_by_both_halves_is_refused():
     ids, _ = env.reset(["q"], [{}])
     with pytest.raises(ValueError, match="'reward/bonus' is declared twice"):
         env.step(ids, ["a"], [{}])
+
+
+_GRADED_ENVS = {
+    "native": (lambda: NativeToolUseEnvironment(tool_registry=NativeToolRegistry()), "{}"),
+    "react": (lambda: ReActEnvironment(tool_registry=NativeToolRegistry()), "Thought: done\nFinal Answer: {}"),
+    "swe": (lambda: SweEnvironment(sandbox=StubSandbox()), "{}"),
+}
+
+
+@pytest.mark.parametrize(
+    ("answer", "objective"), [("4", 1.0), ("5", 0.0), (None, 0.0)], ids=["right", "wrong", "null"]
+)
+@pytest.mark.parametrize("name", sorted(_GRADED_ENVS))
+def test_a_step_context_of_turn_metadata_grades_against_the_reset_answer(name, answer, objective):
+    """A caller stepping with the turn's metadata alone (no ``answer`` key) still grades the row's answer from reset:
+    a wrong answer scores 0, a null cell scores invalid."""
+    build, form = _GRADED_ENVS[name]
+    env = build()
+    ids, _ = env.reset(["What is 2+2?"], [{"answer": None if answer is None else "4"}])
+    action = form.format(answer or "4")
+    step = env.step(ids, [action], [{"token_ids": [8], "token_logprobs": [-0.1], "finish_reason": "stop"}])[0]
+    assert step.done
+    assert step.trajectory.info[REWARD_COMPONENTS_KEY][OBJECTIVE_REWARD_KEY] == objective
+    assert step.trajectory.episode_invalid is (answer is None)
+
+
+def test_a_step_context_key_overrides_the_reset_one():
+    env = NativeToolUseEnvironment(tool_registry=NativeToolRegistry())
+    ids, _ = env.reset(["task"], [{"answer": "old"}])
+    step = env.step(ids, ["new"], [{"answer": "new", "finish_reason": "stop"}])[0]
+    assert step.trajectory.info[REWARD_COMPONENTS_KEY][OBJECTIVE_REWARD_KEY] == 1.0
 
 
 if __name__ == "__main__":

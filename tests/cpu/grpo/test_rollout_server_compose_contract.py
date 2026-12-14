@@ -3,6 +3,7 @@
 a missing one fails silently at runtime: the run trains, logs a loss, and is quietly wrong."""
 
 import re
+import shlex
 
 import pytest
 import yaml
@@ -112,6 +113,19 @@ def test_each_compose_takes_remote_code_and_further_flags(compose_path, service,
     command = _server_command(compose_path, service)
     assert f"${{{prefix}_TRUST_REMOTE_CODE:+--trust-remote-code}}" in command
     assert command.rstrip().endswith(f"${{{prefix}_EXTRA_ARGS:-}}"), "extra flags must come last, to win a repeat"
+
+
+@pytest.mark.parametrize(
+    ("compose_path", "service", "variable"),
+    [(VLLM_COMPOSE, "vllm-server", "VLLM_MODEL"), (SGLANG_COMPOSE, "sglang-server", "SGLANG_MODEL")],
+    ids=["vllm", "sglang"],
+)
+def test_a_model_path_holding_a_space_reaches_the_server_as_one_argument(compose_path, service, variable):
+    """compose interpolates the command, then splits it as a shell does: a bare ``${VLLM_MODEL}`` set to a checkout on a
+    spaced scratch volume (``make up-vllm-inkling2``) would hand the engine two arguments."""
+    model = "/mnt/big disk/models/m"
+    command = re.sub(rf"\$\{{{variable}(?:[:?+-][^}}]*)?\}}", model, _server_command(compose_path, service))
+    assert model in shlex.split(command)
 
 
 def test_vllm_compose_passes_the_model_runner_through_bare():
