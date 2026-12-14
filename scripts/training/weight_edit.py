@@ -107,6 +107,17 @@ def _is_placeholder_test(loaded) -> bool:
     return test.to_list() == train.select(range(width)).to_list()
 
 
+def _uses_split_marker(dataset, label: str) -> bool:
+    """A ``split`` column marks held-out rows. Any other value is refused, including when none say ``held_out``."""
+    if "split" not in dataset.column_names:
+        return False
+    values = dataset["split"]
+    unknown = sorted({value for value in values if value not in (None, "train", "held_out")})
+    if unknown:
+        raise ValueError(f"{label} split values {unknown} are not 'train' or 'held_out'.")
+    return any(value == "held_out" for value in values)
+
+
 def _partition_split_column(dataset, args: WeightEditScriptArguments, label: str):
     training, held_out = [], []
     for index, row in enumerate(dataset):
@@ -137,7 +148,7 @@ def load_weight_edit_rows(args: WeightEditScriptArguments) -> tuple[list[dict], 
     if any(term.reads_answer for term in args.reward_terms):
         reject_missing_render_column(loaded, label, "answer_field", args.answer_field)
     train = loaded["train"]
-    if "split" in train.column_names and any(value == "held_out" for value in train["split"]):
+    if _uses_split_marker(train, label):
         return _partition_split_column(train, args, label)
     training = _rows(train, args, label)
     if not training:
