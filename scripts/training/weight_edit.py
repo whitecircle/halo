@@ -1,7 +1,5 @@
-"""Weight-edit launch. One process, a LoRA model, and a JSONL of prompt and completion pairs."""
+"""Weight-edit launch. One process, a LoRA model, and the dataset loader online GRPO uses."""
 
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -11,6 +9,9 @@ from trl import get_quantization_config
 
 from halo.configs.script_arguments import ModelArguments
 from halo.configs.weight_edit import WeightEditConfig, WeightEditScriptArguments
+from halo.data.render_columns import reject_missing_render_column
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.entrypoints.data_setup import load_script_datasets
 from halo.entrypoints.script import parse_script_args, with_distributed_teardown
 from halo.model_loading.dtype import DTYPE_BY_NAME, cast_parameters_to_run_dtype
 from halo.model_loading.finalization import finalize_loaded_model
@@ -64,38 +65,86 @@ def load_weight_edit_model(model_config: ModelArguments, config: WeightEditConfi
     return model
 
 
-def read_prompt_completion_rows(path: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Training rows and held-out rows from one JSONL file.
+# The GRPO loader copies this many leading training rows into a placeholder test split when the source has none.
+_PLACEHOLDER_TEST_ROWS = 100
 
-    Each object has non-empty string ``prompt`` and ``completion`` fields. ``split`` is ``train`` when omitted,
-    or ``held_out``. The keep uses the training rows only.
-    """
-    source = Path(path)
-    if not source.is_file():
-        raise FileNotFoundError(
-            f"Weight edit reads a JSONL file of prompt and completion strings, and {source} is not a file."
+
+def _dataset_label(dataset) -> str:
+    if isinstance(dataset, list):
+        return ", ".join(dataset)
+    return str(dataset)
+
+
+def _prompt_ok(prompt) -> bool:
+    return (isinstance(prompt, str) and bool(prompt)) or (isinstance(prompt, list) and bool(prompt))
+
+
+def _one_row(row, args: WeightEditScriptArguments, label: str, index: int) -> dict:
+    prompt = row.get(args.prompt_field)
+    completion = row.get("completion")
+    if not _prompt_ok(prompt) or not isinstance(completion, str) or not completion:
+        raise ValueError(
+            f"{label} row {index} needs a non-empty {args.prompt_field} and a non-empty string completion, "
+            f"got prompt={prompt!r}, completion={completion!r}."
         )
+    item = {"prompt": prompt, "completion": completion}
+    if args.answer_field in row and row[args.answer_field] is not None:
+        answer = row[args.answer_field]
+        item["answer"] = answer if isinstance(answer, str) else str(answer)
+    return item
+
+
+def _rows(dataset, args: WeightEditScriptArguments, label: str) -> list[dict]:
+    return [_one_row(row, args, label, index) for index, row in enumerate(dataset)]
+
+
+def _is_placeholder_test(loaded) -> bool:
+    """The loader's stand-in test split, a copy of the training head, is not a held-out set."""
+    train, test = loaded["train"], loaded["test"]
+    width = min(_PLACEHOLDER_TEST_ROWS, len(train))
+    if len(test) != width:
+        return False
+    return test.to_list() == train.select(range(width)).to_list()
+
+
+def _partition_split_column(dataset, args: WeightEditScriptArguments, label: str):
     training, held_out = [], []
-    for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        prompt, completion = row.get("prompt"), row.get("completion")
-        if not isinstance(prompt, str) or not prompt or not isinstance(completion, str) or not completion:
-            raise ValueError(
-                f"{source} line {line_number} needs non-empty string prompt and completion fields, got {row!r}."
-            )
-        split = row.get("split", "train")
+    for index, row in enumerate(dataset):
+        split = row.get("split") or "train"
         if split not in ("train", "held_out"):
-            raise ValueError(f"{source} line {line_number} split={split!r} is not 'train' or 'held_out'.")
-        pair = {"prompt": prompt, "completion": completion}
-        answer = row.get("answer")
-        if answer is not None:
-            pair["answer"] = answer
-        (held_out if split == "held_out" else training).append(pair)
+            raise ValueError(f"{label} row {index} split={split!r} is not 'train' or 'held_out'.")
+        item = _one_row(row, args, label, index)
+        (held_out if split == "held_out" else training).append(item)
     if not training:
-        raise ValueError(f"{source} has no training rows. A held-out row is scored and does not decide the keep.")
+        raise ValueError(f"{label} has no training rows. A held-out row is scored and does not decide the keep.")
     return training, held_out
+
+
+def load_weight_edit_rows(args: WeightEditScriptArguments) -> tuple[list[dict], list[dict]]:
+    """Training rows and held-out rows from the dataset loader online GRPO uses.
+
+    ``load_script_datasets`` accepts a Hub id, an ``s3://`` URI, a ``save_to_disk`` directory and a data file.
+    A row ``split`` of ``held_out`` is scored and left out of the keep. Otherwise the source's test split is
+    the held-out set, and a placeholder test the loader invented is not.
+    """
+    loaded, _presharded = load_script_datasets(
+        args,
+        ParallelismConfig(world_size=1, gpus_per_node=1),
+        conversation_field=args.prompt_field,
+        conversation_knob="prompt_field",
+    )
+    label = _dataset_label(args.dataset)
+    if any(term.reads_answer for term in args.reward_terms):
+        reject_missing_render_column(loaded, label, "answer_field", args.answer_field)
+    train = loaded["train"]
+    if "split" in train.column_names and any(value == "held_out" for value in train["split"]):
+        return _partition_split_column(train, args, label)
+    training = _rows(train, args, label)
+    if not training:
+        raise ValueError(f"{label} has no training rows. A held-out row is scored and does not decide the keep.")
+    if args.test_size is None and _is_placeholder_test(loaded):
+        return training, []
+    return training, _rows(loaded["test"], args, label)
 
 
 def main() -> None:
@@ -105,6 +154,7 @@ def main() -> None:
         raise ValueError(
             "Weight edit trains LoRA B matrices. Set use_peft: true and name the modules in lora_target_modules."
         )
+    training, held_out = load_weight_edit_rows(args)
     model = load_weight_edit_model(model_config, config)
     model = move_model_to_local_device(model)
     tokenizer = AutoTokenizer.from_pretrained(
@@ -112,7 +162,6 @@ def main() -> None:
         trust_remote_code=model_config.trust_remote_code,
         revision=model_config.model_revision,
     )
-    training, held_out = read_prompt_completion_rows(args.dataset)
     trainer = WeightEditTrainer(
         model=model,
         processing_class=tokenizer,

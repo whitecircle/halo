@@ -5,6 +5,7 @@ import importlib.util
 
 import pytest
 import torch.distributed as dist
+from datasets import Dataset
 
 from halo.configs.parser import HaloArgumentParser
 from halo.configs.script_arguments import ModelArguments
@@ -31,7 +32,7 @@ def test_a_held_out_line_is_not_a_training_row(tmp_path):
         encoding="utf-8",
     )
 
-    training, held_out = _launch_module().read_prompt_completion_rows(str(path))
+    training, held_out = _launch_module().load_weight_edit_rows(WeightEditScriptArguments(dataset=str(path)))
 
     assert [row["prompt"] for row in training] == ["train", "also"]
     assert held_out == [{"prompt": "hold", "completion": "no"}]
@@ -42,7 +43,79 @@ def test_an_unknown_split_raises(tmp_path):
     path.write_text('{"prompt": "train", "completion": "yes", "split": "test"}\n', encoding="utf-8")
 
     with pytest.raises(ValueError, match="split"):
-        _launch_module().read_prompt_completion_rows(str(path))
+        _launch_module().load_weight_edit_rows(WeightEditScriptArguments(dataset=str(path)))
+
+
+def test_a_file_without_a_held_out_marker_has_no_held_out_rows(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text('{"prompt": "one", "completion": "a"}\n{"prompt": "two", "completion": "b"}\n', encoding="utf-8")
+
+    training, held_out = _launch_module().load_weight_edit_rows(WeightEditScriptArguments(dataset=str(path)))
+
+    assert [row["prompt"] for row in training] == ["one", "two"]
+    assert held_out == []
+
+
+def test_test_size_is_the_held_out_split(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    path.write_text(
+        "".join(f'{{"prompt": "p{i}", "completion": "c{i}"}}\n' for i in range(4)),
+        encoding="utf-8",
+    )
+    args = WeightEditScriptArguments(dataset=str(path), test_size=0.25)
+
+    training, held_out = _launch_module().load_weight_edit_rows(args)
+
+    assert len(training) == 3 and len(held_out) == 1
+    assert {row["prompt"] for row in training}.isdisjoint({row["prompt"] for row in held_out})
+
+
+def test_a_hub_id_reaches_the_grpo_loader(monkeypatch):
+    seen = {}
+
+    def fake_load_dataset(path, config_name, split=None, keep_in_memory=False):
+        seen["path"] = path
+        seen["config"] = config_name
+        seen["split"] = split
+        return Dataset.from_list([{"question": "q", "completion": r"\boxed{4}", "answer": "4"}])
+
+    monkeypatch.setattr("halo.data.sources.loading.load_dataset", fake_load_dataset)
+    args = WeightEditScriptArguments(
+        dataset="openai/gsm8k:main@train",
+        prompt_field="question",
+        rewards=[{"source": "accuracy"}],
+    )
+
+    training, held_out = _launch_module().load_weight_edit_rows(args)
+
+    assert seen == {"path": "openai/gsm8k", "config": "main", "split": "train"}
+    assert training == [{"prompt": "q", "completion": r"\boxed{4}", "answer": "4"}]
+    assert held_out == []
+
+
+def test_grpo_reward_and_dataset_keys_parse(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "model_name_or_path: Qwen/Qwen3-0.6B\n"
+        "dataset: openai/gsm8k:main@train\n"
+        "prompt_field: question\n"
+        "answer_field: answer\n"
+        "dataset_ratio: 0.5\n"
+        "test_size: 0.1\n"
+        "tools_field: tools\n"
+        "reasoning_effort_field: effort\n"
+        "rewards:\n"
+        "  - source: accuracy\n"
+        "output_dir: checkpoints/weight-edit\n",
+        encoding="utf-8",
+    )
+    parser = HaloArgumentParser((WeightEditScriptArguments, WeightEditConfig, ModelArguments))
+
+    args, _config, _model = parser.parse_yaml_file(str(path))
+
+    assert args.dataset == "openai/gsm8k:main@train"
+    assert args.prompt_field == "question" and args.test_size == 0.1 and args.dataset_ratio == 0.5
+    assert [term.source for term in args.reward_terms] == ["accuracy"]
 
 
 def test_an_axis_size_is_not_a_config_field(tmp_path):

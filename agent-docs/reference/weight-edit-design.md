@@ -14,12 +14,14 @@ The constructor takes keywords only and refuses a positional argument or an unkn
   `LoraConfig(target_modules=["q_proj", "v_proj"], r=8, lora_dropout=0)`. Every parameter whose name contains
   `lora_B` is edited, and a model with none raises.
 - `processing_class`: the model's tokenizer.
-- `conversations`: a non-empty list of `{"prompt": str, "completion": str}` dicts. The constructor tokenizes each
-  once, on the device the model's parameters already occupy: the prompt with the tokenizer's special tokens, the
-  completion without, joined in that order. A prompt or completion with no tokens raises. These rows decide the keep.
+- `conversations`: a non-empty list of rows. Without `rewards`, each is `{"prompt": str, "completion": str}` and
+  the constructor tokenizes it once, on the device the model's parameters already occupy: the prompt with the
+  tokenizer's special tokens, the completion without, joined in that order. A prompt or completion with no tokens
+  raises. With `rewards`, the prompt is a string or a conversation list and the completion is the string the reward
+  scores; an `answer` is forwarded when the row has one. These rows decide the keep.
 - `held_out`: the same shape of row, tokenized on that same device and scored with the same mean. The keep does not
   read it. Omitted, the run records no held-out score.
-- `dataset`: the path of the file the rows came from, stored in the state file. Omitted, the file records none.
+- `dataset`: the source string or list the rows were loaded from, stored in the state file. Omitted, the file records none.
 - `rewards`: the GRPO `rewards` list, or omitted. Set, it is parsed with `parse_reward_terms` over the online GRPO
   sources and built with `build_trl_reward_functions` (`prompt_column="conversation"`, `reference_column="answer"`).
   The keep calls those functions, including `source: judge`, and uses their weighted mean. A veto judge (one listing
@@ -95,10 +97,12 @@ score is kept while a falling one is undone. `tests/cpu/trainers/test_weight_edi
 size fails parsing and that world size
 2 raises before a process group exists.
 
-The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It moves the loaded model
-onto this process's device before the trainer tokenizes, so the training rows and the held-out rows sit on that
-device. A JSONL line with `split: held_out` is scored and left out of the keep. The example is under
-`examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
+The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It loads rows with
+`load_script_datasets`, the loader online GRPO uses, then moves the model onto this process's device before the
+trainer tokenizes, so the training rows and the held-out rows sit on that device. A row with `split: held_out` is
+scored and left out of the keep. Without that marker, the source's test split is the held-out set, and the
+placeholder test the loader adds when the source has none is not. The example is under `examples/weight_edit/qwen3/`.
+The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
 ## HoverAviary
 

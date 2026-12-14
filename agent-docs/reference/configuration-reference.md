@@ -491,11 +491,17 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 
 ### WeightEditScriptArguments
 
-**Source:** `halo/configs/weight_edit.py`. It does not extend `CommonScriptArguments`.
+**Source:** `halo/configs/weight_edit.py`. It does not extend `CommonScriptArguments`. The dataset fields are the ones `load_script_datasets` reads, so a key online GRPO accepts for the dataset or the reward list is accepted here.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `dataset` | `str` | required | JSONL file of objects with non-empty string `prompt` and `completion` fields, one object per line. `split` is `train` when omitted, or `held_out`. The keep reads the training rows only. An `answer` field is forwarded to the reward when the row has one. |
+| `dataset` | `str \| list[str]` | required | An `org/name[:config][@split]` Hub id, an `s3://` URI, a `save_to_disk` directory, or a `.jsonl`/`.json`/`.parquet`/`.arrow`/`.csv` file. A list is several of those. Rows need the prompt column and a non-empty string `completion`. A row `split` of `held_out` is scored and left out of the keep. |
+| `dataset_ratio` | `float \| None` | `None` | How much of each dataset to take, in `(0, 1]`. One value applies to every dataset; a YAML list gives one ratio per `dataset` entry. |
+| `test_size` | `float \| None` | `None` | Test-split proportion in `(0, 1)`. Unset, the source's own test split is the held-out set. The loader's placeholder test, used when the source has no test split, is not held out. Ignored when a row `split` marks `held_out`. |
+| `prompt_field` | `str` | `"prompt"` | Column holding the prompt, a string or a conversation list. |
+| `answer_field` | `str` | `"answer"` | Column holding the answer a reward verifies. Required when a term reads it. |
+| `tools_field` | `str \| None` | `None` | Tool-definition column. The GRPO loader checks that it exists. |
+| `reasoning_effort_field` | `str \| None` | `None` | Per-row reasoning-effort column. The GRPO loader checks that it exists. |
 | `rewards` | `list[dict] \| None` | `None` | Online GRPO reward terms, each `{source, name?, weight?, exponent?, ...}`, parsed with `parse_reward_terms` and called through `build_trl_reward_functions`. Sources: `accuracy`, `format`, `judge` (a veto judge listing `checks` is refused), `reward_model`, `whitecircle`. Unset, the keep uses the completion log-probability. YAML-only. See [Reward Terms](../training-methods/grpo/rewards/README.md). |
 
 ## EnvironmentConfig
