@@ -39,7 +39,6 @@ def make_layer(lowp: LowpSpec | None = SIMULATED_FP8):
         _expert_input_observer=None,
         _expert_adapters_enabled=True,
         _expert_lora_attrs=frozenset({"gate_proj"}),
-        _expert_input_observer=None,
         expert_lora_scaling=2.0,
         expert_lora_dropout=nn.Identity(),
         gate_proj=torch.randn(E, K, N, device=DEV, dtype=torch.bfloat16) * 0.05,

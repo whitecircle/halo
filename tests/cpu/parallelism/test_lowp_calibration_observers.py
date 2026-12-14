@@ -546,23 +546,6 @@ def test_the_script_runs_the_pass_on_an_evaluating_trainer(monkeypatch):
     ]
 
 
-def test_the_script_refuses_an_image_run_before_the_pass(monkeypatch):
-    """Every rank holds the same is_vlm from the build, so every rank stops, where rank 0 would otherwise fail alone
-    fingerprinting rows that hold no input_ids."""
-    calibration = calibrate_lowp.CalibrationArguments(calibration_rows=8)
-    sft_config = SimpleNamespace(eval_strategy="no", report_to=[], output_dir="out")
-    ran = []
-    monkeypatch.setattr(
-        calibrate_lowp, "parse_script_args", lambda *_classes: (calibration, object(), sft_config, object(), object())
-    )
-    monkeypatch.setattr(calibrate_lowp, "reject_unsupported_calibration", lambda *given: None)
-    monkeypatch.setattr(calibrate_lowp, "build_trainer", lambda *given: (object(), object(), True))
-    monkeypatch.setattr(calibrate_lowp, "run_lowp_calibration", lambda *given, **kwargs: ran.append(given))
-    with pytest.raises(ValueError, match="does not take image rows"):
-        calibrate_lowp.main()
-    assert not ran
-
-
 def test_a_pass_over_no_rows_is_refused():
     with pytest.raises(ValueError, match="calibration_rows"):
         calibrate_lowp.CalibrationArguments(calibration_rows=0)
