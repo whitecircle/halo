@@ -157,6 +157,7 @@ def main() -> None:
     training, held_out = load_weight_edit_rows(args)
     model = load_weight_edit_model(model_config, config)
     model = move_model_to_local_device(model)
+    # The commit the load stamped, else the pin in the YAML. "main" is the pin when the YAML sets none.
     tokenizer = AutoTokenizer.from_pretrained(
         model_config.model_name_or_path,
         trust_remote_code=model_config.trust_remote_code,
@@ -169,6 +170,7 @@ def main() -> None:
         held_out=held_out,
         dataset=args.dataset,
         rewards=args.rewards,
+        model_revision=getattr(getattr(model, "config", None), "_commit_hash", None) or model_config.model_revision,
         steps=config.steps,
         sigma=config.sigma,
         seed=config.seed,

@@ -22,6 +22,7 @@ The constructor takes keywords only and refuses a positional argument or an unkn
 - `held_out`: the same shape of row, tokenized on that same device and scored with the same mean. The keep does not
   read it. Omitted, the run records no held-out score.
 - `dataset`: the source string or list the rows were loaded from, stored in the state file. Omitted, the file records none.
+- `model_revision`: the Hub revision recorded in the state file. Omitted, the file records none.
 - `rewards`: the GRPO `rewards` list, or omitted. Set, it is parsed with `parse_reward_terms` over the online GRPO
   sources and built with `build_trl_reward_functions` (`prompt_column="conversation"`, `reference_column="answer"`).
   The keep calls those functions, including `source: judge`, and uses their weighted mean. A veto judge (one listing
@@ -64,9 +65,11 @@ only those. Each `history` entry holds `step`, `seed`, `before`, `after`, `kept`
 When `output_dir` is set and the model has `save_pretrained`, a kept step and the end of `train()` call that
 method, then write `weight_edit_state.json` in the same directory. The JSON is written last and holds the next
 step, the seed, sigma, the score, the step history, the held-out score of the saved weights, the parameter
-device, the dataset path and the image tag from `HALO_IMAGE` when that variable is set. A resume appends the steps
-this call ran to the history already in the file. A module without `save_pretrained` writes nothing. The trainer
-does not call `save_model`.
+device, the GPU name the parameters sit on (`cpu` when they do not sit on a GPU), the dataset source, the model
+revision (the commit the load stamped, otherwise the configured `model_revision`), a SHA-256 of the training and
+held-out rows, and the image tag from `HALO_IMAGE` when that variable is set. A resume appends the steps this
+call ran to the history already in the file, and refuses a saved row hash or model revision that does not match.
+A module without `save_pretrained` writes nothing. The trainer does not call `save_model`.
 
 ## Resume
 

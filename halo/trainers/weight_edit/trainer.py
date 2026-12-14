@@ -6,6 +6,7 @@ list is parsed and called the way online GRPO calls it, and that number decides 
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 import math
@@ -59,6 +60,17 @@ def _require_text_rows(rows, what: str) -> None:
             )
 
 
+def hash_rows(training, held_out) -> str:
+    """SHA-256 of the training and held-out rows, stable under key order."""
+    payload = json.dumps(
+        {"train": list(training), "held_out": list(held_out)},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def _invoke_reward(function, prompts, completions, columns):
     """Call one reward function the way TRL does, running a judge's coroutine to completion."""
     outcome = function(prompts=prompts, completions=completions, **columns)
@@ -85,6 +97,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         held_out = kwargs.pop("held_out", None)
         dataset = kwargs.pop("dataset", None)
         rewards = kwargs.pop("rewards", None)
+        model_revision = kwargs.pop("model_revision", None)
         steps = kwargs.pop("steps", 20)
         sigma = kwargs.pop("sigma", 1e-3)
         seed = kwargs.pop("seed", 0)
@@ -92,7 +105,8 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         if args or kwargs:
             raise NotImplementedError(
                 "WeightEditTrainer takes only model=, processing_class=, conversations=, held_out=, dataset=, "
-                "rewards=, steps=, sigma=, seed= and output_dir= as keywords; training arguments are not wired "
+                "rewards=, model_revision=, steps=, sigma=, seed= and output_dir= as keywords; training arguments "
+                "are not wired "
                 f"(got {len(args)} positional and {sorted(kwargs)} keyword arguments)."
             )
         reward_funcs, reward_weights = _reward_functions(rewards)
@@ -117,6 +131,10 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             raise ValueError(f"WeightEditTrainer needs 0 <= seed < 2**32, got seed={seed}.")
         if output_dir is not None and (not isinstance(output_dir, str) or not output_dir.strip()):
             raise ValueError(f"WeightEditTrainer output_dir must be a directory path or omitted, got {output_dir!r}.")
+        if model_revision is not None and (not isinstance(model_revision, str) or not model_revision.strip()):
+            raise ValueError(
+                f"WeightEditTrainer model_revision must be a non-blank string or omitted, got {model_revision!r}."
+            )
         self.model = model
         self.processing_class = processing_class
         self.conversations = [] if stand_in else list(conversations)
@@ -124,6 +142,7 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         self.dataset = dataset
         self.reward_funcs = reward_funcs
         self.reward_weights = reward_weights
+        self.model_revision = model_revision
         self.steps = steps
         self.sigma = sigma
         self.seed = seed
@@ -382,8 +401,11 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
             "history": history,
             "held_out": held_out,
             "device": str(next(self.model.parameters()).device),
+            "gpu_name": self._gpu_name(),
             "image": env_str("HALO_IMAGE") or None,
             "dataset": self.dataset,
+            "model_revision": self.model_revision,
+            "rows_hash": hash_rows(self.conversations, self.held_out),
         }
         (directory / STATE_FILENAME).write_text(json.dumps(payload) + "\n")
 
@@ -418,7 +440,25 @@ class WeightEditTrainer(DistributedTrainerMixin, Trainer):
         history = state.get("history", [])
         if not isinstance(history, list):
             raise ValueError(f"{state_path} history={history!r} is not a list of steps.")
+        saved_hash = state.get("rows_hash")
+        if saved_hash is not None and saved_hash != hash_rows(self.conversations, self.held_out):
+            raise ValueError(
+                f"{state_path} rows_hash does not match the rows this trainer is scoring. Resume on the same rows."
+            )
+        saved_revision = state.get("model_revision")
+        if saved_revision is not None and self.model_revision is not None and saved_revision != self.model_revision:
+            raise ValueError(
+                f"{state_path} was saved with model_revision={saved_revision!r}, and this trainer has "
+                f"model_revision={self.model_revision!r}."
+            )
         return next_step, float(score), history
+
+    def _gpu_name(self) -> str:
+        """The card the parameters sit on. ``cpu`` when the forward does not run on a GPU."""
+        device = next(self.model.parameters()).device
+        if device.type != "cuda":
+            return "cpu"
+        return torch.cuda.get_device_name(device)
 
     def _model_name(self):
         config = getattr(self.model, "config", None)
