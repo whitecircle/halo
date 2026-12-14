@@ -14,7 +14,8 @@ forward, and leave the run's first loss equal. ``--starve`` sends every head tok
 backward through the head has no local token, and rank 1's experts must take no gradient while rank 0's do. ``--packed``
 trains rows of two documents through the packing collator, so the layer call the head reuses carries the varlen set.
 ``--attn auto`` takes the backend the family selects. ``--accumulation`` takes that many forwards per optimizer step, the
-first step's gradient held to the mean over all of them.
+first step's gradient held to the mean over all of them. ``--mode mok`` builds the family at the shape MoK's kernels
+take, and every EP layer, the head's among them, must send its forwards through MoK.
 
     torchrun --nproc_per_node=2 tests/gpu/trainers/sft/test_sft_mtp_head.py --family qwen3_5_moe_text --mode ep --gc
 """
@@ -53,9 +54,10 @@ from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.distributed import shared_output_dir
-from tests.common.harness import gpu_test_main, skip_unless_blackwell
+from tests.common.harness import gpu_test_main, skip_unless_blackwell, skip_unless_mok
 from tests.common.memory import cleanup_memory
 from tests.common.models import QWEN3_0_6B
+from tests.common.mok_runs import MOK_TINY_OVERRIDES, MoKLaunches
 from tests.common.mtp_heads import (
     MTP_GPU_MODES,
     MTP_TINY_FAMILIES,
@@ -220,7 +222,9 @@ def _rows_of_every_rank(ctx, rows: list[dict[str, torch.Tensor]]) -> list[dict[s
     return [row for rank_rows in gathered for row in rank_rows]
 
 
-def _run_arm(ctx, cli, paths: _Paths, tokenizer, scope: str, loss_type: str) -> tuple[dict[str, bool], list[float]]:
+def _run_arm(
+    ctx, cli, paths: _Paths, tokenizer, scope: str, loss_type: str, mok_launches: MoKLaunches | None
+) -> tuple[dict[str, bool], list[float]]:
     tag = f"{scope}_{loss_type}"
     bf16 = cli.bf16 or mtp_mode_needs_bf16(cli.mode) or cli.attn != "sdpa"
     dtype = torch.bfloat16 if bf16 else torch.float32
@@ -307,7 +311,7 @@ def _run_arm(ctx, cli, paths: _Paths, tokenizer, scope: str, loss_type: str) -> 
     head_layers = [layer for _path, layer in named_ep_layers(head)]
     dispatches = []
     for layer in head_layers:
-        if layer.dispatcher.backend is not None:
+        if mok_launches is None and layer.dispatcher.backend is not None:
             real = layer.dispatcher.backend.dispatch_forward
 
             def counted(*args, _real=real, **kwargs):
@@ -330,6 +334,8 @@ def _run_arm(ctx, cli, paths: _Paths, tokenizer, scope: str, loss_type: str) -> 
     cross_entropy.liger_fused_linear_cross_entropy = fused_kernel
 
     checks: dict[str, bool] = {}
+    if mok_launches is not None:
+        checks |= mok_launches.checks(model, mxfp8=False, device=ctx.device, prefix=f"{tag}_")
     forwards = _STEPS * cli.accumulation
     checks[f"{tag}_term_took_the_expected_kernel"] = fused_on_this_config == fused and len(kernel_calls) == (
         forwards if fused else 0
@@ -359,7 +365,7 @@ def _run_arm(ctx, cli, paths: _Paths, tokenizer, scope: str, loss_type: str) -> 
             checks[f"{tag}_a_starved_rank_took_no_expert_gradient"] = not any(gradients.experts_with_gradient)
         else:
             checks[f"{tag}_experts_took_gradient"] = all(gradients.experts_with_gradient)
-        if head_layers[0].dispatcher.backend is not None:
+        if mok_launches is None and head_layers[0].dispatcher.backend is not None:
             checks[f"{tag}_one_head_dispatch_per_forward"] = len(dispatches) == forwards
         checks[f"{tag}_one_generation_per_forward"] = ep_capacity.capacity_scope.generation - generation == forwards
     if scope == "head_only":
@@ -426,20 +432,25 @@ def run(ctx) -> dict:
     if cli.kernel == "chunked":
         # Past the row length, so each row's plane really splits.
         cross_entropy.logit_chunk_rows = lambda _vocab: _LENGTH // 4
+    mok = MTP_GPU_MODES[cli.mode][0].get("moe_backend") == "mok"
+    if mok:
+        skip_unless_mok()
+    mok_launches = MoKLaunches().install() if mok else None
+    overrides = MOK_TINY_OVERRIDES if mok else None
 
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     root = shared_output_dir(ctx)
     paths = _Paths(root, os.path.join(root, "base"), os.path.join(root, "tail"))
     if is_global_main_process():
-        build_tiny_family_checkpoint(MTP_TINY_FAMILIES[cli.family], paths.base, tokenizer)
-        write_checkpoint_with_tail(cli.family, Path(paths.tail), per_expert=True)
+        build_tiny_family_checkpoint(MTP_TINY_FAMILIES[cli.family], paths.base, tokenizer, overrides=overrides)
+        write_checkpoint_with_tail(cli.family, Path(paths.tail), per_expert=True, overrides=overrides)
     barrier()
 
     checks: dict[str, bool] = {}
     first_losses: dict[tuple[str, str], float] = {}
     for scope, loss_type in _ARMS[cli.arms]:
         log(f"\n--- {cli.family} {cli.mode} {scope} {loss_type} ---")
-        arm_checks, first_loss = _run_arm(ctx, cli, paths, tokenizer, scope, loss_type)
+        arm_checks, first_loss = _run_arm(ctx, cli, paths, tokenizer, scope, loss_type, mok_launches)
         checks |= arm_checks
         first_losses[(scope, loss_type)] = first_loss[0]
     for scope in ("joint", "head_only"):

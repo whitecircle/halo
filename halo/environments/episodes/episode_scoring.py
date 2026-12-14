@@ -177,8 +177,9 @@ class EpisodeScoringMixin:
         return metrics
 
     def _settle_grade(self, trajectory: Trajectory, context: dict[str, Any] | None) -> None:
-        """Price the environment's side of the reward into ``reward_components``."""
-        grade = self._grade_episode(trajectory, context)
+        """Price the environment's side of the reward into ``reward_components``. The grade reads the row's context from
+        reset with the step's keys over it, so a step context carrying only turn metadata never hides its ``answer``."""
+        grade = self._grade_episode(trajectory, {**(trajectory.info.get(CONTEXT_KEY) or {}), **(context or {})})
         if not isinstance(grade, EpisodeGrade):
             raise TypeError(
                 f"{type(self).__name__}._grade_episode must return an EpisodeGrade, got {type(grade).__name__}"

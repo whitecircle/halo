@@ -243,7 +243,7 @@ def test_vlm_row_prep_prefix_invariant_raises():
             return f"{len(messages)}:: " + super().apply_chat_template(messages, tokenize=tokenize, **kwargs)
 
     trainer = make_trainer()
-    with pytest.raises(ValueError, match="prefix invariant"):
+    with pytest.raises(ValueError, match="cannot be split off"):
         prep_row(trainer, make_features(), BrokenTemplateProcessor(StubTokenizer()))
 
 

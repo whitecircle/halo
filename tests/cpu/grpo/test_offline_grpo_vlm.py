@@ -27,6 +27,7 @@ from halo.data.collators.offline_grpo import (
     VISION_INPUTS_KEY,
     OfflineGRPOVLMDataCollatorWithPadding,
 )
+from halo.data.vlm_detection import IMAGE_INPUT
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import data_setup
@@ -405,6 +406,22 @@ def test_images_inside_the_prompt_make_an_image_run_whose_processor_takes_the_ru
     assert built["train_dataset"].column_names == ["prompt", "completions", "rewards"]
 
 
+def test_an_image_run_training_its_tower_refuses_a_batch_holding_no_image(monkeypatch, tmp_path):
+    """No images_field names the images here, so only the loaded rows tell the refusal which tower input to require."""
+    policy = _qwen3_vl_policy()
+    built = _run_script(
+        monkeypatch,
+        tmp_path,
+        _prompt_image_splits(tmp_path),
+        checkpoint_config=policy.model.config,
+        policy=policy,
+        generate_eval_examples=False,
+    )
+    refusal = data_setup._find_batch_refusal(built["model"])
+    assert refusal is not None
+    assert refusal.keywords["carried"] == {IMAGE_INPUT}
+
+
 def _image_column_splits() -> DatasetDict:
     split = Dataset.from_list([image_group(noise_image(0))])
     return DatasetDict(train=split, test=split)
@@ -423,7 +440,7 @@ def test_an_image_run_on_a_prefix_lm_is_refused_before_the_model_load(monkeypatc
 
 def test_image_data_on_a_text_checkpoint_is_refused_before_the_model_load(monkeypatch, tmp_path):
     """Its text path would drop the image column and train on the prompt text alone."""
-    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
+    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares media data"):
         _run_script(
             monkeypatch, tmp_path, _image_column_splits(), checkpoint_config=Qwen3Config(), vlm_checkpoint=False
         )

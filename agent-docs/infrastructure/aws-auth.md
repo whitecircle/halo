@@ -20,7 +20,7 @@ Mount `~/.aws` and pass the repo-root `.env` with `--env-file`, since Halo does 
 ```bash
 SCRATCH=/path/to/large/volume    # confirm its capacity with findmnt / df -h
 docker run --rm --gpus all --env-file .env \
-  -v $(pwd):/workspace -v "$SCRATCH:$SCRATCH" -v ~/.aws:/root/.aws -w /workspace \
+  -v "$(pwd)":/workspace -v "$SCRATCH:$SCRATCH" -v ~/.aws:/root/.aws -w /workspace \
   halo:blackwell bash -lc "..."
 ```
 

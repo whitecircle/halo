@@ -131,6 +131,7 @@ pp_size=)`, which `parallelism_config_from_args` runs before any model loads and
 | ClassVar | Default | Meaning |
 |---|---|---|
 | `SUPPORTS_CP` | `False` | CP admitted |
+| `SUPPORTS_TP_LORA` | `False` | native PEFT LoRA under pure TP with DP=1 admitted only by dense SFT; subclasses must declare their own support |
 | `SUPPORTS_HYBRID_CP` | `False` | dense hybrid CP admitted only when declared on the concrete SFT trainer; subclasses must opt in separately ([restrictions](../parallelism/context-parallelism.md#dense-hybrid-sft)) |
 | `PP_REFUSAL` | a generic refusal | the mechanism the PP refusal names; `None` where PP is supported |
 | `FORWARD_ROWS_PER_EXAMPLE` | `1` | rows one model call carries per example (`2` for the chosen ⧺ rejected concat of DPO, SMPO and the BT reward trainer); the EP dispatch-ceiling gate multiplies by it |
@@ -578,9 +579,9 @@ on-policy trainers compose to write the completions record under `save_completio
 under TRL's `log_completions`). `offline/` holds `trainer.py`, `offline_rules.py` (its construction refusals),
 `group_rows.py` (one tokenized row per stored completion, carrying its advantage), `group_sampler.py`,
 `pipeline_loss.py`, `reference.py` (the reference mode, the run-start
-sweep, the checkpoint payload and evaluation reuse), `reference_cache.py` (the storage of its
-frozen-reference scores) and `reference_image_features.py` (the policy pass's image features, handed to a
-reference scored with the adapters off).
+sweep, the checkpoint payload and evaluation reuse) and `reference_cache.py` (the storage of its
+frozen-reference scores). Its image runs encode through the shared `halo/trainers/image_encodes.py`: each
+distinct image of a micro-batch once, and the policy pass's features for a reference scored with the adapters off.
 
 `environmental/` holds the async GRPO trainer, one concern per module: `trainer.py`
 (`DistributedAsyncEnvironmentalGRPOTrainer`: construction, the round entry, `compute_loss`, `log`),

@@ -65,10 +65,12 @@ from tests.common.mtp_real_rows import (
     REAL_BARS_APPLY,
     REAL_MODEL,
     REAL_STALE_HEAD,
+    ULTRACHAT_DATASET,
     AcceptanceBars,
     acceptance_checks,
     cached_source,
     first_turn_rows,
+    is_ultrachat_cached,
     off_by_one_rows_dataset,
     rows_dataset,
     ultrachat_conversations,
@@ -529,6 +531,9 @@ def run(ctx) -> dict:
                 "HALO_TEST_NEMOTRON_MODEL, HALO_TEST_NEMOTRON_LIGHTNING_MODEL)"
             )
             raise SystemExit(0)
+    if not cli.stream_dir and not is_ultrachat_cached():
+        log(f"SKIP: {ULTRACHAT_DATASET} is not in the local Hub cache, and no --stream_dir stands in for it")
+        raise SystemExit(0)
 
     tokenizer = AutoTokenizer.from_pretrained(_checkpoint(cli))
     streams = _load_streams(ctx, cli, tokenizer, fit)

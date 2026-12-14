@@ -5,7 +5,6 @@ and both bakes); Mistral 4 resumes after ``[/TOOL_RESULTS]`` alike, and a templa
 yields no block."""
 
 import json
-from pathlib import Path
 
 import pytest
 from datasets import Dataset
@@ -45,14 +44,22 @@ from tests.common.trained_spans import trained_pieces, tree_row_labels
 MARKER, OPEN, CLOSE, EOS, HEAD = 10, 50, 51, 106, 60
 BLOCK = InjectedBlock(opener=OPEN, head=None, closer=CLOSE)
 GEMMA4_MARKER = "<|turn>model\n"
-GEMMA4_BUNDLED_TEMPLATE = REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja"
-GEMMA4_CHAT_TEMPLATE = REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-chat.jinja"
-# Each template, and what it writes between the marker and the call: the bundled one thinks by default and writes no
-# channel on a turn without reasoning, the chat one does not think and opens the turn with the closed channel.
+GEMMA4_CLOSED_CHANNEL = "<|channel>thought\n<channel|>"
+GEMMA4_BUNDLED_TEMPLATE = (REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-reasoning-effort.jinja").read_text()
+GEMMA4_CHAT_TEMPLATE = (REPO_ROOT / "jinja-templates" / "gemma4" / "gemma4-chat.jinja").read_text()
+# Training rows pass no enable_thinking, so a run trains the chat template with thinking on through a copy defaulting it
+# on.
+GEMMA4_CHAT_THINKING_TEMPLATE = GEMMA4_CHAT_TEMPLATE.replace(
+    "enable_thinking | default(false)", "enable_thinking | default(true)"
+)
+# Each template, what it writes between the marker and the call, and before the answer after the reply: one thinking
+# writes no channel on the call turn without reasoning, and opens the last turn after the reply with the channel its
+# generation prompt opened, closed; the chat one without thinking opens the turn with the closed channel.
 GEMMA4_TEMPLATES = {
-    "hub": (None, ""),
-    "bundled": (GEMMA4_BUNDLED_TEMPLATE, ""),
-    "chat": (GEMMA4_CHAT_TEMPLATE, "<|channel>thought\n<channel|>"),
+    "hub": (None, "", ""),
+    "bundled": (GEMMA4_BUNDLED_TEMPLATE, "", GEMMA4_CLOSED_CHANNEL),
+    "chat": (GEMMA4_CHAT_TEMPLATE, GEMMA4_CLOSED_CHANNEL, ""),
+    "chat-thinking": (GEMMA4_CHAT_THINKING_TEMPLATE, "", GEMMA4_CLOSED_CHANNEL),
 }
 CALL_SPAN = '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|><|tool_response>'
 ANSWER_SPAN = "It is sunny.<turn|>"
@@ -114,10 +121,10 @@ def test_without_a_block_a_span_ends_at_the_stop_alone():
     assert _spans([MARKER, 20, OPEN, 30, CLOSE, 40, EOS], injected_block=None, **PADDED_SPAN_POLICY) == [(0, 2)]
 
 
-def _gemma4(template: Path | None = None):
+def _gemma4(template: str | None = None):
     tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
     if template is not None:
-        tokenizer.chat_template = template.read_text(encoding="utf-8")
+        tokenizer.chat_template = template
     config = load_cached_config(GEMMA4_26B_A4B)
     generation_config = load_cached_generation_config(GEMMA4_26B_A4B)
     return tokenizer, config, generation_config, resolve_eos_token_ids(tokenizer, config, generation_config)
@@ -125,7 +132,7 @@ def _gemma4(template: Path | None = None):
 
 @pytest.mark.parametrize("name", sorted(GEMMA4_TEMPLATES))
 def test_gemma4s_tool_reply_is_the_block_its_template_injects(name):
-    template, _ = GEMMA4_TEMPLATES[name]
+    template, _, _ = GEMMA4_TEMPLATES[name]
     tokenizer, _, _, eos_token_ids = _gemma4(template)
     expected = InjectedBlock(
         opener=tokenizer.convert_tokens_to_ids("<|tool_response>"),
@@ -181,7 +188,7 @@ def test_mistral4_resumes_after_its_tool_results():
     assert not any("SUNNY" in piece or "RAINY" in piece for piece in pieces)
 
 
-def _gemma4_row(template: Path | None):
+def _gemma4_row(template: str | None):
     tokenizer, config, generation_config, eos_token_ids = _gemma4(template)
     row = {"messages": TOOL_ROUND, "tools": TOOLS}
     ids = tokenize_training_row(row, tokenizer, eos_token_ids, conversation_field="messages", tools_field="tools")
@@ -191,7 +198,7 @@ def _gemma4_row(template: Path | None):
 @pytest.mark.parametrize("name", sorted(GEMMA4_TEMPLATES))
 @pytest.mark.parametrize("route", ["padded", "packed", "padding_free"])
 def test_gemma4_text_routes_train_the_call_and_the_answer_never_the_reply(name, route):
-    template, opener = GEMMA4_TEMPLATES[name]
+    template, opener, answer_opener = GEMMA4_TEMPLATES[name]
     tokenizer, _, _, eos_token_ids, ids = _gemma4_row(template)
     tokenizer.padding_side = "right"
     kwargs = {"response_prompt_template": GEMMA4_MARKER, "tokenizer": tokenizer, "eos_token_ids": eos_token_ids}
@@ -206,7 +213,8 @@ def test_gemma4_text_routes_train_the_call_and_the_answer_never_the_reply(name, 
     else:
         batch = DataCollatorWithFlatteningAndCompletionMask(**kwargs)([{"input_ids": ids}])
         labels = batch["labels"][0].tolist()
-    assert trained_pieces(tokenizer, ids, labels) == [f"{GEMMA4_MARKER}{opener}{CALL_SPAN}", ANSWER_SPAN]
+    expected = [f"{GEMMA4_MARKER}{opener}{CALL_SPAN}", answer_opener + ANSWER_SPAN]
+    assert trained_pieces(tokenizer, ids, labels) == expected
 
 
 def test_gemma4_self_distillation_rows_train_the_call_and_the_answer_never_the_reply():

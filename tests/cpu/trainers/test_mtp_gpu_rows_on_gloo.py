@@ -10,13 +10,11 @@ from pathlib import Path
 
 import pytest
 from datasets import DatasetDict
-from huggingface_hub import snapshot_download
-from huggingface_hub.errors import LocalEntryNotFoundError
 from transformers import AutoConfig
 
 from tests.common.models import QWEN3_0_6B
 from tests.common.mtp_heads import run_gpu_row, tokenized_rows, write_checkpoint_with_tail
-from tests.common.mtp_real_rows import ULTRACHAT_DATASET
+from tests.common.mtp_real_rows import ULTRACHAT_DATASET, is_ultrachat_cached
 from tests.common.reporting import parse_result
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -31,14 +29,6 @@ _LENGTH = 32
 _PROMPT = 4
 _REAL_FAMILY = "qwen3_5_moe_text"
 _PACKED_FAMILY = "glm4_moe_lite"
-
-
-def _ultrachat_is_cached() -> bool:
-    try:
-        snapshot_download(ULTRACHAT_DATASET, repo_type="dataset", local_files_only=True)
-    except LocalEntryNotFoundError:
-        return False
-    return True
 
 
 def _passes(done) -> dict:
@@ -415,7 +405,7 @@ def _running(handler):
 
 @pytest.fixture
 def fake_engine(tmp_path):
-    if not _ultrachat_is_cached():
+    if not is_ultrachat_cached():
         pytest.skip(f"{ULTRACHAT_DATASET} is not in the local Hub cache")
     tokenizer_dir = tmp_path / "tokenizer"
     load_cached_tokenizer(QWEN3_0_6B).save_pretrained(tokenizer_dir)
@@ -480,6 +470,21 @@ def test_the_serving_row_skips_a_server_that_proposes_no_draft(fake_engine, tmp_
     assert done.returncode == 0, (done.stdout + done.stderr)[-2000:]
     assert "SKIP:" in done.stdout + done.stderr
     assert parse_result(done.stdout + done.stderr) is None
+
+
+@pytest.mark.parametrize(
+    ("script", "flags", "ranks"),
+    [(_REAL, ("--row", "own_soft", "--ep_size", "1"), 2), (_SERVING, ("--engine", "vllm"), 1)],
+    ids=["real", "serving"],
+)
+def test_a_row_reading_ultrachat_skips_where_it_is_not_cached(script, flags, ranks, real_stand_in, tmp_path):
+    """The real row has no ``--stream_dir`` standing in for the dataset, and the serving row has asked no server yet."""
+    env = {**real_stand_in["env"], "HF_HUB_CACHE": str(tmp_path / "empty_hub")}
+    done = run_gpu_row(script, *flags, work=tmp_path, ranks=ranks, env=env)
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output[-2000:]
+    assert f"SKIP: {ULTRACHAT_DATASET} is not in the local Hub cache" in output
+    assert parse_result(output) is None
 
 
 if __name__ == "__main__":

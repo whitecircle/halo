@@ -1,5 +1,4 @@
-"""Whether a run takes the VLM data path: the image-column spellings, the image evidence a loaded dataset
-carries, and the cross-rank verdicts and refusals read off them."""
+"""VLM media column spellings, dataset evidence, and cross-rank verdicts and refusals."""
 
 import re
 
@@ -26,6 +25,15 @@ VLM_RAW_IMAGE_COLUMNS = ("images", "image")
 # Plus ``pixel_values``, what a preprocessed ``--is_vlm`` artifact stores its images as.
 VLM_IMAGE_COLUMNS = (*VLM_RAW_IMAGE_COLUMNS, "pixel_values")
 
+# The column of WAV clips a row's bare audio parts read by order; only the raw VLM map and its collator consume it.
+VLM_AUDIO_COLUMN = "audios"
+
+VLM_MEDIA_COLUMNS = (*VLM_IMAGE_COLUMNS, VLM_AUDIO_COLUMN)
+
+# The forward input each medium reaches its tower through.
+IMAGE_INPUT = "pixel_values"
+AUDIO_INPUT = "input_features"
+
 # The ``Json`` leaves :func:`conversation_carries_images` reads through, as ``get_json_field_paths_from_feature`` spells
 # a path (``0`` steps into list items): the conversation, a message, a message's content, a content part.
 _CONVERSATION_JSON_PATHS = frozenset({(), (0,), (0, "content"), (0, "content", 0)})
@@ -44,8 +52,45 @@ def _splits(dataset) -> list:
     return list(dataset.values()) if isinstance(dataset, dict) else [dataset]
 
 
+def _column_names(dataset) -> set[str]:
+    if dataset is None:
+        return set()
+    return {column for split in _splits(dataset) for column in split.column_names}
+
+
 def carried_image_columns(dataset) -> set[str]:
-    return {column for split in _splits(dataset) for column in split.column_names} & set(VLM_IMAGE_COLUMNS)
+    return _column_names(dataset) & set(VLM_IMAGE_COLUMNS)
+
+
+def carried_audio_columns(dataset) -> set[str]:
+    return _column_names(dataset) & {VLM_AUDIO_COLUMN}
+
+
+def carried_media_columns(dataset) -> set[str]:
+    return _column_names(dataset) & set(VLM_MEDIA_COLUMNS)
+
+
+def _audio_column_refusal(dataset, method: str) -> str | None:
+    carried = sorted(carried_audio_columns(dataset))
+    if not carried:
+        return None
+    return (
+        f"{method} does not feed audio clips to the processor, but the dataset carries {carried}. The clips would be "
+        f"dropped or their placeholders would train as text. Drop the audios column, or train these rows with SFT or "
+        f"distillation on the raw VLM path."
+    )
+
+
+def reject_audio_columns(dataset, method: str) -> None:
+    """Refuse an audios column where no processor consumes it, before a map can prune it or drop its row."""
+    reason = _audio_column_refusal(dataset, method)
+    if reason is not None:
+        raise ValueError(reason)
+
+
+def reject_audio_columns_across_ranks(dataset, method: str) -> None:
+    """COLLECTIVE: refuse an audios column on every rank before a method with no audio input prepares its data."""
+    reject_across_ranks(_audio_column_refusal(dataset, method), f"{method} audio columns", ValueError)
 
 
 def reject_image_columns(dataset, method: str) -> None:
@@ -286,14 +331,20 @@ def _declares_images_locally(dataset, conversation_field: str | None) -> bool:
     )
 
 
+def _declares_media_locally(dataset, conversation_field: str | None) -> bool:
+    """An image or audio column, or image parts embedded in the conversation, on the local slice; ``None`` declares
+    none."""
+    return bool(carried_audio_columns(dataset)) or _declares_images_locally(dataset, conversation_field)
+
+
 def dataset_image_evidence(dataset) -> str | None:
-    """The declaration making ``dataset`` image data locally, or ``None``, probing every column for a consumer that
+    """The declaration making ``dataset`` media data locally, or ``None``, probing every column for a consumer that
     never learns the conversation field."""
     if dataset is None:
         return None
-    columns = carried_image_columns(dataset)
+    columns = carried_media_columns(dataset)
     if columns:
-        return f"the image column(s) {sorted(columns)}"
+        return f"the media column(s) {sorted(columns)}"
     for split in _splits(dataset):
         for column in split.column_names or ():
             if _column_embeds_images(split, column):
@@ -301,10 +352,25 @@ def dataset_image_evidence(dataset) -> str | None:
     return None
 
 
+def resolve_media_inputs_across_ranks(args, dataset) -> frozenset[str]:
+    """COLLECTIVE: the forward inputs the run's raw data reaches its towers through, :data:`IMAGE_INPUT` for image data
+    and :data:`AUDIO_INPUT` for an audios column. Each is agreed, as a presharded load answers per rank."""
+    local = {
+        IMAGE_INPUT: bool(getattr(args, "images_field", None))
+        or _declares_images_locally(dataset, getattr(args, "conversation_field", None)),
+        AUDIO_INPUT: bool(carried_audio_columns(dataset)),
+    }
+    return frozenset(
+        name
+        for name, carried in local.items()
+        if agree_probe_across_ranks(carried, "the loaded dataset", f"resolve_media_inputs_across_ranks({name})")
+    )
+
+
 def dataset_declares_images_across_ranks(dataset, conversation_field: str | None = None) -> bool:
-    """COLLECTIVE: whether a loaded dataset carries image data for the VLM path. A sharded load answers per
+    """COLLECTIVE: whether a loaded dataset carries image or audio data for the VLM path. A sharded load answers per
     rank while the two arms run different coordinated operations, so the verdict is agreed on every call."""
-    local = _declares_images_locally(dataset, conversation_field)
+    local = _declares_media_locally(dataset, conversation_field)
     return agree_probe_across_ranks(local, "the loaded dataset", "dataset_declares_images_across_ranks")
 
 
@@ -326,6 +392,29 @@ def reject_unsupported_media_across_ranks(
     reject_across_ranks(reason, f"{method} media parts", ValueError)
 
 
+def reject_audio_unsupported_checkpoint_across_ranks(dataset, model_name_or_path: str, config) -> None:
+    """COLLECTIVE: refuse audio rows unless the checkpoint's ``audio_config`` projects raw waveform frames straight
+    into the language model. An audio encoder's ``input_features`` path is not one the audio row path covers."""
+    reason = None
+    audio_config = getattr(config, "audio_config", None)
+    if config is not None and carried_audio_columns(dataset):
+        if audio_config is None:
+            reason = (
+                f"The dataset carries an audios column, but {model_name_or_path!r} has audio_config=None, so its "
+                f"model forward cannot consume audio even if its processor ships a feature extractor. Drop the audios "
+                f"column, or train a checkpoint whose audio_config projects raw frames into the language model, as "
+                f"Gemma 4 12B's does."
+            )
+        elif getattr(audio_config, "num_hidden_layers", 0):
+            reason = (
+                f"The dataset carries an audios column, but {model_name_or_path!r} routes its clips through a "
+                f"{audio_config.num_hidden_layers}-layer audio encoder ({type(audio_config).__name__}). Audio rows "
+                f"train only where audio_config projects raw waveform frames straight into the language model, as "
+                f"Gemma 4 12B's does. Drop the audios column, or train Gemma 4 12B."
+            )
+    reject_across_ranks(reason, f"{model_name_or_path} audio support", ValueError)
+
+
 def is_vlm_run_across_ranks(
     args,
     model_name_or_path: str,
@@ -334,9 +423,9 @@ def is_vlm_run_across_ranks(
     config=None,
     vlm_checkpoint: bool | None = None,
 ) -> bool:
-    """COLLECTIVE: a multimodal checkpoint plus image data on any rank. A natively multimodal family (Gemma 4,
-    Qwen3.5/3.6) is a VLM by config while its text-only recipes are text runs, so the run must also name an
-    ``images_field`` or carry image data. One of ``config`` or ``vlm_checkpoint`` is required."""
+    """COLLECTIVE: a multimodal checkpoint plus image or audio data on any rank. A natively multimodal family (Gemma
+    4, Qwen3.5/3.6) is a VLM by config while its text-only recipes are text runs, so the run must also name an
+    ``images_field`` or carry image or audio data. One of ``config`` or ``vlm_checkpoint`` is required."""
     if vlm_checkpoint is None:
         if config is None:
             raise ValueError(
@@ -344,8 +433,9 @@ def is_vlm_run_across_ranks(
                 f"probe_checkpoint verdict (vlm_checkpoint)."
             )
         vlm_checkpoint = is_vlm_model(model_name_or_path, config)
+    reject_audio_unsupported_checkpoint_across_ranks(dataset, model_name_or_path, config)
     local = vlm_checkpoint and bool(
         getattr(args, "images_field", None)
-        or _declares_images_locally(dataset, getattr(args, "conversation_field", None))
+        or _declares_media_locally(dataset, getattr(args, "conversation_field", None))
     )
     return agree_probe_across_ranks(local, model_name_or_path, "is_vlm_run_across_ranks")

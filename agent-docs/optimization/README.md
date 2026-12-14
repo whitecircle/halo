@@ -11,7 +11,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 
 ## Memory
 
-- [PEFT (LoRA)](peft.md): train a few percent of parameters at about half the memory, across EP and CP (attention-only under ETP; rejected under TP, EP+TP and PP), with merge-back to a standalone checkpoint.
+- [PEFT (LoRA)](peft.md): train a few percent of parameters at about half the memory, across EP and CP, attention-only under ETP, and for dense SFT under pure TP with DP=1; EP+TP and PP reject adapters. Save adapters for a standalone base or merge them into it.
 - [BF16 optimizer](bf16-optimizer.md): AdamW with bf16 masters and stochastic rounding at 6 bytes per parameter. Auto-enabled with `bf16: true` on FSDP/EP/TP.
 - [FlashAdamW](flash-adamw.md): quantized 8-bit states and 24-bit masters (about 5 bytes per parameter) with AdamW-matching convergence. Set `optim: flash_adamw`.
 - [Low-precision compute (FP8/FP4)](low-precision-moe-kernels.md): FP8/FP4 matmul over bf16 masters and checkpoints, as a QAT oracle plus a block-scaled weight export (`scripts/after_training/quantize_to_lowp.py`). The same page holds the fused dequantization of the frozen NVFP4/MXFP8 expert banks Inkling 2 trains over ([Frozen expert banks](low-precision-moe-kernels.md#frozen-expert-banks)).

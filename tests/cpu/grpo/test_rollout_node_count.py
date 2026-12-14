@@ -49,23 +49,34 @@ def test_the_node_count(monkeypatch, launch_nodes, cluster_nodes, ray_address, e
     )
 
 
-def test_each_rank_starts_its_round_robin_at_its_data_parallel_rank(monkeypatch):
-    class _Built(Exception):
-        """Past the manager the component start needs actors and an event loop this test does not."""
+class _Built(Exception):
+    """Past the manager the component start needs actors and an event loop these tests do not."""
 
-    captured = {}
+
+def _start_pool(monkeypatch, ray_address=None) -> tuple[dict, list]:
+    """Run a rank's pool start up to its manager: the manager's arguments, and each address Ray was started or joined
+    at."""
+    captured, joined = {}, []
 
     def build(**kwargs):
         captured.update(kwargs)
         raise _Built
 
     monkeypatch.setattr(async_rollouts, "RolloutManager", build)
-    monkeypatch.setattr(async_rollouts, "ray", types.SimpleNamespace(is_initialized=lambda: True))
+    monkeypatch.setattr(async_rollouts, "ensure_ray_initialized", joined.append)
+    # A start that goes around ensure_ray_initialized fails here, before it reaches a real Ray.
+    monkeypatch.setattr(
+        async_rollouts,
+        "ray",
+        types.SimpleNamespace(
+            is_initialized=lambda: False, init=lambda **kwargs: pytest.fail("the pool start called ray.init itself")
+        ),
+    )
     host = types.SimpleNamespace(
         _adapter_versions=None,
         _adapter_routes=None,
         async_config=types.SimpleNamespace(
-            ray_address=None,
+            ray_address=ray_address,
             rollout_actor_budget=1,
             max_concurrent_rollouts=1,
             get_server_urls=lambda: ["http://10.0.0.1:8000"],
@@ -81,7 +92,20 @@ def test_each_rank_starts_its_round_robin_at_its_data_parallel_rank(monkeypatch)
     )
     with pytest.raises(_Built):
         AsyncRolloutMixin._start_rollout_pool(host)
+    return captured, joined
+
+
+def test_each_rank_starts_its_round_robin_at_its_data_parallel_rank(monkeypatch):
+    captured, _ = _start_pool(monkeypatch)
     assert captured["first_server"] == 5
+
+
+@pytest.mark.parametrize("ray_address", [None, "ray://head:10001"], ids=["local", "shared-cluster"])
+def test_the_pool_start_reaches_ray_through_the_start_that_turns_off_the_idle_prestart(monkeypatch, ray_address):
+    """A bare ``ray.init`` with ``ray_address`` unset starts an instance that prestarts one idle worker per CPU it
+    counts, and every rank starts one, which on a many-core host runs a container out of threads."""
+    _, joined = _start_pool(monkeypatch, ray_address)
+    assert joined == [ray_address]
 
 
 @pytest.mark.parametrize(

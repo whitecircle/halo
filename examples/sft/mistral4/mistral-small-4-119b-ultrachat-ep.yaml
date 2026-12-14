@@ -3,9 +3,10 @@
 # Launch: HALO_EP_SHARED_OVERLAP=1 torchrun --nproc_per_node=8 scripts/training/sft.py <this config>
 
 # --- Model ---
-# The public mistralai/Mistral-Small-4-119B-2603 checkpoint ships its language-model weights in FP8 — dequantize
-# once with scripts/before_training/convert_mistral4_bf16.py and point this at the result.
-model_name_or_path: /mnt/models/Mistral-Small-4-119B-BF16   # placeholder — your converted checkpoint
+# The public checkpoint ships its language-model weights in static FP8. Under EP the lazy loader decodes each weight
+# to bf16 as it reads it, so no bf16 copy is needed (agent-docs/models/mistral4.md). Download its Hugging Face
+# shards without the consolidated-* Mistral-format copy, which the hub id would fetch too.
+model_name_or_path: /mnt/models/Mistral-Small-4-119B-2603   # placeholder: the FP8 release's HF-format shards
 # Mistral4's DeepSeek-V3-style router has no aux-loss term (output_router_logits is inert) and no exportable
 # bias slot: the bias balances training-time routing only, and every exported checkpoint serves without it
 # (near-tied top-k picks flip vs training). The _transient spelling is the explicit opt-in for that trade-off.

@@ -259,7 +259,11 @@ class AsyncRolloutConfig(
         },
     )
     ray_address: str | None = field(
-        default=None, metadata={"help": "Ray cluster address; unset starts a local Ray instance on each rank."}
+        default=None,
+        metadata={
+            "help": "Ray cluster address; unset joins RAY_ADDRESS or a ray start instance on the host, else starts a "
+            "local Ray instance on each rank."
+        },
     )
     rollout_backend: RolloutBackend = field(
         default=RolloutConfig.backend,

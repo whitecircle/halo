@@ -182,7 +182,7 @@ The specs carry the [standard container flags](docker.md#standard-training-launc
 | `--shm-size=128g` | `shm_size = 137438953472` (**bytes**) |
 | `--ulimit memlock=-1 --ulimit stack=67108864` | `ulimit { memlock = "-1" stack = "67108864" }` (values are **strings**) |
 | `--network host` | `network_mode = "host"` + group `network { mode = "host" }` |
-| `-v $D:$D` | `volumes = ["$D:$D"]` |
+| `-v "$D:$D"` | `volumes = ["$D:$D"]` |
 | `-w /workspace` | `work_dir = "/workspace"` |
 | `--env-file .env` | `template { … env = true }` over Nomad Variables |
 | `-e HF_HOME=…` | `env { HF_HOME = … }` |

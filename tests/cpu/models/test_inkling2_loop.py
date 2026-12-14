@@ -31,6 +31,8 @@ from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
+    _deferred_message_read_forward,
+    _looped_layer_call,
     _message_attention_residual_forward,
     _router_forward,
     apply_inkling2_patches,
@@ -84,8 +86,13 @@ def test_the_family_claims_minis_spellings_and_block():
 def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopTopKRouter.forward is _router_forward
     assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
-    assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
+    assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _deferred_message_read_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
+    looped = (loop_modeling.Inkling2LoopSlidingLoopDecoderLayer, loop_modeling.Inkling2LoopFullLoopDecoderLayer)
+    assert all(layer.__call__ is _looped_layer_call for layer in looped)
+    forwards = [layer.forward for layer in looped]
+    apply_inkling2_patches()
+    assert [layer.forward for layer in looped] == forwards, "a second run wrapped a looped layer again"
 
 
 def test_the_message_residual_matches_upstreams_attention():
@@ -135,6 +142,72 @@ def test_a_checkpointed_backward_recomputes_each_pass_once(reentrant):
         param.grad for name, param in model.named_parameters() if "_message_gate." in name or "message_input." in name
     ]
     assert gates and all(grad is not None and grad.abs().sum() > 0 for grad in gates), "a later pass took no gradient"
+
+
+def _training_step(model, *, reentrant: bool | None) -> tuple[int, torch.Tensor, dict[str, torch.Tensor]]:
+    """The bytes a training forward keeps for its backward (each distinct non-parameter storage autograd saves or a
+    layer checkpoint holds as a positional input for its recompute), the loss and the gradients. ``reentrant`` None
+    runs without checkpoints."""
+    static = {tensor.untyped_storage().data_ptr() for tensor in (*model.parameters(), *model.buffers())}
+    kept: dict[int, int] = {}
+
+    def keep(tensor):
+        if isinstance(tensor, torch.Tensor) and tensor.numel():
+            storage = tensor.untyped_storage()
+            if storage.data_ptr() not in static:
+                kept[storage.data_ptr()] = storage.nbytes()
+        return tensor
+
+    if reentrant is not None:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        for layer in model.model.layers:
+
+            def holding_inputs(function, *args, _checkpoint=layer._gradient_checkpointing_func, **kwargs):
+                for arg in args:
+                    keep(arg)
+                return _checkpoint(function, *args, **kwargs)
+
+            layer._gradient_checkpointing_func = holding_inputs
+    with torch.autograd.graph.saved_tensors_hooks(keep, lambda tensor: tensor):
+        loss = model(input_ids=_input_ids(), labels=_input_ids()).loss
+    loss.backward()
+    grads = {name: param.grad for name, param in model.named_parameters() if param.grad is not None}
+    return sum(kept.values()), loss.detach(), grads
+
+
+@pytest.mark.parametrize("passes", [2, PASSES])
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non-reentrant"])
+def test_a_looped_layer_reads_its_messages_inside_its_checkpoint(monkeypatch, reentrant, passes):
+    """Run in the backbone's forward, outside every checkpoint, the message read keeps its fp32 block stack, its norm
+    and its four fp32 messages (those as the layer checkpoint's input) for the backward, once per looped layer of every
+    later pass. Inside the layer's checkpoint it keeps only its inputs, the previous pass's states and a view of the
+    query parameter, and the loss and every gradient stay bit for bit those of the read outside."""
+    kept, loss, grads = _training_step(_tiny(passes), reentrant=reentrant)
+    _, reference_loss, reference_grads = _training_step(_tiny(passes), reentrant=None)
+    # Built first, as building the tiny model applies the family's patches.
+    model = _tiny(passes)
+    with monkeypatch.context() as outside:
+        outside.setattr(
+            loop_modeling.Inkling2LoopMessageAttentionResidual, "forward", _message_attention_residual_forward
+        )
+        kept_outside, loss_outside, grads_outside = _training_step(model, reentrant=reentrant)
+
+    hidden = TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    reads = (passes - 1) * (END - START)
+    # A read stacks the previous pass's one finished block and its partial one (fp32), normalizes the stack, and
+    # returns four fp32 messages. Read inside, each later pass's layers keep that partial one as an input.
+    read_bytes = BATCH * SEQ * hidden * 4 * (2 + 2 + 4)
+    partial_bytes = BATCH * SEQ * hidden * 4
+    assert kept_outside - kept >= reads * read_bytes - (passes - 1) * partial_bytes, (kept_outside, kept)
+
+    assert torch.equal(loss, loss_outside)
+    assert grads.keys() == grads_outside.keys() == reference_grads.keys()
+    assert grads["model.message_input.query"].abs().sum() > 0, "premise: the later passes read messages"
+    assert not [name for name, grad in grads.items() if not torch.equal(grad, grads_outside[name])]
+    assert torch.equal(loss, reference_loss)
+    for name, grad in grads.items():
+        # A reentrant checkpoint sums a parameter's gradient over separate backward calls, in another order.
+        torch.testing.assert_close(grad, reference_grads[name], rtol=1e-5, atol=1e-7, msg=name)
 
 
 def test_layer_passes_and_parameter_calls():
@@ -260,6 +333,46 @@ def test_an_adapter_on_each_message_gate_projection_takes_a_gradient():
     assert adapted == projections, f"premise: adapters on every gate projection, got {sorted(adapted)}"
     untrained = sorted(name for name, grad in adapters.items() if grad is None or not grad.abs().sum() > 0)
     assert not untrained, untrained
+
+
+def _message_query_adapter_grads(reentrant: bool | None) -> dict[str, torch.Tensor | None]:
+    """A LoRA on the parameter ``message_input.query`` alone, which changes the loss: a training step's forward runs
+    with it, as a forward without gradient does. Returns the adapter's gradients. ``reentrant`` None runs without
+    checkpoints."""
+    model = get_peft_model(
+        _tiny(),
+        LoraConfig(
+            r=2, lora_alpha=4, target_modules=[], target_parameters=["message_input.query"], init_lora_weights=False
+        ),
+    )
+    if reentrant is not None:
+        model.get_base_model().gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": reentrant}
+        )
+    with torch.no_grad():
+        adapted = model(input_ids=_input_ids(), labels=_input_ids()).loss
+        with model.disable_adapter():
+            base = model(input_ids=_input_ids(), labels=_input_ids()).loss
+    assert not torch.equal(adapted, base), "premise: the adapter changes the loss"
+    loss = model(input_ids=_input_ids(), labels=_input_ids()).loss
+    assert torch.equal(loss.detach(), adapted), "the forward with gradient ran without the adapter"
+    loss.backward()
+    return {name: param.grad for name, param in model.named_parameters() if param.requires_grad}
+
+
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non-reentrant"])
+def test_an_adapter_on_the_message_query_trains(reentrant):
+    """PEFT's adapter on the parameter ``message_input.query`` applies only for the length of the module's call, which
+    takes the looped layer's query slice: a training forward runs with the adapter, and the adapter takes a gradient,
+    under checkpoints the one it takes without them."""
+    grads = _message_query_adapter_grads(None)
+    assert grads and all(grad is not None and grad.abs().sum() > 0 for grad in grads.values()), grads
+    checkpointed_grads = _message_query_adapter_grads(reentrant)
+    assert checkpointed_grads.keys() == grads.keys()
+    for name, grad in checkpointed_grads.items():
+        assert grad is not None, name
+        # A reentrant checkpoint sums a parameter's gradient over separate backward calls, in another order.
+        torch.testing.assert_close(grad, grads[name], rtol=1e-5, atol=1e-7, msg=name)
 
 
 def test_the_balancer_records_each_layers_passes():

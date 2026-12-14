@@ -23,6 +23,8 @@ from transformers.core_model_loading import (
 )
 from transformers.integrations.mxfp4 import Mxfp4Dequantize, convert_moe_packed_tensors
 
+from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
+from halo.kernels.lowp.static_fp8 import dequantize_static_fp8
 from halo.model_loading.checkpoint_keys import CheckpointKeyPlan, ConversionGroup, is_expert_bank_merge
 
 # The projections a native MXFP4 gpt-oss checkpoint stores as ``<proj>_blocks`` and ``<proj>_scales``.
@@ -228,6 +230,31 @@ def mxfp4_dequantize_conversions() -> list[WeightConverter]:
     ]
 
 
+@dataclass(frozen=True)
+class StaticFp8Decode:
+    """Fan-in of a static-FP8 release tensor (Mistral 3/4): the float8_e4m3fn weight, the first source, with
+    ``siblings`` its ``<key>_scale_inv``, read by the same plan, so an expert-sharded read brings this rank's entries of
+    a bank's per-expert scale vector. :func:`dequantize_static_fp8` decodes it, the bf16 converter's math, on the device
+    the read landed on."""
+
+    siblings: tuple[str, ...]
+
+    @property
+    def dim(self) -> int:
+        """Elementwise, so it changes no dim; reported as 1, never the expert dim 0 a sharded read splits."""
+        return 1
+
+    def combine(self, first: torch.Tensor, siblings: Sequence[torch.Tensor]) -> torch.Tensor:
+        (scale,) = siblings
+        name = self.siblings[0].removesuffix(SCALE_SUFFIX)
+        if first.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"Static-FP8 tensor {name!r}: expected float8_e4m3fn values beside {self.siblings[0]!r}, got "
+                f"{first.dtype}. The checkpoint is not the static-FP8 release its config declares."
+            )
+        return dequantize_static_fp8(first, scale, name)
+
+
 _TensorOp = Deinterleave | TakeChunk | PermuteRope | TakeRows
 # A converted disk key's targets: (canonical key, op pipeline) per target.
 ConvertTargets = tuple[tuple[str, tuple[FanIn | _TensorOp, ...]], ...]
@@ -391,3 +418,26 @@ def lazy_key_mapping(plan: CheckpointKeyPlan, config) -> tuple[dict[str, str], d
         if any(target in plan.live for target in group.targets):
             converted.update(_group_targets(group, config))
     return disk_to_model, converted
+
+
+def static_fp8_fanout(
+    disk_keys: list[str], disk_to_model: dict[str, str], fanout: dict[str, ConvertTargets]
+) -> dict[str, ConvertTargets]:
+    """``fanout`` with a :class:`StaticFp8Decode` leading the pipeline of every disk key stored beside a
+    ``<key>_scale_inv``, which it reads as its sibling. A key whose pipeline already leads with a fan-in raises, as one
+    pipeline takes one multi-source read."""
+    keys = set(disk_keys)
+    planned = dict(fanout)
+    for key in disk_keys:
+        scale = f"{key}{SCALE_SUFFIX}"
+        if scale not in keys:
+            continue
+        targets = fanout.get(key) or ((disk_to_model.get(key, key), ()),)
+        if any(ops and isinstance(ops[0], FanIn) for _, ops in targets):
+            raise ValueError(
+                f"Static-FP8 tensor {key!r} already leads a multi-source conversion; its decode cannot join it. Convert "
+                f"the release with scripts/before_training/convert_mistral4_bf16.py and load the bf16 checkpoint."
+            )
+        decode = StaticFp8Decode((scale,))
+        planned[key] = tuple((target, (decode, *ops)) for target, ops in targets)
+    return planned
