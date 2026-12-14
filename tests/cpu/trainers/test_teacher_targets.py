@@ -314,13 +314,19 @@ def test_overwriting_a_cache_keeps_an_open_readers_shards(tmp_path, live_collato
         assert [sum(position) for row in counts for position in row] == [expected] * 7
 
 
-def test_a_row_whose_targets_and_positions_differ_in_count_is_refused(tmp_path):
-    with TeacherTargetShardWriter(str(tmp_path / "s.arrow")) as writer, pytest.raises(ValueError, match="2 positions"):
+@pytest.mark.parametrize(
+    ("lengths", "positions"),
+    [([1, 1], [0]), ([2], [0, 1])],
+    ids=["more_targets_than_positions", "fewer_targets_than_positions"],
+)
+def test_a_row_whose_targets_and_positions_differ_in_count_is_refused(tmp_path, lengths, positions):
+    match = f"targets for {len(lengths)} positions and {len(positions)} supervised positions"
+    with TeacherTargetShardWriter(str(tmp_path / "s.arrow")) as writer, pytest.raises(ValueError, match=match):
         writer.add_row(
             torch.tensor([1, 2], dtype=torch.int32),
             torch.tensor([3, 4], dtype=torch.uint8),
-            torch.tensor([1, 1]),
-            torch.tensor([0]),
+            torch.tensor(lengths),
+            torch.tensor(positions),
         )
 
 
