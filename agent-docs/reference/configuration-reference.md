@@ -497,7 +497,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 |-----------|------|---------|-------------|
 | `dataset` | `str \| list[str]` | required | An `org/name[:config][@split]` Hub id, an `s3://` URI, a `save_to_disk` directory, or a `.jsonl`/`.json`/`.parquet`/`.arrow`/`.csv` file. A list is several of those. Rows need the prompt column and a non-empty string `completion`. A row `split` of `held_out` is scored and left out of the keep. |
 | `dataset_ratio` | `float \| None` | `None` | How much of each dataset to take, in `(0, 1]`. One value applies to every dataset; a YAML list gives one ratio per `dataset` entry. |
-| `test_size` | `float \| None` | `None` | Test-split proportion in `(0, 1)`. Unset, the source's own test split is the held-out set. The loader's placeholder test, used when the source has no test split, is not held out. Ignored when a row `split` marks `held_out`. |
+| `test_size` | `float \| None` | `None` | Test-split proportion in `(0, 1)`. Unset, a test or validation split the source ships is the held-out set, and a train-only source has none. Set, that proportion is the held-out set; a source that already has a test split is concatenated and re-split. Ignored when a row `split` marks `held_out`. |
 | `prompt_field` | `str` | `"prompt"` | Column holding the prompt, a string or a conversation list. |
 | `answer_field` | `str` | `"answer"` | Column holding the answer a reward verifies. Required when a term reads it. |
 | `tools_field` | `str \| None` | `None` | Tool-definition column. The GRPO loader checks that it exists. |

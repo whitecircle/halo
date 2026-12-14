@@ -189,9 +189,13 @@ def _normalize_dataset_schema(datasets):
 
 
 def _concatenate_entries(
-    paths: list[str], subsets: list[DatasetDict], declared_columns: Mapping[str, str]
+    paths: list[str],
+    subsets: list[DatasetDict],
+    declared_columns: Mapping[str, str],
+    *,
+    placeholder_test: bool = True,
 ) -> DatasetDict:
-    """The test split comes only from entries shipping one, else a placeholder."""
+    """The test split comes only from entries shipping one, else a placeholder when ``placeholder_test`` is set."""
     train_datasets = [d["train"] for d in subsets]
     test_datasets = [d["test"] for d in subsets if "test" in d]
     train_only_entries = [p for p, d in zip(paths, subsets, strict=True) if "test" not in d]
@@ -222,7 +226,7 @@ def _concatenate_entries(
         if is_global_main_process():
             logger.info(f"Concatenating {len(test_datasets)} test datasets")
         ds["test"] = concatenate_datasets(test_datasets)
-    else:
+    elif placeholder_test:
         ds["test"] = placeholder_test_split(ds["train"], ", ".join(paths))["test"]
     return ds
 
@@ -237,10 +241,12 @@ def build_corpus(
     conversation_declared: bool,
     conversation_knob: str,
     template_columns: Mapping[str, str | None],
+    placeholder_test: bool = True,
 ) -> DatasetDict:
     """One train/test ``DatasetDict``. Each entry is checked and filtered on its own, so a refusal names the offending
     dataset; declared render columns are pinned through the concatenation. ``template_columns`` maps each optional
-    template knob to the column it names."""
+    template knob to the column it names. ``placeholder_test=False`` leaves a corpus that shipped no test split
+    train-only."""
     declared_render_columns = resolve_declared_render_columns(
         conversation_knob, conversation_field if conversation_declared else None, template_columns
     )
@@ -261,4 +267,4 @@ def build_corpus(
         subset_dataset_dict(entry_ds, ratio, seed + i)
         for i, (entry_ds, ratio) in enumerate(zip(datasets, ratios, strict=True))
     ]
-    return _concatenate_entries(paths, subsets, declared_render_columns)
+    return _concatenate_entries(paths, subsets, declared_render_columns, placeholder_test=placeholder_test)

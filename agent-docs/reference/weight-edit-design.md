@@ -101,10 +101,13 @@ size fails parsing and that world size
 2 raises before a process group exists.
 
 The launch is [`scripts/training/weight_edit.py`](scripts-reference.md#training-scripts). It loads rows with
-`load_script_datasets`, the loader online GRPO uses, then moves the model onto this process's device before the
-trainer tokenizes, so the training rows and the held-out rows sit on that device. A row with `split: held_out` is
-scored and left out of the keep. Without that marker, the source's test split is the held-out set, and the
-placeholder test the loader adds when the source has none is not. The pairs example is under
+`load_script_datasets`, the loader online GRPO uses, and passes `placeholder_test=False`. The launch moves the
+model onto this process's device before the trainer tokenizes, so the training rows and the held-out rows sit on
+that device. A train-only source stays train-only, including after `dataset_ratio`. A row with `split: held_out` is
+scored and left out of the keep. Without that marker, a test or validation split the source ships, or the split
+`test_size` cuts, is the held-out set.
+
+The pairs example is under
 `examples/weight_edit/qwen3/`. `examples/weight_edit/textworld/tiny-quest.yaml` is the same launch on one text
 quest: the GRPO `rewards` list, the GRPO loader, and a state file that records the revision, the row hash and
 the GPU name. The quest return of the written command is the accuracy reward, and that number decides the keep.
