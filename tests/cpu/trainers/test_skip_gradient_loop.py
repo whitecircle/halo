@@ -78,3 +78,7 @@ def test_a_weight_edit_trainer_never_enters_the_gradient_loop():
 
     assert trainer.entered is False
     assert loader.sampler.epochs == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
