@@ -118,7 +118,7 @@ profiling = [
 ]
 
 [tool.uv]
-required-version = ">=0.10.5"
+required-version = ">=0.13"
 default-groups = ["dev"]
 # DeepEP V2 (EPv2, NCCL Gin backend) is built from source against NCCL >= 2.30.4 (see
 # Dockerfile). torch 2.11+cu130's wheel metadata hard-pins nvidia-nccl-cu13==2.28.9, so we
