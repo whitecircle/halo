@@ -100,6 +100,7 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from halo.kernels import moe_route_sort
+from tests.common.route_sort_reference import padded_counting_sort
 
 slots = 2**29 + 128
 hist = torch.tensor([[0, 0, 0, slots]], dtype=torch.int32)
@@ -114,14 +115,26 @@ def scan_ok(mask):
     return str(int(ok))
 
 
-print({marker!r} + "|".join([scan_ok(moe_route_sort._CHECKSUM_MASK), scan_ok(-1)]))
+def padded_rows(experts, slots):
+    receive, counts = torch.full((slots, 1), experts - 1), (0,) * (experts - 1) + (slots,)
+    try:
+        ends = padded_counting_sort(receive, torch.ones(slots, 1), experts, counts)[3]
+    except RuntimeError as exc:
+        return f"refused: {{exc}}"
+    return str(int(ends[-1]))
+
+
+print({marker!r} + "|".join([scan_ok(moe_route_sort._CHECKSUM_MASK), scan_ok(-1), padded_rows(2**16, 33200)]))
 """
 
 
 def test_the_scan_masks_a_weighted_group_sum_past_31_bits():
     """One block whose fourth local expert holds 2**29 + 128 slots: weighted by 4 the sum passes int32, and the probe
-    hands the scan that sum masked to 31 bits. With every bit kept (-1) the scan refuses the same counts."""
-    assert probe_findings(_MASK_PROBE.format(marker=_MARKER), _MARKER) == ["1", "0"]
+    hands the scan that sum masked to 31 bits. With every bit kept (-1) the scan refuses the same counts. The padded
+    sort masks its host half alike: 33,200 slots on the last of 65,536 local experts pad to 33,280 rows, which weighted
+    by 65,536 pass 2**31. One group carries the whole sum: the interpreter raises on an int32 sum past its range,
+    which the GPU wraps."""
+    assert probe_findings(_MASK_PROBE.format(marker=_MARKER), _MARKER) == ["1", "0", "33280"]
 
 
 def _scan_constexprs(e_pad: int) -> dict[str, int]:

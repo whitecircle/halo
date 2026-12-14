@@ -2,6 +2,7 @@
 a reader refuses a directory it would misread."""
 
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -31,11 +32,12 @@ MANIFEST = {"lowp_precision": "fp4", "format": "nvfp4", "eval_loss": 1.5, "rows"
 def _sites() -> list[CalibrationSite]:
     return [
         CalibrationSite("model.layers.0.mlp.gate_proj", DENSE_SITE, torch.tensor([7.5]), torch.tensor([120])),
+        # Expert 1 received no row and expert 4 rows of zeros.
         CalibrationSite(
             "model.layers.1.mlp.down_proj",
             EXPERTS_SITE,
-            torch.tensor([2.0, 0.0, 90.0, 11.0]),
-            torch.tensor([30, 0, 50, 40]),
+            torch.tensor([2.0, 0.0, 90.0, 11.0, 0.0]),
+            torch.tensor([30, 0, 50, 40, 6]),
         ),
     ]
 
@@ -63,16 +65,16 @@ def test_a_pass_round_trips_with_its_scales(tmp_path):
         **MANIFEST,
         "sites": {
             "model.layers.0.mlp.gate_proj": {"kind": DENSE_SITE, "groups": 1, "unreached": 0},
-            "model.layers.1.mlp.down_proj": {"kind": EXPERTS_SITE, "groups": 4, "unreached": 1},
+            "model.layers.1.mlp.down_proj": {"kind": EXPERTS_SITE, "groups": 5, "unreached": 2},
         },
     }
     assert len(tensors) == 6
     expert = "model.layers.1.mlp.down_proj"
-    assert tensors[f"{expert}{INPUT_AMAX_SUFFIX}"].tolist() == [2.0, 0.0, 90.0, 11.0]
-    assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].tolist() == [30, 0, 50, 40]
+    assert tensors[f"{expert}{INPUT_AMAX_SUFFIX}"].tolist() == [2.0, 0.0, 90.0, 11.0, 0.0]
+    assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].tolist() == [30, 0, 50, 40, 6]
     assert tensors[f"{expert}{INPUT_TOKENS_SUFFIX}"].dtype == torch.int64
-    # Each expert's own scale, the unreached one the layer's largest abs-max.
-    want = nvfp4_global_scale(torch.tensor([2.0, 90.0, 90.0, 11.0])).reciprocal()
+    # Each expert's own scale, the two unreached ones the layer's largest abs-max.
+    want = nvfp4_global_scale(torch.tensor([2.0, 90.0, 90.0, 11.0, 90.0])).reciprocal()
     assert torch.equal(tensors[f"{expert}{INPUT_GLOBAL_SCALE_SUFFIX}"], want)
     dense = tensors[f"model.layers.0.mlp.gate_proj{INPUT_GLOBAL_SCALE_SUFFIX}"]
     assert torch.equal(dense, nvfp4_global_scale(torch.tensor([7.5])).reciprocal())
@@ -94,23 +96,6 @@ def test_a_refused_site_leaves_no_file(tmp_path):
     with pytest.raises(ValueError, match="No calibration row reached 'model.layers.2.mlp.up_proj'"):
         write_calibration(str(target), MANIFEST, sites)
     assert not target.exists()
-
-
-def test_an_interrupted_statistics_write_publishes_no_file(tmp_path, monkeypatch):
-    """The statistics are staged and published whole, like the manifest: a write that dies partway leaves neither the
-    truncated file nor a manifest."""
-    real_save = lowp_calibration.save_safetensors_file
-
-    def dies_after_writing(tensors, path, **kwargs):
-        real_save(tensors, path, **kwargs)
-        with open(path, "r+b") as handle:
-            handle.truncate(16)
-        raise OSError("disk full")
-
-    monkeypatch.setattr(lowp_calibration, "save_safetensors_file", dies_after_writing)
-    with pytest.raises(OSError, match="disk full"):
-        write_calibration(str(tmp_path), MANIFEST, _sites())
-    assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 
 def test_a_directory_without_a_manifest_is_refused(tmp_path):
@@ -136,6 +121,22 @@ def test_statistics_beside_another_passs_manifest_are_refused(tmp_path):
     (tmp_path / CALIBRATION_MANIFEST_FILE).write_text(old_manifest)
     with pytest.raises(ValueError, match="another calibration pass"):
         read_calibration(str(tmp_path))
+
+
+def test_a_statistics_write_that_dies_leaves_the_previous_pass(tmp_path, monkeypatch):
+    """Each file is published whole: a write that stops part way leaves the last pass readable and no stage behind."""
+    write_calibration(str(tmp_path), MANIFEST, _sites())
+
+    def torn(tensors, path, *, metadata=None):
+        Path(path).write_bytes(b"torn")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lowp_calibration, "save_safetensors_file", torn)
+    with pytest.raises(OSError, match="disk full"):
+        write_calibration(str(tmp_path), {**MANIFEST, "eval_loss": 2.5}, _sites())
+    manifest, _ = read_calibration(str(tmp_path))
+    assert manifest["eval_loss"] == 1.5
+    assert sorted(path.name for path in tmp_path.iterdir()) == [CALIBRATION_MANIFEST_FILE, CALIBRATION_STATISTICS_FILE]
 
 
 @pytest.mark.parametrize("change", ("drop", "add"))

@@ -85,6 +85,7 @@ from halo.models.moe.family_specs import (
     per_expert_layouts,
     shared_expert_attrs,
 )
+from halo.models.mtp.spec import stored_tail_keys, unbuilt_tail_keys
 
 logger = logging.getLogger(__name__)
 
@@ -123,12 +124,14 @@ _QUANTIZED_SOURCE_REMEDY = (
 class _ModelView:
     """The model a checkpoint trained as, built from its config without weights: the live names each stored key loads
     into, the block count the training conversion's keep window is measured against, its text tower's ``model_type``
-    (empty where a remote-code class declares none) and that type's MoE family spec."""
+    (empty where a remote-code class declares none), that type's MoE family spec, and the stored keys of an MTP head the
+    class drops at load."""
 
     live_names: Mapping[str, tuple[str, ...]]
     block_count: int
     model_type: str
     family: MoEFamilySpec | None
+    mtp_tail: frozenset[str] = frozenset()
 
 
 def _resolve_model_view(input_dir: str, *, trust_remote_code: bool) -> _ModelView:
@@ -165,8 +168,10 @@ def _resolve_model_view(input_dir: str, *, trust_remote_code: bool) -> _ModelVie
     prefix = text_backbone_prefix(shell)
     blocks = {idx for name, _ in shell.named_modules() if (idx := decoder_layer_index(name, prefix)) is not None}
     model_type = getattr(text_config(config), "model_type", None) or getattr(config, "model_type", None) or ""
+    load_ignores = getattr(type(shell), "_keys_to_ignore_on_load_unexpected", None) or ()
+    mtp_tail = frozenset({*stored_tail_keys(keys, load_ignores), *unbuilt_tail_keys(keys, config, shell.state_dict())})
     return _ModelView(
-        live_names, max(blocks) + 1 if blocks else 0, model_type, find_moe_family_spec_for_config(config)
+        live_names, max(blocks) + 1 if blocks else 0, model_type, find_moe_family_spec_for_config(config), mtp_tail
     )
 
 
@@ -348,7 +353,8 @@ def _quantized_tensors(
 
 def _dequantized_weight(name: str, tensor: torch.Tensor, quantized: BlockScaledTensor) -> torch.Tensor:
     """``quantized`` read back at ``tensor``'s dtype. A block-scaled value is a code times its scales, at most six
-    significant bits, so the cast is exact at bf16 and wider; any other source dtype raises."""
+    significant bits, so the cast is exact at bf16 and wider; a value outside a narrower dtype's range (fp16's)
+    raises."""
     served = dequantize(quantized)
     cast = served.to(tensor.dtype)
     if not torch.equal(cast.to(served.dtype), served):
@@ -677,21 +683,11 @@ def _loaded_module_names(plan: _ExportPlan, modules: list[str]) -> dict[str, str
 def _left_out_modules(plan: _ExportPlan) -> list[str]:
     """The modules whose weight the ``lowp_*`` scope covers and ``--include`` / ``--exclude`` keep in high precision:
     training quantized them, and the export leaves them out. Headers only."""
-    include, exclude = re.compile(DEFAULT_INCLUDE), re.compile(DEFAULT_EXCLUDE)
+    scope_only = replace(plan, include=re.compile(DEFAULT_INCLUDE), exclude=re.compile(DEFAULT_EXCLUDE))
     left_out = []
     for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
         header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
-        covered = _should_quantize(
-            name,
-            header,
-            include,
-            exclude,
-            live_names=plan.live_names[name],
-            kept_blocks=plan.kept_blocks,
-            apply_dense_mlp=plan.apply_dense_mlp,
-            apply_moe_experts=plan.apply_moe_experts,
-        )
-        if covered and not _plan_selects(name, header, plan):
+        if _plan_selects(name, header, scope_only) and not _plan_selects(name, header, plan):
             left_out.append(name.removesuffix(".weight"))
     return left_out
 
@@ -1060,6 +1056,21 @@ def _selected_matrices(plan: _ExportPlan) -> list[str]:
     return modules
 
 
+def _reject_uncalibrated_mtp_head(modules: list[str], mtp_tail: frozenset[str], calibration_dir: str) -> None:
+    """Refuse a calibrated export that quantizes a stored MTP head, ahead of reading the calibration directory: no pass
+    observes the head, so it has no input scale to write."""
+    head = sorted(module for module in modules if f"{module}.weight" in mtp_tail)
+    if head:
+        raise ValueError(
+            f"The export would quantize the stored MTP head ({len(head)} module(s), e.g. {head[0]!r}), and no "
+            f"calibration pass observes it: an fp4 run builds no head (mtp_loss_weight needs lowp_precision: bf16), "
+            f"and a forward without one never runs its stored weights, so {calibration_dir} holds no input scale for "
+            f"it. --exclude cannot leave the head out either, since the compressed-tensors targets that name the "
+            f"trunk's projections match the head's too. Export without --calibration: the weight-only export "
+            f"quantizes the head with the trunk."
+        )
+
+
 def quantize_checkpoint(
     input_dir: str,
     output_dir: str,
@@ -1170,6 +1181,7 @@ def quantize_checkpoint(
     # Modules the scope covers and --include / --exclude keep in high precision, which a pass observed or rounded.
     left_out = _left_out_modules(plan) if calibration_dir is not None or gptq_dir is not None else []
     if calibration_dir is not None:
+        _reject_uncalibrated_mtp_head(engine_modules, view.mtp_tail, calibration_dir)
         scales, input_scales = calibrated_input_scales(
             calibration_dir,
             engine_modules,

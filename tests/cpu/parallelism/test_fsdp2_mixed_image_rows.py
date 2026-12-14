@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""A composite under the FSDP2 wrap, on real gloo, with one rank's batch holding an image and the others' text. Every
-rank must enter each group's reduce with the same parameters, or the reduce-scatter faults or hangs; the tower gradient
-must equal the image rank's single-process gradient over the world, and a frozen tower must stay out of it. Where the
-reduces still could not pair, a batch holding no image is refused, an adapter on the tower included."""
+"""Composite FSDP2 steps on Gloo with image, audio and text rows. The tower gradient must match the single-process
+reference scaled by the share of ranks carrying its input. A frozen or unused tower stays out of the reduce, and
+batches missing training media are refused where the reduces cannot pair."""
 
 import copy
 import datetime
@@ -14,12 +13,13 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 from peft import LoraConfig, PeftModel, get_peft_model
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from trl import SFTConfig
 
+from halo.data.collators.vlm import VLMDataCollator
 from halo.distributed import fsdp
 from halo.distributed.fsdp import IdentityParamSet
 from halo.entrypoints import data_setup
@@ -35,8 +35,13 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.composite_rows import COMPOSITE_FAMILIES, composite_model_and_rows, text_row
 from tests.common.gloo import run_gloo_ranks
 from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, TINY_MOE_FAMILIES, tiny_family_model
-from tests.common.tiny_processors import TINY_PROCESSOR_MODEL_TYPES, tiny_processor
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILIES,
+    TINY_MOE_FAMILIES,
+    tiny_family_model,
+    tiny_gemma4_unified_model,
+)
+from tests.common.tiny_processors import TINY_PROCESSOR_MODEL_TYPES, tiny_audio_row, tiny_processor
 
 # Without the agreement a rank waits in a reduce-scatter its peer entered with another list, until this ends it.
 PG_TIMEOUT = datetime.timedelta(seconds=60)
@@ -45,6 +50,9 @@ _TEXT_FAMILIES = {"qwen3": TINY_DENSE_FAMILIES["qwen3"], "qwen3_moe": TINY_MOE_F
 _MESH_NAMES = {1: ("dp_shard",), 2: ("dp_replicate", "dp_shard")}
 _NEMOTRON = "nemotron_h_omni"
 _ACCELERATE_FSDP = {"ACCELERATE_USE_FSDP": "true"}
+# A run's raw data, which names the media whose tower inputs every batch must hold.
+_IMAGE_DATA = Dataset.from_dict({"images": [None]})
+_AUDIO_DATA = Dataset.from_dict({"audios": [None]})
 # Where an adapter lands: the tower, the decoder layers, the head.
 _ADAPTER_SPOTS = {
     "tower_and_layers": ("tower", "layers"),
@@ -63,13 +71,16 @@ def _full(grad: torch.Tensor) -> torch.Tensor:
     return grad.full_tensor() if hasattr(grad, "full_tensor") else grad
 
 
-def _apply_options(model, *, freeze: bool, peft: bool = False, is_vlm: bool = True, targets=None) -> None:
+def _apply_options(
+    model, *, freeze: bool, peft: bool = False, is_vlm: bool = True, targets=None, dataset=_IMAGE_DATA
+) -> None:
     apply_vision_options(
         type("Options", (), {"freeze_vision_tower": freeze, "min_pixels": None, "max_pixels": None}),
         model,
         type("ModelArgs", (), {"use_peft": peft, "lora_target_modules": targets}),
         None,
         is_vlm=is_vlm,
+        dataset=dataset,
     )
 
 
@@ -235,6 +246,67 @@ def _refusal_worker(rank: int, out_dir: str, family: str, freeze_embedding: bool
     reached = [name for name, param in model.named_parameters() if name.startswith(towers) and param.grad is not None]
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
         json.dump({"refused": refused, "reached": len(reached)}, handle)
+
+
+def _unified_model_and_rows():
+    """``(model in training mode, audio row, text row)`` on the tiny unified model, both rows through the collator."""
+    processor = tiny_processor("gemma4_unified")
+    model = tiny_gemma4_unified_model(processor).train()
+    collator = VLMDataCollator(processor, processor.tokenizer, 4096, train_on_completions_only=False)
+    turns = [
+        {"role": "user", "content": [{"type": "text", "text": "Describe the image ."}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "A square of noise ."}]},
+    ]
+    return model, collator([tiny_audio_row()]), collator([{"history": turns, "images": [], "audios": []}])
+
+
+def _audio_refusal_worker(rank: int, out_dir: str, freeze_embedding: bool) -> None:
+    """A real unified model with its audio projector trained, every rank's batch holding text alone."""
+    torch.manual_seed(0)
+    model, audio_row, text_row = _unified_model_and_rows()
+    if freeze_embedding:
+        embedding_module(model, "input").requires_grad_(False)
+    # One local shard declaring audio must activate the refusal on both ranks.
+    _apply_options(model, freeze=False, dataset=_AUDIO_DATA if rank == 0 else None)
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=_MESH_NAMES[1])
+    fsdp.apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), False, IdentityParamSet())
+    refused = ""
+    try:
+        model(**text_row).loss.backward()
+        fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
+    except ValueError as error:
+        refused = str(error)
+    model(**audio_row).loss.backward()
+    fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
+    reached = [
+        name
+        for name, param in model.named_parameters()
+        if name.startswith("model.embed_audio.") and param.grad is not None
+    ]
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as handle:
+        json.dump({"refused": refused, "reached": len(reached)}, handle)
+
+
+def _inkling_image_only_worker(rank: int, freeze_embedding: bool) -> None:
+    torch.manual_seed(0)
+    model, image_row, _ = _model_and_rows("inkling_mm_model")
+    vision = model.model.vision_tower
+    audio = model.model.audio_tower
+    assert any(param.requires_grad for param in vision.parameters())
+    assert any(param.requires_grad for param in audio.parameters())
+    if freeze_embedding:
+        embedding_module(model, "input").requires_grad_(False)
+    assert not model.is_gradient_checkpointing
+    _apply_options(model, freeze=False, dataset=DatasetDict({"train": _IMAGE_DATA, "test": _AUDIO_DATA}))
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=_MESH_NAMES[1])
+    fsdp.apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), False, IdentityParamSet())
+    loss = model(**image_row).loss
+    assert loss.isfinite(), rank
+    loss.backward()
+    fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
+    image_grads = [_full(param.grad) for param in vision.parameters() if param.grad is not None]
+    assert any(grad.abs().max() > 0 for grad in image_grads), rank
+    assert all(param.grad is None for param in audio.parameters()), rank
 
 
 def _adapter_refusal_worker(
@@ -483,6 +555,69 @@ def test_a_batch_holding_no_image_is_refused_where_the_reduces_cannot_pair(
         assert result["reached"], "the image rows after the refusal must reach the tower"
 
 
+@pytest.mark.parametrize(
+    ("freeze_embedding", "env", "named"),
+    [(True, {}, "frozen input embedding"), (False, _ACCELERATE_FSDP, "torchrun")],
+    ids=["frozen_embedding", "accelerate"],
+)
+def test_a_batch_holding_no_audio_is_refused_where_the_reduces_cannot_pair(tmp_path, freeze_embedding, env, named):
+    run_gloo_ranks(_audio_refusal_worker, 2, str(tmp_path), freeze_embedding, pg_timeout=PG_TIMEOUT, env=env)
+    for rank in range(2):
+        result = json.loads((tmp_path / f"rank{rank}.json").read_text())
+        assert "no input_features and input_features_mask" in result["refused"], result
+        assert named in result["refused"] and "freeze_vision_tower" in result["refused"], result
+        assert result["reached"], "the audio rows after the refusal must reach the audio tower"
+
+
+@pytest.mark.parametrize(
+    ("freeze_embedding", "env"), [(True, {}), (False, _ACCELERATE_FSDP)], ids=["frozen_embedding", "accelerate"]
+)
+def test_inkling_image_training_does_not_require_audio_from_the_eval_split(freeze_embedding, env):
+    run_gloo_ranks(_inkling_image_only_worker, 2, freeze_embedding, pg_timeout=PG_TIMEOUT, env=env)
+
+
+def _audio_step_worker(rank: int, gc: str, reshard: bool) -> None:
+    """Rank 0 holds an audio row and rank 1 a text row: the audio projector's gradient must be rank 0's single-process
+    gradient over the world, the text rank entering every reduce with it."""
+    torch.manual_seed(0)
+    model, audio_row, text_row = _unified_model_and_rows()
+    audio_token_id = model.config.audio_token_id
+    assert (audio_row["input_ids"] == audio_token_id).any() and audio_row["input_features_mask"].any()
+    assert text_row.get("input_features") is None and text_row.get("input_features_mask") is None
+    assert not (text_row["input_ids"] == audio_token_id).any()
+    assert (text_row["labels"][:, 1:] != -100).any()
+    reference = copy.deepcopy(model)
+    reference(**audio_row).loss.backward()
+    single_rank = {
+        name: param.grad for name, param in reference.model.embed_audio.named_parameters() if param.grad is not None
+    }
+    assert any(grad.abs().max() > 0 for grad in single_rank.values()), "the audio row must train the projector"
+    del reference
+    _apply_options(model, freeze=False, dataset=_AUDIO_DATA)
+    if _GC_KINDS[gc] is not None:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": _GC_KINDS[gc]})
+    mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=_MESH_NAMES[1])
+    fsdp.apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), reshard, IdentityParamSet())
+    loss = model(**(audio_row if rank == 0 else text_row)).loss
+    assert loss.isfinite()
+    loss.backward()
+    fsdp.complete_fsdp2_post_backward(fsdp.fsdp2_param_groups(model))
+    world = dist.get_world_size()
+    grads = {name: param.grad for name, param in model.model.embed_audio.named_parameters() if param.grad is not None}
+    assert grads.keys() == single_rank.keys()
+    for name, grad in grads.items():
+        expected = single_rank[name] / world
+        error = (_full(grad) - expected).abs().max() / (expected.abs().max() + 1e-9)
+        assert error < 1e-5, (rank, name, error)
+
+
+@pytest.mark.parametrize(
+    ("gc", "reshard"), [("off", False), ("off", True), ("reentrant", False)], ids=["zero2", "zero3", "reentrant"]
+)
+def test_an_audio_rank_beside_a_text_rank_reduces_the_audio_ranks_gradient_over_the_world(gc, reshard):
+    run_gloo_ranks(_audio_step_worker, 2, gc, reshard, pg_timeout=PG_TIMEOUT)
+
+
 def _no_layer_reason_worker(rank: int, out_dir: str, reshard: bool) -> None:
     """A fine-tune training the tower and head with the layers and embedding frozen, its text-row verdict by ZeRO level."""
     torch.manual_seed(0)
@@ -514,7 +649,7 @@ def test_a_run_with_no_trained_tower_or_no_images_registers_no_refusal(options):
     # An expert-only adapter run has no wrap, and its base is frozen by now.
     model.requires_grad_(not options.get("peft", False))
     _apply_options(model, **options)
-    assert data_setup._refuse_a_batch_holding_no_image not in model._forward_pre_hooks.values()
+    assert data_setup._find_batch_refusal(model) is None
 
 
 @pytest.mark.parametrize("family", ["qwen3_vl", "qwen3_5_moe", _NEMOTRON])
@@ -683,7 +818,7 @@ def test_one_rank_takes_no_refusal_under_an_adapter(tmp_path):
         mesh = init_device_mesh("cpu", (1,), mesh_dim_names=_MESH_NAMES[1])
         fsdp.apply_fsdp2_per_layer(wrapped, mesh, MixedPrecisionPolicy(), False, IdentityParamSet())
         data_setup.carry_image_refusal_above_adapters(wrapped)
-        assert data_setup._refuse_a_batch_holding_no_image in wrapped._forward_pre_hooks.values()
+        assert data_setup._find_batch_refusal(wrapped) is not None
         assert wrapped(**text_row).loss.isfinite()
     finally:
         dist.destroy_process_group()
@@ -701,7 +836,7 @@ def test_one_rank_reduces_nothing_and_keeps_the_row(tmp_path, monkeypatch, freez
         _apply_options(model, freeze=False)
         mesh = init_device_mesh("cpu", (1,), mesh_dim_names=_MESH_NAMES[1])
         fsdp.apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), False, IdentityParamSet())
-        assert data_setup._refuse_a_batch_holding_no_image in model._forward_pre_hooks.values()
+        assert data_setup._find_batch_refusal(model) is not None
         assert model(**text_row).loss.isfinite()
     finally:
         dist.destroy_process_group()

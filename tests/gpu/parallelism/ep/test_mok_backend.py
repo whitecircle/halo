@@ -30,6 +30,7 @@ from halo.kernels.lowp.quantization import WeightVersionCache
 from halo.kernels.lowp.spec import LowpSpec
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from tests.common.harness import gpu_test_main, skip_unless_mok
+from tests.common.mok_runs import MOK_MXFP8
 from tests.common.numerics import cos_sim, fro_rel_err
 from tests.common.rank_log import log
 
@@ -41,7 +42,6 @@ REL_MAX, COS_MIN = 2e-2, 0.9995
 # MXFP8 against bf16; the lower bound fails a run that silently stayed bf16. Weight gradients sum many fp8 products
 # and land well inside it; the shared expert's stay bf16 on both paths.
 MXFP8_BAND = (5e-3, 0.1)
-MXFP8 = LowpSpec(precision="fp8", backend="native", backward_precision="fp8", apply_dense_mlp=False)
 SIZES = {"hidden_size": HIDDEN, "moe_intermediate_size": INTERMEDIATE, "num_experts": EXPERTS}
 FAMILIES = {
     "qwen3": lambda: Qwen3MoeSparseMoeBlock(Qwen3MoeConfig(**SIZES, num_experts_per_tok=TOP_K, norm_topk_prob=True)),
@@ -214,7 +214,7 @@ def run(ctx) -> dict:
     previous, triton.knobs.runtime.jit_cache_hook = triton.knobs.runtime.jit_cache_hook, _record_compile
     mok_ops._C = _RecordedEntryPoints(mok_ops._C)
     try:
-        mok_layer = _ep_layer(block, "mok", ep_size, MXFP8 if ARGS.mxfp8 else None)
+        mok_layer = _ep_layer(block, "mok", ep_size, MOK_MXFP8 if ARGS.mxfp8 else None)
         # Two evaluations first. The warm-up in the first leaves inference mode and casts the banks there; with that
         # cast dropped, the second casts them as inference tensors, and those serve the training step. The step runs
         # under saved-tensor hooks, as in a non-reentrant checkpoint, which hand its backward other objects for the

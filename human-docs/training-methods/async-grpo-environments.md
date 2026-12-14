@@ -34,10 +34,12 @@ their hosts need those terms' keys, a route to their services and a reward model
 joined with `ray_address`, export the keys before `ray start` on each node: actors take that daemon's
 environment, not the trainer's.
 
-Export `RAY_prestart_worker_first_driver=0` before `ray start` too, or for the trainer when `ray_address` is
-unset. Without it each node starts one idle Ray worker per CPU when the first trainer rank joins, and on a many-core node those workers can use up the
-container's thread limit
-([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗).
+Export `RAY_prestart_worker_first_driver=0` before `ray start` too. Without it the Ray that `ray start` launches
+starts one idle worker per CPU it counts when the first trainer rank joins, and on a many-core node those workers can
+use up the container's thread limit ([Ray Cluster](../../agent-docs/infrastructure/ray.md#multi-node) ↗). A Ray that
+is already running does not read the trainer's export. The Ray that Halo starts itself, where no `ray start` Ray runs
+on the host and neither `ray_address` nor Ray's `RAY_ADDRESS` is set, runs without those workers
+([Ray Cluster → Lifecycle](../../agent-docs/infrastructure/ray.md#lifecycle) ↗).
 
 > [!WARNING]
 > The default `local` sandbox does not confine the program it runs. Policy-written code can read the

@@ -31,7 +31,7 @@ from halo.models.attention.masked_matmul import (
 )
 from halo.models.attention.tree import TreeAttentionRegistry
 from tests.common.distributed import fake_process_group_mesh
-from tests.common.fake_cuda import CudaBmm, CudaLike, efficient_attention, masked_softmax_backward
+from tests.common.fake_cuda import CudaBmm, CudaLike, efficient_attention, fake_cudnn_gpu, masked_softmax_backward
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 HEADS, SEQ, DIM = 4, 96, 16
@@ -632,29 +632,10 @@ def test_the_local_mapping_does_not_leak_into_the_library_registry(monkeypatch, 
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["spy_attention"] is stock
 
 
+# The GPUs are reported through torch itself, so the kernel's default and the cuDNN SDPA guard each read them through
+# their own predicates.
 _CAPABILITY = {"blackwell": (10, 0), "hopper": (9, 0), "other": (8, 0)}
 _GUARDED_CUDNN = CUDNN_SDPA_HOPPER_FIXED_VERSION - 700
-
-
-class _CudnnSdpFlag:
-    def __init__(self):
-        self.enabled = True
-
-    def set(self, enabled: bool) -> None:
-        self.enabled = enabled
-
-
-def _gpu(monkeypatch, arch: str, cudnn: int = CUDNN_SDPA_HOPPER_FIXED_VERSION) -> _CudnnSdpFlag:
-    """Report a GPU of ``arch`` under ``cudnn`` through torch itself, as test_cudnn_sdpa_hopper_guard.py does, so the
-    kernel's default and the cuDNN SDPA guard each read it through their own predicates. Returns the cuDNN SDPA flag
-    the guard turns off."""
-    flag = _CudnnSdpFlag()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: _CAPABILITY[arch])
-    monkeypatch.setattr(torch.backends.cudnn, "version", lambda: cudnn)
-    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: flag.enabled)
-    monkeypatch.setattr(torch.backends.cuda, "enable_cudnn_sdp", flag.set)
-    return flag
 
 
 @pytest.mark.parametrize(
@@ -672,9 +653,9 @@ def _gpu(monkeypatch, arch: str, cudnn: int = CUDNN_SDPA_HOPPER_FIXED_VERSION) -
 )
 def test_the_knob_defaults_on_blackwell_and_hopper(monkeypatch, stock_registry, arch, cudnn, installed, guarded):
     monkeypatch.delenv("HALO_DSA_MATMUL", raising=False)
-    flag = _gpu(monkeypatch, arch, cudnn)
-    apply_family_patches(_glm5_config(), "sdpa")
-    assert flag.enabled is not guarded, "the cuDNN SDPA guard reads the same GPU"
+    with fake_cudnn_gpu(_CAPABILITY[arch], cudnn) as cudnn_sdpa:
+        apply_family_patches(_glm5_config(), "sdpa")
+    assert cudnn_sdpa.enabled is not guarded, "the cuDNN SDPA guard reads the same GPU"
     assert (modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention) is installed
 
 
@@ -682,15 +663,15 @@ def test_the_knob_defaults_on_blackwell_and_hopper(monkeypatch, stock_registry, 
 @pytest.mark.parametrize("arch", ["hopper", "blackwell"])
 def test_the_knob_off_keeps_stock_where_the_kernel_defaults_on(monkeypatch, stock_registry, arch, value):
     monkeypatch.setenv("HALO_DSA_MATMUL", value)
-    _gpu(monkeypatch, arch)
-    apply_family_patches(_glm5_config(), "sdpa")
+    with fake_cudnn_gpu(_CAPABILITY[arch], CUDNN_SDPA_HOPPER_FIXED_VERSION):
+        apply_family_patches(_glm5_config(), "sdpa")
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS is ALL_ATTENTION_FUNCTIONS
 
 
 def test_the_knob_turns_the_kernel_on_beside_a_gpu_it_does_not_default_to(monkeypatch, stock_registry):
     monkeypatch.setenv("HALO_DSA_MATMUL", "1")
-    _gpu(monkeypatch, "other")
-    apply_family_patches(_glm5_config(), "sdpa")
+    with fake_cudnn_gpu(_CAPABILITY["other"], CUDNN_SDPA_HOPPER_FIXED_VERSION):
+        apply_family_patches(_glm5_config(), "sdpa")
     assert modeling_glm5_next.ALL_ATTENTION_FUNCTIONS["sdpa"] is masked_matmul_attention
 
 

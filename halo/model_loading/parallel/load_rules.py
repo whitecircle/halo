@@ -89,8 +89,15 @@ def _reject_undispatchable_token_budget(pc: ParallelismConfig, model_config) -> 
 
 def reject_unsupported_run(pc: ParallelismConfig, dtype: torch.dtype) -> None:
     """Refuse EP/CP/TP/PP under ``accelerate launch`` (the trainer's own axis set, reached first so the
-    message can name the launcher), and fp32 training under Expert Parallelism."""
+    message can name the launcher), a run dtype other than bf16 under ``moe_backend: mok``, and fp32 training under
+    Expert Parallelism."""
     reject_custom_parallelism_under_accelerate(pc)
+    if pc.moe_backend == "mok" and dtype != torch.bfloat16:
+        raise ValueError(
+            f"moe_backend='mok' cannot run a {dtype} run: MoK's kernels compute the routed experts in bf16 or MXFP8 "
+            f"whatever the run's dtype, so the experts would train at another precision than the rest of the model. "
+            f"Train in bf16."
+        )
     # DeepEP's dispatch buffer is sized for 2-byte tokens, so fp32 trips a raw C++ assert naming neither fp32 nor the
     # config. Keyed on ep_size, as pure ETP folds into has_ep_group but never reaches the transport.
     if dtype == torch.float32 and pc.ep_size > 1:
@@ -121,7 +128,13 @@ def reject_unsupported_model(
         reject_frozen_experts_family(model_config)
         reject_frozen_expert_lora(model_config, pc.expert_lora)
     else:
-        reject_undecodable_quantization(None, config=model_config)
+        # The lazy EP loader, which decodes a static-FP8 release, reads the model under an EP group outside PP with
+        # ep_lazy_loading on. A release its gate turns away falls to the whole-model load, which refuses it in
+        # from_pretrained_verified. A run without an EP group or with ep_lazy_loading off loads it whole, and PP is
+        # outside this route, so those stop here.
+        reject_undecodable_quantization(
+            None, config=model_config, lazy_ep_load=pc.has_ep_group and not pc.is_pp_mode and pc.ep_lazy_loading
+        )
     if pc.ep_size > 1:
         num_experts = resolve_expert_count(model_config)
         if num_experts and num_experts % pc.ep_size != 0:

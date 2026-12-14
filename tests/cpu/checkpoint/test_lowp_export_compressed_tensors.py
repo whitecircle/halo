@@ -52,6 +52,7 @@ from halo.kernels.lowp.spec import QuantFormat
 from halo.models.moe.family_specs import experts_container_attrs
 from tests.common.block_scaled_decoding import e8m0_scales, unpack_e2m1
 from tests.common.fake_engines import FakeVLLMServer
+from tests.common.mtp_heads import write_checkpoint_with_tail
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tiny_models import TINY_MOE_FAMILIES, build_tiny_family_checkpoint
 
@@ -705,10 +706,13 @@ def test_a_format_scaled_at_run_time_declares_no_static_input_scale(fmt):
         compressed_tensors_config(fmt, _RECORD["targets"], static_input_scales=True)
 
 
-def test_each_module_reads_the_site_of_the_name_it_loads_into(tmp_path):
+@pytest.mark.parametrize("excluded", [False, True], ids=["all", "layer-0-experts-excluded"])
+def test_each_module_reads_the_site_of_the_name_it_loads_into(tmp_path, excluded):
     """DeepSeek-V4 stores ``ffn.shared_experts.w1`` and ``ffn.experts.<i>.w1`` and loads them as
     ``mlp.shared_experts.gate_proj`` and into the EP layer at ``mlp``, the names the pass gives its sites. Each stored
-    module takes the scale of the site it loads into, written under its stored name."""
+    module takes the scale of the site it loads into, written under its stored name. With layer 0's routed experts kept
+    in bf16 by ``--exclude``, their sites count as read through the names they load into, which differ from the stored
+    ones here, and they get no scale."""
     src = tmp_path / "dsv4"
     build_tiny_family_checkpoint(TINY_MOE_FAMILIES["deepseek_v4"], str(src), overrides={"num_hidden_layers": 2})
     experts = json.loads((src / "config.json").read_text())["n_routed_experts"]
@@ -738,7 +742,13 @@ def test_each_module_reads_the_site_of_the_name_it_loads_into(tmp_path):
     calibration = _calibration(tmp_path, sites)
     statistics = load_file(os.path.join(calibration, CALIBRATION_STATISTICS_FILE))
     out = tmp_path / "out"
-    quantize_checkpoint(str(src), str(out), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=calibration)
+    exclude = lowp_export.DEFAULT_EXCLUDE
+    if excluded:
+        exclude += r"|layers\.0\.ffn\.experts\."
+        want = {module: site for module, site in want.items() if not module.startswith("model.layers.0.ffn.experts.")}
+    quantize_checkpoint(
+        str(src), str(out), "nvfp4", export_format=COMPRESSED_TENSORS, calibration_dir=calibration, exclude=exclude
+    )
     saved = {key: value for shard in out.glob("*.safetensors") for key, value in load_file(shard).items()}
     written = {key.removesuffix(".input_global_scale") for key in saved if key.endswith(".input_global_scale")}
     assert written == set(want)
@@ -789,7 +799,8 @@ def test_every_expert_container_spelling_reads_its_layers_site(container):
     """GLM4-MoE-Lite and GLM-5 Next spell the container ``routed_experts``. The layer comes from the bank the module
     loads into where its stored path differs."""
     sites = {"m.layers.1.mlp.gate_up_proj": {}, "m.layers.1.mlp.down_proj": {}}
-    assert _expert_site(f"m.layers.1.mlp.{container}.3.up_proj", sites) == ("m.layers.1.mlp.gate_up_proj", 3)
+    loaded = f"m.layers.1.mlp.{container}.gate_up_proj"
+    assert _expert_site(f"m.layers.1.mlp.{container}.3.up_proj", sites, loaded) == ("m.layers.1.mlp.gate_up_proj", 3)
     loaded = f"m.layers.1.mlp.{container}.down_proj"
     assert _expert_site(f"m.layers.1.ffn.{container}.2.down_proj", sites, loaded) == ("m.layers.1.mlp.down_proj", 2)
 
@@ -857,6 +868,36 @@ def test_an_expert_site_counting_other_experts_is_refused(tmp_path):
 
 def test_an_expert_beyond_the_sites_count_is_refused(tmp_path):
     _refused(tmp_path, r"have no input statistics .*experts\.1\.", sites=_calibration_sites(experts=1))
+
+
+def test_a_left_out_expert_beyond_the_sites_count_is_refused(tmp_path):
+    """A module ``--exclude`` keeps in bf16 gets no scale, but its expert index still counts: two experts left out
+    against a pass that counted one are another model, not a scale to skip."""
+    calibration = _calibration(tmp_path, _calibration_sites(experts=1))
+    modules = [module for module in _calibrated_modules() if ".experts.1." not in module]
+    left_out = [module for module in _calibrated_modules() if ".experts.1." in module]
+    scope = {"apply_dense_mlp": True, "apply_moe_experts": True, "keep_first_blocks": 0, "keep_last_blocks": 0}
+    with pytest.raises(ValueError, match=r"counts 1 experts at .*, and the checkpoint holds 2"):
+        calibrated_input_scales(calibration, modules, fmt="nvfp4", scope=scope, left_out=left_out)
+
+
+def test_a_stored_mtp_head_is_refused_by_name_before_the_calibration_is_read(tmp_path):
+    """No pass observes a stored MTP head: an fp4 run builds none, and a forward without one never runs it. The
+    weight-only export of the same checkpoint quantizes the head with the trunk."""
+    src = tmp_path / "src"
+    write_checkpoint_with_tail("qwen3_5", src, per_expert=False)
+    with pytest.raises(ValueError, match=r"stored MTP head .*'mtp\.layers\.0\..*Export without --calibration"):
+        quantize_checkpoint(
+            str(src),
+            str(tmp_path / "out"),
+            "nvfp4",
+            export_format=COMPRESSED_TENSORS,
+            calibration_dir=str(tmp_path / "never-read"),
+        )
+    assert not (tmp_path / "out").exists()
+    quantize_checkpoint(str(src), str(tmp_path / "weight-only"), "nvfp4", export_format=COMPRESSED_TENSORS)
+    saved = load_file(str(tmp_path / "weight-only" / "model.safetensors"))
+    assert any(key.startswith("mtp.layers.0.") and key.endswith(".weight_packed") for key in saved)
 
 
 def test_the_script_passes_calibration_through(tmp_path):

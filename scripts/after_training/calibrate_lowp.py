@@ -17,7 +17,6 @@ it holds to ``lowp_gptq/``, which ``quantize_to_lowp.py --rounding gptq`` reads.
 earlier pass over the same rows and adds the loss increase against it, which is how an export's cost is read: score the source in bf16, write the
 export's weights with ``quantize_to_lowp.py --dequantized``, and score those in bf16 against the first pass."""
 
-import logging
 from dataclasses import dataclass, field
 
 from transformers import IntervalStrategy
@@ -32,8 +31,6 @@ from halo.entrypoints.lowp_gptq import GptqSettings, reject_unsupported_gptq
 from halo.entrypoints.script import parse_script_args, with_distributed_teardown
 from halo.kernels.lowp.gptq import GptqFormat
 from scripts.training.sft import build_trainer
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -50,7 +47,7 @@ class CalibrationArguments(ValidatedConfig):
         default=None,
         metadata={
             "help": "Directory of an earlier pass over the same rows; the loss increase against it is logged and "
-            "recorded. Refused when its rows differ."
+            "recorded. Refused when its rows, its label settings or its per_device_eval_batch_size differ."
         },
     )
 
@@ -93,7 +90,7 @@ def main():
     calibration, args, sft_config, model_config, dist_args = parse_script_args(
         CalibrationArguments, SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
-    reject_unsupported_calibration(args, sft_config, model_config, dist_args)
+    reject_unsupported_calibration(args, sft_config, model_config, dist_args, rows=calibration.calibration_rows)
     gptq = calibration.gptq_settings()
     reject_unsupported_gptq(gptq, dist_args)
     # The pass is one evaluation: the collator and the row rules size for an eval batch only on a run that evaluates,
@@ -101,15 +98,7 @@ def main():
     sft_config.eval_strategy = IntervalStrategy.EPOCH
     sft_config.report_to = []
 
-    trainer, context, is_vlm = build_trainer(args, sft_config, model_config, dist_args)
-    if is_vlm:
-        # Every rank holds the same is_vlm, so every rank stops here, before rank 0 fingerprints rows an image dataset
-        # does not tokenize into input_ids.
-        raise ValueError(
-            "The calibration pass does not take image rows (a raw image dataset, or a preprocessed one with "
-            "pixel_values): a raw image row holds no input_ids for the rows fingerprint, and no GPU row has run the "
-            "pass with a vision tower. Calibrate on a text dataset."
-        )
+    trainer, context, _is_vlm = build_trainer(args, sft_config, model_config, dist_args)
     run_lowp_calibration(
         trainer,
         rows=calibration.calibration_rows,

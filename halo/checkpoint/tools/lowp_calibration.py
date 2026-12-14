@@ -8,7 +8,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +17,7 @@ from safetensors.torch import load_file
 
 from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.format import SAFETENSORS_METADATA
-from halo.kernels.lowp.calibration import stored_input_global_scale
+from halo.kernels.lowp.calibration import measured_groups, stored_input_global_scale
 from halo.models.moe.family_specs import experts_container_attrs, per_expert_layouts
 
 CALIBRATION_MANIFEST_FILE = "lowp_calibration.json"
@@ -55,7 +55,9 @@ class CalibrationSite:
     tokens: torch.Tensor
 
     def describe(self) -> dict:
-        return {"kind": self.kind, "groups": self.amax.numel(), "unreached": int((self.tokens == 0).sum())}
+        """``unreached`` counts the groups that take the site's largest scale: no row, or only zero inputs."""
+        unreached = int((~measured_groups(self.amax, self.tokens)).sum())
+        return {"kind": self.kind, "groups": self.amax.numel(), "unreached": unreached}
 
 
 def calibration_tensors(sites: list[CalibrationSite]) -> dict[str, torch.Tensor]:
@@ -93,7 +95,7 @@ def write_calibration(
     if tensors is not None:
         with staged_file(output_dir, CALIBRATION_STATISTICS_FILE) as staged:
             save_safetensors_file(
-                tensors, str(staged), metadata={**SAFETENSORS_METADATA, GENERATION_METADATA_KEY: generation}
+                tensors, staged, metadata={**SAFETENSORS_METADATA, GENERATION_METADATA_KEY: generation}
             )
     with staged_file(output_dir, CALIBRATION_MANIFEST_FILE) as staged, open(staged, "w") as f:
         json.dump(record, f, indent=2)
@@ -146,11 +148,11 @@ def read_calibration(calibration_dir: str) -> tuple[dict, dict[str, torch.Tensor
     return manifest, tensors
 
 
-def expert_site_position(module: str, sites: dict, loaded: str | None = None) -> tuple[str | None, int, int]:
+def expert_site_position(module: str, sites: dict, loaded: str) -> tuple[str | None, int, int]:
     """``(site, expert index, position)`` of an expert's projection ``<layer>.<experts>.<i>.<proj>``: the grouped
     projection at the same position of the per-expert layout (gate, up, down), which a fused ``gate_up_proj`` site holds
     for gate and up both, of the EP layer that holds the bank ``loaded`` names (the module's loaded name,
-    ``<layer>.<experts>.<bank>``), ``<layer>`` itself where None. ``(None, 0, 0)`` for any other module."""
+    ``<layer>.<experts>.<bank>``). ``(None, 0, 0)`` for any other module."""
     containers = "|".join(re.escape(attr) for attr in experts_container_attrs())
     match = re.fullmatch(rf"(?P<layer>.+)\.(?:{containers})\.(?P<index>\d+)\.(?P<proj>[^.]+)", module)
     if match is None:
@@ -158,7 +160,7 @@ def expert_site_position(module: str, sites: dict, loaded: str | None = None) ->
     layout = next((keys for keys in per_expert_layouts() if match["proj"] in keys), None)
     if layout is None:
         return None, 0, 0
-    bank = None if loaded is None else re.match(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)", loaded)
+    bank = re.match(rf"(?P<layer>.+)\.(?:{containers})(?:\.|$)", loaded)
     layer = match["layer"] if bank is None else bank["layer"]
     position = layout.index(match["proj"])
     fused = f"{layer}.{_EP_FUSED_GLU}"
@@ -166,7 +168,7 @@ def expert_site_position(module: str, sites: dict, loaded: str | None = None) ->
     return site, int(match["index"]), position
 
 
-def _expert_site(module: str, sites: dict, loaded: str | None = None) -> tuple[str | None, int]:
+def _expert_site(module: str, sites: dict, loaded: str) -> tuple[str | None, int]:
     """``(site, expert index)`` an expert's projection reads its input scale from (:func:`expert_site_position`)."""
     site, index, _position = expert_site_position(module, sites, loaded)
     return site, index
@@ -179,7 +181,7 @@ def calibrated_input_scales(
     fmt: str,
     scope: dict,
     loaded_names: Mapping[str, str] | None = None,
-    left_out: list[str] = (),
+    left_out: Sequence[str] = (),
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """``({module: its input_global_scale, shape [1]}, provenance)`` for each of ``modules``, the checkpoint modules an
     export quantizes, from the pass ``calibration_dir`` records, which names its sites by the loaded model:
@@ -214,11 +216,16 @@ def calibrated_input_scales(
         site, index = _expert_site(module, sites, loaded)
         kind = EXPERTS_SITE if site is not None else DENSE_SITE
         site = loaded if site is None else site
-        if sites.get(site, {}).get("kind") != kind or index >= sites[site]["groups"]:
+        if sites.get(site, {}).get("kind") != kind:
             if module not in skipped:
                 uncovered.append(module)
             continue
+        # Read before the count check, so a left-out expert past the site's count still reaches the miscount below.
         read_by_site.setdefault(site, set()).add(index)
+        if index >= sites[site]["groups"]:
+            if module not in skipped:
+                uncovered.append(module)
+            continue
         if module not in skipped:
             scales[module] = tensors[f"{site}{INPUT_GLOBAL_SCALE_SUFFIX}"][index].reshape(1).float().clone()
     if uncovered:

@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """OfflineGRPOTrainer on raw image groups, built as the script builds it: every forward over an image row holds that
-row's pixels, or the policy pass's features for them, whether the policy's, the run-start reference sweep's, the
-reference scored live with the adapters off, or evaluation's; and its constructor refuses what an image run cannot
-train."""
+row's pixels, or features for them (the batch's distinct images encoded once, or the policy pass's for the reference),
+whether the policy's, the run-start reference sweep's, the reference scored live with the adapters off, or
+evaluation's; and its constructor refuses what an image run cannot train."""
 
 from types import SimpleNamespace
 
@@ -33,7 +33,8 @@ def _datasets_cache(monkeypatch, tmp_path):
 
 def _record_image_forwards(model, image_token_id: int) -> list[str | None]:
     """For each forward of the multimodal backbone over a batch holding an image placeholder, what its forward got
-    for the image: ``"pixels"``, ``"features"`` (the policy pass's, read by the reference) or ``None``. A forward hook
+    for the image: ``"pixels"``, ``"features"`` (encoded once per distinct image, or the policy pass's read by the
+    reference) or ``None``. A forward hook
     sees the keywords after every pre-hook, the trainer's swap included. Both log-prob paths reach the backbone: the
     full one through the root's forward, the chunked one directly."""
     forwards = []
@@ -75,8 +76,9 @@ def _args(tmp_path, *, chunked: bool, **fields):
 )
 def test_every_forward_over_an_image_row_holds_its_pixels(tmp_path, peft, chunked):
     """A full fine-tune sweeps its run-start reference at construction; an adapter run scores it live with the
-    adapters off beside each policy forward, from the policy pass's image features. A forward that drops the pixels
-    reads the placeholders as text."""
+    adapters off beside each policy forward, from the policy pass's image features. Evaluation's batches hold a group's
+    rows together, so they take their distinct images encoded once. A forward that drops the pixels reads the
+    placeholders as text."""
     processor = tiny_processor(VLM_PROCESSOR)
     model = qwen3_vl_policy(processor)
     forwards = _record_image_forwards(model, processor.image_token_id)
@@ -100,7 +102,7 @@ def test_every_forward_over_an_image_row_holds_its_pixels(tmp_path, peft, chunke
     assert torch.isfinite(torch.tensor(result.training_loss)) and torch.isfinite(torch.tensor(metrics["eval_loss"]))
     assert trained > swept and len(forwards) > trained, "training or evaluation forwarded no image row"
     assert None not in forwards, f"{forwards.count(None)} of {len(forwards)} image forwards got no pixels"
-    assert ("features" in forwards) is peft, "only the adapters-off reference reads the policy pass's features"
+    assert "features" in forwards, "no forward took its distinct images encoded once"
 
 
 def _construct(
