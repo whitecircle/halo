@@ -20,6 +20,7 @@ from transformers import (
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.trainer_callback import TrainerCallback
 
+from halo.callbacks.teacher_targets_checkpoint import TeacherTargetsCheckpointCallback
 from halo.configs.distillation import TeacherDistillationConfig, is_aligned_group_loss
 from halo.data.collators.teacher_targets import TEACHER_TARGET_COLUMNS
 from halo.data.collators.teacher_tokens import TEACHER_BATCH_COLUMNS
@@ -62,6 +63,7 @@ from halo.trainers.distillation.teacher_targets import (
     reject_unservable_by_teacher_targets,
     resolve_teacher_targets_vocab_width,
     teacher_target_settings,
+    verify_resumed_teacher_targets,
     verify_teacher_targets_temperature,
 )
 from halo.trainers.distillation.uld import (
@@ -196,6 +198,7 @@ class DistributedTeacherDistillationTrainer(
             train_dataset, eval_dataset = self._attach_teacher_targets(
                 teacher_targets, args, train_dataset, eval_dataset
             )
+            callbacks = [*(callbacks or []), TeacherTargetsCheckpointCallback(teacher_targets.pin)]
         elif teacher_tokenizer is None:
             raise ValueError("teacher_tokenizer must be given with a teacher_model: the vocabulary checks compare it")
         else:
@@ -358,6 +361,12 @@ class DistributedTeacherDistillationTrainer(
             loss="distillation loss",
             remedy=remedy,
         )
+
+    def _restore_trainer_sidecars(self, checkpoint: str) -> None:
+        """Also refuses a checkpoint whose recorded teacher targets are not this run's (another cache, a cache under a
+        live teacher, or none under a cache), on every rank together."""
+        verify_resumed_teacher_targets(checkpoint, self._teacher_targets)
+        super()._restore_trainer_sidecars(checkpoint)
 
     def _resolve_chunked_loss_modules(self) -> _ChunkedLossModules:
         """Resolved once, as each lookup unwraps a model through its whole module tree. Raises where the projection

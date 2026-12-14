@@ -6,10 +6,11 @@ import gc
 import logging
 import os
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import numpy as np
 import torch
+from datasets import Dataset
 
 from halo.configs.distillation import (
     TeacherDistillationConfig,
@@ -141,6 +142,102 @@ def _merge_split_stats(parts: list[dict]) -> dict:
     }
 
 
+def write_teacher_targets(
+    teacher,
+    rows_by_split: Mapping[str, Dataset],
+    collator,
+    directory: str,
+    *,
+    teacher_name: str,
+    teacher_revision: str | None,
+    teacher_vocab_size: int,
+    teacher_tokenizer,
+    vocab_width: int | None,
+    settings: dict,
+    label_settings: dict,
+    temperature: float,
+    num_samples: int,
+    seed: int,
+    device: torch.device,
+) -> None:
+    """COLLECTIVE: score this rank's contiguous slice of each split of ``rows_by_split`` with ``teacher`` (placed,
+    frozen) into its own shard under ``directory``, then publish the manifest over every shard from rank 0, last.
+    ``directory`` must be one path every rank sees."""
+    rank, world = get_global_rank(), get_global_world_size()
+    shards = _generation_shards(rows_by_split, world)
+    splits = {}
+    for name, rows in rows_by_split.items():
+        guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
+        local = guard.run(
+            lambda name=name, rows=rows: _score_shard(
+                teacher,
+                rows,
+                collator,
+                path=os.path.join(directory, shards[name][rank]),
+                rank=rank,
+                world=world,
+                vocab_width=vocab_width,
+                temperature=temperature,
+                num_samples=num_samples,
+                seed=seed,
+                device=device,
+            )
+        )
+        guard.store_reject(f"teacher_targets_{name}")
+        stats = combine_across_ranks(local, _merge_split_stats, what=f"Gathering the '{name}' target statistics")
+        splits[name] = {
+            "num_rows": len(rows),
+            "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
+            "settings": settings,
+            "shards": shards[name],
+            "stats": stats,
+        }
+        if is_global_main_process():
+            logger.info(f"Teacher targets, '{name}' split: {stats}")
+
+    def publish() -> None:
+        missing = [
+            shard
+            for entry in splits.values()
+            for shard in entry["shards"]
+            if not os.path.isfile(os.path.join(directory, shard))
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Rank 0 cannot see {missing} under {directory}: every rank writes its own shard there, so output_dir "
+                f"must be on a filesystem all ranks share."
+            )
+        write_teacher_targets_manifest(
+            directory,
+            {
+                "format": TEACHER_TARGETS_FORMAT,
+                "version": TEACHER_TARGETS_VERSION,
+                "mode": "sampled",
+                "num_samples": num_samples,
+                "seed": seed,
+                "temperature": float(temperature),
+                "teacher": {
+                    "model": teacher_name,
+                    "revision": teacher_revision,
+                    "vocab_size": teacher_vocab_size,
+                    "token_ids_sha256": token_ids_digest(teacher_tokenizer),
+                },
+                "vocab_width": vocab_width,
+                "label_settings": label_settings,
+                "max_target_id": max(entry["stats"]["max_target_id"] for entry in splits.values()),
+                "splits": splits,
+            },
+        )
+        generation = next(iter(shards.values()))[0].split("/", 1)[0]
+        logger.info(
+            f"Wrote teacher targets to {directory}, shards under {generation}/; train with teacher_targets: {directory}"
+        )
+
+    run_on_rank0_raising_everywhere(
+        publish, lambda exc: f"Publishing the teacher targets in {directory} failed: {exc}"
+    )
+
+
 def run_teacher_target_scoring(
     args: TeacherDistillScriptArguments,
     training_config: TeacherDistillationConfig,
@@ -223,79 +320,20 @@ def run_teacher_target_scoring(
     device = torch.device("cuda", context.local_rank) if torch.cuda.is_available() else torch.device("cpu")
     teacher.to(device).eval().requires_grad_(False)
 
-    rank, world = get_global_rank(), get_global_world_size()
-    directory = training_config.output_dir
-    settings = teacher_target_settings(training_config)
-    rows_by_split = {name: rows for name, rows in (("train", train), ("test", test)) if rows is not None}
-    shards = _generation_shards(rows_by_split, world)
-    splits = {}
-    for name, rows in rows_by_split.items():
-        guard = DeferredRankFailure(f"Scoring the '{name}' teacher targets", exc_type=RuntimeError)
-        local = guard.run(
-            lambda name=name, rows=rows: _score_shard(
-                teacher,
-                rows,
-                collator,
-                path=os.path.join(directory, shards[name][rank]),
-                rank=rank,
-                world=world,
-                vocab_width=vocab_width,
-                temperature=training_config.distill_temperature,
-                num_samples=scoring.teacher_target_samples,
-                seed=scoring.teacher_target_seed,
-                device=device,
-            )
-        )
-        guard.store_reject(f"teacher_targets_{name}")
-        stats = combine_across_ranks(local, _merge_split_stats, what=f"Gathering the '{name}' target statistics")
-        splits[name] = {
-            "num_rows": len(rows),
-            "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
-            "settings": settings,
-            "shards": shards[name],
-            "stats": stats,
-        }
-        if is_global_main_process():
-            logger.info(f"Teacher targets, '{name}' split: {stats}")
-
-    def publish() -> None:
-        missing = [
-            shard
-            for entry in splits.values()
-            for shard in entry["shards"]
-            if not os.path.isfile(os.path.join(directory, shard))
-        ]
-        if missing:
-            raise RuntimeError(
-                f"Rank 0 cannot see {missing} under {directory}: every rank writes its own shard there, so output_dir "
-                f"must be on a filesystem all ranks share."
-            )
-        write_teacher_targets_manifest(
-            directory,
-            {
-                "format": TEACHER_TARGETS_FORMAT,
-                "version": TEACHER_TARGETS_VERSION,
-                "mode": "sampled",
-                "num_samples": scoring.teacher_target_samples,
-                "seed": scoring.teacher_target_seed,
-                "temperature": float(training_config.distill_temperature),
-                "teacher": {
-                    "model": args.teacher_model,
-                    "revision": args.teacher_model_revision,
-                    "vocab_size": teacher_config.get_text_config().vocab_size,
-                    "token_ids_sha256": token_ids_digest(teacher_tokenizer),
-                },
-                "vocab_width": vocab_width,
-                "label_settings": label_settings,
-                "max_target_id": max(entry["stats"]["max_target_id"] for entry in splits.values()),
-                "splits": splits,
-            },
-        )
-        generation = next(iter(shards.values()))[0].split("/", 1)[0]
-        logger.info(
-            f"Wrote teacher targets to {directory}, shards under {generation}/; train with teacher_targets: {directory}"
-        )
-
-    run_on_rank0_raising_everywhere(
-        publish, lambda exc: f"Publishing the teacher targets in {directory} failed: {exc}"
+    write_teacher_targets(
+        teacher,
+        {name: rows for name, rows in (("train", train), ("test", test)) if rows is not None},
+        collator,
+        training_config.output_dir,
+        teacher_name=args.teacher_model,
+        teacher_revision=args.teacher_model_revision,
+        teacher_vocab_size=teacher_config.get_text_config().vocab_size,
+        teacher_tokenizer=teacher_tokenizer,
+        vocab_width=vocab_width,
+        settings=teacher_target_settings(training_config),
+        label_settings=label_settings,
+        temperature=training_config.distill_temperature,
+        num_samples=scoring.teacher_target_samples,
+        seed=scoring.teacher_target_seed,
+        device=device,
     )

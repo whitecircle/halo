@@ -518,7 +518,10 @@ class _StudentLoaded(Exception):
     """Raised by the stubbed student load: the script got past every check before it."""
 
 
-def _write_script_cache(directory) -> None:
+_SCRIPT_CACHE_LABELS = {**_CACHED_LABEL_ARGS, "eos_token_ids": [1]}
+
+
+def _write_script_cache(directory, label_settings=_SCRIPT_CACHE_LABELS) -> None:
     directory.mkdir(exist_ok=True)
     write_teacher_targets_manifest(
         str(directory),
@@ -534,7 +537,7 @@ def _write_script_cache(directory) -> None:
             },
             "vocab_width": None,
             "max_target_id": VOCAB - 1,
-            "label_settings": {**_CACHED_LABEL_ARGS, "eos_token_ids": [1]},
+            "label_settings": label_settings,
             "splits": {},
         },
     )
@@ -574,8 +577,8 @@ def test_the_script_trains_from_a_cache_with_no_teacher_and_its_collator(tmp_pat
     assert kwargs["teacher_targets"].directory == str(tmp_path / "cache")
     assert isinstance(kwargs["data_collator"], TeacherTargetsCollator)
     assert kwargs["data_collator"].inner is _live_collator
-    assert [type(callback) for callback in kwargs["callbacks"]] == [TeacherTargetsCheckpointCallback]
-    assert kwargs["callbacks"][0].pin == kwargs["teacher_targets"].pin
+    # The trainer adds the pin itself, and a second instance would be saved as a list no resume reads.
+    assert kwargs["callbacks"] == []
 
 
 @pytest.mark.parametrize(
@@ -594,20 +597,35 @@ def test_the_script_refuses_an_image_or_presharded_cached_run_before_the_student
         _run_cached_script(tmp_path, load_policy_model=no_student, **stubs)
 
 
-def test_the_script_refuses_a_cache_of_another_label_setup_before_the_student_loads(tmp_path):
+@pytest.mark.parametrize(
+    ("setting", "producer", "match"),
+    [
+        ("train_on_completions_only", True, "train_on_completions_only: True at the producer, False here"),
+        ("assistant_message_template", "<a>", "assistant_message_template: '<a>' at the producer, None here"),
+    ],
+)
+def test_the_script_refuses_a_cache_of_another_label_setup_before_the_student_loads(
+    tmp_path, setting, producer, match
+):
     def no_student(*args, **kwargs):
         raise _StudentLoaded
 
-    _write_script_cache(tmp_path / "cache")
-    with pytest.raises(ValueError, match="another label setup supervises"):
+    _write_script_cache(tmp_path / "cache", {**_SCRIPT_CACHE_LABELS, setting: producer})
+    with pytest.raises(ValueError, match=f"another label setup supervises \\({match}\\)"):
         _run_teacher_script(
             tmp_path,
             TOKENS,
-            "train_on_completions_only: true\nassistant_message_template: '<a>'\n",
+            "train_on_completions_only: false\n",
             source_yaml=f"teacher_targets: {tmp_path / 'cache'}\n",
             load_policy_model=no_student,
         )
-    with pytest.raises(ValueError, match="eos_token_ids: \\[1\\] at the producer, \\[1, 2\\] here"):
+
+
+def test_the_script_refuses_a_cache_of_another_eos_set(tmp_path):
+    with pytest.raises(
+        ValueError,
+        match="another label setup supervises \\(eos_token_ids: \\[1\\] at the producer, \\[1, 2\\] here\\)",
+    ):
         _run_cached_script(tmp_path, resolve_eos_token_ids=lambda *a: frozenset({1, 2}))
 
 
@@ -760,10 +778,6 @@ def test_an_aligned_group_run_refuses_what_has_no_byte_offsets_before_the_teache
             **stubs,
         )
     fetch.assert_not_called()
-
-
-class _TrainerBuilt(Exception):
-    """Raised by the stubbed trainer: the script handed it every argument."""
 
 
 @pytest.mark.parametrize("distill_loss", ["kl_divergence", "uld"])

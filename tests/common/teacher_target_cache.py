@@ -1,28 +1,23 @@
-"""A cache of sampled teacher targets written inside a GPU test the way the producer writes one: each rank scores its
-contiguous slice of the rows into its own shard and rank 0 publishes the manifest over them. Also the reference side of
-a cached step: a batch's targets as dense probabilities and the forward KL against them."""
+"""A cache of sampled teacher targets written inside a GPU test through the producer's own scoring and publish. Also the
+reference side of a cached step: a batch's targets as dense probabilities and the forward KL against them."""
 
-import os
+import types
 
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
 
-from halo.entrypoints.teacher_target_scoring import _generation_shards, _merge_split_stats, _score_shard
-from halo.runtime.collectives import combine_across_ranks
-from halo.runtime.consensus import run_on_rank0_raising_everywhere
-from halo.runtime.ranks import get_global_rank, get_global_world_size
+from halo.data.turn_markers import resolve_eos_token_ids
+from halo.entrypoints.teacher_target_scoring import write_teacher_targets
 from halo.trainers.distillation.teacher_targets import (
-    TEACHER_TARGET_TOKEN_COLUMNS,
-    TEACHER_TARGETS_FORMAT,
-    TEACHER_TARGETS_VERSION,
     TeacherTargets,
     load_teacher_targets,
+    teacher_target_label_settings,
     teacher_target_settings,
-    token_ids_digest,
-    write_teacher_targets_manifest,
 )
-from halo.trainers.reference_logps import token_digest
+
+# The tests label their own rows, so the record names the whole-row setup.
+_WHOLE_ROW_LABELS = types.SimpleNamespace(train_on_completions_only=False, assistant_message_template=None)
 
 
 def write_teacher_target_cache(
@@ -40,51 +35,24 @@ def write_teacher_target_cache(
     """COLLECTIVE: score ``rows`` with ``teacher`` (placed, frozen, the student's checkpoint, so over its whole logit
     row) into ``directory`` as the ``train`` split a run under ``args`` attaches, and return the cache read back on
     every rank. ``directory`` must be one path every rank sees."""
-    rank, world = get_global_rank(), get_global_world_size()
-    shards = _generation_shards(["train"], world)["train"]
-    local = _score_shard(
+    write_teacher_targets(
         teacher,
-        rows,
+        {"train": rows},
         collator,
-        path=os.path.join(directory, shards[rank]),
-        rank=rank,
-        world=world,
+        directory,
+        teacher_name=teacher_name,
+        teacher_revision=None,
+        teacher_vocab_size=teacher.config.get_text_config().vocab_size,
+        teacher_tokenizer=tokenizer,
         vocab_width=None,
+        settings=teacher_target_settings(args),
+        label_settings=teacher_target_label_settings(
+            _WHOLE_ROW_LABELS, resolve_eos_token_ids(tokenizer, teacher.config, None)
+        ),
         temperature=args.distill_temperature,
         num_samples=num_samples,
         seed=seed,
         device=next(teacher.parameters()).device,
-    )
-    # Gathered once every rank has closed its shard, so rank 0 publishes over complete files.
-    stats = combine_across_ranks(local, _merge_split_stats, what="Gathering the test's teacher target statistics")
-    manifest = {
-        "format": TEACHER_TARGETS_FORMAT,
-        "version": TEACHER_TARGETS_VERSION,
-        "mode": "sampled",
-        "num_samples": num_samples,
-        "seed": seed,
-        "temperature": float(args.distill_temperature),
-        "teacher": {
-            "model": teacher_name,
-            "revision": None,
-            "vocab_size": teacher.config.get_text_config().vocab_size,
-            "token_ids_sha256": token_ids_digest(tokenizer),
-        },
-        "vocab_width": None,
-        "max_target_id": stats["max_target_id"],
-        "splits": {
-            "train": {
-                "num_rows": len(rows),
-                "token_digests": {column: token_digest(rows, column) for column in TEACHER_TARGET_TOKEN_COLUMNS},
-                "settings": teacher_target_settings(args),
-                "shards": shards,
-                "stats": stats,
-            }
-        },
-    }
-    run_on_rank0_raising_everywhere(
-        lambda: write_teacher_targets_manifest(directory, manifest),
-        lambda exc: f"Publishing the test's teacher targets in {directory} failed: {exc}",
     )
     return load_teacher_targets(directory)
 

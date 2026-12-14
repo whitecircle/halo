@@ -1,11 +1,13 @@
 #!/usr/bin/env python
 """``DistributedTeacherDistillationTrainer`` built from a cache the producer wrote, with an evaluation split: it trains,
 evaluates to a float64 oracle's value over the compared width, saves only the student with the cache's pin, and a
-resume from the middle ends on the uninterrupted run's weights; a cache scored again stops that resume."""
+resume from the middle ends on the uninterrupted run's weights; the cache scored again at the same N and teacher stops
+that resume."""
 
 import datetime
 import json
 import os
+import shutil
 import types
 from functools import partial
 from unittest.mock import patch
@@ -23,20 +25,18 @@ from halo.data.collators.teacher_targets import TeacherTargetsCollator
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.distributed import fsdp, mesh
 from halo.entrypoints.distillation_teacher import build_text_distill_collator
-from halo.entrypoints.teacher_target_scoring import _generation_shards, _score_shard
+from halo.entrypoints.teacher_target_scoring import write_teacher_targets
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.trainers.distillation.teacher_distillation import DistributedTeacherDistillationTrainer
 from halo.trainers.distillation.teacher_targets import (
-    TEACHER_TARGETS_FORMAT,
-    TEACHER_TARGETS_VERSION,
+    TEACHER_TARGETS_MANIFEST,
+    TeacherTargets,
     load_teacher_targets,
     teacher_target_label_settings,
     teacher_target_settings,
-    token_ids_digest,
     verify_resumed_teacher_targets,
-    write_teacher_targets_manifest,
+    verify_teacher_target_label_settings,
 )
-from halo.trainers.reference_logps import token_digest
 from tests.common.gloo import run_gloo_ranks
 from tests.common.offline_grpo import OFFLINE_VOCAB, make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
@@ -114,56 +114,28 @@ def _collator(tokenizer, model_config):
     return build_text_distill_collator(LABEL_ARGS, tokenizer, model_config, None)
 
 
-def _write_cache(directory, *, teacher_seed: int = 0, num_samples: int = NUM_SAMPLES) -> None:
-    """Score both splits as the producer does on one rank and publish the manifest it writes."""
+def _write_cache(directory: str, *, seed: int = 0) -> None:
+    """COLLECTIVE: score both splits through the producer's own scoring and publish."""
     tokenizer = make_offline_tokenizer()
     student_config = _student().config
-    collator = _collator(tokenizer, student_config)
-    shards = _generation_shards(["train", "test"], 1)
-    splits = {}
-    for name, rows in (("train", TRAIN_ROWS), ("test", TEST_ROWS)):
-        stats = _score_shard(
-            _Teacher(teacher_seed),
-            rows,
-            collator,
-            path=os.path.join(directory, shards[name][0]),
-            rank=0,
-            world=1,
-            vocab_width=TOKENS,
-            temperature=TEMPERATURE,
-            num_samples=num_samples,
-            seed=0,
-            device=torch.device("cpu"),
-        )
-        splits[name] = {
-            "num_rows": len(rows),
-            "token_digests": {"input_ids": token_digest(rows, "input_ids")},
-            "settings": teacher_target_settings(_config(str(directory))),
-            "shards": shards[name],
-            "max_target_id": stats["max_target_id"],
-        }
-    write_teacher_targets_manifest(
-        str(directory),
-        {
-            "format": TEACHER_TARGETS_FORMAT,
-            "version": TEACHER_TARGETS_VERSION,
-            "mode": "sampled",
-            "num_samples": num_samples,
-            "seed": 0,
-            "temperature": TEMPERATURE,
-            "teacher": {
-                "model": f"stub/teacher-{teacher_seed}",
-                "revision": None,
-                "vocab_size": TEACHER_ROWS,
-                "token_ids_sha256": token_ids_digest(tokenizer),
-            },
-            "vocab_width": TOKENS,
-            "max_target_id": max(entry.pop("max_target_id") for entry in splits.values()),
-            "label_settings": teacher_target_label_settings(
-                LABEL_ARGS, resolve_eos_token_ids(tokenizer, student_config, None)
-            ),
-            "splits": splits,
-        },
+    write_teacher_targets(
+        _Teacher(0),
+        {"train": TRAIN_ROWS, "test": TEST_ROWS},
+        _collator(tokenizer, student_config),
+        directory,
+        teacher_name="stub/teacher",
+        teacher_revision=None,
+        teacher_vocab_size=TEACHER_ROWS,
+        teacher_tokenizer=tokenizer,
+        vocab_width=TOKENS,
+        settings=teacher_target_settings(_config(directory)),
+        label_settings=teacher_target_label_settings(
+            LABEL_ARGS, resolve_eos_token_ids(tokenizer, student_config, None)
+        ),
+        temperature=TEMPERATURE,
+        num_samples=NUM_SAMPLES,
+        seed=seed,
+        device=torch.device("cpu"),
     )
 
 
@@ -182,25 +154,39 @@ def _trainer(output_dir: str, cache_dir: str) -> DistributedTeacherDistillationT
             data_collator=TeacherTargetsCollator(_collator(tokenizer, student.config)),
             processing_class=tokenizer,
             parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1, rank=0),
-            callbacks=[TeacherTargetsCheckpointCallback(targets.pin)],
         )
 
 
 def _train_worker(rank: int, root: str) -> None:
-    """Trains without a break and evaluates, then a second run resumes the first one's middle checkpoint."""
-    whole = _trainer(f"{root}/whole", f"{root}/cache")
+    """Scores the cache, trains without a break and evaluates, and resumes the middle checkpoint. Then scores the cache
+    again under another seed and resumes the same checkpoint onto it."""
+    cache = f"{root}/cache"
+    _write_cache(cache)
+    shutil.copy(os.path.join(cache, TEACHER_TARGETS_MANIFEST), f"{root}/first_manifest.json")
+    whole = _trainer(f"{root}/whole", cache)
     whole.train()
     result = {"eval_loss": whole.evaluate()["eval_loss"], "teacher_model": whole.teacher_model is None}
-    resumed = _trainer(f"{root}/resumed", f"{root}/cache")
+    resumed = _trainer(f"{root}/resumed", cache)
     resumed.train(resume_from_checkpoint=f"{root}/whole/checkpoint-{SAVE_STEP}")
+    _write_cache(cache, seed=1)
+    rescored = _trainer(f"{root}/rescored", cache)
+    try:
+        rescored.train(resume_from_checkpoint=f"{root}/whole/checkpoint-{SAVE_STEP}")
+    except ValueError as exc:
+        result["rescored_resume"] = str(exc)
     with open(f"{root}/result.json", "w", encoding="utf-8") as handle:
         json.dump(result, handle)
 
 
-def _oracle_eval_loss(checkpoint: str, cache_dir: str) -> float:
+def _first_cache(root) -> TeacherTargets:
+    """The cache as first scored: scoring again keeps the earlier generation's shards."""
+    return TeacherTargets(str(root / "cache"), json.loads((root / "first_manifest.json").read_text()))
+
+
+def _oracle_eval_loss(checkpoint: str, cache: TeacherTargets) -> float:
     """The evaluation batch's loss from the saved student in float64, spelled from the cache's rows directly."""
     model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.float64).eval()
-    rows = load_teacher_targets(cache_dir).split_rows("test")
+    rows = cache.split_rows("test")
     batch = _collator(make_offline_tokenizer(), model.config)(list(TEST_ROWS))
     with torch.no_grad():
         logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
@@ -221,12 +207,12 @@ def _oracle_eval_loss(checkpoint: str, cache_dir: str) -> float:
 
 
 def test_a_trainer_built_from_a_producer_cache_trains_evaluates_saves_and_resumes(tmp_path):
-    _write_cache(tmp_path / "cache")
     run_gloo_ranks(_train_worker, 1, str(tmp_path), pg_timeout=PG_TIMEOUT)
     result = json.loads((tmp_path / "result.json").read_text())
     final = tmp_path / "whole" / f"checkpoint-{MAX_STEPS}"
+    first = _first_cache(tmp_path)
     assert result["teacher_model"], "no teacher is held"
-    assert result["eval_loss"] == pytest.approx(_oracle_eval_loss(str(final), str(tmp_path / "cache")), rel=1e-4)
+    assert result["eval_loss"] == pytest.approx(_oracle_eval_loss(str(final), first), rel=1e-4)
     student_keys = set(_student().state_dict())
     whole, resumed = (
         load_file(path / f"checkpoint-{MAX_STEPS}" / "model.safetensors")
@@ -239,30 +225,40 @@ def test_a_trainer_built_from_a_producer_cache_trains_evaluates_saves_and_resume
     assert set(whole) == set(resumed)
     for key, tensor in whole.items():
         torch.testing.assert_close(resumed[key], tensor, rtol=0, atol=0, msg=key)
-    pin = load_teacher_targets(str(tmp_path / "cache")).pin
-    assert find_saved_teacher_targets(str(final)) == pin
-    verify_resumed_teacher_targets(str(final), load_teacher_targets(str(tmp_path / "cache")))
+    assert find_saved_teacher_targets(str(final)) == first.pin, "the trainer pins its cache without being asked"
+    tokenizer = make_offline_tokenizer()
+    verify_teacher_target_label_settings(
+        first, teacher_target_label_settings(LABEL_ARGS, resolve_eos_token_ids(tokenizer, _student().config, None))
+    )
+    verify_resumed_teacher_targets(str(final), first)
+    rescored = load_teacher_targets(str(tmp_path / "cache")).pin
+    assert {k: v for k, v in rescored.items() if k != "manifest_sha256"} == {
+        k: v for k, v in first.pin.items() if k != "manifest_sha256"
+    }, "premise: scored again at the same N under the same teacher"
+    assert "was scored again since" in result.get("rescored_resume", "")
+    assert not (tmp_path / "rescored" / f"checkpoint-{MAX_STEPS}").exists()
 
 
-def test_a_resume_onto_a_cache_scored_again_is_refused(tmp_path):
-    """The same rows scored again at another N under another teacher keep every identity check passing."""
-    _write_cache(tmp_path / "cache")
+def test_a_cached_resume_of_a_checkpoint_without_a_pin_is_refused(tmp_path):
+    _write_cache(str(tmp_path / "cache"))
+    targets = load_teacher_targets(str(tmp_path / "cache"))
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
-    pin = load_teacher_targets(str(tmp_path / "cache")).pin
-    state = {"stateful_callbacks": {TeacherTargetsCheckpointCallback.__name__: {"args": {"pin": pin}}}}
-    (checkpoint / "trainer_state.json").write_text(json.dumps(state))
-    verify_resumed_teacher_targets(str(checkpoint), load_teacher_targets(str(tmp_path / "cache")))
-    _write_cache(tmp_path / "cache", teacher_seed=1, num_samples=20)
-    with pytest.raises(ValueError, match="was scored again since"):
-        verify_resumed_teacher_targets(str(checkpoint), load_teacher_targets(str(tmp_path / "cache")))
     (checkpoint / "trainer_state.json").write_text(json.dumps({"stateful_callbacks": {}}))
     with pytest.raises(ValueError, match="records no teacher targets"):
-        verify_resumed_teacher_targets(str(checkpoint), load_teacher_targets(str(tmp_path / "cache")))
-    verify_resumed_teacher_targets(None, load_teacher_targets(str(tmp_path / "cache")))
+        verify_resumed_teacher_targets(str(checkpoint), targets)
+    verify_resumed_teacher_targets(None, targets)
 
 
-def test_a_live_teacher_resume_of_a_pinned_checkpoint_and_an_unreadable_state_are_refused(tmp_path):
+def _unreadable_state_worker(rank: int, root: str) -> None:
+    try:
+        verify_resumed_teacher_targets(os.path.join(root, f"rank-{rank}"), None)
+    except ValueError as exc:
+        with open(os.path.join(root, f"rank-{rank}.refusal"), "w", encoding="utf-8") as handle:
+            handle.write(str(exc))
+
+
+def test_a_live_teacher_resume_of_a_pinned_checkpoint_is_refused(tmp_path):
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     pin = {"directory": "cache", "manifest_sha256": "0" * 64, "num_samples": 8, "teacher": "teacher"}
@@ -272,10 +268,16 @@ def test_a_live_teacher_resume_of_a_pinned_checkpoint_and_an_unreadable_state_ar
         verify_resumed_teacher_targets(str(checkpoint), None)
     (checkpoint / "trainer_state.json").write_text(json.dumps({"stateful_callbacks": {}}))
     verify_resumed_teacher_targets(str(checkpoint), None)
-    # A read failure joins the collective as a reason, which names its type; a raw raise would strand the peers.
-    (checkpoint / "trainer_state.json").write_text("{")
-    with pytest.raises(ValueError, match="^JSONDecodeError: "):
-        verify_resumed_teacher_targets(str(checkpoint), None)
+
+
+def test_a_state_only_one_rank_cannot_read_is_refused_on_every_rank(tmp_path):
+    """Rank 1 alone reads an unreadable state; a raise there alone would strand rank 0 in the next collective."""
+    for rank, state in enumerate((json.dumps({"stateful_callbacks": {}}), "{")):
+        (tmp_path / f"rank-{rank}").mkdir()
+        (tmp_path / f"rank-{rank}" / "trainer_state.json").write_text(state)
+    run_gloo_ranks(_unreadable_state_worker, 2, str(tmp_path), pg_timeout=PG_TIMEOUT)
+    for rank in range(2):
+        assert "JSONDecodeError: " in (tmp_path / f"rank-{rank}.refusal").read_text()
 
 
 if __name__ == "__main__":

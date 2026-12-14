@@ -128,7 +128,7 @@ Training from a cache checks the same loss and dataset restrictions as scoring. 
 - a `distill_temperature` other than the producer's, since counts cannot be re-tempered
 - `teacher_model_revision` and `teacher_tokenizer_subfolder`, which have no teacher to read
 - a `train_on_completions_only` or `assistant_message_template` other than the producer's, which the manifest records with the eos set; the eos set is compared once the student's tokenizer loads, before any batch, and the collator's position check stays as the backstop
-- a resume from a checkpoint that trained on another cache, or on none: each checkpoint's `trainer_state.json` records a digest of the manifest it trained on (`TeacherTargetsCheckpointCallback`), so a cache scored again into the same directory stops the resume
+- a resume from a checkpoint that trained on another cache, or on none. The trainer adds `TeacherTargetsCheckpointCallback`, which records a digest of the manifest in each checkpoint's `trainer_state.json`, and checks that digest on every resume, also when built without the script. A cache scored again into the same directory stops the resume, even at the same N and teacher
 
 The reverse holds too: a live-teacher run refuses to resume a checkpoint that records a cache. Transformers keeps the entries of a resumed `trainer_state.json` that no live callback rewrites, so the pin would pass into checkpoints that trained on the live teacher.
 

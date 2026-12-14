@@ -5,7 +5,6 @@ import logging
 import os
 from functools import partial
 
-from halo.callbacks.teacher_targets_checkpoint import TeacherTargetsCheckpointCallback
 from halo.configs.distillation import (
     TeacherDistillationConfig,
     TeacherDistillScriptArguments,
@@ -281,8 +280,6 @@ def main():
         context,
         teacher_is_student_checkpoint=_teacher_is_student_checkpoint(args, model_config),
     )
-    if teacher_targets is not None:
-        callbacks.append(TeacherTargetsCheckpointCallback(teacher_targets.pin))
 
     barrier()
 

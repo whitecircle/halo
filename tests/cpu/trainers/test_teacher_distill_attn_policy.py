@@ -146,7 +146,7 @@ def _main_requests(
         f"model_name_or_path: org/student\nteacher_model: org/teacher\noutput_dir: {tmp_path / 'out'}\n"
         f"bf16: false\nuse_cpu: true\n{yaml_body}"
     )
-    runtime = types.SimpleNamespace(parallelism_config=ParallelismConfig(), local_rank=0)
+    runtime = types.SimpleNamespace(parallelism_config=ParallelismConfig(), local_rank=0, resume_checkpoint=None)
     requests = {} if requests is None else requests
     tokenizer = MagicMock(spec=PreTrainedTokenizerBase)
 

@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 TEACHER_TARGETS_MANIFEST = "teacher_targets.json"
 TEACHER_TARGETS_FORMAT = "teacher_targets"
-TEACHER_TARGETS_VERSION = 1
+TEACHER_TARGETS_VERSION = 2
 # The token columns a split's identity digests: the text rows prepare_chat_text_split builds.
 TEACHER_TARGET_TOKEN_COLUMNS = ("input_ids",)
 _TARGET_IDS, _TARGET_COUNTS, _TARGET_POSITIONS = TEACHER_TARGET_CACHE_COLUMNS
