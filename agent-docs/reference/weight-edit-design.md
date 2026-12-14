@@ -89,6 +89,14 @@ onto this process's device before the trainer tokenizes, so the training rows an
 device. A JSONL line with `split: held_out` is scored and left out of the keep. The example is under
 `examples/weight_edit/qwen3/`. The one-process GPU run is `tests/gpu/trainers/other/test_weight_edit_lora.py`.
 
+## HoverAviary
+
+`HoverReturnTrainer` (`halo/trainers/weight_edit/hover.py`) is the same keep on one `1×12` row named `lora_B_tied`.
+That row is added to every rotor. The score is the mean `HoverAviary` episode return of the seeds passed to the
+constructor, default one episode at seed 0, not the completion log-probability.
+`python scripts/environments/inference/eval_hover_aviary.py` prints `mean_return` for the unedited row over seeds
+0, 1 and 2.
+
 ## Out of scope
 
 - Distributed runs: no `torchrun`, no FSDP2, EP, TP, CP or PP, and no collective.
